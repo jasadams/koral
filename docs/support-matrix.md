@@ -3,7 +3,9 @@
 The repository contains foundation documents only. **Every runtime capability
 below is not implemented in Koral.** There is no executable, Cargo workspace,
 architecture checker, CI workflow or runnable contract suite yet. The architecture
-and SQL documents define the approved target, not implementation evidence.
+and SQL documents, together with `CONTRACTS.md`, define the approved target, not
+implementation evidence. Interface obligations and substitution tests are also
+unimplemented requirements; documenting them does not establish an abstraction.
 
 Each requirement must acquire an owning component, concrete test/fixture IDs and
 source-bound validation before its status changes. Parsing alone is insufficient.

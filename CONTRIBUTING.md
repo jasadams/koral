@@ -2,15 +2,18 @@
 
 ## Read the contracts
 
-Read [architecture](ARCHITECTURE.md), [SQL](SQL.md) and the
+Read [architecture](ARCHITECTURE.md), [interface contracts](CONTRACTS.md), [SQL](SQL.md) and the
 [support matrix](docs/support-matrix.md). This repository contains foundation
 documents only; no Cargo workspace, compiler, CLI or test commands exist yet.
 
 Do not create dozens of empty crates. Land real capabilities in independently
-reviewed, tested increments. The first implementation establishes the dependency
-checker and supported build path, followed by file/SQL/RocksDB recovery and an
-independent aggregate extension. Kafka must prove its own broker/transaction
-recovery through the actual executable.
+reviewed, tested increments. Establish the dependency checker and supported build
+path. Before accepting an engine boundary, satisfy the obligations and materially
+different implementation proofs in `CONTRACTS.md`; a single working connector is
+not sufficient. Runtime qualification also requires real file/SQL/RocksDB recovery,
+independent aggregate extension and actual Kafka broker/transaction recovery for
+their respective support claims. Test implementations prove isolation, not native
+or external-system delivery guarantees.
 
 ## Extending the engine
 
@@ -20,6 +23,9 @@ recovery through the actual executable.
   boundary. Each connector owns its implementation crate.
 - Supply its definition, capabilities, state/protocol identity where relevant,
   construction-time registration and conformance cases.
+- Keep concrete recovery representations in their owning implementations. Use
+  common versioned, bounded envelopes and lifecycle ports, not file cursors,
+  filesystem identities or broker transactions in generic engine contracts.
 - Reuse generic operators, state interfaces and checkpoint machinery. Do not add
   concrete-function/connector switches in core or copy SQL behavior per backend.
 - A new aggregate must own actual-expression eligibility and state-layout bounds,

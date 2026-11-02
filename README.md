@@ -9,6 +9,7 @@ implementation crate; connectors and operator families have their own boundaries
 ## Project contracts
 
 - [Architecture](ARCHITECTURE.md): boundaries, ownership and dependency rules.
+- [Interface contracts](CONTRACTS.md): boundary obligations, placement and required proof.
 - [SQL](SQL.md): current approved language and semantic contract.
 - [Support matrix](docs/support-matrix.md): actual implementation status.
 - [Contributing](CONTRIBUTING.md): development and extension requirements.
