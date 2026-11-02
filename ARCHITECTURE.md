@@ -213,12 +213,11 @@ This is not a new global transaction protocol.
 
 ## Enforcement and completion
 
-The first implementation must add a tested machine-readable dependency policy
-and checker using Cargo metadata. Check classified roles, allowed direct and
-transitive edges, build/dev/feature/target edges, test-only closures, no external
-donor path dependencies, and no concrete implementation leakage into core.
-Negative fixtures must prove forbidden graphs fail. Exceptions require review
-and a policy update, not an inline bypass.
+The executable policy below enforces classified roles, direct/production
+transitive edges, build/dev/feature/target declarations, test-only closures,
+no external donor path dependencies and no implementation/native leakage into
+core. Negative fixtures must prove forbidden graphs fail. Exceptions require
+review and a policy update, not an inline bypass.
 
 Contract/pure-kernel surfaces forbid unsafe code. Native FFI is narrowly owned
 and reviewed. Dependencies and required patches are pinned; avoid duplicate
@@ -235,6 +234,64 @@ contracts. Exact typed/NULL/order/overflow/CDC semantics, resource refusal and
 cancellation, snapshot/restore continuation and relevant real process/broker
 failures are required before corresponding delivery claims. Real state beyond
 RAM must be demonstrated, not inferred from configuration.
+
+### Executable policy
+
+`architecture.toml` is the machine-readable policy: schema version, allowed
+direct role edges, core/implementation/nonproduction categories and forbidden
+native package identities. Run `cargo xtask architecture` at the workspace root
+(or pass `--manifest-path /path/to/Cargo.toml`). `scripts/dev` runs it as part of
+the supported check. The only current member is `xtask`, classified as tooling;
+future engine crates are not empty placeholders.
+
+Every local package must be a workspace member beneath the workspace root and
+declare its role in its own manifest:
+
+```toml
+[package.metadata.koral]
+role = "aggregate"
+components = ["aggregate:count"]
+```
+
+Role names are the table's names without `koral-` (for example `state-api`,
+`sql`, `aggregate-execution`); implementation roles are `aggregate`, `operator`,
+`expression`, `connector`, `backend`, and the root role is `composition`.
+`conformance` and `tooling` are nonproduction. At most one package may own the
+composition role. Each implementation declares
+nonempty globally unique component IDs; other roles declare none. Aggregate
+aliases/inseparable families may share one owning crate with several IDs.
+The manifest and Cargo's returned classification must agree.
+
+The guard uses locked/offline Cargo metadata, the resolved graph and dependency
+declarations with all workspace features and no target filter. Package identity,
+not an import alias, controls edges and native-client checks. Import names match
+Cargo's library targets (including custom `[lib].name`) or explicit aliases;
+each resolved edge must match exactly one declaration. Inactive local
+optional/target paths are checked from declarations even if absent from resolve.
+All local normal/build/dev declarations obey the direct policy; a dev dependency
+on `conformance` is the explicit test-only exception. Production closures follow
+normal and build edges, never unrelated dev edges. Core cannot transitively reach
+native Kafka/RocksDB/SASL packages, even through an external wrapper. Only
+composition may reach implementation packages through a production closure;
+this applies to all other production roles, not just core. Production cannot
+reach conformance or tooling. Production cycles,
+unknown roles, malformed policy/metadata and failed Cargo resolution fail closed.
+
+`--all-features` enables workspace features, not every optional feature of external
+packages. An unresolved external normal/build declaration in any production
+closure is therefore uninspectable and fails closed, including optional and
+inactive-target declarations. Select dependency features that make the full
+declaration closure inspectable or choose a narrower dependency; the guard does
+not recursively fetch registry packages or pretend an absent graph is safe.
+External dev declarations and optional declarations reachable only from tooling
+or conformance do not enter production closure checks.
+
+Reviewed narrow support exceptions use a `[[support]]` entry with exact package
+`from`, `to` and a nonempty `reason`. The target must be an inward core/contract
+role, not a peer implementation or test/tooling package. Exceptions do not bypass
+production-closure rules. Adding a new support contract or changing policy still
+requires architectural review. No inline bypass or dynamic plugin framework is
+provided.
 
 ## Current documentation
 

@@ -1,8 +1,8 @@
 # Koral SQL contract
 
 This is the approved language and semantic target, not an implementation claim.
-Koral currently contains foundation documents only. Actual executable support
-and acceptance evidence belong in `docs/support-matrix.md`.
+Actual executable support and acceptance evidence belong in
+`docs/support-matrix.md`.
 
 ## Language scope
 

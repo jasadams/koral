@@ -3,13 +3,14 @@
 ## Read the contracts
 
 Read [architecture](ARCHITECTURE.md), [SQL](SQL.md) and the
-[support matrix](docs/support-matrix.md). This repository contains foundation
-documents only; no Cargo workspace, compiler, CLI or test commands exist yet.
+[support matrix](docs/support-matrix.md). The workspace implements the architecture
+guard and development tooling, not an SQL compiler, runtime or engine CLI.
 
 Do not create dozens of empty crates. Land real capabilities in independently
-reviewed, tested increments. The first implementation establishes the dependency
-checker and supported build path, followed by file/SQL/RocksDB recovery and an
-independent aggregate extension. Kafka must prove its own broker/transaction
+reviewed, tested increments. The tooling increment establishes the dependency
+checker and supported build path; subsequent increments must prove
+file/SQL/RocksDB recovery and an independent aggregate extension.
+Kafka must prove its own broker/transaction
 recovery through the actual executable.
 
 ## Extending the engine
@@ -36,16 +37,42 @@ change identities, time/order semantics, resource ownership and recovery. Obtain
 owner approval before changing observable semantics or public contracts; a test
 failure alone does not authorize another feature or policy.
 
-Use pinned dependencies and the maintained build path once introduced. Native
-checks require the supported container/native archives; reuse shared caches and
-serialize heavy builds/capacity work. Do not substitute ad-hoc builders, create
-per-ticket target caches or discard shared caches for convenience. Record actual
-source/profile/native mode and distinguish queue/build/test time.
+## Supported tooling checks
+
+Install Rust **1.96.0** with `rustfmt` and `clippy` (the pinned minimal host
+toolchain), Python 3, Git, Bash and util-linux `flock`. From the checkout root:
+
+```sh
+scripts/dev
+```
+
+This single entrypoint runs script orchestration tests, formatting, locked
+workspace/all-target compilation, Clippy with warnings denied, nonzero tooling
+tests and `cargo xtask architecture`. The committed lockfile and exact direct
+tooling pins are required. The audit uses locked, offline Cargo metadata with
+all features and no platform filter; normal compilation first populates the
+registry cache. It does not compile fixture workspaces.
+
+The script uses the machine `rust-build` queue when installed, otherwise a
+repository-local `flock`. All linked worktrees use the main repository's `target`
+directory and lock. Do not bypass the queue, create per-ticket target caches or
+discard shared caches. On a checkout-path switch, the script refreshes source
+input mtimes under the lock to avoid stale sibling artifacts; it does not delete
+cached outputs. Invoke standalone Cargo commands under the same machine queue;
+the maintained script is the full verification gate.
+
+This is native-free **tooling** validation. There is no supported native-backend
+build/archive/container path yet, and availability of host Rust does not establish
+RocksDB/Kafka/SASL support. Future native checks must establish that path and
+record actual source/profile/native mode and queue/build/test time.
 
 Required gates are architecture policy, formatting, affected compilation/Clippy
 and contract tests with expected nonzero selection. Relevant state/broker/resource
-changes also need their real fault/recovery gates. These gates are requirements,
-not implemented automation yet. Never present prepared/ignored/unrun cases as passes.
+changes also need their real fault/recovery gates. The GitHub `Checks` workflow
+runs the same entrypoint on every push and PR; its `Tooling and architecture` job
+is the required tooling gate (repository branch protection must require it).
+Runtime contract/native fault gates remain unimplemented requirements. Never
+present prepared/ignored/unrun cases as passes.
 
 ## Documentation
 

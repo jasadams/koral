@@ -23,6 +23,7 @@ requirements from donor history or archived plans.
   before every commit. Never claim unexecuted checks passed.
 - Do not publish, deploy or alter external data without authorization.
 
-The repository currently contains documents only. Do not invent working Cargo,
-build, CI or test commands. Establish the supported build path and executable
-architecture checks as part of the first implementation increment.
+The workspace currently implements tooling only. Use `scripts/dev` for the
+supported serialized checks; `cargo xtask architecture` audits the dependency
+policy. These do not validate SQL execution or native backend availability.
+See `CONTRIBUTING.md` for pinned host tooling and shared cache rules.
