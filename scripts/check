@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# One Rust-only reservation and canonical target for every Koral worktree.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+canonical_target="$(dirname "$common_dir")/target"
+if [[ -n ${KORAL_SHARED_TARGET:-} ]]; then
+  echo "KORAL_SHARED_TARGET is unsupported; checks use the repository's canonical target." >&2
+  exit 2
+fi
+export PYTHONDONTWRITEBYTECODE=1
+if [[ ${KORAL_CHECK_RESERVED:-0} != 1 ]]; then
+  if command -v rust-build >/dev/null 2>&1; then
+    # The queue's disk guard must not inherit a Cargo target override. Worktrees
+    # are grouped by Git common directory; the child also holds the target lock.
+    exec env -u CARGO_TARGET_DIR rust-build env CARGO_TARGET_DIR="$canonical_target" KORAL_CHECK_RESERVED=1 "$PWD/scripts/check" "$@"
+  fi
+fi
+export CARGO_TARGET_DIR="$canonical_target"
+mkdir -p "$CARGO_TARGET_DIR"
+export TMPDIR="${TMPDIR:-$CARGO_TARGET_DIR/tmp}"
+mkdir -p "$TMPDIR"
+exec 9>"$CARGO_TARGET_DIR/.koral-check.lock"
+flock 9
+python3 - <<'PY'
+import os
+from pathlib import Path
+root = Path.cwd().resolve()
+stamp = Path(os.environ['CARGO_TARGET_DIR']) / '.koral-check-worktree'
+if not stamp.exists() or stamp.read_text() != str(root):
+    # Cargo shares artifacts, but paths/timestamps change between worktrees.
+    for path in [*root.glob('Cargo.*'), root/'rust-toolchain.toml', *root.glob('crates/**/*.rs'), *root.glob('crates/**/Cargo.toml')]:
+        path.touch(exist_ok=True)
+    stamp.write_text(str(root))
+PY
+if [[ $# != 0 ]]; then
+  # Focused Cargo command, still serialized and using the supported toolchain.
+  exec cargo "$@"
+fi
+cargo fmt --all -- --check
+cargo fetch --locked
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+python3 scripts/architecture.py
+python3 -m unittest discover -s scripts/tests -v
+cargo test --workspace --locked
+# Prevent an accidentally empty/missing declared contract target from passing CI.
+cargo test -p koral-connector-conformance --test contracts --locked -- --list | grep -E '^[1-9][0-9]* tests, '

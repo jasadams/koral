@@ -1,8 +1,10 @@
 # Interface contracts
 
 This document defines the required boundaries of the production engine.
-It is a design contract, not an implementation or delivery claim. Koral currently
-contains documents only. [Architecture](ARCHITECTURE.md) owns module placement and
+It is a semantic authority, not a production delivery claim. Shared connector
+contracts and independent test models are executable; production engine boundaries
+still require their real implementations and fault qualification.
+[Architecture](ARCHITECTURE.md) owns module placement and
 dependencies; [SQL](SQL.md) owns observable language semantics;
 [the support matrix](docs/support-matrix.md) owns implementation status.
 
@@ -384,6 +386,118 @@ relying on it for the engine's architecture. Common-contract changes require own
 approval and matching documentation/conformance updates in the same change.
 
 ## 13. Reference interfaces
+
+### Executable connector surface
+
+The concrete Rust reference is the public code and Rustdoc in:
+
+- `crates/types/src/lib.rs`: immutable checked schemas/changes, distinct logical
+  identity/clock/order vocabulary, bounded validation and owned row leases. Each
+  old/new `RowImage` preserves its own contribution clock/order separately from
+  the accepted change's trigger clock/order. Schema construction validates Arrow
+  time-unit and map-entry metadata. Change validation checks visible Decimal128/256
+  precision, including nested values, without treating masked child bytes as SQL values.
+- `crates/checkpoint/src/lib.rs`: type-distinct source/writer/committer-material
+  envelopes, bounded wire validation, fenced storage/decision ports and private
+  publication/commit/abandonment/epoch-release evidence. `ParticipantRecord` contains
+  actual typed recovery envelopes; `Publication` contains complete committables,
+  not only their digests. Its bounded encode/decode round-trip is the durable manifest.
+- `crates/operator-api/src/lib.rs`: source reader, sink writer and committer ports.
+  Submission transfers owned input once; Busy/refusal returns unchanged input.
+  Polling never retains a Rust borrow. Pending output consumes no borrowed row
+  credit; returned data carries its lease. Controls/cancellation remain independent
+  of data credit. A captured source barrier is sequenced after accepted output,
+  not delivered ahead of blocked rows by its out-of-band notice. Capture failure
+  poisons the cut. Prepared writers require explicit validated epoch release.
+  Accepted operations remain accounted for through bounded completion delivery;
+  a fatal outcome latches before further admission, not only when a notice is read.
+  Wakers are scoped to the particular participant/operation. Control queues and
+   retired-ticket tracking are bounded; admission refuses/backpressures rather than
+   growing with stream lifetime. Outstanding tickets are tracked separately from
+   completed retirement. Pending work, completions and close accounting use the
+   exact actor identity (owner, component, role and instance), not a shared owner
+   slot. Failure and close latch independently; late failure cannot undo close.
+   Cancellation remains unrefusable.
+   Source output has its own actor-local notification registration, separate from
+   notices and transport availability. Resume and capture release wake an output
+   task blocked by control even if input was already available. Pending polls do
+   not self-wake repeatedly while awaiting transport or row credit.
+- `crates/connector-api/src/lib.rs`: deterministic immutable config/schema/profile
+  binding, explicit frozen connector registration, factories and incremental format
+  ports. Config provenance and fingerprints cannot be replaced through public fields.
+  Profiles declare inline-only versus artifact-capable restore; unsupported legal
+  envelope forms return errors, never panic. Format admission/chunk bounds apply
+  before allocation or external effects; accepted writes retain ownership through
+  physical encoding continuation and actual completion.
+
+Committers reconstruct from committables rather than live writers. Store adapters
+are trusted to attest durable conditional/fenced publication; private Rust tokens
+do not prove storage durability. `Decisions` validates receipts against the submitted
+manifest, predecessor and owner before issuing evidence. An ambiguous decision
+poisons that decision client. `StoreRequest::Recover { owner, bounds }` selects the
+authoritative frontier without a local checkpoint ID. `Decision::Recovered` returns
+its full participant envelopes and all outstanding historical committables with
+fresh fenced authorizations, durable acknowledgements and non-cloneable
+`RestorePermit`s for selected participants. Bounds must cause
+refusal, never omission of obligations. `Resolve` of a retained known publication
+can authorize commit resolution but is not proof of the selected restore frontier.
+Historical capture attempts remain distinct from current execution fences.
+
+`WriterRecovery::prepared` seals the required commit-key set into the writer
+envelope's integrity identity. Publication validates exactly that set against its
+complete materials; omission/substitution cannot preserve a valid prepared capture.
+`EpochRelease` requires that published capture and acknowledgements of its commit
+materials. Restore consumes a participant permit against a trusted live
+`RestoreAuthority`, which atomically checks the current fenced owner, selected
+checkpoint, manifest and participant digest and claims one bootstrap per
+owner/component/role. A cached publication proof or epoch release is not restore
+authority. A retained non-cloneable `RestoreLease` is revalidated immediately
+before destructive reconciliation, including deferred pending-commit recovery.
+Factories also enforce one construction per owner/component/role across rebound
+factory handles; restarting a dropped or closed actor requires a fresh attempt.
+Restored pending
+writer state cannot report readiness or accept new work before this gate and
+reconciliation of its component-owned unpublished tail. Graceful close and cancellation are separate operations;
+neither commits nor abandons output. Source bounded End still requires final
+capture/publication/commit completion. Unpublished abandonment needs a durable
+fenced decision mutually exclusive with authorization by preparation identity,
+including when supplied payload digests differ.
+
+Synchronous storage submission ambiguity/fatal failure poisons `Decisions` just
+like an asynchronous result. Committers validate their private token structure,
+known preparation and exact stored fingerprint before accepting Commit or Abandon;
+legal artifact envelopes unsupported by a model return errors rather than panic.
+Source restore checks captured decoder bytes against the bounded consumed transport
+suffix; live codec failures poison and wake the notice task without output or
+progress advancement. Simulated store reclamation prevalidates retained manifests
+and fails closed on corruption instead of treating undecodable obligations as garbage.
+
+Abandonment retries require the same verified external identity and private token,
+not absence of an active preparation. Both models retain terminal evidence across
+lost notifications and cold reconstruction. `CommitResolution::Committed` and
+`AlreadyCommitted` describe success of the requested `Resolution`; for Abandon
+they mean abandoned/already abandoned, never committed rows or an unknown token.
+The test models cap their entire external preparation/terminal inventory at 32
+entries for the storage lifetime. New preparation refuses with `Invalid::Bounds`
+before acceptance or effects when full; existing authorized retries remain valid.
+There is no evidence eviction or model GC for this inventory: no protocol currently
+proves it safe to retire abandonment retry evidence. This finite model bound is
+not a production connector retention policy or an unbounded-stream qualification.
+
+`crates/connector-conformance/tests/contracts.rs` drives independently implemented
+FILEMODEL and KAFKAMODEL through those public ports. Their simulated persistent
+external state outlives recreated participant and decision instances. The simulated
+checkpoint store persists serialized manifests; cold-bootstrap tests discard all
+coordinator-local IDs, envelopes and proofs. Historical pending manifests remain
+referenced across frontier advancement until acknowledged; safe reclamation does
+not erase the compact exclusive decision. FILEMODEL's
+recoverable marker acknowledges nontransactional output; it is not a transaction
+visibility guarantee. KAFKAMODEL models transaction preparation/resolution/fencing,
+not an actual client/broker qualification. The driver is test code, not the runtime
+coordinator. Artifact envelopes validate references/bounds, not physical artifact
+storage durability. No SQL execution or application state machine is implemented.
+
+### Primary-source comparisons
 
 These are primary-source comparisons, not dependencies, adopted APIs or proof of
 Koral delivery guarantees. Koral's SQL and architecture remain authoritative.

@@ -3,8 +3,9 @@
 ## Read the contracts
 
 Read [architecture](ARCHITECTURE.md), [interface contracts](CONTRACTS.md), [SQL](SQL.md) and the
-[support matrix](docs/support-matrix.md). This repository contains foundation
-documents only; no Cargo workspace, compiler, CLI or test commands exist yet.
+[support matrix](docs/support-matrix.md). The workspace contains shared connector
+contracts and independent test-only models. There is no compiler, engine runtime,
+CLI, native connector or state adapter yet.
 
 Do not create dozens of empty crates. Land real capabilities in independently
 reviewed, tested increments. Establish the dependency checker and supported build
@@ -44,7 +45,7 @@ change identities, time/order semantics, resource ownership and recovery. Obtain
 owner approval before changing observable semantics or public contracts; a test
 failure alone does not authorize another feature or policy.
 
-Use pinned dependencies and the maintained build path once introduced. Native
+Use pinned dependencies and the maintained build path. Native
 checks require the supported container/native archives; reuse shared caches and
 serialize heavy builds/capacity work. Do not substitute ad-hoc builders, create
 per-ticket target caches or discard shared caches for convenience. Record actual
@@ -52,8 +53,34 @@ source/profile/native mode and distinguish queue/build/test time.
 
 Required gates are architecture policy, formatting, affected compilation/Clippy
 and contract tests with expected nonzero selection. Relevant state/broker/resource
-changes also need their real fault/recovery gates. These gates are requirements,
-not implemented automation yet. Never present prepared/ignored/unrun cases as passes.
+changes also need their real fault/recovery gates. The shared contract gates are
+executable; native qualification gates remain requirements for their respective
+future implementations. Never present prepared/ignored/unrun cases as passes.
+
+### Supported contract checks
+
+Run `scripts/check` for formatting, workspace compilation/Clippy, the architecture
+audit/negative fixtures and all contract/Rustdoc tests. For focused iteration use
+`scripts/check test -p koral-connector-conformance --test contracts --locked`.
+Rust 1.96.0 (minimal profile, rustfmt and Clippy) and Python 3.11+ are the host tools;
+the committed lockfile pins the resolved dependency graph. No containers or native
+backend archives are involved in these Rust-only checks.
+
+The script reserves the ordinary machine `rust-build` queue when installed,
+without overriding its disk guard. It also locks the repository's canonical target;
+without a machine queue, that target-local flock is the only reservation.
+The default target is `target/` beside the absolute Git common directory (normally
+`<main-checkout>/.git`), so linked worktrees share it and CI needs no user-specific
+path. Cross-repository target overrides (`KORAL_SHARED_TARGET`) are rejected.
+The queue reservation is grouped by Git common directory; its guard receives no
+`CARGO_TARGET_DIR` override. Only the guarded child receives the canonical Cargo
+target and takes its target-local lock. The script refreshes
+declared Rust inputs when checkout paths change. It requests neither cache cleanup
+nor guard bypasses; disk management remains the machine queue's responsibility.
+Temporary compiler files live under that shared target unless `TMPDIR` is supplied.
+An inherited compiler wrapper is optional: `RUSTC_WRAPPER= scripts/check` runs
+directly with rustc when that wrapper is unavailable or its own storage is full.
+Checks neither install global tooling nor alter the machine's cache configuration.
 
 ## Documentation
 

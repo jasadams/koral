@@ -1,0 +1,17 @@
+name: Rust contracts
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt, clippy
+      - name: Rust-only contract and architecture gates
+        env:
+          RUSTC_WRAPPER: ""
+        run: scripts/check
