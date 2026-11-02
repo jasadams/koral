@@ -209,6 +209,18 @@ does not establish transactional external visibility or host-loss durability.
 Kafka guarantees depend on actual broker/client configuration and recoverable
 transaction support, not a successful producer flush.
 
+A Kafka implementation may advertise recoverable commitment only when a pinned
+client/broker combination can preserve and resolve an authorized pending
+transaction from bounded connector-owned material in a new process without row
+replay. Same-process retry and broker protocol availability do not establish that
+capability. Preparation completeness, stale-owner exclusion, transaction lifetime
+and retained terminal evidence require their own qualification. Reusing an old
+producer ID/epoch alone does not exclude another holder of that same session.
+Published pending output cannot be abandoned to accommodate an unsupported client.
+Private client APIs or patches require owner approval, maintenance ownership and
+version-specific fault tests. The current client feasibility limit is recorded in
+[the support matrix](docs/support-matrix.md#kafka-client-feasibility).
+
 ## 5. Record formats and connector transport
 
 Byte decoding/encoding is separate from external acquisition and delivery where
@@ -546,6 +558,17 @@ visibility guarantee. KAFKAMODEL models transaction preparation/resolution/fenci
 not an actual client/broker qualification. The driver is test code, not the runtime
 coordinator. Artifact envelopes validate references/bounds, not physical artifact
 storage durability. No SQL execution or application state machine is implemented.
+
+The independent SNAPSHOTMODEL (`support/snapshot.rs`) additionally proves public-only
+connector authoring with immutable token-addressed typed pages and a bounded
+nontransactional `Commitment::None` sink. Its recovery representation is a snapshot
+identity and opaque continuation token, not either existing model's position format.
+`support/public_driver.rs` knows only public contracts; `support/authoring.rs` supplies
+registration, caller configuration/schema/requirements, independent prerequisite
+evidence, transport callbacks and expected values. All three models use identical
+selection/binding/execution and authoritative nonempty-cut restore paths. The third
+sink refuses committer construction and unsupported capture/preparation explicitly.
+This proves interface isolation, not production I/O, snapshot durability or a runtime.
 
 ### Primary-source comparisons
 

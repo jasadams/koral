@@ -47,6 +47,19 @@ struct Broker {
 #[derive(Clone)]
 pub struct KafkaModel(Arc<Mutex<Broker>>);
 impl KafkaModel {
+    /// Composition supplies transport input; generic drivers never inspect Broker.
+    pub fn with_input(partitions: Vec<(u32, Vec<Vec<u8>>)>) -> Self {
+        let model = Self::new();
+        model.0.lock().unwrap().partitions = partitions
+            .into_iter()
+            .map(|(id, records)| Partition {
+                id,
+                records,
+                completeness: None,
+            })
+            .collect();
+        model
+    }
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(Broker {
             incarnation: 29,

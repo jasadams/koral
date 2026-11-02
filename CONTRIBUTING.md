@@ -48,6 +48,31 @@ or external-system delivery guarantees.
 - Keep application schemas, enrichment policies and external fixtures outside
   Koral. The shared harness accepts caller-supplied input and expected output.
 
+### Connector authoring proof
+
+`crates/connector-conformance/tests/support/snapshot.rs` is an independent test-only
+example authored solely against public contract crates. It accepts an immutable,
+bounded caller-supplied schema and token-addressed typed pages. Its source preserves
+external changes and captures snapshot identity/next-page token in its own envelope;
+its synchronous bounded sink explicitly offers `Commitment::None`, not simulated
+transactional guarantees. Unsupported discovery and writer recovery/preparation are
+errors, not placeholder successes.
+Its single completion slot remains readable after Closed: immediate operations
+retain no live row/native leases in completion DTOs, so close releases the actor
+without discarding accepted Written/capture/control notices. Callers drain those
+notices explicitly; a latched failure remains reportable independently of cleanup.
+
+Keep registration and transport setup in composition (`support/authoring.rs`),
+separate from the public-only `support/public_driver.rs`. Supply configuration,
+schemas, semantic requirements, independently verified prerequisites, input and
+expected results from the caller. Transport signal/completion closures may drive
+test I/O outside the driver; they must not supply hidden binding/profile facts.
+Adding a component means its implementation and a registration/case, not a name
+branch in generic selection or recovery. Restore enters authoritative
+`StoreRequest::Recover`, consumes the selected permit and retains exact-attempt
+factory checks separately from durable compatibility. Keep the existing low-level
+fault fixtures for their focused resource/recovery regressions.
+
 ## Changes and verification
 
 Fetch the remote default branch and create an isolated task branch/worktree from

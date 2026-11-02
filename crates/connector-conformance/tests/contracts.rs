@@ -1,9 +1,15 @@
+#[path = "support/authoring.rs"]
+mod authoring;
 #[path = "support/foundation.rs"]
 mod foundation;
 #[path = "support/foundation_identity.rs"]
 mod foundation_identity;
+#[path = "support/public_driver.rs"]
+mod public_driver;
 #[path = "support/review_regressions.rs"]
 mod review_regressions;
+#[path = "support/snapshot.rs"]
+mod snapshot;
 mod support;
 use arrow_array::{
     Array, Decimal128Array, ListArray, RecordBatch, StringArray, StructArray, types::Int64Type,

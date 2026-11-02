@@ -17,6 +17,11 @@ Run `RUSTC_WRAPPER= scripts/check`; the public-port suite is
 test uses independently implemented models with different recovery representations,
 not actual filesystem or broker I/O. Persistent simulated external state survives
 participant/decision reconstruction. No conformance dependency enters a core crate.
+The `authoring_*` cases additionally register an independent immutable snapshot/page
+model and run all three through one public-only discovery/selection/binding and
+execution/restore driver. Snapshot pages preserve caller-supplied typed changes;
+its immediate sink has no committer, no recoverable writer and process-only,
+nontransactional visibility. This is not a third production transport.
 
 | ID | Implemented surface | Executable evidence |
 |---|---|---|
@@ -41,12 +46,37 @@ participant/decision reconstruction. No conformance dependency enters a core cra
 | CT19 | Bounded public offered profiles, generic selection, explicit prerequisites and sealed configuration policy | `foundation_profiles_are_public_bounded_and_provenance_checked`, `foundation_keyed_profile_byte_boundaries` |
 | CT20 | Exact attempt versus connector-declared durable identity; compatible source/writer restore and historical commit rotation | `foundation_identity_golden_vectors`, `foundation_operational_config_does_not_change_recovery_identity`, paired `foundation_*_compatible_restore`, paired `foundation_*_historical_commit_rotation` |
 | CT21 | Bounded connector-authored safe diagnostics with independent machine classifications and setup context | `foundation_failure_keeps_actionable_context` |
+| CT22 | Independent third connector and public-only generic source/sink binding, execution and opaque recovery | `authoring_public_registry_driver_runs_three_distinct_protocols`, `authoring_public_restore_driver_runs_three_opaque_representations`, `authoring_snapshot_*`, `authoring_review_*`, `authoring_driver_and_third_model_import_only_public_contracts` |
 
 The checkpoint implementation here is bounded DTO/decision/storage-port logic,
 not a production coordinator, bootstrap, physical artifact store or durability
 qualification. FILEMODEL's marker is recoverable nontransactional completion;
 KAFKAMODEL's simulated transaction behavior does not qualify any Kafka client.
 Production file modes and Kafka native prepare/resume prerequisites remain unselected.
+
+## Kafka client feasibility
+
+Recoverable Kafka sink commitment is **unsupported through the inspected public
+APIs and remains unqualified**. The inspected baseline is rust-rdkafka 0.39.0 /
+rdkafka-sys 4.10.0+2.12.1 / bundled librdkafka 2.12.1; librdkafka 2.16.0 was also
+inspected. These APIs expose ordinary transactions, but no supported public
+export/import/resume lifecycle for fresh-process commitment of an authorized
+pending transaction without row replay. Ordinary initialization aborts a previous
+in-progress transaction; it can await completion if commit had already begun,
+which does not close the publication-before-first-commit crash window.
+
+Primary API evidence:
+
+- [Rust producer lifecycle](https://github.com/fede1024/rust-rdkafka/blob/598ac4ba1f714852bdf4e5685fe10cf5a66e947c/src/producer/mod.rs#L313-L442).
+- [Bundled initialization semantics](https://github.com/confluentinc/librdkafka/blob/e1db7eaa517f0a6438bc846a9c49ede73b9ea211/src/rdkafka.h#L10354-L10370).
+- [Newer public C lifecycle](https://github.com/confluentinc/librdkafka/blob/c6c9973cf1b25394c58e0cade13a36f386856f77/src/rdkafka.h#L11340-L11723).
+- [Flink's private Java-client recovery technique](https://github.com/apache/flink-connector-kafka/blob/2960af0eb26dfac3e224f5edf1db6f867888c62f/flink-connector-kafka/src/main/java/org/apache/flink/connector/kafka/sink/internal/FlinkKafkaInternalProducer.java#L249-L339)
+  is not a supported public Rust recovery API.
+
+This is source/API evidence, not an executed broker/process qualification. The
+pinned Rust pair is a research candidate, not an adopted dependency or solution.
+KAFKAMODEL qualifies no native client. Any client extension or native qualification
+work requires owner approval; the required recovery guarantee is not weakened.
 
 ## SQL runtime requirements
 

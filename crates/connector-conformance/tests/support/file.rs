@@ -37,6 +37,12 @@ struct Disk {
 #[derive(Clone)]
 pub struct FileModel(Arc<Mutex<Disk>>);
 impl FileModel {
+    /// Composition supplies transport input; generic drivers never inspect Disk.
+    pub fn with_input(frames: Vec<Vec<u8>>) -> Self {
+        let model = Self::new();
+        model.0.lock().unwrap().frames = frames;
+        model
+    }
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(Disk {
             object: 71,
