@@ -1,7 +1,7 @@
 # Koral agent instructions
 
-Read `ARCHITECTURE.md`, `SQL.md`, `docs/support-matrix.md` and `CONTRIBUTING.md`
-before implementation. They are the current authorities; do not reconstruct
+Read `ARCHITECTURE.md`, `CONTRACTS.md`, `SQL.md`, `docs/support-matrix.md` and
+`CONTRIBUTING.md` before implementation. They are the current authorities; do not reconstruct
 requirements from donor history or archived plans.
 
 - Implement native SQL. Do not replace engine capabilities with opaque
@@ -12,6 +12,9 @@ requirements from donor history or archived plans.
   crates. Dependencies point inward to contracts; only the composition root links
   implementations.
 - Keep application schemas and business rules outside Koral.
+- Satisfy the interface obligations and substitution requirements in `CONTRACTS.md`
+  before accepting an engine boundary. Concrete connector/backend recovery state
+  must not become common engine fields or connector-specific coordinator logic.
 - Preserve exact SQL values, types, ordering, clocks, CDC, resource ownership and
   recovery. Obtain owner approval before changing observable semantics or public
   contracts. Contract-preserving repairs do not require inventing new behavior.

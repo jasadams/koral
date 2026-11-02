@@ -4,6 +4,10 @@ This is the approved target architecture. Implementation status is tracked only
 in [the support matrix](docs/support-matrix.md); this document does not claim
 that the described components already exist.
 
+[Interface contracts](CONTRACTS.md) defines the obligations and required evidence
+at these boundaries. This document owns topology, module placement and allowed
+dependencies; `CONTRACTS.md` owns boundary behavior, not duplicate SQL semantics.
+
 ## Product boundary
 
 Koral is a headless Rust streaming SQL engine, exposed as an engine library and
@@ -76,7 +80,9 @@ validation. No production dependency closure may include test support.
 | Operator family | Group/window/session/join/state-table lifecycle | operator-api, types, plan, checkpoint, state-api, aggregate-api, aggregate-execution, local-query |
 | Native expression/rowset feature | SQL/JSON, regex, arrays or typed rowsets | types, plan |
 | Connector implementation | Selected source/sink and external client details | connector-api and its inward contracts |
+| Reusable format implementation | Encoding/decoding without transport or delivery ownership | connector-api and its inward contracts |
 | State adapter | Physical working state and capture/restore adapter | state-api, checkpoint, types |
+| Checkpoint storage adapter | Physical artifact transfer/publication under the common protocol | checkpoint, types |
 | `koral` | Composition-root library, CLI and job bootstrap | Selected contracts, core libraries and implementations |
 | Conformance support | Reusable tests and reference expectations | Explicit test dependencies; never a production dependency |
 
@@ -247,8 +253,9 @@ RAM must be demonstrated, not inferred from configuration.
 
 ## Current documentation
 
-`ARCHITECTURE.md`, `SQL.md`, the support matrix and `CONTRIBUTING.md` each own
-one current subject. `AGENTS.md` points to them without duplicating the contracts.
+`ARCHITECTURE.md`, `CONTRACTS.md`, `SQL.md`, the support matrix and
+`CONTRIBUTING.md` each own one current subject. `AGENTS.md` points to them without
+duplicating the contracts.
 Update canonical text/tests together and delete superseded text. History belongs
 in Git/PR discussions, not dated plans, audits, amendment chains, archived specs
 or milestone diaries at HEAD. Required licenses/attribution are retained when
