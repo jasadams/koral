@@ -1,5 +1,15 @@
+#[path = "support/authoring.rs"]
+mod authoring;
+#[path = "support/foundation.rs"]
+mod foundation;
+#[path = "support/foundation_identity.rs"]
+mod foundation_identity;
+#[path = "support/public_driver.rs"]
+mod public_driver;
 #[path = "support/review_regressions.rs"]
 mod review_regressions;
+#[path = "support/snapshot.rs"]
+mod snapshot;
 mod support;
 use arrow_array::{
     Array, Decimal128Array, ListArray, RecordBatch, StringArray, StructArray, types::Int64Type,
@@ -979,7 +989,7 @@ fn binding_suite(f: &dyn Fixture) {
     assert!(
         definition
             .bind_source(SourceBindRequest {
-                config: config(),
+                config: default_config(definition.as_ref()),
                 schema: schema(),
                 profile: p.clone(),
                 verified: vec![]
@@ -991,7 +1001,7 @@ fn binding_suite(f: &dyn Fixture) {
     assert!(
         definition
             .bind_source(SourceBindRequest {
-                config: config(),
+                config: default_config(definition.as_ref()),
                 schema: schema(),
                 profile: bad,
                 verified: p.prerequisites.clone()
@@ -1004,7 +1014,7 @@ fn binding_suite(f: &dyn Fixture) {
     assert!(
         definition
             .bind_sink(SinkBindRequest {
-                config: config(),
+                config: default_config(definition.as_ref()),
                 schema: schema(),
                 profile: bad,
                 verified: vec![]
@@ -1013,7 +1023,7 @@ fn binding_suite(f: &dyn Fixture) {
     );
     let bound = definition
         .bind_source(SourceBindRequest {
-            config: config(),
+            config: default_config(definition.as_ref()),
             schema: schema(),
             profile: p.clone(),
             verified: p.prerequisites,
@@ -1034,7 +1044,7 @@ fn binding_suite(f: &dyn Fixture) {
     );
     let mut discovery = definition
         .start_discovery(DiscoveryRequest {
-            config: config(),
+            config: default_config(definition.as_ref()),
             max_bytes: 4096,
             max_fields: 4,
         })

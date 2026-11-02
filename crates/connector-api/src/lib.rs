@@ -32,6 +32,7 @@ pub struct ConfigSchema {
     fields: Vec<ConfigField>,
     max_bytes: usize,
     fingerprint: Fingerprint,
+    operational: Vec<String>,
 }
 /// Immutable validated configuration, with a computed canonical fingerprint.
 /// Debug intentionally redacts configuration contents (which may contain secrets).
@@ -40,6 +41,7 @@ pub struct ValidatedConfig {
     values: BTreeMap<String, ConfigValue>,
     fingerprint: Fingerprint,
     schema: Fingerprint,
+    recovery: Fingerprint,
 }
 impl std::fmt::Debug for ValidatedConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -55,9 +57,12 @@ impl ValidatedConfig {
     pub fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
     }
+    pub fn recovery_fingerprint(&self) -> Fingerprint {
+        self.recovery
+    }
 }
 impl ConfigSchema {
-    pub fn new(fields: Vec<ConfigField>, max_bytes: usize) -> Result<Self, Invalid> {
+    pub fn new(mut fields: Vec<ConfigField>, max_bytes: usize) -> Result<Self, Invalid> {
         let mut names = std::collections::BTreeSet::new();
         if fields
             .iter()
@@ -65,13 +70,39 @@ impl ConfigSchema {
         {
             return Err(Invalid::Identity);
         }
-        let fingerprint =
-            Fingerprint::of(format!("config-schema-v1:{fields:?}:{max_bytes}").as_bytes());
+        drop(names);
+        // Named fields are a set, not declaration-order semantics.
+        fields.sort_by(|a, b| a.name.cmp(&b.name));
+        let fingerprint = config_policy_identity(None, &fields, max_bytes, &[]);
         Ok(Self {
             fields,
             max_bytes,
             fingerprint,
+            operational: vec![],
         })
+    }
+    /// Connector-owned policy. Only the schema retained by the definition may
+    /// declare operational fields; `check` rejects caller-created alternatives.
+    /// All fields are recovery-semantic unless explicitly listed here.
+    pub fn for_connector(
+        owner: ComponentType,
+        fields: Vec<ConfigField>,
+        max_bytes: usize,
+        mut operational: Vec<String>,
+    ) -> Result<Self, Invalid> {
+        let mut schema = Self::new(fields, max_bytes)?;
+        operational.sort();
+        if operational.windows(2).any(|w| w[0] == w[1])
+            || operational
+                .iter()
+                .any(|name| !schema.fields.iter().any(|f| &f.name == name))
+        {
+            return Err(Invalid::Schema);
+        }
+        schema.fingerprint =
+            config_policy_identity(Some(owner), &schema.fields, max_bytes, &operational);
+        schema.operational = operational;
+        Ok(schema)
     }
     pub fn check(&self, config: &ValidatedConfig) -> Result<(), Invalid> {
         if config.schema != self.fingerprint {
@@ -92,7 +123,7 @@ impl ConfigSchema {
                 return Err(Invalid::Schema);
             }
         }
-        let mut size = 32usize;
+        let mut size = b"koral-config-recovery-v2".len() + 32 + 8;
         if size > self.max_bytes {
             return Err(Invalid::Bounds);
         }
@@ -119,34 +150,24 @@ impl ConfigSchema {
                 return Err(Invalid::Bounds);
             }
         }
-        let mut bytes = Vec::with_capacity(size);
-        for (key, value) in &values {
-            bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(key.as_bytes());
-            match value {
-                ConfigValue::Text(s) => {
-                    bytes.push(0);
-                    bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
-                    bytes.extend_from_slice(s.as_bytes());
-                }
-                ConfigValue::Integer(n) => {
-                    bytes.push(1);
-                    bytes.extend_from_slice(&n.to_le_bytes());
-                }
-                ConfigValue::Boolean(v) => {
-                    bytes.push(2);
-                    bytes.push(u8::from(*v));
-                }
-            }
-        }
-        bytes.extend_from_slice(self.fingerprint.bytes());
+        let fingerprint =
+            config_values_identity(b"koral-config-exact-v2", self.fingerprint, &values, &[]);
+        let recovery = config_values_identity(
+            b"koral-config-recovery-v2",
+            self.fingerprint,
+            &values,
+            &self.operational,
+        );
         Ok(ValidatedConfig {
             values,
-            fingerprint: Fingerprint::of(&bytes),
+            fingerprint,
             schema: self.fingerprint,
+            recovery,
         })
     }
 }
+mod identity;
+use identity::{config_policy_identity, config_values_identity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boundedness {
@@ -250,6 +271,8 @@ pub struct SinkProfile {
     pub gate_until_acknowledged: bool,
     pub prerequisites: Vec<Requirement>,
 }
+mod profiles;
+pub use profiles::*;
 impl SinkProfile {
     pub fn validate(&self) -> Result<(), Invalid> {
         if self.visibility == Visibility::AtomicPerPreparation
@@ -306,6 +329,7 @@ pub struct BindingDescriptor<P> {
     schema: Arc<BoundSchema>,
     profile: P,
     fingerprint: Fingerprint,
+    recovery: Fingerprint,
 }
 impl<P> BindingDescriptor<P> {
     pub fn schema(&self) -> &Arc<BoundSchema> {
@@ -317,6 +341,10 @@ impl<P> BindingDescriptor<P> {
     pub fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
     }
+    /// Durable compatibility, distinct from the exact frozen attempt fingerprint.
+    pub fn recovery_fingerprint(&self) -> Fingerprint {
+        self.recovery
+    }
     pub fn identity(&self) -> &BindingIdentity {
         &self.identity
     }
@@ -326,7 +354,7 @@ impl<P> BindingDescriptor<P> {
 }
 pub type SourceBinding = BindingDescriptor<SourceProfile>;
 pub type SinkBinding = BindingDescriptor<SinkProfile>;
-fn descriptor<P: std::fmt::Debug>(
+fn descriptor<P: CapabilityProfile>(
     identity: BindingIdentity,
     config: ValidatedConfig,
     schema: Arc<BoundSchema>,
@@ -336,20 +364,25 @@ fn descriptor<P: std::fmt::Debug>(
         return Err(Invalid::Version);
     }
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"binding-v1");
+    bytes.extend_from_slice(b"koral-binding-recovery-v2");
     bytes.extend_from_slice(&identity.component_type.0.to_le_bytes());
     bytes.extend_from_slice(&identity.version.to_le_bytes());
     bytes.extend_from_slice(&identity.layout.to_le_bytes());
     bytes.extend_from_slice(identity.format.bytes());
-    bytes.extend_from_slice(config.fingerprint().bytes());
+    bytes.extend_from_slice(config.recovery_fingerprint().bytes());
     bytes.extend_from_slice(schema.fingerprint().bytes());
-    bytes.extend_from_slice(format!("{profile:?}").as_bytes());
+    profile.encode_identity(&mut bytes)?;
+    let recovery = Fingerprint::of(&bytes);
+    let mut exact = b"koral-binding-exact-v2".to_vec();
+    exact.extend_from_slice(recovery.bytes());
+    exact.extend_from_slice(config.fingerprint().bytes());
     Ok(BindingDescriptor {
         identity,
         config,
         schema,
         profile,
-        fingerprint: Fingerprint::of(&bytes),
+        fingerprint: Fingerprint::of(&exact),
+        recovery,
     })
 }
 impl SourceBinding {
@@ -361,14 +394,12 @@ impl SourceBinding {
         offered: &[SourceProfile],
         verified: &[Requirement],
     ) -> Result<Self, Invalid> {
-        if !offered.contains(&requested)
+        requested.validate_profile(&schema)?;
+        if !profiles::offered_contains(&requested, offered, &schema)?
             || !requested.prerequisites.iter().all(|r| verified.contains(r))
-            || (requested.replay != Replay::None
-                && (!requested.capture || requested.identities == IdentitySupport::AttemptLocal))
         {
             return Err(Invalid::Unsupported);
         }
-        check_keys(&requested.changes, &schema)?;
         descriptor(identity, config, schema, requested)
     }
 }
@@ -381,13 +412,12 @@ impl SinkBinding {
         offered: &[SinkProfile],
         verified: &[Requirement],
     ) -> Result<Self, Invalid> {
-        requested.validate()?;
-        if !offered.contains(&requested)
+        requested.validate_profile(&schema)?;
+        if !profiles::offered_contains(&requested, offered, &schema)?
             || !requested.prerequisites.iter().all(|r| verified.contains(r))
         {
             return Err(Invalid::Unsupported);
         }
-        check_keys(&requested.changes, &schema)?;
         descriptor(identity, config, schema, requested)
     }
 }
@@ -430,6 +460,7 @@ pub struct SourceInit {
     pub restoration: Option<RestorePermit>,
     pub owner: Owner,
     pub component: ComponentId,
+    /// Exact immutable attempt binding, not `recovery_fingerprint()`.
     pub binding: Fingerprint,
     pub restore: Option<SourceRecovery>,
     pub limits: Limits,
@@ -445,6 +476,8 @@ pub struct WriterInit {
     pub restoration: Option<RestorePermit>,
     pub owner: Owner,
     pub component: ComponentId,
+    /// Exact immutable attempt binding. Captured state/permits use the separate
+    /// connector-declared durable compatibility fingerprint.
     pub binding: Fingerprint,
     pub restore: Option<WriterRecovery>,
     pub pending: Vec<Committable>,
@@ -455,6 +488,8 @@ pub struct WriterInit {
 pub struct CommitterInit {
     pub owner: Owner,
     pub component: ComponentId,
+    /// Exact immutable attempt binding; historical materials retain their durable
+    /// compatibility identity and fresh fenced authorizations.
     pub binding: Fingerprint,
 }
 /// Construction claims one actor per owner/component/role, including across
@@ -481,6 +516,48 @@ pub struct BoundSink {
 pub trait ConnectorDefinition: Send + Sync {
     fn descriptor(&self) -> &DefinitionDescriptor;
     fn config_schema(&self) -> &ConfigSchema;
+    /// Deterministic, bounded complete combinations for this config and schema.
+    /// No acquisition, client construction or external prerequisite assertion.
+    fn source_profiles(
+        &self,
+        config: &ValidatedConfig,
+        schema: &Arc<BoundSchema>,
+    ) -> Result<OfferedProfiles<SourceProfile>, Invalid>;
+    fn sink_profiles(
+        &self,
+        config: &ValidatedConfig,
+        schema: &Arc<BoundSchema>,
+    ) -> Result<OfferedProfiles<SinkProfile>, Invalid>;
+    fn bind_selected_source(
+        &self,
+        config: ValidatedConfig,
+        schema: Arc<BoundSchema>,
+        selection: &OfferedProfile<SourceProfile>,
+        verified: Vec<Requirement>,
+    ) -> Result<BoundSource, Invalid> {
+        self.source_profiles(&config, &schema)?.check(selection)?;
+        self.bind_source(SourceBindRequest {
+            config,
+            schema,
+            profile: selection.profile().clone(),
+            verified,
+        })
+    }
+    fn bind_selected_sink(
+        &self,
+        config: ValidatedConfig,
+        schema: Arc<BoundSchema>,
+        selection: &OfferedProfile<SinkProfile>,
+        verified: Vec<Requirement>,
+    ) -> Result<BoundSink, Invalid> {
+        self.sink_profiles(&config, &schema)?.check(selection)?;
+        self.bind_sink(SinkBindRequest {
+            config,
+            schema,
+            profile: selection.profile().clone(),
+            verified,
+        })
+    }
     fn start_discovery(&self, request: DiscoveryRequest) -> Result<Box<dyn Discovery>, Invalid>;
     /// Deterministic: no external acquisition/client creation or visible writes.
     fn bind_source(&self, request: SourceBindRequest) -> Result<BoundSource, Invalid>;

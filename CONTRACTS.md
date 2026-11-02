@@ -119,6 +119,42 @@ sink visibility and recovery after an ambiguous external commit are separate
 obligations. Runtime may branch on a validated protocol capability, never on a
 connector name. An incompatible job fails rather than silently downgrading delivery.
 
+Definitions describe deterministic, bounded complete offered profiles for the
+validated configuration and relevant schema before acquisition or client creation.
+Generic job requirements select among those combinations using explicit semantics,
+not numeric enum order or independent-flag cross-products. Public selections are
+immutable and identify their definition, exact config, schema and complete profile;
+binding rechecks fresh offerings and explicitly supplied external prerequisites.
+Describing or selecting a profile never asserts those prerequisites are satisfied.
+
+The definition owns its configuration schema and recovery projection. Configuration
+provenance includes the connector identity and projection policy; a caller cannot
+declare additional ignored fields and pass that configuration to the definition.
+All fields affect durable compatibility unless the connector explicitly declares
+them operational. Exact attempt configuration and binding fingerprints remain
+distinct, frozen construction identities. Recovery compatibility includes semantic
+configuration, input identity, schema/metadata, format, layout/version, changes,
+delivery profile and prerequisite semantics. Declared-compatible credential/tuning
+rotation may restore the same captured state and resolve historical committables,
+but must not allow an old exact attempt fingerprint into a new factory. Selected
+non-cloneable permits, live authority/leases, actor claims and fencing still apply.
+The coordinator neither parses configuration keys nor interprets physical positions.
+
+Identity codec **v2** is an explicit preproduction reset of the former Debug-based
+config/schema/profile fingerprints, not a production recovery migration promise.
+No Debug/Display representation is a transitive identity input. Domain-tagged
+policy, exact config, recovery config, exact binding, recovery binding and Arrow
+schema encodings use explicit discriminants, little-endian fixed-width numbers,
+u128 component/field IDs, raw 32-byte digests, u64 counts/UTF-8 byte lengths, and
+distinct optional-presence tags. Config fields, config values, metadata maps and
+prerequisites are named sets encoded in name order; duplicate names reject.
+Schema fields, struct children and composite-key IDs retain meaningful sequence
+order. Every source/sink profile field and prerequisite value participates.
+The supported Arrow vocabulary has exhaustive typed tags/parameters/child fields
+in `crates/types/src/schema_identity.rs`; unsupported physical encodings still
+refuse. Independent byte/digest vectors pin this codec separately from diagnostic
+formatting. New meaning requires a new identity codec version/domain, not reusing v2.
+
 ### Source execution and recovery
 
 The source owns external acquisition, partition/work discovery, record framing,
@@ -172,6 +208,18 @@ Connector modes must state their actual guarantees. File flush/truncate replay
 does not establish transactional external visibility or host-loss durability.
 Kafka guarantees depend on actual broker/client configuration and recoverable
 transaction support, not a successful producer flush.
+
+A Kafka implementation may advertise recoverable commitment only when a pinned
+client/broker combination can preserve and resolve an authorized pending
+transaction from bounded connector-owned material in a new process without row
+replay. Same-process retry and broker protocol availability do not establish that
+capability. Preparation completeness, stale-owner exclusion, transaction lifetime
+and retained terminal evidence require their own qualification. Reusing an old
+producer ID/epoch alone does not exclude another holder of that same session.
+Published pending output cannot be abandoned to accommodate an unsupported client.
+Private client APIs or patches require owner approval, maintenance ownership and
+version-specific fault tests. The current client feasibility limit is recorded in
+[the support matrix](docs/support-matrix.md#kafka-client-feasibility).
 
 ## 5. Record formats and connector transport
 
@@ -351,6 +399,20 @@ correctness or leaking credentials/recovery secrets. Operational handles are
 injected through narrow contexts; they do not justify new global registries,
 service-locator APIs or a crate per helper.
 
+Diagnostic context is separate from machine classification: refusal remains
+no-effect, possible effects still poison the attempt, and cancellation, retryable,
+fatal and commit-resolution outcomes remain explicit. Runtime uses typed class/code
+accessors, never message parsing. A diagnostic identifies component, operation and
+cause with at most 256 bytes of reviewed static connector-authored detail; oversize
+or control-containing detail refuses deterministically. Raw native error objects,
+dynamic client strings and source-error chains do not cross the boundary. Connector
+authors must keep even static detail free of secrets: this is not automatic secret
+recognition. `Invalid` can carry optional context on synchronous binding/discovery/
+factory ports without allocating ordinary low-level validation errors. Asynchronous
+attempt/refusal/resolution ports preserve the same safe context and typed classes.
+Retryable attempt diagnostics describe known no-effect operational failures, not
+permission to resubmit accepted mutation input after uncertain or partial effects.
+
 ## 12. Required proof of the boundaries
 
 The following are implementation acceptance requirements, not existing tests:
@@ -496,6 +558,17 @@ visibility guarantee. KAFKAMODEL models transaction preparation/resolution/fenci
 not an actual client/broker qualification. The driver is test code, not the runtime
 coordinator. Artifact envelopes validate references/bounds, not physical artifact
 storage durability. No SQL execution or application state machine is implemented.
+
+The independent SNAPSHOTMODEL (`support/snapshot.rs`) additionally proves public-only
+connector authoring with immutable token-addressed typed pages and a bounded
+nontransactional `Commitment::None` sink. Its recovery representation is a snapshot
+identity and opaque continuation token, not either existing model's position format.
+`support/public_driver.rs` knows only public contracts; `support/authoring.rs` supplies
+registration, caller configuration/schema/requirements, independent prerequisite
+evidence, transport callbacks and expected values. All three models use identical
+selection/binding/execution and authoritative nonempty-cut restore paths. The third
+sink refuses committer construction and unsupported capture/preparation explicitly.
+This proves interface isolation, not production I/O, snapshot durability or a runtime.
 
 ### Primary-source comparisons
 

@@ -460,7 +460,7 @@ fn omitted(f: &dyn Fixture) {
     let bound = f
         .definition()
         .bind_sink(SinkBindRequest {
-            config: config(),
+            config: default_config(f.definition().as_ref()),
             schema: schema(),
             profile: sink_profile(f.commitment()),
             verified: vec![],
@@ -1182,7 +1182,7 @@ fn artifacts(f: &dyn Fixture) {
     let p = source_profile(f.expected_boundedness());
     let bound = d
         .bind_source(SourceBindRequest {
-            config: config(),
+            config: default_config(f.definition().as_ref()),
             schema: schema(),
             verified: p.prerequisites.clone(),
             profile: p,
@@ -1219,7 +1219,7 @@ fn artifacts(f: &dyn Fixture) {
     f.fence(owner(2));
     let bound = d
         .bind_sink(SinkBindRequest {
-            config: config(),
+            config: default_config(f.definition().as_ref()),
             schema: schema(),
             profile: sink_profile(f.commitment()),
             verified: vec![],
@@ -1812,7 +1812,7 @@ fn stale_restore_release(f: &dyn Fixture) {
     let bound = f
         .definition()
         .bind_sink(SinkBindRequest {
-            config: config(),
+            config: default_config(f.definition().as_ref()),
             schema: schema(),
             profile: sink_profile(f.commitment()),
             verified: vec![],
@@ -1840,7 +1840,7 @@ fn stale_restore_release(f: &dyn Fixture) {
                 owner(2),
                 ComponentId(2),
                 ActorRole::Writer,
-                bound.binding.fingerprint(),
+                bound.binding.recovery_fingerprint(),
                 p1.writer_state.digest()
             )
             .is_err(),
@@ -2206,7 +2206,7 @@ fn malformed_restore_decoder(f: &dyn Fixture) {
     let bound = f
         .definition()
         .bind_source(SourceBindRequest {
-            config: config(),
+            config: default_config(f.definition().as_ref()),
             schema: schema(),
             verified: p.prerequisites.clone(),
             profile: p,
@@ -2256,10 +2256,17 @@ fn live_codec_failure(f: &dyn Fixture) {
         "codec failure did not wake the independently registered notice task"
     );
     assert_eq!(source.status(), Lifecycle::Poisoned);
-    assert!(matches!(
-        source.poll_notice(&mut notice_cx),
-        Poll::Ready(Err(AttemptFailure::Invalid(_)))
-    ));
+    match source.poll_notice(&mut notice_cx) {
+        Poll::Ready(Err(failure)) => {
+            assert!(matches!(failure.class(), FailureClass::Invalid(_)));
+            let diagnostic = failure
+                .diagnostic()
+                .expect("safe codec context survives notice port");
+            assert_eq!(diagnostic.operation(), Operation::Decode);
+            assert_eq!(diagnostic.cause(), FailureCause::InvalidInput);
+        }
+        other => panic!("{other:?}"),
+    }
     f.progress();
     assert!(matches!(
         source.poll_output(&mut output_cx, &mut credit),
@@ -2626,7 +2633,7 @@ fn component_scope(f: &dyn Fixture) {
     let bound = f
         .definition()
         .bind_sink(SinkBindRequest {
-            config: config(),
+            config: default_config(f.definition().as_ref()),
             schema: schema(),
             profile: sink_profile(f.commitment()),
             verified: vec![],

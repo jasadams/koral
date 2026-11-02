@@ -153,10 +153,59 @@ pub fn config_schema() -> ConfigSchema {
     )
     .unwrap()
 }
-pub fn config() -> ValidatedConfig {
-    config_schema()
+pub fn model_config_schema(kind: ComponentType) -> ConfigSchema {
+    ConfigSchema::for_connector(
+        kind,
+        vec![
+            ConfigField {
+                name: "mode".into(),
+                kind: ConfigType::Text,
+                required: true,
+            },
+            ConfigField {
+                name: "input".into(),
+                kind: ConfigType::Text,
+                required: false,
+            },
+            ConfigField {
+                name: "credential".into(),
+                kind: ConfigType::Text,
+                required: false,
+            },
+            ConfigField {
+                name: "tuning".into(),
+                kind: ConfigType::Integer,
+                required: false,
+            },
+        ],
+        1024,
+        vec!["credential".into(), "tuning".into()],
+    )
+    .unwrap()
+}
+pub fn default_config(definition: &dyn ConnectorDefinition) -> ValidatedConfig {
+    definition
+        .config_schema()
         .validate([("mode".into(), ConfigValue::Text("explicit".into()))].into())
         .unwrap()
+}
+pub fn setup_auth(
+    config: &ValidatedConfig,
+    kind: ComponentType,
+    operation: Operation,
+) -> Result<(), Invalid> {
+    if config.get("credential") == Some(&ConfigValue::Text("denied-secret".into())) {
+        return Err(Invalid::Identity.with_diagnostic(
+            Diagnostic::new(
+                kind,
+                operation,
+                FailureCause::Authentication,
+                "authentication rejected; verify connector credentials",
+            )
+            .unwrap(),
+        ));
+    }
+    Ok(())
 }
 pub fn source_profile(boundedness: Boundedness) -> SourceProfile {
     SourceProfile {
@@ -438,6 +487,9 @@ pub trait Fixture {
     fn corrupt_source_capture(&self, state: SourceRecovery) -> SourceRecovery;
     fn inject_bad_input(&self);
     fn definition(&self) -> Arc<dyn ConnectorDefinition>;
+    /// Install independent rotation-continuation input before actor construction:
+    /// accepted 1, retained fragment 2, then 23, retained 4, then 45 and 6.
+    fn rotation_input(&self);
     fn source(&self, current: Owner, restore: Option<SourceRecovery>) -> Box<dyn SourceReader> {
         self.source_with_permit(current, restore, None)
     }

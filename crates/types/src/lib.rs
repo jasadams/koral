@@ -65,7 +65,10 @@ pub enum Invalid {
     Integrity,
     State,
     Unsupported,
+    Diagnosed(Box<Contextual<InvalidCode>>),
 }
+mod diagnostics;
+pub use diagnostics::*;
 impl std::fmt::Display for Invalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self:?}")
@@ -101,7 +104,7 @@ impl BoundSchema {
             return Err(Invalid::Version);
         }
         let mut budget = max_bytes;
-        charge(&mut budget, 32)?;
+        charge(&mut budget, b"koral-arrow-schema-v2".len() + 4 + 8)?;
         measure_metadata(schema.metadata(), &mut budget)?;
         for field in schema.fields() {
             measure_field(field, &mut budget)?;
@@ -118,14 +121,15 @@ impl BoundSchema {
         for field in schema.fields() {
             validate_type(field.data_type())?;
         }
-        // Arrow's structural schema encoding is isolated here and versioned. Metadata
-        // maps are sorted explicitly, not hashed in HashMap iteration order.
+        // Structural codec v2 has explicit type tags; no Arrow/Rust Debug is a
+        // transitive identity input. Metadata maps are sorted by UTF-8 key.
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"koral-arrow-schema-v1");
+        bytes.extend_from_slice(b"koral-arrow-schema-v2");
         bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&(fields.len() as u64).to_le_bytes());
         for (field, id) in schema.fields().iter().zip(&fields) {
             bytes.extend_from_slice(&id.0.to_le_bytes());
-            canonical_field(field, &mut bytes);
+            schema_identity::field(field, &mut bytes)?;
         }
         canonical_metadata(schema.metadata(), &mut bytes);
         if bytes.len() > max_bytes {
@@ -169,7 +173,7 @@ fn measure_metadata(
     Ok(())
 }
 fn measure_field(field: &arrow_schema::Field, budget: &mut usize) -> Result<(), Invalid> {
-    // Conservative preallocation/work bound, including scalar datatype spelling.
+    // Conservative preallocation/work bound, including scalar datatype parameters.
     charge(budget, 256)?;
     charge(budget, field.name().len())?;
     measure_metadata(field.metadata(), budget)?;
@@ -202,41 +206,7 @@ fn text(s: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(&(s.len() as u64).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
 }
-fn canonical_field(field: &arrow_schema::Field, out: &mut Vec<u8>) {
-    text(field.name(), out);
-    out.push(u8::from(field.is_nullable()));
-    // Remove nested metadata from the Debug datatype representation and encode it
-    // recursively in sorted order; Arrow's datatype Debug is pinned by codec v1.
-    match field.data_type() {
-        DataType::Struct(fields) => {
-            text("struct", out);
-            out.extend_from_slice(&(fields.len() as u64).to_le_bytes());
-            for f in fields {
-                canonical_field(f, out);
-            }
-        }
-        DataType::List(f) => {
-            text("list", out);
-            canonical_field(f, out);
-        }
-        DataType::LargeList(f) => {
-            text("large-list", out);
-            canonical_field(f, out);
-        }
-        DataType::FixedSizeList(f, n) => {
-            text("fixed-list", out);
-            out.extend_from_slice(&n.to_le_bytes());
-            canonical_field(f, out);
-        }
-        DataType::Map(f, sorted) => {
-            text("map", out);
-            out.push(u8::from(*sorted));
-            canonical_field(f, out);
-        }
-        other => text(&format!("{other:?}"), out),
-    }
-    canonical_metadata(field.metadata(), out);
-}
+mod schema_identity;
 // SQL boundary vocabulary includes exact primitive/decimal/temporal/string/binary,
 // list/record/map types. Arrow execution-specific dictionary/union/run encoding is
 // rejected rather than silently accepting an unvalidated nested representation.
