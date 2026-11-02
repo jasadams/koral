@@ -1,0 +1,35 @@
+schema = 1
+nonproduction = ["tooling", "conformance"]
+components = ["aggregate", "connector", "operator", "expression", "backend"]
+core = ["types", "plan", "checkpoint", "state-api", "operator-api", "aggregate-api", "connector-api", "sql", "runtime", "aggregate-execution", "local-query"]
+native = ["rdkafka", "rdkafka-sys", "kafka", "rocksdb", "librocksdb-sys", "rocksdb-sys", "sasl2-sys", "sasl-sys"]
+support = []
+
+# Direct edges only. Production closure checks additionally forbid implementation,
+# native client and nonproduction dependencies below core/contracts.
+[roles]
+types = []
+plan = ["types"]
+checkpoint = ["types"]
+state-api = ["types", "checkpoint"]
+operator-api = ["types", "plan", "checkpoint", "state-api"]
+aggregate-api = ["types", "plan", "state-api"]
+connector-api = ["types", "checkpoint", "operator-api"]
+sql = ["types", "plan", "operator-api", "aggregate-api", "connector-api"]
+runtime = ["types", "plan", "checkpoint", "operator-api", "state-api"]
+aggregate-execution = ["types", "plan", "aggregate-api", "state-api"]
+local-query = ["types", "plan"]
+aggregate = ["aggregate-api", "types", "plan", "state-api"]
+operator = ["operator-api", "types", "plan", "checkpoint", "state-api", "aggregate-api", "aggregate-execution", "local-query"]
+expression = ["types", "plan"]
+connector = ["connector-api", "types", "checkpoint", "operator-api", "plan", "state-api"]
+backend = ["state-api", "checkpoint", "types"]
+composition = ["types", "plan", "checkpoint", "state-api", "operator-api", "aggregate-api", "connector-api", "sql", "runtime", "aggregate-execution", "local-query", "aggregate", "operator", "expression", "connector", "backend"]
+conformance = ["types", "plan", "checkpoint", "state-api", "operator-api", "aggregate-api", "connector-api", "sql", "runtime", "aggregate-execution", "local-query", "aggregate", "operator", "expression", "connector", "backend", "composition", "conformance"]
+tooling = ["tooling"]
+
+# Reviewed narrow support edges may be added as exact package pairs:
+# [[support]]
+# from = "koral-aggregate-example"
+# to = "koral-support-example"
+# reason = "Reviewed shared interface; not peer implementation reuse"

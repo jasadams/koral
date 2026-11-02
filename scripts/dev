@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Tooling-only host checks; no RocksDB, Kafka, C/C++ or engine builds.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd "$root"
+if (( $# )); then
+    echo 'usage: scripts/dev' >&2
+    exit 2
+fi
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+export CARGO_TARGET_DIR="$(cd "$common/.." && pwd -P)/target"
+
+# The machine queue owns scheduling when installed. Reentry from that queue
+# already has its reservation, so it must not enqueue itself a second time.
+if command -v rust-build >/dev/null 2>&1 && [[ -z ${RUST_BUILD_QUEUE_HELD:-} ]]; then
+    exec rust-build "$root/scripts/dev"
+fi
+# Also serialize worktrees locally/under CI, including invocations already queued.
+exec 9>"$common/koral-dev.lock"
+flock 9
+
+# Cargo fingerprints use mtimes. Switching between worktrees with the same
+# package/version can otherwise reuse a newer sibling artifact. Touch only this
+# checkout's declared inputs when its canonical path changes; never clean caches.
+identity="$CARGO_TARGET_DIR/.koral-source"
+mkdir -p "$CARGO_TARGET_DIR"
+if [[ ! -f $identity ]] || [[ $(cat "$identity") != "$root" ]]; then
+    find xtask -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -exec touch {} +
+    touch Cargo.toml Cargo.lock architecture.toml
+    printf '%s\n' "$root" > "$identity"
+fi
+
+echo 'Tooling dev checks (host Rust; no native backend compilation)'
+python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+cargo fmt --all -- --check
+cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+tests=$(cargo test --locked --workspace --all-targets -- --list)
+if ! grep -Eq ': test$' <<< "$tests"; then
+    echo 'No tooling tests selected; refusing an empty test success.' >&2
+    exit 1
+fi
+cargo test --locked --workspace --all-targets -- --include-ignored
+cargo xtask architecture

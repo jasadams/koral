@@ -13,6 +13,19 @@ per independently evolving aggregate feature, connector or operator family.
 - [Contributing](CONTRIBUTING.md): development and extension requirements.
 - [Agent instructions](AGENTS.md): working rules.
 
-**Status:** foundation documents only. There is no executable, Cargo workspace,
-implemented architecture checker or runtime test suite yet. Language requirements
-are not claims of implemented support. No UI or management platform is planned.
+**Status:** the Rust tooling workspace, executable architecture guard and tooling
+CI are implemented. The SQL engine and all 30 runtime capabilities in the support
+matrix remain **not implemented**. No UI or management platform is planned.
+
+## Development
+
+Install the pinned Rust 1.96.0 host toolchain with Rustfmt and Clippy, Python 3,
+Git, Bash and `flock` (util-linux). Run the full supported check:
+
+```sh
+scripts/dev
+```
+
+This checks tooling only, not RocksDB/Kafka or an engine executable. See
+[contributing](CONTRIBUTING.md) for queue/cache handling and
+[architecture](ARCHITECTURE.md#executable-policy) for the guard.

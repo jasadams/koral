@@ -1,9 +1,12 @@
 # Current implementation support
 
-The repository contains foundation documents only. **Every runtime capability
-below is not implemented in Koral.** There is no executable, Cargo workspace,
-architecture checker, CI workflow or runnable contract suite yet. The architecture
-and SQL documents define the approved target, not implementation evidence.
+The Rust tooling workspace, architecture guard and push/PR tooling CI are
+implemented. `scripts/dev` runs the supported tooling checks; the integration
+fixtures in `xtask/tests/architecture.rs` exercise Cargo metadata and the CLI,
+and `scripts/tests/test_dev.py` verifies check orchestration.
+**Every one of the 30 runtime capabilities below is not implemented in Koral.**
+There is no SQL engine executable or runtime contract suite. The architecture and
+SQL documents define the approved target, not runtime implementation evidence.
 
 Each requirement must acquire an owning component, concrete test/fixture IDs and
 source-bound validation before its status changes. Parsing alone is insufficient.
@@ -45,7 +48,7 @@ source-bound validation before its status changes. Parsing alone is insufficient
 
 File/Kafka I/O, TUMBLE/HOP/SESSION lifecycle, bounded backend resources,
 RocksDB capture/restore, checkpoint publication/fencing/retention, actual process
-and Kafka recovery, state larger than RAM, and executable architecture enforcement
+and Kafka recovery, and state larger than RAM
 are also **not implemented or validated**. Feature-level checks do not replace
 composed-query or actual-executable qualification. Application-specific acceptance
 remains external and does not define engine business rules.
