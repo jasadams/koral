@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Queued native source checks; supervise the attached OCI client through cleanup."""
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def fail(message, code=2):
+    print(f"native: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def canonical_reservation():
+    common = Path(subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip())
+    target = common.parent / "target"
+    if os.environ.get("CARGO_TARGET_DIR") != str(target):
+        fail("internal invocation requires the canonical repository target")
+    try:
+        expected = (common / "koral-dev.lock").stat()
+        actual = os.fstat(9)
+        if (expected.st_dev, expected.st_ino) != (actual.st_dev, actual.st_ino):
+            fail("internal invocation requires the canonical repository lock descriptor")
+        # An inherited open file description reenters the existing flock; an
+        # independently opened descriptor cannot steal another owner's lock.
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, FileNotFoundError):
+        fail("internal invocation requires ownership of the repository lock")
+    if shutil.which("rust-build") and not os.environ.get("RUST_BUILD_QUEUE_HELD"):
+        fail("internal invocation requires the machine queue reservation")
+    return target
+
+
+def validate_helper(args):
+    if not args:
+        return
+    if len(args) < 2 or args[0] != "cargo" or args[1] not in {
+            "check", "clippy", "test", "build", "run", "fetch"}:
+        fail("usage: scripts/native [cargo <check|clippy|test|build|run|fetch> ...]")
+    for arg in args:
+        # Reject Cargo release short aliases, including combined -qr/-vr. The
+        # maintained profile is not changed by arguments after Cargo's `--` either.
+        if (arg.startswith(("--target-dir", "--config", "--manifest-path", "--profile", "-C"))
+                or arg == "--release" or re.match(r"^-[qv]*r", arg)):
+            fail(f"unsupported cache/manifest/profile override: {arg}")
+
+
+class Supervisor:
+    def __init__(self, engine):
+        self.engine = engine
+        self.name = "koral-native-" + uuid.uuid4().hex
+        self.cancelled = 0
+        self.create_attempted = False
+        self.start_attempted = False
+        signal.signal(signal.SIGINT, self.cancel)
+        signal.signal(signal.SIGTERM, self.cancel)
+
+    def cancel(self, signum, _frame):
+        # Do not unwind past the held queue/lock while the daemon owns work.
+        self.cancelled = 128 + signum
+
+    def command(self, args, attached=False):
+        child = subprocess.Popen([self.engine, *args])
+        while child.poll() is None:
+            if attached and self.cancelled:
+                return self.cancelled, child
+            time.sleep(.02)
+        return child.returncode, child
+
+    def cleanup(self):
+        if not self.create_attempted:
+            return
+        if not self.start_attempted:
+            # A cancelled/failed create is never started. Even a late daemon
+            # create cannot run native code; remove only this unique owned name.
+            subprocess.run([self.engine, "rm", "--force", self.name], check=False)
+            return
+        # Killing the attached Docker/Podman client (including SIGKILL) does not
+        # kill this supervisor. It retains the queue command and fd9 until the
+        # daemon confirms that our container has stopped. No trap claims to catch
+        # SIGKILL of the supervisor itself or an entire process tree.
+        while True:
+            try:
+                subprocess.run([self.engine, "stop", "--time", "10", self.name],
+                               check=False, timeout=30)
+                result = subprocess.run([self.engine, "inspect", self.name],
+                                        capture_output=True, text=True, timeout=30)
+                if result.returncode == 0 and not json.loads(result.stdout)[0]["State"]["Running"]:
+                    subprocess.run([self.engine, "wait", self.name], check=True, timeout=30)
+                    subprocess.run([self.engine, "rm", self.name], check=True, timeout=30)
+                    return
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError,
+                    ValueError, KeyError, IndexError):
+                pass
+            print(f"native: cannot confirm {self.name} stopped; retaining reservation", file=sys.stderr)
+            time.sleep(1)
+
+    def run(self, create):
+        client = None
+        try:
+            if self.cancelled:
+                return self.cancelled
+            self.create_attempted = True
+            status, _ = self.command(["create", "--name", self.name, *create])
+            if status or self.cancelled:
+                return self.cancelled or status
+            self.start_attempted = True
+            status, client = self.command(["start", "--attach", self.name], attached=True)
+            return self.cancelled or (status if status >= 0 else 128 - status)
+        finally:
+            self.cleanup()
+            # Reap the attached process after the daemon's stop/wait, before the
+            # supervisor returns and the outer machine queue releases its slot.
+            if client is not None:
+                client.wait()
+
+
+def main():
+    os.chdir(ROOT)
+    args = sys.argv[1:]
+    if not args or args[0] != "--queued":
+        os.execv(str(ROOT / "scripts/dev"), [str(ROOT / "scripts/dev"), "--native", *args])
+    target = canonical_reservation()
+    args = args[1:]
+    validate_helper(args)
+    if subprocess.check_output(["uname", "-sm"], text=True).strip() != "Linux x86_64":
+        fail("supported platform is Linux x86_64", 1)
+    engine = os.environ.get("KORAL_CONTAINER_ENGINE", "auto")
+    if engine == "auto":
+        engine = "podman" if shutil.which("podman") else "docker"
+    if engine not in {"docker", "podman"}:
+        fail("KORAL_CONTAINER_ENGINE must be podman or docker")
+    if not shutil.which(engine):
+        fail("install Podman or Docker (no host/archive fallback)", 1)
+    supervisor = Supervisor(engine)
+    started = time.monotonic()
+    paths = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z",
+                                     "--", ".", ":!:graphify-out", ":!:target"]).split(b"\0")
+    digest = hashlib.sha256()
+    for path in sorted(set(paths) - {b""}):
+        # Length framing and a state marker distinguish a deleted tracked path
+        # from an existing empty file without ambiguous path/content boundaries.
+        digest.update(len(path).to_bytes(8, "big") + path)
+        try:
+            content = Path(os.fsdecode(path)).read_bytes()
+        except FileNotFoundError:
+            digest.update(b"deleted")
+        else:
+            digest.update(b"present" + len(content).to_bytes(8, "big") + content)
+    commit = subprocess.run(["git", "rev-parse", "--verify", "HEAD"],
+                            capture_output=True, text=True).stdout.strip() or "unborn"
+    queued = int(time.time()) - int(os.environ.get("KORAL_CHECK_STARTED_AT", time.time()))
+    print(f"Native source={ROOT} commit={commit} inputs_sha256={digest.hexdigest()} queue_seconds={queued}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="koral-native-") as temp:
+        if supervisor.cancelled:
+            return supervisor.cancelled
+        receipt = Path(temp) / "image"
+        status, _ = supervisor.command(["build", "--platform", "linux/amd64", "--file",
+                                        "Dockerfile.native", "--iidfile", str(receipt), "."])
+        if status or supervisor.cancelled:
+            return supervisor.cancelled or status
+        image = receipt.read_text().strip()
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+        fail("invalid image ID", 1)
+    print(f"Native source build: image={image} profile=dev/test debug=0 jobs=2 image_seconds={time.monotonic()-started:.2f}", flush=True)
+    cargo_home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))).resolve()
+    for name in ["registry", "git"]:
+        (cargo_home / name).mkdir(parents=True, exist_ok=True)
+    create = ["--init", "--platform", "linux/amd64"]
+    source_mount = f"{ROOT}:{ROOT}"
+    if engine == "podman":
+        # Shared worktrees/caches may have user_home_t on enforcing hosts. Scope
+        # label separation off to this owned build container; never relabel the
+        # shared paths with :z/:Z or change host SELinux policy.
+        create += ["--userns=keep-id", "--security-opt", "label=disable"]
+        source_mount += ":ro"
+    create += ["--user", f"{os.getuid()}:{os.getgid()}", "--volume", source_mount,
+               "--workdir", str(ROOT), "--volume", f"{target}:{target}",
+               "--volume", f"{cargo_home}/registry:/usr/local/cargo/registry",
+               "--volume", f"{cargo_home}/git:/usr/local/cargo/git",
+               "--env", f"CARGO_TARGET_DIR={target}", "--env", "HOME=/tmp",
+               "--env", f"KORAL_NATIVE_IMAGE_ID={image}",
+               image, "bash", str(ROOT / "docker/native-checks"), *args]
+    status = supervisor.run(create)
+    print(f"Native source build completed: total_seconds={time.monotonic()-started:.2f}", flush=True)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

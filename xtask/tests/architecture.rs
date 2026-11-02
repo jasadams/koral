@@ -13,13 +13,19 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let base = if Path::new("/tmp/opencode").is_dir() {
+        let base = if let Some(path) =
+            std::env::var_os("KORAL_AUDIT_TMPDIR").or_else(|| std::env::var_os("CARGO_TARGET_DIR"))
+        {
+            let path = PathBuf::from(path);
+            assert!(path.is_absolute(), "fixture scratch base must be absolute");
+            path
+        } else if Path::new("/tmp/opencode").is_dir() {
             PathBuf::from("/tmp/opencode")
         } else {
             std::env::temp_dir()
         };
         let path = base.join(format!(
-            "koral-architecture-{}-{}",
+            "qa-audit-fixture-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -268,7 +274,7 @@ fn regression_peer_implementation_cannot_hide_behind_a_registry_wrapper() {
 }
 
 #[test]
-fn regression_unresolved_external_optional_closure_fails_closed() {
+fn dormant_external_optional_native_branch_is_outside_resolved_scope() {
     let f = Fixture::new();
     f.package(
         "a",
@@ -282,6 +288,10 @@ fn regression_unresolved_external_optional_closure_fails_closed() {
     );
     f.vendor("helper", "[dependencies]\nrocksdb = \"=0.1.0\"");
     f.vendor("rocksdb", "");
+    f.write(
+        "vendor/helper/src/lib.rs",
+        "compile_error!(\"metadata must not compile this fixture\");\n",
+    );
     let metadata = f.metadata();
     assert!(
         !metadata["packages"]
@@ -292,12 +302,84 @@ fn regression_unresolved_external_optional_closure_fails_closed() {
     );
     let output = f.cli();
     assert!(
-        !output.status.success(),
-        "uninspectable optional helper -> rocksdb incorrectly passed"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("uninspectable production declaration")
+}
+
+#[test]
+fn activating_workspace_feature_reaudits_hidden_native_branch() {
+    let f = Fixture::new();
+    f.package(
+        "a",
+        Some("plan"),
+        &[],
+        "[dependencies]\nwrapper = { version = '=0.1.0', default-features = false }\n",
     );
+    f.vendor("wrapper", "[features]\nhidden = ['dep:helper']\n[dependencies]\nhelper = { version = '=0.1.0', optional = true }\n");
+    f.vendor(
+        "helper",
+        "[dependencies]\nrenamed = { package = 'rocksdb', version = '=0.1.0' }\n",
+    );
+    f.vendor("rocksdb", "");
+    assert_eq!(f.audit(), Ok(()));
+    f.package("a", Some("plan"), &[], "[features]\nnative = ['wrapper/hidden']\n[dependencies]\nwrapper = { version = '=0.1.0', default-features = false }\n");
+    rejected(f.audit(), "native dependency leaks into core");
+}
+
+#[test]
+fn selected_external_target_and_build_native_edges_are_checked() {
+    for header in ["dependencies", "build-dependencies"] {
+        let f = Fixture::new();
+        f.package(
+            "a",
+            Some("plan"),
+            &[],
+            "[dependencies]\nwrapper = '=0.1.0'\n",
+        );
+        f.vendor("wrapper", &format!("[target.'cfg(target_os = \"none\")'.{header}]\nalias = {{ package = 'helper', version = '=0.1.0' }}\n"));
+        f.write("vendor/wrapper/build.rs", "fn main() {}\n");
+        f.vendor("helper", "[dependencies]\nrocksdb = '=0.1.0'\n");
+        f.vendor("rocksdb", "");
+        rejected(f.audit(), "native dependency leaks into core");
+    }
+}
+
+#[test]
+fn unresolved_local_native_declarations_cannot_disappear_with_inactive_edges() {
+    for kind in [Value::Null, json!("build"), json!("dev")] {
+        let f = Fixture::new();
+        let mut value = f.metadata();
+        let a = package_id(&value, "a");
+        let package = value["packages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["id"] == a)
+            .unwrap();
+        package["dependencies"].as_array_mut().unwrap().push(json!({
+            "name": "librocksdb-sys", "rename": "harmless", "kind": kind,
+            "target": "cfg(target_os = \"none\")", "optional": true, "path": null
+        }));
+        rejected(validate(value), "unresolved dependency declaration");
+    }
+}
+
+#[test]
+fn selected_external_edges_still_require_matching_declarations() {
+    let f = Fixture::new();
+    let mut value = f.metadata();
+    let a = package_id(&value, "a");
+    external(&mut value, "wrapper-id", "wrapper");
+    edge(&mut value, &a, "wrapper-id", "alias", None, None);
+    value["packages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["id"] == a)
+        .unwrap()["dependencies"] = json!([]);
+    rejected(validate(value), "missing/ambiguous declaration");
 }
 
 #[test]
@@ -620,6 +702,7 @@ fn metadata_failure_and_cli_usage_are_nonzero() {
 fn malformed_policy_fails_closed() {
     for text in [
         POLICY.replace("schema = 1", "schema = 2"),
+        POLICY.replace("resolved-external-all-local", "all-hypothetical-externals"),
         format!("{POLICY}\n[unknown]\nbypass = true\n"),
         POLICY.replace("plan = [\"types\"]", "plan = [\"typo\"]"),
         POLICY.replace("types = []", "types = [\"aggregate\"]"),
@@ -747,7 +830,7 @@ fn indirect_renamed_native_leaks_include_build_target_and_feature_edges() {
 }
 
 #[test]
-fn inactive_native_declarations_on_external_wrappers_are_checked() {
+fn unselected_external_native_declarations_do_not_enter_production_closure() {
     let f = Fixture::new();
     let mut value = f.metadata();
     let a = package_id(&value, "a");
@@ -763,7 +846,7 @@ fn inactive_native_declarations_on_external_wrappers_are_checked() {
         "name": "librocksdb-sys", "rename": "harmless", "kind": "build",
         "target": "cfg(target_os = \"none\")", "optional": true, "path": null
     }));
-    rejected(validate(value), "native dependency leaks into core");
+    assert_eq!(validate(value), Ok(()));
 }
 
 #[test]

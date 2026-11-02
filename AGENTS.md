@@ -26,7 +26,9 @@ requirements from donor history or archived plans.
   before every commit. Never claim unexecuted checks passed.
 - Do not publish, deploy or alter external data without authorization.
 
-The workspace currently implements tooling only. Use `scripts/dev` for the
-supported serialized checks; `cargo xtask architecture` audits the dependency
-policy. These do not validate SQL execution or native backend availability.
-See `CONTRIBUTING.md` for pinned host tooling and shared cache rules.
+The workspace includes a narrow file/SQL/RocksDB engine slice. Use `scripts/dev`
+for native-free tooling checks and `scripts/dev --native` for the full native
+gate; `cargo xtask architecture` audits the dependency policy. Focused engine
+test passes do not establish a full-gate pass. See `docs/support-matrix.md` for
+current support and validation limits, and `CONTRIBUTING.md` for pinned tooling
+and shared cache rules.

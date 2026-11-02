@@ -11,6 +11,7 @@ type Result<T> = std::result::Result<T, String>;
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     schema: u32,
+    scope: String,
     roles: BTreeMap<String, Vec<String>>,
     nonproduction: Vec<String>,
     components: Vec<String>,
@@ -105,6 +106,9 @@ fn read(path: &Path) -> Result<String> {
 impl Policy {
     pub fn parse(text: &str) -> Result<Self> {
         let policy: Self = toml::from_str(text).map_err(|e| format!("policy: {e}"))?;
+        if policy.scope != "resolved-external-all-local" {
+            return Err("unsupported architecture audit scope".into());
+        }
         if policy.schema != 1 || policy.roles.is_empty() || policy.native.is_empty() {
             return Err("unsupported/empty policy schema".into());
         }
@@ -342,7 +346,6 @@ pub fn validate(policy: &Policy, metadata: &Metadata) -> Result<()> {
     let mut production: BTreeMap<&str, BTreeSet<&str>> =
         packages.keys().map(|id| (*id, BTreeSet::new())).collect();
     let mut native_declarations: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut uninspectable: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut internal_edges = BTreeSet::new();
     for (id, p) in &packages {
         let node = nodes[id];
@@ -396,7 +399,7 @@ pub fn validate(policy: &Policy, metadata: &Metadata) -> Result<()> {
         }
         for d in &p.dependencies {
             let k = kind(&d.kind)?;
-            if k != "dev" && policy.native.contains(&d.name) {
+            if local.contains_key(id) && k != "dev" && policy.native.contains(&d.name) {
                 native_declarations.entry(id).or_default().insert(&d.name);
             }
             // Metadata declarations include inactive target/optional paths even if resolve omits them.
@@ -428,16 +431,13 @@ pub fn validate(policy: &Policy, metadata: &Metadata) -> Result<()> {
                         resolved |= matches(d, edge, packages[edge.pkg.as_str()], dk)?;
                     }
                 }
-                if !resolved {
-                    if local.contains_key(id) {
-                        return Err(format!(
-                            "{}: unresolved dependency declaration {} (optional={})",
-                            p.name, d.name, d.optional
-                        ));
-                    }
-                    if k != "dev" {
-                        uninspectable.entry(id).or_default().push(&d.name);
-                    }
+                // All local declarations remain mandatory. External declarations
+                // absent from Cargo's selected graph are not hypothetical edges.
+                if !resolved && local.contains_key(id) {
+                    return Err(format!(
+                        "{}: unresolved dependency declaration {} (optional={})",
+                        p.name, d.name, d.optional
+                    ));
                 }
             }
         }
@@ -526,14 +526,6 @@ pub fn validate(policy: &Policy, metadata: &Metadata) -> Result<()> {
                     return Err(format!(
                         "native dependency leaks into core {} via {}",
                         packages[start].name, packages[id].name
-                    ));
-                }
-                if let Some(declarations) = uninspectable.get(id) {
-                    return Err(format!(
-                        "uninspectable production declaration: {} reaches {} -> {}; Cargo did not resolve this normal/build dependency (including inactive optional/target declarations)",
-                        packages[start].name,
-                        packages[id].name,
-                        declarations.join(", ")
                     ));
                 }
             }

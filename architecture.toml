@@ -1,4 +1,8 @@
 schema = 1
+scope = "resolved-external-all-local"
+# External closures follow Cargo's actual all-workspace-feature, all-target graph.
+# Every local declaration is checked, including inactive optional/target and dev.
+# Unselected optional features of external packages are outside this policy.
 nonproduction = ["tooling", "conformance"]
 components = ["aggregate", "connector", "operator", "expression", "backend"]
 core = ["types", "plan", "checkpoint", "state-api", "operator-api", "aggregate-api", "connector-api", "sql", "runtime", "aggregate-execution", "local-query"]
