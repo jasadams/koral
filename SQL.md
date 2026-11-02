@@ -1,7 +1,8 @@
 # Koral SQL contract
 
 This is the approved language and semantic target, not an implementation claim.
-Koral currently contains foundation documents only. Actual executable support
+Koral currently implements shared contracts and test-only connector models, not
+SQL execution. Actual executable support
 and acceptance evidence belong in `docs/support-matrix.md`.
 
 ## Language scope

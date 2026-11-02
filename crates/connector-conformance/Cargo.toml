@@ -1,0 +1,17 @@
+[package]
+name = "koral-connector-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dev-dependencies]
+koral-types.workspace = true
+koral-checkpoint.workspace = true
+koral-operator-api.workspace = true
+koral-connector-api.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+
+[lints]
+workspace = true

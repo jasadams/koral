@@ -1,6 +1,8 @@
 # Koral architecture
 
-This is the approved target architecture. Implementation status is tracked only
+This is the approved target architecture. Shared connector contracts have an
+executable workspace; production engine topology below remains a target.
+Implementation status is tracked only
 in [the support matrix](docs/support-matrix.md); this document does not claim
 that the described components already exist.
 
@@ -228,11 +230,12 @@ This is not a new global transaction protocol.
 
 ## Enforcement and completion
 
-The first implementation must add a tested machine-readable dependency policy
-and checker using Cargo metadata. Check classified roles, allowed direct and
+`scripts/architecture-policy.json` and `scripts/architecture.py` enforce the
+populated contract workspace using locked, offline, all-feature Cargo metadata.
+The checker and its negative fixtures check classified roles, allowed direct and
 transitive edges, build/dev/feature/target edges, test-only closures, no external
 donor path dependencies, and no concrete implementation leakage into core.
-Negative fixtures must prove forbidden graphs fail. Exceptions require review
+Negative fixtures prove forbidden graphs fail. Exceptions require review
 and a policy update, not an inline bypass.
 
 Contract/pure-kernel surfaces forbid unsafe code. Native FFI is narrowly owned

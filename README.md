@@ -15,6 +15,21 @@ implementation crate; connectors and operator families have their own boundaries
 - [Contributing](CONTRIBUTING.md): development and extension requirements.
 - [Agent instructions](AGENTS.md): working rules.
 
-**Status:** foundation documents only. There is no executable, Cargo workspace,
-implemented architecture checker or runtime test suite yet. Language requirements
-are not claims of implemented support. No UI or management platform is planned.
+**Status:** shared connector contracts, validated Arrow types and test-only file/log
+models are implemented. There is no engine executable, SQL runtime, production
+file/Kafka connector or RocksDB adapter. Model tests do not qualify production I/O.
+No UI or management platform is planned.
+
+## Check the contracts
+
+Rust 1.96.0 and Python 3.11+ are required. From this checkout:
+
+```sh
+RUSTC_WRAPPER= scripts/check
+RUSTC_WRAPPER= scripts/check test -p koral-connector-conformance --test contracts --locked
+```
+
+The first command checks formatting, compilation, Clippy, the locked dependency
+policy (including negative fixtures), contract tests and Rustdoc tests. The second
+runs just the public-port conformance suite; it does not run an engine or contact
+files/brokers. See [Contributing](CONTRIBUTING.md) for shared-target/queue behavior.

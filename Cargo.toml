@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/types", "crates/checkpoint", "crates/operator-api", "crates/connector-api", "crates/connector-conformance"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+
+[workspace.dependencies]
+koral-types = { path = "crates/types" }
+koral-checkpoint = { path = "crates/checkpoint" }
+koral-operator-api = { path = "crates/operator-api" }
+koral-connector-api = { path = "crates/connector-api" }
+arrow-array = { version = "=55.2.0", default-features = false }
+arrow-schema = { version = "=55.2.0", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

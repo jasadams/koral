@@ -29,6 +29,6 @@ requirements from donor history or archived plans.
   before every commit. Never claim unexecuted checks passed.
 - Do not publish, deploy or alter external data without authorization.
 
-The repository currently contains documents only. Do not invent working Cargo,
-build, CI or test commands. Establish the supported build path and executable
-architecture checks as part of the first implementation increment.
+The repository implements connector contracts and test-only models, not an engine.
+Use `scripts/check` for the maintained Rust-only checks. Do not invent executable,
+native backend, production connector or SQL runtime commands.
