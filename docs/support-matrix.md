@@ -38,6 +38,9 @@ participant/decision reconstruction. No conformance dependency enters a core cra
 | CT16 | Synchronous decision ambiguity, private token validation, safe codec failure and corruption-safe retention | `review18_*`, paired `review19_*` Commit/Abandon unknown/malformed/artifact matrix, paired `review20_*` restore/live failures with distinct wakers, `review21_*` |
 | CT17 | Actor-local source output wakeup on Resume/capture release, independent notices and exhausted-credit suspension | paired `review22_*` distinct-waker tests assert wake before repoll and reject credit-blocked busy loops |
 | CT18 | Idempotent abandonment after lost completion/cold external-store reconstruction, bounded terminal evidence without eviction | paired `review23_*` lost-notification/cold-restart and 32-entry capacity-refusal/retry tests |
+| CT19 | Bounded public offered profiles, generic selection, explicit prerequisites and sealed configuration policy | `foundation_profiles_are_public_bounded_and_provenance_checked`, `foundation_keyed_profile_byte_boundaries` |
+| CT20 | Exact attempt versus connector-declared durable identity; compatible source/writer restore and historical commit rotation | `foundation_identity_golden_vectors`, `foundation_operational_config_does_not_change_recovery_identity`, paired `foundation_*_compatible_restore`, paired `foundation_*_historical_commit_rotation` |
+| CT21 | Bounded connector-authored safe diagnostics with independent machine classifications and setup context | `foundation_failure_keeps_actionable_context` |
 
 The checkpoint implementation here is bounded DTO/decision/storage-port logic,
 not a production coordinator, bootstrap, physical artifact store or durability

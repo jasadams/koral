@@ -52,7 +52,7 @@ impl FileModel {
                 aliases: vec!["bounded".into()],
                 version: 1,
             },
-            config: config_schema(),
+            config: model_config_schema(KIND),
             disk: self.0.clone(),
         }
     }
@@ -60,7 +60,7 @@ impl FileModel {
         let p = source_profile(Boundedness::Bounded);
         self.definition_value()
             .bind_source(SourceBindRequest {
-                config: config(),
+                config: default_config(&self.definition_value()),
                 schema: schema(),
                 verified: p.prerequisites.clone(),
                 profile: p,
@@ -70,7 +70,7 @@ impl FileModel {
     fn bound_sink(&self) -> BoundSink {
         self.definition_value()
             .bind_sink(SinkBindRequest {
-                config: config(),
+                config: default_config(&self.definition_value()),
                 schema: schema(),
                 profile: sink_profile(Commitment::RecoverableMarker),
                 verified: vec![],
@@ -90,8 +90,41 @@ impl ConnectorDefinition for Definition {
     fn config_schema(&self) -> &ConfigSchema {
         &self.config
     }
+    fn source_profiles(
+        &self,
+        config: &ValidatedConfig,
+        bound: &Arc<BoundSchema>,
+    ) -> Result<OfferedProfiles<SourceProfile>, Invalid> {
+        self.config.check(config)?;
+        if bound.fingerprint() != schema().fingerprint() {
+            return Err(Invalid::Unsupported);
+        }
+        OfferedProfiles::new(
+            bind_identity(KIND),
+            config,
+            bound,
+            vec![source_profile(Boundedness::Bounded)],
+        )
+    }
+    fn sink_profiles(
+        &self,
+        config: &ValidatedConfig,
+        bound: &Arc<BoundSchema>,
+    ) -> Result<OfferedProfiles<SinkProfile>, Invalid> {
+        self.config.check(config)?;
+        if bound.fingerprint() != schema().fingerprint() {
+            return Err(Invalid::Unsupported);
+        }
+        OfferedProfiles::new(
+            bind_identity(KIND),
+            config,
+            bound,
+            vec![sink_profile(Commitment::RecoverableMarker)],
+        )
+    }
     fn start_discovery(&self, request: DiscoveryRequest) -> Result<Box<dyn Discovery>, Invalid> {
         self.config.check(&request.config)?;
+        setup_auth(&request.config, KIND, Operation::Discover)?;
         if request.max_fields < 1 || request.max_bytes < 64 {
             return Err(Invalid::Bounds);
         }
@@ -103,50 +136,64 @@ impl ConnectorDefinition for Definition {
         }))
     }
     fn bind_source(&self, request: SourceBindRequest) -> Result<BoundSource, Invalid> {
-        self.config.check(&request.config)?;
-        if request.schema.fingerprint() != schema().fingerprint() {
-            return Err(Invalid::Unsupported);
-        }
+        let offered = self.source_profiles(&request.config, &request.schema)?;
+        let offered: Vec<_> = offered
+            .entries()
+            .iter()
+            .map(|p| p.profile().clone())
+            .collect();
         let binding = SourceBinding::bind(
             bind_identity(KIND),
             request.config,
             request.schema,
             request.profile,
-            &[source_profile(Boundedness::Bounded)],
+            &offered,
             &request.verified,
         )?;
         let factory = Arc::new(Factory {
             disk: self.disk.clone(),
-            binding: binding.fingerprint(),
+            config: binding.config().clone(),
+            exact: binding.fingerprint(),
+            binding: binding.recovery_fingerprint(),
         });
         Ok(BoundSource { binding, factory })
     }
     fn bind_sink(&self, request: SinkBindRequest) -> Result<BoundSink, Invalid> {
-        self.config.check(&request.config)?;
-        if request.schema.fingerprint() != schema().fingerprint() {
-            return Err(Invalid::Unsupported);
-        }
+        let offered = self.sink_profiles(&request.config, &request.schema)?;
+        let offered: Vec<_> = offered
+            .entries()
+            .iter()
+            .map(|p| p.profile().clone())
+            .collect();
         let binding = SinkBinding::bind(
             bind_identity(KIND),
             request.config,
             request.schema,
             request.profile,
-            &[sink_profile(Commitment::RecoverableMarker)],
+            &offered,
             &request.verified,
         )?;
         let factory = Arc::new(Factory {
             disk: self.disk.clone(),
-            binding: binding.fingerprint(),
+            config: binding.config().clone(),
+            exact: binding.fingerprint(),
+            binding: binding.recovery_fingerprint(),
         });
         Ok(BoundSink { binding, factory })
     }
 }
 struct Factory {
     disk: Arc<Mutex<Disk>>,
+    config: ValidatedConfig,
+    exact: Fingerprint,
     binding: Fingerprint,
 }
 impl SourceFactory for Factory {
     fn create(&self, init: SourceInit) -> Result<Box<dyn SourceReader>, Invalid> {
+        if init.binding != self.exact {
+            return Err(Invalid::Identity);
+        }
+        setup_auth(&self.config, KIND, Operation::CreateSource)?;
         if let Some(state) = &init.restore {
             inline(state)?;
         }
@@ -155,7 +202,7 @@ impl SourceFactory for Factory {
                 init.owner,
                 init.component,
                 ActorRole::Source,
-                init.binding,
+                self.binding,
                 state.digest(),
             )?),
             (None, None) => None,
@@ -166,9 +213,6 @@ impl SourceFactory for Factory {
             .unwrap()
             .claims
             .check(init.owner, ActorRole::Source)?;
-        if init.binding != self.binding {
-            return Err(Invalid::Identity);
-        }
         let mut source = Reader {
             disk: self.disk.clone(),
             owner: init.owner,
@@ -420,7 +464,17 @@ impl SourceReader for Reader {
         let rows = match text::decoded(&mut decoder, &disk.frames[self.cursor]) {
             Ok(rows) => rows,
             Err(error) => {
-                self.life.poison_with(AttemptFailure::Invalid(error));
+                self.life.poison_with(AttemptFailure::Invalid(
+                    error.with_diagnostic(
+                        Diagnostic::new(
+                            KIND,
+                            Operation::Decode,
+                            FailureCause::InvalidInput,
+                            "invalid integer record; input position was not advanced",
+                        )
+                        .unwrap(),
+                    ),
+                ));
                 return Poll::Pending;
             }
         };
@@ -457,6 +511,7 @@ impl SourceReader for Reader {
 
 impl SinkFactory for Factory {
     fn create_writer(&self, init: WriterInit) -> Result<Box<dyn SinkWriter>, Invalid> {
+        setup_auth(&self.config, KIND, Operation::CreateWriter)?;
         if init.restore.is_none() && init.restoration.is_some() {
             return Err(Invalid::State);
         }
@@ -477,7 +532,7 @@ impl SinkFactory for Factory {
         if invalid_owner {
             return Err(Invalid::Identity);
         }
-        if init.binding != self.binding {
+        if init.binding != self.exact {
             return Err(Invalid::Identity);
         }
         let life = Life::new();
@@ -508,7 +563,7 @@ impl SinkFactory for Factory {
                 init.owner,
                 init.component,
                 ActorRole::Writer,
-                init.binding,
+                self.binding,
                 state.digest(),
             )?);
             let b = inline(&state)?;
@@ -599,6 +654,7 @@ impl SinkFactory for Factory {
         Ok(Box::new(writer))
     }
     fn create_committer(&self, init: CommitterInit) -> Result<Box<dyn Committer>, Invalid> {
+        setup_auth(&self.config, KIND, Operation::CreateCommitter)?;
         self.disk
             .lock()
             .unwrap()
@@ -620,7 +676,7 @@ impl SinkFactory for Factory {
         if invalid_owner {
             return Err(Invalid::Identity);
         }
-        if init.binding != self.binding {
+        if init.binding != self.exact {
             return Err(Invalid::Identity);
         }
         {
@@ -965,9 +1021,9 @@ impl Participant for Marker {
         self.life.signal.register(cx);
         if let Some((operation, (key, resolution))) = d.resolved.take(self.actor) {
             assert!(self.life.owns(operation));
-            if matches!(resolution, CommitResolution::Fatal) {
+            if resolution.class() == ResolutionClass::Fatal {
                 self.life.poison();
-            } else if matches!(resolution, CommitResolution::InDoubt) {
+            } else if resolution.class() == ResolutionClass::InDoubt {
                 self.life.state = Lifecycle::Prepared;
             }
             self.life.notify(Notice::Resolved {
@@ -1112,6 +1168,13 @@ impl Fixture for FileModel {
     }
     fn definition(&self) -> Arc<dyn ConnectorDefinition> {
         Arc::new(self.definition_value())
+    }
+    fn rotation_input(&self) {
+        let mut disk = self.0.lock().unwrap();
+        disk.frames = [b"1\n".as_slice(), b"2", b"3\n", b"4", b"5\n", b"6\n"]
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
     }
     fn source_with_permit(
         &self,
@@ -1273,7 +1336,10 @@ impl Fixture for FileModel {
                 }
             }
         };
-        if matches!(result, CommitResolution::Fatal | CommitResolution::InDoubt) {
+        if matches!(
+            result.class(),
+            ResolutionClass::Fatal | ResolutionClass::InDoubt
+        ) {
             d.failed_owner = Some(operation_owner);
         }
         d.resolved

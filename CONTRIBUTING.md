@@ -31,6 +31,20 @@ or external-system delivery guarantees.
   concrete-function/connector switches in core or copy SQL behavior per backend.
 - A new aggregate must own actual-expression eligibility and state-layout bounds,
   not only an arithmetic function. A connector must state exact delivery assumptions.
+- Expose bounded complete profiles through the public definition; select with generic
+  requirements and verify external prerequisites independently. Never infer them from
+  the offered profile itself. Recompute offerings when binding a selection.
+- Declare recovery-semantic versus operational configuration in the connector-owned
+  schema (`ConfigSchema::for_connector`); default all fields to semantic. Retain exact
+  attempt identity in factories and durable compatibility identity in recovery state.
+  Credential rotation must not bypass selected permits, current authority or fencing.
+- Use reviewed static diagnostic detail, typed causes and component/operation context.
+  Do not forward raw client error strings, secrets or error chains. Runtime decisions
+  use `class()`/`code()`, not diagnostic text or only undecorated enum variants.
+- Durable identity inputs use the versioned typed binary codecs, never Debug or
+  Display. Preserve named-set versus sequence ordering and full-width u128 IDs;
+  extend independent golden vectors for new admitted types/profile fields. This
+  preproduction v2 reset does not promise recovery of older Debug-derived IDs.
 - Keep application schemas, enrichment policies and external fixtures outside
   Koral. The shared harness accepts caller-supplied input and expected output.
 

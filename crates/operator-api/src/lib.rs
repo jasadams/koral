@@ -20,6 +20,7 @@ pub enum Refusal {
     Unsupported,
     Oversized { required_rows: usize },
     DuplicateOperation,
+    Diagnosed(Box<Contextual<RefusalClass>>),
 }
 #[derive(Debug)]
 pub enum Submit<T> {
@@ -49,7 +50,10 @@ pub enum AttemptFailure {
     StaleFence,
     Cancelled,
     Closed,
+    Diagnosed(Box<Contextual<FailureClass>>),
 }
+mod diagnostics;
+pub use diagnostics::*;
 impl std::fmt::Display for AttemptFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self:?}")
@@ -106,6 +110,7 @@ pub enum CommitResolution {
     Retryable,
     InDoubt,
     Fatal,
+    Diagnosed(Box<Contextual<ResolutionClass>>),
 }
 #[derive(Debug)]
 pub enum Notice {

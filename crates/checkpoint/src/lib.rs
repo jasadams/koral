@@ -105,6 +105,9 @@ pub struct RecoveryIdentity {
     pub implementation: ComponentType,
     pub captured_by: AttemptId,
     pub preparation: Option<PreparationId>,
+    /// Connector-declared durable compatibility identity, not an exact attempt's
+    /// credential/tuning fingerprint. Selected permits, leases and fencing remain
+    /// mandatory; the connector validates its semantic projection.
     pub binding: Fingerprint,
     pub codec: CodecId,
     pub version: u32,
