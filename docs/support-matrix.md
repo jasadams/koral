@@ -4,9 +4,11 @@ The Rust tooling workspace, architecture guard and push/PR tooling CI are
 implemented. `scripts/dev` runs the supported tooling checks; the integration
 fixtures in `xtask/tests/architecture.rs` exercise Cargo metadata and the CLI,
 and `scripts/tests/test_dev.py` verifies check orchestration.
-**Every one of the 30 runtime capabilities below is not implemented in Koral.**
-There is no SQL engine executable or runtime contract suite. The architecture and
-SQL documents define the approved target, not runtime implementation evidence.
+An initial file SQL engine executable and contract/recovery suite are implemented.
+Native source compilation, engine contracts and actual process-fault tests have
+passed. Full repository qualification additionally requires the maintained native
+gate, not just focused engine tests. The architecture and SQL documents
+define the broader approved target, not a claim that all capabilities exist.
 
 Each requirement must acquire an owning component, concrete test/fixture IDs and
 source-bound validation before its status changes. Parsing alone is insufficient.
@@ -25,7 +27,7 @@ source-bound validation before its status changes. Parsing alone is insufficient
 | LQ2 | ARRAY query construction | SQL/local-query | Not implemented |
 | LQ3 | Correlated EXISTS/scalar queries | SQL/local-query | Not implemented |
 | LQ4 | Finite sets, joins, sorting, VALUES and WITH | SQL/local-query | Not implemented |
-| AG1 | Scalar GROUP BY and FILTER | Aggregate features/execution | Not implemented |
+| AG1 | Scalar GROUP BY and FILTER | Aggregate features/execution | Partial: grouped COUNT/SUM over direct columns pass native engine tests; FILTER and remaining aggregates not implemented. |
 | AG2 | Grouped ordered FIRST_VALUE/LAST_VALUE | Selector feature | Not implemented |
 | AG3 | Event-time ordering, ties and coherent selectors | Selector feature/clock binding | Not implemented |
 | TM1 | UTC date and interval expressions | Native time expressions | Not implemented |
@@ -46,9 +48,21 @@ source-bound validation before its status changes. Parsing alone is insufficient
 
 ## Additional engine requirements
 
-File/Kafka I/O, TUMBLE/HOP/SESSION lifecycle, bounded backend resources,
-RocksDB capture/restore, checkpoint publication/fencing/retention, actual process
-and Kafka recovery, and state larger than RAM
-are also **not implemented or validated**. Feature-level checks do not replace
-composed-query or actual-executable qualification. Application-specific acceptance
-remains external and does not define engine business rules.
+The file connector, bounded RocksDB adapter and local checkpoint/ownership runner
+have implementations and tests under `crates/koral/tests/{contracts,recovery}.rs`.
+Native engine validation runs 27 nonignored tests: 14 actual CLI process/recovery
+tests, four public-contract tests, and nine pure kernel/parser/codec/protocol tests.
+The pinned Rust 1.96/Bookworm/Clang source-build path uses RocksDB 0.24.0 with
+librocksdb-sys 0.17.3+10.4.2; no prebuilt donor archive is used. Tests cover actual
+SIGKILL before/after publication and after later uncheckpointed state, fresh restore
+without working WAL, complete independently specified composite/NULL change bytes,
+ownership/descriptor/link validation, poisoned attempts, corruption/fingerprint
+refusal, ambiguous publication failure, overflow and resource refusal. Native
+workspace compilation and Clippy with warnings denied pass. Do not equate engine
+test success with an entirely green repository gate. The supported SQL subset and complete-change
+delivery restrictions are documented in SQL/architecture and README usage.
+
+Kafka I/O/recovery, TUMBLE/HOP/SESSION lifecycle, checkpoint garbage collection and
+state larger than RAM are **not implemented or validated**. Feature-level checks
+do not replace composed-query or actual-executable qualification. Application-specific
+acceptance remains external and does not define engine business rules.

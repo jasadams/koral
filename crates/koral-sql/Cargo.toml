@@ -1,0 +1,12 @@
+[package]
+name = "koral-sql"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+[package.metadata.koral]
+role = "sql"
+[dependencies]
+koral-types = { path = "../koral-types" }
+koral-plan = { path = "../koral-plan" }
+koral-aggregate-api = { path = "../koral-aggregate-api" }
+sqlparser.workspace = true

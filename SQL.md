@@ -28,6 +28,32 @@ Standard `FILTER`, null modifiers, analytic `OVER`, arrays and SQL/JSON retain
 their meanings; composing them with a Koral extension does not redefine them.
 Examples below illustrate contracts, not runnable or qualified Koral programs.
 
+### First executable subset
+
+The file runner accepts caller-declared VARCHAR/BIGINT columns (nullable or
+nonnull) and one SELECT over one named input with a nonempty GROUP BY of direct
+columns, including composite keys. Projections are grouped columns and registered
+aggregate calls; the standard bindings are COUNT(*), COUNT(column) and
+SUM(BIGINT column). COUNT returns nonnull BIGINT; SUM returns nullable BIGINT.
+NULL keys group together; empty strings differ from NULL; strings compare by exact
+UTF-8 bytes. Checked i64 accumulation is performed per accepted record, not per
+batch: overflow refuses the whole record, including every other aggregate.
+
+Unquoted identifiers fold to lowercase; quoted identifiers match exactly.
+Qualified columns must use the input name or its declared table alias. SELECT
+aliases name output columns only, not other expressions or GROUP BY bindings.
+Unsupported AST clauses/modifiers/expressions are rejected before state or output
+files open: in particular global aggregation, FILTER, DISTINCT, OVER, ordering,
+limits, joins, views, arithmetic and UDF expressions are not in this subset.
+Empty grouped input produces no changes, not a synthetic global row.
+
+The immutable bounded NDJSON input has exactly the declared fields. Missing,
+unknown and duplicate fields are errors; explicit JSON null is admitted only for
+nullable columns. BIGINT accepts exact i64 JSON integers, never floats or
+truncation. A valid last record need not end in newline; a truncated record is an
+error. Input immutability is a caller obligation for the entire job lifetime.
+These restrictions do not narrow the language target described below.
+
 ## Scalar values and predicates
 
 Native expressions include `CASE`, Boolean and comparison predicates, `IN`,

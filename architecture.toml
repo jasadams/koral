@@ -1,4 +1,8 @@
 schema = 1
+scope = "resolved-external-all-local"
+# External closures follow Cargo's actual all-workspace-feature, all-target graph.
+# Every local declaration is checked, including inactive optional/target and dev.
+# Unselected optional features of external packages are outside this policy.
 nonproduction = ["tooling", "conformance"]
 components = ["aggregate", "connector", "operator", "expression", "backend"]
 core = ["types", "plan", "checkpoint", "state-api", "operator-api", "aggregate-api", "connector-api", "sql", "runtime", "aggregate-execution", "local-query"]
@@ -19,6 +23,8 @@ sql = ["types", "plan", "operator-api", "aggregate-api", "connector-api"]
 runtime = ["types", "plan", "checkpoint", "operator-api", "state-api"]
 aggregate-execution = ["types", "plan", "aggregate-api", "state-api"]
 local-query = ["types", "plan"]
+# One cohesive aggregate crate may own multiple globally unique component IDs.
+# Standard COUNT/SUM/AVG/MIN/MAX share koral-aggregates; peer edges stay forbidden.
 aggregate = ["aggregate-api", "types", "plan", "state-api"]
 operator = ["operator-api", "types", "plan", "checkpoint", "state-api", "aggregate-api", "aggregate-execution", "local-query"]
 expression = ["types", "plan"]

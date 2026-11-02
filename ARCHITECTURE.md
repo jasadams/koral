@@ -26,10 +26,12 @@ not depend on an application repository or infer meaning from application names.
 
 ## Module model
 
-Use Rust workspace crates statically linked into one program. Each independently
-evolving aggregate feature, connector, operator family or state adapter gets a
-crate. SQL aliases and inseparable semantic pairs need not become separate crates.
-Do not create crates for trivial helpers or empty future capabilities.
+Use Rust workspace crates statically linked into one program, with one crate per
+cohesive responsibility, not per SQL function. Connectors, operator families and
+state adapters own their crates. Separate specialist aggregate crates only when
+independent state, dependencies or evolution justify the boundary. Use internal
+modules and helpers within cohesive implementations; do not create crates for
+trivial helpers or empty future capabilities.
 
 ```text
                     koral library + thin CLI
@@ -71,7 +73,7 @@ validation. No production dependency closure may include test support.
 | `koral-runtime` | Scheduling, row queues, supervision, control and one checkpoint coordinator module | types, plan, checkpoint, operator-api, state-api |
 | `koral-aggregate-execution` | Shared scalar/indexed/bounded-replay aggregation machinery | types, plan, aggregate-api, state-api |
 | `koral-local-query` | Bounded finite execution over explicit event/stored-value bindings | types, plan |
-| Aggregate feature | Its functions, eligibility, kernels and durable member layout | aggregate-api, types, plan, state-api |
+| Aggregate implementation | Its cohesive functions, eligibility, kernels and durable member layout | aggregate-api, types, plan, state-api |
 | Operator family | Group/window/session/join/state-table lifecycle | operator-api, types, plan, checkpoint, state-api, aggregate-api, aggregate-execution, local-query |
 | Native expression/rowset feature | SQL/JSON, regex, arrays or typed rowsets | types, plan |
 | Connector implementation | Selected source/sink and external client details | connector-api and its inward contracts |
@@ -90,10 +92,14 @@ implementation dependencies. Concrete native clients stay in their adapters.
 
 ## Aggregate extensions
 
-Examples include `koral-aggregate-count`, `koral-aggregate-sum`,
-`koral-aggregate-avg`, `koral-aggregate-array` and `koral-aggregate-topk`.
-MIN/MAX or grouped FIRST_VALUE/LAST_VALUE may be inseparable owned families.
-There are no expanding `basic`, `advanced` or `misc` feature dumping grounds.
+`koral-aggregates` owns standard COUNT, SUM, AVG and MIN/MAX in internal modules
+with shared helpers. Do not split these into per-function crates or create empty
+count/sum packages. The shared `koral-aggregate-api` contracts and
+`koral-aggregate-execution` machinery remain separate inward responsibilities.
+Specialist implementations such as collections, selectors or top-k warrant their
+own crates only when independent state, dependencies or evolution justify it;
+a new SQL name alone does not. There are no expanding `basic`, `advanced` or
+`misc` feature dumping grounds, including within `koral-aggregates`.
 
 Each feature owns its SQL/DataFusion definitions, accepted types/modifiers,
 actual-expression eligibility checks, state-layout validation, resource bounds,
@@ -120,7 +126,7 @@ retraction may promote a previously nonwinning member. Native calendar FILTER
 maintenance has explicit SQL/index/watermark ownership within aggregate lifecycle,
 not a standalone general timer/history API.
 
-Normal extension work changes the new crate, registration and tests. A genuinely
+Normal extension work changes the owning crate, registration and tests. A genuinely
 new semantic capability needs a reviewed contract change, not a new central
 function-name switch or backend-specific SQL branch.
 
@@ -211,6 +217,75 @@ and evaluate declared old/new relations consistently. Ordinary differential CDC
 or periodic flushing cannot substitute for coherent accepted-event composition.
 This is not a new global transaction protocol.
 
+### File-runner recovery protocol
+
+The first synchronous runner has one serial operator and one native backend
+resource owner; native calls complete before returning (concurrency one). It uses
+point access, not an in-memory mirror of all groups. Backend cache, shared write
+buffer manager, memtable sizes/count, open files and background jobs are bounded;
+request/key/value and input/output sizes have independent refusal limits. These
+are backend budgets, not a whole-process RSS promise.
+
+The runtime attempt owns its source, sink, state, operator and publication
+resources behind private fields. Execution is single-use; every fatal error
+permanently blocks further execution/checkpoint calls, including ambiguous
+publication. There is no resource-extraction API for reusing dirty state.
+
+Before any output writes, acquire the exclusive fixed `LOCK` file without ever
+replacing it. New bootstrap requires a clean owned job directory. Persist identity
+and each monotonic attempt generation using temp-write, file-sync, rename and
+parent-directory-sync. Metadata uses fresh exclusive temp files: never follow a
+symlink or truncate/reuse an existing temp. Unsafe metadata/pending aliases fail
+closed; ordinary incomplete unpublished temps are never selected. An interrupted
+identity/generation write leaves either the old complete value or the new complete
+value authoritative; unused temp files
+are never selected. Bootstrap persists matching initial identity before creating
+its output and publishes an initial empty frontier before consuming input.
+Interrupted bootstrap may resume only with that matching identity and owned empty
+output; foreign files are never truncated or deleted.
+
+Each attempt restores into a new owned RocksDB working directory from the selected
+published immutable checkpoint, never from abandoned working WAL. Missing or
+corrupt selected artifacts fail closed; unpublished captures/manifests do not
+provide a fallback. Validate job, plan/schema, component/layout, input and delivery
+mode fingerprints. A selected checkpoint from a previous attempt is valid; attempt
+generation fencing is distinct from deterministic logical change identities.
+
+Input/output/job paths must not alias through symlinks, hardlinks or relevant
+parent paths. Input/output descriptors must have exactly one link; this restriction
+does not apply to the backend's intentionally owned checkpoint SST hardlinks.
+Bind the input to an open descriptor and verify object identity,
+metadata and a full digest before checkpoints; these checks detect mutation but
+do not make concurrent input mutation safe. Validate the output object identity,
+length and committed-prefix digest before truncating and syncing it to the
+selected frontier. Validate identity and link count on the actual output descriptor
+before truncation, and retain the newly created bootstrap descriptor through sink
+construction rather than reopening its pathname. Missing, short, replaced or
+corrupt committed output is an error. An externally observed uncheckpointed tail
+may disappear on restart:
+truncate-and-replay is recoverable delivery, not transactional visibility.
+
+A complete change has a versioned typed length-delimited key, explicit old/new
+row presence, projection-ordered typed values and a deterministic trigger/change
+identity derived from durable job identity, input record offset and operator ID,
+never attempt generation. Append-only input produces inserts/replacements, not
+deletes or a final sorted table. Stage the bounded complete encoded output before
+atomic group-state application. Sink failure after state application poisons the
+attempt: do not continue or checkpoint; recover only the selected frontier.
+
+Checkpointing pauses between accepted records and fully drains native work,
+flushes/syncs the sink, captures a real RocksDB checkpoint, syncs every artifact
+file and capture/parent directory (including owned hardlinked SSTs), and writes/syncs its
+manifest before atomic frontier rename and parent-directory-sync. The frontier
+includes source byte offset, accepted sequence, sink length/digest, job/attempt/
+checkpoint IDs, fingerprints and completion. Failure after rename but before
+directory sync is ambiguous: poison and stop, never roll back and continue.
+Startup selects whichever valid frontier survived; retain all possibly referenced
+captures. No garbage collection is required for this slice. EOF publishes durable
+completion; restarting a completed job validates recovery and produces no changes.
+This adapter accepts RocksDB's flat checkpoint directory layout; unexpected nested
+artifact layouts fail closed rather than publishing an incompletely synced capture.
+
 ## Enforcement and completion
 
 The executable policy below enforces classified roles, direct/production
@@ -241,8 +316,8 @@ RAM must be demonstrated, not inferred from configuration.
 direct role edges, core/implementation/nonproduction categories and forbidden
 native package identities. Run `cargo xtask architecture` at the workspace root
 (or pass `--manifest-path /path/to/Cargo.toml`). `scripts/dev` runs it as part of
-the supported check. The only current member is `xtask`, classified as tooling;
-future engine crates are not empty placeholders.
+the supported check. Each tooling or implementation member is classified in its
+manifest; membership is not evidence of runtime execution or native availability.
 
 Every local package must be a workspace member beneath the workspace root and
 declare its role in its own manifest:
@@ -250,7 +325,7 @@ declare its role in its own manifest:
 ```toml
 [package.metadata.koral]
 role = "aggregate"
-components = ["aggregate:count"]
+components = ["aggregate:count", "aggregate:sum", "aggregate:avg", "aggregate:min", "aggregate:max"]
 ```
 
 Role names are the table's names without `koral-` (for example `state-api`,
@@ -258,8 +333,10 @@ Role names are the table's names without `koral-` (for example `state-api`,
 `expression`, `connector`, `backend`, and the root role is `composition`.
 `conformance` and `tooling` are nonproduction. At most one package may own the
 composition role. Each implementation declares
-nonempty globally unique component IDs; other roles declare none. Aggregate
-aliases/inseparable families may share one owning crate with several IDs.
+nonempty globally unique component IDs; other roles declare none. One cohesive
+aggregate crate may own several IDs, including the standard aggregate set above.
+Each ID still has exactly one owner; grouping functions does not permit cross-crate
+peer implementation dependencies.
 The manifest and Cargo's returned classification must agree.
 
 The guard uses locked/offline Cargo metadata, the resolved graph and dependency
@@ -277,14 +354,31 @@ this applies to all other production roles, not just core. Production cannot
 reach conformance or tooling. Production cycles,
 unknown roles, malformed policy/metadata and failed Cargo resolution fail closed.
 
-`--all-features` enables workspace features, not every optional feature of external
-packages. An unresolved external normal/build declaration in any production
-closure is therefore uninspectable and fails closed, including optional and
-inactive-target declarations. Select dependency features that make the full
-declaration closure inspectable or choose a narrower dependency; the guard does
-not recursively fetch registry packages or pretend an absent graph is safe.
-External dev declarations and optional declarations reachable only from tooling
-or conformance do not enter production closure checks.
+`architecture.toml` declares `scope = "resolved-external-all-local"`.
+`--all-features` enables all workspace features, not every optional feature of
+external packages. External production closures follow only Cargo's actual
+selected normal/build edges, across all targets. Unselected external optional
+features are outside this audit; their hypothetical dependency universes are not
+resolved or claimed safe. A workspace feature or dependency configuration change
+requires a new audit: activating a wrapper's hidden native dependency places it
+in the selected graph and must fail for core.
+
+Every local dependency declaration remains checked, including inactive optional,
+target, build and dev declarations. Unresolved local registry declarations fail
+closed; local paths are validated against canonical workspace members even when
+Cargo omits an edge. Local normal/build native declarations cannot evade core
+restrictions through inactivity or aliases. External path escapes remain
+forbidden. Selected external edges must match declarations; unknown, missing or
+ambiguous package/edge metadata is not excused by the selected-graph scope.
+External dev edges do not poison production closures; the local direct-policy
+rules and explicit conformance test exception still apply.
+
+The audit uses only locked/offline real Cargo metadata. It never generates
+supplemental graphs, fetches sources, activates unused external features or
+compiles fixtures/native code. The supported gate explicitly fetches the existing
+workspace lock before auditing. Test fixtures create unique owned
+`qa-audit-fixture-*` children below shared `CARGO_TARGET_DIR` (or explicit
+`KORAL_AUDIT_TMPDIR`) and remove only those children, not shared caches.
 
 Reviewed narrow support exceptions use a `[[support]]` entry with exact package
 `from`, `to` and a nonempty `reason`. The target must be an inward core/contract

@@ -6,8 +6,11 @@ requirements from donor history or archived plans.
 
 - Implement native SQL. Do not replace engine capabilities with opaque
   application state machines, client-side computation or application UDFs.
-- New aggregate features and connectors belong in their own crates. Dependencies
-  point inward to contracts; only the composition root links implementations.
+- Use one crate per cohesive responsibility, not per SQL function. Standard
+  aggregates share `koral-aggregates`; specialist aggregate crates need independent
+  state, dependencies or evolution to justify separation. Connectors own their
+  crates. Dependencies point inward to contracts; only the composition root links
+  implementations.
 - Keep application schemas and business rules outside Koral.
 - Preserve exact SQL values, types, ordering, clocks, CDC, resource ownership and
   recovery. Obtain owner approval before changing observable semantics or public
@@ -23,7 +26,9 @@ requirements from donor history or archived plans.
   before every commit. Never claim unexecuted checks passed.
 - Do not publish, deploy or alter external data without authorization.
 
-The workspace currently implements tooling only. Use `scripts/dev` for the
-supported serialized checks; `cargo xtask architecture` audits the dependency
-policy. These do not validate SQL execution or native backend availability.
-See `CONTRIBUTING.md` for pinned host tooling and shared cache rules.
+The workspace includes a narrow file/SQL/RocksDB engine slice. Use `scripts/dev`
+for native-free tooling checks and `scripts/dev --native` for the full native
+gate; `cargo xtask architecture` audits the dependency policy. Focused engine
+test passes do not establish a full-gate pass. See `docs/support-matrix.md` for
+current support and validation limits, and `CONTRIBUTING.md` for pinned tooling
+and shared cache rules.

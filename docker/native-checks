@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Runs only inside the maintained image, with the host queue reservation retained.
+set -euo pipefail
+# Source compilation only, even if a future base accidentally exports archive hints.
+for name in ${!ROCKSDB_@} ${!LZ4_@} ${!SNAPPY_@} ${!ZSTD_@} ${!BZ2_@} ${!ZLIB_@}; do
+    unset "$name"
+done
+[[ $(rustc --version) == 'rustc 1.96.0 '* ]] || { echo 'native: wrong Rust version' >&2; exit 1; }
+python3 - <<'PY'
+import tomllib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(f"native: {message}")
+
+# Cargo's [env] can reintroduce archive hints after the shell cleared inherited
+# variables. Inspect every configuration Cargo can see in this mounted image.
+configs = {}
+# cc-rs target_envs/getenv_with_target_prefixes checks target spelling, then
+# underscore spelling, then HOST_/TARGET_, then the bare tool name. envflags
+# accumulates those forms instead of selecting only one. Restrict the supported
+# Linux/amd64 target's real C/C++/archive/stdlib inputs, not guessed prefixes.
+cc_variables = {"CC", "CXX", "AR", "RANLIB", "CFLAGS", "CXXFLAGS", "ARFLAGS",
+                "RANLIBFLAGS", "CXXSTDLIB", "CXXSTDLIB_STATIC"}
+cc_overrides = {variant for name in cc_variables for variant in (
+    name, f"{name}_x86_64-unknown-linux-gnu", f"{name}_x86_64_unknown_linux_gnu",
+    f"HOST_{name}", f"TARGET_{name}")}
+directories = [Path.cwd(), *Path.cwd().parents]
+paths = [directory / ".cargo" / name for directory in directories for name in ("config", "config.toml")]
+paths += [Path(os.environ.get("CARGO_HOME", "/usr/local/cargo")) / name for name in ("config", "config.toml")]
+for path in paths:
+    if path.is_file():
+        with path.open("rb") as config:
+            config = tomllib.load(config)
+        configs[str(path)] = config
+        require(not (set(config) & {"build", "target", "profile"}),
+                f"compiler/target/profile override in Cargo configuration: {path}")
+        for name in config.get("env", {}):
+            require(not name.startswith(("ROCKSDB_", "LZ4_", "SNAPPY_", "ZSTD_", "BZ2_", "ZLIB_", "CARGO_PROFILE_"))
+                    and name not in cc_overrides
+                    and name not in {"CPPFLAGS", "LIBCLANG_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_JOBS"},
+                    f"native archive/source override in Cargo configuration: {name}")
+
+with open("Cargo.lock", "rb") as lock:
+    packages = tomllib.load(lock).get("package", [])
+for name, expected in [("rocksdb", "0.24.0"), ("librocksdb-sys", "0.17.3+10.4.2")]:
+    actual = [package["version"] for package in packages if package["name"] == name]
+    if actual != [expected]:
+        raise SystemExit(f"native: expected exactly {name} {expected}, found {actual}")
+metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"]))
+packages = {p["id"]: p for p in metadata["packages"]}
+nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+backends = [p for p in packages.values() if p["id"] in metadata["workspace_members"]
+            and p.get("metadata", {}).get("koral", {}).get("role") == "backend"]
+owners = [(p, d) for p in backends for d in p["dependencies"]
+          if d["name"] == "rocksdb" and d.get("kind") is None]
+require(len(owners) == 1, "expected one workspace backend owning RocksDB")
+backend, dependency = owners[0]
+features = {"bindgen-runtime", "lz4"}
+require(dependency["req"] == "=0.24.0" and dependency["uses_default_features"] is False
+        and set(dependency["features"]) == features, "backend RocksDB requirement/defaults/features mismatch")
+with open(backend["manifest_path"], "rb") as manifest:
+    manifest = tomllib.load(manifest)
+name = dependency.get("rename") or "rocksdb"
+declaration = manifest.get("dependencies", {}).get(name)
+require(isinstance(declaration, dict), "backend must explicitly declare RocksDB configuration")
+if declaration.get("workspace") is True:
+    with open("Cargo.toml", "rb") as workspace:
+        declaration = tomllib.load(workspace).get("workspace", {}).get("dependencies", {}).get(name)
+require(isinstance(declaration, dict) and declaration.get("version") == "=0.24.0"
+        and declaration.get("default-features") is False and set(declaration.get("features", [])) == features,
+        "actual manifest must pin RocksDB with defaults disabled and only bindgen-runtime,lz4")
+reachable = set()
+todo = [backend["id"]]
+while todo:
+    current = todo.pop()
+    if current not in reachable:
+        reachable.add(current)
+        todo.extend(edge["pkg"] for edge in nodes[current]["deps"]
+                    if any(kind.get("kind") != "dev" for kind in edge.get("dep_kinds", [{"kind": None}])))
+for name, version, expected in [
+        ("rocksdb", "0.24.0", features),
+        ("librocksdb-sys", "0.17.3+10.4.2", {"bindgen-runtime", "lz4", "lz4-sys", "static"})]:
+    selected = [p for p in packages.values() if p["id"] in reachable and p["name"] == name]
+    require(len(selected) == 1 and selected[0]["version"] == version, f"{name} pin is not reachable from backend")
+    require(set(nodes[selected[0]["id"]]["features"]) == expected, f"unexpected resolved {name} features")
+require(any(p["name"] == "lz4-sys" and p["id"] in reachable for p in packages.values()),
+        "bundled LZ4 dependency is not reachable")
+
+# Cargo does not fingerprint an image ID or a compiler binary replaced at the
+# same path. Invalidate only these two native packages, never the shared target.
+environment = json.dumps({
+    "image": os.environ["KORAL_NATIVE_IMAGE_ID"],
+    "rust": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+    "clang": subprocess.check_output(["clang", "--version"], text=True).strip(),
+    "mode": "source", "profiles": "dev/test", "debug": "0", "jobs": "2", "cargo_configs": configs,
+    "workspace_profiles": tomllib.loads(Path("Cargo.toml").read_text()).get("profile", {}),
+    "cc": os.environ.get("CC", "clang"), "cxx": os.environ.get("CXX", "clang++"),
+    "libclang": os.environ.get("LIBCLANG_PATH", "/usr/lib/llvm-14/lib"),
+}, sort_keys=True) + "\n"
+identity = Path(os.environ["CARGO_TARGET_DIR"]) / ".koral-native-environment"
+if not identity.exists() or identity.read_text() != environment:
+    subprocess.run(["cargo", "clean", "--locked", "-p", "librocksdb-sys", "-p", "lz4-sys"], check=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=identity.parent, delete=False) as pending:
+        pending.write(environment)
+    Path(pending.name).replace(identity)
+PY
+echo 'Native mode=source RocksDB=0.24.0 librocksdb-sys=0.17.3+10.4.2 features=bindgen-runtime,lz4'
+echo 'Native profile=dev/test debug=0 jobs=2 compiler=clang Bookworm Linux/amd64'
+step() {
+    local started=$SECONDS
+    "$@"
+    echo "Native step=$1 seconds=$((SECONDS-started))"
+}
+if (( $# )); then
+    shift # validated cargo helper
+    command=$1
+    shift
+    exec cargo "$command" --locked "$@"
+fi
+step python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+step cargo fmt --all -- --check
+step cargo check --locked --workspace --all-targets
+step cargo clippy --locked --workspace --all-targets -- -D warnings
+# Architecture/tooling tests never count as native recovery acceptance. Require
+# a nonignored process/crash test in the agreed executable integration target.
+recovery=$(cargo test --locked -p koral --test recovery -- --list)
+ignored=$(cargo test --locked -p koral --test recovery -- --list --ignored)
+RECOVERY_LIST="$recovery" IGNORED_LIST="$ignored" python3 - <<'PY'
+import os
+import re
+
+def names(text):
+    return {line.removesuffix(": test") for line in text.splitlines() if line.endswith(": test")}
+selected = names(os.environ["RECOVERY_LIST"]) - names(os.environ["IGNORED_LIST"])
+if not any(re.search(r"(^|::)(process_|crash_)", name) for name in selected):
+    raise SystemExit("native: no nonignored process/crash recovery acceptance test selected")
+PY
+step cargo test --locked -p koral --test recovery -- --include-ignored
+started=$SECONDS
+tests=$(cargo test --locked --workspace --all-targets -- --list)
+echo "Native step=test-list seconds=$((SECONDS-started))"
+if ! grep -Eq ': test$' <<< "$tests"; then
+    echo 'No native tests selected; refusing an empty test success.' >&2
+    exit 1
+fi
+step cargo test --locked --workspace --all-targets -- --include-ignored
+step cargo fetch --locked
+step cargo xtask architecture
