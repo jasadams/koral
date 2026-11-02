@@ -26,10 +26,12 @@ not depend on an application repository or infer meaning from application names.
 
 ## Module model
 
-Use Rust workspace crates statically linked into one program. Each independently
-evolving aggregate feature, connector, operator family or state adapter gets a
-crate. SQL aliases and inseparable semantic pairs need not become separate crates.
-Do not create crates for trivial helpers or empty future capabilities.
+Use Rust workspace crates statically linked into one program, with one crate per
+cohesive responsibility, not per SQL function. Connectors, operator families and
+state adapters own their crates. Separate specialist aggregate crates only when
+independent state, dependencies or evolution justify the boundary. Use internal
+modules and helpers within cohesive implementations; do not create crates for
+trivial helpers or empty future capabilities.
 
 ```text
                     koral library + thin CLI
@@ -71,7 +73,7 @@ validation. No production dependency closure may include test support.
 | `koral-runtime` | Scheduling, row queues, supervision, control and one checkpoint coordinator module | types, plan, checkpoint, operator-api, state-api |
 | `koral-aggregate-execution` | Shared scalar/indexed/bounded-replay aggregation machinery | types, plan, aggregate-api, state-api |
 | `koral-local-query` | Bounded finite execution over explicit event/stored-value bindings | types, plan |
-| Aggregate feature | Its functions, eligibility, kernels and durable member layout | aggregate-api, types, plan, state-api |
+| Aggregate implementation | Its cohesive functions, eligibility, kernels and durable member layout | aggregate-api, types, plan, state-api |
 | Operator family | Group/window/session/join/state-table lifecycle | operator-api, types, plan, checkpoint, state-api, aggregate-api, aggregate-execution, local-query |
 | Native expression/rowset feature | SQL/JSON, regex, arrays or typed rowsets | types, plan |
 | Connector implementation | Selected source/sink and external client details | connector-api and its inward contracts |
@@ -90,10 +92,14 @@ implementation dependencies. Concrete native clients stay in their adapters.
 
 ## Aggregate extensions
 
-Examples include `koral-aggregate-count`, `koral-aggregate-sum`,
-`koral-aggregate-avg`, `koral-aggregate-array` and `koral-aggregate-topk`.
-MIN/MAX or grouped FIRST_VALUE/LAST_VALUE may be inseparable owned families.
-There are no expanding `basic`, `advanced` or `misc` feature dumping grounds.
+`koral-aggregates` owns standard COUNT, SUM, AVG and MIN/MAX in internal modules
+with shared helpers. Do not split these into per-function crates or create empty
+count/sum packages. The shared `koral-aggregate-api` contracts and
+`koral-aggregate-execution` machinery remain separate inward responsibilities.
+Specialist implementations such as collections, selectors or top-k warrant their
+own crates only when independent state, dependencies or evolution justify it;
+a new SQL name alone does not. There are no expanding `basic`, `advanced` or
+`misc` feature dumping grounds, including within `koral-aggregates`.
 
 Each feature owns its SQL/DataFusion definitions, accepted types/modifiers,
 actual-expression eligibility checks, state-layout validation, resource bounds,
@@ -120,7 +126,7 @@ retraction may promote a previously nonwinning member. Native calendar FILTER
 maintenance has explicit SQL/index/watermark ownership within aggregate lifecycle,
 not a standalone general timer/history API.
 
-Normal extension work changes the new crate, registration and tests. A genuinely
+Normal extension work changes the owning crate, registration and tests. A genuinely
 new semantic capability needs a reviewed contract change, not a new central
 function-name switch or backend-specific SQL branch.
 
@@ -250,7 +256,7 @@ declare its role in its own manifest:
 ```toml
 [package.metadata.koral]
 role = "aggregate"
-components = ["aggregate:count"]
+components = ["aggregate:count", "aggregate:sum", "aggregate:avg", "aggregate:min", "aggregate:max"]
 ```
 
 Role names are the table's names without `koral-` (for example `state-api`,
@@ -258,8 +264,10 @@ Role names are the table's names without `koral-` (for example `state-api`,
 `expression`, `connector`, `backend`, and the root role is `composition`.
 `conformance` and `tooling` are nonproduction. At most one package may own the
 composition role. Each implementation declares
-nonempty globally unique component IDs; other roles declare none. Aggregate
-aliases/inseparable families may share one owning crate with several IDs.
+nonempty globally unique component IDs; other roles declare none. One cohesive
+aggregate crate may own several IDs, including the standard aggregate set above.
+Each ID still has exactly one owner; grouping functions does not permit cross-crate
+peer implementation dependencies.
 The manifest and Cargo's returned classification must agree.
 
 The guard uses locked/offline Cargo metadata, the resolved graph and dependency

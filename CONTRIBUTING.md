@@ -15,13 +15,17 @@ recovery through the actual executable.
 
 ## Extending the engine
 
-- Add each independently evolving aggregate feature or connector in its own
-  crate, with a classified role and allowed inward dependencies.
+- Use one crate per cohesive responsibility with a classified role and allowed
+  inward dependencies, not one crate per SQL function. Standard COUNT, SUM, AVG
+  and MIN/MAX belong in `koral-aggregates` internal modules with shared helpers.
+  Separate specialist aggregate crates only when independent state, dependencies
+  or evolution justify it. Connectors own their crates; do not add empty packages
+  or `basic`/`advanced` dumping grounds.
 - Supply its definition, capabilities, state/protocol identity where relevant,
   construction-time registration and conformance cases.
 - Reuse generic operators, state interfaces and checkpoint machinery. Do not add
   concrete-function/connector switches in core or copy SQL behavior per backend.
-- A new aggregate must own actual-expression eligibility and state-layout bounds,
+- Each aggregate must own actual-expression eligibility and state-layout bounds,
   not only an arithmetic function. A connector must state exact delivery assumptions.
 - Keep application schemas, enrichment policies and external fixtures outside
   Koral. The shared harness accepts caller-supplied input and expected output.

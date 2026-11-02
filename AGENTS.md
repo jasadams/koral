@@ -6,8 +6,11 @@ requirements from donor history or archived plans.
 
 - Implement native SQL. Do not replace engine capabilities with opaque
   application state machines, client-side computation or application UDFs.
-- New aggregate features and connectors belong in their own crates. Dependencies
-  point inward to contracts; only the composition root links implementations.
+- Use one crate per cohesive responsibility, not per SQL function. Standard
+  aggregates share `koral-aggregates`; specialist aggregate crates need independent
+  state, dependencies or evolution to justify separation. Connectors own their
+  crates. Dependencies point inward to contracts; only the composition root links
+  implementations.
 - Keep application schemas and business rules outside Koral.
 - Preserve exact SQL values, types, ordering, clocks, CDC, resource ownership and
   recovery. Obtain owner approval before changing observable semantics or public

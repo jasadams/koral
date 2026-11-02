@@ -100,6 +100,50 @@ impl Fixture {
             r#"{"files":{},"package":null}"#,
         );
     }
+
+    fn standard_aggregates() -> Self {
+        let f = Self::new();
+        f.write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"aggregate-api\", \"aggregate-execution\", \"koral-aggregates\", \"independent-aggregate\"]\nresolver = \"3\"\n");
+        f.package("a", Some("composition"), &[], "[dependencies]\nstandard = { package = \"koral-aggregates\", path = \"../koral-aggregates\" }\nindependent-aggregate = { path = \"../independent-aggregate\" }\naggregate-execution = { path = \"../aggregate-execution\" }");
+        f.package(
+            "aggregate-api",
+            Some("aggregate-api"),
+            &[],
+            "[dependencies]\nb = { path = \"../b\" }",
+        );
+        f.package(
+            "aggregate-execution",
+            Some("aggregate-execution"),
+            &[],
+            "[dependencies]\naggregate-api = { path = \"../aggregate-api\" }",
+        );
+        f.package(
+            "koral-aggregates",
+            Some("aggregate"),
+            &[
+                "aggregate:count",
+                "aggregate:sum",
+                "aggregate:avg",
+                "aggregate:min",
+                "aggregate:max",
+            ],
+            "[dependencies]\naggregate-api = { path = \"../aggregate-api\" }",
+        );
+        f.write(
+            "koral-aggregates/src/lib.rs",
+            "#![forbid(unsafe_code)]\nmod count;\nmod sum;\nmod avg;\nmod min_max;\nmod helpers;\n",
+        );
+        for module in ["count", "sum", "avg", "min_max", "helpers"] {
+            f.write(&format!("koral-aggregates/src/{module}.rs"), "");
+        }
+        f.package(
+            "independent-aggregate",
+            Some("aggregate"),
+            &["aggregate:independent"],
+            "[dependencies]\naggregate-api = { path = \"../aggregate-api\" }",
+        );
+        f
+    }
 }
 
 impl Drop for Fixture {
@@ -117,6 +161,34 @@ fn validate(value: Value) -> Result<(), String> {
 fn rejected(result: Result<(), String>, text: &str) {
     let error = result.expect_err("forbidden architecture unexpectedly passed");
     assert!(error.contains(text), "expected {text:?} in {error:?}");
+}
+
+#[test]
+fn cohesive_standard_aggregates_and_independent_extension_compose() {
+    let f = Fixture::standard_aggregates();
+    assert_eq!(f.audit(), Ok(()));
+    assert!(f.cli().status.success());
+}
+
+#[test]
+fn standard_aggregate_component_ids_still_have_one_owner() {
+    for component in ["count", "sum", "avg", "min", "max"] {
+        let f = Fixture::standard_aggregates();
+        f.package(
+            "independent-aggregate",
+            Some("aggregate"),
+            &[&format!("aggregate:{component}")],
+            "[dependencies]\naggregate-api = { path = \"../aggregate-api\" }",
+        );
+        rejected(f.audit(), "duplicate component ownership");
+    }
+}
+
+#[test]
+fn cohesive_aggregate_does_not_allow_cross_crate_peer_reuse() {
+    let f = Fixture::standard_aggregates();
+    f.package("independent-aggregate", Some("aggregate"), &["aggregate:independent"], "[dependencies]\nstandard = { package = \"koral-aggregates\", path = \"../koral-aggregates\" }");
+    rejected(f.audit(), "forbidden normal edge");
 }
 
 #[test]

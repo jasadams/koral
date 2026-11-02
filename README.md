@@ -3,7 +3,8 @@
 A headless Rust streaming SQL engine with RocksDB state and file/Kafka I/O.
 
 Koral is being built as a modular engine library and thin CLI, with one crate
-per independently evolving aggregate feature, connector or operator family.
+per cohesive responsibility, not per SQL function. Standard aggregates share an
+implementation crate; connectors and operator families have their own boundaries.
 
 ## Project contracts
 

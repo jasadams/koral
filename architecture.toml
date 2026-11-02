@@ -19,6 +19,8 @@ sql = ["types", "plan", "operator-api", "aggregate-api", "connector-api"]
 runtime = ["types", "plan", "checkpoint", "operator-api", "state-api"]
 aggregate-execution = ["types", "plan", "aggregate-api", "state-api"]
 local-query = ["types", "plan"]
+# One cohesive aggregate crate may own multiple globally unique component IDs.
+# Standard COUNT/SUM/AVG/MIN/MAX share koral-aggregates; peer edges stay forbidden.
 aggregate = ["aggregate-api", "types", "plan", "state-api"]
 operator = ["operator-api", "types", "plan", "checkpoint", "state-api", "aggregate-api", "aggregate-execution", "local-query"]
 expression = ["types", "plan"]
