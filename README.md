@@ -15,8 +15,9 @@ implementation crate; connectors and operator families have their own boundaries
 - [Contributing](CONTRIBUTING.md): development and extension requirements.
 - [Agent instructions](AGENTS.md): working rules.
 
-**Status:** shared connector contracts, validated Arrow types and test-only file/log
-models are implemented. There is no engine executable, SQL runtime, production
+**Status:** shared connector contracts, validated Arrow types, test-only file/log
+models and the first [Flink connector-base handover slice](crates/connector-base/README.md)
+are implemented. There is no engine executable, SQL runtime, production
 file/Kafka connector or RocksDB adapter. Model tests do not qualify production I/O.
 No UI or management platform is planned.
 

@@ -29,6 +29,12 @@ or external-system delivery guarantees.
   filesystem identities or broker transactions in generic engine contracts.
 - Reuse generic operators, state interfaces and checkpoint machinery. Do not add
   concrete-function/connector switches in core or copy SQL behavior per backend.
+- For connection infrastructure, port the Flink components pinned in
+  `ARCHITECTURE.md`, including required collaborators and relevant upstream tests.
+  Record component/test mappings and justified Rust/Koral deviations beside the
+  implementation. Preserve source provenance and applicable license notices.
+  Keep core-engine adaptation narrow; do not import Flink's surrounding engine or
+  recreate a separate scheduler and lifecycle protocol for every connector.
 - A new aggregate must own actual-expression eligibility and state-layout bounds,
   not only an arithmetic function. A connector must state exact delivery assumptions.
 - Expose bounded complete profiles through the public definition; select with generic

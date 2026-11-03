@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tomllib
 
-ROLES = {'types', 'checkpoint', 'operator-api', 'connector-api', 'conformance'}
+ROLES = {'types', 'checkpoint', 'operator-api', 'connector-api', 'connector-base', 'conformance'}
 FORBIDDEN = ('rocksdb', 'rdkafka', 'kafka', 'librocksdb', 'gtk', 'webkit')
 
 
@@ -106,4 +106,4 @@ if __name__ == '__main__':
     except (ValueError, subprocess.CalledProcessError) as error:
         print(f'architecture: FAIL: {error}', file=sys.stderr)
         sys.exit(1)
-    print('architecture: five classified packages; declarations and resolved closures PASS')
+    print('architecture: classified packages; declarations and resolved closures PASS')

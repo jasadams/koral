@@ -54,6 +54,19 @@ class ArchitectureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'role'):
             ARCH.check(root, policy)
 
+    def test_connector_base_is_classified_and_cannot_import_test_support(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='connector-base')
+        ARCH.check(root, policy)
+        policy['koral-types']['role'] = 'conformance'
+        with self.assertRaisesRegex(ValueError, 'test support'):
+            ARCH.check(root, policy)
+
+    def test_public_contracts_cannot_import_connector_base(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', policy_edge=False)
+        policy['koral-types']['role'] = 'connector-base'
+        with self.assertRaisesRegex(ValueError, 'direct edge'):
+            ARCH.check(root, policy)
+
     def test_core_cannot_import_test_support(self):
         root, policy = self.fixture('[dev-dependencies]\nkoral-types={path="../types"}\n')
         policy['koral-types']['role'] = 'conformance'

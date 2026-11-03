@@ -1,7 +1,8 @@
 # Current implementation support
 
-The repository contains executable shared connector contracts and test-only
-conformance models. **Every runtime capability below is not implemented in Koral.**
+The repository contains executable shared connector contracts, test-only
+conformance models and a bounded connector-base handover implementation.
+**Every SQL/runtime capability below is not implemented in Koral.**
 There is a Cargo workspace, architecture checker, CI workflow and runnable contract
 suite, but no engine executable or production connector/backend. The architecture
 and SQL documents, together with `CONTRACTS.md`, define the approved production
@@ -53,6 +54,23 @@ not a production coordinator, bootstrap, physical artifact store or durability
 qualification. FILEMODEL's marker is recoverable nontransactional completion;
 KAFKAMODEL's simulated transaction behavior does not qualify any Kafka client.
 Production file modes and Kafka native prepare/resume prerequisites remain unselected.
+
+## Implemented connector infrastructure
+
+The focused Flink port has begun in `koral-connector-base`. This is reusable
+implementation support, not a source/sink runtime, task supervisor or native
+connector. The [crate mapping](../crates/connector-base/README.md) identifies the
+pinned upstream code, translated tests and Rust-specific adaptations.
+
+| ID | Implemented slice | Executable evidence |
+|---|---|---|
+| CI1 | Bounded reader/fetcher handover, persistent availability snapshots, targeted sticky producer wakeup and bounded producer lifetime | `crates/connector-base/tests/handover.rs`: `flink_37663_woken_putter_does_not_strand_another_putter`, `release_refused_while_parked_and_after_signal_before_resume`, `producer_churn_is_bounded_and_drop_releases_registration`, `concurrent_producers_and_consumers_deliver_every_value_once`; callback-reentry unit test in `src/handover_tests.rs` |
+
+Run `RUSTC_WRAPPER= scripts/check test -p koral-connector-base --locked` for this
+slice. Fetcher management, reader/coordinator execution, row-credit adaptation,
+runtime-owned supervision, sink drivers and checkpoint/bootstrap integration are
+not implemented. Queue capacity bounds elements and live producers, not batch bytes
+or whole-process RSS, and queue emptiness does not signal bounded End.
 
 ## Kafka client feasibility
 

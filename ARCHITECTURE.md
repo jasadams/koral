@@ -76,12 +76,13 @@ validation. No production dependency closure may include test support.
 | `koral-connector-api` | Configuration/schema binding, capabilities, factories | types, checkpoint, operator-api |
 | `koral-sql` | SQL parsing, name/type/correlation binding, lowering and capability validation | types, plan, operator-api, aggregate-api, connector-api |
 | `koral-runtime` | Scheduling, row queues, supervision, control and one checkpoint coordinator module | types, plan, checkpoint, operator-api, state-api |
+| `koral-connector-base` | Ported shared reader/fetcher handover and connector execution machinery | connector-api and its inward contracts; never runtime or concrete connectors |
 | `koral-aggregate-execution` | Shared scalar/indexed/bounded-replay aggregation machinery | types, plan, aggregate-api, state-api |
 | `koral-local-query` | Bounded finite execution over explicit event/stored-value bindings | types, plan |
 | Standard aggregates or justified specialist aggregate crate | Its functions, eligibility, kernels and durable member layout | aggregate-api, types, plan, state-api |
 | Operator family | Group/window/session/join/state-table lifecycle | operator-api, types, plan, checkpoint, state-api, aggregate-api, aggregate-execution, local-query |
 | Native expression/rowset feature | SQL/JSON, regex, arrays or typed rowsets | types, plan |
-| Connector implementation | Selected source/sink and external client details | connector-api and its inward contracts |
+| Connector implementation | Selected source/sink and external client details | connector-base, connector-api and its inward contracts |
 | Reusable format implementation | Encoding/decoding without transport or delivery ownership | connector-api and its inward contracts |
 | State adapter | Physical working state and capture/restore adapter | state-api, checkpoint, types |
 | Checkpoint storage adapter | Physical artifact transfer/publication under the common protocol | checkpoint, types |
@@ -159,7 +160,32 @@ stays external. Such functions cannot replace native stateful SQL capabilities.
 
 ## Connectors and delivery
 
-Initial implementation crates are `koral-connector-file` and
+The connection infrastructure is a focused Rust port of Apache Flink's source/sink
+execution infrastructure, pinned at `c48b1f1746dfd8d38858fd35468f5ab90797513d`.
+Use the upstream implementations, required collaborators and lifecycle tests as
+the reference. Preserve responsibilities, ownership and ordering in idiomatic
+Rust; document concrete integration-driven deviations and retain attribution.
+
+Runtime owns the source/coordinator, sink-writer and committer operator drivers.
+Connector-base owns reusable reader/fetcher handover, availability, native-task
+integration and participant mechanics. Concrete connectors own discovery logic,
+external operations, formats and private recovery state. Runtime-owned execution
+services are supplied through narrow construction-time contexts; connector-base
+must not import the concrete runtime. Do not replicate these mechanisms inside
+each connector or extract a connector's bespoke runtime as the reference design.
+
+Koral's core engine remains independent: its values, SQL, graph execution, clocks,
+row-credit model and checkpoint authority govern integration. Do not port Flink's
+planner, general operators, state backends, job-wide checkpoint implementation,
+distributed scheduler, RPC/deployment machinery, rescaling or legacy compatibility.
+Flink checkpoint-completion callbacks map to Koral's durable authorization and
+release protocol; they cannot grant commitment or select a second recovery frontier.
+Shared-interface changes still require explicit owner approval and conformance.
+For the approved source-coordination port, backward compatibility with existing
+factory signatures is not a requirement. Replace inadequate construction shapes
+directly and update contract tests; do not retain a parallel legacy adapter API.
+
+Initial concrete implementation crates are `koral-connector-file` and
 `koral-connector-kafka`. Each supplies definition/schema/config binding and
 factories producing the common source/sink interfaces.
 

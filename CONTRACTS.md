@@ -572,8 +572,13 @@ This proves interface isolation, not production I/O, snapshot durability or a ru
 
 ### Primary-source comparisons
 
-These are primary-source comparisons, not dependencies, adopted APIs or proof of
-Koral delivery guarantees. Koral's SQL and architecture remain authoritative.
+The Flink source/sink infrastructure is now the reference for a focused Rust port
+as specified in `ARCHITECTURE.md`, not a Java dependency or a port of its core
+engine. Preserve upstream responsibilities and test scenarios while adapting at
+Koral's typed-value, resource and checkpoint-authority boundaries. The links below
+also record earlier primary-source comparisons; neither source inspection nor
+ported unit tests prove Koral's external delivery guarantees. Koral's SQL and
+architecture remain authoritative.
 
 - **Flink 2.1.0 Source API:** [Source](https://github.com/apache/flink/blob/release-2.1.0/flink-core/src/main/java/org/apache/flink/api/connector/source/Source.java)
   separates reader/enumerator construction, boundedness and versioned state
