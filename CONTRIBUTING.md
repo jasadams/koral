@@ -36,6 +36,8 @@ or external-system delivery guarantees.
   implementation. Preserve source provenance and applicable license notices.
   Keep core-engine adaptation narrow; do not import Flink's surrounding engine or
   recreate a separate scheduler and lifecycle protocol for every connector.
+  Bring required behavioral, architectural or interface deviations to the owner
+  before implementing them; code/design review is not owner approval.
 - A new aggregate must own actual-expression eligibility and state-layout bounds,
   not only an arithmetic function. A connector must state exact delivery assumptions.
 - Expose bounded complete profiles through the public definition; select with generic

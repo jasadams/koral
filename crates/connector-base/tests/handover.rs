@@ -26,8 +26,8 @@ use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
-fn queue<T>(capacity: usize, producers: usize) -> Handover<T> {
-    Handover::new(capacity.try_into().unwrap(), producers.try_into().unwrap())
+fn queue<T>(capacity: usize) -> Handover<T> {
+    Handover::new(capacity.try_into().unwrap())
 }
 
 #[derive(Default)]
@@ -66,8 +66,8 @@ async fn after_wake<F: Future>(probe: &Probe, future: F) -> F::Output {
 
 #[tokio::test]
 async fn basics_fifo_capacity_and_empty_poll() {
-    let q = queue(5, 1);
-    let mut p = q.producer().unwrap();
+    let q = queue(5);
+    let mut p = q.producer();
     assert_eq!(q.len(), 0);
     assert!(q.is_empty());
     assert_eq!(q.remaining_capacity(), 5);
@@ -82,13 +82,13 @@ async fn basics_fifo_capacity_and_empty_poll() {
     assert_eq!(q.poll(), None);
     assert_eq!(q.poll(), None);
     assert_eq!(q.remaining_capacity(), 5);
-    assert_eq!(queue::<()>(8_000, 1).remaining_capacity(), 8_000);
+    assert_eq!(queue::<()>(8_000).remaining_capacity(), 8_000);
 }
 
 #[tokio::test]
 async fn availability_snapshots_survive_drain_and_late_subscription() {
-    let q = queue(2, 1);
-    let mut p = q.producer().unwrap();
+    let q = queue(2);
+    let mut p = q.producer();
     let before = q.availability();
     assert!(!before.is_ready());
     let mut waiting = Box::pin(before.wait());
@@ -105,7 +105,7 @@ async fn availability_snapshots_survive_drain_and_late_subscription() {
 
 #[tokio::test]
 async fn explicit_notification_resets_without_idle_spin() {
-    let q = queue::<()>(1, 1);
+    let q = queue::<()>(1);
     let before = q.availability();
     let mut waiting = Box::pin(before.wait());
     let probe = park(waiting.as_mut());
@@ -135,8 +135,8 @@ async fn explicit_notification_resets_without_idle_spin() {
 
 #[tokio::test]
 async fn all_consumers_are_notified_but_availability_is_not_a_reservation() {
-    let q = queue(1, 1);
-    let mut producer = q.producer().unwrap();
+    let q = queue(1);
+    let mut producer = q.producer();
     let a = q.availability();
     let b = q.availability();
     let mut first = Box::pin(a.wait());
@@ -153,9 +153,9 @@ async fn all_consumers_are_notified_but_availability_is_not_a_reservation() {
 
 #[tokio::test]
 async fn targeted_wakeup_is_sticky_until_a_full_put_and_coalesces() {
-    let q = queue(1, 2);
-    let mut a = q.producer().unwrap();
-    let mut b = q.producer().unwrap();
+    let q = queue(1);
+    let mut a = q.producer();
+    let mut b = q.producer();
     let control = a.control();
     assert!(control.wake_up());
     assert!(control.wake_up());
@@ -179,10 +179,10 @@ async fn targeted_wakeup_is_sticky_until_a_full_put_and_coalesces() {
 
 #[tokio::test]
 async fn flink_37663_woken_putter_does_not_strand_another_putter() {
-    let q = queue(1, 3);
-    let mut fill = q.producer().unwrap();
-    let mut a = q.producer().unwrap();
-    let mut b = q.producer().unwrap();
+    let q = queue(1);
+    let mut fill = q.producer();
+    let mut a = q.producer();
+    let mut b = q.producer();
     fill.put(0).await.unwrap();
     let control = a.control();
     let mut first = Box::pin(a.put(1));
@@ -199,10 +199,10 @@ async fn flink_37663_woken_putter_does_not_strand_another_putter() {
 #[tokio::test]
 async fn cancelled_parked_or_signalled_putter_does_not_strand_another() {
     for cancel_after_signal in [false, true] {
-        let q = queue(1, 3);
-        let mut fill = q.producer().unwrap();
-        let mut a = q.producer().unwrap();
-        let mut b = q.producer().unwrap();
+        let q = queue(1);
+        let mut fill = q.producer();
+        let mut a = q.producer();
+        let mut b = q.producer();
         fill.put(0).await.unwrap();
         let mut first = Box::pin(a.put(1));
         let one = park(first.as_mut());
@@ -225,9 +225,9 @@ async fn cancelled_parked_or_signalled_putter_does_not_strand_another() {
 #[tokio::test]
 async fn release_refused_while_parked_and_after_signal_before_resume() {
     for signal_before_release in [false, true] {
-        let q = queue(1, 2);
-        let mut fill = q.producer().unwrap();
-        let mut p = q.producer().unwrap();
+        let q = queue(1);
+        let mut fill = q.producer();
+        let mut p = q.producer();
         let control = p.control();
         fill.put(0).await.unwrap();
         let mut pending = Box::pin(p.put(1));
@@ -238,7 +238,7 @@ async fn release_refused_while_parked_and_after_signal_before_resume() {
         }
         control.wake_up();
         assert!(!control.release());
-        assert_eq!(q.producer_count(), 2);
+        assert!(control.wake_up());
         if signal_before_release {
             // Precisely upstream's signalled-before-reacquire window, without a
             // scheduler race: do not poll the woken future until after refill.
@@ -249,26 +249,25 @@ async fn release_refused_while_parked_and_after_signal_before_resume() {
             Err(PutError::Interrupted(1))
         );
         assert!(control.release());
-        assert_eq!(q.producer_count(), 1);
+        assert!(!control.wake_up());
         assert_eq!(p.put(3).await, Err(PutError::Released(3)));
     }
 }
 
 #[tokio::test]
 async fn release_is_targeted_idempotent_and_stale_handles_cannot_recreate_state() {
-    let q = queue(1, 2);
-    let a = q.producer().unwrap();
-    let b = q.producer().unwrap();
+    let q = queue(1);
+    let a = q.producer();
+    let b = q.producer();
     let first = a.control();
     let second = b.control();
-    assert!(q.producer().is_none());
     first.wake_up();
     second.wake_up();
     assert!(first.release());
     assert!(first.release());
     assert!(!first.wake_up());
-    assert_eq!(q.producer_count(), 1);
-    let mut replacement = q.producer().unwrap();
+    assert!(second.wake_up());
+    let mut replacement = q.producer();
     replacement.put(1).await.unwrap();
     assert!(!first.wake_up());
     let mut pending = Box::pin(replacement.put(2));
@@ -276,20 +275,19 @@ async fn release_is_targeted_idempotent_and_stale_handles_cannot_recreate_state(
     assert_eq!(q.poll(), Some(1));
     after_wake(&probe, pending).await.unwrap();
     drop(a);
-    assert_eq!(q.producer_count(), 2);
+    assert!(second.wake_up());
     drop(b);
     assert!(second.release());
     assert!(!second.wake_up());
-    assert_eq!(q.producer_count(), 1);
+    assert!(replacement.control().wake_up());
 }
 
 #[tokio::test]
-async fn producer_churn_is_bounded_and_drop_releases_registration() {
-    let q = queue(1, 1);
+async fn producer_churn_drops_state_and_does_not_retain_history() {
+    let q = queue(1);
     for value in 0..10_000 {
-        let mut p = q.producer().unwrap();
+        let mut p = q.producer();
         let control = p.control();
-        assert!(q.producer().is_none());
         p.put(value).await.unwrap();
         control.wake_up();
         assert_eq!(
@@ -297,9 +295,8 @@ async fn producer_churn_is_bounded_and_drop_releases_registration() {
             Err(PutError::Interrupted(value + 1))
         );
         assert_eq!(q.poll(), Some(value));
-        assert_eq!(q.producer_count(), 1);
+        assert!(control.wake_up());
         drop(p);
-        assert_eq!(q.producer_count(), 0);
         assert!(!control.wake_up());
     }
 }
@@ -315,9 +312,9 @@ impl Drop for Item {
 
 #[tokio::test]
 async fn cancellation_returns_registration_and_drops_only_unqueued_owned_item() {
-    let q = queue(1, 1);
+    let q = queue(1);
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut p = q.producer().unwrap();
+    let mut p = q.producer();
     p.put(Item(drops.clone())).await.unwrap();
     let control = p.control();
     let mut pending = Box::pin(p.put(Item(drops.clone())));
@@ -326,7 +323,7 @@ async fn cancellation_returns_registration_and_drops_only_unqueued_owned_item() 
     drop(pending);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(control.release());
-    assert_eq!(q.producer_count(), 0);
+    assert!(!control.wake_up());
     assert_eq!(q.len(), 1);
     drop(q.poll());
     assert_eq!(drops.load(Ordering::SeqCst), 2);
@@ -334,10 +331,10 @@ async fn cancellation_returns_registration_and_drops_only_unqueued_owned_item() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_producers_and_consumers_deliver_every_value_once() {
-    let q = queue(5, 5);
+    let q = queue(5);
     let mut tasks = JoinSet::new(); // Drop aborts every remaining task on failure.
     for producer in 0..5 {
-        let mut p = q.producer().unwrap();
+        let mut p = q.producer();
         tasks.spawn(async move {
             for value in 0..10_000 {
                 p.put(producer * 10_000 + value).await.unwrap();
@@ -371,13 +368,12 @@ async fn concurrent_producers_and_consumers_deliver_every_value_once() {
     values.sort_unstable();
     assert_eq!(values, (0..50_000).collect::<Vec<_>>());
     assert!(q.is_empty());
-    assert_eq!(q.producer_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_empty_poll_subscription_race_never_loses_a_wake() {
-    let q = queue(1, 1);
-    let mut p = q.producer().unwrap();
+    let q = queue(1);
+    let mut p = q.producer();
     let mut tasks = JoinSet::new();
     tasks.spawn(async move {
         for value in 0..10_000 {
@@ -398,5 +394,23 @@ async fn concurrent_empty_poll_subscription_race_never_loses_a_wake() {
     })
     .await
     .expect("poll/subscribe race lost a wake");
-    assert_eq!(q.producer_count(), 0);
+}
+
+#[tokio::test]
+async fn producer_registration_has_no_fixed_ceiling_but_data_remains_bounded() {
+    let q = queue(1);
+    let mut producers: Vec<_> = (0..1_000).map(|_| q.producer()).collect();
+    producers[0].put(1).await.unwrap();
+    assert_eq!(q.remaining_capacity(), 0);
+    let control = producers[999].control();
+    let mut pending = Box::pin(producers[999].put(2));
+    let probe = park(pending.as_mut());
+    assert!(control.wake_up());
+    assert_eq!(
+        after_wake(&probe, pending).await,
+        Err(PutError::Interrupted(2))
+    );
+    assert_eq!(q.poll(), Some(1));
+    drop(producers);
+    assert!(!control.wake_up());
 }

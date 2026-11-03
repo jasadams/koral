@@ -10,10 +10,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral: Rust async ownership and bounded producer lifecycle.
+// Modified for Koral: Rust ownership, async handover and injected Tokio execution.
 
-//! Connector implementation support, currently the bounded reader/fetcher handover.
+//! Connector implementation support: bounded handover and native split fetchers.
 //! This is not an engine runtime or a complete source reader. See the crate README
 //! for the pinned Flink provenance, behavioral mapping and integration gaps.
 
 pub mod handover;
+pub mod source;

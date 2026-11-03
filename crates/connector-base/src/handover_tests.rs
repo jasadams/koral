@@ -36,8 +36,8 @@ impl Wake for Reenter {
 #[tokio::test]
 async fn consumer_callbacks_reenter_after_enqueue_and_explicit_notification() {
     for explicit in [false, true] {
-        let q = Handover::new(1.try_into().unwrap(), 1.try_into().unwrap());
-        let mut p = q.producer().unwrap();
+        let q = Handover::new(1.try_into().unwrap());
+        let mut p = q.producer();
         let callback = Arc::new(Reenter {
             queue: q.clone(),
             producer: p.state.clone(),
@@ -65,8 +65,8 @@ async fn consumer_callbacks_reenter_after_enqueue_and_explicit_notification() {
 #[tokio::test]
 async fn producer_callbacks_reenter_after_space_and_targeted_wakeup() {
     for targeted in [false, true] {
-        let q = Handover::new(1.try_into().unwrap(), 1.try_into().unwrap());
-        let mut p = q.producer().unwrap();
+        let q = Handover::new(1.try_into().unwrap());
+        let mut p = q.producer();
         p.put(1).await.unwrap();
         let control = p.control();
         let callback = Arc::new(Reenter {

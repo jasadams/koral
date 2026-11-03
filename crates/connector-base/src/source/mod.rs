@@ -1,0 +1,31 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to you under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// Modified for Koral: direct Rust port of Flink's source reader fetchers.
+
+//! Native split fetching, ported from Apache Flink at
+//! `c48b1f1746dfd8d38858fd35468f5ab90797513d`.
+//!
+//! These are reader implementation helpers, not Koral source/checkpoint ports.
+//! The caller supplies an existing Tokio runtime; the manager owns its fetcher
+//! tasks. A timed-out helper close is not participant closure. Keep the manager
+//! and runtime alive until its tasks have actually been joined.
+
+mod fetcher;
+mod manager;
+mod records;
+mod split_reader;
+
+pub use fetcher::{SplitFetcher, SplitFetcherTask};
+pub use manager::{FetcherErrors, SingleThreadFetcherManager, SplitFetcherManager};
+pub use records::{Records, RecordsWithSplitIds};
+pub use split_reader::{SourceSplit, SplitReader, SplitsChange};

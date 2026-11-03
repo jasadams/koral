@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 
 /// A snapshot of availability. Once completed, it stays completed even after
 /// the queue drains. Obtain a new snapshot after each empty poll.
@@ -56,13 +56,11 @@ struct QueueState<T> {
 struct Inner<T> {
     state: Mutex<QueueState<T>>,
     capacity: usize,
-    producer_limit: usize,
-    producers: Arc<Semaphore>,
     space: Notify,
 }
 
 /// A bounded queue shared by producers and reader-side consumers.
-/// Bounds count elements and live producers, not bytes or graph row credit.
+/// Capacity bounds elements, not bytes, live producers or graph row credit.
 pub struct Handover<T>(Arc<Inner<T>>);
 
 impl<T> Clone for Handover<T> {
@@ -72,41 +70,32 @@ impl<T> Clone for Handover<T> {
 }
 
 impl<T> Handover<T> {
-    /// Construct with explicit nonzero item and producer bounds.
-    ///
-    /// Panics if `max_producers` exceeds [`Semaphore::MAX_PERMITS`].
-    pub fn new(capacity: NonZeroUsize, max_producers: NonZeroUsize) -> Self {
+    /// Construct with an explicit nonzero item bound.
+    pub fn new(capacity: NonZeroUsize) -> Self {
         Self(Arc::new(Inner {
             state: Mutex::new(QueueState {
                 items: VecDeque::new(),
                 availability: Availability::default(),
             }),
             capacity: capacity.get(),
-            producer_limit: max_producers.get(),
-            producers: Arc::new(Semaphore::new(max_producers.get())),
             space: Notify::new(),
         }))
     }
 
-    /// Register one non-cloneable producer, or refuse at the producer bound.
-    pub fn producer(&self) -> Option<Producer<T>> {
-        let permit = self.0.producers.clone().try_acquire_owned().ok()?;
-        Some(Producer {
+    /// Register one non-cloneable producer. Its state lives only as long as the
+    /// producer, and weak controls cannot recreate it after release.
+    pub fn producer(&self) -> Producer<T> {
+        Producer {
             queue: self.clone(),
             state: Arc::new(ProducerState {
                 lifecycle: Mutex::new(Lifecycle {
-                    permit: Some(permit),
+                    released: false,
                     active: false,
                     interrupted: false,
                 }),
                 changed: Notify::new(),
             }),
-        })
-    }
-
-    /// Number of registered, unreleased producer states.
-    pub fn producer_count(&self) -> usize {
-        self.0.producer_limit - self.0.producers.available_permits()
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -149,7 +138,7 @@ impl<T> Handover<T> {
         };
         if item.is_some() {
             // Broadcast avoids a canceled/signalled putter consuming the only
-            // space wake. Live producers (and therefore waiters) are bounded.
+            // space wake. Only live producers retain waiter state.
             self.0.space.notify_waiters();
         }
         item
@@ -157,7 +146,7 @@ impl<T> Handover<T> {
 }
 
 struct Lifecycle {
-    permit: Option<OwnedSemaphorePermit>,
+    released: bool,
     active: bool,
     interrupted: bool,
 }
@@ -182,7 +171,7 @@ impl ProducerControl {
         };
         {
             let mut lifecycle = state.lifecycle.lock().unwrap();
-            if lifecycle.permit.is_none() {
+            if lifecycle.released {
                 return false;
             }
             lifecycle.interrupted = true;
@@ -197,14 +186,13 @@ impl ProducerControl {
         let Some(state) = self.0.upgrade() else {
             return true;
         };
-        let permit = {
+        {
             let mut lifecycle = state.lifecycle.lock().unwrap();
             if lifecycle.active {
                 return false;
             }
-            lifecycle.permit.take()
-        };
-        drop(permit);
+            lifecycle.released = true;
+        }
         true
     }
 }
@@ -241,7 +229,7 @@ impl<T> Producer<T> {
     pub async fn put(&mut self, item: T) -> Result<(), PutError<T>> {
         {
             let mut lifecycle = self.state.lifecycle.lock().unwrap();
-            if lifecycle.permit.is_none() {
+            if lifecycle.released {
                 return Err(PutError::Released(item));
             }
             lifecycle.active = true;
