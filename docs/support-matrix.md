@@ -1,8 +1,8 @@
 # Current implementation support
 
 The repository contains executable shared connector contracts, test-only
-conformance models and a bounded connector-base handover implementation.
-**Every SQL/runtime capability below is not implemented in Koral.**
+conformance models, bounded connector-base handover and a serialized committer
+operator driver. **End-to-end SQL job execution is not implemented in Koral.**
 There is a Cargo workspace, architecture checker, CI workflow and runnable contract
 suite, but no engine executable or production connector/backend. The architecture
 and SQL documents, together with `CONTRACTS.md`, define the approved production
@@ -65,12 +65,22 @@ pinned upstream code, translated tests and Rust-specific adaptations.
 | ID | Implemented slice | Executable evidence |
 |---|---|---|
 | CI1 | Bounded reader/fetcher handover, persistent availability snapshots, targeted sticky producer wakeup and bounded producer lifetime | `crates/connector-base/tests/handover.rs`: `flink_37663_woken_putter_does_not_strand_another_putter`, `release_refused_while_parked_and_after_signal_before_resume`, `producer_churn_is_bounded_and_drop_releases_registration`, `concurrent_producers_and_consumers_deliver_every_value_once`; callback-reentry unit test in `src/handover_tests.rs` |
+| CI2 | Serialized committer driver with bounded authorized admission, checkpoint ordering, explicit retries and owning acknowledgement handoff | `crates/runtime/tests/committer.rs`: `flink_emit_complete_batches_in_checkpoint_order_and_handoff_ack_obligation`, `flink_all_material_must_arrive_before_effect_and_authorizations_must_match`, `flink_recovery_orders_historical_material_and_cold_lost_ack_rechecks_terminal_evidence`, `flink_retry_exhaustion_stops_and_retains_obligations_instead_of_dropping_checkpoint`; both independent fake committer protocols run in each case |
 
 Run `RUSTC_WRAPPER= scripts/check test -p koral-connector-base --locked` for this
-slice. Fetcher management, reader/coordinator execution, row-credit adaptation,
-runtime-owned supervision, sink drivers and checkpoint/bootstrap integration are
-not implemented. Queue capacity bounds elements and live producers, not batch bytes
-or whole-process RSS, and queue emptiness does not signal bounded End.
+handover slice; use `RUSTC_WRAPPER= scripts/check test -p koral-runtime --locked`
+for the committer driver. Its [mapping](../crates/runtime/README.md) records the
+upstream scenarios, adaptations and ownership requirements. Tests use trusted
+serialized-store fixtures, not a production checkpoint store. Driver completion
+transfers the material and durable-acknowledgement obligation to the coordinator;
+it is neither a durable acknowledgement nor writer epoch release. Retry triggers,
+full actor-scoped participant construction and native task supervision remain
+integration responsibilities.
+
+Fetcher management, reader/coordinator execution, row-credit adaptation,
+runtime-owned supervision, writer drivers and checkpoint/bootstrap integration are
+not implemented. Queue capacity bounds elements and live producers, not batch
+bytes or whole-process RSS, and queue emptiness does not signal bounded End.
 
 ## Kafka client feasibility
 

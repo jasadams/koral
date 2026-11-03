@@ -1,17 +1,17 @@
 # Graph Report - flink-connector-runtime  (2026-11-03)
 
 ## Corpus Check
-- 47 files · ~59,653 words
+- 54 files · ~69,142 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 6 file(s) not represented in the graph (top: (none) 5, .toml 1)
+- Unclassified: 7 file(s) not represented in the graph (top: (none) 6, .toml 1)
 
 ## Summary
-- 1781 nodes · 3930 edges · 103 communities (64 shown, 39 thin omitted)
-- Extraction: 89% EXTRACTED · 11% INFERRED · 0% AMBIGUOUS · INFERRED: 442 edges (avg confidence: 0.77)
+- 2016 nodes · 4601 edges · 112 communities (73 shown, 39 thin omitted)
+- Extraction: 89% EXTRACTED · 11% INFERRED · 0% AMBIGUOUS · INFERRED: 509 edges (avg confidence: 0.77)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `c67e6b8d`
+- Built from commit: `c6f7e04f`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -43,7 +43,7 @@
 - KafkaModel
 - ChangeBatch
 - Interface contracts
-- identity
+- ActorClaims
 - Invalid
 - Invalid
 - profiles.rs
@@ -74,7 +74,7 @@
 - Contributing
 - tests/handover.rs
 - .close
-- setup_auth
+- Factory
 - CommitResolution
 - InvalidCode
 - 4. Connectors and the engine
@@ -86,7 +86,7 @@
 - koral-connector-conformance
 - Contextual
 - src/handover.rs
-- .drop
+- src/committer.rs
 - SourceRequirements
 - snapshot.rs
 - Diagnostic
@@ -109,8 +109,17 @@
 - ProducerControl
 - Probe
 - Connector-base handover
-- ActorClaims
+- Signal
 - koral-connector-base
+- tests/committer.rs
+- public_driver.rs
+- runtime/tests/support/mod.rs
+- decision
+- runtime/tests/support/mod.rs
+- decision
+- .unwrap_ready
+- model_config_schema
+- Runtime committer driver
 
 ## God Nodes (most connected - your core abstractions)
 1. `Fixture` - 70 edges
@@ -122,7 +131,7 @@
 7. `prepare()` - 31 edges
 8. `FileModel` - 30 edges
 9. `KafkaModel` - 30 edges
-10. `schema()` - 29 edges
+10. `driver()` - 30 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `changes()` --references--> `ChangeMode`  [INFERRED]
@@ -139,7 +148,7 @@
 ## Import Cycles
 - None detected.
 
-## Communities (103 total, 39 thin omitted)
+## Communities (112 total, 39 thin omitted)
 
 ### Community 0 - "checkpoint/src/lib.rs"
 Cohesion: 0.13
@@ -154,16 +163,20 @@ Cohesion: 0.22
 Nodes (5): AbandonAuthorization, AuthorizedCommit, CommitAuthorization, Committable, Owner
 
 ### Community 4 - "contracts.rs"
-Cohesion: 0.06
-Nodes (40): abandonment_suite(), accepted(), AcceptedQueue, binding_suite(), cancel_suite(), cancelled_commit_suite(), capture(), committer_callback_suite() (+32 more)
+Cohesion: 0.07
+Nodes (46): abandonment_suite(), accepted(), AcceptedQueue, binding_suite(), cancel_suite(), cancelled_commit_suite(), committer_callback_suite(), decisions_suite() (+38 more)
 
 ### Community 5 - "ArchitectureTests"
-Cohesion: 0.09
+Cohesion: 0.08
 Nodes (4): audit(), check(), ArchitectureTests, CheckLauncherTests
 
 ### Community 6 - "Lines"
 Cohesion: 0.13
 Nodes (8): budget(), captured_tail(), decoded(), LineFormat, Lines, scalar(), ScalarText, validate_encoding()
+
+### Community 7 - "Fixture"
+Cohesion: 0.07
+Nodes (12): default_config(), Fixture, owner(), malformed_restore_decoder(), omitted(), review02_file_omitted_commit_cannot_release(), review02_kafka_omitted_commit_cannot_release(), review20_file_inconsistent_decoder_restore_rejected_before_ready() (+4 more)
 
 ### Community 8 - "Disk"
 Cohesion: 0.12
@@ -190,16 +203,16 @@ Cohesion: 0.14
 Nodes (4): CommitterInit, SinkFactory, SourceInit, WriterInit
 
 ### Community 15 - "Store"
-Cohesion: 0.08
-Nodes (8): AmbiguousSubmit, Authority, Persistent, PreparationIdentity, reclaim(), Store, validate_claim(), validate_inventory()
+Cohesion: 0.11
+Nodes (6): Authority, Persistent, PreparationIdentity, reclaim(), validate_claim(), validate_inventory()
 
 ### Community 17 - "FailureClass"
 Cohesion: 0.08
 Nodes (24): AttemptFailure, CommitResolution, FailureClass, Cancelled, Closed, Fatal, Invalid, PossibleEffects (+16 more)
 
 ### Community 18 - "owner"
-Cohesion: 0.19
-Nodes (30): prepare(), publish(), default_config(), owner(), restore_permit(), task(), accepted(), ready() (+22 more)
+Cohesion: 0.11
+Nodes (23): prepare(), publish(), restore_permit(), accepted(), cold_boot(), recover(), retained_committer_completion(), review01_file_restart_from_only_durable_bytes() (+15 more)
 
 ### Community 21 - "Refusal"
 Cohesion: 0.11
@@ -224,6 +237,10 @@ Nodes (4): BoundSchema, ChangeBatch, check_nulls(), Limits
 ### Community 28 - "Interface contracts"
 Cohesion: 0.13
 Nodes (15): 10. Checkpoint protocol and artifact storage, 11. Applications, composition and cross-cutting services, 12. Required proof of the boundaries, 13. Reference interfaces, 1. Placement and dependency rules, 2. Required contents of every contract, 3. Shared values and execution control, 5. Record formats and connector transport (+7 more)
+
+### Community 29 - "ActorClaims"
+Cohesion: 0.21
+Nodes (3): ActorClaims, binding(), identity()
 
 ### Community 32 - "Invalid"
 Cohesion: 0.14
@@ -286,16 +303,16 @@ Cohesion: 0.18
 Nodes (10): Lifecycle, Capturing, Closed, Closing, Ended, Paused, Poisoned, Prepared (+2 more)
 
 ### Community 51 - "foundation.rs"
-Cohesion: 0.16
-Nodes (13): release_source(), assert_source_row(), config_for(), foundation_failure_keeps_actionable_context(), foundation_file_compatible_restore(), foundation_file_historical_commit_rotation(), foundation_kafka_compatible_restore(), foundation_kafka_historical_commit_rotation() (+5 more)
+Cohesion: 0.18
+Nodes (12): assert_source_row(), config_for(), foundation_failure_keeps_actionable_context(), foundation_file_compatible_restore(), foundation_file_historical_commit_rotation(), foundation_kafka_compatible_restore(), foundation_kafka_historical_commit_rotation(), foundation_operational_config_does_not_change_recovery_identity() (+4 more)
 
 ### Community 52 - "AcceptedChange"
 Cohesion: 0.14
 Nodes (10): AcceptedChange, EventClock, Progress, RowImage, RowRef, RowTransition, TriggerContext, Ambiguous (+2 more)
 
 ### Community 53 - "review_regressions.rs"
-Cohesion: 0.04
-Nodes (71): abandon_retry(), cancel_chunked(), chunks(), close_after_failure(), component_scope(), control_cycles(), control_reopens_output(), delayed() (+63 more)
+Cohesion: 0.05
+Nodes (70): ready(), abandon_retry(), artifacts(), cancel_chunked(), checked_array(), chunks(), close_after_failure(), close_committer_after_failure() (+62 more)
 
 ### Community 56 - "FailureCause"
 Cohesion: 0.18
@@ -303,7 +320,7 @@ Nodes (11): FailureCause, Authentication, IncompatibleState, Integrity, Internal
 
 ### Community 57 - "mod.rs"
 Cohesion: 0.12
-Nodes (7): config_schema(), Counter, LIMITS, MANIFEST, RECOVERY, RESTART, Signal
+Nodes (6): Counter, LIMITS, MANIFEST, RECOVERY, RESTART, Signal
 
 ### Community 59 - "Resolution"
 Cohesion: 0.33
@@ -338,8 +355,8 @@ Cohesion: 0.33
 Nodes (6): Additional engine requirements, Current implementation support, Implemented connector infrastructure, Implemented contract evidence, Kafka client feasibility, SQL runtime requirements
 
 ### Community 71 - "koral-checkpoint"
-Cohesion: 1.00
-Nodes (4): koral-checkpoint, koral-connector-api, koral-operator-api, koral-types
+Cohesion: 0.90
+Nodes (5): koral-checkpoint, koral-connector-api, koral-operator-api, koral-runtime, koral-types
 
 ### Community 72 - "Koral"
 Cohesion: 0.67
@@ -353,9 +370,9 @@ Nodes (3): Contextual, Contextual<C>, Invalid
 Cohesion: 0.16
 Nodes (7): ActivePut, Availability, Available, Inner, Lifecycle, ProducerState, QueueState
 
-### Community 77 - ".drop"
-Cohesion: 0.13
-Nodes (13): format_fragment_multirecord_restore_bounds_and_encoder_cursor(), format_preserves_signed_extremes_and_refuses_without_partial_output(), row_credit_release_wakes_and_never_splits_complete_changes(), schema_config_and_nested_null_invariants_are_checked(), batch(), schema(), values(), checked_array() (+5 more)
+### Community 77 - "src/committer.rs"
+Cohesion: 0.07
+Nodes (24): Admission, Accepted, Busy, Refused, Bounds, CommitterOperator, CommitterOperator<C>, Completion (+16 more)
 
 ### Community 78 - "SourceRequirements"
 Cohesion: 0.10
@@ -366,8 +383,8 @@ Cohesion: 0.13
 Nodes (6): BeforeWrite, KIND, Page, RECOVERY, Shared, Snapshot
 
 ### Community 81 - "authoring.rs"
-Cohesion: 0.06
-Nodes (34): authoring_public_registry_driver_runs_three_distinct_protocols(), authoring_public_restore_driver_runs_three_opaque_representations(), authoring_review_close_preserves_accepted_write_capture_and_control_notices(), authoring_review_failed_capture_survives_cancellation_before_and_after_failure(), authoring_review_fence_between_admission_and_effect_refuses_unchanged(), authoring_review_readiness_wakes_distinct_output_without_pending_self_wakes(), authoring_snapshot_accepts_caller_schema_not_application_field_names(), authoring_snapshot_bounded_sink_refuses_unchanged_input_and_drains() (+26 more)
+Cohesion: 0.13
+Nodes (22): authoring_public_registry_driver_runs_three_distinct_protocols(), authoring_public_restore_driver_runs_three_opaque_representations(), authoring_review_close_preserves_accepted_write_capture_and_control_notices(), authoring_review_failed_capture_survives_cancellation_before_and_after_failure(), authoring_review_fence_between_admission_and_effect_refuses_unchanged(), authoring_review_readiness_wakes_distinct_output_without_pending_self_wakes(), authoring_snapshot_accepts_caller_schema_not_application_field_names(), authoring_snapshot_bounded_sink_refuses_unchanged_input_and_drains() (+14 more)
 
 ### Community 84 - "Invalid"
 Cohesion: 0.14
@@ -378,8 +395,8 @@ Cohesion: 0.18
 Nodes (6): Handover, Handover<T>, Producer, PutError, Interrupted, Released
 
 ### Community 87 - "resolve_one"
-Cohesion: 0.18
-Nodes (5): abandon_authorization(), ready_life(), resolve_one(), resolve_with(), review08_control_memory_and_duplicate_tracking_bounded()
+Cohesion: 0.10
+Nodes (7): abandon_authorization(), AmbiguousSubmit, ready_life(), resolve_one(), resolve_with(), review08_control_memory_and_duplicate_tracking_bounded(), Store
 
 ### Community 89 - "RowCredit"
 Cohesion: 0.16
@@ -397,24 +414,52 @@ Nodes (7): CaptureRequest, WriterCommand, Capture, FailCapture, Finish, Prepare,
 Cohesion: 0.40
 Nodes (5): API and ownership, Connector-base handover, Integration gaps, Pinned upstream and adaptations, Upstream test mapping
 
+### Community 100 - "Signal"
+Cohesion: 0.09
+Nodes (6): Effect, Mail, Port, resolution(), Signal, Work
+
+### Community 103 - "tests/committer.rs"
+Cohesion: 0.21
+Nodes (41): Batch, accepted(), admission_checks_full_actor_binding_and_stale_authorization(), bounded_admission_counts_unread_completions_and_returns_unchanged_busy_input(), bounds(), busy_and_diagnosed_refusal_preserve_obligations_without_busy_spin(), cancellation_finish_and_drop_never_dispatch_or_abandon_queued_obligations(), complete() (+33 more)
+
+### Community 104 - "public_driver.rs"
+Cohesion: 0.12
+Nodes (12): assert_batch(), bind(), Case, decide(), exercise(), exercise_restore(), Harness, recover() (+4 more)
+
+### Community 106 - "decision"
+Cohesion: 0.11
+Nodes (5): Recovered, decision(), NoRestore, Once, Store
+
+### Community 107 - "runtime/tests/support/mod.rs"
+Cohesion: 0.11
+Nodes (13): binding(), External, Marker, Transaction, identity(), limits(), participant!, manifest_limits() (+5 more)
+
+### Community 108 - "decision"
+Cohesion: 0.17
+Nodes (5): capture(), decision(), release_source(), WrongReceipt, review17_restore_leases_consult_live_frontier_and_owner()
+
+### Community 112 - "Runtime committer driver"
+Cohesion: 0.50
+Nodes (4): Ownership and integration, Runtime committer driver, Translated tests, Upstream mapping and adaptations
+
 ## Knowledge Gaps
-- **189 isolated node(s):** `Source`, `Writer`, `Committer`, `Publish`, `Recover` (+184 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 552 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **194 isolated node(s):** `Source`, `Writer`, `Committer`, `Publish`, `Recover` (+189 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 592 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **39 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Fixture` connect `Fixture` to `contracts.rs`, `source_profile`, `.drop`, `authoring.rs`, `owner`, `FileModel`, `foundation.rs`, `review_regressions.rs`, `resolve_one`, `KafkaModel`, `sink_profile`, `mod.rs`?**
-  _High betweenness centrality (0.060) - this node is a cross-community bridge._
+- **Why does `Fixture` connect `Fixture` to `contracts.rs`, `source_profile`, `authoring.rs`, `owner`, `FileModel`, `foundation.rs`, `review_regressions.rs`, `resolve_one`, `KafkaModel`, `sink_profile`, `mod.rs`?**
+  _High betweenness centrality (0.056) - this node is a cross-community bridge._
 - **Are the 45 inferred relationships involving `Fixture` (e.g. with `abandonment_suite()` and `binding_suite()`) actually correct?**
   _`Fixture` has 45 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `Source`, `Writer`, `Committer` to the rest of the system?**
-  _189 weakly-connected nodes found - possible documentation gaps or missing edges._
+  _194 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `checkpoint/src/lib.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.13 - nodes in this community are weakly interconnected._
-- **Why does `schema()` connect `.drop` to `Invalid`, `contracts.rs`, `Lines`, `Definition`, `Invalid`, `owner`, `foundation.rs`, `review_regressions.rs`, `Definition`, `mod.rs`, `.close`, `setup_auth`?**
-  _High betweenness centrality (0.041) - this node is a cross-community bridge._
+- **Why does `Invalid` connect `Invalid` to `InvalidCode`, `schema_identity.rs`, `Contextual`, `Diagnostic`, `types/src/lib.rs`, `ChangeBatch`?**
+  _High betweenness centrality (0.040) - this node is a cross-community bridge._
 - **Are the 51 inferred relationships involving `owner()` (e.g. with `abandonment_suite()` and `binding_suite()`) actually correct?**
   _`owner()` has 51 INFERRED edges - model-reasoned connections that need verification._
 - **Should `ChangeMode` be split into smaller, more focused modules?**

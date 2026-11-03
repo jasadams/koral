@@ -4,8 +4,9 @@
 
 Read [architecture](ARCHITECTURE.md), [interface contracts](CONTRACTS.md), [SQL](SQL.md) and the
 [support matrix](docs/support-matrix.md). The workspace contains shared connector
-contracts and independent test-only models. There is no compiler, engine runtime,
-CLI, native connector or state adapter yet.
+contracts, independent test-only models and initial connector-infrastructure
+slices. There is no compiler, job executor, CLI, native connector or state adapter
+yet; the runtime crate currently contains only a serialized committer driver.
 
 Do not create dozens of empty crates. Land real capabilities in independently
 reviewed, tested increments. Establish the dependency checker and supported build

@@ -1,0 +1,14 @@
+[package]
+name = "koral-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+koral-types.workspace = true
+koral-checkpoint.workspace = true
+koral-operator-api.workspace = true
+
+[lints]
+workspace = true

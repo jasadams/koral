@@ -1,7 +1,8 @@
 # Koral architecture
 
-This is the approved target architecture. Shared connector contracts have an
-executable workspace; production engine topology below remains a target.
+This is the approved target architecture. Shared connector contracts and initial
+connector-infrastructure slices have an executable workspace; complete production
+engine topology below remains a target.
 Implementation status is tracked only
 in [the support matrix](docs/support-matrix.md); this document does not claim
 that the described components already exist.

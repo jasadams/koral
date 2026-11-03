@@ -490,7 +490,15 @@ The concrete Rust reference is the public code and Rustdoc in:
   Profiles declare inline-only versus artifact-capable restore; unsupported legal
   envelope forms return errors, never panic. Format admission/chunk bounds apply
   before allocation or external effects; accepted writes retain ownership through
-  physical encoding continuation and actual completion.
+   physical encoding continuation and actual completion.
+
+The serialized driver in `crates/runtime/src/committer.rs` consumes complete
+authorized publication/recovery material through these existing ports. It orders
+checkpoint obligations, bounds retained inventory and retries, and transfers
+successful material to the coordinator's durable-acknowledgement owner. It does
+not provide a task supervisor, physical checkpoint store, bootstrap or job
+coordinator, and a successful local result cannot grant writer epoch release.
+Its two independent fake committers qualify driver behavior, not native delivery.
 
 Committers reconstruct from committables rather than live writers. Store adapters
 are trusted to attest durable conditional/fenced publication; private Rust tokens

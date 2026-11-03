@@ -346,6 +346,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "koral-runtime"
+version = "0.1.0"
+dependencies = [
+ "koral-checkpoint",
+ "koral-operator-api",
+ "koral-types",
+]
+
+[[package]]
 name = "koral-types"
 version = "0.1.0"
 dependencies = [
