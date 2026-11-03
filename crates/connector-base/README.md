@@ -181,13 +181,55 @@ and `SplitFetcherPauseResumeSplitReaderTest` in its source comments. Evidence in
 targeted interruption. Native test readers assert serialized access. These are
 native-thread/lifecycle tests with mock readers, not file/Kafka I/O qualification.
 
+## Source reader base
+
+`src/source/{reader,output,watermark,rate_limit}.rs` port the layer above the
+fetchers. Paths are relative to the pinned Flink tree.
+
+| Rust | Upstream implementation |
+|---|---|
+| `reader.rs` | connector-base `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, `RecordEmitter`, `RecordEvaluator`; core `InputStatus` |
+| `output.rs` | core `ReaderOutput`, `SourceOutput`, `WatermarkOutput`, `Watermark`, `TimestampAssigner`, `WatermarkGenerator`; runtime `SourceOutputWithWatermarks` |
+| `watermark.rs` | core `WatermarkOutputMultiplexer`, `CombinedWatermarkStatus` |
+| `rate_limit.rs` | core `RateLimiter`, `RateLimiterStrategy`, `GatedRateLimiter`, `NoOpRateLimiter` |
+
+The reader owns per-split mutable state, iterates records across splits, and on
+fetch completion removes finished split state, releases the split output, invokes
+the finish hook and recycles the batch exactly once. It exposes upstream's
+availability, snapshot, checkpoint-completion, add/no-more-splits, event,
+pause/resume and close behaviour, plus the optional EOF-record evaluator,
+per-split watermark/idleness multiplexing and rate limiting.
+
+Split state is shared with the emitter as `Rc<RefCell<_>>` so the EOF wrapper can
+read the live state during `collect`, as Java's shared mutable object allows; the
+descriptor is captured at that instant, the marker is suppressed before the inner
+output, and the pending removal is issued immediately after the emitter returns,
+including on error. This is the Rust mapping of Flink's non-thread-safe reader.
+
+`SourceEvent` is downcastable (`Any`) because Java callers cast marker events.
+`RecordOutput`/`SourceOutput::collect` are fallible so a downstream emission error
+surfaces through `poll_next` as Java's chained-operator exception does. Optional
+EOF/rate-limit features are constructor-final, matching upstream.
+
+Known port boundaries: the Guava-backed `perSecond` strategy is an external-library
+feature (like the JVM/MDC exclusions); the traits remain available for a connector
+implementation. `SourceOperator`'s eager split-output pre-registration belongs to
+the later source-operator/runtime integration; the reader base creates split
+outputs on first use and the tests pre-register explicitly where needed.
+`close(timeout)` keeps the manager-helper semantics above and is not participant
+Closed.
+
+`tests/reader.rs` maps `SourceReaderTestBase`, `SourceReaderBaseTest`,
+`WatermarkOutputMultiplexerTest`, `SourceOutputWithWatermarksTest` and
+`GatedRateLimiterTest` scenarios in its source comments, with 40 reader tests.
+
 ## Integration gaps
 
-The next slice must supply accepted reader state, emission, graph controls,
-source coordination and connector-owned recovery. The queue does not close
-automatically on producer exhaustion and
-does not declare source End. The reader/fetcher owner must explicitly notify
-control/error changes and supervise tasks through shutdown.
+The next slice must supply graph-facing source controls, source coordination and
+connector-owned recovery. The queue does not close automatically on producer
+exhaustion and does not declare source End outside the reader's upstream End
+logic. The reader/fetcher owner must explicitly notify control/error changes and
+supervise tasks through shutdown.
 
 No adapters to `SourceReader`, row-credit/coherent-change accounting, actor fencing,
 checkpoint cuts, sink lifecycle or native client I/O are implemented.

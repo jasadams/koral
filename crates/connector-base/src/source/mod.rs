@@ -10,9 +10,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral: direct Rust port of Flink's source reader fetchers.
+// Modified for Koral: direct Rust port of Flink's source reader layer.
 
-//! Native split fetching, ported from Apache Flink at
+//! Native split fetching and the reader layer that consumes the fetch queue,
+//! ported from Apache Flink at
 //! `c48b1f1746dfd8d38858fd35468f5ab90797513d`.
 //!
 //! These are reader implementation helpers, not Koral source/checkpoint ports.
@@ -22,10 +23,30 @@
 
 mod fetcher;
 mod manager;
+mod output;
+mod rate_limit;
+mod reader;
 mod records;
 mod split_reader;
+mod watermark;
 
 pub use fetcher::{SplitFetcher, SplitFetcherTask};
 pub use manager::{FetcherErrors, SingleThreadFetcherManager, SplitFetcherManager};
+pub use output::{
+    NO_TIMESTAMP, ReaderOutput, RecordOutput, SourceOutput, SourceOutputWithWatermarks,
+    TimestampAssigner, Watermark, WatermarkGenerator, WatermarkOutput,
+};
+pub use rate_limit::{
+    GatedRateLimiter, NoOpRateLimiter, NoOpRateLimiterStrategy, PerCheckpointRateLimiterStrategy,
+    RateLimiter, RateLimiterStrategy, no_op, per_checkpoint,
+};
+pub use reader::{
+    InputStatus, ReaderAvailability, RecordEmitter, RecordEvaluator,
+    SingleThreadMultiplexSourceReaderBase, SourceEvent, SourceReaderBase, SourceReaderHooks,
+    SourceReaderManager, SplitStateHandle,
+};
 pub use records::{Records, RecordsWithSplitIds};
 pub use split_reader::{SourceSplit, SplitReader, SplitsChange};
+pub use watermark::{
+    NoOpWatermarkUpdateListener, WatermarkOutputMultiplexer, WatermarkUpdateListener,
+};

@@ -156,9 +156,9 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1793697772.8072944,
-    "seen": 1793697817.4462125,
-    "ast_hash": "b03194b8db8b39edaf52b0cdd623dc82",
+    "mtime": 1793743392.7144651,
+    "seen": 1793744246.1004508,
+    "ast_hash": "44c0568a3f722e6a566697fdd4d892a2",
     "semantic_hash": ""
   },
   "SQL.md": {
@@ -168,9 +168,9 @@
     "semantic_hash": ""
   },
   "docs/support-matrix.md": {
-    "mtime": 1793697945.047507,
-    "seen": 1793701425.9125698,
-    "ast_hash": "86c59f7ed0c351d0123a2288e084631b",
+    "mtime": 1793743392.7140813,
+    "seen": 1793744246.1004574,
+    "ast_hash": "a6500fa68f68a4e0e92a3f137e3e9579",
     "semantic_hash": ""
   },
   "crates/connector-conformance/tests/support/review_regressions.rs": {
@@ -276,9 +276,9 @@
     "semantic_hash": ""
   },
   "crates/connector-base/README.md": {
-    "mtime": 1793738668.3672373,
-    "seen": 1793738757.6489944,
-    "ast_hash": "ae17b02295e8ebaabd5781bbead7501f",
+    "mtime": 1793743377.0020518,
+    "seen": 1793744246.100454,
+    "ast_hash": "86f96a69bafc9bc7468e30511f26c7fe",
     "semantic_hash": ""
   },
   "crates/runtime/Cargo.toml": {
@@ -342,9 +342,9 @@
     "semantic_hash": ""
   },
   "crates/connector-base/src/source/mod.rs": {
-    "mtime": 1793695888.10884,
-    "seen": 1793697817.4459944,
-    "ast_hash": "b18fdb4f1e0ab65ab9f4bb9942762dc0",
+    "mtime": 1793742881.363798,
+    "seen": 1793744246.1003668,
+    "ast_hash": "36ec6c4c73451a1a4587a9817809a804",
     "semantic_hash": ""
   },
   "crates/connector-base/src/source/records.rs": {
@@ -375,6 +375,42 @@
     "mtime": 1793738684.4284418,
     "seen": 1793738757.6487992,
     "ast_hash": "e2cd33bcaf9f8f18b80a6a8c277d4477",
+    "semantic_hash": ""
+  },
+  "crates/connector-base/src/source/output.rs": {
+    "mtime": 1793742864.6145866,
+    "seen": 1793744246.1003695,
+    "ast_hash": "8fc265b5a769987fb493b8446fcd418c",
+    "semantic_hash": ""
+  },
+  "crates/connector-base/src/source/rate_limit.rs": {
+    "mtime": 1793743259.787086,
+    "seen": 1793744246.1003714,
+    "ast_hash": "aa74ad1adba08b706dc45c10c7b2f910",
+    "semantic_hash": ""
+  },
+  "crates/connector-base/src/source/reader.rs": {
+    "mtime": 1793744018.1037827,
+    "seen": 1793744246.100373,
+    "ast_hash": "62145727f8dbfc75555a928145b15716",
+    "semantic_hash": ""
+  },
+  "crates/connector-base/src/source/watermark.rs": {
+    "mtime": 1793741516.2004726,
+    "seen": 1793744246.100378,
+    "ast_hash": "cbcde64c57484ba1ee725c420a59fcd1",
+    "semantic_hash": ""
+  },
+  "crates/connector-base/tests/reader.rs": {
+    "mtime": 1793744150.3886812,
+    "seen": 1793744246.1003864,
+    "ast_hash": "2c91877648144e38d39b87cb5ed7afd9",
+    "semantic_hash": ""
+  },
+  "crates/connector-base/tests/reader_support/mod.rs": {
+    "mtime": 1793744141.1635668,
+    "seen": 1793744246.100388,
+    "ast_hash": "c5904f43d258d3f77785a59e72f81226",
     "semantic_hash": ""
   }
 }

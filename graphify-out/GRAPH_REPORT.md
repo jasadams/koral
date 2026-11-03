@@ -1,22 +1,23 @@
 # Graph Report - flink-connector-runtime  (2026-11-04)
 
 ## Corpus Check
-- 63 files · ~78,016 words
+- 69 files · ~89,586 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 7 file(s) not represented in the graph (top: (none) 6, .toml 1)
 
 ## Summary
-- 2311 nodes · 5285 edges · 120 communities (86 shown, 34 thin omitted)
-- Extraction: 89% EXTRACTED · 11% INFERRED · 0% AMBIGUOUS · INFERRED: 588 edges (avg confidence: 0.76)
+- 2736 nodes · 6356 edges · 145 communities (101 shown, 44 thin omitted)
+- Extraction: 90% EXTRACTED · 10% INFERRED · 0% AMBIGUOUS · INFERRED: 653 edges (avg confidence: 0.72)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `6299f24b`
+- Built from commit: `95b9b3af`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
 - RestoreClaim
+- inline
 - ChangeMode
 - Publication
 - contracts.rs
@@ -70,11 +71,10 @@
 - SplitFetcher
 - FailureCause
 - connector-conformance/tests/support/mod.rs
-- .create_committer
 - Resolution
 - Contributing
 - tests/handover.rs
-- Life
+- .close
 - manager.rs
 - CommitResolution
 - InvalidCode
@@ -86,7 +86,7 @@
 - Koral
 - koral-connector-conformance
 - Contextual
-- Records
+- SplitsChange
 - Failure
 - SourceRequirements
 - snapshot.rs
@@ -95,68 +95,93 @@
 - Factory
 - ActorId
 - Invalid
-- External
-- src/handover.rs
-- accepted
-- Probe
+- runtime/tests/support/mod.rs
+- Handover
+- resolve_one
+- Watermark
 - SplitFetcherManager<E, S>
 - Life
 - Writer
 - authenticate
-- super
+- RecordsWithSplitIds
 - sink_profile
 - SinkBuilder
 - WriterCommand
 - source/fetcher.rs
-- publish
+- owner
 - Connector-base source infrastructure
 - Signal
 - koral-connector-base
 - tests/committer.rs
 - public_driver.rs
-- handover_tests.rs
+- SourceReaderBase<E, T, S, SplitStateT, H, EM, M>
 - decision
 - fetcher_support/review_regressions.rs
 - Reader
 - types/src/lib.rs
 - .submit_resolution
-- AmbiguousSubmit
+- S
 - Runtime committer driver
 - Fence
 - SplitFetcherTask
 - setup_auth
-- cold_boot
+- tests/reader.rs
 - checked_array
 - Fingerprint
+- rate_limit.rs
+- source/mod.rs
+- T
+- MockReader
+- Harness
+- Split
+- recording_multiplexer
+- TestRecord
+- SourceReaderHooks
+- fetcher_support/mod.rs
+- reader_support/mod.rs
+- Reader
+- InjectingManager
+- Handover<T>
+- ProducerControl
+- TestReaderOutput
+- decision
+- Life
+- SplitFetcherTask
+- Fence
+- Event
+- TestHooks
+- .poll
+- .unwrap_ready
+- model_config_schema
 
 ## God Nodes (most connected - your core abstractions)
 1. `Fixture` - 70 edges
 2. `owner()` - 61 edges
-3. `task()` - 51 edges
-4. `ready()` - 39 edges
-5. `rig()` - 34 edges
-6. `publish()` - 32 edges
-7. `prepare()` - 31 edges
-8. `FileModel` - 30 edges
-9. `KafkaModel` - 30 edges
-10. `driver()` - 30 edges
+3. `T` - 51 edges
+4. `task()` - 51 edges
+5. `ready()` - 39 edges
+6. `rig()` - 34 edges
+7. `Harness` - 33 edges
+8. `TestRecord` - 32 edges
+9. `publish()` - 32 edges
+10. `prepare()` - 31 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `changes()` --references--> `ChangeMode`  [INFERRED]
   crates/connector-api/src/identity.rs → crates/connector-api/src/lib.rs
 - `representation()` --references--> `RecoveryRepresentation`  [INFERRED]
   crates/connector-api/src/identity.rs → crates/connector-api/src/lib.rs
-- `prerequisites()` --references--> `Requirement`  [INFERRED]
-  crates/connector-api/src/identity.rs → crates/connector-api/src/lib.rs
-- `bounds()` --references--> `ChangeMode`  [INFERRED]
-  crates/connector-api/src/profiles.rs → crates/connector-api/src/lib.rs
-- `SourceRequirements` --references--> `ChangeMode`  [INFERRED]
-  crates/connector-api/src/profiles.rs → crates/connector-api/src/lib.rs
+- `cancelled_close_wait_keeps_fetcher_owned_until_a_later_join()` --calls--> `park()`  [INFERRED]
+  crates/connector-base/tests/fetcher.rs → crates/connector-base/tests/handover.rs
+- `flink_native_errors_wake_reader_and_failed_empty_assignment_is_not_reaped()` --calls--> `park()`  [INFERRED]
+  crates/connector-base/tests/fetcher.rs → crates/connector-base/tests/handover.rs
+- `flink_close_timeout_keeps_tasks_and_real_native_termination_is_joined()` --calls--> `park()`  [INFERRED]
+  crates/connector-base/tests/fetcher.rs → crates/connector-base/tests/handover.rs
 
 ## Import Cycles
 - None detected.
 
-## Communities (120 total, 34 thin omitted)
+## Communities (145 total, 44 thin omitted)
 
 ### Community 0 - "RestoreClaim"
 Cohesion: 0.22
@@ -171,7 +196,7 @@ Cohesion: 0.16
 Nodes (11): AbandonAuthorization, AuthorizedCommit, CommitAcknowledgement, CommitAuthorization, Committable, EpochRelease, Owner, Publication (+3 more)
 
 ### Community 4 - "contracts.rs"
-Cohesion: 0.08
+Cohesion: 0.07
 Nodes (46): abandonment_suite(), accepted(), AcceptedQueue, binding_suite(), cancel_suite(), cancelled_commit_suite(), capture(), committer_callback_suite() (+38 more)
 
 ### Community 5 - "ArchitectureTests"
@@ -181,10 +206,6 @@ Nodes (4): audit(), check(), ArchitectureTests, CheckLauncherTests
 ### Community 6 - "Lines"
 Cohesion: 0.13
 Nodes (8): budget(), captured_tail(), decoded(), LineFormat, Lines, scalar(), ScalarText, validate_encoding()
-
-### Community 7 - "Fixture"
-Cohesion: 0.07
-Nodes (16): default_config(), Fixture, owner(), restore_permit(), component_scope(), malformed_restore_decoder(), omitted(), review02_file_omitted_commit_cannot_release() (+8 more)
 
 ### Community 8 - "Disk"
 Cohesion: 0.12
@@ -211,8 +232,8 @@ Cohesion: 0.14
 Nodes (4): CommitterInit, SinkFactory, SourceInit, WriterInit
 
 ### Community 15 - "Store"
-Cohesion: 0.11
-Nodes (6): Authority, Persistent, PreparationIdentity, reclaim(), validate_claim(), validate_inventory()
+Cohesion: 0.08
+Nodes (8): AmbiguousSubmit, Authority, Persistent, PreparationIdentity, reclaim(), Store, validate_claim(), validate_inventory()
 
 ### Community 16 - "RowCredit"
 Cohesion: 0.16
@@ -224,7 +245,7 @@ Nodes (24): AttemptFailure, CommitResolution, FailureClass, Cancelled, Closed, F
 
 ### Community 18 - "fetcher_support/mod.rs"
 Cohesion: 0.10
-Nodes (8): Batch, DEADLINE, Gate, Native, park(), Probe, Signal, values()
+Nodes (7): Batch, Paused, Gate, Native, Reader, Signal, values()
 
 ### Community 21 - "Refusal"
 Cohesion: 0.11
@@ -247,8 +268,8 @@ Cohesion: 0.23
 Nodes (4): BoundSchema, ChangeBatch, check_nulls(), Limits
 
 ### Community 27 - "SplitFetcher<E, S>"
-Cohesion: 0.12
-Nodes (8): Custom, SplitFetcher<E, S>, Task, Add, Custom, Fetch, PauseOrResume, Remove
+Cohesion: 0.17
+Nodes (8): SplitFetcher<E, S>, State, Task, Add, Custom, Fetch, PauseOrResume, Remove
 
 ### Community 28 - "Interface contracts"
 Cohesion: 0.13
@@ -307,8 +328,8 @@ Cohesion: 0.20
 Nodes (10): Aggregate extensions, Connectors and delivery, Current documentation, Enforcement and completion, Expression and local-query boundaries, Koral architecture, Module model, Product boundary (+2 more)
 
 ### Community 47 - "tests/fetcher.rs"
-Cohesion: 0.14
-Nodes (20): flink_close_continues_draining_after_native_batch_recycle_failure(), flink_close_drains_retired_fetchers_and_recycles_queued_batches(), flink_close_timeout_keeps_tasks_and_real_native_termination_is_joined(), flink_dropping_final_batch_does_not_claim_records_processed(), flink_empty_and_removed_splits_keep_finished_ids_in_native_batches(), flink_fetch_and_close_errors_preserve_first_and_suppressed_failures(), flink_full_put_wake_preserves_exact_batch_and_finishes_only_after_enqueue(), flink_idle_and_sticky_availability_follow_finished_batch_enqueue() (+12 more)
+Cohesion: 0.11
+Nodes (17): cancelled_close_wait_keeps_fetcher_owned_until_a_later_join(), flink_close_continues_draining_after_native_batch_recycle_failure(), flink_close_drains_retired_fetchers_and_recycles_queued_batches(), flink_close_timeout_keeps_tasks_and_real_native_termination_is_joined(), flink_dropping_final_batch_does_not_claim_records_processed(), flink_empty_and_removed_splits_keep_finished_ids_in_native_batches(), flink_full_put_wake_preserves_exact_batch_and_finishes_only_after_enqueue(), flink_idle_and_sticky_availability_follow_finished_batch_enqueue() (+9 more)
 
 ### Community 48 - "config_policy_identity"
 Cohesion: 0.13
@@ -323,28 +344,28 @@ Cohesion: 0.18
 Nodes (10): Lifecycle, Capturing, Closed, Closing, Ended, Paused, Poisoned, Prepared (+2 more)
 
 ### Community 51 - "schema"
-Cohesion: 0.18
-Nodes (12): assert_source_row(), config_for(), foundation_failure_keeps_actionable_context(), foundation_file_compatible_restore(), foundation_file_historical_commit_rotation(), foundation_kafka_compatible_restore(), foundation_kafka_historical_commit_rotation(), foundation_operational_config_does_not_change_recovery_identity() (+4 more)
+Cohesion: 0.20
+Nodes (13): assert_source_row(), config_for(), foundation_failure_keeps_actionable_context(), foundation_file_compatible_restore(), foundation_file_historical_commit_rotation(), foundation_kafka_compatible_restore(), foundation_kafka_historical_commit_rotation(), foundation_operational_config_does_not_change_recovery_identity() (+5 more)
 
 ### Community 52 - "AcceptedChange"
 Cohesion: 0.14
 Nodes (10): AcceptedChange, EventClock, Progress, RowImage, RowRef, RowTransition, TriggerContext, Ambiguous (+2 more)
 
 ### Community 53 - "review_regressions.rs"
-Cohesion: 0.06
-Nodes (70): accepted(), ready(), abandon_retry(), artifacts(), cancel_chunked(), chunks(), close_after_failure(), close_committer_after_failure() (+62 more)
+Cohesion: 0.04
+Nodes (74): abandon_retry(), cancel_chunked(), chunks(), close_after_failure(), component_scope(), control_cycles(), control_reopens_output(), delayed() (+66 more)
 
 ### Community 55 - "SplitFetcher"
-Cohesion: 0.19
-Nodes (7): ErrorHandler, FetchTask, FetchTask<E>, Runner, Runner<E, S>, SplitFetcher, SynchronizationBatch<E>
+Cohesion: 0.16
+Nodes (6): ErrorHandler, FetchTask, FetchTask<E>, Runner, Runner<E, S>, SynchronizationBatch<E>
 
 ### Community 56 - "FailureCause"
 Cohesion: 0.18
 Nodes (11): FailureCause, Authentication, IncompatibleState, Integrity, Internal, InvalidInput, Permission, ResourceLimit (+3 more)
 
 ### Community 57 - "connector-conformance/tests/support/mod.rs"
-Cohesion: 0.09
-Nodes (7): config_schema(), Counter, LIMITS, MANIFEST, RECOVERY, RESTART, participant!
+Cohesion: 0.12
+Nodes (6): Counter, LIMITS, MANIFEST, RECOVERY, RESTART, Signal
 
 ### Community 59 - "Resolution"
 Cohesion: 0.33
@@ -355,16 +376,12 @@ Cohesion: 0.29
 Nodes (7): Changes and verification, Connector authoring proof, Contributing, Documentation, Extending the engine, Read the contracts, Supported contract checks
 
 ### Community 61 - "tests/handover.rs"
-Cohesion: 0.16
-Nodes (21): cancelled_close_wait_keeps_fetcher_owned_until_a_later_join(), after_wake(), all_consumers_are_notified_but_availability_is_not_a_reservation(), availability_snapshots_survive_drain_and_late_subscription(), basics_fifo_capacity_and_empty_poll(), cancellation_returns_registration_and_drops_only_unqueued_owned_item(), cancelled_parked_or_signalled_putter_does_not_strand_another(), concurrent_empty_poll_subscription_race_never_loses_a_wake() (+13 more)
-
-### Community 62 - "Life"
-Cohesion: 0.15
-Nodes (3): Life, ModelDiscovery, Signal
+Cohesion: 0.07
+Nodes (25): Reenter, Probe, Reader, registered_full_put_wake_keeps_last_records_until_enqueue_before_finished_callback(), Split, after_wake(), all_consumers_are_notified_but_availability_is_not_a_reservation(), availability_snapshots_survive_drain_and_late_subscription() (+17 more)
 
 ### Community 63 - "manager.rs"
-Cohesion: 0.11
-Nodes (7): FetcherResult, FinishedHook, Shared, SingleThreadFetcherManager, SingleThreadFetcherManager<E, S>, SplitFetcherManager, SourceSplit
+Cohesion: 0.08
+Nodes (8): SplitFetcher, Shared, SingleThreadFetcherManager, SingleThreadFetcherManager<E, S>, SplitFetcherManager, Records, SourceSplit, SplitReader
 
 ### Community 64 - "CommitResolution"
 Cohesion: 0.25
@@ -398,12 +415,12 @@ Nodes (3): Check the contracts, Koral, Project contracts
 Cohesion: 0.27
 Nodes (3): Contextual, Contextual<C>, Invalid
 
-### Community 76 - "Records"
+### Community 76 - "SplitsChange"
 Cohesion: 0.14
-Nodes (6): Records, SplitReader, SplitsChange, Addition, Removal, SplitsChange<'_, S>
+Nodes (6): SplitsChange, Addition, Removal, SplitsChange<'_, S>, GatedReader, ReentrantReader
 
 ### Community 77 - "Failure"
-Cohesion: 0.07
+Cohesion: 0.06
 Nodes (24): Admission, Accepted, Busy, Refused, Bounds, CommitterOperator, CommitterOperator<C>, Completion (+16 more)
 
 ### Community 78 - "SourceRequirements"
@@ -412,7 +429,7 @@ Nodes (19): Boundedness, Bounded, Unbounded, ClockSupport, None, PreservedTrigge
 
 ### Community 79 - "snapshot.rs"
 Cohesion: 0.13
-Nodes (7): BeforeWrite, KIND, Page, RECOVERY, Shared, Snapshot, SourceBuilder
+Nodes (6): BeforeWrite, KIND, Page, RECOVERY, Shared, Snapshot
 
 ### Community 81 - "authoring.rs"
 Cohesion: 0.13
@@ -422,105 +439,173 @@ Nodes (22): authoring_public_registry_driver_runs_three_distinct_protocols(), au
 Cohesion: 0.14
 Nodes (4): Definition, identity(), sink_profile(), source_profile()
 
-### Community 85 - "External"
-Cohesion: 0.29
-Nodes (7): External, Marker, Transaction, Marker, Markers, Transaction, Transactions
+### Community 85 - "runtime/tests/support/mod.rs"
+Cohesion: 0.13
+Nodes (14): whole_decision_validation_routes_only_actor_material_and_admission_wakes_idle_driver(), binding(), External, Marker, Transaction, identity(), limits(), participant! (+6 more)
 
-### Community 86 - "src/handover.rs"
-Cohesion: 0.10
-Nodes (15): ActivePut, Availability, Available, Handover, Handover<T>, Inner, Lifecycle, Producer (+7 more)
+### Community 86 - "Handover"
+Cohesion: 0.25
+Nodes (9): ActivePut, Availability, Available, Handover, Inner, Lifecycle, Producer, ProducerState (+1 more)
 
-### Community 87 - "accepted"
-Cohesion: 0.09
-Nodes (12): decision(), WrongReceipt, abandon_authorization(), ready_life(), recover(), resolve_one(), resolve_with(), review04_file_unpublished_tail_reconciled() (+4 more)
+### Community 87 - "resolve_one"
+Cohesion: 0.18
+Nodes (5): abandon_authorization(), ready_life(), resolve_one(), resolve_with(), review08_control_memory_and_duplicate_tracking_bounded()
+
+### Community 88 - "Watermark"
+Cohesion: 0.07
+Nodes (14): Watermark, .MAX_WATERMARK, CombinedWatermarkStatus, DeferredOutput, IdlenessState, Active, Idle, Unknown (+6 more)
 
 ### Community 89 - "SplitFetcherManager<E, S>"
 Cohesion: 0.12
-Nodes (3): FetcherErrors, Shared<E, S>, SplitFetcherManager<E, S>
+Nodes (4): FetcherErrors, Shared<E, S>, SplitFetcherManager<E, S>, fetcher_errors()
 
-### Community 91 - "Writer"
-Cohesion: 0.10
-Nodes (3): PAGE_LIMITS, Reader, Writer
-
-### Community 93 - "super"
-Cohesion: 0.15
-Nodes (5): Batch, Probe, Reader, registered_full_put_wake_keeps_last_records_until_enqueue_before_finished_callback(), Split
+### Community 92 - "authenticate"
+Cohesion: 0.22
+Nodes (3): authenticate(), diagnostic(), SourceBuilder
 
 ### Community 96 - "WriterCommand"
 Cohesion: 0.25
 Nodes (7): CaptureRequest, WriterCommand, Capture, FailCapture, Finish, Prepare, Release
 
 ### Community 97 - "source/fetcher.rs"
-Cohesion: 0.13
-Nodes (9): Inner, native_call(), RecordsProcessed, RunningTask, Change, Fetch, SplitFetcherTask, State (+1 more)
+Cohesion: 0.21
+Nodes (6): FetcherResult, FinishedHook, Inner, native_call(), RecordsProcessed, SynchronizationBatch
 
-### Community 98 - "publish"
-Cohesion: 0.16
-Nodes (12): prepare(), publish(), release_source(), review03_bounded_recovery_refuses_instead_of_omitting_obligations(), review05_file_stale_prepare_refused(), review05_kafka_stale_prepare_refused(), review17_file_pending_restore_revalidates_before_reconciliation(), review17_kafka_pending_restore_revalidates_before_reconciliation() (+4 more)
+### Community 98 - "owner"
+Cohesion: 0.20
+Nodes (30): prepare(), publish(), default_config(), owner(), restore_permit(), task(), accepted(), ready() (+22 more)
 
 ### Community 99 - "Connector-base source infrastructure"
-Cohesion: 0.33
-Nodes (6): API and ownership, Connector-base source infrastructure, Integration gaps, Native split fetchers, Pinned upstream and adaptations, Upstream test mapping
+Cohesion: 0.29
+Nodes (7): API and ownership, Connector-base source infrastructure, Integration gaps, Native split fetchers, Pinned upstream and adaptations, Source reader base, Upstream test mapping
 
 ### Community 100 - "Signal"
-Cohesion: 0.12
-Nodes (4): Mail, Port, review_minor_m2_executing_effect_retains_resource_close_and_slot_reservations(), Signal
+Cohesion: 0.08
+Nodes (5): Mail, Port, Probe, review_minor_m2_executing_effect_retains_resource_close_and_slot_reservations(), Signal
 
 ### Community 103 - "tests/committer.rs"
-Cohesion: 0.13
-Nodes (48): Batch, accepted(), admission_checks_full_actor_binding_and_stale_authorization(), bounded_admission_counts_unread_completions_and_returns_unchanged_busy_input(), bounds(), busy_and_diagnosed_refusal_preserve_obligations_without_busy_spin(), cancellation_finish_and_drop_never_dispatch_or_abandon_queued_obligations(), complete() (+40 more)
+Cohesion: 0.21
+Nodes (40): Batch, accepted(), admission_checks_full_actor_binding_and_stale_authorization(), bounded_admission_counts_unread_completions_and_returns_unchanged_busy_input(), bounds(), busy_and_diagnosed_refusal_preserve_obligations_without_busy_spin(), cancellation_finish_and_drop_never_dispatch_or_abandon_queued_obligations(), complete() (+32 more)
 
 ### Community 104 - "public_driver.rs"
 Cohesion: 0.12
 Nodes (12): assert_batch(), bind(), Case, decide(), exercise(), exercise_restore(), Harness, recover() (+4 more)
+
+### Community 105 - "SourceReaderBase<E, T, S, SplitStateT, H, EM, M>"
+Cohesion: 0.10
+Nodes (10): ReaderOutput, InputStatus, EndOfInput, MoreAvailable, NothingAvailable, MoveToNextSplitError, FinishCurrentFetch, UnknownSplit (+2 more)
 
 ### Community 106 - "decision"
 Cohesion: 0.11
 Nodes (5): Recovered, decision(), NoRestore, Once, Store
 
 ### Community 107 - "fetcher_support/review_regressions.rs"
-Cohesion: 0.14
-Nodes (10): GatedReader, isolated(), ReentrantReader, review_close_drainer_runs_while_retired_fetcher_occupies_supplied_blocking_pool(), review_m1_custom_wake_reenters_controls_and_assignment(), review_m1_reader_wake_reenters_manager_and_fetcher(), review_m2_blocked_native_recycle_does_not_block_close_timeout(), review_m3_expired_drainer_is_reaped_before_needed_successor() (+2 more)
+Cohesion: 0.30
+Nodes (8): isolated(), review_close_drainer_runs_while_retired_fetcher_occupies_supplied_blocking_pool(), review_m1_custom_wake_reenters_controls_and_assignment(), review_m1_reader_wake_reenters_manager_and_fetcher(), review_m2_blocked_native_recycle_does_not_block_close_timeout(), review_m3_expired_drainer_is_reaped_before_needed_successor(), review_m3_retry_cannot_overtake_retained_native_batch_recycle(), review_minor_warns_for_drainer_only_timeout()
 
 ### Community 108 - "Reader"
-Cohesion: 0.10
-Nodes (11): Event, Added, Close, Fetch, Paused, Removed, Returned, Wake (+3 more)
+Cohesion: 0.15
+Nodes (10): Event, Added, Close, Fetch, Removed, Returned, Wake, Harness (+2 more)
 
 ### Community 110 - ".submit_resolution"
-Cohesion: 0.26
+Cohesion: 0.23
 Nodes (3): Effect, resolution(), Work
+
+### Community 111 - "S"
+Cohesion: 0.14
+Nodes (7): RateLimiterStrategy, RecordEvaluator, SingleThreadFetcherManager<E, S>, SingleThreadMultiplexSourceReaderBase, SingleThreadMultiplexSourceReaderBase<E, T, S, SplitStateT, H, EM>, SourceReaderBase, SourceReaderManager
 
 ### Community 112 - "Runtime committer driver"
 Cohesion: 0.50
 Nodes (4): Ownership and integration, Runtime committer driver, Translated tests, Upstream mapping and adaptations
 
-### Community 115 - "SplitFetcherTask"
+### Community 117 - "tests/reader.rs"
 Cohesion: 0.12
-Nodes (3): RecordsWithSplitIds, GatedBatch, ReentrantTask
+Nodes (22): EndOfStreamAt, flink_add_split_to_existing_fetcher(), flink_availability_tracks_current_fetch_and_queue(), flink_eof_evaluator_removes_split_and_suppresses_marker(), flink_eof_on_one_split_leaves_the_other_split_intact(), flink_eof_removal_survives_emitter_error_with_collect_time_state(), flink_fetcher_error_surfaces_instead_of_idle_or_end(), flink_finish_error_clears_current_fetch_without_recycle() (+14 more)
 
-### Community 117 - "cold_boot"
-Cohesion: 0.33
-Nodes (4): values(), cold_boot(), review01_file_restart_from_only_durable_bytes(), review01_restart_discovers_authoritative_frontier_without_local_id()
+### Community 120 - "rate_limit.rs"
+Cohesion: 0.12
+Nodes (9): GatedPermit, GatedRateLimiter, GatedState, no_op(), NoOpRateLimiter, NoOpRateLimiterStrategy, per_checkpoint(), PerCheckpointRateLimiterStrategy (+1 more)
+
+### Community 121 - "source/mod.rs"
+Cohesion: 0.13
+Nodes (11): NO_TIMESTAMP, RecordOutput, SourceOutputWithWatermarks, SourceOutputWithWatermarks<T>, TimestampAssigner, WatermarkGenerator, WatermarkOutput, RecordEmitter (+3 more)
+
+### Community 122 - "T"
+Cohesion: 0.16
+Nodes (9): SourceOutput, EofSourceOutput, EofSourceOutput<T, S, SplitStateT, H>, RateLimitingSourceOutput, RateLimitingSourceOutput<T>, SplitContext, SplitStateHandle, T (+1 more)
+
+### Community 123 - "MockReader"
+Cohesion: 0.12
+Nodes (3): Batch, MockReader, ReaderState
+
+### Community 125 - "Split"
+Cohesion: 0.14
+Nodes (6): ControlledRateLimiter, ControlledRateLimiterStrategy, Paused, LimiterState, Split, splits()
+
+### Community 126 - "recording_multiplexer"
+Cohesion: 0.16
+Nodes (14): flink_deferred_watermark_multiplexer_combines_on_periodic_emit(), flink_duplicate_watermark_output_registration_panics(), flink_immediate_updates_account_for_deferred_state(), flink_missing_watermark_output_panics(), flink_removing_a_low_split_unblocks_the_watermark(), flink_removing_highest_does_not_retract_the_watermark(), flink_removing_lowest_does_not_immediately_advance(), flink_watermark_multiplexer_advances_on_idleness_and_reactivates() (+6 more)
+
+### Community 127 - "TestRecord"
+Cohesion: 0.17
+Nodes (8): OnEventWatermarkGenerator, SharedSplitOutput, TestEmitter, TestRecord, Active, Idle, Value, values()
+
+### Community 128 - "SourceReaderHooks"
+Cohesion: 0.14
+Nodes (3): SourceEvent, SourceReaderHooks, SplitContext<T, S, SplitStateT>
+
+### Community 129 - "fetcher_support/mod.rs"
+Cohesion: 0.16
+Nodes (4): bounded(), DEADLINE, park(), Probe
+
+### Community 130 - "reader_support/mod.rs"
+Cohesion: 0.16
+Nodes (7): ControlledPermit, CustomEvent, DEADLINE, OutputLog, RecordingWatermarkOutput, SplitRecordOutput, TestReader
+
+### Community 132 - "InjectingManager"
+Cohesion: 0.19
+Nodes (5): flink_add_splits_initializes_state_and_hands_to_manager(), flink_all_fetchers_shutdown_with_leftover_queue_element_reports_more_available(), flink_pause_resume_routes_exact_assigned_splits(), harness_event(), InjectingManager
+
+### Community 134 - "ProducerControl"
+Cohesion: 0.29
+Nodes (5): Producer<T>, ProducerControl, PutError, Interrupted, Released
+
+### Community 138 - "SplitFetcherTask"
+Cohesion: 0.25
+Nodes (5): RunningTask, Change, Custom, Fetch, SplitFetcherTask
+
+### Community 139 - "Fence"
+Cohesion: 0.22
+Nodes (4): Fence, FirstPoll, flink_gated_rate_limiter_rejects_zero_events(), flink_reader_output_reuses_split_identity()
+
+### Community 140 - "Event"
+Cohesion: 0.25
+Nodes (7): Event, Added, Close, Fetch, Removed, Returned, Wake
+
+### Community 141 - "TestHooks"
+Cohesion: 0.36
+Nodes (3): HookLog, TestHooks, TestState
 
 ## Knowledge Gaps
-- **207 isolated node(s):** `Source`, `Writer`, `Committer`, `Publish`, `Recover` (+202 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 662 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **34 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **222 isolated node(s):** `Source`, `Writer`, `Committer`, `Publish`, `Recover` (+217 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 731 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **44 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Fixture` connect `Fixture` to `publish`, `contracts.rs`, `source_profile`, `authoring.rs`, `FileModel`, `schema`, `review_regressions.rs`, `cold_boot`, `accepted`, `KafkaModel`, `sink_profile`, `connector-conformance/tests/support/mod.rs`?**
-  _High betweenness centrality (0.057) - this node is a cross-community bridge._
+- **Why does `Fixture` connect `Fixture` to `owner`, `contracts.rs`, `source_profile`, `authoring.rs`, `FileModel`, `schema`, `review_regressions.rs`, `resolve_one`, `KafkaModel`, `sink_profile`, `connector-conformance/tests/support/mod.rs`?**
+  _High betweenness centrality (0.036) - this node is a cross-community bridge._
 - **Are the 45 inferred relationships involving `Fixture` (e.g. with `abandonment_suite()` and `binding_suite()`) actually correct?**
   _`Fixture` has 45 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `Source`, `Writer`, `Committer` to the rest of the system?**
-  _207 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `ChangeMode` be split into smaller, more focused modules?**
-  _Cohesion score 0.09090909090909091 - nodes in this community are weakly interconnected._
-- **Why does `schema()` connect `contracts.rs` to `.submit_control`, `Lines`, `Fixture`, `Definition`, `Invalid`, `schema`, `setup_auth`, `review_regressions.rs`, `Definition`, `connector-conformance/tests/support/mod.rs`, `Life`?**
-  _High betweenness centrality (0.035) - this node is a cross-community bridge._
+  _222 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Should `inline` be split into smaller, more focused modules?**
+  _Cohesion score 0.1437908496732026 - nodes in this community are weakly interconnected._
+- **Why does `SplitFetcherTask` connect `SplitFetcherTask` to `source/fetcher.rs`, `Fence`, `tests/fetcher.rs`, `Fence`, `SplitFetcherTask`, `source/mod.rs`, `SplitFetcher<E, S>`?**
+  _High betweenness centrality (0.031) - this node is a cross-community bridge._
 - **Are the 51 inferred relationships involving `owner()` (e.g. with `abandonment_suite()` and `binding_suite()`) actually correct?**
   _`owner()` has 51 INFERRED edges - model-reasoned connections that need verification._
-- **Should `contracts.rs` be split into smaller, more focused modules?**
-  _Cohesion score 0.07740384615384616 - nodes in this community are weakly interconnected._
+- **Should `ChangeMode` be split into smaller, more focused modules?**
+  _Cohesion score 0.09090909090909091 - nodes in this community are weakly interconnected._

@@ -1,0 +1,329 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to you under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// Modified for Koral from flink-core WatermarkOutputMultiplexer and
+// CombinedWatermarkStatus at the module pin.
+
+//! Per-split watermark and idleness aggregation.
+//!
+//! Flink's multiplexer is deliberately not thread safe. Split outputs share
+//! their per-split state through `Rc<RefCell<_>>`; a later source adapter owns
+//! the single-threaded output registry.
+
+use super::output::{Watermark, WatermarkOutput};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// A callback for propagating changes to split-based watermarks.
+pub trait WatermarkUpdateListener {
+    /// Called when the watermark increases.
+    fn on_watermark_update(&mut self, watermark: i64);
+
+    /// Called when the idle state changes.
+    fn on_idle_update(&mut self, idle: bool);
+}
+
+/// A listener that ignores all updates.
+#[derive(Default)]
+pub struct NoOpWatermarkUpdateListener;
+
+impl WatermarkUpdateListener for NoOpWatermarkUpdateListener {
+    fn on_watermark_update(&mut self, _watermark: i64) {}
+
+    fn on_idle_update(&mut self, _idle: bool) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdlenessState {
+    /// A newly registered output holds the combined watermark back, but is not
+    /// evidence that it is producing.
+    Unknown,
+    Active,
+    Idle,
+}
+
+struct PartialWatermark {
+    watermark: i64,
+    idleness_state: IdlenessState,
+    on_watermark_update: Rc<RefCell<dyn WatermarkUpdateListener>>,
+}
+
+impl PartialWatermark {
+    fn new(on_watermark_update: Rc<RefCell<dyn WatermarkUpdateListener>>) -> Self {
+        Self {
+            watermark: i64::MIN,
+            idleness_state: IdlenessState::Unknown,
+            on_watermark_update,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.idleness_state == IdlenessState::Idle
+    }
+
+    fn is_active(&self) -> bool {
+        self.idleness_state == IdlenessState::Active
+    }
+
+    /// Setting a watermark clears idleness. Returns true only when the
+    /// watermark actually advanced.
+    fn set_watermark(&mut self, watermark: i64) -> bool {
+        self.set_idle(false);
+        let updated = watermark > self.watermark;
+        if updated {
+            self.on_watermark_update
+                .borrow_mut()
+                .on_watermark_update(watermark);
+            self.watermark = self.watermark.max(watermark);
+        }
+        updated
+    }
+
+    fn set_idle(&mut self, idle: bool) {
+        self.idleness_state = if idle {
+            IdlenessState::Idle
+        } else {
+            IdlenessState::Active
+        };
+        self.on_watermark_update.borrow_mut().on_idle_update(idle);
+    }
+}
+
+/// The combined watermark over all registered per-output states.
+struct CombinedWatermarkStatus {
+    partial_watermarks: Vec<Rc<RefCell<PartialWatermark>>>,
+    combined_watermark: i64,
+    idle: bool,
+}
+
+impl CombinedWatermarkStatus {
+    fn new() -> Self {
+        Self {
+            partial_watermarks: Vec::new(),
+            combined_watermark: i64::MIN,
+            idle: false,
+        }
+    }
+
+    fn add(&mut self, element: Rc<RefCell<PartialWatermark>>) {
+        self.partial_watermarks.push(element);
+    }
+
+    fn remove(&mut self, element: &Rc<RefCell<PartialWatermark>>) -> bool {
+        let position = self
+            .partial_watermarks
+            .iter()
+            .position(|candidate| Rc::ptr_eq(candidate, element));
+        position.is_some_and(|position| {
+            self.partial_watermarks.remove(position);
+            true
+        })
+    }
+
+    fn has_active_output(&self) -> bool {
+        self.partial_watermarks
+            .iter()
+            .any(|partial| partial.borrow().is_active())
+    }
+
+    /// Returns true if the combined watermark advanced.
+    fn update_combined_watermark(&mut self) -> bool {
+        if self.partial_watermarks.is_empty() {
+            return false;
+        }
+
+        let mut maximum_over_all_outputs = i64::MIN;
+        let mut minimum_over_all_active_outputs = i64::MAX;
+        let mut all_idle = true;
+
+        for partial in &self.partial_watermarks {
+            let partial = partial.borrow();
+            maximum_over_all_outputs = maximum_over_all_outputs.max(partial.watermark);
+            if !partial.is_idle() {
+                minimum_over_all_active_outputs =
+                    minimum_over_all_active_outputs.min(partial.watermark);
+                all_idle = false;
+            }
+        }
+
+        self.idle = all_idle;
+        let combined_watermark = if all_idle {
+            // All splits are idle: flush the maximum so idleness ordering cannot
+            // make the result race-dependent.
+            maximum_over_all_outputs
+        } else {
+            // Active splits determine progress; idle splits do not hold it back.
+            minimum_over_all_active_outputs
+        };
+
+        if combined_watermark > self.combined_watermark {
+            self.combined_watermark = combined_watermark;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct MultiplexerState {
+    underlying_output: Box<dyn WatermarkOutput>,
+    watermark_per_output_id: HashMap<String, Rc<RefCell<PartialWatermark>>>,
+    combined_watermark_status: CombinedWatermarkStatus,
+}
+
+impl MultiplexerState {
+    fn update_combined_watermark(&mut self) {
+        if self.combined_watermark_status.update_combined_watermark() {
+            self.underlying_output.emit_watermark(Watermark::new(
+                self.combined_watermark_status.combined_watermark,
+            ));
+        }
+
+        if self.combined_watermark_status.idle {
+            self.underlying_output.mark_idle();
+        } else if self.combined_watermark_status.has_active_output() {
+            self.underlying_output.mark_active();
+        }
+    }
+}
+
+/// Combines watermark and idleness updates of multiple splits into one output.
+#[derive(Clone)]
+pub struct WatermarkOutputMultiplexer {
+    inner: Rc<RefCell<MultiplexerState>>,
+}
+
+impl WatermarkOutputMultiplexer {
+    pub fn new(underlying_output: Box<dyn WatermarkOutput>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(MultiplexerState {
+                underlying_output,
+                watermark_per_output_id: HashMap::new(),
+                combined_watermark_status: CombinedWatermarkStatus::new(),
+            })),
+        }
+    }
+
+    /// Register an output that reports to the given listener.
+    ///
+    /// Panics if the ID is already registered, as upstream's `checkState`.
+    pub fn register_new_output_with_listener(
+        &self,
+        id: &str,
+        on_watermark_update: Rc<RefCell<dyn WatermarkUpdateListener>>,
+    ) {
+        let output_state = Rc::new(RefCell::new(PartialWatermark::new(on_watermark_update)));
+        let mut inner = self.inner.borrow_mut();
+        assert!(
+            !inner.watermark_per_output_id.contains_key(id),
+            "already contains an output for ID {id}"
+        );
+        inner
+            .watermark_per_output_id
+            .insert(id.to_owned(), output_state.clone());
+        inner.combined_watermark_status.add(output_state);
+    }
+
+    /// Register an output with a no-op listener.
+    pub fn register_new_output(&self, id: &str) {
+        self.register_new_output_with_listener(
+            id,
+            Rc::new(RefCell::new(NoOpWatermarkUpdateListener)),
+        );
+    }
+
+    pub fn unregister_output(&self, id: &str) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let Some(output) = inner.watermark_per_output_id.remove(id) else {
+            return false;
+        };
+        inner.combined_watermark_status.remove(&output);
+        true
+    }
+
+    /// An output whose updates can immediately advance the combined watermark.
+    pub fn get_immediate_output(&self, output_id: &str) -> Box<dyn WatermarkOutput> {
+        let state = self.output_state(output_id);
+        Box::new(ImmediateOutput {
+            state,
+            multiplexer: self.inner.clone(),
+        })
+    }
+
+    /// An output whose updates are combined only by [`Self::on_periodic_emit`].
+    pub fn get_deferred_output(&self, output_id: &str) -> Box<dyn WatermarkOutput> {
+        let state = self.output_state(output_id);
+        Box::new(DeferredOutput { state })
+    }
+
+    /// Combine all outstanding deferred watermark updates.
+    pub fn on_periodic_emit(&self) {
+        self.inner.borrow_mut().update_combined_watermark();
+    }
+
+    fn output_state(&self, output_id: &str) -> Rc<RefCell<PartialWatermark>> {
+        self.inner
+            .borrow()
+            .watermark_per_output_id
+            .get(output_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no output registered under id {output_id}"))
+    }
+}
+
+struct ImmediateOutput {
+    state: Rc<RefCell<PartialWatermark>>,
+    multiplexer: Rc<RefCell<MultiplexerState>>,
+}
+
+impl WatermarkOutput for ImmediateOutput {
+    fn emit_watermark(&mut self, watermark: Watermark) {
+        let timestamp = watermark.timestamp();
+        let was_updated = self.state.borrow_mut().set_watermark(timestamp);
+        let should_update = {
+            let inner = self.multiplexer.borrow();
+            was_updated && timestamp > inner.combined_watermark_status.combined_watermark
+        };
+        if should_update {
+            self.multiplexer.borrow_mut().update_combined_watermark();
+        }
+    }
+
+    fn mark_idle(&mut self) {
+        self.state.borrow_mut().set_idle(true);
+        self.multiplexer.borrow_mut().update_combined_watermark();
+    }
+
+    fn mark_active(&mut self) {
+        self.state.borrow_mut().set_idle(false);
+        self.multiplexer.borrow_mut().update_combined_watermark();
+    }
+}
+
+struct DeferredOutput {
+    state: Rc<RefCell<PartialWatermark>>,
+}
+
+impl WatermarkOutput for DeferredOutput {
+    fn emit_watermark(&mut self, watermark: Watermark) {
+        self.state.borrow_mut().set_watermark(watermark.timestamp());
+    }
+
+    fn mark_idle(&mut self) {
+        self.state.borrow_mut().set_idle(true);
+    }
+
+    fn mark_active(&mut self) {
+        self.state.borrow_mut().set_idle(false);
+    }
+}
