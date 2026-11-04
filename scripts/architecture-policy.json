@@ -1,9 +1,7 @@
 {
-  "koral-types": {"role": "types", "allows": [], "external": ["arrow-array", "arrow-schema", "sha2"]},
-  "koral-checkpoint": {"role": "checkpoint", "allows": ["koral-types"]},
+  "koral-types": {"role": "types", "allows": [], "external": ["arrow-array", "arrow-schema"]},
   "koral-connector-base": {"role": "connector-base", "allows": [], "external": ["tokio", "parking_lot"]},
-  "koral-runtime": {"role": "runtime", "allows": ["koral-types", "koral-checkpoint", "koral-operator-api"]},
-  "koral-operator-api": {"role": "operator-api", "allows": ["koral-types", "koral-checkpoint"]},
-  "koral-connector-api": {"role": "connector-api", "allows": ["koral-types", "koral-checkpoint", "koral-operator-api"], "external": ["arrow-array"]},
-  "koral-connector-conformance": {"role": "conformance", "allows": ["koral-types", "koral-checkpoint", "koral-operator-api", "koral-connector-api"], "external": ["arrow-array", "arrow-schema"]}
+  "koral-runtime": {"role": "runtime", "allows": ["koral-types", "koral-operator-api"], "external": ["arrow-array", "arrow-schema"]},
+  "koral-operator-api": {"role": "operator-api", "allows": ["koral-types"]},
+  "koral-connector-conformance": {"role": "conformance", "allows": ["koral-types", "koral-operator-api", "koral-runtime"], "external": ["arrow-array", "arrow-schema"]}
 }

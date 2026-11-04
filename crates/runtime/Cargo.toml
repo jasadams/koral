@@ -7,8 +7,11 @@ license = "Apache-2.0"
 
 [dependencies]
 koral-types.workspace = true
-koral-checkpoint.workspace = true
 koral-operator-api.workspace = true
+
+[dev-dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
 
 [lints]
 workspace = true

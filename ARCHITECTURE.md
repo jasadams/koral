@@ -70,23 +70,20 @@ validation. No production dependency closure may include test support.
 |---|---|---|
 | `koral-types` | IDs, schemas, batch/change/time/control vocabulary | None |
 | `koral-plan` | Typed graph, bindings, native expression/rowset registration ports, shared physical codecs/readers | types |
-| `koral-checkpoint` | Shared DTOs, storage ports, publication/fencing/restore/commit-decision logic | types |
-| `koral-state-api` | Owned bounded state access, snapshots, write scopes, resource/capture contracts | types, checkpoint |
-| `koral-operator-api` | Operator/source/sink execution interfaces and narrow contexts | types, plan, checkpoint, state-api |
+| `koral-state-api` | Owned bounded state access, snapshots, write scopes, resource/capture contracts | types |
+| `koral-operator-api` | Sink traits (Flink sink2); operator contexts as they are added | types |
 | `koral-aggregate-api` | Function definitions, eligibility, kernel/state contracts | types, plan, state-api |
-| `koral-connector-api` | Configuration/schema binding, capabilities, factories | types, checkpoint, operator-api |
-| `koral-sql` | SQL parsing, name/type/correlation binding, lowering and capability validation | types, plan, operator-api, aggregate-api, connector-api |
-| `koral-runtime` | Scheduling, row queues, supervision, control and one checkpoint coordinator module | types, plan, checkpoint, operator-api, state-api |
-| `koral-connector-base` | Ported shared reader/fetcher handover and connector execution machinery | connector-api and its inward contracts; never runtime or concrete connectors |
+| `koral-sql` | SQL parsing, name/type/correlation binding, lowering and capability validation | types, plan, operator-api, aggregate-api |
+| `koral-runtime` | Scheduling, row queues, supervision, control and one checkpoint coordinator module | types, plan, operator-api, state-api |
+| `koral-connector-base` | Ported shared reader/fetcher handover and connector execution machinery | operator-api and types; never runtime or concrete connectors |
 | `koral-aggregate-execution` | Shared scalar/indexed/bounded-replay aggregation machinery | types, plan, aggregate-api, state-api |
 | `koral-local-query` | Bounded finite execution over explicit event/stored-value bindings | types, plan |
 | Standard aggregates or justified specialist aggregate crate | Its functions, eligibility, kernels and durable member layout | aggregate-api, types, plan, state-api |
-| Operator family | Group/window/session/join/state-table lifecycle | operator-api, types, plan, checkpoint, state-api, aggregate-api, aggregate-execution, local-query |
+| Operator family | Group/window/session/join/state-table lifecycle | operator-api, types, plan, state-api, aggregate-api, aggregate-execution, local-query |
 | Native expression/rowset feature | SQL/JSON, regex, arrays or typed rowsets | types, plan |
-| Connector implementation | Selected source/sink and external client details | connector-base, connector-api and its inward contracts |
-| Reusable format implementation | Encoding/decoding without transport or delivery ownership | connector-api and its inward contracts |
-| State adapter | Physical working state and capture/restore adapter | state-api, checkpoint, types |
-| Checkpoint storage adapter | Physical artifact transfer/publication under the common protocol | checkpoint, types |
+| Connector implementation | Selected source/sink and external client details | connector-base, operator-api and types |
+| Reusable format implementation | Encoding/decoding without transport or delivery ownership | types |
+| State adapter | Physical working state and capture/restore adapter | state-api, types |
 | `koral` | Composition-root library, CLI and job bootstrap | Selected contracts, core libraries and implementations |
 | Conformance support | Reusable tests and reference expectations | Explicit test dependencies; never a production dependency |
 
@@ -179,30 +176,27 @@ Koral's core engine remains independent: its values, SQL, graph execution, clock
 row-credit model and checkpoint authority govern integration. Do not port Flink's
 planner, general operators, state backends, job-wide checkpoint implementation,
 distributed scheduler, RPC/deployment machinery, rescaling or legacy compatibility.
-Flink checkpoint-completion callbacks map to Koral's durable authorization and
-release protocol; they cannot grant commitment or select a second recovery frontier.
-Shared-interface changes still require explicit owner approval and conformance.
-For the approved source-coordination port, backward compatibility with existing
-factory signatures is not a requirement. Replace inadequate construction shapes
-directly and update contract tests; do not retain a parallel legacy adapter API.
-
+Flink's checkpoint-completion notification drives sink commits: the committer commits
+a checkpoint's committables once that checkpoint is durably published, and a commit
+never selects a recovery frontier. Shared-interface changes still require explicit
+owner approval and conformance. The sink contract follows Flink sink2; any extra check needs its own justification.
 Initial concrete implementation crates are `koral-connector-file` and
-`koral-connector-kafka`. Each supplies definition/schema/config binding and
-factories producing the common source/sink interfaces.
+`koral-connector-kafka`. Each implements Flink's source and sink interfaces.
 
 Sources own bounded acquisition, replay position, batch/time metadata, consistent
 offset/barrier ordering, pause/stop responsiveness and restore. Sinks own bounded
-external writes, supported changelog input, epoch preparation, opaque bounded
-recovery data, authorized commit, abort/recovery and completion acknowledgement.
+external writes, the change kinds they accept, writer state, prepared committables
+at each checkpoint, and the committer's commit of those committables. A restored
+committer commits everything up to the restored checkpoint before it takes input.
 
-Negotiate source replay assumptions, append/upsert/retract support, checkpoint
-participation, external transactional visibility, recoverable commitment and
-durability prerequisites separately. There is no universal exactly-once flag.
+Sources negotiate replay assumptions and change support. Sinks negotiate the change
+kinds they accept. Delivery guarantees belong to each connector and its tests; there
+is no universal exactly-once flag.
 
-Kafka recovery uses source offsets in authoritative checkpoint state. Sink
-recovery preserves compact producer identity, markers, fencing and required
-native prepare/resume support. A published pending transaction must not be
-aborted merely because its process-local handle is dropped.
+Kafka recovery uses source offsets in authoritative checkpoint state. A Kafka sink's
+pending transactions are its own mechanism and are qualified by its own tests. A
+prepared transaction must not be aborted merely because its writer was dropped; the
+committer resolves it after restore.
 
 Select required file modes explicitly. Flush/length/truncate recovery alone is
 not transactional external visibility or host-loss durability. Replay requires
@@ -240,8 +234,8 @@ artifact descriptors are separate from live captures/DB references/resource leas
 The runner owns durable job identity and generation, exclusive job ownership,
 selected published-frontier resolution, fresh attempts, complete namespace/restore
 fingerprint checks, readiness, supervision, barrier alignment, capture completion,
-publication, authorized sink commit/acknowledgement, retention and shutdown.
-Restored pending commits gate new sink work and ticks as required.
+publication, sink checkpoint completion notifications, retention and shutdown.
+Committables restored from a checkpoint are committed before new sink work is accepted.
 
 Local job ownership needs an exclusive lock and minimal durable metadata. Specify
 and test the crash-safe persistence sequence before implementing bootstrap. A

@@ -1,18 +1,13 @@
-//! Validated typed values, logical changes and bounded row ownership.
+//! SQL-first value model: typed Arrow batches carrying exact logical changes.
+//! Flink's sinks take rows with a `RowKind`; Koral's SQL semantics need old/new
+//! images, original clocks and change order, so those stay here.
 #![forbid(unsafe_code)]
 
 use arrow_array::{
     Array, FixedSizeListArray, LargeListArray, ListArray, MapArray, RecordBatch, StructArray,
 };
 use arrow_schema::{DataType, Schema};
-use sha2::{Digest as _, Sha256};
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Context, Waker},
-};
+use std::sync::Arc;
 
 macro_rules! ids {
     ($($name:ident),+ $(,)?) => {$ (
@@ -21,54 +16,22 @@ macro_rules! ids {
     )+};
 }
 ids!(
-    JobId,
-    Generation,
-    CheckpointId,
     ComponentId,
-    ComponentType,
-    AttemptId,
-    PreparationId,
-    OperationId,
     LogicalRowId,
     LogicalChangeId,
     LogicalOrder,
-    DeliverySeq,
     TimelineId,
-    FieldId,
-    CodecId
+    FieldId
 );
-
-/// A digest of canonical, versioned bytes, never display-formatted SQL values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Fingerprint([u8; 32]);
-impl Fingerprint {
-    pub fn of(bytes: &[u8]) -> Self {
-        Self(Sha256::digest(bytes).into())
-    }
-    pub fn from_digest(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-    pub fn bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invalid {
-    Bounds,
     Schema,
     Nullability,
     Reference,
     Change,
-    Version,
-    Identity,
-    Integrity,
-    State,
     Unsupported,
-    Diagnosed(Box<Contextual<InvalidCode>>),
 }
-mod diagnostics;
-pub use diagnostics::*;
 impl std::fmt::Display for Invalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self:?}")
@@ -76,39 +39,14 @@ impl std::fmt::Display for Invalid {
 }
 impl std::error::Error for Invalid {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
-    pub bytes: usize,
-    pub rows: usize,
-    pub changes: usize,
-    pub transitions: usize,
-    pub elements: usize,
-}
-
-/// Schema fingerprints are computed here; callers cannot replace them.
+/// An Arrow schema with a stable id per top-level field.
 #[derive(Clone, Debug)]
 pub struct BoundSchema {
     schema: Arc<Schema>,
     fields: Vec<FieldId>,
-    version: u32,
-    fingerprint: Fingerprint,
 }
 impl BoundSchema {
-    pub fn new(
-        schema: Arc<Schema>,
-        fields: Vec<FieldId>,
-        version: u32,
-        max_bytes: usize,
-    ) -> Result<Self, Invalid> {
-        if version == 0 {
-            return Err(Invalid::Version);
-        }
-        let mut budget = max_bytes;
-        charge(&mut budget, b"koral-arrow-schema-v2".len() + 4 + 8)?;
-        measure_metadata(schema.metadata(), &mut budget)?;
-        for field in schema.fields() {
-            measure_field(field, &mut budget)?;
-        }
+    pub fn new(schema: Arc<Schema>, fields: Vec<FieldId>) -> Result<Self, Invalid> {
         if fields.len() != schema.fields().len()
             || fields
                 .iter()
@@ -121,27 +59,7 @@ impl BoundSchema {
         for field in schema.fields() {
             validate_type(field.data_type())?;
         }
-        // Structural codec v2 has explicit type tags; no Arrow/Rust Debug is a
-        // transitive identity input. Metadata maps are sorted by UTF-8 key.
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"koral-arrow-schema-v2");
-        bytes.extend_from_slice(&version.to_le_bytes());
-        bytes.extend_from_slice(&(fields.len() as u64).to_le_bytes());
-        for (field, id) in schema.fields().iter().zip(&fields) {
-            bytes.extend_from_slice(&id.0.to_le_bytes());
-            schema_identity::field(field, &mut bytes)?;
-        }
-        canonical_metadata(schema.metadata(), &mut bytes);
-        if bytes.len() > max_bytes {
-            return Err(Invalid::Bounds);
-        }
-        let fingerprint = Fingerprint::of(&bytes);
-        Ok(Self {
-            schema,
-            fields,
-            version,
-            fingerprint,
-        })
+        Ok(Self { schema, fields })
     }
     pub fn arrow(&self) -> &Arc<Schema> {
         &self.schema
@@ -149,64 +67,8 @@ impl BoundSchema {
     pub fn fields(&self) -> &[FieldId] {
         &self.fields
     }
-    pub fn version(&self) -> u32 {
-        self.version
-    }
-    pub fn fingerprint(&self) -> Fingerprint {
-        self.fingerprint
-    }
 }
-fn charge(budget: &mut usize, amount: usize) -> Result<(), Invalid> {
-    *budget = budget.checked_sub(amount).ok_or(Invalid::Bounds)?;
-    Ok(())
-}
-fn measure_metadata(
-    map: &std::collections::HashMap<String, String>,
-    budget: &mut usize,
-) -> Result<(), Invalid> {
-    charge(budget, 8)?;
-    for (key, value) in map {
-        charge(budget, 16)?;
-        charge(budget, key.len())?;
-        charge(budget, value.len())?;
-    }
-    Ok(())
-}
-fn measure_field(field: &arrow_schema::Field, budget: &mut usize) -> Result<(), Invalid> {
-    // Conservative preallocation/work bound, including scalar datatype parameters.
-    charge(budget, 256)?;
-    charge(budget, field.name().len())?;
-    measure_metadata(field.metadata(), budget)?;
-    match field.data_type() {
-        DataType::Struct(fields) => {
-            for f in fields {
-                measure_field(f, budget)?;
-            }
-        }
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::Map(f, _) => measure_field(f, budget)?,
-        DataType::Timestamp(_, Some(zone)) => {
-            charge(budget, zone.len().checked_mul(6).ok_or(Invalid::Bounds)?)?
-        }
-        _ => (),
-    }
-    Ok(())
-}
-fn canonical_metadata(map: &std::collections::HashMap<String, String>, out: &mut Vec<u8>) {
-    let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
-    out.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
-    for (key, value) in sorted {
-        text(key, out);
-        text(value, out);
-    }
-}
-fn text(s: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
-}
-mod schema_identity;
+
 // SQL boundary vocabulary includes exact primitive/decimal/temporal/string/binary,
 // list/record/map types. Arrow execution-specific dictionary/union/run encoding is
 // rejected rather than silently accepting an unvalidated nested representation.
@@ -279,11 +141,6 @@ pub enum TriggerContext {
     Ambiguous,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Progress {
-    pub timeline: TimelineId,
-    pub complete_through_nanos: i64,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowRef {
     pub batch: usize,
     pub row: usize,
@@ -317,51 +174,22 @@ pub struct ChangeBatch {
     values: Vec<RecordBatch>,
     changes: Vec<AcceptedChange>,
     rows: usize,
-    bytes: usize,
-    transition_count: usize,
-    elements: usize,
 }
 impl ChangeBatch {
     pub fn new(
         schema: Arc<BoundSchema>,
         values: Vec<RecordBatch>,
         changes: Vec<AcceptedChange>,
-        limits: Limits,
     ) -> Result<Self, Invalid> {
-        if changes.is_empty() || changes.len() > limits.changes {
-            return Err(Invalid::Bounds);
+        if changes.is_empty() {
+            return Err(Invalid::Change);
         }
         let mut rows = 0usize;
-        let mut bytes = 0usize;
-        let mut elements = 0usize;
         for batch in &values {
             if batch.schema().as_ref() != schema.arrow().as_ref() {
                 return Err(Invalid::Schema);
             }
-            rows = rows.checked_add(batch.num_rows()).ok_or(Invalid::Bounds)?;
-            if rows > limits.rows {
-                return Err(Invalid::Bounds);
-            }
-            for (array, field) in batch.columns().iter().zip(schema.arrow().fields()) {
-                let _ = field;
-                bytes = bytes
-                    .checked_add(array.get_array_memory_size())
-                    .ok_or(Invalid::Bounds)?;
-                if bytes > limits.bytes {
-                    return Err(Invalid::Bounds);
-                }
-                let data = array.to_data();
-                let mut pending = vec![&data];
-                while let Some(part) = pending.pop() {
-                    elements = elements.checked_add(part.len()).ok_or(Invalid::Bounds)?;
-                    if elements > limits.elements {
-                        return Err(Invalid::Bounds);
-                    }
-                    pending.extend(part.child_data());
-                }
-            }
-        }
-        for batch in &values {
+            rows += batch.num_rows();
             for (array, field) in batch.columns().iter().zip(schema.arrow().fields()) {
                 array
                     .to_data()
@@ -374,10 +202,9 @@ impl ChangeBatch {
                 )?;
             }
         }
-        if rows > limits.rows || bytes > limits.bytes {
-            return Err(Invalid::Bounds);
+        if rows == 0 {
+            return Err(Invalid::Change);
         }
-        let mut count = 0usize;
         let mut ids = std::collections::BTreeSet::new();
         let mut last = None;
         for change in &changes {
@@ -388,12 +215,6 @@ impl ChangeBatch {
                 return Err(Invalid::Change);
             }
             last = Some(change.order);
-            count = count
-                .checked_add(change.transitions.len())
-                .ok_or(Invalid::Bounds)?;
-            if count > limits.transitions {
-                return Err(Invalid::Bounds);
-            }
             let mut row_ids = std::collections::BTreeSet::new();
             for transition in &change.transitions {
                 if !row_ids.insert(transition.row_id)
@@ -409,17 +230,11 @@ impl ChangeBatch {
                 }
             }
         }
-        if rows == 0 {
-            return Err(Invalid::Change);
-        }
         Ok(Self {
             schema,
             values,
             changes,
             rows,
-            bytes,
-            transition_count: count,
-            elements,
         })
     }
     pub fn schema(&self) -> &Arc<BoundSchema> {
@@ -433,17 +248,6 @@ impl ChangeBatch {
     }
     pub fn rows(&self) -> usize {
         self.rows
-    }
-    pub fn check_limits(&self, limits: Limits) -> Result<(), Invalid> {
-        if self.rows > limits.rows
-            || self.bytes > limits.bytes
-            || self.changes.len() > limits.changes
-            || self.transition_count > limits.transitions
-            || self.elements > limits.elements
-        {
-            return Err(Invalid::Bounds);
-        }
-        Ok(())
     }
 }
 fn check_nulls(array: &dyn Array, nullable: bool, visible: &[usize]) -> Result<(), Invalid> {
@@ -524,8 +328,8 @@ fn check_nulls(array: &dyn Array, nullable: bool, visible: &[usize]) -> Result<(
         let width = usize::try_from(a.value_length()).map_err(|_| Invalid::Schema)?;
         let mut indices = Vec::new();
         for i in valid {
-            let start = i.checked_mul(width).ok_or(Invalid::Bounds)?;
-            let end = start.checked_add(width).ok_or(Invalid::Bounds)?;
+            let start = i.checked_mul(width).ok_or(Invalid::Schema)?;
+            let end = start.checked_add(width).ok_or(Invalid::Schema)?;
             indices.extend(start..end);
         }
         check_nulls(
@@ -544,78 +348,4 @@ fn check_nulls(array: &dyn Array, nullable: bool, visible: &[usize]) -> Result<(
         check_nulls(a.entries(), false, &indices)?;
     }
     Ok(())
-}
-
-/// Row capacity is borrowed by poll calls, never retained on Pending.
-#[derive(Debug)]
-pub struct RowCredit {
-    capacity: usize,
-    used: Arc<AtomicUsize>,
-    wake: Arc<Mutex<Option<Waker>>>,
-}
-impl RowCredit {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            used: Arc::new(AtomicUsize::new(0)),
-            wake: Arc::new(Mutex::new(None)),
-        }
-    }
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-    pub fn available(&self) -> usize {
-        self.capacity - self.used.load(Ordering::Acquire)
-    }
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
-    }
-    /// Register before testing available capacity to avoid a release/wait race.
-    pub fn register(&self, cx: &Context<'_>) {
-        *self.wake.lock().expect("row wake lock") = Some(cx.waker().clone());
-    }
-    pub fn lease(&mut self, batch: ChangeBatch) -> Result<LeasedBatch, ChangeBatch> {
-        let rows = batch.rows();
-        if rows > self.available() {
-            return Err(batch);
-        }
-        self.used.fetch_add(rows, Ordering::AcqRel);
-        Ok(LeasedBatch {
-            batch,
-            lease: RowLease {
-                rows,
-                used: self.used.clone(),
-                wake: self.wake.clone(),
-            },
-        })
-    }
-}
-#[derive(Debug)]
-struct RowLease {
-    rows: usize,
-    used: Arc<AtomicUsize>,
-    wake: Arc<Mutex<Option<Waker>>>,
-}
-impl Drop for RowLease {
-    fn drop(&mut self) {
-        self.used.fetch_sub(self.rows, Ordering::AcqRel);
-        let wake = self.wake.lock().expect("row wake lock").take();
-        if let Some(w) = wake {
-            w.wake();
-        }
-    }
-}
-/// Ownership of accepted rows and their queue lease moves together through ports.
-#[derive(Debug)]
-pub struct LeasedBatch {
-    batch: ChangeBatch,
-    lease: RowLease,
-}
-impl LeasedBatch {
-    pub fn batch(&self) -> &ChangeBatch {
-        &self.batch
-    }
-    pub fn charged_rows(&self) -> usize {
-        self.lease.rows
-    }
 }

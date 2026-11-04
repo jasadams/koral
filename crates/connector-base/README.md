@@ -281,8 +281,7 @@ exhaustion and does not declare source End outside the reader's upstream End
 logic. The reader/fetcher owner must explicitly notify control/error changes and
 supervise tasks through shutdown.
 
-No adapters to `SourceReader`, row-credit/coherent-change accounting, actor fencing,
-checkpoint cuts, sink lifecycle or native client I/O are implemented.
+The source operator, source coordinator and checkpoint integration are not implemented.
 Generic items can represent caller-owned batches; this alone does not establish
 those batches' admission or recovery correctness. Parent canonical documentation
 owns the approved architecture/status changes. The new classified connector-base

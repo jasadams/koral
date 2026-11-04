@@ -6,7 +6,8 @@ Read [architecture](ARCHITECTURE.md), [interface contracts](CONTRACTS.md), [SQL]
 [support matrix](docs/support-matrix.md). The workspace contains shared connector
 contracts, independent test-only models and initial connector-infrastructure
 slices. There is no compiler, job executor, CLI, native connector or state adapter
-yet; the runtime crate currently contains only a serialized committer driver.
+yet; the runtime crate contains the Flink-shaped sink writer and committer drivers and
+the source-coordinator executor notifier.
 
 Do not create dozens of empty crates. Land real capabilities in independently
 reviewed, tested increments. Establish the dependency checker and supported build
@@ -23,12 +24,11 @@ or external-system delivery guarantees.
   inward dependencies. Standard aggregates share `koral-aggregates` and focused
   internal modules; specialist aggregate crates require a substantive independent
   boundary. Each connector owns its implementation crate.
-- Supply its definition, capabilities, state/protocol identity where relevant,
-  construction-time registration and conformance cases.
-- Keep concrete recovery representations in their owning implementations. Use
-  common versioned, bounded envelopes and lifecycle ports, not file cursors,
-  filesystem identities or broker transactions in generic engine contracts.
-- Reuse generic operators, state interfaces and checkpoint machinery. Do not add
+- Supply its implementation and conformance cases. Add definition and registration
+  machinery only when a concrete connector needs it.
+- Keep concrete recovery representations in their owning implementations, not
+  file cursors, filesystem identities or broker transactions in generic contracts.
+- Reuse generic operators and state interfaces. Do not add
   concrete-function/connector switches in core or copy SQL behavior per backend.
 - For connection infrastructure, port the Flink components pinned in
   `ARCHITECTURE.md`, including required collaborators and relevant upstream tests.
@@ -40,47 +40,10 @@ or external-system delivery guarantees.
   before implementing them; code/design review is not owner approval.
 - A new aggregate must own actual-expression eligibility and state-layout bounds,
   not only an arithmetic function. A connector must state exact delivery assumptions.
-- Expose bounded complete profiles through the public definition; select with generic
-  requirements and verify external prerequisites independently. Never infer them from
-  the offered profile itself. Recompute offerings when binding a selection.
-- Declare recovery-semantic versus operational configuration in the connector-owned
-  schema (`ConfigSchema::for_connector`); default all fields to semantic. Retain exact
-  attempt identity in factories and durable compatibility identity in recovery state.
-  Credential rotation must not bypass selected permits, current authority or fencing.
-- Use reviewed static diagnostic detail, typed causes and component/operation context.
-  Do not forward raw client error strings, secrets or error chains. Runtime decisions
-  use `class()`/`code()`, not diagnostic text or only undecorated enum variants.
-- Durable identity inputs use the versioned typed binary codecs, never Debug or
-  Display. Preserve named-set versus sequence ordering and full-width u128 IDs;
-  extend independent golden vectors for new admitted types/profile fields. This
-  preproduction v2 reset does not promise recovery of older Debug-derived IDs.
+- Use typed causes and component/operation context in failures. Do not forward
+  secrets or raw client error chains. Runtime decisions use typed classes, not text.
 - Keep application schemas, enrichment policies and external fixtures outside
   Koral. The shared harness accepts caller-supplied input and expected output.
-
-### Connector authoring proof
-
-`crates/connector-conformance/tests/support/snapshot.rs` is an independent test-only
-example authored solely against public contract crates. It accepts an immutable,
-bounded caller-supplied schema and token-addressed typed pages. Its source preserves
-external changes and captures snapshot identity/next-page token in its own envelope;
-its synchronous bounded sink explicitly offers `Commitment::None`, not simulated
-transactional guarantees. Unsupported discovery and writer recovery/preparation are
-errors, not placeholder successes.
-Its single completion slot remains readable after Closed: immediate operations
-retain no live row/native leases in completion DTOs, so close releases the actor
-without discarding accepted Written/capture/control notices. Callers drain those
-notices explicitly; a latched failure remains reportable independently of cleanup.
-
-Keep registration and transport setup in composition (`support/authoring.rs`),
-separate from the public-only `support/public_driver.rs`. Supply configuration,
-schemas, semantic requirements, independently verified prerequisites, input and
-expected results from the caller. Transport signal/completion closures may drive
-test I/O outside the driver; they must not supply hidden binding/profile facts.
-Adding a component means its implementation and a registration/case, not a name
-branch in generic selection or recovery. Restore enters authoritative
-`StoreRequest::Recover`, consumes the selected permit and retains exact-attempt
-factory checks separately from durable compatibility. Keep the existing low-level
-fault fixtures for their focused resource/recovery regressions.
 
 ## Changes and verification
 

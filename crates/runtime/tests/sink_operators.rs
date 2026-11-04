@@ -1,0 +1,597 @@
+//! Behaviour ported from Flink's `SinkV2SinkWriterOperatorTest`,
+//! `SinkV2CommitterOperatorTest`, `CommittableCollectorTest`,
+//! `CheckpointCommittableManagerImplTest` and `SubtaskCommittableManagerTest`.
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use koral_operator_api::*;
+use koral_runtime::{
+    committable::{CollectorError, CommittableCollector, CommittableMessage},
+    committer::CommitterOperator,
+    sink_writer::SinkWriterOperator,
+};
+use koral_types::*;
+use std::sync::{Arc, Mutex};
+
+fn batch(values: &[i64]) -> ChangeBatch {
+    let schema = Arc::new(
+        BoundSchema::new(
+            Arc::new(Schema::new(vec![Field::new(
+                "value",
+                DataType::Int64,
+                false,
+            )])),
+            vec![FieldId(1)],
+        )
+        .unwrap(),
+    );
+    let rows = RecordBatch::try_new(
+        schema.arrow().clone(),
+        vec![Arc::new(Int64Array::from(values.to_vec()))],
+    )
+    .unwrap();
+    let changes = (0..values.len())
+        .map(|i| AcceptedChange {
+            id: LogicalChangeId(i as u128),
+            trigger: TriggerContext::Single {
+                origin: ComponentId(1),
+                clock: EventClock {
+                    timeline: TimelineId(1),
+                    timestamp_nanos: 3,
+                },
+            },
+            order: LogicalOrder(i as u128),
+            transitions: vec![RowTransition {
+                row_id: LogicalRowId(i as u128),
+                before: None,
+                after: Some(RowImage {
+                    value: RowRef { batch: 0, row: i },
+                    original_clock: Some(EventClock {
+                        timeline: TimelineId(1),
+                        timestamp_nanos: 3,
+                    }),
+                    order: LogicalOrder(i as u128),
+                }),
+            }],
+        })
+        .collect();
+    ChangeBatch::new(schema, vec![rows], changes).unwrap()
+}
+
+#[derive(Default)]
+struct WriterProbe {
+    inits: Vec<WriterInit>,
+    writes: usize,
+    flushes: Vec<bool>,
+    watermarks: Vec<i64>,
+    prepares: usize,
+    pending: Vec<Vec<u8>>,
+    states: Vec<Vec<u8>>,
+}
+
+struct FakeWriter(Arc<Mutex<WriterProbe>>);
+
+impl SinkWriter for FakeWriter {
+    fn write(&mut self, _batch: &ChangeBatch) -> Result<(), SinkError> {
+        self.0.lock().unwrap().writes += 1;
+        Ok(())
+    }
+    fn flush(&mut self, end_of_input: bool) -> Result<(), SinkError> {
+        self.0.lock().unwrap().flushes.push(end_of_input);
+        Ok(())
+    }
+    fn write_watermark(&mut self, watermark: Watermark) -> Result<(), SinkError> {
+        self.0.lock().unwrap().watermarks.push(watermark.0);
+        Ok(())
+    }
+    fn snapshot_state(&mut self, _checkpoint: u64) -> Result<Vec<Vec<u8>>, SinkError> {
+        Ok(self.0.lock().unwrap().states.clone())
+    }
+    fn prepare_commit(&mut self) -> Result<Vec<Vec<u8>>, SinkError> {
+        let mut probe = self.0.lock().unwrap();
+        probe.prepares += 1;
+        Ok(std::mem::take(&mut probe.pending))
+    }
+}
+
+struct FakeSink {
+    probe: Arc<Mutex<WriterProbe>>,
+    committer: bool,
+}
+
+impl Sink for FakeSink {
+    fn create_writer(&self, init: WriterInit) -> Result<Box<dyn SinkWriter>, SinkError> {
+        self.probe.lock().unwrap().inits.push(init);
+        Ok(Box::new(FakeWriter(self.probe.clone())))
+    }
+    fn create_committer(
+        &self,
+        _init: CommitterInit,
+    ) -> Result<Option<Box<dyn Committer>>, SinkError> {
+        Ok(self
+            .committer
+            .then(|| Box::new(ScriptedCommitter::accept()) as Box<dyn Committer>))
+    }
+}
+
+fn writer_init(
+    subtask: usize,
+    restored_checkpoint: Option<u64>,
+    restored: Vec<Vec<u8>>,
+) -> WriterInit {
+    WriterInit {
+        subtask,
+        parallelism: 3,
+        restored_checkpoint,
+        restored,
+    }
+}
+
+fn open_writer(
+    probe: &Arc<Mutex<WriterProbe>>,
+    committer: bool,
+    init: WriterInit,
+) -> SinkWriterOperator {
+    let sink = FakeSink {
+        probe: probe.clone(),
+        committer,
+    };
+    SinkWriterOperator::open(&sink, init, committer).unwrap()
+}
+
+#[test]
+fn writer_init_carries_subtask_parallelism_checkpoint_and_restored_state() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let _writer = open_writer(
+        &probe,
+        false,
+        writer_init(2, Some(9), vec![b"state".to_vec()]),
+    );
+    let probe = probe.lock().unwrap();
+    assert_eq!(
+        probe.inits,
+        vec![writer_init(2, Some(9), vec![b"state".to_vec()])]
+    );
+}
+
+#[test]
+fn writer_without_committer_emits_nothing_but_still_prepares() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    probe.lock().unwrap().pending = vec![b"discarded".to_vec()];
+    let mut writer = open_writer(&probe, false, writer_init(0, None, vec![]));
+    writer.process_element(&batch(&[1])).unwrap();
+    let messages = writer.prepare_snapshot_pre_barrier(1).unwrap();
+    assert!(messages.is_empty());
+    assert_eq!(probe.lock().unwrap().prepares, 1);
+}
+
+#[test]
+fn barrier_flushes_then_emits_summary_and_committables() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    probe.lock().unwrap().pending = vec![b"a".to_vec(), b"b".to_vec()];
+    let mut writer = open_writer(&probe, true, writer_init(2, None, vec![]));
+    writer.process_element(&batch(&[1, 2])).unwrap();
+    let messages = writer.prepare_snapshot_pre_barrier(3).unwrap();
+    assert_eq!(
+        messages,
+        vec![
+            CommittableMessage::Summary {
+                subtask: 2,
+                checkpoint: 3,
+                committables: 2,
+            },
+            CommittableMessage::Committable {
+                subtask: 2,
+                checkpoint: 3,
+                committable: b"a".to_vec(),
+            },
+            CommittableMessage::Committable {
+                subtask: 2,
+                checkpoint: 3,
+                committable: b"b".to_vec(),
+            },
+        ]
+    );
+    assert_eq!(probe.lock().unwrap().flushes, vec![false]);
+}
+
+#[test]
+fn watermark_is_propagated_to_the_writer() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
+    writer.process_watermark(Watermark(7)).unwrap();
+    writer.process_watermark(Watermark(9)).unwrap();
+    assert_eq!(probe.lock().unwrap().watermarks, vec![7, 9]);
+}
+
+#[test]
+fn end_of_input_emits_at_last_checkpoint_plus_one_in_batch_mode() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    probe.lock().unwrap().pending = vec![b"tail".to_vec()];
+    let mut writer = open_writer(&probe, true, writer_init(0, Some(4), vec![]));
+    writer.process_element(&batch(&[1])).unwrap();
+    let messages = writer.end_input().unwrap();
+    assert_eq!(
+        messages.first(),
+        Some(&CommittableMessage::Summary {
+            subtask: 0,
+            checkpoint: 5,
+            committables: 1,
+        })
+    );
+    assert_eq!(probe.lock().unwrap().flushes, vec![true]);
+}
+
+#[test]
+fn end_of_input_follows_the_last_barrier_checkpoint() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
+    probe.lock().unwrap().pending = vec![b"a".to_vec()];
+    writer.prepare_snapshot_pre_barrier(7).unwrap();
+    probe.lock().unwrap().pending = vec![b"b".to_vec()];
+    assert_eq!(
+        writer.end_input().unwrap().first(),
+        Some(&CommittableMessage::Summary {
+            subtask: 0,
+            checkpoint: 8,
+            committables: 1,
+        })
+    );
+}
+
+#[test]
+fn end_of_input_does_not_commit_when_checkpointing_decides() {
+    let committer = ScriptedCommitter::accept();
+    let attempts = committer.attempts.clone();
+    let mut op = CommitterOperator::open(Box::new(committer), 0, false, None).unwrap();
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"x")).unwrap();
+    assert_eq!(op.end_input().unwrap().committed, 0);
+    assert!(attempts.lock().unwrap().is_empty());
+    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 1);
+}
+
+#[test]
+fn second_end_of_input_is_a_no_op() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
+    writer.end_input().unwrap();
+    assert!(writer.end_input().unwrap().is_empty());
+    assert_eq!(probe.lock().unwrap().flushes, vec![true]);
+}
+
+#[test]
+fn barrier_after_end_of_input_emits_nothing() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
+    writer.end_input().unwrap();
+    assert!(writer.prepare_snapshot_pre_barrier(2).unwrap().is_empty());
+    assert_eq!(probe.lock().unwrap().flushes, vec![true]);
+}
+
+#[test]
+fn element_after_end_of_input_is_refused() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
+    writer.end_input().unwrap();
+    assert!(writer.process_element(&batch(&[1])).is_err());
+    assert_eq!(probe.lock().unwrap().writes, 0);
+}
+
+#[test]
+fn snapshot_state_returns_writer_states() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    probe.lock().unwrap().states = vec![b"offset-5".to_vec()];
+    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
+    assert_eq!(
+        writer.snapshot_state(5).unwrap(),
+        vec![b"offset-5".to_vec()]
+    );
+}
+
+/// Committer whose behaviour is a closure over the request batch.
+type Script = Box<dyn FnMut(&mut [CommitRequest]) -> Result<(), SinkError> + Send>;
+
+struct ScriptedCommitter {
+    script: Script,
+    attempts: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
+}
+
+impl ScriptedCommitter {
+    fn accept() -> Self {
+        Self::with(|_| Ok(()))
+    }
+    fn with(
+        script: impl FnMut(&mut [CommitRequest]) -> Result<(), SinkError> + Send + 'static,
+    ) -> Self {
+        Self {
+            script: Box::new(script),
+            attempts: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl Committer for ScriptedCommitter {
+    fn commit(&mut self, requests: &mut [CommitRequest]) -> Result<(), SinkError> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .push(requests.iter().map(|r| r.committable().to_vec()).collect());
+        (self.script)(requests)
+    }
+}
+
+fn committer_op(committer: ScriptedCommitter, retries: u32) -> CommitterOperator {
+    CommitterOperator::open(Box::new(committer), retries, true, None).unwrap()
+}
+
+fn summary(subtask: usize, checkpoint: u64, committables: usize) -> CommittableMessage {
+    CommittableMessage::Summary {
+        subtask,
+        checkpoint,
+        committables,
+    }
+}
+
+fn committable(subtask: usize, checkpoint: u64, bytes: &[u8]) -> CommittableMessage {
+    CommittableMessage::Committable {
+        subtask,
+        checkpoint,
+        committable: bytes.to_vec(),
+    }
+}
+
+#[test]
+fn checkpoint_with_missing_subtask_is_not_committed() {
+    let committer = ScriptedCommitter::accept();
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 0);
+    op.process_message(summary(1, 1, 1)).unwrap();
+    op.process_message(summary(2, 1, 2)).unwrap();
+    op.process_message(committable(1, 1, b"x")).unwrap();
+    op.process_message(committable(2, 1, b"y")).unwrap();
+    assert!(op.notify_checkpoint_complete(1).is_err());
+    assert!(attempts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn complete_checkpoint_commits_every_committable() {
+    let committer = ScriptedCommitter::accept();
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 0);
+    op.process_message(summary(1, 1, 1)).unwrap();
+    op.process_message(summary(2, 1, 2)).unwrap();
+    op.process_message(committable(1, 1, b"3")).unwrap();
+    op.process_message(committable(2, 1, b"4")).unwrap();
+    op.process_message(committable(2, 1, b"5")).unwrap();
+    let report = op.notify_checkpoint_complete(1).unwrap();
+    assert_eq!(report.committed, 3);
+    assert_eq!(report.failed, 0);
+    let attempts = attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let mut seen = attempts[0].clone();
+    seen.sort();
+    assert_eq!(seen, vec![b"3".to_vec(), b"4".to_vec(), b"5".to_vec()]);
+}
+
+#[test]
+fn duplicate_summary_is_rejected() {
+    let mut op = committer_op(ScriptedCommitter::accept(), 0);
+    op.process_message(summary(1, 1, 1)).unwrap();
+    assert_eq!(
+        op.process_message(summary(1, 1, 2)),
+        Err(CollectorError::DuplicateSummary {
+            checkpoint: 1,
+            subtask: 1,
+        })
+    );
+}
+
+#[test]
+fn committable_before_its_summary_is_rejected() {
+    let mut op = committer_op(ScriptedCommitter::accept(), 0);
+    assert_eq!(
+        op.process_message(committable(0, 1, b"x")),
+        Err(CollectorError::UnknownCheckpoint { checkpoint: 1 })
+    );
+    op.process_message(summary(0, 1, 1)).unwrap();
+    assert_eq!(
+        op.process_message(committable(5, 1, b"x")),
+        Err(CollectorError::UnknownSubtask {
+            checkpoint: 1,
+            subtask: 5,
+        })
+    );
+}
+
+#[test]
+fn more_committables_than_announced_are_rejected() {
+    let mut op = committer_op(ScriptedCommitter::accept(), 0);
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"x")).unwrap();
+    assert_eq!(
+        op.process_message(committable(0, 1, b"y")),
+        Err(CollectorError::TooManyCommittables {
+            checkpoint: 1,
+            subtask: 0,
+        })
+    );
+}
+
+#[test]
+fn retry_later_is_attempted_again_until_retries_are_spent() {
+    let mut first = true;
+    let committer = ScriptedCommitter::with(move |requests| {
+        for request in requests.iter_mut() {
+            if std::mem::take(&mut first) {
+                request.retry_later();
+            }
+        }
+        Ok(())
+    });
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 1);
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"x")).unwrap();
+    let report = op.notify_checkpoint_complete(1).unwrap();
+    assert_eq!(report.committed, 1);
+    assert_eq!(attempts.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn retries_exhausted_fails_the_checkpoint() {
+    let committer = ScriptedCommitter::with(|requests| {
+        for request in requests.iter_mut() {
+            request.retry_later();
+        }
+        Ok(())
+    });
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 2);
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"x")).unwrap();
+    assert!(op.notify_checkpoint_complete(1).is_err());
+    assert_eq!(attempts.lock().unwrap().len(), 3);
+    assert_eq!(op.snapshot_state().checkpoints_up_to(u64::MAX), vec![1]);
+}
+
+#[test]
+fn known_failure_is_counted_and_not_retried() {
+    let committer = ScriptedCommitter::with(|requests| {
+        requests[0].signal_failed_with_known_reason();
+        Ok(())
+    });
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 5);
+    op.process_message(summary(0, 1, 2)).unwrap();
+    op.process_message(committable(0, 1, b"bad")).unwrap();
+    op.process_message(committable(0, 1, b"ok")).unwrap();
+    let report = op.notify_checkpoint_complete(1);
+    assert_eq!(attempts.lock().unwrap().len(), 1);
+    let report = report.unwrap();
+    assert_eq!((report.committed, report.failed), (1, 1));
+    assert!(op.snapshot_state().checkpoints_up_to(u64::MAX).is_empty());
+}
+
+#[test]
+fn already_committed_counts_as_committed() {
+    let committer = ScriptedCommitter::with(|requests| {
+        requests[0].signal_already_committed();
+        Ok(())
+    });
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 0);
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"x")).unwrap();
+    let report = op.notify_checkpoint_complete(1).unwrap();
+    assert_eq!(report.committed, 1);
+    assert_eq!(attempts.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn update_and_retry_replaces_the_committable() {
+    let mut first = true;
+    let committer = ScriptedCommitter::with(move |requests| {
+        if std::mem::take(&mut first) {
+            requests[0].update_and_retry_later(b"rewritten".to_vec());
+        }
+        Ok(())
+    });
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 1);
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"original")).unwrap();
+    op.notify_checkpoint_complete(1).unwrap();
+    let attempts = attempts.lock().unwrap();
+    assert_eq!(attempts[0], vec![b"original".to_vec()]);
+    assert_eq!(attempts[1], vec![b"rewritten".to_vec()]);
+}
+
+#[test]
+fn committer_error_fails_the_attempt() {
+    let committer = ScriptedCommitter::with(|_| Err("external system unavailable".into()));
+    let mut op = committer_op(committer, 3);
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"x")).unwrap();
+    assert!(op.notify_checkpoint_complete(1).is_err());
+}
+
+#[test]
+fn failed_attempt_keeps_its_committables_for_a_later_commit() {
+    let mut fail_once = true;
+    let committer = ScriptedCommitter::with(move |_| {
+        if std::mem::take(&mut fail_once) {
+            Err("external system unavailable".into())
+        } else {
+            Ok(())
+        }
+    });
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 0);
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"kept")).unwrap();
+    assert!(op.notify_checkpoint_complete(1).is_err());
+    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 1);
+    let attempts = attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[1], vec![b"kept".to_vec()]);
+}
+
+#[test]
+fn notification_commits_only_checkpoints_up_to_its_id() {
+    let committer = ScriptedCommitter::accept();
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 0);
+    for checkpoint in [1, 2] {
+        op.process_message(summary(0, checkpoint, 1)).unwrap();
+        op.process_message(committable(0, checkpoint, &[checkpoint as u8]))
+            .unwrap();
+    }
+    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 1);
+    assert_eq!(*attempts.lock().unwrap(), vec![vec![vec![1u8]]]);
+    assert_eq!(op.notify_checkpoint_complete(2).unwrap().committed, 1);
+    assert_eq!(attempts.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn end_of_input_commits_everything_pending() {
+    let committer = ScriptedCommitter::accept();
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 0);
+    op.process_message(summary(0, 1, 1)).unwrap();
+    op.process_message(committable(0, 1, b"a")).unwrap();
+    op.process_message(summary(0, 2, 1)).unwrap();
+    op.process_message(committable(0, 2, b"b")).unwrap();
+    assert_eq!(op.end_input().unwrap().committed, 2);
+    assert_eq!(attempts.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn restore_commits_checkpoints_up_to_the_restored_checkpoint() {
+    let mut collector = CommittableCollector::default();
+    collector.add_message(summary(0, 1, 1)).unwrap();
+    collector
+        .add_message(committable(0, 1, b"restored"))
+        .unwrap();
+    collector.add_message(summary(0, 2, 1)).unwrap();
+    collector.add_message(committable(0, 2, b"later")).unwrap();
+    let committer = ScriptedCommitter::accept();
+    let attempts = committer.attempts.clone();
+    let op = CommitterOperator::open(Box::new(committer), 0, true, Some((collector, 1))).unwrap();
+    assert_eq!(*attempts.lock().unwrap(), vec![vec![b"restored".to_vec()]]);
+    assert_eq!(op.snapshot_state().checkpoints_up_to(u64::MAX), vec![2]);
+}
+
+#[test]
+fn writer_messages_feed_the_committer_end_to_end() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    probe.lock().unwrap().pending = vec![b"row-1".to_vec()];
+    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
+    let committer = ScriptedCommitter::accept();
+    let attempts = committer.attempts.clone();
+    let mut op = committer_op(committer, 0);
+    for message in writer.prepare_snapshot_pre_barrier(1).unwrap() {
+        op.process_message(message).unwrap();
+    }
+    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 1);
+    assert_eq!(*attempts.lock().unwrap(), vec![vec![b"row-1".to_vec()]]);
+}
