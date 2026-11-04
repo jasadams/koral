@@ -127,6 +127,9 @@ pub struct HookLog {
 
 pub struct TestHooks {
     pub log: Arc<Mutex<HookLog>>,
+    /// The same `Rc` context supplied to the reader, so `start` can exercise
+    /// upstream's split-request call through the shared ownership boundary.
+    pub context: Rc<dyn SourceReaderContext>,
 }
 
 impl SourceReaderHooks<Split, TestState> for TestHooks {
@@ -170,6 +173,7 @@ impl SourceReaderHooks<Split, TestState> for TestHooks {
 
     fn start(&mut self) {
         self.log.lock().unwrap().start_calls += 1;
+        self.context.send_split_request();
     }
 
     fn close(&mut self) {
@@ -179,6 +183,66 @@ impl SourceReaderHooks<Split, TestState> for TestHooks {
 
 pub struct CustomEvent {
     pub payload: i64,
+}
+
+/// Observations of a [`RecordingReaderContext`].
+#[derive(Default)]
+pub struct ReaderContextLog {
+    pub split_requests: usize,
+    pub source_events: Vec<i64>,
+}
+
+/// Deterministic translator of Flink's `TestingReaderContext`.
+pub struct RecordingReaderContext {
+    pub log: Rc<RefCell<ReaderContextLog>>,
+    pub host_name: String,
+    pub subtask_index: usize,
+    pub parallelism: usize,
+}
+
+impl RecordingReaderContext {
+    pub fn new() -> Self {
+        Self {
+            log: Rc::new(RefCell::new(ReaderContextLog::default())),
+            host_name: "test-host".to_owned(),
+            subtask_index: 3,
+            parallelism: 4,
+        }
+    }
+}
+
+impl Default for RecordingReaderContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SourceReaderContext for RecordingReaderContext {
+    fn local_host_name(&self) -> &str {
+        &self.host_name
+    }
+
+    fn index_of_subtask(&self) -> usize {
+        self.subtask_index
+    }
+
+    fn send_split_request(&self) {
+        self.log.borrow_mut().split_requests += 1;
+    }
+
+    fn send_source_event_to_coordinator(&self, event: Box<dyn SourceEvent>) {
+        let payload = event
+            .as_ref()
+            .as_any()
+            .downcast_ref::<CustomEvent>()
+            .map(|event| event.payload)
+            .expect("test reader context only receives CustomEvent");
+        self.log.borrow_mut().source_events.push(payload);
+    }
+
+    fn current_parallelism(&self) -> usize {
+        self.parallelism
+    }
 }
 
 #[derive(Default)]
@@ -590,6 +654,8 @@ pub struct Harness {
     pub output_log: Rc<RefCell<OutputLog>>,
     pub mock: Arc<MockReader>,
     pub queue: Handover<Records<TestRecord>>,
+    pub context: Rc<dyn SourceReaderContext>,
+    pub context_log: Rc<RefCell<ReaderContextLog>>,
     fetchers: Vec<SplitFetcher<TestRecord, Split>>,
     closed: bool,
 }
@@ -647,10 +713,17 @@ impl Harness {
         let output_log = output.log.clone();
         let mut emitter = TestEmitter::new();
         emitter.fail_after_value = fail_after_value;
+        let recording_context = Rc::new(RecordingReaderContext::new());
+        let context_log = recording_context.log.clone();
+        let context: Rc<dyn SourceReaderContext> = recording_context;
         let reader = TestReader::from_manager_with_optional_features(
             manager,
             emitter,
-            TestHooks { log: hooks.clone() },
+            TestHooks {
+                log: hooks.clone(),
+                context: context.clone(),
+            },
+            context.clone(),
             DEADLINE,
             eof_record_evaluator,
             rate_limiter,
@@ -663,6 +736,8 @@ impl Harness {
             output_log,
             mock,
             queue,
+            context,
+            context_log,
             fetchers: Vec::new(),
             closed: false,
         }

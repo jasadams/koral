@@ -221,7 +221,57 @@ Closed.
 
 `tests/reader.rs` maps `SourceReaderTestBase`, `SourceReaderBaseTest`,
 `WatermarkOutputMultiplexerTest`, `SourceOutputWithWatermarksTest` and
-`GatedRateLimiterTest` scenarios in its source comments, with 40 reader tests.
+`GatedRateLimiterTest` scenarios in its source comments, with 41 reader tests.
+
+## Source coordination contexts
+
+`src/source/context.rs` ports the flink-core connector-facing coordination API.
+
+| Rust | Upstream (flink-core `api/connector/source/`) |
+|---|---|
+| `SourceReaderContext` | `SourceReaderContext.java` |
+| `SplitEnumeratorContext<S>` | `SplitEnumeratorContext.java` |
+| `SplitEnumeratorContextExt<S>` | Java's generic `callAsync` methods |
+| `ReaderInfo<S>` | `ReaderInfo.java` |
+| `SplitsAssignment<S>` | `SplitsAssignment.java` |
+
+`SourceReaderBase` stores the supplied `Rc<dyn SourceReaderContext>` and exposes
+it through `context()`, matching Flink's protected `context` field; every reader
+constructor takes it after `hooks`. A connector supplies the same `Rc` to its
+reader and to its hooks when a hook needs to request splits or send events.
+
+`SourceEvent` is `Any + Send` so a boxed event can cross the reader/coordinator
+boundary; call `as_any` on the trait object (`event.as_ref().as_any()`) to
+recover the concrete payload. Java's marker interface is `Serializable`, a
+stronger cross-process requirement than Rust's `Send`.
+
+`SplitEnumeratorContext` is object-safe. Java's generic `<T> callAsync(...)` is
+not dynamically dispatchable in Rust, so the trait exposes erased `*_boxed`
+registrations and the blanket `SplitEnumeratorContextExt` restores the typed
+`call_async`/`call_async_periodic` form. A downcast mismatch is a registration
+contract violation and panics rather than dropping a result.
+
+`ReaderInfo` shares its reported-split slice through `Arc<[S]>`, mirroring Java's
+shared `ReaderInfo` references without requiring `S: Clone`. `SplitsAssignment`
+uses a deterministic `BTreeMap`; upstream does not define assignment-map
+iteration order. Java stores and returns the caller's mutable map; Rust owns the
+map and returns a shared view, so callers cannot mutate an assignment in place.
+`Display` is diagnostic and follows Rust's map formatting rather than Java's
+exact `HashMap.toString` text.
+
+`SourceReaderContext::emit_watermark` takes `DatastreamWatermark`, the
+`org.apache.flink.api.common.watermark.Watermark` interface with `identifier()`,
+not the event-time `Watermark` used by `ReaderOutput`.
+
+Accepted exclusions: `metricGroup`, `getConfiguration`, `getUserCodeClassLoader`
+and `getJobInfo` are JVM/runtime integration boundaries already excluded from
+this port. The default-throwing Java methods (`currentParallelism`,
+`emitWatermark`, attempt-aware event dispatch, attempt reader maps,
+`setIsProcessingBacklog`) map to documented panics.
+
+`tests/context.rs` has 16 cases covering registration data, routing, default
+methods, typed async delivery and `SourceEvent`'s `Send` boundary; the reader
+target adds `flink_reader_context_is_shared_with_the_start_hook`.
 
 ## Integration gaps
 

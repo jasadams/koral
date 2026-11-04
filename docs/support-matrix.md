@@ -58,11 +58,12 @@ Production file modes and Kafka native prepare/resume prerequisites remain unsel
 ## Implemented connector infrastructure
 
 The focused Flink port includes handover, native split-fetcher lifecycle, the
-source-reader base and a serialized committer driver. These helpers are not a
+source-reader base, source-coordination contexts and a serialized committer
+driver plus the coordinator's executor notifier. These helpers are not a
 complete graph runtime or production connector. The
 [connector-base mapping](../crates/connector-base/README.md) identifies the pinned
 source/test files and the owner-approved mappings; the
-[runtime mapping](../crates/runtime/README.md) covers the committer.
+[runtime mapping](../crates/runtime/README.md) covers the committer and notifier.
 
 | ID | Implemented slice | Executable evidence |
 |---|---|---|
@@ -70,6 +71,7 @@ source/test files and the owner-approved mappings; the
 | CI2 | Serialized committer driver with bounded authorized admission, checkpoint ordering, explicit retries and owning acknowledgement handoff | `crates/runtime/tests/committer.rs`: `flink_emit_complete_batches_in_checkpoint_order_and_handoff_ack_obligation`, `flink_all_material_must_arrive_before_effect_and_authorizations_must_match`, `flink_recovery_orders_historical_material_and_cold_lost_ack_rechecks_terminal_evidence`, `flink_retry_exhaustion_stops_and_retains_obligations_instead_of_dropping_checkpoint`; both independent fake committer protocols run in each case |
 | CI3 | Direct split-fetcher port: native wakeup, retained fetched batches, explicit recycling, retirement/replacement and owned timeout/join | `crates/connector-base/tests/fetcher.rs`: `flink_full_put_wake_preserves_exact_batch_and_finishes_only_after_enqueue`, `flink_idle_shutdown_requires_final_batch_recycle_not_drop_or_empty_poll`, `flink_close_continues_draining_after_native_batch_recycle_failure`, `flink_replacement_fetcher_starts_while_retired_reader_still_owns_producer`, `flink_close_timeout_keeps_tasks_and_real_native_termination_is_joined` |
 | CI4 | Direct source-reader-base port: per-split state, record iteration, finish/recycle ordering, availability/End, snapshot, per-split watermarks and rate limiting | `crates/connector-base/tests/reader.rs`: `flink_reads_multiple_splits_and_transitions_once`, `flink_finished_split_is_released_and_recycled_exactly_once`, `flink_no_more_splits_ends_after_queued_data`, `flink_per_split_watermarks_do_not_pass_a_slow_split`, `flink_gated_rate_limiter_wakes_a_real_awaiting_task_on_checkpoint`, `flink_eof_evaluator_removes_split_and_suppresses_marker` |
+| CI5 | Direct source-coordination API and executor-notifier port: reader/enumerator contexts, registration/assignment data, object-safe typed async registration and worker-to-mailbox callback handoff | `crates/connector-base/tests/context.rs`: `reader_context_routes_split_requests_and_source_events`, `enumerator_assign_split_delegates_to_assign_splits`, `typed_call_async_delivers_success_and_error`, `typed_call_async_periodic_delivers_each_result_in_order`, `source_events_are_send_across_the_boundary`; `crates/connector-base/tests/reader.rs`: `flink_reader_context_is_shared_with_the_start_hook`; `crates/runtime/tests/executor_notifier.rs`: `flink_basic_result_runs_callable_on_worker_and_handler_on_notify`, `flink_handler_panic_while_handling_an_error_reaches_the_notify_executor`, `flink_periodic_ticks_deliver_one_result_in_order`, `flink_zero_period_is_rejected_before_registration` |
 
 Run `RUSTC_WRAPPER= scripts/check test -p koral-connector-base --locked` for this
 handover slice; use `RUSTC_WRAPPER= scripts/check test -p koral-runtime --locked`
@@ -87,9 +89,11 @@ Tokio runtime and manager must remain alive until tasks are joined; helper
 
 Graph-facing reader/coordinator execution, row-credit adaptation, runtime-owned
 graph supervision, writer drivers and checkpoint/bootstrap integration are not
-implemented; the reader base is a helper inside connector-base, not a graph
-participant. Queue capacity bounds elements, not producer count, batch bytes or
-whole-process RSS, and queue emptiness does not signal bounded End.
+implemented; the reader base and coordination contexts are helpers inside
+connector-base, and the executor notifier is a runtime helper, not a graph
+participant. No runtime reader/enumerator context implementation is claimed yet.
+Queue capacity bounds elements, not producer count, batch bytes or whole-process
+RSS, and queue emptiness does not signal bounded End.
 
 ## Kafka client feasibility
 

@@ -21,6 +21,7 @@
 //! tasks. A timed-out helper close is not participant closure. Keep the manager
 //! and runtime alive until its tasks have actually been joined.
 
+mod context;
 mod fetcher;
 mod manager;
 mod output;
@@ -30,6 +31,10 @@ mod records;
 mod split_reader;
 mod watermark;
 
+pub use context::{
+    BoxedCallable, BoxedHandler, BoxedPeriodicCallable, DatastreamWatermark, ReaderInfo,
+    SourceReaderContext, SplitEnumeratorContext, SplitEnumeratorContextExt, SplitsAssignment,
+};
 pub use fetcher::{SplitFetcher, SplitFetcherTask};
 pub use manager::{FetcherErrors, SingleThreadFetcherManager, SplitFetcherManager};
 pub use output::{

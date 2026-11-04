@@ -24,8 +24,8 @@
 use super::output::{ReaderOutput, SourceOutput};
 use super::rate_limit::{RateLimiter, RateLimiterStrategy};
 use super::{
-    FetcherErrors, Records, RecordsWithSplitIds, SingleThreadFetcherManager, SourceSplit,
-    SplitFetcherManager, SplitReader,
+    FetcherErrors, Records, RecordsWithSplitIds, SingleThreadFetcherManager, SourceReaderContext,
+    SourceSplit, SplitFetcherManager, SplitReader,
 };
 use crate::handover::{Availability, Handover};
 use std::any::Any;
@@ -58,11 +58,22 @@ pub enum InputStatus {
 /// Java callers recover the concrete event with a cast. Rust callers use
 /// [`SourceEvent::as_any`]; the blanket implementation mirrors Java's marker
 /// (every concrete payload type can be sent as an event).
-pub trait SourceEvent: Any {
+///
+/// `Send` lets events cross the reader/coordinator boundary as
+/// `Box<dyn SourceEvent>`, matching the runtime's event transport. Upstream's
+/// marker interface has no thread-safety declaration because Java's coordination
+/// serializes delivery through its executors; Rust's ownership boundary needs the
+/// bound on the value itself.
+///
+/// When the event is behind a `Box`, call `as_any` on the trait object
+/// (`event.as_ref().as_any()`) rather than on the box itself. `Box<dyn
+/// SourceEvent>` also satisfies this blanket marker, so method resolution on the
+/// box would expose the box as `Any` instead of the connector payload.
+pub trait SourceEvent: Any + Send {
     fn as_any(&self) -> &dyn Any;
 }
 
-impl<T: Any> SourceEvent for T {
+impl<T: Any + Send> SourceEvent for T {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -230,6 +241,7 @@ where
     record_emitter: EM,
     split_states: HashMap<String, SplitContext<T, S, SplitStateT>>,
     hooks: Rc<RefCell<H>>,
+    context: Rc<dyn SourceReaderContext>,
     close_timeout: Duration,
     no_more_splits_assignment: bool,
     current_fetch: Option<Records<E>>,
@@ -249,8 +261,22 @@ where
 {
     /// Construct with optional features absent, like the smallest Flink
     /// constructor. Queue capacity is owned by the manager.
-    pub fn new(manager: M, record_emitter: EM, hooks: H, close_timeout: Duration) -> Self {
-        Self::new_with_optional_features(manager, record_emitter, hooks, close_timeout, None, None)
+    pub fn new(
+        manager: M,
+        record_emitter: EM,
+        hooks: H,
+        context: Rc<dyn SourceReaderContext>,
+        close_timeout: Duration,
+    ) -> Self {
+        Self::new_with_optional_features(
+            manager,
+            record_emitter,
+            hooks,
+            context,
+            close_timeout,
+            None,
+            None,
+        )
     }
 
     /// Construct with the optional EOF evaluator and rate-limiter strategy fixed
@@ -263,6 +289,7 @@ where
         manager: M,
         record_emitter: EM,
         hooks: H,
+        context: Rc<dyn SourceReaderContext>,
         close_timeout: Duration,
         eof_record_evaluator: Option<Rc<dyn RecordEvaluator<T>>>,
         rate_limiter_strategy: Option<(Box<dyn RateLimiterStrategy<S>>, usize)>,
@@ -274,6 +301,7 @@ where
             record_emitter,
             split_states: HashMap::new(),
             hooks: Rc::new(RefCell::new(hooks)),
+            context,
             close_timeout,
             no_more_splits_assignment: false,
             current_fetch: None,
@@ -289,6 +317,11 @@ where
     /// may request splits or perform start-up work.
     pub fn start(&mut self) {
         self.hooks.borrow_mut().start();
+    }
+
+    /// The reader context supplied at construction.
+    pub fn context(&self) -> &dyn SourceReaderContext {
+        self.context.as_ref()
     }
 
     pub fn poll_next(&mut self, output: &mut dyn ReaderOutput<T>) -> io::Result<InputStatus> {
@@ -826,6 +859,10 @@ where
     EM: RecordEmitter<E, T, SplitStateT>,
 {
     /// Construct the upstream single-thread manager from a split-reader factory.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "upstream constructor parameters plus the approved injected Tokio Handle"
+    )]
     pub fn new(
         handle: Handle,
         split_reader_factory: impl Fn() -> std::sync::Arc<dyn SplitReader<E, S>> + Send + Sync + 'static,
@@ -833,6 +870,7 @@ where
         allow_unaligned_source_splits: bool,
         record_emitter: EM,
         hooks: H,
+        context: Rc<dyn SourceReaderContext>,
         close_timeout: Duration,
     ) -> Self {
         Self::from_manager(
@@ -844,6 +882,7 @@ where
             ),
             record_emitter,
             hooks,
+            context,
             close_timeout,
         )
     }
@@ -861,6 +900,7 @@ where
         allow_unaligned_source_splits: bool,
         record_emitter: EM,
         hooks: H,
+        context: Rc<dyn SourceReaderContext>,
         close_timeout: Duration,
         eof_record_evaluator: Option<Rc<dyn RecordEvaluator<T>>>,
         rate_limiter_strategy: Option<(Box<dyn RateLimiterStrategy<S>>, usize)>,
@@ -874,6 +914,7 @@ where
             ),
             record_emitter,
             hooks,
+            context,
             close_timeout,
             eof_record_evaluator,
             rate_limiter_strategy,
@@ -885,12 +926,14 @@ where
         manager: SingleThreadFetcherManager<E, S>,
         record_emitter: EM,
         hooks: H,
+        context: Rc<dyn SourceReaderContext>,
         close_timeout: Duration,
     ) -> Self {
         Self::from_manager_with_optional_features(
             manager,
             record_emitter,
             hooks,
+            context,
             close_timeout,
             None,
             None,
@@ -903,6 +946,7 @@ where
         manager: SingleThreadFetcherManager<E, S>,
         record_emitter: EM,
         hooks: H,
+        context: Rc<dyn SourceReaderContext>,
         close_timeout: Duration,
         eof_record_evaluator: Option<Rc<dyn RecordEvaluator<T>>>,
         rate_limiter_strategy: Option<(Box<dyn RateLimiterStrategy<S>>, usize)>,
@@ -912,6 +956,7 @@ where
                 manager,
                 record_emitter,
                 hooks,
+                context,
                 close_timeout,
                 eof_record_evaluator,
                 rate_limiter_strategy,

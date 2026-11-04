@@ -1,8 +1,10 @@
-# Runtime committer driver
+# Runtime connector coordination
 
 `committer::CommitterOperator` is a serialized, wake-driven **driver**, not an
 executor, scheduler, checkpoint coordinator, bootstrap or checkpoint store. It
 consumes the existing `koral-operator-api::Committer` port and checkpoint DTOs.
+`executor_notifier::ExecutorNotifier` is the direct port of Flink's source
+coordinator callback handoff between a worker executor and a mailbox executor.
 There are no public-contract changes or production conformance dependencies.
 
 ## Ownership and integration
@@ -160,6 +162,51 @@ effect to check its executing reservation: resources stay charged, close remains
 Pending, callback identity stays scoped, and replacement submission cannot enter
 until the effect returns and completion accounting is published. This repairs
 the test supervisor, not a claimed production native supervisor implementation.
+
+## Executor notifier
+
+`executor_notifier::ExecutorNotifier` is the direct port of
+`flink-runtime/src/main/java/org/apache/flink/runtime/source/coordinator/ExecutorNotifier.java`
+at the pinned revision. It runs a callable on a worker executor and then submits
+one handler task to a mailbox-style executor per result. The periodic overload
+registers one fixed-rate task on the worker executor, matching
+`ScheduledExecutorService#scheduleAtFixedRate`.
+
+| Upstream (`flink-runtime/.../source/coordinator/`) | Rust |
+|---|---|
+| `ExecutorNotifier.workerExecutor` | `Arc<dyn ScheduledExecutor>` |
+| `ExecutorNotifier.executorToNotify` | `Arc<dyn Executor>` |
+| `notifyReadyAsync(Callable<T>, BiConsumer<T, Throwable>)` | `notify_ready_async` |
+| periodic `notifyReadyAsync(..., initialDelayMs, periodMs)` | `notify_ready_async_periodic` |
+| `Callable.call()` checked exception | `io::Result<T>` |
+| reused `BiConsumer` | one-shot `FnOnce`, periodic `Fn` |
+
+Rust-specific mappings:
+
+1. `Executor` and `ScheduledExecutor` are minimal ports of
+   `java.util.concurrent.Executor`/`ScheduledExecutorService`; the notifier does
+   not embed a Tokio handle, so the coordinator supplies its actual mailbox and
+   worker executors.
+2. Callable failures are returned as `io::Result` and delivered to the handler.
+   Panics are not caught: a callable panic unwinds on the worker executor, and a
+   handler panic reaches the notify executor's uncaught-panic path. This follows
+   the reader-port panic policy rather than Java's `catch (Throwable)`.
+3. Registration returns no cancellation handle because upstream ignores the
+   `ScheduledFuture`; the executor owner controls shutdown. A scheduled executor
+   must not run concurrent executions of the same fixed-rate task.
+4. The periodic handler is shared (`Fn + Send + Sync`) because Java reuses one
+   `BiConsumer` instance; each tick still submits exactly one notify task.
+   A zero period is rejected before registration, as upstream rejects a
+   non-positive period. The executor traits return no rejection result, so a Rust
+   executor handles its own shutdown rejection; Java's notifier catches
+   `RejectedExecutionException` and attempts the error handler, which is also
+   normally rejected during shutdown.
+
+`crates/runtime/tests/executor_notifier.rs` maps every `ExecutorNotifierTest`
+case and adds deterministic periodic cases. Manual queue executors replace real
+threads and latches; no sleeps, busy polls or Tokio scheduling are used. Explicit
+panic capture exists only in the test notify executor double, never in production;
+the zero-period test uses `#[should_panic]`.
 
 Focused checks:
 

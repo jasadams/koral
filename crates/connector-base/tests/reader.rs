@@ -449,6 +449,7 @@ async fn flink_all_fetchers_shutdown_with_leftover_queue_element_reports_more_av
     };
     let hooks = Arc::new(std::sync::Mutex::new(HookLog::default()));
     let mut output = TestReaderOutput::new();
+    let context: Rc<dyn SourceReaderContext> = Rc::new(RecordingReaderContext::new());
     let mut reader: SourceReaderBase<
         TestRecord,
         TestRecord,
@@ -460,7 +461,11 @@ async fn flink_all_fetchers_shutdown_with_leftover_queue_element_reports_more_av
     > = SourceReaderBase::new(
         manager,
         TestEmitter::new(),
-        TestHooks { log: hooks },
+        TestHooks {
+            log: hooks,
+            context: context.clone(),
+        },
+        context,
         DEADLINE,
     );
 
@@ -627,6 +632,31 @@ async fn flink_start_and_close_hooks_are_invoked() {
     assert_eq!(harness.hooks.lock().unwrap().start_calls, 1);
     harness.close().await;
     assert_eq!(harness.hooks.lock().unwrap().close_calls, 1);
+}
+
+// SourceReaderBase stores the supplied SourceReaderContext and exposes it
+// unchanged; a start hook reaches the same shared Rc and can request a split.
+#[tokio::test]
+async fn flink_reader_context_is_shared_with_the_start_hook() {
+    let mut harness = Harness::new(1);
+
+    assert!(
+        std::ptr::eq(
+            harness.reader.context() as *const dyn SourceReaderContext,
+            Rc::as_ptr(&harness.context),
+        ),
+        "the reader exposes the exact context supplied at construction"
+    );
+    assert_eq!(harness.reader.context().local_host_name(), "test-host");
+    assert_eq!(harness.reader.context().index_of_subtask(), 3);
+    assert_eq!(harness.reader.context().current_parallelism(), 4);
+    assert_eq!(harness.context_log.borrow().split_requests, 0);
+
+    harness.reader.start();
+    assert_eq!(harness.hooks.lock().unwrap().start_calls, 1);
+    assert_eq!(harness.context_log.borrow().split_requests, 1);
+
+    harness.close().await;
 }
 
 // M2: a record output failure reaches poll_next as an error, as Flink wraps a

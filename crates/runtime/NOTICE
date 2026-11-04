@@ -9,7 +9,9 @@ Copyright 2014-2026 The Apache Software Foundation
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
 
-The committer driver and upstream-derived tests have been modified for Rust
-ownership, Koral authorization, bounded admission and explicit retry controls.
+The committer driver and the source coordinator's ExecutorNotifier, together with
+their upstream-derived tests, have been modified for Rust ownership, Koral
+authorization, bounded admission, explicit retry controls, fallible callables,
+executor traits instead of JVM executors and a no-panic-catching policy.
 See README.md for source/test mappings. Upstream root LICENSE and NOTICE are
 retained at ../../licenses/flink/LICENSE and ../../licenses/flink/NOTICE.
