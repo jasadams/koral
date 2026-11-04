@@ -2,7 +2,7 @@
 
 This crate ports Flink's bounded handover and native split-fetcher implementation.
 It has no engine runtime, graph-facing source reader, native client or checkpoint
-implementation. The common contract crates are unchanged. The manager uses a
+implementation. Its only shared contract is `koral-connector-api`. The manager uses a
 supplied Tokio runtime handle and owns/joins its fetcher tasks; it creates no
 per-connector executor or generic task-service framework.
 
@@ -134,7 +134,7 @@ at the pinned revision above.
 | Rust under `src/source/` | Upstream implementation |
 |---|---|
 | `records.rs` | `RecordsWithSplitIds.java` |
-| `split_reader.rs` | `splitreader/SplitReader.java`, `SplitsChange`, `SplitsAddition`, `SplitsRemoval`; core `SourceSplit.java` |
+| `split_reader.rs` | `splitreader/SplitReader.java`, `SplitsChange`, `SplitsAddition`, `SplitsRemoval`; `SourceSplit` lives in connector-api |
 | `fetcher.rs` | `fetcher/SplitFetcher`, `FetchTask`, `SplitFetcherTask`, `AddSplitsTask`, `RemoveSplitsTask`, `PauseOrResumeSplitsTask` |
 | `manager.rs` | `fetcher/SplitFetcherManager`, `SingleThreadFetcherManager` |
 
@@ -183,15 +183,21 @@ native-thread/lifecycle tests with mock readers, not file/Kafka I/O qualificatio
 
 ## Source reader base
 
-`src/source/{reader,output,watermark,rate_limit}.rs` port the layer above the
-fetchers. Paths are relative to the pinned Flink tree.
+`src/source/{reader,output,rate_limit}.rs` port the layer above the fetchers.
+Paths are relative to the pinned Flink tree.
 
 | Rust | Upstream implementation |
 |---|---|
-| `reader.rs` | connector-base `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, `RecordEmitter`, `RecordEvaluator`; core `InputStatus` |
-| `output.rs` | core `ReaderOutput`, `SourceOutput`, `WatermarkOutput`, `Watermark`, `TimestampAssigner`, `WatermarkGenerator`; runtime `SourceOutputWithWatermarks` |
-| `watermark.rs` | core `WatermarkOutputMultiplexer`, `CombinedWatermarkStatus` |
+| `reader.rs` | connector-base `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, `RecordEmitter`, `RecordEvaluator` |
+| `output.rs` | runtime `SourceOutputWithWatermarks` |
 | `rate_limit.rs` | core `RateLimiter`, `RateLimiterStrategy`, `GatedRateLimiter`, `NoOpRateLimiter` |
+
+The flink-core `SourceSplit`, `SourceEvent`, `SourceOutput`, `ReaderOutput`,
+`InputStatus`, `Watermark`, `WatermarkOutput`, `WatermarkGenerator`,
+`TimestampAssigner` and `WatermarkOutputMultiplexer` contracts now live in
+`koral-connector-api` (`source`, `io`, `eventtime`); this crate re-exports the
+ones its reader layer requires plus the multiplexer and listener types that keep
+the reader-facing module paths stable.
 
 The reader owns per-split mutable state, iterates records across splits, and on
 fetch completion removes finished split state, releases the split output, invokes
@@ -225,7 +231,7 @@ Closed.
 
 ## Source coordination contexts
 
-`src/source/context.rs` ports the flink-core connector-facing coordination API.
+`koral-connector-api` `source` ports the flink-core connector-facing coordination API.
 
 | Rust | Upstream (flink-core `api/connector/source/`) |
 |---|---|
@@ -285,9 +291,9 @@ The source operator, source coordinator and checkpoint integration are not imple
 Generic items can represent caller-owned batches; this alone does not establish
 those batches' admission or recovery correctness. Parent canonical documentation
 owns the approved architecture/status changes. The new classified connector-base
-role allows only Tokio and the owner-pinned `parking_lot` in this slice; no
-contract crate gains an implementation dependency and conformance/test-support
-leakage remains forbidden.
+role allows only `koral-connector-api`, Tokio and the owner-pinned `parking_lot` in
+this slice; no contract crate gains an implementation dependency and
+conformance/test-support leakage remains forbidden.
 
 Focused checks: `RUSTC_WRAPPER= scripts/check test -p koral-connector-base --locked`
 and `RUSTC_WRAPPER= scripts/check clippy -p koral-connector-base --all-targets --locked -- -D warnings`.

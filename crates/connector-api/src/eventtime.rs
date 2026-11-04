@@ -1,28 +1,148 @@
 // Licensed to the Apache Software Foundation (ASF) under one or more
 // contributor license agreements. See the NOTICE file distributed with
 // this work for additional information regarding copyright ownership.
-// The ASF licenses this file to you under the Apache License, Version 2.0
+// The ASF licenses this file to You under the Apache License, Version 2.0
 // (the "License"); you may not use this file except in compliance with
-// the License. You may obtain a copy at
-// http://www.apache.org/licenses/LICENSE-2.0
+// the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral from flink-core WatermarkOutputMultiplexer and
-// CombinedWatermarkStatus at the module pin.
+// Modified for Koral from flink-core api/common/eventtime/{Watermark,
+// WatermarkOutput,WatermarkGenerator,TimestampAssigner,
+// WatermarkOutputMultiplexer,CombinedWatermarkStatus,
+// AscendingTimestampsWatermarks,BoundedOutOfOrdernessWatermarks}.java at
+// c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! Per-split watermark and idleness aggregation.
-//!
-//! Flink's multiplexer is deliberately not thread safe. Split outputs share
-//! their per-split state through `Rc<RefCell<_>>`; a later source adapter owns
-//! the single-threaded output registry.
+//! Flink `flink-core` `api.common.eventtime` types used by the source and sink
+//! operator ports at the module pin.
 
-use super::output::{Watermark, WatermarkOutput};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
+
+/// A progress indicator for an event-time stream.
+///
+/// One type serves both the sink trait's `write_watermark` argument and the
+/// per-source watermark generator output, as Flink's single `eventtime.Watermark`
+/// does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Watermark {
+    timestamp: i64,
+}
+
+impl Watermark {
+    /// The watermark that signifies end-of-event-time.
+    pub const MAX_WATERMARK: Self = Self {
+        timestamp: i64::MAX,
+    };
+
+    pub const fn new(timestamp: i64) -> Self {
+        Self { timestamp }
+    }
+
+    pub const fn timestamp(self) -> i64 {
+        self.timestamp
+    }
+}
+
+/// An output for watermarks and idleness, as in Flink's `WatermarkOutput`.
+pub trait WatermarkOutput {
+    /// Emitting a watermark also implicitly marks the output active.
+    fn emit_watermark(&mut self, watermark: Watermark);
+
+    fn mark_idle(&mut self);
+
+    fn mark_active(&mut self);
+}
+
+/// The value passed when no timestamp is attached to a record.
+pub const NO_TIMESTAMP: i64 = i64::MIN;
+
+/// Assigns event-time timestamps, as in Flink's `TimestampAssigner`.
+pub trait TimestampAssigner<T> {
+    fn extract_timestamp(&mut self, element: &T, record_timestamp: i64) -> i64;
+}
+
+/// Generates watermarks from events and periodic callbacks.
+pub trait WatermarkGenerator<T> {
+    fn on_event(&mut self, event: &T, event_timestamp: i64, output: &mut dyn WatermarkOutput);
+
+    fn on_periodic_emit(&mut self, output: &mut dyn WatermarkOutput);
+}
+
+/// A watermark generator that assumes monotonically ascending timestamps.
+#[derive(Debug)]
+pub struct AscendingTimestampsWatermarks<T> {
+    inner: BoundedOutOfOrdernessWatermarks<T>,
+}
+
+impl<T> AscendingTimestampsWatermarks<T> {
+    pub fn new() -> Self {
+        Self {
+            inner: BoundedOutOfOrdernessWatermarks::new(Duration::ZERO),
+        }
+    }
+}
+
+impl<T> Default for AscendingTimestampsWatermarks<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> WatermarkGenerator<T> for AscendingTimestampsWatermarks<T> {
+    fn on_event(&mut self, event: &T, event_timestamp: i64, output: &mut dyn WatermarkOutput) {
+        self.inner.on_event(event, event_timestamp, output);
+    }
+
+    fn on_periodic_emit(&mut self, output: &mut dyn WatermarkOutput) {
+        self.inner.on_periodic_emit(output);
+    }
+}
+
+/// A watermark generator for records that are out of order by a bounded amount.
+///
+/// `PhantomData<T>` preserves Flink's `WatermarkGenerator<T>` shape. Flink's
+/// implementation never reads the event type; the marker is a Rust type-system
+/// requirement, not a behavioural difference.
+#[derive(Debug)]
+pub struct BoundedOutOfOrdernessWatermarks<T> {
+    max_timestamp: i64,
+    out_of_orderness_millis: i64,
+    marker: std::marker::PhantomData<T>,
+}
+
+impl<T> BoundedOutOfOrdernessWatermarks<T> {
+    /// Creates a generator with the given out-of-orderness bound.
+    pub fn new(max_out_of_orderness: Duration) -> Self {
+        let out_of_orderness_millis = i64::try_from(max_out_of_orderness.as_millis())
+            .expect("the out-of-orderness bound fits a Java long in milliseconds");
+        Self {
+            // Start so that our lowest watermark would be Long.MIN_VALUE.
+            max_timestamp: i64::MIN + out_of_orderness_millis + 1,
+            out_of_orderness_millis,
+            marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T> WatermarkGenerator<T> for BoundedOutOfOrdernessWatermarks<T> {
+    fn on_event(&mut self, _event: &T, event_timestamp: i64, _output: &mut dyn WatermarkOutput) {
+        self.max_timestamp = self.max_timestamp.max(event_timestamp);
+    }
+
+    fn on_periodic_emit(&mut self, output: &mut dyn WatermarkOutput) {
+        output.emit_watermark(Watermark::new(
+            self.max_timestamp - self.out_of_orderness_millis - 1,
+        ));
+    }
+}
 
 /// A callback for propagating changes to split-based watermarks.
 pub trait WatermarkUpdateListener {

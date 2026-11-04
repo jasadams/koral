@@ -67,17 +67,22 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `FutureCompletingBlockingQueue` | `connector-base` `handover` | Done |
 | `SplitFetcher`, `SplitFetcherManager`, fetch tasks | `connector-base` `fetcher` | Done |
 | `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, emitters, outputs, rate limiters | `connector-base` `reader` | Done |
-| `SourceReaderContext`, `SplitEnumeratorContext`, `ReaderInfo`, `SplitsAssignment` | `connector-base` `source::context` | Done |
+| `SourceReaderContext`, `SplitEnumeratorContext`, `ReaderInfo`, `SplitsAssignment` | `connector-api` `source` | Done |
+| `InputStatus`, `SourceSplit`, `SourceEvent`, `SourceOutput`, `ReaderOutput` | `connector-api` `io`, `source` | Done |
+| `Watermark`, `WatermarkOutput`, `WatermarkGenerator`, `TimestampAssigner`, `WatermarkOutputMultiplexer` | `connector-api` `eventtime` | Done |
+| `Clock`, `SystemClock` | `connector-api` `util::clock` | Done |
 | `ExecutorNotifier` | `runtime` `executor_notifier` | Done |
-| `Sink`, `SinkWriter`, `Committer`, `CommitRequest` | `operator-api` | Done |
+| `Sink`, `SinkWriter`, `Committer`, `CommitRequest` | `connector-api` `sink` | Done |
 | `SinkWriterOperator` | `runtime` `sink_writer` | Done |
 | `CommitterOperator`, `CommittableCollector`, committable managers | `runtime` `committer`, `committable` | Done (see README for non-ports) |
-| `SourceOperator`, `SourceCoordinator`, `Source`/`SplitEnumerator`/`SourceSplit` factory interfaces | not started | Next. Port from Flink; the earlier design note depended on discarded infrastructure |
+| `SourceOperator`, `SourceCoordinator`, `Source`/`SplitEnumerator`/`SourceReader` interfaces | not started | Next. Port from Flink; the earlier design note depended on discarded infrastructure |
 | Checkpoint coordinator and storage, source/sink snapshot wiring | not started | Add when a runtime needs it, following Flink's barrier and notify-complete model |
 | Connector configuration, factories, formats | not started | Add with the first concrete connector, following Flink's factory and `ConfigOption` style |
 | File and Kafka connectors | not started | Implement Flink's interfaces; guarantees are each connector's own and need real fault tests |
 
-`docs/support-matrix.md` is the status authority and lists the tests.
+`docs/support-matrix.md` is the status authority and lists the tests. Exact
+upstream paths and the per-unit mapping are in the crate READMEs and the
+`koral-connector-api` file headers.
 
 ## Not ported, on purpose
 
@@ -92,7 +97,7 @@ of the ones we need.
 2. Write the mapping: what each Java member becomes, and what you leave out. Anything
    not mechanical goes to the owner before code.
 3. Port tests first (they are the spec), then the code. Keep names recognisable.
-4. Keep the crate boundaries: `operator-api` holds interfaces only; `connector-base`
+4. Keep the crate boundaries: `connector-api` holds the connector contracts; `connector-base`
    and `runtime` do not import each other; only the composition root links
    implementations. `scripts/architecture-policy.json` enforces this.
 5. Record non-ports in the crate README, update `docs/support-matrix.md`, run

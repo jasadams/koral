@@ -1,7 +1,7 @@
 //! Flink `CommitterOperator`: buffers committables by checkpoint and commits a
 //! checkpoint once the checkpoint completes. Commits run serially on the operator.
 use crate::committable::{CollectorError, CommitReport, CommittableCollector, CommittableMessage};
-use koral_operator_api::{Committer, SinkError};
+use koral_connector_api::{Committer, SinkError};
 
 pub struct CommitterOperator {
     committer: Box<dyn Committer>,

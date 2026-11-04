@@ -10,17 +10,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral from SourceSplit.java and reader/splitreader/
+// Modified for Koral from reader/splitreader/
 // {SplitReader,SplitsChange,SplitsAddition,SplitsRemoval}.java at the module pin.
 
 use super::Records;
+use super::SourceSplit;
 use std::io;
 use std::sync::Arc;
-
-/// A connector-owned split descriptor, not an engine recovery DTO.
-pub trait SourceSplit: Send + Sync + 'static {
-    fn split_id(&self) -> &str;
-}
 
 /// Flink's split-change subclasses represented as a borrowed Rust enum.
 /// Arc preserves descriptor sharing without requiring descriptors to be cloned.

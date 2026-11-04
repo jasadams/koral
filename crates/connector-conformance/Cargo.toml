@@ -7,7 +7,7 @@ publish = false
 
 [dev-dependencies]
 koral-types.workspace = true
-koral-operator-api.workspace = true
+koral-connector-api.workspace = true
 koral-runtime.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true

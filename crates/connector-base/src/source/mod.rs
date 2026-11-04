@@ -1,9 +1,9 @@
 // Licensed to the Apache Software Foundation (ASF) under one or more
 // contributor license agreements. See the NOTICE file distributed with
 // this work for additional information regarding copyright ownership.
-// The ASF licenses this file to you under the Apache License, Version 2.0
+// The ASF licenses this file to You under the Apache License, Version 2.0
 // (the "License"); you may not use this file except in compliance with
-// the License. You may obtain a copy at
+// the License. You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,8 +20,11 @@
 //! The caller supplies an existing Tokio runtime; the manager owns its fetcher
 //! tasks. A timed-out helper close is not participant closure. Keep the manager
 //! and runtime alive until its tasks have actually been joined.
+//!
+//! The Flink-core source and event-time contracts live in
+//! `koral-connector-api`; this module re-exports the ones its reader layer
+//! requires so a connector implements one set of traits.
 
-mod context;
 mod fetcher;
 mod manager;
 mod output;
@@ -29,29 +32,27 @@ mod rate_limit;
 mod reader;
 mod records;
 mod split_reader;
-mod watermark;
 
-pub use context::{
-    BoxedCallable, BoxedHandler, BoxedPeriodicCallable, DatastreamWatermark, ReaderInfo,
-    SourceReaderContext, SplitEnumeratorContext, SplitEnumeratorContextExt, SplitsAssignment,
-};
+pub use crate::source::output::{RecordOutput, SourceOutputWithWatermarks};
 pub use fetcher::{SplitFetcher, SplitFetcherTask};
-pub use manager::{FetcherErrors, SingleThreadFetcherManager, SplitFetcherManager};
-pub use output::{
-    NO_TIMESTAMP, ReaderOutput, RecordOutput, SourceOutput, SourceOutputWithWatermarks,
-    TimestampAssigner, Watermark, WatermarkGenerator, WatermarkOutput,
+pub use koral_connector_api::eventtime::{
+    NO_TIMESTAMP, NoOpWatermarkUpdateListener, TimestampAssigner, Watermark, WatermarkGenerator,
+    WatermarkOutput, WatermarkOutputMultiplexer, WatermarkUpdateListener,
 };
+pub use koral_connector_api::io::InputStatus;
+pub use koral_connector_api::source::{
+    BoxedCallable, BoxedHandler, BoxedPeriodicCallable, DatastreamWatermark, ReaderInfo,
+    ReaderOutput, SourceEvent, SourceOutput, SourceReaderContext, SourceSplit,
+    SplitEnumeratorContext, SplitEnumeratorContextExt, SplitsAssignment,
+};
+pub use manager::{FetcherErrors, SingleThreadFetcherManager, SplitFetcherManager};
 pub use rate_limit::{
     GatedRateLimiter, NoOpRateLimiter, NoOpRateLimiterStrategy, PerCheckpointRateLimiterStrategy,
     RateLimiter, RateLimiterStrategy, no_op, per_checkpoint,
 };
 pub use reader::{
-    InputStatus, ReaderAvailability, RecordEmitter, RecordEvaluator,
-    SingleThreadMultiplexSourceReaderBase, SourceEvent, SourceReaderBase, SourceReaderHooks,
-    SourceReaderManager, SplitStateHandle,
+    ReaderAvailability, RecordEmitter, RecordEvaluator, SingleThreadMultiplexSourceReaderBase,
+    SourceReaderBase, SourceReaderHooks, SourceReaderManager, SplitStateHandle,
 };
 pub use records::{Records, RecordsWithSplitIds};
-pub use split_reader::{SourceSplit, SplitReader, SplitsChange};
-pub use watermark::{
-    NoOpWatermarkUpdateListener, WatermarkOutputMultiplexer, WatermarkUpdateListener,
-};
+pub use split_reader::{SplitReader, SplitsChange};

@@ -20,14 +20,17 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | CI1 | Bounded reader/fetcher data handover (`FutureCompletingBlockingQueue`) | `crates/connector-base/tests/handover.rs` |
 | CI3 | Split fetcher and manager: native wakeup, retained batches, retirement and owned timeout/join | `crates/connector-base/tests/fetcher.rs` |
 | CI4 | Source reader base: per-split state, record emission, finish ordering, availability/End, snapshot, per-split watermarks, rate limiting | `crates/connector-base/tests/reader.rs` |
-| CI5 | Source-coordination contexts and executor notifier | `crates/connector-base/tests/context.rs`, `crates/runtime/tests/executor_notifier.rs` |
+| CI5 | Source-coordination contexts (in `koral-connector-api`) and executor notifier | `crates/connector-base/tests/context.rs`, `crates/runtime/tests/executor_notifier.rs` |
+| ET1 | Event-time watermark generators and per-output watermark multiplexing | `crates/connector-api/tests/eventtime.rs`, `crates/connector-base/tests/reader.rs` |
+| ET2 | Absolute and relative clock readings on one process timeline | `crates/connector-api/tests/clock.rs` |
 | SK1 | Sink contract (`Sink`, `SinkWriter`, `Committer`, `CommitRequest`) with an in-memory transactional model: commit publishes exactly the written rows, replay does not duplicate, writer state round-trips, retry, exhausted retries, known and unknown failure | `crates/connector-conformance/tests/contracts.rs` |
 | SK2 | Sink writer and committer operators: flush and prepare at barriers, watermark, end of input, checkpoint-ordered commit with retries, all-subtasks-arrived rule, restore | `crates/runtime/tests/sink_operators.rs` |
 | DP1 | Dependency roles and the resolved dependency graph | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
-[connector-base](../crates/connector-base/README.md) and
-[runtime](../crates/runtime/README.md) READMEs. Fetcher tests use mock readers and
+[connector-base](../crates/connector-base/README.md) README and the
+[connector-api](../crates/connector-api/src/source.rs) and
+[runtime](../crates/runtime/README.md) sources. Fetcher tests use mock readers and
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 

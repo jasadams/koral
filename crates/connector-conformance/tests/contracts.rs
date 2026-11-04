@@ -1,9 +1,9 @@
 //! Flink-shaped sink conformance against an in-memory transactional model.
-//! Tests drive only `koral_operator_api` traits, in the order the runtime calls them.
+//! Tests drive only `koral_connector_api` traits, in the order the runtime calls them.
 #[path = "support/transactional_sink.rs"]
 mod transactional_sink;
 
-use koral_operator_api::*;
+use koral_connector_api::{Committer, CommitterInit, Sink, SinkError, SinkWriter, WriterInit};
 use koral_runtime::{
     committable::{CommitReport, CommittableMessage},
     committer::CommitterOperator,

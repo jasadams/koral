@@ -12,38 +12,18 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral from flink-core api/connector/source/{SourceReaderContext,
-// SplitEnumeratorContext,ReaderInfo,SplitsAssignment}.java at
-// c48b1f1746dfd8d38858fd35468f5ab90797513d.
+// Modified for Koral from flink-core api/connector/source/{SourceSplit,
+// SourceEvent,SourceOutput,ReaderOutput,SourceReaderContext,
+// SplitEnumeratorContext,ReaderInfo,SplitsAssignment}.java and
+// api/common/watermark/Watermark.java at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! The core source-coordination API: reader and split-enumerator contexts plus
-//! their assignment and registration value types.
+//! Flink `flink-core` `api.connector.source`: the connector-facing source API.
 //!
-//! Upstream mapping:
-//!
-//! | Flink | Rust |
-//! |---|---|
-//! | `SourceReaderContext` | [`SourceReaderContext`] |
-//! | `SplitEnumeratorContext<SplitT>` | [`SplitEnumeratorContext<S>`] |
-//! | `ReaderInfo` | [`ReaderInfo<S>`] |
-//! | `SplitsAssignment<SplitT>` | [`SplitsAssignment<S>`] |
-//!
-//! JVM-only members are deliberately absent: `metricGroup`,
-//! `getConfiguration`, `getUserCodeClassLoader` and `getJobInfo` belong to the
-//! JVM runtime, configuration and class-loading boundaries already excluded from
-//! this port. Their absence is an accepted integration exclusion, not a silent
-//! no-op. Koral metric and configuration handles remain integration concerns.
-//!
-//! Java's generic `<T> callAsync(...)` methods cannot be object-safe in Rust:
-//! generic methods are not dynamically dispatchable. The enumerator context keeps
-//! the object-safe erased registrations ([`SplitEnumeratorContext::call_async_boxed`]
-//! and [`SplitEnumeratorContext::call_async_periodic_boxed`]); the blanket
-//! [`SplitEnumeratorContextExt`] restores the typed callable/handler API for every
-//! implementation. This is the minimal mapping that preserves Java's signatures
-//! without a second registration protocol.
+//! This module holds the types connectors implement and the runtime drives.
+//! Reader/fetcher implementation machinery lives in `koral-connector-base`;
+//! coordinator and operator drivers live in `koral-runtime`.
 
-use super::SourceEvent;
-use super::SourceSplit;
+use crate::eventtime::WatermarkOutput;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -51,10 +31,65 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// A connector-owned split descriptor, not an engine recovery DTO.
+pub trait SourceSplit: Send + Sync + 'static {
+    fn split_id(&self) -> &str;
+}
+
+/// Flink's `SourceEvent` marker interface. Connector event payloads belong to
+/// the source implementation, not to the shared reader.
+///
+/// Java callers recover the concrete event with a cast. Rust callers use
+/// [`SourceEvent::as_any`]; the blanket implementation mirrors Java's marker
+/// (every concrete payload type can be sent as an event).
+///
+/// `Send` lets events cross the reader/coordinator boundary as
+/// `Box<dyn SourceEvent>`, matching the runtime's event transport. Upstream's
+/// marker interface has no thread-safety declaration because Java's coordination
+/// serializes delivery through its executors; Rust's ownership boundary needs the
+/// bound on the value itself.
+///
+/// When the event is behind a `Box`, call `as_any` on the trait object
+/// (`event.as_ref().as_any()`) rather than on the box itself. `Box<dyn
+/// SourceEvent>` also satisfies this blanket marker, so method resolution on the
+/// box would expose the box as `Any` instead of the connector payload.
+pub trait SourceEvent: Any + Send {
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T: Any + Send> SourceEvent for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A gateway for a source reader to emit records and watermarks.
+///
+/// Flink's single-threaded output contract maps to `&mut self`: the reader is
+/// the only owner of a split output while it emits through it.
+pub trait SourceOutput<T>: WatermarkOutput {
+    fn collect(&mut self, record: T) -> io::Result<()>;
+
+    fn collect_with_timestamp(&mut self, record: T, timestamp: i64) -> io::Result<()>;
+}
+
+/// The runtime-provided output for a source reader.
+///
+/// The Java interface extends `SourceOutput` and returns an existing split-local
+/// output instance per split ID. Rust returns an owned handle, but implementations
+/// must keep one shared split-local output state per ID: creating a handle again
+/// must not reset a stateful watermark generator or timestamp assigner. The
+/// implementation owns the shared state; the handle may be dropped and recreated.
+pub trait ReaderOutput<T>: SourceOutput<T> {
+    fn create_output_for_split(&mut self, split_id: &str) -> Box<dyn SourceOutput<T>>;
+
+    fn release_output_for_split(&mut self, split_id: &str);
+}
+
 /// Flink's datastream-v2 `org.apache.flink.api.common.watermark.Watermark`.
 ///
-/// This is distinct from the event-time [`Watermark`](super::output::Watermark)
-/// emitted through `ReaderOutput` and `WatermarkOutput`. Java's interface extends
+/// This is distinct from the event-time [`crate::eventtime::Watermark`] emitted
+/// through `ReaderOutput` and `WatermarkOutput`. Java's interface extends
 /// `Serializable`; that cross-process requirement is not modeled here because
 /// `emitWatermark` is unsupported by default in this port and no datastream-v2
 /// runtime exists yet.
@@ -164,7 +199,7 @@ impl<S: SourceSplit + fmt::Debug> fmt::Display for SplitsAssignment<S> {
     }
 }
 
-/// The context a runtime exposes to a [`super::SourceReaderBase`].
+/// The context a runtime exposes to a source reader.
 ///
 /// Java's default methods throw `UnsupportedOperationException`; the Rust
 /// defaults panic with the same unsupported-operation reason. A runtime that
@@ -197,7 +232,7 @@ pub trait SourceReaderContext {
     /// Sends a datastream-v2 watermark to the source output.
     ///
     /// This takes [`DatastreamWatermark`], not the event-time
-    /// [`Watermark`](super::output::Watermark) used by `ReaderOutput`. Java's
+    /// [`Watermark`](crate::eventtime::Watermark) used by `ReaderOutput`. Java's
     /// default throws `UnsupportedOperationException`.
     fn emit_watermark(&self, watermark: &dyn DatastreamWatermark) {
         let _ = watermark;

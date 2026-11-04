@@ -55,8 +55,8 @@ runs on the caller's task and is driven by the caller.
 - Metrics and the `UserCodeClassLoader`/`ProcessingTimeService` contexts.
 
 `CommitRequest` transitions used by the driver (`select_for_attempt`,
-`commit_if_no_error`) are `#[doc(hidden)]` on the operator-api type. Connectors
+`commit_if_no_error`) are `#[doc(hidden)]` on the connector-api type. Connectors
 must not call them.
 
-The drivers depend only on `koral-operator-api` and `koral-types`. They do not
+The drivers depend only on `koral-connector-api` and `koral-types`. They do not
 depend on checkpoint, connector or conformance crates.

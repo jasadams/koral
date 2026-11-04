@@ -260,9 +260,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "koral-connector-api"
+version = "0.1.0"
+dependencies = [
+ "koral-types",
+]
+
+[[package]]
 name = "koral-connector-base"
 version = "0.1.0"
 dependencies = [
+ "koral-connector-api",
  "parking_lot",
  "tokio",
 ]
@@ -273,15 +281,8 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
- "koral-operator-api",
+ "koral-connector-api",
  "koral-runtime",
- "koral-types",
-]
-
-[[package]]
-name = "koral-operator-api"
-version = "0.1.0"
-dependencies = [
  "koral-types",
 ]
 
@@ -291,7 +292,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
- "koral-operator-api",
+ "koral-connector-api",
  "koral-types",
 ]
 

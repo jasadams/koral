@@ -2,7 +2,7 @@
 //! Checkpoint and end-of-input barriers flush the writer and emit its committables
 //! downstream as Flink does. Rows are borrowed; the caller releases row leases.
 use crate::committable::CommittableMessage;
-use koral_operator_api::{Sink, SinkError, SinkWriter, Watermark, WriterInit};
+use koral_connector_api::{Sink, SinkError, SinkWriter, Watermark, WriterInit};
 use koral_types::ChangeBatch;
 
 pub struct SinkWriterOperator {

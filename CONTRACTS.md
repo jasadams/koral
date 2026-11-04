@@ -21,7 +21,8 @@ the names below are planned responsibilities, not instructions to scaffold crate
 | Boundary | Contract home | Implementation/coordination owners |
 |---|---|---|
 | Shared values, changes, identity, clocks and control vocabulary | `koral-types` | Producers and consumers preserve the same meanings |
-| Sink traits (Flink sink2) | `koral-operator-api` | Connectors implement; `koral-runtime` drives |
+| Sink traits (Flink sink2) | `koral-connector-api` | Connectors implement; `koral-runtime` drives |
+| Source, split-enumerator, reader and event-time contracts (Flink flink-core) | `koral-connector-api` | Connectors implement; `koral-runtime` drives; `koral-connector-base` supplies reader machinery |
 | Source reader/fetcher mechanics (Flink source base) | `koral-connector-base` | Connectors implement; runtime drives |
 | Operators and working-state backend | `koral-state-api` | Operators own logical mutations; backend owns physical access |
 | Aggregate definitions and kernels | `koral-aggregate-api` | Aggregate implementations; shared aggregate execution |
@@ -132,7 +133,7 @@ multiple external partitions without changing engine contracts.
 
 ### Sink execution and commit
 
-The sink is the Flink sink2 shape (`koral-operator-api`: `Sink`, `SinkWriter`,
+The sink is the Flink sink2 shape (`koral-connector-api`: `Sink`, `SinkWriter`,
 `Committer`, `CommitRequest`). Calls are synchronous on the sink's task. The writer
 receives borrowed, typed change batches and owns external encoding, bounded writes,
 writer state and delivery mechanics. The planned change mode is validated before
@@ -317,12 +318,16 @@ The Rust reference is the public code and Rustdoc in:
 
 - `crates/types/src/lib.rs`: checked schemas and changes, logical identity, clock and
   order vocabulary, and owned row leases.
-- `crates/operator-api/src/lib.rs`: the sink port in Flink sink2 shape (`Sink`,
+- `crates/connector-api/src/sink.rs`: the sink port in Flink sink2 shape (`Sink`,
   `SinkWriter`, `Committer`, `CommitRequest`). It is synchronous, takes borrowed
   `ChangeBatch`es, and uses connector-owned bytes for committables and writer states.
   Errors are `SinkError` and fail the attempt.
-- `crates/connector-base`: ports of Flink's bounded handover, split fetcher, source
-  reader base and source-coordination contexts.
+- `crates/connector-api`: the source contracts in `source.rs`, input status in
+  `io.rs`, event-time contracts in `eventtime.rs`, the clock contract in
+  `util.rs`, and the sink port above. Their upstream mapping is in each file
+  header.
+- `crates/connector-base`: ports of Flink's bounded handover, split fetcher and
+  source reader base.
 - `crates/runtime`: ports of Flink's sink writer operator, committer operator,
   committable collector and executor notifier. See its README for what is not ported.
 - `crates/connector-conformance`: an in-memory transactional sink exercised through

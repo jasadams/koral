@@ -3,7 +3,7 @@
 //! `CheckpointCommittableManagerImplTest` and `SubtaskCommittableManagerTest`.
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use koral_operator_api::*;
+use koral_connector_api::*;
 use koral_runtime::{
     committable::{CollectorError, CommittableCollector, CommittableMessage},
     committer::CommitterOperator,
@@ -80,7 +80,11 @@ impl SinkWriter for FakeWriter {
         Ok(())
     }
     fn write_watermark(&mut self, watermark: Watermark) -> Result<(), SinkError> {
-        self.0.lock().unwrap().watermarks.push(watermark.0);
+        self.0
+            .lock()
+            .unwrap()
+            .watermarks
+            .push(watermark.timestamp());
         Ok(())
     }
     fn snapshot_state(&mut self, _checkpoint: u64) -> Result<Vec<Vec<u8>>, SinkError> {
@@ -198,8 +202,8 @@ fn barrier_flushes_then_emits_summary_and_committables() {
 fn watermark_is_propagated_to_the_writer() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
-    writer.process_watermark(Watermark(7)).unwrap();
-    writer.process_watermark(Watermark(9)).unwrap();
+    writer.process_watermark(Watermark::new(7)).unwrap();
+    writer.process_watermark(Watermark::new(9)).unwrap();
     assert_eq!(probe.lock().unwrap().watermarks, vec![7, 9]);
 }
 

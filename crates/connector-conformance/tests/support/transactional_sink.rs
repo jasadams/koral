@@ -4,7 +4,9 @@
 //! Faults are injected by the committer only.
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use koral_operator_api::*;
+use koral_connector_api::{
+    CommitRequest, Committer, CommitterInit, Sink, SinkError, SinkWriter, WriterInit,
+};
 use koral_types::*;
 use std::{
     collections::{BTreeMap, btree_map::Entry},

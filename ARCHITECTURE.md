@@ -71,17 +71,17 @@ validation. No production dependency closure may include test support.
 | `koral-types` | IDs, schemas, batch/change/time/control vocabulary | None |
 | `koral-plan` | Typed graph, bindings, native expression/rowset registration ports, shared physical codecs/readers | types |
 | `koral-state-api` | Owned bounded state access, snapshots, write scopes, resource/capture contracts | types |
-| `koral-operator-api` | Sink traits (Flink sink2); operator contexts as they are added | types |
+| `koral-connector-api` | Connector contracts: Flink sink2 traits, source API, event time and clock | types |
 | `koral-aggregate-api` | Function definitions, eligibility, kernel/state contracts | types, plan, state-api |
-| `koral-sql` | SQL parsing, name/type/correlation binding, lowering and capability validation | types, plan, operator-api, aggregate-api |
-| `koral-runtime` | Scheduling, row queues, supervision, control and one checkpoint coordinator module | types, plan, operator-api, state-api |
-| `koral-connector-base` | Ported shared reader/fetcher handover and connector execution machinery | operator-api and types; never runtime or concrete connectors |
+| `koral-sql` | SQL parsing, name/type/correlation binding, lowering and capability validation | types, plan, connector-api, aggregate-api |
+| `koral-runtime` | Scheduling, row queues, supervision, control and one checkpoint coordinator module | types, plan, connector-api, state-api |
+| `koral-connector-base` | Ported shared reader/fetcher handover and connector execution machinery | connector-api and types; never runtime or concrete connectors |
 | `koral-aggregate-execution` | Shared scalar/indexed/bounded-replay aggregation machinery | types, plan, aggregate-api, state-api |
 | `koral-local-query` | Bounded finite execution over explicit event/stored-value bindings | types, plan |
 | Standard aggregates or justified specialist aggregate crate | Its functions, eligibility, kernels and durable member layout | aggregate-api, types, plan, state-api |
-| Operator family | Group/window/session/join/state-table lifecycle | operator-api, types, plan, state-api, aggregate-api, aggregate-execution, local-query |
+| Operator family | Group/window/session/join/state-table lifecycle | connector-api, types, plan, state-api, aggregate-api, aggregate-execution, local-query |
 | Native expression/rowset feature | SQL/JSON, regex, arrays or typed rowsets | types, plan |
-| Connector implementation | Selected source/sink and external client details | connector-base, operator-api and types |
+| Connector implementation | Selected source/sink and external client details | connector-base, connector-api and types |
 | Reusable format implementation | Encoding/decoding without transport or delivery ownership | types |
 | State adapter | Physical working state and capture/restore adapter | state-api, types |
 | `koral` | Composition-root library, CLI and job bootstrap | Selected contracts, core libraries and implementations |

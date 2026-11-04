@@ -4,7 +4,7 @@
 //!
 //! Not ported: post-commit emission (`CommittableSummary` with failed counts),
 //! collector merge for rescaled state, and metrics.
-use koral_operator_api::{CommitRequest, CommitState, Committer, SinkError};
+use koral_connector_api::{CommitRequest, CommitState, Committer, SinkError};
 use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

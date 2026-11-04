@@ -1,7 +1,7 @@
 {
   "koral-types": {"role": "types", "allows": [], "external": ["arrow-array", "arrow-schema"]},
-  "koral-connector-base": {"role": "connector-base", "allows": [], "external": ["tokio", "parking_lot"]},
-  "koral-runtime": {"role": "runtime", "allows": ["koral-types", "koral-operator-api"], "external": ["arrow-array", "arrow-schema"]},
-  "koral-operator-api": {"role": "operator-api", "allows": ["koral-types"]},
-  "koral-connector-conformance": {"role": "conformance", "allows": ["koral-types", "koral-operator-api", "koral-runtime"], "external": ["arrow-array", "arrow-schema"]}
+  "koral-connector-api": {"role": "connector-api", "allows": ["koral-types"]},
+  "koral-connector-base": {"role": "connector-base", "allows": ["koral-connector-api"], "external": ["tokio", "parking_lot"]},
+  "koral-runtime": {"role": "runtime", "allows": ["koral-types", "koral-connector-api"], "external": ["arrow-array", "arrow-schema"]},
+  "koral-connector-conformance": {"role": "conformance", "allows": ["koral-types", "koral-connector-api", "koral-runtime"], "external": ["arrow-array", "arrow-schema"]}
 }

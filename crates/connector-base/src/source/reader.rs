@@ -11,8 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Modified for Koral from flink-connector-base reader/{SourceReaderBase,
-// SingleThreadMultiplexSourceReaderBase,RecordEmitter,RecordEvaluator}.java and
-// flink-core InputStatus at the module pin.
+// SingleThreadMultiplexSourceReaderBase,RecordEmitter,RecordEvaluator}.java at
+// the module pin.
 
 //! The reader layer that consumes the fetch queue and emits records by split.
 //!
@@ -21,14 +21,13 @@
 //! [`RecordEmitter`]; the abstract `SplitFetcherManager` assignment policy maps
 //! to [`SourceReaderManager`]. No Koral engine/runtime contract is introduced.
 
-use super::output::{ReaderOutput, SourceOutput};
 use super::rate_limit::{RateLimiter, RateLimiterStrategy};
 use super::{
-    FetcherErrors, Records, RecordsWithSplitIds, SingleThreadFetcherManager, SourceReaderContext,
-    SourceSplit, SplitFetcherManager, SplitReader,
+    FetcherErrors, InputStatus, ReaderOutput, Records, RecordsWithSplitIds,
+    SingleThreadFetcherManager, SourceEvent, SourceOutput, SourceReaderContext, SourceSplit,
+    SplitFetcherManager, SplitReader, Watermark, WatermarkOutput,
 };
 use crate::handover::{Availability, Handover};
-use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
@@ -40,44 +39,6 @@ use std::rc::Rc;
 use std::task::{Context, Waker};
 use std::time::Duration;
 use tokio::runtime::Handle;
-
-/// The status of a call to [`SourceReaderBase::poll_next`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputStatus {
-    /// More data is available and the input can be polled immediately again.
-    MoreAvailable,
-    /// No data is currently available.
-    NothingAvailable,
-    /// The bounded input has ended.
-    EndOfInput,
-}
-
-/// Flink's `SourceEvent` marker interface. Connector event payloads belong to
-/// the source implementation, not to the shared reader.
-///
-/// Java callers recover the concrete event with a cast. Rust callers use
-/// [`SourceEvent::as_any`]; the blanket implementation mirrors Java's marker
-/// (every concrete payload type can be sent as an event).
-///
-/// `Send` lets events cross the reader/coordinator boundary as
-/// `Box<dyn SourceEvent>`, matching the runtime's event transport. Upstream's
-/// marker interface has no thread-safety declaration because Java's coordination
-/// serializes delivery through its executors; Rust's ownership boundary needs the
-/// bound on the value itself.
-///
-/// When the event is behind a `Box`, call `as_any` on the trait object
-/// (`event.as_ref().as_any()`) rather than on the box itself. `Box<dyn
-/// SourceEvent>` also satisfies this blanket marker, so method resolution on the
-/// box would expose the box as `Any` instead of the connector payload.
-pub trait SourceEvent: Any + Send {
-    fn as_any(&self) -> &dyn Any;
-}
-
-impl<T: Any + Send> SourceEvent for T {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
 
 /// The shared mutable split state, corresponding to Java's mutable state object.
 ///
@@ -778,10 +739,8 @@ where
     }
 }
 
-impl<T, S, SplitStateT, H> super::output::WatermarkOutput
-    for EofSourceOutput<T, S, SplitStateT, H>
-{
-    fn emit_watermark(&mut self, watermark: super::output::Watermark) {
+impl<T, S, SplitStateT, H> WatermarkOutput for EofSourceOutput<T, S, SplitStateT, H> {
+    fn emit_watermark(&mut self, watermark: Watermark) {
         self.source_output.emit_watermark(watermark);
     }
 
@@ -829,8 +788,8 @@ impl<T> SourceOutput<T> for RateLimitingSourceOutput<T> {
     }
 }
 
-impl<T> super::output::WatermarkOutput for RateLimitingSourceOutput<T> {
-    fn emit_watermark(&mut self, watermark: super::output::Watermark) {
+impl<T> WatermarkOutput for RateLimitingSourceOutput<T> {
+    fn emit_watermark(&mut self, watermark: Watermark) {
         self.source_output.emit_watermark(watermark);
     }
 

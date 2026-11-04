@@ -1,13 +1,27 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// Modified for Koral from flink-core core/io and flink-connector-base
+// sink2 interfaces at c48b1f1746dfd8d38858fd35468f5ab90797513d.
+
 //! Flink sink2 port: `Sink`, `SinkWriter`, `Committer` and `CommitRequest`.
-#![forbid(unsafe_code)]
+
+use crate::eventtime::Watermark;
 use koral_types::ChangeBatch;
 
 /// Any sink failure fails the attempt that called the sink (Flink throws).
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
-
-/// Flink event-time watermark (epoch timestamp).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Watermark(pub i64);
 
 /// Flink `Sink<InputT>` with `SupportsWriterState` and `SupportsCommitter`.
 pub trait Sink: Send + Sync {

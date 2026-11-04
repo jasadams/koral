@@ -16,8 +16,10 @@ implementation crate; connectors and operator families have their own boundaries
 - [Agent instructions](AGENTS.md): working rules.
 
 **Status:** shared connector contracts, validated Arrow types, test-only file/log
-models, [Flink handover, split-fetcher, reader-base and source-coordination helpers](crates/connector-base/README.md)
-and a [serialized committer driver plus executor notifier](crates/runtime/README.md) are implemented.
+models, [Flink handover, split-fetcher and reader-base machinery](crates/connector-base/README.md),
+the [source](crates/connector-api/src/source.rs) and
+[event-time](crates/connector-api/src/eventtime.rs) contracts and a
+[serialized committer driver plus executor notifier](crates/runtime/README.md) are implemented.
 There is no engine executable, SQL runtime, production
 file/Kafka connector or RocksDB adapter. Model tests do not qualify production I/O.
 No UI or management platform is planned.
