@@ -163,23 +163,25 @@ execution infrastructure, pinned at `c48b1f1746dfd8d38858fd35468f5ab90797513d`.
 Use the upstream implementations, required collaborators and lifecycle tests as
 the reference. Preserve responsibilities, ownership and ordering in idiomatic
 Rust; document concrete integration-driven deviations and retain attribution.
+The strategy, rules and status are in [the Flink port guide](docs/flink-port.md).
 
 Runtime owns the source/coordinator, sink-writer and committer operator drivers.
 Connector-base owns reusable reader/fetcher handover, availability, native-task
-integration and participant mechanics. Concrete connectors own discovery logic,
+integration mechanics. Concrete connectors own discovery logic,
 external operations, formats and private recovery state. Runtime-owned execution
 services are supplied through narrow construction-time contexts; connector-base
 must not import the concrete runtime. Do not replicate these mechanisms inside
 each connector or extract a connector's bespoke runtime as the reference design.
 
-Koral's core engine remains independent: its values, SQL, graph execution, clocks,
-row-credit model and checkpoint authority govern integration. Do not port Flink's
+Koral's core engine remains independent: its values, SQL, graph execution and
+clocks govern integration. Do not port Flink's
 planner, general operators, state backends, job-wide checkpoint implementation,
 distributed scheduler, RPC/deployment machinery, rescaling or legacy compatibility.
 Flink's checkpoint-completion notification drives sink commits: the committer commits
 a checkpoint's committables once that checkpoint is durably published, and a commit
 never selects a recovery frontier. Shared-interface changes still require explicit
-owner approval and conformance. The sink contract follows Flink sink2; any extra check needs its own justification.
+owner approval and conformance. The sink contract follows Flink sink2; any extra
+check needs its own justification.
 Initial concrete implementation crates are `koral-connector-file` and
 `koral-connector-kafka`. Each implements Flink's source and sink interfaces.
 

@@ -1,7 +1,7 @@
 # Koral agent instructions
 
-Read `ARCHITECTURE.md`, `CONTRACTS.md`, `SQL.md`, `docs/support-matrix.md` and
-`CONTRIBUTING.md` before implementation. They are the current authorities; do not reconstruct
+Read `ARCHITECTURE.md`, `CONTRACTS.md`, `SQL.md`, `docs/support-matrix.md`,
+`docs/flink-port.md` and `CONTRIBUTING.md` before implementation. They are the current authorities; do not reconstruct
 requirements from donor history or archived plans.
 
 - Implement native SQL. Do not replace engine capabilities with opaque

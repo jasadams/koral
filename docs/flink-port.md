@@ -1,0 +1,110 @@
+# Flink port strategy
+
+Read this before touching connectors, sinks, sources or `koral-runtime`.
+
+## The strategy in one paragraph
+
+Koral is a SQL-first streaming engine that does not exist yet. Everything at its
+**edges** — connectors and the operator drivers that run them — is a faithful port of
+Apache Flink, because Flink has run that design in production for a decade. The
+**engine** in the middle (SQL, values, operators, state) is Koral's own, not a port.
+Today only the edges exist. Flink is the source of truth for the edges; the engine
+adapts to it, not the reverse, except where SQL semantics force a difference.
+
+Pinned reference: `apache/flink` commit `c48b1f1746dfd8d38858fd35468f5ab90797513d`.
+Clone it outside the repository (for example `git clone https://github.com/apache/flink
+/tmp/flink && git -C /tmp/flink checkout c48b1f17…`). Read the Java and its tests; do
+not work from memory or from Koral's older designs.
+
+## Rules
+
+1. **Port, don't design.** For any edge question, the answer is in the Flink source.
+   Read the class and its test, port the behaviour and the test scenarios.
+2. **Nothing Flink lacks, unless a concrete problem demands it.** Flink has run
+   without it for ten years. Do not add checks, states, protocols or abstractions
+   "in case". Add one after a real failure, with the failure recorded in the change.
+   An earlier, much heavier Koral design (prepare/release/epoch/authorization
+   handshakes, ticketed `Participant` ports, fingerprinted bindings, a checkpoint
+   authority crate) was deleted for exactly this reason. Do not rebuild it.
+3. **Deviations need the owner.** Differences caused by Rust, by Koral's SQL values or
+   by our interfaces are allowed, but the owner approves them. Do not decide silently.
+   Bring the question as a short discussion with a recommendation, not a menu.
+4. **Light beats complete.** Smaller than the Java is a good sign. Fewer traits, fewer
+   error variants, fewer fields. Leave out metrics, class-loader plumbing, legacy
+   compatibility and anything for a feature we do not run.
+5. **Document every non-port** next to the code (see `crates/runtime/README.md`
+   "Deliberately not ported"). A reader must be able to tell a deliberate omission
+   from a missed one.
+6. **Test first, with Flink's scenarios.** Port the upstream tests for each unit.
+   Add a regression test before fixing a bug. Say what you ran; never claim unrun
+   checks passed.
+7. **Local commits only, after independent review.** No push or publication without
+   authorization. `scripts/check` is the gate. See `CONTRIBUTING.md`.
+
+## What deviates from Flink, and why
+
+Only these are SQL-first or Rust-forced. Anything else is a bug or needs approval.
+
+| Deviation | Reason |
+|---|---|
+| `koral-types`: typed Arrow `ChangeBatch` with before/after row images, original event clocks, logical change order, exact decimal and nullability checks | SQL semantics must be exact (AGENTS.md). Flink sinks take `RowData` with a `RowKind`, which cannot carry this |
+| Sink `write` takes a borrowed `&ChangeBatch` | Our value type; the runtime owns row ownership and flow control |
+| Committables and writer states are `Vec<u8>` | Flink serializes them at the checkpoint boundary anyway; avoids generics plus a serializer parameter on `dyn` traits |
+| Synchronous sink traits, `Result<_, SinkError>` | Flink runs sinks on the task mailbox and throws; the Rust equivalents |
+| Two `CommitRequest` driver methods are `pub` + `#[doc(hidden)]` | Java package-private has no cross-crate equivalent |
+| Tokio `Handle` injected; fetcher manager owns and joins its tasks | Mapping for Flink's executor service; no private pool or runtime |
+| Handover has no producer-registration ceiling; data queue stays bounded | Matches upstream behaviour |
+| `parking_lot::ReentrantMutex` plus Tokio notifications | Preserves Java `ReentrantLock` re-entry |
+| Close drainer runs on its own named `std::thread` | Mirrors Flink's cached-pool guarantee |
+| Rust precondition panics, `close` returns `()` | Idiomatic equivalents of Java checks |
+
+The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
+
+## What exists
+
+| Flink unit | Koral location | State |
+|---|---|---|
+| `FutureCompletingBlockingQueue` | `connector-base` `handover` | Done |
+| `SplitFetcher`, `SplitFetcherManager`, fetch tasks | `connector-base` `fetcher` | Done |
+| `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, emitters, outputs, rate limiters | `connector-base` `reader` | Done |
+| `SourceReaderContext`, `SplitEnumeratorContext`, `ReaderInfo`, `SplitsAssignment` | `connector-base` `source::context` | Done |
+| `ExecutorNotifier` | `runtime` `executor_notifier` | Done |
+| `Sink`, `SinkWriter`, `Committer`, `CommitRequest` | `operator-api` | Done |
+| `SinkWriterOperator` | `runtime` `sink_writer` | Done |
+| `CommitterOperator`, `CommittableCollector`, committable managers | `runtime` `committer`, `committable` | Done (see README for non-ports) |
+| `SourceOperator`, `SourceCoordinator`, `Source`/`SplitEnumerator`/`SourceSplit` factory interfaces | not started | Next. Port from Flink; the earlier design note depended on discarded infrastructure |
+| Checkpoint coordinator and storage, source/sink snapshot wiring | not started | Add when a runtime needs it, following Flink's barrier and notify-complete model |
+| Connector configuration, factories, formats | not started | Add with the first concrete connector, following Flink's factory and `ConfigOption` style |
+| File and Kafka connectors | not started | Implement Flink's interfaces; guarantees are each connector's own and need real fault tests |
+
+`docs/support-matrix.md` is the status authority and lists the tests.
+
+## Not ported, on purpose
+
+Flink's planner, general operators, state backends, job-wide checkpoint
+implementation, scheduler, RPC and deployment, rescaling, metrics, post-commit
+topology, SinkV1 legacy and global committer. The engine will have its own versions
+of the ones we need.
+
+## How to port a unit
+
+1. Find the Java class and its tests in the pinned checkout. List its collaborators.
+2. Write the mapping: what each Java member becomes, and what you leave out. Anything
+   not mechanical goes to the owner before code.
+3. Port tests first (they are the spec), then the code. Keep names recognisable.
+4. Keep the crate boundaries: `operator-api` holds interfaces only; `connector-base`
+   and `runtime` do not import each other; only the composition root links
+   implementations. `scripts/architecture-policy.json` enforces this.
+5. Record non-ports in the crate README, update `docs/support-matrix.md`, run
+   `scripts/check`, get an independent review, then commit locally.
+
+## Next steps
+
+1. Port `SourceOperator`, `SourceCoordinator` and the source factory interfaces
+   (task 7). Start from Flink; expect the engine side (checkpoint wiring) to wait.
+2. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
+   (passed on rerun and 100/100 repeats; cause unknown).
+3. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`
+   wiring, in Flink's model. Row-based backpressure (previously `RowCredit`) returns
+   when the runtime needs flow control.
+4. Then the file and Kafka connectors.
