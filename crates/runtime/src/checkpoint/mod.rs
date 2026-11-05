@@ -32,6 +32,7 @@ pub mod operator_state;
 pub mod pending;
 pub mod plan;
 pub mod plan_calculator;
+pub mod restore;
 pub mod store;
 pub mod subsume;
 pub mod value;
@@ -56,6 +57,7 @@ pub use plan::{
     CheckpointTask,
 };
 pub use plan_calculator::{DefaultCheckpointPlan, DefaultCheckpointPlanCalculator};
+pub use restore::JobManagerTaskRestore;
 pub use store::{CompletedCheckpointStore, StandaloneCompletedCheckpointStore};
 pub use subsume::subsume;
 pub use value::{

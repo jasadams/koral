@@ -25,8 +25,8 @@ use koral_runtime::checkpoint::{
     CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointProperties,
     CheckpointRetentionPolicy, CheckpointTask, CheckpointTriggerRequest, CheckpointsCleaner,
     CompletedCheckpoint, CompletedCheckpointStore, DeclineCheckpoint, FailJobCallback,
-    OperatorSubtaskState, PendingCheckpoint, StandaloneCheckpointIdCounter,
-    StandaloneCompletedCheckpointStore, TaskStateSnapshot,
+    JobManagerTaskRestore, OperatorState, OperatorSubtaskState, PendingCheckpoint,
+    StandaloneCheckpointIdCounter, StandaloneCompletedCheckpointStore, TaskStateSnapshot,
 };
 use koral_runtime::concurrent::{CompletableFuture, FutureError};
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
@@ -39,6 +39,7 @@ use koral_runtime::state::{
     CheckpointedStateScope, CompletedCheckpointStorageLocation, StreamStateHandle,
 };
 use koral_runtime::test_utils::{TestExecutor, TestProcessingTimeService, TestTimer};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -110,6 +111,8 @@ impl CheckpointTask for TestTask {
             .push((checkpoint_id, timestamp));
         koral_runtime::concurrent::CompletableFuture::completed(())
     }
+
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
 
     fn notify_checkpoint_complete(
         &self,
@@ -952,6 +955,8 @@ impl CheckpointTask for StateTask {
         CompletableFuture::completed(())
     }
 
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
+
     fn notify_checkpoint_complete(
         &self,
         _checkpoint_id: i64,
@@ -1031,6 +1036,8 @@ impl CheckpointTask for PanicTask {
     fn trigger_checkpoint(&self, _checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
         panic!("trigger panic")
     }
+
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
 
     fn notify_checkpoint_complete(
         &self,
@@ -1544,6 +1551,8 @@ impl CheckpointTask for FailingTriggerTask {
         future.complete_exceptionally("rejected");
         future
     }
+
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
 
     fn notify_checkpoint_complete(
         &self,
@@ -2159,6 +2168,8 @@ impl CheckpointTask for AckTask {
     fn trigger_checkpoint(&self, _checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
         CompletableFuture::completed(())
     }
+
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
 
     fn notify_checkpoint_complete(
         &self,
@@ -3377,5 +3388,518 @@ fn the_recent_expired_list_keeps_at_most_sixteen_ids() {
             ))
             .expect("the newest acknowledgement is accepted"),
         "the newest id is still remembered"
+    );
+}
+
+struct InlineExecutor;
+
+impl koral_runtime::executor_notifier::Executor for InlineExecutor {
+    fn execute(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        task();
+    }
+}
+
+#[test]
+fn a_completion_panic_fails_the_request_before_removing_the_entry() {
+    let task = Arc::new(AckTask {
+        attempt: ExecutionAttemptId::new(0, 0),
+        operator_id: OperatorId::new(1),
+        completed: Arc::new(Mutex::new(Vec::new())),
+        events: Arc::new(Mutex::new(Vec::new())),
+    });
+    let plan = Arc::new(DynamicPlan {
+        tasks: vec![Arc::clone(&task) as Arc<dyn CheckpointTask>],
+    });
+    let executor = Arc::new(InlineExecutor);
+    let coordinator = Arc::new(
+        CheckpointCoordinator::new(
+            JOB_ID,
+            CheckpointCoordinatorConfiguration::builder()
+                .set_checkpoint_interval(10)
+                .set_checkpoint_timeout(10)
+                .set_max_concurrent_checkpoints(1)
+                .set_tolerable_checkpoint_failure_number(0)
+                .build(),
+            Arc::new(JobManagerCheckpointStorage::new()),
+            Arc::new(PanickingStore),
+            Arc::new(StandaloneCheckpointIdCounter::new()),
+            Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
+            CheckpointsCleaner::new(),
+            Arc::new(CheckpointFailureManager::new(0, recording_callback())),
+            Arc::new(DynamicPlanCalculator { plan }),
+            TestProcessingTimeService::with_current_time(0).get_clock(),
+            Arc::new(TestTimer::new()) as Arc<dyn koral_runtime::coordination::Timer>,
+        )
+        .expect("the coordinator is constructed"),
+    );
+    let first = coordinator.trigger_checkpoint(false);
+    let checkpoint_id = coordinator
+        .get_pending_checkpoints()
+        .keys()
+        .next()
+        .copied()
+        .expect("the inline trigger registers the checkpoint");
+    let second = coordinator.trigger_checkpoint(false);
+    assert!(!second.is_done(), "the second request is queued");
+
+    // The completion fails the request future before the pending entry is
+    // removed and the queue is pumped. The listener observes whether the
+    // completing checkpoint is still registered at that moment; the inline
+    // executor then runs the pump synchronously.
+    let observed = Arc::new(Mutex::new(None));
+    let coordinator_for_listener = Arc::downgrade(&coordinator);
+    let observed_for_listener = Arc::clone(&observed);
+    first.when_complete(Box::new(move |_| {
+        if let Some(coordinator) = coordinator_for_listener.upgrade() {
+            *observed_for_listener.lock().unwrap() = Some(
+                coordinator
+                    .get_pending_checkpoints()
+                    .contains_key(&checkpoint_id),
+            );
+        }
+    }));
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ =
+            coordinator.receive_acknowledge_message(AcknowledgeCheckpoint::new_with_subtask_state(
+                JOB_ID,
+                checkpoint_id,
+                task.attempt(),
+                TaskStateSnapshot::new(),
+            ));
+    }));
+    assert!(outcome.is_err(), "the store panic is resumed");
+    assert_eq!(
+        *observed.lock().unwrap(),
+        Some(true),
+        "the request future fails before the completing entry is removed"
+    );
+    assert_eq!(
+        coordinator.get_number_of_pending_checkpoints(),
+        1,
+        "the queued request starts after the removal"
+    );
+}
+
+// --- restore --------------------------------------------------------------
+
+struct RestoreTask {
+    attempt: ExecutionAttemptId,
+    operator_id: OperatorId,
+    restored: Arc<Mutex<Option<JobManagerTaskRestore>>>,
+}
+
+impl CheckpointTask for RestoreTask {
+    fn attempt_id(&self) -> ExecutionAttemptId {
+        self.attempt
+    }
+
+    fn job_vertex(&self) -> Arc<dyn CheckpointJobVertex> {
+        Arc::new(RestoreVertex {
+            id: JobVertexId::new_random(),
+            operator_ids: vec![self.operator_id],
+            tasks: Vec::new(),
+        })
+    }
+
+    fn parallel_subtask_index(&self) -> usize {
+        self.attempt.subtask()
+    }
+
+    fn total_number_of_parallel_subtasks(&self) -> usize {
+        1
+    }
+
+    fn max_parallelism(&self) -> i32 {
+        128
+    }
+
+    fn state(&self) -> ExecutionState {
+        ExecutionState::Running
+    }
+
+    fn trigger_checkpoint(&self, _checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
+        CompletableFuture::completed(())
+    }
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
+    }
+
+    fn set_initial_state(&self, restore: JobManagerTaskRestore) {
+        *self.restored.lock().unwrap() = Some(restore);
+    }
+}
+
+struct RestoreVertex {
+    id: JobVertexId,
+    operator_ids: Vec<OperatorId>,
+    tasks: Vec<Arc<RestoreTask>>,
+}
+
+impl CheckpointJobVertex for RestoreVertex {
+    fn job_vertex_id(&self) -> JobVertexId {
+        self.id
+    }
+
+    fn name(&self) -> &str {
+        "restore"
+    }
+
+    fn operator_ids(&self) -> Vec<OperatorId> {
+        self.operator_ids.clone()
+    }
+
+    fn is_input_vertex(&self) -> bool {
+        true
+    }
+
+    fn task_vertices(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.tasks
+            .iter()
+            .map(|task| Arc::clone(task) as Arc<dyn CheckpointTask>)
+            .collect()
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn restore_vertex(
+    operator_ids: Vec<OperatorId>,
+    task_count: usize,
+) -> (
+    Arc<RestoreVertex>,
+    Vec<Arc<Mutex<Option<JobManagerTaskRestore>>>>,
+) {
+    let mut restored = Vec::with_capacity(task_count);
+    let mut tasks = Vec::with_capacity(task_count);
+    for index in 0..task_count {
+        let slot = Arc::new(Mutex::new(None));
+        restored.push(Arc::clone(&slot));
+        tasks.push(Arc::new(RestoreTask {
+            attempt: ExecutionAttemptId::new(index, 0),
+            operator_id: operator_ids[0],
+            restored: slot,
+        }));
+    }
+    (
+        Arc::new(RestoreVertex {
+            id: JobVertexId::new_random(),
+            operator_ids,
+            tasks,
+        }),
+        restored,
+    )
+}
+
+fn restore_operator_state(
+    operator_id: OperatorId,
+    parallelism: usize,
+    max_parallelism: i32,
+    states: &[&[u8]],
+) -> OperatorState {
+    let mut state = OperatorState::new(operator_id, parallelism, max_parallelism);
+    for (index, bytes) in states.iter().enumerate() {
+        state.put_state(index, OperatorSubtaskState::new(bytes.to_vec()));
+    }
+    state
+}
+
+fn restore_checkpoint(
+    checkpoint_id: i64,
+    states: HashMap<OperatorId, OperatorState>,
+) -> Arc<CompletedCheckpoint> {
+    Arc::new(CompletedCheckpoint::new_with_operator_states(
+        JOB_ID,
+        checkpoint_id,
+        0,
+        0,
+        CheckpointProperties::for_checkpoint(
+            CheckpointRetentionPolicy::NeverRetainAfterTermination,
+        ),
+        None,
+        Arc::new(CompletedLocation),
+        Vec::new(),
+        states,
+    ))
+}
+
+fn restore_store(checkpoint: Arc<CompletedCheckpoint>) -> Arc<StandaloneCompletedCheckpointStore> {
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    store
+        .add_checkpoint_and_subsume_oldest_one(
+            checkpoint,
+            &CheckpointsCleaner::new(),
+            Arc::new(|| {}),
+        )
+        .expect("the restore store accepts the checkpoint");
+    store
+}
+
+fn restore_coordinator(store: Arc<dyn CompletedCheckpointStore>) -> Arc<CheckpointCoordinator> {
+    let plan = Arc::new(DynamicPlan { tasks: Vec::new() });
+    Arc::new(
+        CheckpointCoordinator::new(
+            JOB_ID,
+            CheckpointCoordinatorConfiguration::builder()
+                .set_checkpoint_interval(10)
+                .set_checkpoint_timeout(10)
+                .set_max_concurrent_checkpoints(1)
+                .build(),
+            Arc::new(JobManagerCheckpointStorage::new()),
+            store,
+            Arc::new(StandaloneCheckpointIdCounter::new()),
+            Arc::new(TestExecutor::new()),
+            CheckpointsCleaner::new(),
+            Arc::new(CheckpointFailureManager::new(0, recording_callback())),
+            Arc::new(DynamicPlanCalculator { plan }),
+            TestProcessingTimeService::with_current_time(0).get_clock(),
+            Arc::new(TestTimer::new()) as Arc<dyn koral_runtime::coordination::Timer>,
+        )
+        .expect("the coordinator is constructed"),
+    )
+}
+
+#[test]
+fn restoring_assigns_same_parallelism_state_to_every_subtask() {
+    let operator_one = OperatorId::new(1);
+    let operator_two = OperatorId::new(2);
+    let states = HashMap::from([
+        (
+            operator_one,
+            restore_operator_state(operator_one, 2, 128, &[&[1], &[2]]),
+        ),
+        (
+            operator_two,
+            restore_operator_state(operator_two, 2, 128, &[&[3], &[4]]),
+        ),
+    ]);
+    let store = restore_store(restore_checkpoint(7, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (vertex, restored) = restore_vertex(vec![operator_one, operator_two], 2);
+
+    assert!(coordinator.restore_latest_checkpointed_state_to_all(&[vertex], false));
+
+    for (index, slot) in restored.iter().enumerate() {
+        let restore = slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the task received its initial state");
+        assert_eq!(restore.checkpoint_id(), 7);
+        assert_eq!(
+            restore
+                .task_state_snapshot()
+                .subtask_state_by_operator_id(operator_one)
+                .expect("operator one state")
+                .list_state(),
+            &[index as u8 + 1]
+        );
+        assert_eq!(
+            restore
+                .task_state_snapshot()
+                .subtask_state_by_operator_id(operator_two)
+                .expect("operator two state")
+                .list_state(),
+            &[index as u8 + 3]
+        );
+    }
+    assert_eq!(store.get_latest_checkpoint_id(), 7);
+}
+
+#[test]
+fn restoring_without_a_checkpoint_returns_false_and_assigns_nothing() {
+    let coordinator = restore_coordinator(Arc::new(StandaloneCompletedCheckpointStore::new(10)));
+    let (vertex, restored) = restore_vertex(vec![OperatorId::new(1)], 1);
+
+    assert!(!coordinator.restore_latest_checkpointed_state_to_all(
+        &[Arc::clone(&vertex) as Arc<dyn CheckpointJobVertex>],
+        false
+    ));
+    assert!(!coordinator.restore_initial_checkpoint_if_present(&[vertex], false));
+    let (subtask_vertex, subtask_restored) = restore_vertex(vec![OperatorId::new(1)], 1);
+    assert_eq!(
+        coordinator.restore_latest_checkpointed_state_to_subtasks(&[subtask_vertex]),
+        None
+    );
+    assert!(restored[0].lock().unwrap().is_none());
+    assert!(subtask_restored[0].lock().unwrap().is_none());
+}
+
+#[test]
+fn restoring_refuses_unmatched_operator_state_unless_allowed() {
+    let operator = OperatorId::new(1);
+    let extra = OperatorId::new(9);
+    let states = HashMap::from([
+        (operator, restore_operator_state(operator, 1, 128, &[&[1]])),
+        (extra, restore_operator_state(extra, 1, 128, &[&[2]])),
+    ]);
+    let store = restore_store(restore_checkpoint(3, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (vertex, _restored) = restore_vertex(vec![operator], 1);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(&[vertex], false)
+    }));
+    assert!(
+        panic_text(outcome.expect_err("unmatched state is refused"))
+            .contains("There is no operator for the state")
+    );
+
+    let (allowed_vertex, allowed_restored) = restore_vertex(vec![operator], 1);
+    assert!(coordinator.restore_latest_checkpointed_state_to_all(&[allowed_vertex], true));
+    assert!(allowed_restored[0].lock().unwrap().is_some());
+
+    let (initial_vertex, _initial_restored) = restore_vertex(vec![operator], 1);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_initial_checkpoint_if_present(&[initial_vertex], false)
+    }));
+    assert!(
+        panic_text(outcome.expect_err("the initial restore also refuses unmatched state"))
+            .contains("There is no operator for the state")
+    );
+
+    let (subtask_vertex, subtask_restored) = restore_vertex(vec![operator], 1);
+    assert_eq!(
+        coordinator.restore_latest_checkpointed_state_to_subtasks(&[subtask_vertex]),
+        Some(3)
+    );
+    assert!(subtask_restored[0].lock().unwrap().is_some());
+}
+
+#[test]
+fn restoring_refuses_a_lower_recorded_max_parallelism() {
+    let operator = OperatorId::new(1);
+    let states = HashMap::from([(operator, restore_operator_state(operator, 1, 1, &[&[1]]))]);
+    let coordinator = restore_coordinator(restore_store(restore_checkpoint(1, states)));
+    let (vertex, _restored) = restore_vertex(vec![operator], 2);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(&[vertex], false)
+    }));
+    let message = panic_text(outcome.expect_err("the lower maximum parallelism is refused"));
+    assert!(message.contains("maximum parallelism (1)"));
+    assert!(message.contains("lower than the configured parallelism (2)"));
+}
+
+#[test]
+fn restoring_refuses_a_changed_max_parallelism() {
+    let operator = OperatorId::new(1);
+    let states = HashMap::from([(operator, restore_operator_state(operator, 1, 64, &[&[1]]))]);
+    let coordinator = restore_coordinator(restore_store(restore_checkpoint(1, states)));
+    let (vertex, _restored) = restore_vertex(vec![operator], 2);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(&[vertex], false)
+    }));
+    let message = panic_text(outcome.expect_err("the changed maximum parallelism is refused"));
+    assert!(message.contains("current maximum parallelism (128) changed"));
+}
+
+#[test]
+fn restoring_refuses_a_changed_parallelism() {
+    let operator = OperatorId::new(1);
+    let states = HashMap::from([(operator, restore_operator_state(operator, 1, 128, &[&[1]]))]);
+    let coordinator = restore_coordinator(restore_store(restore_checkpoint(1, states)));
+    let (vertex, _restored) = restore_vertex(vec![operator], 2);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(&[vertex], false)
+    }));
+    assert!(
+        panic_text(outcome.expect_err("rescaling is refused"))
+            .contains("Koral restores only same-parallelism state")
+    );
+}
+
+#[test]
+fn restoring_after_shutdown_panics() {
+    let coordinator = restore_coordinator(Arc::new(StandaloneCompletedCheckpointStore::new(10)));
+    coordinator.shutdown();
+    let (vertex, _restored) = restore_vertex(vec![OperatorId::new(1)], 1);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_initial_checkpoint_if_present(&[vertex], false)
+    }));
+    assert!(
+        panic_text(outcome.expect_err("the shutdown coordinator refuses to restore"))
+            .contains("CheckpointCoordinator is shut down")
+    );
+}
+
+#[test]
+fn restoring_assigns_empty_state_for_an_operator_without_a_checkpoint() {
+    let operator = OperatorId::new(1);
+    let added = OperatorId::new(2);
+    let states = HashMap::from([(operator, restore_operator_state(operator, 1, 128, &[&[5]]))]);
+    let coordinator = restore_coordinator(restore_store(restore_checkpoint(4, states)));
+    let (vertex, restored) = restore_vertex(vec![operator, added], 1);
+
+    assert!(coordinator.restore_initial_checkpoint_if_present(&[vertex], false));
+
+    let restore = restored[0]
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the task received its initial state");
+    assert_eq!(
+        restore
+            .task_state_snapshot()
+            .subtask_state_by_operator_id(operator)
+            .expect("the checkpointed operator state")
+            .list_state(),
+        &[5]
+    );
+    assert_eq!(
+        restore
+            .task_state_snapshot()
+            .subtask_state_by_operator_id(added)
+            .expect("the new operator gets empty state")
+            .list_state(),
+        &[] as &[u8]
+    );
+}
+
+#[test]
+fn restoring_does_not_partially_assign_when_a_later_vertex_fails() {
+    let first = OperatorId::new(1);
+    let second = OperatorId::new(2);
+    let states = HashMap::from([
+        (first, restore_operator_state(first, 1, 128, &[&[1]])),
+        (second, restore_operator_state(second, 1, 128, &[&[2]])),
+    ]);
+    let coordinator = restore_coordinator(restore_store(restore_checkpoint(2, states)));
+    let (first_vertex, first_restored) = restore_vertex(vec![first], 1);
+    let (second_vertex, _second_restored) = restore_vertex(vec![second], 2);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(&[first_vertex, second_vertex], false)
+    }));
+    assert!(outcome.is_err(), "the second vertex fails validation");
+    assert!(
+        first_restored[0].lock().unwrap().is_none(),
+        "no vertex is assigned before every check passes"
+    );
+}
+
+#[test]
+fn restoring_skips_a_vertex_without_collected_state() {
+    let first = OperatorId::new(1);
+    let second = OperatorId::new(2);
+    let states = HashMap::from([(first, restore_operator_state(first, 1, 128, &[&[1]]))]);
+    let coordinator = restore_coordinator(restore_store(restore_checkpoint(6, states)));
+    let (first_vertex, first_restored) = restore_vertex(vec![first], 1);
+    let (second_vertex, second_restored) = restore_vertex(vec![second], 1);
+
+    assert!(
+        coordinator.restore_latest_checkpointed_state_to_all(&[first_vertex, second_vertex], false)
+    );
+    assert!(first_restored[0].lock().unwrap().is_some());
+    assert!(
+        second_restored[0].lock().unwrap().is_none(),
+        "a vertex absent from the checkpoint receives no initial state"
     );
 }

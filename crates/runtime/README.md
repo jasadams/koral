@@ -38,6 +38,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan: every source triggers, every task waits and commits; runs on the injected main executor |
 | `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, trigger, scheduler, aborts, shutdown, acknowledgement/decline, completion) | Starts the id counter, calculates the plan, creates and dispatches pending checkpoints, runs the periodic scheduler, aborts pending/queued checkpoints through the failure manager, and completes acknowledged checkpoints into the store with subsumption and completion notifications |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
+| `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
@@ -135,6 +136,21 @@ checkpoint metrics, statistics, operator-coordinator completion notifications
 (they need `OperatorCoordinatorHolder`), aborted-message delivery and savepoint
 branches. Unknown or late acknowledgements drop the message's in-memory state
 bytes; the in-memory port has no external state handles to discard.
+
+`CheckpointCoordinator::restore_latest_checkpointed_state_to_all`,
+`restore_latest_checkpointed_state_to_subtasks` and
+`restore_initial_checkpoint_if_present` read the latest completed checkpoint and
+assign each task a `JobManagerTaskRestore` with its per-subtask operator-state
+snapshot. The assignment validates every vertex before assigning any state: each
+checkpointed operator must map to a vertex, each recorded maximum parallelism
+must be compatible with the vertex, and the parallelism must be unchanged.
+Inside a vertex with collected subtask state, an operator absent from the
+checkpoint receives an empty subtask state; a vertex with no collected subtask
+state receives no initial state. `allow_non_restored_state` skips unmatched
+checkpoint state. Rescale repartitioning, key-group/channel/broadcast state,
+statistics, in-flight data, master-hook restore/reset, finished-state checks,
+savepoints, the variants' coordinator behavior and the keyed-vertex
+max-parallelism agreement check are deferred with their features.
 
 ## Source coordination
 
@@ -246,8 +262,8 @@ message names only the target subtask.
 - Savepoint requests are deferred, though the decider comparator keeps their
   priority rule. Queue-time logging and the deprecated test-only priority-queue
   view are absent.
-- Restore and the operator-coordinator hooks arrive with their own commit
-  slices; the scheduler's first delay is zero because the configuration has no
+- The operator-coordinator hooks arrive with their own commit slice; the
+  scheduler's first delay is zero because the configuration has no
   initial-delay option yet. Shutdown matches the pinned Flink: it does not shut
   down the store, id counter or cleaner.
 - The after-tasks-finish plan (FLIP-147) is absent; the plan calculator rejects

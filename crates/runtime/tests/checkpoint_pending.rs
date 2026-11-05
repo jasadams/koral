@@ -21,8 +21,8 @@
 use koral_runtime::checkpoint::{
     Checkpoint, CheckpointJobVertex, CheckpointPlan, CheckpointProperties,
     CheckpointRetentionPolicy, CheckpointTask, CheckpointType, CheckpointsCleaner,
-    CompletedCheckpoint, OperatorState, OperatorSubtaskState, PendingCheckpoint,
-    TaskAcknowledgeResult, TaskStateSnapshot,
+    CompletedCheckpoint, JobManagerTaskRestore, OperatorState, OperatorSubtaskState,
+    PendingCheckpoint, TaskAcknowledgeResult, TaskStateSnapshot,
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
@@ -112,6 +112,8 @@ impl CheckpointTask for TestTask {
     ) -> koral_runtime::concurrent::CompletableFuture<()> {
         koral_runtime::concurrent::CompletableFuture::completed(())
     }
+
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
 
     fn notify_checkpoint_complete(
         &self,

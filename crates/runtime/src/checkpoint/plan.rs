@@ -25,6 +25,7 @@
 //! reporting is part of the deferred after-tasks-finish checkpoint feature, so
 //! the plan carries only the tasks that must acknowledge.
 
+use crate::checkpoint::restore::JobManagerTaskRestore;
 use crate::concurrent::CompletableFuture;
 use crate::coordination::ExecutionAttemptId;
 use crate::executor_notifier::Executor;
@@ -75,6 +76,10 @@ pub trait CheckpointTask: Send + Sync {
         timestamp: i64,
         last_subsumed_checkpoint_id: i64,
     );
+
+    /// Flink's `Execution.setInitialState(JobManagerTaskRestore)`: assigns the
+    /// restored checkpoint state to this task attempt.
+    fn set_initial_state(&self, restore: JobManagerTaskRestore);
 }
 
 /// Flink `CheckpointPlan`.

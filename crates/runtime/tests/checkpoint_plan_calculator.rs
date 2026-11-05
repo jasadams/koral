@@ -21,7 +21,7 @@
 
 use koral_runtime::checkpoint::{
     CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointPlanCalculatorContext,
-    CheckpointTask, DefaultCheckpointPlanCalculator,
+    CheckpointTask, DefaultCheckpointPlanCalculator, JobManagerTaskRestore,
 };
 use koral_runtime::concurrent::{CompletableFuture, FutureError};
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
@@ -109,6 +109,8 @@ impl CheckpointTask for TestTask {
         koral_runtime::concurrent::CompletableFuture::completed(())
     }
 
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
+
     fn notify_checkpoint_complete(
         &self,
         _checkpoint_id: i64,
@@ -157,6 +159,8 @@ impl CheckpointTask for PanickingTask {
     ) -> koral_runtime::concurrent::CompletableFuture<()> {
         koral_runtime::concurrent::CompletableFuture::completed(())
     }
+
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
 
     fn notify_checkpoint_complete(
         &self,

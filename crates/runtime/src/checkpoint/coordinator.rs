@@ -33,6 +33,7 @@ use crate::checkpoint::failure_manager::CheckpointFailureManager;
 use crate::checkpoint::id_counter::CheckpointIdCounter;
 use crate::checkpoint::messages::{AcknowledgeCheckpoint, CheckpointResponder, DeclineCheckpoint};
 use crate::checkpoint::pending::{PendingCheckpoint, TaskAcknowledgeResult};
+use crate::checkpoint::plan::CheckpointJobVertex;
 use crate::checkpoint::plan::CheckpointPlanCalculator;
 use crate::checkpoint::store::CompletedCheckpointStore;
 use crate::checkpoint::value::{
@@ -335,6 +336,64 @@ impl CheckpointCoordinator {
         self.inner
             .last_checkpoint_completion_relative_time
             .load(Ordering::SeqCst)
+    }
+
+    /// Flink `restoreLatestCheckpointedStateToAll`: restores the latest completed
+    /// checkpoint to the given vertices and their tasks.
+    pub fn restore_latest_checkpointed_state_to_all(
+        &self,
+        tasks: &[Arc<dyn CheckpointJobVertex>],
+        allow_non_restored_state: bool,
+    ) -> bool {
+        self.restore_latest_checkpointed_state_internal(tasks, allow_non_restored_state)
+            .is_some()
+    }
+
+    /// Flink `restoreLatestCheckpointedStateToSubtasks`: restores the latest
+    /// checkpoint to the given vertices, accepting unmatched state.
+    pub fn restore_latest_checkpointed_state_to_subtasks(
+        &self,
+        tasks: &[Arc<dyn CheckpointJobVertex>],
+    ) -> Option<i64> {
+        self.restore_latest_checkpointed_state_internal(tasks, true)
+    }
+
+    /// Flink `restoreInitialCheckpointIfPresent`: restores the latest checkpoint
+    /// when one exists and reports whether state was restored.
+    pub fn restore_initial_checkpoint_if_present(
+        &self,
+        tasks: &[Arc<dyn CheckpointJobVertex>],
+        allow_non_restored_state: bool,
+    ) -> bool {
+        self.restore_latest_checkpointed_state_internal(tasks, allow_non_restored_state)
+            .is_some()
+    }
+
+    /// Flink `restoreLatestCheckpointedStateInternal`, without statistics,
+    /// in-flight-data extraction, master hooks, finished-state checks or
+    /// operator-coordinator resets (deferred with those features). State is
+    /// assigned at the same parallelism; rescaling is deferred.
+    fn restore_latest_checkpointed_state_internal(
+        &self,
+        tasks: &[Arc<dyn CheckpointJobVertex>],
+        allow_non_restored_state: bool,
+    ) -> Option<i64> {
+        let _guard = self.inner.lock.lock();
+        assert!(
+            !self.inner.shutdown.load(Ordering::SeqCst),
+            "CheckpointCoordinator is shut down"
+        );
+        let latest = self
+            .inner
+            .completed_checkpoint_store
+            .get_latest_checkpoint()?;
+        crate::checkpoint::restore::assign_states(
+            latest.checkpoint_id(),
+            tasks,
+            &latest.operator_states(),
+            allow_non_restored_state,
+        );
+        Some(latest.checkpoint_id())
     }
 
     /// Flink `receiveDeclineMessage`: aborts a known pending checkpoint with the
@@ -847,9 +906,10 @@ impl CoordinatorInner {
 
     /// Flink `completePendingCheckpoint`, called with the operation lock held.
     ///
-    /// The removal and queued-request pump are Flink's `finally`: they run on
-    /// success, failure and panic. The completion cleanup runs afterwards, as in
-    /// Flink's code after the try/finally block.
+    /// A completion failure fails the request future first, then the removal and
+    /// queued-request pump (Flink's `finally`) run. Success removes and pumps
+    /// before the completion cleanup, as in Flink's code after the try/finally
+    /// block.
     fn complete_pending_checkpoint(
         self: &Arc<Self>,
         pending: &Arc<PendingCheckpoint>,
@@ -859,15 +919,21 @@ impl CoordinatorInner {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.try_complete_pending_checkpoint(pending, properties)
         }));
-        self.lock_pending().remove(&checkpoint_id);
-        self.schedule_trigger_request();
         let (completed, last_subsumed) = match outcome {
-            Ok(Ok(values)) => values,
-            Ok(Err(exception)) => return Err(exception),
+            Ok(Ok(values)) => {
+                self.lock_pending().remove(&checkpoint_id);
+                self.schedule_trigger_request();
+                values
+            }
+            Ok(Err(exception)) => {
+                self.lock_pending().remove(&checkpoint_id);
+                self.schedule_trigger_request();
+                return Err(exception);
+            }
             Err(payload) => {
-                // Flink completes the promise exceptionally before rethrowing a
-                // completion failure. A panic is not a Java `Exception`, but the
-                // future must not stay incomplete.
+                // Flink completes the promise exceptionally before its finally
+                // rethrows. A panic is not a Java `Exception`, but the future
+                // must not stay incomplete.
                 let message = payload
                     .downcast_ref::<String>()
                     .cloned()
@@ -880,6 +946,8 @@ impl CoordinatorInner {
                 pending.completion_future().complete_exceptionally(format!(
                     "Could not complete the pending checkpoint {checkpoint_id}. {message}"
                 ));
+                self.lock_pending().remove(&checkpoint_id);
+                self.schedule_trigger_request();
                 std::panic::resume_unwind(payload);
             }
         };
