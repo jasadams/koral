@@ -397,6 +397,7 @@ fn subsumption_after_cleaner_close_does_not_panic_or_lose_the_store() {
         .unwrap();
     assert_eq!(store.get_number_of_retained_checkpoints(), 1);
     assert_eq!(ids(&store), vec![2]);
+    assert!(!first.discarded.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -573,4 +574,116 @@ fn a_panicking_discard_completes_and_does_not_hang_close() {
         .close_async()
         .get_timeout(Duration::from_secs(1))
         .unwrap();
+}
+
+#[test]
+fn a_panicking_serial_discard_completes_and_does_not_hang_close() {
+    let metadata = Arc::new(TrackingHandle {
+        discarded: Arc::new(AtomicBool::new(false)),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let location = Arc::new(TrackingLocation {
+        pointer: "memory://panic-serial".to_owned(),
+        metadata,
+        disposed: Arc::new(AtomicBool::new(false)),
+        fail_dispose: Arc::new(AtomicBool::new(false)),
+    });
+    let checkpoint = Arc::new(CompletedCheckpoint::new(
+        JobId::new(1),
+        1,
+        0,
+        0,
+        never_retain(),
+        None,
+        location,
+        vec![Arc::new(PanicHandle) as Arc<dyn StreamStateHandle>],
+    ));
+    let cleaner = CheckpointsCleaner::with_parallel_mode(false);
+    let executor = Arc::new(TestExecutor::new());
+    let post = Arc::new(AtomicBool::new(false));
+    let post_for_action = Arc::clone(&post);
+    cleaner.clean_checkpoint(
+        &checkpoint,
+        true,
+        Arc::new(move || {
+            post_for_action.store(true, Ordering::SeqCst);
+        }),
+        executor.clone(),
+    );
+    executor.run_all();
+    assert!(post.load(Ordering::SeqCst));
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+}
+
+struct PanicExecutor;
+
+impl Executor for PanicExecutor {
+    fn execute(&self, _task: Box<dyn FnOnce() + Send + 'static>) {
+        panic!("executor panic")
+    }
+}
+
+#[test]
+fn an_executor_panic_after_the_increment_decrements_and_posts() {
+    let cleaner = CheckpointsCleaner::new();
+    let fixture = checkpoint(1, never_retain());
+    let post = Arc::new(AtomicBool::new(false));
+    let post_for_action = Arc::clone(&post);
+    cleaner.clean_checkpoint(
+        &fixture.checkpoint,
+        true,
+        Arc::new(move || {
+            post_for_action.store(true, Ordering::SeqCst);
+        }),
+        Arc::new(PanicExecutor),
+    );
+    assert!(post.load(Ordering::SeqCst));
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+    cleaner
+        .close_async()
+        .get_timeout(Duration::from_secs(1))
+        .unwrap();
+}
+
+#[test]
+fn a_panicking_subsumed_checkpoint_does_not_drop_the_others() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let metadata = Arc::new(TrackingHandle {
+        discarded: Arc::new(AtomicBool::new(false)),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let location = Arc::new(TrackingLocation {
+        pointer: "memory://panic-subsumed".to_owned(),
+        metadata,
+        disposed: Arc::new(AtomicBool::new(false)),
+        fail_dispose: Arc::new(AtomicBool::new(false)),
+    });
+    let panicking = Arc::new(CompletedCheckpoint::new(
+        JobId::new(1),
+        1,
+        0,
+        0,
+        never_retain(),
+        None,
+        location,
+        vec![Arc::new(PanicHandle) as Arc<dyn StreamStateHandle>],
+    ));
+    let healthy = checkpoint(2, never_retain());
+    cleaner.add_subsumed_checkpoint(panicking);
+    cleaner.add_subsumed_checkpoint(Arc::clone(&healthy.checkpoint));
+    let post = Arc::new(AtomicUsize::new(0));
+    let post_for_action = Arc::clone(&post);
+    cleaner.clean_subsumed_checkpoints(
+        3,
+        &HashSet::new(),
+        Arc::new(move || {
+            post_for_action.fetch_add(1, Ordering::SeqCst);
+        }),
+        executor.clone(),
+    );
+    executor.run_all();
+    assert!(healthy.discarded.load(Ordering::SeqCst));
+    assert_eq!(post.load(Ordering::SeqCst), 2);
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
 }

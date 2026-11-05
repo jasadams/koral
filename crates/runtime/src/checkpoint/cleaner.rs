@@ -169,15 +169,19 @@ impl CheckpointsCleaner {
             if checkpoint.checkpoint_id() < up_to
                 && !still_in_use.contains(&checkpoint.checkpoint_id())
             {
-                if !self.try_clean_checkpoint(
-                    &checkpoint,
-                    checkpoint.should_be_discarded_on_subsume(),
-                    Arc::clone(&post_clean_action),
-                    Arc::clone(&executor),
-                ) {
-                    // Closed while draining: keep the checkpoint for a cleaner
-                    // that can still process it, rather than losing it.
-                    retained.push(checkpoint);
+                let cleaned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.try_clean_checkpoint(
+                        &checkpoint,
+                        checkpoint.should_be_discarded_on_subsume(),
+                        Arc::clone(&post_clean_action),
+                        Arc::clone(&executor),
+                    )
+                }));
+                match cleaned {
+                    Ok(true) => {}
+                    // Closed while draining or a per-checkpoint panic: keep the
+                    // checkpoint for a cleaner that can still process it.
+                    Ok(false) | Err(_) => retained.push(checkpoint),
                 }
             } else {
                 retained.push(checkpoint);

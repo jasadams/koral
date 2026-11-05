@@ -35,7 +35,7 @@ use crate::state::{CompletedCheckpointStorageLocation, StreamStateHandle};
 use koral_connector_api::SourceError;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Flink `Checkpoint.DiscardObject`.
 pub trait DiscardObject: Send + Sync {
@@ -71,6 +71,7 @@ pub struct CompletedCheckpoint {
     state_handles: Mutex<Vec<Arc<dyn StreamStateHandle>>>,
     marked: AtomicBool,
     discard_phase: Mutex<DiscardPhase>,
+    discard_attempts: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +109,7 @@ impl CompletedCheckpoint {
             state_handles: Mutex::new(state_handles),
             marked: AtomicBool::new(false),
             discard_phase: Mutex::new(DiscardPhase::NotStarted),
+            discard_attempts: AtomicUsize::new(0),
         }
     }
 
@@ -166,6 +168,12 @@ impl CompletedCheckpoint {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             == DiscardPhase::Done
+    }
+
+    /// How many callers entered a discard attempt, for concurrency tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn discard_attempts(&self) -> usize {
+        self.discard_attempts.load(Ordering::SeqCst)
     }
 
     /// Marks the checkpoint for discard and returns the object that performs it.
@@ -273,6 +281,9 @@ impl CompletedCheckpointDiscardObject {
 
 impl DiscardObject for CompletedCheckpointDiscardObject {
     fn discard(&self) -> Result<(), SourceError> {
+        self.checkpoint
+            .discard_attempts
+            .fetch_add(1, Ordering::SeqCst);
         assert!(
             self.checkpoint.is_marked_as_discarded(),
             "Checkpoint should be marked as discarded before discard."

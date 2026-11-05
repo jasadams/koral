@@ -577,14 +577,12 @@ fn a_failed_retry_does_not_discard_the_state_handles_again() {
 #[test]
 fn concurrent_discard_overlaps_but_releases_once() {
     let (entered_sender, entered_receiver) = std::sync::mpsc::channel();
-    let (second_started_sender, second_started_receiver) = std::sync::mpsc::channel();
+    let (release_sender, release_receiver) = std::sync::mpsc::channel();
     let fixture = checkpoint_with(1, never_retain());
     let blocking_location = Arc::new(BlockingLocation {
         inner: Arc::clone(&fixture.location) as Arc<dyn CompletedCheckpointStorageLocation>,
         entered: std::sync::Mutex::new(Some(entered_sender)),
-        // The first dispose blocks until the second thread is about to call
-        // discard, forcing genuine overlap.
-        release: std::sync::Mutex::new(Some(second_started_receiver)),
+        release: std::sync::Mutex::new(Some(release_receiver)),
     });
     let checkpoint = Arc::new(CompletedCheckpoint::new(
         JobId::new(1),
@@ -606,13 +604,22 @@ fn concurrent_discard_overlaps_but_releases_once() {
         .expect("the first discard reached the location");
     let second = {
         let discard = Arc::clone(&discard);
-        std::thread::spawn(move || {
-            second_started_sender.send(()).unwrap();
-            discard.discard()
-        })
+        std::thread::spawn(move || discard.discard())
     };
+    // The second caller must actually enter discard (and block on the phase
+    // lock) before the first release, so the overlap is forced.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while checkpoint.discard_attempts() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second discard never entered the contention point"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    release_sender.send(()).unwrap();
     first.join().unwrap().unwrap();
     second.join().unwrap().unwrap();
+    assert_eq!(checkpoint.discard_attempts(), 2);
     assert_eq!(fixture.state.calls.load(Ordering::SeqCst), 1);
 }
 

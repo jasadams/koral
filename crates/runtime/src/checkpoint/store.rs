@@ -186,7 +186,7 @@ impl CompletedCheckpointStore for StandaloneCompletedCheckpointStore {
                 lowest_retained = lowest_retained.min(checkpoint.checkpoint_id());
             }
         }
-        if job_status.is_globally_terminal() && lowest_retained != i64::MAX {
+        if job_status.is_globally_terminal() {
             checkpoints_cleaner.clean_subsumed_checkpoints(
                 lowest_retained,
                 &HashSet::new(),
