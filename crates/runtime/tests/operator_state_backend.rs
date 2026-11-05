@@ -207,6 +207,135 @@ fn simple_versioned_list_state_uses_the_stored_serializer_version() {
     assert_eq!(values(&state), vec![9]);
 }
 
+#[test]
+fn get_returns_a_snapshot_of_the_list() {
+    let backend = DefaultOperatorStateBackend::new();
+    let state = u64_state(&backend, "snapshot");
+    state.add(&9).unwrap();
+    let mut iterator = state.get();
+    assert_eq!(iterator.next().unwrap().unwrap(), 9);
+
+    state.add(&10).unwrap();
+    assert!(
+        iterator.next().is_none(),
+        "an iterator created before the add does not see the later element"
+    );
+    assert_eq!(values(&state), vec![9, 10]);
+}
+
+#[test]
+fn snapshot_orders_state_names_lexically_not_by_registration() {
+    let first = DefaultOperatorStateBackend::new();
+    u64_state(&first, "gamma").add(&3).unwrap();
+    u64_state(&first, "alpha").add(&1).unwrap();
+    u64_state(&first, "beta").add(&2).unwrap();
+    assert_eq!(
+        first.registered_state_names(),
+        vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]
+    );
+
+    let second = DefaultOperatorStateBackend::new();
+    u64_state(&second, "alpha").add(&1).unwrap();
+    u64_state(&second, "beta").add(&2).unwrap();
+    u64_state(&second, "gamma").add(&3).unwrap();
+
+    assert_eq!(
+        first.snapshot().unwrap().unwrap().list_state(),
+        second.snapshot().unwrap().unwrap().list_state()
+    );
+}
+
+#[test]
+fn snapshot_matches_the_golden_envelope_bytes() {
+    let backend = DefaultOperatorStateBackend::new();
+    let state = u64_state(&backend, "alpha");
+    state.add(&1).unwrap();
+    state.add(&2).unwrap();
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&1i32.to_be_bytes()); // envelope version
+    expected.extend_from_slice(&1i32.to_be_bytes()); // state count
+    expected.extend_from_slice(&5i32.to_be_bytes()); // name length
+    expected.extend_from_slice(b"alpha");
+    expected.extend_from_slice(&2i32.to_be_bytes()); // element count
+    for value in [1u64, 2] {
+        expected.extend_from_slice(&16i32.to_be_bytes()); // element length
+        expected.extend_from_slice(&1i32.to_be_bytes()); // serializer version
+        expected.extend_from_slice(&8i32.to_be_bytes()); // serialized datum length
+        expected.extend_from_slice(&value.to_be_bytes());
+    }
+
+    let snapshot = backend.snapshot().unwrap().unwrap();
+    assert_eq!(snapshot.list_state(), expected);
+
+    let restored = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
+    assert_eq!(values(&u64_state(&restored, "alpha")), vec![1, 2]);
+}
+
+#[test]
+fn clear_keeps_the_name_and_snapshots_an_empty_list() {
+    let backend = DefaultOperatorStateBackend::new();
+    let state = u64_state(&backend, "cleared");
+    state.add(&1).unwrap();
+    state.clear();
+
+    let snapshot = backend
+        .snapshot()
+        .unwrap()
+        .expect("a cleared list is still registered");
+    let restored = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
+    assert_eq!(
+        restored.registered_state_names(),
+        vec!["cleared".to_owned()]
+    );
+    assert!(values(&u64_state(&restored, "cleared")).is_empty());
+}
+
+#[test]
+fn empty_update_on_a_fresh_name_keeps_the_empty_state() {
+    let backend = DefaultOperatorStateBackend::new();
+    let state = u64_state(&backend, "empty");
+    state.update(&[]).unwrap();
+    assert_eq!(backend.registered_state_names(), vec!["empty".to_owned()]);
+
+    let snapshot = backend
+        .snapshot()
+        .unwrap()
+        .expect("an empty update still registers the state");
+    let restored = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
+    assert_eq!(restored.registered_state_names(), vec!["empty".to_owned()]);
+    assert!(values(&u64_state(&restored, "empty")).is_empty());
+}
+
+#[test]
+fn restored_handles_share_writes() {
+    let backend = DefaultOperatorStateBackend::new();
+    u64_state(&backend, "shared").add(&1).unwrap();
+    let snapshot = backend.snapshot().unwrap().unwrap();
+    let restored = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
+
+    let first = u64_state(&restored, "shared");
+    let second = u64_state(&restored, "shared");
+    first.add(&2).unwrap();
+    assert_eq!(values(&second), vec![1, 2]);
+}
+
+#[test]
+fn large_lists_round_trip_their_count_and_order() {
+    let backend = DefaultOperatorStateBackend::new();
+    let state = u64_state(&backend, "large");
+    for value in 0..2_000u64 {
+        state.add(&value).unwrap();
+    }
+
+    let snapshot = backend.snapshot().unwrap().unwrap();
+    let restored = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
+    let values = values(&u64_state(&restored, "large"));
+    assert_eq!(values.len(), 2_000);
+    assert_eq!(values.first(), Some(&0));
+    assert_eq!(values.last(), Some(&1_999));
+}
+
 struct FailingU64Serializer;
 
 impl SimpleVersionedSerializer<u64> for FailingU64Serializer {
@@ -298,6 +427,26 @@ fn restore_accepts_absent_or_empty_state_and_rejects_corrupt_envelopes() {
         .unwrap_err();
     assert!(
         error.to_string().contains("duplicate state name dup"),
+        "unexpected error: {error}"
+    );
+
+    // Version 1, one state named "e" with one element shorter than the
+    // versioned-serializer header.
+    let mut short_element = Vec::new();
+    short_element.extend_from_slice(&1i32.to_be_bytes());
+    short_element.extend_from_slice(&1i32.to_be_bytes());
+    short_element.extend_from_slice(&1i32.to_be_bytes());
+    short_element.extend_from_slice(b"e");
+    short_element.extend_from_slice(&1i32.to_be_bytes());
+    short_element.extend_from_slice(&3i32.to_be_bytes());
+    short_element.extend_from_slice(&[1, 2, 3]);
+    let error =
+        DefaultOperatorStateBackend::restore(Some(&OperatorSubtaskState::new(short_element)))
+            .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("shorter than the versioned-serializer header"),
         "unexpected error: {error}"
     );
 }

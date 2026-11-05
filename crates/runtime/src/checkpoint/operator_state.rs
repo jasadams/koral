@@ -41,6 +41,11 @@ impl OperatorSubtaskState {
         &self.list_state
     }
 
+    /// Flink's `hasState`: whether this subtask contributed any bytes.
+    pub fn has_state(&self) -> bool {
+        !self.list_state.is_empty()
+    }
+
     /// Flink's `getStateSize` for the state objects this port keeps.
     pub fn state_size(&self) -> i64 {
         self.list_state.len() as i64
@@ -69,6 +74,13 @@ impl TaskStateSnapshot {
         operator_id: OperatorId,
     ) -> Option<&OperatorSubtaskState> {
         self.operator_states.get(&operator_id)
+    }
+
+    /// Flink's `hasState`: any operator subtask state carries bytes.
+    pub fn has_state(&self) -> bool {
+        self.operator_states
+            .values()
+            .any(OperatorSubtaskState::has_state)
     }
 }
 

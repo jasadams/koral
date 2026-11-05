@@ -17,12 +17,13 @@
 // operator checkpoint hooks at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! Flink checkpoint storage interfaces, operator list state and the operator
-//! checkpoint hooks.
+//! Flink checkpoint storage interfaces, operator list state, the task state
+//! manager and the operator checkpoint hooks.
 
 pub mod checkpoint_hooks;
 pub mod operator_state_backend;
 pub mod storage;
+pub mod task_state_manager;
 
 pub use checkpoint_hooks::{
     CheckpointFunctionError, CheckpointListener, CheckpointedFunction, FunctionSnapshotContext,
@@ -37,3 +38,4 @@ pub use storage::{
     CheckpointedStateScope, CompletedCheckpointStorageLocation, DEFAULT_MAX_STATE_SIZE,
     JobManagerCheckpointStorage, StateObject, StreamStateHandle,
 };
+pub use task_state_manager::TaskStateManager;

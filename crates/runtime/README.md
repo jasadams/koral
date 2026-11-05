@@ -43,6 +43,9 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks |
 | `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,PartitionableListState}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and a deterministic in-memory snapshot envelope |
 | `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
+| `state::task_state_manager` | `taskmanager.TaskStateManager` | Task-side snapshot reporting, decline and completion/abort notification seam |
+| `checkpointing::subtask` | `streaming.runtime.tasks.{SubtaskCheckpointCoordinator,SubtaskCheckpointCoordinatorImpl}` | Task-side checkpoint registry: ordered snapshot/report, aborted-id tracking, chain hooks and async discard |
+| `checkpointing::async_checkpoint` | `streaming.runtime.tasks.AsyncCheckpointRunnable` and the task-side `OperatorSnapshotFutures` | Finalizes per-operator futures, reports the task snapshot, declines failures and discards on abort/close |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
@@ -210,7 +213,9 @@ mode; FLIP-147 checkpoints-after-tasks-finished is not ported.
 `DefaultOperatorStateBackend` and `SimpleVersionedListState`. A split-distributed
 list is registered by name on first access, and repeated access returns a handle
 over the same list, as Flink's `accessedStatesByName` does. Elements are stored as
-the serializer's version-prefixed bytes and decoded lazily. `snapshot()` returns
+the serializer's version-prefixed bytes and decoded lazily; `get` iterates over a
+snapshot copy, so an iterator created before a later `add` does not see the new
+element (Flink exposes the live list). `snapshot()` returns
 `Ok(None)` when no name is registered and otherwise packs the names and
 length-prefixed elements into one versioned envelope in
 `OperatorSubtaskState::list_state`; `restore` accepts absent or empty bytes as an
@@ -226,7 +231,45 @@ the task restore, so an operator with no state in a restored task still reports
 restored. The hooks return `CheckpointFunctionError`; a caller maps that into the
 task's checkpoint failure. `notify_checkpoint_aborted` defaults to a no-op, as
 upstream. Keyed state, broadcast/union state, raw state streams, state migration
-and asynchronous snapshots are not ported.
+and asynchronous snapshots are not ported. The backend, list state and context
+are `!Send` (`Rc`/`RefCell`, matching the caller-task model); the
+`CheckpointFunctionError` box is `Send + Sync`.
+
+## Subtask checkpointing
+
+`checkpointing::subtask` ports `SubtaskCheckpointCoordinatorImpl` for the
+in-scope operator list state. `checkpoint_state` ignores an out-of-order or
+already-aborted checkpoint, broadcasts a cancel marker for a checkpoint aborted
+before the async phase, runs the chain's pre-barrier hook, broadcasts the
+checkpoint barrier, snapshots every operator into per-operator futures and
+registers one `AsyncCheckpointRunnable` on the injected executor. `abort_checkpoint_on_barrier`
+updates the last checkpoint, prunes the leading older aborted ids, declines through the task
+state manager, aborts the chain and broadcasts the cancel marker, in Flink's
+order. Completion and abort notifications call the chain only while the task is
+running and the task state manager in every case. An abort notification cancels
+and removes the matching async runnable; otherwise an id above the last
+checkpoint is recorded in a bounded insertion-ordered set (the eldest insertion
+is evicted, and old ids expire as the window moves). A non-running task takes
+Flink's early branch: no cancel or record, only the task state manager
+notification. Registration after close closes the runnable quietly and returns
+normally; a duplicate id is closed and rejected with Flink's message.
+
+`checkpointing::async_checkpoint` finalizes the per-operator
+`OperatorSnapshotFutures`, reports a `TaskStateSnapshot` (or `None` when every
+operator state is empty), and completes its finished future. A materialization
+failure discards the futures and declines with the checkpoint-async reason,
+preserving an original checkpoint reason; a report failure declines with
+`CheckpointAsyncException` (report error in the message) without discarding the
+already-materialized state, as upstream. `run` catches a panic so the runnable
+unregisters and its finished future completes before the panic resumes. `close`
+moves a running runnable to discarded and cancels its futures.
+
+Channel state, alignment timers and priority events, the synchronous-phase
+watchdog, file-merging snapshots, local recovery, statistics/metrics and the
+FLIP-147 wait are deferred. `wait_for_pending_checkpoints` is a no-op because the
+port never enables checkpoints after tasks finish. The abort-time close runs
+synchronously rather than on the async pool; close only cancels futures, so the
+observable state is the same.
 
 ## Source coordination
 
@@ -383,7 +426,12 @@ message names only the target subtask.
 - `SourceOperator`'s operator-state-backend wiring, pause-until-checkpoint,
   final-savepoint and task-side checkpoint plumbing. Restored splits are supplied
   directly through `initialize_state`, and `snapshot_state` returns the reader's
-  splits to the caller.
+  splits to the caller. The task-side coordinator is present, but connecting the
+  source and sink operators to it remains the operator-wiring slice.
+- Subtask-checkpoint channel state, alignment timers and priority events, the
+  synchronous-phase watchdog, file-merging snapshots, local recovery and
+  statistics. Async report failures decline without discarding; materialization
+  failures cancel futures.
 - Driving `SourceOperator::close`; the operator returns the reader's async close
   future for the task integration, because this crate has no injected executor
   and must not block.

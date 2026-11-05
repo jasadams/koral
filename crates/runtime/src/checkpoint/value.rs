@@ -22,6 +22,34 @@
 
 use std::fmt;
 
+/// Flink `CheckpointMetaData`, reduced to the checkpoint id and trigger
+/// timestamp. The receive timestamp used for execution-delay logging is
+/// deferred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointMetaData {
+    checkpoint_id: i64,
+    timestamp: i64,
+}
+
+impl CheckpointMetaData {
+    pub const fn new(checkpoint_id: i64, timestamp: i64) -> Self {
+        Self {
+            checkpoint_id,
+            timestamp,
+        }
+    }
+
+    /// Flink `getCheckpointId`.
+    pub const fn checkpoint_id(&self) -> i64 {
+        self.checkpoint_id
+    }
+
+    /// Flink `getTimestamp`.
+    pub const fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+}
+
 /// Flink `CheckpointType.SharingFilesStrategy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SharingFilesStrategy {

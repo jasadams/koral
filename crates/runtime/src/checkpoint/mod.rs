@@ -62,6 +62,6 @@ pub use store::{CompletedCheckpointStore, StandaloneCompletedCheckpointStore};
 pub use subsume::subsume;
 pub use value::{
     CheckpointCoordinatorConfiguration, CheckpointCoordinatorConfigurationBuilder,
-    CheckpointException, CheckpointFailureReason, CheckpointProperties, CheckpointRetentionPolicy,
-    CheckpointType, SharingFilesStrategy,
+    CheckpointException, CheckpointFailureReason, CheckpointMetaData, CheckpointProperties,
+    CheckpointRetentionPolicy, CheckpointType, SharingFilesStrategy,
 };

@@ -239,7 +239,14 @@ fn decode_states(bytes: &[u8]) -> io::Result<RegisteredStates> {
         let element_count = read_length(&mut input, "element count")?;
         let mut elements = Vec::with_capacity(element_count);
         for _ in 0..element_count {
-            elements.push(read_bytes(&mut input, "element")?.to_vec());
+            let element = read_bytes(&mut input, "element")?;
+            if element.len() < 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt operator state: element is shorter than the versioned-serializer header",
+                ));
+            }
+            elements.push(element.to_vec());
         }
         if states
             .insert(name.clone(), Rc::new(RefCell::new(elements)))
