@@ -72,7 +72,9 @@ impl ExecutionAttemptId {
 
 /// Flink `OperatorEvent`: an event from an operator to its coordinator or back.
 ///
-/// `Send + Any` replaces Java's `Serializable`; delivery is in-process.
+/// `Send + Any` replaces Java's `Serializable`; delivery is in-process. A
+/// coordinator that needs the owned concrete payload upcasts the boxed event to
+/// `Box<dyn Any>` and downcasts it.
 pub trait OperatorEvent: Any + Send {
     fn as_any(&self) -> &dyn Any;
 }
@@ -87,6 +89,28 @@ impl<T: Any + Send> OperatorEvent for T {
 /// crate never creates a thread or a timer.
 pub trait Timer: Send + Sync {
     fn schedule_once(&self, delay: Duration, task: Box<dyn FnOnce() + Send + 'static>);
+}
+
+/// The executor that runs one operator coordinator's event loop.
+///
+/// Flink owns a concrete single-threaded `ScheduledExecutorService` and a
+/// `CoordinatorExecutorThreadFactory`. Rust injects the executor instead: this
+/// crate never creates a thread, and the injector owns the executor's shutdown.
+///
+/// `is_current_thread` and `name` replace the thread factory's
+/// `isCurrentThreadCoordinatorThread` and `getCoordinatorThreadName`. The
+/// coordinator methods assert they arrive on this executor's thread, and
+/// [`crate::source::coordinator::SourceCoordinatorContext`] uses the same check to
+/// decide whether to run a callback inline or rendezvous through the executor.
+pub trait CoordinatorExecutor: Executor {
+    /// Whether the calling thread is this executor's coordinator thread.
+    ///
+    /// The check is only meaningful while the executor is running one of its
+    /// tasks; an external caller is never the coordinator thread.
+    fn is_current_thread(&self) -> bool;
+
+    /// The coordinator thread's name, used in failure messages.
+    fn name(&self) -> &str;
 }
 
 /// The gateway to one execution attempt of an operator subtask.

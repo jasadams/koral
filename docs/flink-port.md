@@ -55,16 +55,19 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | Tokio `Handle` injected; fetcher manager owns and joins its tasks | Mapping for Flink's executor service; no private pool or runtime |
 | Handover has no producer-registration ceiling; data queue stays bounded | Matches upstream behaviour |
 | `parking_lot::ReentrantMutex` plus Tokio notifications | Preserves Java `ReentrantLock` re-entry |
+| `Source::split_serializer` and `enumerator_checkpoint_serializer` return `Arc<dyn … + Send + Sync>` | The coordinator and the operator share one serializer across injected executors |
+| `SourceCoordinatorContext` keeps its mutable state in a mutex and takes an injected `CoordinatorExecutor` | Executor callbacks must be `'static`; this crate creates no threads and the injector owns executor shutdown |
+| `SourceCoordinator::close` marks the coordinator closed and closes the enumerator; an in-flight event-loop action closes the enumerator when it returns. It does not wait for queued executor work | Executor lifecycle belongs to the injector; the provider closes its executors after the coordinator |
 | Close drainer runs on its own named `std::thread` | Mirrors Flink's cached-pool guarantee |
 | Rust precondition panics, `close` returns `()` | Idiomatic equivalents of Java checks |
 | `SplitEnumeratorContext` is `Send + Sync`; `SourceReader::is_available` returns a `'static` boxed future and `close` is async | The coordinator shares one context across its executors; the operator retains the availability future without borrowing the reader and joins native fetch tasks on close. The availability contract is unchanged: a returned future must complete once data arrives |
 | Source checkpoint ids are `u64` | Rust has no in-band `-1`; the batch-snapshot sentinel that needs `Option` arrives with that feature |
-| `Source: Send + Sync`, `SplitEnumerator: Send`, `SplitEnumeratorContext: Send + Sync`, serializers as `Rc<dyn _>` | The coordinator, its executors and the operator share these values across threads; Java serializes the source per subtask instead |
+| `Source: Send + Sync`, `SplitEnumerator: Send`, `SplitEnumeratorContext: Send + Sync` | The coordinator, its executors and the operator share these values across threads; Java serializes the source per subtask instead |
 | `SourceReader::handle_source_events` returns `io::Result`; `notify_checkpoint_aborted` returns `()` | Upstream `handleSourceEvents` cannot fail and `notifyCheckpointAborted` throws; the Rust reader hook already returns `io::Result`, and the sink-side abort notification also has no failure channel |
 | `ComponentClosingUtils` runs the close on an injected executor and arms `close_timeout` on an injected timer | This crate creates no threads and Rust cannot interrupt one safely; the future still completes exceptionally at the deadline, and a late completion is ignored |
 | `SplitAssignmentTracker` keeps per-subtask split `Vec`s instead of `LinkedHashSet` | Order is preserved and duplicates are collapsed by `PartialEq`, as upstream's set does; only the concrete container differs |
 | `ExecutionAttemptId` is `(subtask, attempt)`, `JobId` is `u128`, `reset_to_checkpoint`/`subtask_reset` take `Option<u64>` | Flink uses opaque random ids and a `-1` sentinel; Koral's ids are explicit and the sentinel is expressed in the type |
-| `SourceCoordinatorSerdeUtils` ports the assignment codec only | The coordinator-checkpoint version envelope (`writeCoordinatorSerdeVersion`/`readAndVerifyCoordinatorSerdeVersion`) arrives with `SourceCoordinator` |
+| `SourceCoordinatorSerdeUtils` ports the assignment codec and the coordinator-checkpoint version envelope | The batch-snapshot payload (reader count and assignment-tracker state) is not ported with batch snapshots |
 | `Source::declare_watermarks` not ported | Flink's `declareWatermarks` returns datastream-v2 `WatermarkDeclaration` sets, which this port does not model; `DatastreamWatermark` itself is ported, and the upstream default is empty |
 
 The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
@@ -92,7 +95,8 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `Sink`, `SinkWriter`, `Committer`, `CommitRequest` | `connector-api` `sink` | Done |
 | `SinkWriterOperator` | `runtime` `sink_writer` | Done |
 | `CommitterOperator`, `CommittableCollector`, committable managers | `runtime` `committer`, `committable` | Done (see README for non-ports) |
-| `SourceOperator`, `SourceCoordinator` | not started | Next. Port from Flink; the earlier design note depended on discarded infrastructure |
+| `SourceCoordinator`, `SourceCoordinatorContext` | `runtime` `source::coordinator` | Done (see README for non-ports) |
+| `SourceOperator`, `SourceCoordinatorProvider`, `RecreateOnResetOperatorCoordinator` | not started | Next with the provider and operator steps |
 | Checkpoint coordinator and storage, source/sink snapshot wiring | not started | Add when a runtime needs it, following Flink's barrier and notify-complete model |
 | Connector discovery factories, configuration, formats | not started | Add with the first concrete connector, following Flink's factory and `ConfigOption` style |
 | File and Kafka connectors | not started | Implement Flink's interfaces; guarantees are each connector's own and need real fault tests |
@@ -122,8 +126,9 @@ of the ones we need.
 
 ## Next steps
 
-1. Port `SourceOperator` and `SourceCoordinator` (task 7). Start from Flink;
-   expect the engine side (checkpoint wiring) to wait.
+1. Port `SourceOperator`, `SourceCoordinatorProvider` and
+   `RecreateOnResetOperatorCoordinator` (task 7). Start from Flink; checkpoint
+   wiring follows in its own ticket.
 2. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
    (passed on rerun and 100/100 repeats; cause unknown).
 3. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`

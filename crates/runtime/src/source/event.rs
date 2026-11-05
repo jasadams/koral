@@ -141,6 +141,14 @@ impl SourceEventWrapper {
     pub fn source_event(&self) -> &dyn SourceEvent {
         self.source_event.as_ref()
     }
+
+    /// Consumes the wrapper and returns the owned connector event.
+    ///
+    /// The coordinator needs ownership to call
+    /// `SplitEnumerator::handle_source_event`, which takes `Box<dyn SourceEvent>`.
+    pub fn into_source_event(self) -> Box<dyn SourceEvent> {
+        self.source_event
+    }
 }
 
 impl fmt::Debug for SourceEventWrapper {

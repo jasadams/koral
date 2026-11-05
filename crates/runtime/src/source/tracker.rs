@@ -26,6 +26,31 @@ use std::io;
 pub struct SourceCoordinatorSerdeUtils;
 
 impl SourceCoordinatorSerdeUtils {
+    /// Flink's `VERSION_0`: trailing bytes after the enumerator checkpoint are tolerated.
+    pub const VERSION_0: i32 = 0;
+
+    /// Flink's `VERSION_1`: trailing bytes are rejected.
+    pub const VERSION_1: i32 = 1;
+
+    /// The current source-coordinator serde version.
+    pub const CURRENT_VERSION: i32 = Self::VERSION_1;
+
+    /// Writes the current coordinator serde version.
+    pub(crate) fn write_coordinator_serde_version(out: &mut Vec<u8>) {
+        out.extend_from_slice(&Self::CURRENT_VERSION.to_be_bytes());
+    }
+
+    /// Reads and verifies the coordinator serde version, as upstream does.
+    pub(crate) fn read_and_verify_coordinator_serde_version(input: &mut &[u8]) -> io::Result<i32> {
+        let version = read_i32(input)?;
+        if version > Self::CURRENT_VERSION {
+            return Err(corrupt(&format!(
+                "Unsupported source coordinator serde version {version}"
+            )));
+        }
+        Ok(version)
+    }
+
     /// Serializes the uncheckpointed assignments.
     pub fn serialize_assignments<S: SourceSplit>(
         assignments: &BTreeMap<usize, Vec<S>>,
@@ -93,11 +118,11 @@ fn i32_field(value: usize, field: &str) -> io::Result<i32> {
     i32::try_from(value).map_err(|_| corrupt(&format!("{field} exceeds the i32 wire field")))
 }
 
-fn corrupt(message: &str) -> io::Error {
+pub(crate) fn corrupt(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
 }
 
-fn read_i32(input: &mut &[u8]) -> io::Result<i32> {
+pub(crate) fn read_i32(input: &mut &[u8]) -> io::Result<i32> {
     if input.len() < 4 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,

@@ -481,12 +481,18 @@ pub trait Source: Send + Sync {
     ) -> Result<Box<dyn SourceReader<Self::Record, Self::Split>>, SourceError>;
 
     /// Flink `getSplitSerializer`.
-    fn split_serializer(&self) -> Rc<dyn SimpleVersionedSerializer<Self::Split>>;
+    ///
+    /// `Arc` replaces Java's plain reference: the source coordinator and the
+    /// operator's reader factory share one serializer across injected executors.
+    fn split_serializer(&self) -> Arc<dyn SimpleVersionedSerializer<Self::Split> + Send + Sync>;
 
     /// Flink `getEnumeratorCheckpointSerializer`.
+    ///
+    /// `Arc` replaces Java's plain reference for the same reason as
+    /// [`Self::split_serializer`].
     fn enumerator_checkpoint_serializer(
         &self,
-    ) -> Rc<dyn SimpleVersionedSerializer<Self::EnumCheckpoint>>;
+    ) -> Arc<dyn SimpleVersionedSerializer<Self::EnumCheckpoint> + Send + Sync>;
 
     // Flink's `declareWatermarks()` is deliberately not ported: it declares
     // datastream-v2 `WatermarkDeclaration` identifiers, which this port does not

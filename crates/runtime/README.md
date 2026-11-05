@@ -14,11 +14,12 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `jobgraph::OperatorId` | `jobgraph.OperatorID` | A `u128` newtype |
 | `source::event` | `source.event.*` | Add-splits, no-more-splits, reader-registration, request-split and wrapped connector events |
 | `source::tracker` | `source.coordinator.{SplitAssignmentTracker,SourceCoordinatorSerdeUtils}` | Assignment history and its wire format |
+| `source::coordinator` | `source.coordinator.{SourceCoordinator,SourceCoordinatorContext}` | Owns the split enumerator, tracks readers and gateways, and runs every mutation on an injected coordinator executor |
 | `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures` |
 
 None of these is an executor, scheduler, checkpoint coordinator or store. The
 sink drivers and source output run on the caller's task; coordinator callbacks run
-on the completing or registering thread, and the closing helper runs its sequence
+on the injected `CoordinatorExecutor`, and the closing helper runs its sequence
 on the injected executor.
 
 ## Sink lifecycle
@@ -77,6 +78,48 @@ Further non-ports: `Context.getJobInfo` (job identity is the caller's), typed
 owns the serializer), and
 `tryShutdownExecutorElegantly`/`shutdownExecutorForcefully` (there are no
 executors to shut down here).
+
+## Source coordination
+
+`source::coordinator` ports `SourceCoordinator` and `SourceCoordinatorContext`.
+The context implements `SplitEnumeratorContext` for the enumerator, registers
+reader attempts and their gateways, records split assignments for checkpoint
+recovery, and sends `AddSplitEvent`/`NoMoreSplitsEvent`/wrapped source events.
+The coordinator implements `OperatorCoordinator`: it creates or restores the
+enumerator, dispatches operator events, checkpoints the enumerator and its serde
+version, notifies completion/abort, resets subtasks and returns uncheckpointed
+splits to the enumerator.
+
+Rust-forced boundaries:
+
+- The coordinator executor is injected as `coordination::CoordinatorExecutor`
+  (`is_current_thread`, `name`). `assign_splits`, `signal_no_more_splits` and the
+  two `send_event_to_source_reader*` calls rendezvous through a
+  `CompletableFuture` when called off the coordinator thread; calls on it run
+  inline. The coordinator's event loop always queues, as upstream does.
+- The context keeps readers, gateways, the assignment tracker and no-more-splits
+  flags behind a mutex so executor callbacks can be `'static`. The coordinator's
+  enumerator and started flag do the same.
+- `Source::split_serializer` and `Source::enumerator_checkpoint_serializer`
+  return `Arc<dyn … + Send + Sync>` so the coordinator and operator can share one
+  serializer across executors.
+- `SourceCoordinator::close` marks the coordinator closed and closes the
+  enumerator; an in-flight event-loop action closes it when it returns. It does
+  not shut the injected executors down. The provider owns that lifecycle and
+  closes its executors after the coordinator. Upstream's blocking
+  `shutdownExecutorForcefully` wait is therefore a provider test, not a context
+  test.
+- Failure causes are strings at `coordination::Context::fail_job`, so panic
+  payloads are rendered into the job-failure cause.
+
+Not ported with this slice: watermark alignment and reported watermarks, the
+coordinator store and coordinator-listening events, dynamic filtering and
+parallelism inference, batch snapshots and the versioned assignment-tracker
+payload, class-loader and MDC handling, backlog reporting, intermediate
+no-more-splits (FLIP-147), and concurrent execution attempts. Split-assignment
+error messages name the affected split ids instead of Java's whole-assignment
+`toString`; custom source events have no `Debug` requirement, so their failure
+message names only the target subtask.
 
 ## Deliberately not ported
 
