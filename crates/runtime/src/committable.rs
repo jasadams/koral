@@ -280,12 +280,48 @@ impl CommittableCollector {
         }
     }
 
+    /// Flink `CommittableCollector.merge`: merges another collector's
+    /// checkpoints and per-subtask states.
+    pub fn merge(&mut self, other: Self) {
+        for (checkpoint, incoming) in other.checkpoints {
+            let entry = self.checkpoints.entry(checkpoint).or_default();
+            entry.number_of_subtasks = entry.number_of_subtasks.max(incoming.number_of_subtasks);
+            for (subtask, expected) in incoming.expected {
+                *entry.expected.entry(subtask).or_insert(0) += expected;
+            }
+            for (subtask, received) in incoming.received {
+                *entry.received.entry(subtask).or_insert(0) += received;
+            }
+            entry.requests.extend(incoming.requests);
+            // Koral takes the maximum of the receiver's, incoming and union
+            // counts; Flink keeps the receiver's count. The max prevents a
+            // re-snapshot from announcing fewer subtasks than it contains.
+            entry.number_of_subtasks = entry.number_of_subtasks.max(entry.expected.len());
+        }
+    }
+
     /// Checkpoints `<= checkpoint`, ascending (Flink `getCheckpointCommittablesUpTo`).
     pub fn checkpoints_up_to(&self, checkpoint: u64) -> Vec<u64> {
         self.checkpoints
             .range(..=checkpoint)
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    /// Test view of the announced subtask count.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn number_of_subtasks(&self, checkpoint: u64) -> Option<usize> {
+        self.checkpoints
+            .get(&checkpoint)
+            .map(|state| state.number_of_subtasks)
+    }
+
+    /// Test view of a subtask's announced committable count.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn expected_for_subtask(&self, checkpoint: u64, subtask: usize) -> Option<usize> {
+        self.checkpoints
+            .get(&checkpoint)
+            .and_then(|state| state.expected.get(&subtask).copied())
     }
 
     /// Test view of the stored requests for one checkpoint and subtask.
@@ -742,6 +778,12 @@ fn read_versioned_list<T>(
             "corrupt committable collector: negative list count",
         )
     })?;
+    if count > input.len() / 4 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "corrupt committable collector: list count exceeds remaining input",
+        ));
+    }
     let mut data = Vec::new();
     for _ in 0..count {
         let length = read_i32(input, "datum length")?;

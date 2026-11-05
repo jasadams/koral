@@ -5,16 +5,16 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 
 | Module | Flink unit | Role |
 |---|---|---|
-| `sink_writer::SinkWriterOperator` | `streaming.runtime.operators.sink.SinkWriterOperator` | Drives one writer on its task: write, flush and prepare at barriers, watermark, end of input |
+| `sink_writer::SinkWriterOperator` | `streaming.runtime.operators.sink.SinkWriterOperator` | Drives one writer on its task: write, flush and prepare at barriers, watermark, end of input; `open_with_context`/`snapshot_state_to_context` use the `writer_raw_states` list |
 | `committable` | `sink.committables.CommittableCollector`, `CheckpointCommittableManagerImpl`, `SubtaskCommittableManager`, `CommittableMessage` | Groups committables by checkpoint and subtask; commits a checkpoint only when every subtask has reported |
 | `committable::CommittableCollectorSerializer` | `sink.committables.CommittableCollectorSerializer` | Version-2 committer state: magic number, checkpoint/subtask/request lists, retry counts and request states |
-| `committer::CommitterOperator` | `sink.CommitterOperator` | Commits checkpoints as they complete, with retries; commits restored checkpoints before taking input |
+| `committer::CommitterOperator` | `sink.CommitterOperator` | Commits checkpoints as they complete, with retries; `open_with_context`/`snapshot_state_to_context` use the `streaming_committer_raw_states` list and restore at the checkpoint id |
 | `executor_notifier::ExecutorNotifier` | `runtime.source.coordinator.ExecutorNotifier` | Hands callbacks from a worker to the mailbox executor |
 | `source::output::SourceOutputWithWatermarks` | `streaming.api.operators.source.SourceOutputWithWatermarks` | Assigns timestamps, emits the record before the generated watermark, and emits periodic watermarks on demand |
 | `source::output::{DataOutput, WatermarkToDataOutput}` | `streaming.runtime.io.PushingAsyncDataInput.DataOutput`, `streaming.api.operators.source.WatermarkToDataOutput` | The record/watermark/status sink and the monotonic watermark-to-output adapter |
 | `source::timestamps::TimestampsAndWatermarks` | `streaming.api.operators.source.TimestampsAndWatermarks` | Event-time logic contract; the progressive and no-op implementations are below |
 | `source::timestamps::{ProgressiveTimestampsAndWatermarks, NoOpTimestampsAndWatermarks}` | `streaming.api.operators.source.{ProgressiveTimestampsAndWatermarks,NoOpTimestampsAndWatermarks}` | Per-split generators, multiplexed watermarks, idleness and periodic emission; timestamp-only no-op mode |
-| `source::operator::SourceOperator` | `streaming.api.operators.SourceOperator` | Drives one reader: restored splits, registration, operator-event dispatch, snapshots, checkpoint notifications, stop/drain and cached availability |
+| `source::operator::SourceOperator` | `streaming.api.operators.SourceOperator` | Drives one reader: restored splits, registration, operator-event dispatch, snapshots, checkpoint notifications, stop/drain and cached availability; `initialize_state_from_context`/`snapshot_state_to_context` use the `SourceReaderState` list |
 | `streamrecord::StreamRecord` | `streaming.runtime.streamrecord.StreamRecord` | One value with an optional event-time timestamp |
 | `watermarkstatus::WatermarkStatus` | `streaming.runtime.watermarkstatus.WatermarkStatus` | Idle/active status emitted by a source |
 | `processing_time::ProcessingTimeService` | `streaming.runtime.tasks.ProcessingTimeService` | Processing-time service contract: clock, one-shot and periodic timers |
@@ -66,7 +66,9 @@ on the injected executor.
 - `prepare_snapshot_pre_barrier(cp)` flushes and returns a summary and one
   committable message per committable. Without a committer it still calls
   `prepare_commit` and returns nothing, as Flink does.
-- `snapshot_state(cp)` returns writer states for the checkpoint.
+- `snapshot_state(cp)` returns writer states for the checkpoint;
+  `open_with_context`/`snapshot_state_to_context` use the `writer_raw_states`
+  list state.
 - `end_input` flushes with end-of-input and emits at the last checkpoint plus one.
   A second call is a no-op.
 - `CommitterOperator::process_message` buffers messages.
@@ -90,6 +92,10 @@ on the injected executor.
 
 ## Committer state
 
+The context-backed source, writer and committer operators hold `Rc` list state
+and are `!Send`; they stay on the caller's task thread. The low-level constructors
+remain available, but their types also contain the optional list-state field.
+
 `CommittableCollectorSerializer` ports Flink's version-2 committable collector
 state. Koral committables are already connector-serialized bytes, so the inner
 serializer is an identity writer (version 0 plus length) rather than Flink's
@@ -110,8 +116,8 @@ whose retry count exceeds the bound so every state this runtime writes is
 restorable. Restored requests are grouped by subtask, so interleaved arrivals
 commit in subtask order after restore. Restore never preallocates from an
 untrusted list count. The collector rejects trailing bytes at every level and
-more requests than a summary announced, both stricter than Flink. SinkV1 (version 1) state, metrics
-and the rescaling merge path are deferred.
+more requests than a summary announced, both stricter than Flink. SinkV1 (version 1) state, metrics,
+subtask-count rescaling and FLINK-37747 emit synchronization are deferred.
 
 ## Coordinator contracts
 
@@ -438,7 +444,8 @@ message names only the target subtask.
   clones its value.
 - Post-commit emission (`CommittableSummary` with failed counts,
   `CommittableWithLineage` to a downstream operator) and the post-commit topology.
-- Collector merge for rescaled state. Koral has no rescaling in scope.
+- Subtask-count rescaling beyond the implemented collector merge; Koral has no
+  rescaling execution in scope.
 - Legacy SinkV1 committables and the global committer.
 - `hasGloballyReceivedAll` (the summary carries no subtask count; the committer path does not use it).
 - Metrics and the `UserCodeClassLoader` contexts.
@@ -449,11 +456,11 @@ message names only the target subtask.
 - `SourceOperator` metrics, watermark alignment and reported watermarks,
   back-pressure input-activity clocks, latency markers, backlog attributes and
   concurrent execution attempts.
-- `SourceOperator`'s operator-state-backend wiring, pause-until-checkpoint,
-  final-savepoint and task-side checkpoint plumbing. Restored splits are supplied
-  directly through `initialize_state`, and `snapshot_state` returns the reader's
-  splits to the caller. The task-side coordinator is present, but connecting the
-  source and sink operators to it remains the operator-wiring slice.
+- `SourceOperator`'s pause-until-checkpoint, final-savepoint and remaining
+  task-loop plumbing. `initialize_state_from_context`/`snapshot_state_to_context`
+  use the `SourceReaderState` list; the older direct
+  `initialize_state(Vec<S>)`/`snapshot_state` methods remain low-level seams for
+  tests and callers that already own the split list.
 - Subtask-checkpoint channel state, alignment timers and priority events, the
   synchronous-phase watchdog, file-merging snapshots, local recovery and
   statistics. Async report failures decline without discarding; materialization

@@ -350,10 +350,6 @@ fn corrupt_inner_versions_and_fields_are_rejected() {
         (frame(1, 2, 0, 0, 0, 0, -1, 0), "negative committable count"),
         (frame(1, 2, 0, 0, 0, 0, 1, -1), "negative failed count"),
         (
-            frame(1, 2, 0, 0, 10_001, 0, 1, 0),
-            "retry count 10001 exceeds 10000",
-        ),
-        (
             frame(1, 2, 0, 0, 0, 0, 0, 0),
             "more requests than announced",
         ),
@@ -518,10 +514,12 @@ fn restored_failed_and_retried_requests_commit() {
 fn a_huge_list_count_is_rejected_without_allocating_it() {
     let mut bytes = frame(1, 2, 0, 0, 0, 0, 1, 0);
     bytes[8..12].copy_from_slice(&i32::MAX.to_be_bytes());
+    let error = CommittableCollectorSerializer::new()
+        .deserialize(2, &bytes)
+        .unwrap_err();
     assert!(
-        CommittableCollectorSerializer::new()
-            .deserialize(2, &bytes)
-            .is_err()
+        error.to_string().contains("count exceeds remaining input"),
+        "unexpected error: {error}"
     );
 }
 
@@ -553,6 +551,10 @@ fn negative_retries_and_the_restore_bound_boundary_are_handled() {
         restored.pending_requests_for_subtask(1, 0)[0].retries(),
         10_000
     );
+
+    let rejected = frame(1, 2, 0, 0, 10_001, 0, 1, 0);
+    let error = frame_error(&rejected);
+    assert!(error.contains("exceeds 10000"), "{error}");
 }
 
 struct AlwaysRetry;
@@ -583,5 +585,93 @@ fn the_writer_rejects_retry_counts_above_the_restore_bound() {
     assert!(
         error.to_string().contains("exceeds 10000"),
         "unexpected error: {error}"
+    );
+}
+
+fn collector_with(checkpoints: &[(u64, usize, &[u8])]) -> CommittableCollector {
+    let mut collector = CommittableCollector::default();
+    for (checkpoint, subtask, bytes) in checkpoints {
+        collector
+            .add_message(summary(*subtask, *checkpoint, 1))
+            .unwrap();
+        collector
+            .add_message(committable(*subtask, *checkpoint, bytes))
+            .unwrap();
+    }
+    collector
+}
+
+#[test]
+fn merge_sums_overlapping_subtasks_and_concatenates_requests() {
+    let mut first = collector_with(&[(1, 0, b"a")]);
+    let second = collector_with(&[(1, 0, b"b")]);
+    first.merge(second);
+
+    assert_eq!(first.checkpoints_up_to(u64::MAX), vec![1]);
+    assert_eq!(first.expected_for_subtask(1, 0), Some(2));
+    let requests = first.pending_requests_for_subtask(1, 0);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].committable(), b"a");
+    assert_eq!(requests[1].committable(), b"b");
+}
+
+#[test]
+fn merge_unions_disjoint_subtasks_and_keeps_the_full_count() {
+    let mut first = collector_with(&[(1, 0, b"a")]);
+    let second = collector_with(&[(1, 1, b"b")]);
+    first.merge(second);
+
+    assert_eq!(first.pending_requests_for_subtask(1, 0).len(), 1);
+    assert_eq!(first.pending_requests_for_subtask(1, 1).len(), 1);
+    assert!(
+        first.number_of_subtasks(1).unwrap() >= 2,
+        "the merged collector announces the union of disjoint subtasks"
+    );
+    let serializer = CommittableCollectorSerializer::new();
+    let restored = serializer
+        .deserialize(2, &serializer.serialize(&first).unwrap())
+        .unwrap();
+    assert_eq!(
+        restored, first,
+        "the merged subtask count survives a snapshot"
+    );
+}
+
+#[test]
+fn merge_keeps_distinct_checkpoints() {
+    let mut first = collector_with(&[(1, 0, b"a")]);
+    let second = collector_with(&[(2, 0, b"b")]);
+    first.merge(second);
+
+    assert_eq!(first.checkpoints_up_to(u64::MAX), vec![1, 2]);
+    assert_eq!(
+        first.pending_requests_for_subtask(1, 0)[0].committable(),
+        b"a"
+    );
+    assert_eq!(
+        first.pending_requests_for_subtask(2, 0)[0].committable(),
+        b"b"
+    );
+}
+
+#[test]
+fn merge_keeps_an_announced_count_larger_than_the_reported_subtasks() {
+    let serializer = CommittableCollectorSerializer::new();
+    let mut bytes = frame(1, 2, 0, 0, 0, 0, 1, 0);
+    // number_of_subtasks sits after magic, checkpoint-list header, checkpoint
+    // datum length and checkpoint id.
+    bytes[24..28].copy_from_slice(&3i32.to_be_bytes());
+    let mut announced = serializer.deserialize(2, &bytes).unwrap();
+    assert_eq!(announced.number_of_subtasks(1), Some(3));
+
+    let mut incoming = CommittableCollector::default();
+    incoming.add_message(summary(1, 1, 1)).unwrap();
+    incoming.add_message(committable(1, 1, b"b")).unwrap();
+    announced.merge(incoming);
+
+    assert_eq!(
+        announced.number_of_subtasks(1),
+        Some(3),
+        "the receiver's larger announced count is preserved"
     );
 }

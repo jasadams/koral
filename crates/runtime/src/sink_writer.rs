@@ -2,8 +2,11 @@
 //! Checkpoint and end-of-input barriers flush the writer and emit its committables
 //! downstream as Flink does. Rows are borrowed; the caller releases row leases.
 use crate::committable::CommittableMessage;
+use crate::state::{SimpleVersionedListState, StateInitializationContext};
+use koral_connector_api::io::SimpleVersionedSerializer;
 use koral_connector_api::{Sink, SinkError, SinkWriter, Watermark, WriterInit};
 use koral_types::ChangeBatch;
+use std::rc::Rc;
 
 pub struct SinkWriterOperator {
     writer: Box<dyn SinkWriter>,
@@ -12,6 +15,7 @@ pub struct SinkWriterOperator {
     emit_committables: bool,
     last_known_checkpoint: u64,
     end_of_input: bool,
+    writer_state: Option<SimpleVersionedListState<Vec<u8>>>,
 }
 
 impl SinkWriterOperator {
@@ -30,7 +34,45 @@ impl SinkWriterOperator {
             emit_committables,
             last_known_checkpoint,
             end_of_input: false,
+            writer_state: None,
         })
+    }
+
+    /// Flink `initializeState`: creates the writer with states restored from
+    /// the `writer_raw_states` list.
+    pub fn open_with_context(
+        sink: &dyn Sink,
+        mut init: WriterInit,
+        emit_committables: bool,
+        context: &StateInitializationContext,
+    ) -> Result<Self, SinkError> {
+        let state = context
+            .operator_state_store()
+            .get_list_state("writer_raw_states", Rc::new(SinkWriterStateSerializer));
+        init.restored_checkpoint = context
+            .restored_checkpoint_id()
+            .and_then(|checkpoint| u64::try_from(checkpoint).ok());
+        init.restored = state
+            .get()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| -> SinkError { Box::new(error) })?;
+        let mut operator = Self::open(sink, init, emit_committables)?;
+        operator.writer_state = Some(state);
+        Ok(operator)
+    }
+
+    /// Flink `snapshotState`: updates the `writer_raw_states` list.
+    pub fn snapshot_state_to_context(
+        &mut self,
+        checkpoint: u64,
+    ) -> Result<Vec<Vec<u8>>, SinkError> {
+        let states = self.snapshot_state(checkpoint)?;
+        if let Some(state) = &self.writer_state {
+            state
+                .update(&states)
+                .map_err(|error| -> SinkError { Box::new(error) })?;
+        }
+        Ok(states)
     }
 
     /// Flink `processElement`.
@@ -98,5 +140,27 @@ impl SinkWriterOperator {
             }
         }));
         Ok(messages)
+    }
+}
+
+struct SinkWriterStateSerializer;
+
+impl SimpleVersionedSerializer<Vec<u8>> for SinkWriterStateSerializer {
+    fn version(&self) -> i32 {
+        0
+    }
+
+    fn serialize(&self, value: &Vec<u8>) -> std::io::Result<Vec<u8>> {
+        Ok(value.clone())
+    }
+
+    fn deserialize(&self, version: i32, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        if version != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Unrecognized sink writer state version: {version}"),
+            ));
+        }
+        Ok(bytes.to_vec())
     }
 }

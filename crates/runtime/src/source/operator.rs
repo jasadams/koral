@@ -33,6 +33,7 @@ use crate::source::output::SharedDataOutput;
 use crate::source::timestamps::{
     NoOpWatermarkUpdateListener, TimestampsAndWatermarks, WatermarkUpdateListener,
 };
+use crate::state::{CheckpointFunctionError, SimpleVersionedListState, StateInitializationContext};
 use koral_connector_api::io::InputStatus;
 use koral_connector_api::{SimpleVersionedSerializer, SourceError, SourceReader, SourceSplit};
 use std::any::Any;
@@ -164,6 +165,7 @@ pub struct SourceOperator<T, S: SourceSplit> {
     restored_splits: Vec<S>,
     pending_splits: Vec<S>,
     reader_state: Vec<S>,
+    reader_state_list: Option<SimpleVersionedListState<S>>,
     current_main_output: Option<Box<dyn koral_connector_api::ReaderOutput<T>>>,
     operating_mode: OperatingMode,
     availability: Option<AvailabilityFuture>,
@@ -193,6 +195,7 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
             restored_splits: Vec::new(),
             pending_splits: Vec::new(),
             reader_state: Vec::new(),
+            reader_state_list: None,
             current_main_output: None,
             operating_mode: OperatingMode::OutputNotInitialized,
             availability: None,
@@ -328,11 +331,39 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
         self.reader.add_splits(splits);
     }
 
+    /// Flink `initializeState`: registers the `SourceReaderState` list state and
+    /// restores the reader's splits from it.
+    pub fn initialize_state_from_context(
+        &mut self,
+        context: &StateInitializationContext,
+    ) -> Result<(), CheckpointFunctionError> {
+        let state = context
+            .operator_state_store()
+            .get_list_state("SourceReaderState", Rc::clone(&self.split_serializer));
+        let restored = state.get().collect::<Result<Vec<_>, _>>()?;
+        self.initialize_state(restored);
+        self.reader_state_list = Some(state);
+        Ok(())
+    }
+
     /// Snapshots the reader and returns the currently assigned splits.
     pub fn snapshot_state(&mut self, checkpoint_id: u64) -> Vec<S> {
         let splits = self.reader.snapshot_state(checkpoint_id);
         self.reader_state.clone_from(&splits);
         splits
+    }
+
+    /// Flink `snapshotState`: updates the `SourceReaderState` list state with the
+    /// reader's current splits.
+    pub fn snapshot_state_to_context(
+        &mut self,
+        checkpoint_id: u64,
+    ) -> Result<Vec<S>, CheckpointFunctionError> {
+        let splits = self.snapshot_state(checkpoint_id);
+        if let Some(state) = &self.reader_state_list {
+            state.update(&splits)?;
+        }
+        Ok(splits)
     }
 
     pub fn notify_checkpoint_complete(&mut self, checkpoint_id: u64) {

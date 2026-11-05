@@ -16,7 +16,30 @@
 // streaming/api/operators/SourceOperatorTest.java at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d. Only the no-pause variants are
 // in scope; pause-until-checkpoint and metric cases are skipped with the
-// deferred features named in the runtime README.
+// deferred features named in the runtime README. testFinalSavepointRestoredSourceOperator
+// is skipped because savepoints are deferred; the context-backed split restore
+// is covered by context_state_restores_and_snapshots_the_source_splits and the
+// source/writer/committer integration test.
+//
+// Pinned SourceOperatorTest mapping:
+// - testInitializeState -> context_state_restores_and_snapshots_the_source_splits
+//   (SourceReaderState registration/restore).
+// - testSnapshotState -> snapshot_and_notify_checkpoints_reach_the_reader plus
+//   the context snapshot in context_state_restores_and_snapshots_the_source_splits.
+// - testFinalSavepointRestoredSourceOperator: skipped; savepoints are deferred.
+// - testOpen -> open_restores_splits_and_registers_the_reader and
+//   open_with_reassignment_reports_but_does_not_assign_restored_splits.
+// - testHandleAddSplitsEvent -> add_splits_event_reaches_the_reader_and_the_snapshot.
+// - testHandleAddSourceEvent -> source_event_and_no_more_splits_reach_the_reader.
+// - testNotifyCheckpointComplete/testNotifyCheckpointAborted ->
+//   snapshot_and_notify_checkpoints_reach_the_reader.
+// - testStop -> stop_drain_forces_availability_and_ends_data and
+//   stop_no_drain_completes_and_returns_stopped.
+// - testPausingUntilCheckpoint: skipped; pause-until-checkpoint is deferred.
+// - testHandleBacklogEvent: skipped; backlog reporting is deferred.
+// - testMetricGroupIsCreatedForNewSplit/testMetricGroupIsCreatedForRestoredSplit/
+//   testMetricGroupTracksSplitWatermark/testMetricGroupReturnsDefaultIfNoSplitWatermark/
+//   testMultipleMetricGroupsReturnWatermarkOrDefaultWatermark: skipped; source metrics are deferred.
 
 use koral_connector_api::eventtime::TimestampAssigner;
 use koral_connector_api::source::{ReaderOutput, SourceReader};
@@ -171,6 +194,14 @@ fn reader() -> TestReader {
 }
 
 fn harness(reader: TestReader, supports_reassignment: bool) -> Harness {
+    harness_with_serializer(reader, supports_reassignment, Rc::new(TestSplitSerializer))
+}
+
+fn harness_with_serializer(
+    reader: TestReader,
+    supports_reassignment: bool,
+    split_serializer: Rc<dyn SimpleVersionedSerializer<TestSplit>>,
+) -> Harness {
     let time_service = TestProcessingTimeService::with_current_time(0);
     let gateway = Rc::new(RecordingGateway {
         events: Rc::new(RefCell::new(Vec::new())),
@@ -182,7 +213,7 @@ fn harness(reader: TestReader, supports_reassignment: bool) -> Harness {
     let logs = reader.logs.clone();
     let operator = SourceOperator::new(
         Box::new(reader),
-        Rc::new(TestSplitSerializer),
+        split_serializer,
         gateway,
         logic,
         Rc::new(time_service.clone()),
@@ -468,4 +499,97 @@ fn operator_poll(
     operator
         .emit_next(output.clone())
         .expect("the poll succeeds");
+}
+
+#[test]
+fn context_state_restores_and_snapshots_the_source_splits() {
+    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+
+    let split = TestSplit::new("restored");
+    let backend = DefaultOperatorStateBackend::new();
+    backend
+        .get_list_state("SourceReaderState", Rc::new(TestSplitSerializer))
+        .add(&split)
+        .unwrap();
+    let state = backend.snapshot().unwrap().unwrap();
+    let backend = DefaultOperatorStateBackend::restore(Some(&state)).unwrap();
+    let context = StateInitializationContext::new(Some(7), backend);
+
+    let mut harness = harness(reader(), false);
+    harness
+        .operator
+        .initialize_state_from_context(&context)
+        .unwrap();
+    harness.operator.open().unwrap();
+    assert_eq!(*harness.logs.assigned.borrow(), [split]);
+    harness.operator.handle_operator_event(Box::new(
+        AddSplitEvent::new(&[TestSplit::new("split-2")], &TestSplitSerializer).unwrap(),
+    ));
+
+    let splits = harness.operator.snapshot_state_to_context(8).unwrap();
+    assert_eq!(
+        splits,
+        [TestSplit::new("restored"), TestSplit::new("split-2")]
+    );
+    let snapshot = context
+        .operator_state_store()
+        .snapshot()
+        .unwrap()
+        .expect("the source state is registered");
+    let restored = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
+    assert_eq!(
+        restored
+            .get_list_state("SourceReaderState", Rc::new(TestSplitSerializer))
+            .get()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        [TestSplit::new("restored"), TestSplit::new("split-2")]
+    );
+}
+
+#[test]
+fn an_unrestored_empty_context_starts_with_no_splits() {
+    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+
+    let mut harness = harness(reader(), false);
+    let context = StateInitializationContext::new(None, DefaultOperatorStateBackend::new());
+    harness
+        .operator
+        .initialize_state_from_context(&context)
+        .unwrap();
+    harness.operator.open().unwrap();
+    assert!(harness.logs.assigned.borrow().is_empty());
+    assert!(harness.operator.reader_state().is_empty());
+}
+
+struct FailingSplitSerializer;
+
+impl SimpleVersionedSerializer<TestSplit> for FailingSplitSerializer {
+    fn version(&self) -> i32 {
+        1
+    }
+
+    fn serialize(&self, _value: &TestSplit) -> std::io::Result<Vec<u8>> {
+        Err(std::io::Error::other("split serialization failed"))
+    }
+
+    fn deserialize(&self, _version: i32, _bytes: &[u8]) -> std::io::Result<TestSplit> {
+        Err(std::io::Error::other("split deserialization failed"))
+    }
+}
+
+#[test]
+fn a_split_state_update_failure_is_returned() {
+    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+
+    let mut harness = harness_with_serializer(reader(), false, Rc::new(FailingSplitSerializer));
+    let context = StateInitializationContext::new(None, DefaultOperatorStateBackend::new());
+    harness
+        .operator
+        .initialize_state_from_context(&context)
+        .unwrap();
+    harness.operator.initialize_state(vec![TestSplit::new("1")]);
+    harness.operator.open().unwrap();
+    let error = harness.operator.snapshot_state_to_context(1).unwrap_err();
+    assert!(error.to_string().contains("split serialization failed"));
 }
