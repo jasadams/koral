@@ -239,7 +239,7 @@ fn a_cancellation_barrier_aborts_the_pending_checkpoint() {
         .unwrap();
     let future = handler.get_all_barriers_received_future(1);
     handler
-        .process_cancellation_barrier(CancelCheckpointMarker::new(1))
+        .process_cancellation_barrier(CancelCheckpointMarker::new(1), InputChannelInfo::new(0, 0))
         .unwrap();
     assert_eq!(
         *task.aborted.lock().unwrap(),
@@ -294,29 +294,54 @@ fn a_future_for_an_unstarted_checkpoint_panics() {
 // Koral-authored handler-level tests, with this mapping from the pinned
 // `AlignedCheckpointsTest` (there is no `SingleCheckpointBarrierHandlerTest` at
 // the pin):
-// - testSingleChannelNoBarriers, testMultiChannelNoBarriers: skipped because
-//   buffers and `CheckpointedInputGate` are deferred with the input-gate slice.
-// - testSingleChannelWithBarriers: a_single_channel_barrier_triggers_immediately
-//   and a_late_barrier_for_a_completed_checkpoint_resumes_the_channel.
-// - testMultiChannelWithBarriers: a_multi_checkpoint_barrier_sequence_triggers_in_order.
-// - testMultiChannelJumpingOverCheckpoint: a_newer_barrier_subsumes_the_pending_checkpoint.
-// - testMissingCancellationBarriers and testAbortOnCanceledBarriers:
-//   cancellation_edge_cases_match_flink and a_cancellation_future_carries_the_typed_failure.
-// - testStartAlignmentWithClosedChannels:
-//   an_end_of_partition_without_a_pending_checkpoint_decrements_the_next_target.
-// - testEndOfStreamWhileCheckpoint:
-//   an_end_of_partition_while_a_checkpoint_is_pending_aborts_it.
+// - testSingleChannelNoBarriers, testMultiChannelNoBarriers: ported in
+//   checkpointed_input_gate.rs at the CheckpointedInputGate level with the
+//   pinned sequences, adapted only in that byte payloads stand in for Flink's
+//   buffers (the port has no buffer factory or ValidatingCheckpointHandler)
+//   and the zero alignment-duration assertion is omitted (metrics/clock
+//   deferred).
+// - testSingleChannelWithBarriers: gate-level in checkpointed_input_gate.rs
+//   with the pinned 17-element sequence; handler-level
+//   a_single_channel_barrier_triggers_immediately.
+// - testMultiChannelWithBarriers: gate-level in checkpointed_input_gate.rs
+//   with the pinned 29-element sequence; handler-level
+//   a_multi_checkpoint_barrier_sequence_triggers_in_order.
+// - testMultiChannelJumpingOverCheckpoint: handler-level only
+//   (a_newer_barrier_subsumes_the_pending_checkpoint); a gate-level version is
+//   deferred because the gate holds no checkpoint-id logic and only forwards
+//   barrier events, which the dedicated barrier-routing test covers.
+// - testMissingCancellationBarriers: handler-level only
+//   (cancellation_edge_cases_match_flink); a gate-level version is deferred
+//   because the extra cases vary handler-side cancellation ids, and the gate's
+//   cancellation routing is covered by a_cancellation_marker_reaches_the_handler.
+// - testAbortOnCanceledBarriers: handler-level only
+//   (a_cancellation_future_carries_the_typed_failure); gate-level deferred for
+//   the same handler-side-id reason.
+// - testStartAlignmentWithClosedChannels: handler-level only
+//   (an_end_of_partition_without_a_pending_checkpoint_decrements_the_next_target);
+//   a gate-level version is deferred because the case varies the handler's
+//   open-channel count, while the gate's end-of-partition routing is covered by
+//   an_end_of_partition_while_pending_aborts_through_the_gate.
+// - testEndOfStreamWhileCheckpoint: both levels (the handler test
+//   an_end_of_partition_while_a_checkpoint_is_pending_aborts_it and the gate
+//   test with the same name).
 // - testSingleChannelAbortCheckpoint and testMultiChannelAbortCheckpoint:
-//   a_cancellation_barrier_aborts_the_pending_checkpoint.
-// - testIgnoreCancelBarrierIfCheckpointSubsumed:
-//   a_newer_barrier_subsumes_the_pending_checkpoint.
+//   handler-level only (a_cancellation_barrier_aborts_the_pending_checkpoint);
+//   gate-level versions are deferred because they vary the handler's channel
+//   counts, with gate cancellation routing covered separately.
+// - testIgnoreCancelBarrierIfCheckpointSubsumed: handler-level only
+//   (a_newer_barrier_subsumes_the_pending_checkpoint); gate-level deferred
+//   because it varies handler-side ids.
 // - testMetrics: skipped with metrics.
+// - AlignedCheckpointsMassiveRandomTest: skipped as a randomized stress test;
+//   deterministic handler and input-gate sequences cover the same paths.
 // - testTriggerCheckpointsWithEndOfPartition,
 //   testDeduplicateChannelsWithBothBarrierAndEndOfPartition and
 //   testTriggerCheckpointsAfterReceivedEndOfPartition: skipped because FLIP-147
 //   checkpoints-after-tasks-finished is deferred.
-// The CheckpointedInputGate/input-gate cases are deferred in README and
-// docs/flink-port.md. The tests below are handler-level, not buffer sequences.
+// The tests below are handler-level, not buffer sequences. Buffer sequences are
+// in checkpointed_input_gate.rs. SubtaskCheckpointCoordinator and
+// AsyncCheckpointRunnable remain in the later subtask-checkpointing slice.
 
 #[test]
 fn a_multi_checkpoint_barrier_sequence_triggers_in_order() {
@@ -428,7 +453,7 @@ fn a_cancellation_future_carries_the_typed_failure() {
         .unwrap();
     let future = handler.get_all_barriers_received_future(1);
     handler
-        .process_cancellation_barrier(CancelCheckpointMarker::new(1))
+        .process_cancellation_barrier(CancelCheckpointMarker::new(1), InputChannelInfo::new(0, 0))
         .unwrap();
     match future
         .get_timeout(Duration::from_secs(1))
@@ -447,7 +472,7 @@ fn cancellation_edge_cases_match_flink() {
     let (mut handler, _input, task) = fixture(2);
     // Nothing pending: a newer id still aborts (Flink's condition).
     handler
-        .process_cancellation_barrier(CancelCheckpointMarker::new(1))
+        .process_cancellation_barrier(CancelCheckpointMarker::new(1), InputChannelInfo::new(0, 0))
         .unwrap();
     assert_eq!(
         *task.aborted.lock().unwrap(),
@@ -466,12 +491,12 @@ fn cancellation_edge_cases_match_flink() {
         )
         .unwrap();
     handler
-        .process_cancellation_barrier(CancelCheckpointMarker::new(1))
+        .process_cancellation_barrier(CancelCheckpointMarker::new(1), InputChannelInfo::new(0, 0))
         .unwrap();
     assert!(task.aborted.lock().unwrap().is_empty());
     // The same id with aligned channels is aborted.
     handler
-        .process_cancellation_barrier(CancelCheckpointMarker::new(2))
+        .process_cancellation_barrier(CancelCheckpointMarker::new(2), InputChannelInfo::new(0, 0))
         .unwrap();
     assert_eq!(
         *task.aborted.lock().unwrap(),
@@ -586,7 +611,7 @@ fn a_resume_error_retains_the_blocked_channels() {
     // A retry through abort unblocks both once the error is cleared.
     input.fail_resume.lock().unwrap().clear();
     handler
-        .process_cancellation_barrier(CancelCheckpointMarker::new(1))
+        .process_cancellation_barrier(CancelCheckpointMarker::new(1), InputChannelInfo::new(0, 0))
         .unwrap();
     assert!(input.blocked.lock().unwrap().is_empty());
     assert_eq!(task.triggered.lock().unwrap().len(), 1);
@@ -607,7 +632,7 @@ fn a_cancellation_for_a_completed_checkpoint_is_ignored() {
         .unwrap();
     assert!(!handler.is_checkpoint_pending());
     handler
-        .process_cancellation_barrier(CancelCheckpointMarker::new(1))
+        .process_cancellation_barrier(CancelCheckpointMarker::new(1), InputChannelInfo::new(0, 0))
         .unwrap();
     assert!(
         task.aborted.lock().unwrap().is_empty(),

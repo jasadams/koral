@@ -35,6 +35,8 @@ use crate::concurrent::CompletableFuture;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::Mutex;
 
 /// Flink `InputChannelInfo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -323,6 +325,10 @@ pub struct SingleCheckpointBarrierHandler {
     last_cancelled_or_completed_checkpoint_id: i64,
     all_barriers_received: CompletableFuture<()>,
     state: Box<dyn BarrierHandlerState>,
+    #[cfg(any(test, feature = "test-utils"))]
+    last_cancellation_channel: Mutex<Option<InputChannelInfo>>,
+    #[cfg(any(test, feature = "test-utils"))]
+    last_end_of_partition_channel: Mutex<Option<InputChannelInfo>>,
 }
 
 impl SingleCheckpointBarrierHandler {
@@ -344,6 +350,10 @@ impl SingleCheckpointBarrierHandler {
             target_channel_count: 0,
             last_cancelled_or_completed_checkpoint_id: -1,
             all_barriers_received: CompletableFuture::new(),
+            #[cfg(any(test, feature = "test-utils"))]
+            last_cancellation_channel: Mutex::new(None),
+            #[cfg(any(test, feature = "test-utils"))]
+            last_end_of_partition_channel: Mutex::new(None),
         }
     }
 
@@ -427,7 +437,15 @@ impl SingleCheckpointBarrierHandler {
     pub fn process_cancellation_barrier(
         &mut self,
         cancel_barrier: CancelCheckpointMarker,
+        _channel: InputChannelInfo,
     ) -> Result<(), CheckpointException> {
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            *self
+                .last_cancellation_channel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(_channel);
+        }
         let cancelled_id = cancel_barrier.checkpoint_id();
         if cancelled_id > self.current_checkpoint_id
             || (cancelled_id == self.current_checkpoint_id && !self.aligned_channels.is_empty())
@@ -446,6 +464,13 @@ impl SingleCheckpointBarrierHandler {
         &mut self,
         _channel: InputChannelInfo,
     ) -> Result<(), CheckpointException> {
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            *self
+                .last_end_of_partition_channel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(_channel);
+        }
         self.num_open_channels = self.num_open_channels.saturating_sub(1);
         if self.is_checkpoint_pending() {
             // FLIP-147 checkpoints-after-tasks-finished is deferred; Flink aborts
@@ -484,6 +509,22 @@ impl SingleCheckpointBarrierHandler {
         self.all_barriers_received
             .complete_checkpoint_failure(exception);
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn last_cancellation_channel(&self) -> Option<InputChannelInfo> {
+        *self
+            .last_cancellation_channel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn last_end_of_partition_channel(&self) -> Option<InputChannelInfo> {
+        *self
+            .last_end_of_partition_channel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn get_latest_checkpoint_id(&self) -> i64 {
@@ -552,5 +593,130 @@ impl fmt::Display for SingleCheckpointBarrierHandler {
             self.aligned_channels.len(),
             self.target_channel_count
         )
+    }
+}
+
+/// A task-input event delivered by an [`InputGate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    Barrier(CheckpointBarrier),
+    Cancellation(CancelCheckpointMarker),
+    EndOfPartition,
+}
+
+/// Flink `BufferOrEvent` for the aligned path: a buffer or a task event from one
+/// channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferOrEvent {
+    channel: InputChannelInfo,
+    event: Option<InputEvent>,
+    buffer: Option<Vec<u8>>,
+}
+
+impl BufferOrEvent {
+    pub fn buffer(channel: InputChannelInfo, bytes: Vec<u8>) -> Self {
+        Self {
+            channel,
+            event: None,
+            buffer: Some(bytes),
+        }
+    }
+
+    pub fn event(channel: InputChannelInfo, event: InputEvent) -> Self {
+        Self {
+            channel,
+            event: Some(event),
+            buffer: None,
+        }
+    }
+
+    pub const fn channel(&self) -> InputChannelInfo {
+        self.channel
+    }
+
+    pub const fn input_event(&self) -> Option<InputEvent> {
+        self.event
+    }
+
+    pub fn buffer_bytes(&self) -> Option<&[u8]> {
+        self.buffer.as_deref()
+    }
+
+    pub const fn is_buffer(&self) -> bool {
+        self.buffer.is_some()
+    }
+}
+
+/// Flink `InputGate`, restricted to the aligned polling path.
+pub trait InputGate: CheckpointableInput {
+    fn poll_next(&self) -> Option<BufferOrEvent>;
+}
+
+/// Flink `CheckpointedInputGate` for the aligned path.
+///
+/// It pulls `BufferOrEvent`s from the gate and routes barriers, cancellation
+/// markers and end-of-partition events through the aligned barrier handler.
+/// Buffer/event announcements and the alternating/unaligned path are deferred.
+pub struct CheckpointedInputGate {
+    input: Arc<dyn InputGate>,
+    handler: SingleCheckpointBarrierHandler,
+    finished: bool,
+}
+
+impl CheckpointedInputGate {
+    pub fn new(input: Arc<dyn InputGate>, handler: SingleCheckpointBarrierHandler) -> Self {
+        Self {
+            input,
+            handler,
+            finished: false,
+        }
+    }
+
+    /// Flink `isFinished`: true once an empty poll observed the finished gate.
+    pub const fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Flink `close`: closes the barrier handler.
+    pub fn close(&mut self) {
+        self.handler.close();
+    }
+
+    pub fn poll_next(&mut self) -> Result<Option<BufferOrEvent>, CheckpointException> {
+        if self.finished {
+            return Ok(None);
+        }
+        let Some(buffer_or_event) = self.input.poll_next() else {
+            self.finished = true;
+            return Ok(None);
+        };
+        match buffer_or_event.input_event() {
+            Some(InputEvent::Barrier(barrier)) => {
+                self.handler
+                    .process_barrier(barrier, buffer_or_event.channel(), false)?;
+            }
+            Some(InputEvent::Cancellation(marker)) => {
+                self.handler
+                    .process_cancellation_barrier(marker, buffer_or_event.channel())?;
+            }
+            Some(InputEvent::EndOfPartition) => {
+                self.handler
+                    .process_end_of_partition(buffer_or_event.channel())?;
+            }
+            None => {}
+        }
+        Ok(Some(buffer_or_event))
+    }
+
+    pub fn get_latest_checkpoint_id(&self) -> i64 {
+        self.handler.get_latest_checkpoint_id()
+    }
+
+    pub fn get_all_barriers_received_future(&self, checkpoint_id: i64) -> CompletableFuture<()> {
+        self.handler.get_all_barriers_received_future(checkpoint_id)
+    }
+
+    pub fn barrier_handler(&self) -> &SingleCheckpointBarrierHandler {
+        &self.handler
     }
 }

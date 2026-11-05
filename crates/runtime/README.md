@@ -175,9 +175,21 @@ have started, the disposed arm reports under the checkpoint id.
 `WaitingForFirstBarrier`/`CollectingBarriers` states and `ChannelState`. A
 barrier on every open channel triggers `trigger_checkpoint_on_barrier`. Unaligned
 and alternating checkpoints, alignment announcements and timeouts, priority
-events, metrics/clock, FLIP-147 checkpoints-after-tasks-finished, the base
-`CheckpointBarrierHandler` and the `CheckpointedInputGate`/buffer-level
-integration are deferred with later task-side work. The ticket's
+events, metrics/clock, FLIP-147 checkpoints-after-tasks-finished and the base
+`CheckpointBarrierHandler` are deferred with later task-side work. The
+`CheckpointedInputGate`, `InputGate`, `BufferOrEvent` and `InputEvent` wire the
+handler to buffer/event polling. The gate implements `is_finished` and `close`,
+and polling after the input ends returns `None`; `getAvailableFuture`,
+`resumeGateConsumption`, the EndOfData arm, processed-byte accounting and the
+output/fetched-channel-state arms are deferred to the later
+StreamTask/network, record-processing/FLIP-147, metrics and
+FLIP-147/unaligned work respectively. A cancellation marker reaches
+the handler with its channel, as in Flink; the handler ignores the channel in
+production because Flink only logs it, and records it solely for tests under
+`test-utils`. As in Flink's `MockInputGate`, the gate does not hold back data
+from blocked channels: the network layer owns blocking, and the test gate only
+records the blocked set. `SubtaskCheckpointCoordinator` and
+`AsyncCheckpointRunnable` remain in the subtask-checkpointing slice. The ticket's
 `AlignedCheckpointState` maps to the pinned
 `AbstractAlignedBarrierHandlerState`/`CollectingBarriers`; no such class exists
 at the pin. The two states duplicate the abstract base's barrier handling in
