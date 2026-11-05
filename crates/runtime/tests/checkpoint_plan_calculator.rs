@@ -108,6 +108,14 @@ impl CheckpointTask for TestTask {
     ) -> koral_runtime::concurrent::CompletableFuture<()> {
         koral_runtime::concurrent::CompletableFuture::completed(())
     }
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
+    }
 }
 
 struct PanickingTask;
@@ -148,6 +156,14 @@ impl CheckpointTask for PanickingTask {
         _timestamp: i64,
     ) -> koral_runtime::concurrent::CompletableFuture<()> {
         koral_runtime::concurrent::CompletableFuture::completed(())
+    }
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
     }
 }
 

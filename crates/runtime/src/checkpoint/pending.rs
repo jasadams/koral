@@ -414,7 +414,7 @@ impl PendingCheckpoint {
         let failure = exception.clone();
         self.lock().failure_cause = Some(failure.clone());
         self.on_completion_promise
-            .complete_exceptionally(failure.to_string());
+            .complete_checkpoint_failure(failure);
         let assertion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert!(
                 !(self.props.is_savepoint()

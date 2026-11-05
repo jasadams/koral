@@ -65,6 +65,16 @@ pub trait CheckpointTask: Send + Sync {
     /// Flink's `Execution.triggerCheckpoint`: asks the task to take its
     /// snapshot. The future completes when the request is accepted.
     fn trigger_checkpoint(&self, checkpoint_id: i64, timestamp: i64) -> CompletableFuture<()>;
+
+    /// Flink's `Execution.notifyCheckpointOnComplete`: tells the task that the
+    /// checkpoint completed. `last_subsumed_checkpoint_id` is -1 when no
+    /// completed checkpoint was subsumed with this completion.
+    fn notify_checkpoint_complete(
+        &self,
+        checkpoint_id: i64,
+        timestamp: i64,
+        last_subsumed_checkpoint_id: i64,
+    );
 }
 
 /// Flink `CheckpointPlan`.

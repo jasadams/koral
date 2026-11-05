@@ -36,7 +36,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
 | `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan: every source triggers, every task waits and commits; runs on the injected main executor |
-| `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, trigger, scheduler, aborts, shutdown) | Starts the id counter, calculates the plan, creates and dispatches pending checkpoints, runs the periodic scheduler and aborts pending/queued checkpoints through the failure manager |
+| `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, trigger, scheduler, aborts, shutdown, acknowledgement/decline, completion) | Starts the id counter, calculates the plan, creates and dispatches pending checkpoints, runs the periodic scheduler, aborts pending/queued checkpoints through the failure manager, and completes acknowledged checkpoints into the store with subsumption and completion notifications |
+| `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
@@ -101,6 +102,39 @@ Further non-ports: `Context.getJobInfo` (job identity is the caller's), typed
 owns the serializer), and
 `tryShutdownExecutorElegantly`/`shutdownExecutorForcefully` (there are no
 executors to shut down here).
+
+## Checkpoint coordination
+
+`checkpoint::messages` carries `AcknowledgeCheckpoint` and `DeclineCheckpoint`
+and the `CheckpointResponder` seam; checkpoint metrics and the serialized-error
+envelope are deferred. The responder's acknowledge method returns the completion
+error to the caller; Flink's responder is `void` because its task handler catches
+and logs the exception.
+
+`CheckpointCoordinator::receive_acknowledge_message` stores each task's list
+state, treats duplicate and unknown attempts as no-ops, completes the checkpoint
+when every task has acknowledged, and reports late acknowledgements for recently
+expired ids. A decline aborts the pending checkpoint with the task's typed
+exception. Completion finalizes the pending checkpoint, adds it to the completed
+store (subsuming the oldest retained checkpoint), records the success in the
+failure manager, completes the request future, removes the pending entry, pumps
+queued requests, aborts older pending checkpoints with `CHECKPOINT_SUBSUMED`,
+updates the last-completion clock and notifies the plan's committing tasks with
+`(checkpoint id, timestamp, last subsumed id)`. A finalize failure aborts the
+pending checkpoint and returns `FINALIZE_CHECKPOINT_FAILURE` from the
+acknowledge call. A store failure completes the request future with that typed
+reason, cleans the failed completed checkpoint and reports it to the failure
+manager. Both messages append the storage failure text because Rust errors have
+no cause chain. A panic in the completion try block fails the request future
+with a message, removes the pending entry, pumps the queue and resumes the
+panic. The remove-and-pump step is the panic-safe finally equivalent: it runs on
+success, error and panic.
+
+Not ported with this slice: shared-state registration on acknowledgement,
+checkpoint metrics, statistics, operator-coordinator completion notifications
+(they need `OperatorCoordinatorHolder`), aborted-message delivery and savepoint
+branches. Unknown or late acknowledgements drop the message's in-memory state
+bytes; the in-memory port has no external state handles to discard.
 
 ## Source coordination
 
@@ -212,7 +246,10 @@ message names only the target subtask.
 - Savepoint requests are deferred, though the decider comparator keeps their
   priority rule. Queue-time logging and the deprecated test-only priority-queue
   view are absent.
-- Acknowledge/decline/complete, restore and the operator-coordinator hooks arrive with their own commit slices; the scheduler's first delay is zero because the configuration has no initial-delay option yet. Shutdown matches the pinned Flink: it does not shut down the store, id counter or cleaner. The retained-checkpoint count getter is deferred with the completed store.
+- Restore and the operator-coordinator hooks arrive with their own commit
+  slices; the scheduler's first delay is zero because the configuration has no
+  initial-delay option yet. Shutdown matches the pinned Flink: it does not shut
+  down the store, id counter or cleaner.
 - The after-tasks-finish plan (FLIP-147) is absent; the plan calculator rejects
   any finished task as `allowCheckpointsAfterTasksFinished = false`. The
   constructor stores the `allow_checkpoints_after_tasks_finished` seam, but the

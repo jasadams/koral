@@ -27,6 +27,7 @@ pub mod coordinator;
 pub mod decider;
 pub mod failure_manager;
 pub mod id_counter;
+pub mod messages;
 pub mod operator_state;
 pub mod pending;
 pub mod plan;
@@ -47,6 +48,7 @@ pub use failure_manager::{
     UNLIMITED_TOLERABLE_FAILURE_NUMBER,
 };
 pub use id_counter::{CheckpointIdCounter, StandaloneCheckpointIdCounter};
+pub use messages::{AcknowledgeCheckpoint, CheckpointResponder, DeclineCheckpoint};
 pub use operator_state::{OperatorState, OperatorSubtaskState, TaskStateSnapshot};
 pub use pending::{PendingCheckpoint, TaskAcknowledgeResult};
 pub use plan::{

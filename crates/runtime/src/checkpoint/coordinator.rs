@@ -27,11 +27,14 @@
 //! [`Timer`], generation-fenced so a cancelled trigger is a no-op.
 
 use crate::checkpoint::cleaner::CheckpointsCleaner;
+use crate::checkpoint::completed::CompletedCheckpoint;
 use crate::checkpoint::decider::{CheckpointRequestDecider, CheckpointTriggerRequest};
 use crate::checkpoint::failure_manager::CheckpointFailureManager;
 use crate::checkpoint::id_counter::CheckpointIdCounter;
-use crate::checkpoint::pending::PendingCheckpoint;
+use crate::checkpoint::messages::{AcknowledgeCheckpoint, CheckpointResponder, DeclineCheckpoint};
+use crate::checkpoint::pending::{PendingCheckpoint, TaskAcknowledgeResult};
 use crate::checkpoint::plan::CheckpointPlanCalculator;
+use crate::checkpoint::store::CompletedCheckpointStore;
 use crate::checkpoint::value::{
     CheckpointCoordinatorConfiguration, CheckpointException, CheckpointFailureReason,
     CheckpointProperties, DISABLED_CHECKPOINT_INTERVAL,
@@ -43,10 +46,16 @@ use crate::state::{CheckpointStorage, CheckpointStorageAccess};
 use koral_connector_api::SourceError;
 use koral_connector_api::util::clock::Clock;
 use parking_lot::ReentrantMutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
+
+/// Flink's `CheckpointStoreUtil.INVALID_CHECKPOINT_ID`.
+const INVALID_CHECKPOINT_ID: i64 = -1;
+
+/// Flink's `NUM_GHOST_CHECKPOINT_IDS`.
+const NUM_GHOST_CHECKPOINT_IDS: usize = 16;
 
 struct CoordinatorInner {
     job: JobId,
@@ -57,6 +66,7 @@ struct CoordinatorInner {
     failure_manager: Arc<CheckpointFailureManager>,
     request_decider: Mutex<CheckpointRequestDecider>,
     storage_access: Arc<dyn CheckpointStorageAccess>,
+    completed_checkpoint_store: Arc<dyn CompletedCheckpointStore>,
     checkpoint_id_counter: Arc<dyn CheckpointIdCounter>,
     plan_calculator: Arc<dyn CheckpointPlanCalculator>,
     timer: Arc<dyn Timer>,
@@ -65,6 +75,9 @@ struct CoordinatorInner {
     /// Flink uses a `LinkedHashMap`; ids are monotonic, so id order equals
     /// insertion order here.
     pending_checkpoints: Arc<Mutex<BTreeMap<i64, Arc<PendingCheckpoint>>>>,
+    /// Flink's bounded `recentExpiredCheckpoints`, used to distinguish a late
+    /// acknowledgement for an expired checkpoint from an unknown id.
+    recent_expired_checkpoints: Mutex<VecDeque<i64>>,
     lock: Arc<ReentrantMutex<()>>,
     shutdown: AtomicBool,
     periodic_scheduling: Arc<AtomicBool>,
@@ -173,6 +186,7 @@ impl CheckpointCoordinator {
         job: JobId,
         configuration: CheckpointCoordinatorConfiguration,
         checkpoint_storage: Arc<dyn CheckpointStorage>,
+        completed_checkpoint_store: Arc<dyn CompletedCheckpointStore>,
         checkpoint_id_counter: Arc<dyn CheckpointIdCounter>,
         executor: Arc<dyn Executor>,
         checkpoints_cleaner: CheckpointsCleaner,
@@ -234,12 +248,16 @@ impl CheckpointCoordinator {
             failure_manager,
             request_decider: Mutex::new(request_decider),
             storage_access,
+            completed_checkpoint_store,
             checkpoint_id_counter,
             plan_calculator,
             timer,
             clock,
             scheduler,
             pending_checkpoints,
+            recent_expired_checkpoints: Mutex::new(VecDeque::with_capacity(
+                NUM_GHOST_CHECKPOINT_IDS,
+            )),
             lock,
             shutdown: AtomicBool::new(false),
             periodic_scheduling,
@@ -290,6 +308,115 @@ impl CheckpointCoordinator {
     /// A snapshot of the pending checkpoints, as Flink's test-visible map.
     pub fn get_pending_checkpoints(&self) -> BTreeMap<i64, Arc<PendingCheckpoint>> {
         self.inner.lock_pending().clone()
+    }
+
+    /// Flink's `getNumberOfRetainedSuccessfulCheckpoints`.
+    pub fn get_number_of_retained_successful_checkpoints(&self) -> usize {
+        self.inner
+            .completed_checkpoint_store
+            .get_number_of_retained_checkpoints()
+    }
+
+    /// Flink's `getSuccessfulCheckpoints`.
+    pub fn get_successful_checkpoints(&self) -> Vec<Arc<CompletedCheckpoint>> {
+        self.inner.completed_checkpoint_store.get_all_checkpoints()
+    }
+
+    /// Flink's `getLatestCompletedCheckpoint`.
+    pub fn get_latest_completed_checkpoint(&self) -> Option<Arc<CompletedCheckpoint>> {
+        self.inner
+            .completed_checkpoint_store
+            .get_latest_checkpoint()
+    }
+
+    /// Flink's package-private last-completion timestamp, exposed for tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn get_last_checkpoint_completion_relative_time(&self) -> i64 {
+        self.inner
+            .last_checkpoint_completion_relative_time
+            .load(Ordering::SeqCst)
+    }
+
+    /// Flink `receiveDeclineMessage`: aborts a known pending checkpoint with the
+    /// task's exception; unknown or already-removed ids are ignored.
+    pub fn receive_decline_message(&self, message: DeclineCheckpoint) {
+        let _guard = self.inner.lock.lock();
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        assert!(
+            message.job_id() == self.inner.job,
+            "Received DeclineCheckpoint message for job {} while this coordinator handles job {}",
+            message.job_id(),
+            self.inner.job
+        );
+        let checkpoint = self
+            .inner
+            .lock_pending()
+            .get(&message.checkpoint_id())
+            .cloned();
+        if let Some(checkpoint) = checkpoint {
+            assert!(
+                !checkpoint.is_disposed(),
+                "Received message for discarded but non-removed checkpoint {}",
+                message.checkpoint_id()
+            );
+            self.inner
+                .abort_pending_checkpoint(&checkpoint, message.checkpoint_exception());
+        }
+    }
+
+    /// Flink `receiveAcknowledgeMessage`: records a task's state, completes the
+    /// checkpoint when every task has acknowledged, and reports whether the
+    /// message belonged to a pending (or recently expired) checkpoint.
+    pub fn receive_acknowledge_message(
+        &self,
+        message: AcknowledgeCheckpoint,
+    ) -> Result<bool, CheckpointException> {
+        let _guard = self.inner.lock.lock();
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if message.job_id() != self.inner.job {
+            return Ok(false);
+        }
+
+        let checkpoint_id = message.checkpoint_id();
+        let checkpoint = self.inner.lock_pending().get(&checkpoint_id).cloned();
+        match checkpoint {
+            Some(checkpoint) => {
+                if checkpoint.is_disposed() {
+                    panic!(
+                        "Received message for discarded but non-removed checkpoint {checkpoint_id}"
+                    );
+                }
+                match checkpoint
+                    .acknowledge_task(message.task_execution_id(), message.subtask_state())
+                {
+                    TaskAcknowledgeResult::Success => {
+                        if checkpoint.is_fully_acknowledged() {
+                            self.inner.complete_pending_checkpoint(&checkpoint)?;
+                        }
+                    }
+                    // Unknown and discarded acknowledgements drop their
+                    // subtask state with the message; the in-memory state has
+                    // no external handle to discard.
+                    TaskAcknowledgeResult::Duplicate
+                    | TaskAcknowledgeResult::Unknown
+                    | TaskAcknowledgeResult::Discarded => {}
+                }
+                Ok(true)
+            }
+            None => {
+                let was_pending_checkpoint = self
+                    .inner
+                    .recent_expired_checkpoints
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&checkpoint_id);
+                Ok(was_pending_checkpoint)
+            }
+        }
     }
 
     /// Flink's clean shutdown: stop scheduling, fail queued requests and abort
@@ -431,6 +558,19 @@ impl CheckpointCoordinator {
         }
         self.inner
             .abort_pending_checkpoints_with(|_| true, exception);
+    }
+}
+
+impl CheckpointResponder for CheckpointCoordinator {
+    fn acknowledge_checkpoint(
+        &self,
+        message: AcknowledgeCheckpoint,
+    ) -> Result<bool, CheckpointException> {
+        self.receive_acknowledge_message(message)
+    }
+
+    fn decline_checkpoint(&self, message: DeclineCheckpoint) {
+        self.receive_decline_message(message);
     }
 }
 
@@ -671,8 +811,10 @@ impl CoordinatorInner {
                             .map(|text| (*text).to_owned())
                     })
                     .unwrap_or_else(|| "checkpoint trigger panicked".to_owned());
-                // The abort above already reported the failure with the
-                // checkpoint id; do not count the same failure again under -1.
+                // A completed abort reports the failure under the checkpoint
+                // id. If the abort itself panicked, nothing was reported (its
+                // reason is uncounted either way), so do not count this failure
+                // again under -1.
                 self.on_trigger_failure_with_report(
                     request,
                     CheckpointException::new_with_message(
@@ -701,6 +843,197 @@ impl CoordinatorInner {
         if let Some(chosen) = decision.finish() {
             self.start_triggering_checkpoint(chosen);
         }
+    }
+
+    /// Flink `completePendingCheckpoint`, called with the operation lock held.
+    ///
+    /// The removal and queued-request pump are Flink's `finally`: they run on
+    /// success, failure and panic. The completion cleanup runs afterwards, as in
+    /// Flink's code after the try/finally block.
+    fn complete_pending_checkpoint(
+        self: &Arc<Self>,
+        pending: &Arc<PendingCheckpoint>,
+    ) -> Result<(), CheckpointException> {
+        let checkpoint_id = pending.checkpoint_id();
+        let properties = pending.properties();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.try_complete_pending_checkpoint(pending, properties)
+        }));
+        self.lock_pending().remove(&checkpoint_id);
+        self.schedule_trigger_request();
+        let (completed, last_subsumed) = match outcome {
+            Ok(Ok(values)) => values,
+            Ok(Err(exception)) => return Err(exception),
+            Err(payload) => {
+                // Flink completes the promise exceptionally before rethrowing a
+                // completion failure. A panic is not a Java `Exception`, but the
+                // future must not stay incomplete.
+                let message = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| {
+                        payload
+                            .downcast_ref::<&str>()
+                            .map(|text| (*text).to_owned())
+                    })
+                    .unwrap_or_else(|| "checkpoint completion panicked".to_owned());
+                pending.completion_future().complete_exceptionally(format!(
+                    "Could not complete the pending checkpoint {checkpoint_id}. {message}"
+                ));
+                std::panic::resume_unwind(payload);
+            }
+        };
+        self.cleanup_after_completed_checkpoint(
+            pending,
+            checkpoint_id,
+            &completed,
+            last_subsumed,
+            properties,
+        );
+        Ok(())
+    }
+
+    fn try_complete_pending_checkpoint(
+        self: &Arc<Self>,
+        pending: &Arc<PendingCheckpoint>,
+        properties: CheckpointProperties,
+    ) -> Result<(Arc<CompletedCheckpoint>, Option<Arc<CompletedCheckpoint>>), CheckpointException>
+    {
+        let checkpoint_id = pending.checkpoint_id();
+        let completed = match pending.finalize_checkpoint(
+            &self.checkpoints_cleaner,
+            self.post_cleanup(),
+            Arc::clone(&self.executor),
+        ) {
+            Ok(completed) => completed,
+            Err(error) => {
+                let failure_reason = CheckpointFailureReason::FinalizeCheckpointFailure;
+                let exception = CheckpointException::new_with_message(
+                    format!("Could not finalize the pending checkpoint {checkpoint_id}. {error}"),
+                    failure_reason,
+                );
+                if !pending.is_disposed() {
+                    self.abort_pending_checkpoint(
+                        pending,
+                        &CheckpointException::new(failure_reason),
+                    );
+                }
+                pending
+                    .completion_future()
+                    .complete_checkpoint_failure(exception.clone());
+                return Err(exception);
+            }
+        };
+        assert!(pending.is_disposed());
+
+        let last_subsumed = if !properties.is_savepoint() {
+            match self
+                .completed_checkpoint_store
+                .add_checkpoint_and_subsume_oldest_one(
+                    Arc::clone(&completed),
+                    &self.checkpoints_cleaner,
+                    self.post_cleanup(),
+                ) {
+                Ok(subsumed) => subsumed,
+                Err(error) => {
+                    let exception = CheckpointException::new_with_message(
+                        format!(
+                            "Could not complete the pending checkpoint {checkpoint_id}. {error}"
+                        ),
+                        CheckpointFailureReason::FinalizeCheckpointFailure,
+                    );
+                    pending
+                        .completion_future()
+                        .complete_checkpoint_failure(exception.clone());
+                    self.checkpoints_cleaner
+                        .clean_checkpoint_on_failed_storing(&completed, Arc::clone(&self.executor));
+                    self.failure_manager.handle_job_level_checkpoint_exception(
+                        properties,
+                        exception.clone(),
+                        checkpoint_id,
+                    );
+                    return Err(exception);
+                }
+            }
+        } else {
+            None
+        };
+
+        self.failure_manager
+            .handle_checkpoint_success(checkpoint_id);
+        pending.completion_future().complete(Arc::clone(&completed));
+        Ok((completed, last_subsumed))
+    }
+
+    fn cleanup_after_completed_checkpoint(
+        self: &Arc<Self>,
+        pending: &Arc<PendingCheckpoint>,
+        checkpoint_id: i64,
+        completed: &Arc<CompletedCheckpoint>,
+        last_subsumed: Option<Arc<CompletedCheckpoint>>,
+        properties: CheckpointProperties,
+    ) {
+        self.last_checkpoint_completion_relative_time
+            .store(self.clock.relative_time_millis(), Ordering::SeqCst);
+
+        if !properties.is_savepoint() || properties.is_synchronous() {
+            let last_subsumed_checkpoint_id = match last_subsumed {
+                Some(checkpoint) if checkpoint.should_be_discarded_on_subsume() => {
+                    checkpoint.checkpoint_id()
+                }
+                _ => INVALID_CHECKPOINT_ID,
+            };
+            self.abort_pending_checkpoints_with(
+                |checkpoint| {
+                    checkpoint.checkpoint_id() < checkpoint_id && checkpoint.can_be_subsumed()
+                },
+                &CheckpointException::new(CheckpointFailureReason::CheckpointSubsumed),
+            );
+            self.send_acknowledge_messages(
+                pending.checkpoint_plan().tasks_to_commit(),
+                checkpoint_id,
+                completed.timestamp(),
+                last_subsumed_checkpoint_id,
+            );
+        }
+    }
+
+    /// Flink `sendAcknowledgeMessages` for tasks. Operator-coordinator
+    /// completion notifications arrive with the coordinator-holder slice.
+    fn send_acknowledge_messages(
+        &self,
+        tasks_to_commit: Vec<Arc<dyn crate::checkpoint::plan::CheckpointTask>>,
+        checkpoint_id: i64,
+        timestamp: i64,
+        last_subsumed_checkpoint_id: i64,
+    ) {
+        for task in tasks_to_commit {
+            task.notify_checkpoint_complete(checkpoint_id, timestamp, last_subsumed_checkpoint_id);
+        }
+    }
+
+    /// Flink `scheduleTriggerRequest`: pump the queued requests on the injected
+    /// executor unless the coordinator has shut down. Flink uses `timer.execute`;
+    /// the port reuses the coordinator executor and records that choice.
+    fn schedule_trigger_request(self: &Arc<Self>) {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let coordinator = Arc::downgrade(self);
+        self.executor.execute(Box::new(move || {
+            if let Some(coordinator) = coordinator.upgrade() {
+                coordinator.execute_queued_request();
+            }
+        }));
+    }
+
+    fn post_cleanup(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let coordinator = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(coordinator) = coordinator.upgrade() {
+                coordinator.schedule_trigger_request();
+            }
+        })
     }
 
     fn on_trigger_failure(
@@ -770,15 +1103,7 @@ impl CoordinatorInner {
             return;
         }
         let properties = checkpoint.properties();
-        let coordinator = Arc::downgrade(self);
-        let post_cleanup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(coordinator) = coordinator.upgrade() {
-                let cleanup = Arc::clone(&coordinator);
-                coordinator.executor.execute(Box::new(move || {
-                    cleanup.execute_queued_request();
-                }));
-            }
-        });
+        let post_cleanup = self.post_cleanup();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             checkpoint.abort_with_exception(
                 exception,
@@ -793,6 +1118,16 @@ impl CoordinatorInner {
             );
         }));
         self.lock_pending().remove(&checkpoint.checkpoint_id());
+        if exception.checkpoint_failure_reason() == CheckpointFailureReason::CheckpointExpired {
+            let mut recent = self
+                .recent_expired_checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if recent.len() >= NUM_GHOST_CHECKPOINT_IDS {
+                recent.pop_front();
+            }
+            recent.push_back(checkpoint.checkpoint_id());
+        }
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }

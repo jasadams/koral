@@ -18,20 +18,25 @@
 // The scheduling and trigger cases arrive with those slices; these tests cover
 // construction, the pending registry, aborts and shutdown.
 
+use koral_runtime::checkpoint::value::CheckpointType;
 use koral_runtime::checkpoint::{
-    CheckpointCoordinator, CheckpointCoordinatorConfiguration, CheckpointException,
-    CheckpointFailureManager, CheckpointFailureReason, CheckpointIdCounter, CheckpointJobVertex,
-    CheckpointPlan, CheckpointPlanCalculator, CheckpointProperties, CheckpointRetentionPolicy,
-    CheckpointTask, CheckpointTriggerRequest, CheckpointsCleaner, CompletedCheckpoint,
-    FailJobCallback, PendingCheckpoint, StandaloneCheckpointIdCounter,
+    AcknowledgeCheckpoint, CheckpointCoordinator, CheckpointCoordinatorConfiguration,
+    CheckpointException, CheckpointFailureManager, CheckpointFailureReason, CheckpointIdCounter,
+    CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointProperties,
+    CheckpointRetentionPolicy, CheckpointTask, CheckpointTriggerRequest, CheckpointsCleaner,
+    CompletedCheckpoint, CompletedCheckpointStore, DeclineCheckpoint, FailJobCallback,
+    OperatorSubtaskState, PendingCheckpoint, StandaloneCheckpointIdCounter,
+    StandaloneCompletedCheckpointStore, TaskStateSnapshot,
 };
-use koral_runtime::concurrent::CompletableFuture;
+use koral_runtime::concurrent::{CompletableFuture, FutureError};
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
-use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
+use koral_runtime::jobgraph::{ExecutionState, JobStatus, JobVertexId, OperatorId};
 use koral_runtime::processing_time::ProcessingTimeService;
 use koral_runtime::state::JobManagerCheckpointStorage;
 use koral_runtime::state::{
-    ByteStreamStateHandle, CompletedCheckpointStorageLocation, StreamStateHandle,
+    ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
+    CheckpointStorage, CheckpointStorageAccess, CheckpointStorageLocation, CheckpointStreamFactory,
+    CheckpointedStateScope, CompletedCheckpointStorageLocation, StreamStateHandle,
 };
 use koral_runtime::test_utils::{TestExecutor, TestProcessingTimeService, TestTimer};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -104,6 +109,14 @@ impl CheckpointTask for TestTask {
             .unwrap()
             .push((checkpoint_id, timestamp));
         koral_runtime::concurrent::CompletableFuture::completed(())
+    }
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
     }
 }
 
@@ -292,6 +305,7 @@ fn coordinator_with_failure(
             JOB_ID,
             configuration,
             Arc::new(JobManagerCheckpointStorage::new()),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
             Arc::clone(&counter) as Arc<dyn koral_runtime::checkpoint::CheckpointIdCounter>,
             Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
             cleaner.clone(),
@@ -937,6 +951,14 @@ impl CheckpointTask for StateTask {
     fn trigger_checkpoint(&self, _checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
         CompletableFuture::completed(())
     }
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
+    }
 }
 
 struct StateVertex {
@@ -1009,6 +1031,14 @@ impl CheckpointTask for PanicTask {
     fn trigger_checkpoint(&self, _checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
         panic!("trigger panic")
     }
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
+    }
 }
 
 struct PanicPlan {
@@ -1064,6 +1094,25 @@ fn trigger_fixture_with_executor(
     Arc<TestTimer>,
     Arc<StandardCounter>,
 ) {
+    trigger_fixture_with_cleaner(
+        plan_calculator,
+        callback,
+        CheckpointsCleaner::new(),
+        executor,
+    )
+}
+
+fn trigger_fixture_with_cleaner(
+    plan_calculator: Arc<dyn CheckpointPlanCalculator>,
+    callback: Arc<RecordingCallback>,
+    cleaner: CheckpointsCleaner,
+    executor: Arc<TestExecutor>,
+) -> (
+    Arc<CheckpointCoordinator>,
+    Arc<TestExecutor>,
+    Arc<TestTimer>,
+    Arc<StandardCounter>,
+) {
     let configuration = CheckpointCoordinatorConfiguration::builder()
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
@@ -1082,9 +1131,10 @@ fn trigger_fixture_with_executor(
             JOB_ID,
             configuration,
             Arc::new(JobManagerCheckpointStorage::new()),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
             Arc::clone(&counter) as Arc<dyn CheckpointIdCounter>,
             Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
-            CheckpointsCleaner::new(),
+            cleaner,
             failure_manager,
             plan_calculator,
             clock,
@@ -1212,6 +1262,42 @@ fn a_task_trigger_panic_fails_the_request_and_clears_the_pending_checkpoint() {
     // The panic path reset is_triggering, so a retry is accepted.
     let retry = coordinator.trigger_checkpoint(false);
     executor.run_all();
+    assert!(retry.get().is_err());
+}
+
+#[test]
+fn a_panic_while_aborting_the_trigger_still_resets_the_triggering_flag() {
+    let cleaner = CheckpointsCleaner::new();
+    let (coordinator, executor, _timer, _counter) = trigger_fixture_with_cleaner(
+        Arc::new(PanicPlanCalculator {
+            task: Arc::new(PanicTask),
+        }),
+        recording_callback(),
+        cleaner.clone(),
+        Arc::new(TestExecutor::new()),
+    );
+    // The task trigger panics first; closing the cleaner makes the abort's
+    // dispose panic too, so only the abort-panic arm can reset the flag.
+    let _ = cleaner.close_async();
+    let future = coordinator.trigger_checkpoint(false);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.run_all();
+    }));
+    assert!(panic.is_err(), "the abort panic is resumed");
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+    assert!(
+        future.get().is_err(),
+        "the request future is completed before the panic resumes"
+    );
+    // The reset and queue pump are the finally-equivalent: a retry is accepted
+    // and reaches the same abort panic instead of being queued behind a stuck
+    // is_triggering flag.
+    let retry = coordinator.trigger_checkpoint(false);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.run_all();
+    }));
+    assert!(panic.is_err(), "the retry is accepted and aborts again");
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
     assert!(retry.get().is_err());
 }
 
@@ -1351,6 +1437,7 @@ fn gate_fixture_with_pause(
             JOB_ID,
             configuration,
             Arc::new(JobManagerCheckpointStorage::new()),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
             Arc::new(StandaloneCheckpointIdCounter::new()),
             Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
             CheckpointsCleaner::new(),
@@ -1380,16 +1467,23 @@ fn a_fire_racing_stop_cannot_rearm_the_scheduler() {
         .recv_timeout(Duration::from_secs(2))
         .expect("the fire reaches the re-arm");
 
+    let (stop_started_tx, stop_started_rx) = std::sync::mpsc::channel();
     let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel();
     let coordinator_for_stop = Arc::clone(&coordinator);
     let stop = std::thread::spawn(move || {
+        stop_started_tx.send(()).expect("the test waits");
         coordinator_for_stop.stop_checkpoint_scheduler();
         stop_done_tx.send(()).expect("the test waits");
     });
-    // The op lock is held across the re-arm, so stop cannot complete yet.
+    stop_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the stop thread started");
+    // The op lock is held across the re-arm, so stop cannot complete. The
+    // started handshake removes the thread-start race; the generous bound keeps
+    // a descheduled worker from turning the negative wait into a false pass.
     assert!(
         stop_done_rx
-            .recv_timeout(Duration::from_millis(20))
+            .recv_timeout(Duration::from_millis(500))
             .is_err()
     );
     timer.release();
@@ -1449,6 +1543,14 @@ impl CheckpointTask for FailingTriggerTask {
         let future = CompletableFuture::new();
         future.complete_exceptionally("rejected");
         future
+    }
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
     }
 }
 
@@ -1533,6 +1635,7 @@ fn a_counter_failure_maps_to_the_io_exception_reason() {
             JOB_ID,
             configuration,
             Arc::new(JobManagerCheckpointStorage::new()),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
             Arc::new(FailingCounter),
             Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
             CheckpointsCleaner::new(),
@@ -1594,6 +1697,7 @@ fn a_manual_trigger_works_with_the_interval_disabled() {
                 JOB_ID,
                 configuration,
                 Arc::new(JobManagerCheckpointStorage::new()),
+                Arc::new(StandaloneCompletedCheckpointStore::new(10)),
                 Arc::new(StandaloneCheckpointIdCounter::new()),
                 Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
                 CheckpointsCleaner::new(),
@@ -1751,6 +1855,7 @@ fn order_fixture_with_failure(
                 sink: Arc::clone(&sink),
                 fail_location,
             }),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
             Arc::new(OrderCounter {
                 sink: Arc::clone(&sink),
             }),
@@ -1813,6 +1918,7 @@ fn the_next_interval_is_scheduled_from_the_advanced_clock() {
                 .set_max_concurrent_checkpoints(1)
                 .build(),
             Arc::new(JobManagerCheckpointStorage::new()),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
             Arc::new(StandaloneCheckpointIdCounter::new()),
             Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
             CheckpointsCleaner::new(),
@@ -1863,16 +1969,24 @@ fn a_minimum_pause_reschedule_racing_stop_cannot_rearm() {
         .recv_timeout(Duration::from_secs(2))
         .expect("the reschedule reaches the timer");
 
+    let (stop_started_tx, stop_started_rx) = std::sync::mpsc::channel();
     let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel();
     let coordinator_for_stop = Arc::clone(&coordinator);
     let stop = std::thread::spawn(move || {
+        stop_started_tx.send(()).expect("the test waits");
         coordinator_for_stop.stop_checkpoint_scheduler();
         stop_done_tx.send(()).expect("the test waits");
     });
+    stop_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the stop thread started");
     // finish() holds the op lock, so stop cannot complete during the re-arm.
+    // The started handshake removes the thread-start race; the generous bound
+    // keeps a descheduled worker from turning the negative wait into a false
+    // pass.
     assert!(
         stop_done_rx
-            .recv_timeout(Duration::from_millis(20))
+            .recv_timeout(Duration::from_millis(500))
             .is_err()
     );
     timer.release();
@@ -1907,6 +2021,7 @@ fn a_successful_dispatch_pumps_a_request_queued_behind_it() {
             JOB_ID,
             configuration,
             Arc::new(JobManagerCheckpointStorage::new()),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
             Arc::new(StandaloneCheckpointIdCounter::new()),
             Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
             CheckpointsCleaner::new(),
@@ -1967,4 +2082,1300 @@ fn a_minimum_pause_reschedule_does_not_arm_when_the_scheduler_is_stopped() {
         "a stopped scheduler must not re-arm from the decider callback"
     );
     assert!(!coordinator.is_current_periodic_trigger_available());
+}
+
+// --- acknowledgement, decline and completion -----------------------------
+
+struct AckVertex {
+    operator_id: OperatorId,
+}
+
+impl CheckpointJobVertex for AckVertex {
+    fn job_vertex_id(&self) -> JobVertexId {
+        JobVertexId::new_random()
+    }
+
+    fn name(&self) -> &str {
+        "ack"
+    }
+
+    fn operator_ids(&self) -> Vec<OperatorId> {
+        vec![self.operator_id]
+    }
+
+    fn is_input_vertex(&self) -> bool {
+        true
+    }
+
+    fn task_vertices(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        Vec::new()
+    }
+}
+
+struct AckTask {
+    attempt: ExecutionAttemptId,
+    operator_id: OperatorId,
+    completed: Arc<Mutex<Vec<(i64, i64, i64)>>>,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl AckTask {
+    fn attempt(&self) -> ExecutionAttemptId {
+        self.attempt
+    }
+
+    fn operator_id(&self) -> OperatorId {
+        self.operator_id
+    }
+}
+
+impl CheckpointTask for AckTask {
+    fn attempt_id(&self) -> ExecutionAttemptId {
+        self.attempt
+    }
+
+    fn job_vertex(&self) -> Arc<dyn CheckpointJobVertex> {
+        Arc::new(AckVertex {
+            operator_id: self.operator_id,
+        })
+    }
+
+    fn parallel_subtask_index(&self) -> usize {
+        0
+    }
+
+    fn total_number_of_parallel_subtasks(&self) -> usize {
+        1
+    }
+
+    fn max_parallelism(&self) -> i32 {
+        128
+    }
+
+    fn state(&self) -> ExecutionState {
+        ExecutionState::Running
+    }
+
+    fn trigger_checkpoint(&self, _checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
+        CompletableFuture::completed(())
+    }
+
+    fn notify_checkpoint_complete(
+        &self,
+        checkpoint_id: i64,
+        timestamp: i64,
+        last_subsumed_checkpoint_id: i64,
+    ) {
+        self.completed.lock().unwrap().push((
+            checkpoint_id,
+            timestamp,
+            last_subsumed_checkpoint_id,
+        ));
+        self.events.lock().unwrap().push("notify");
+    }
+}
+
+struct DynamicPlan {
+    tasks: Vec<Arc<dyn CheckpointTask>>,
+}
+
+impl CheckpointPlan for DynamicPlan {
+    fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.tasks.clone()
+    }
+
+    fn tasks_to_trigger(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.tasks.clone()
+    }
+
+    fn tasks_to_commit(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.tasks.clone()
+    }
+}
+
+struct DynamicPlanCalculator {
+    plan: Arc<DynamicPlan>,
+}
+
+impl CheckpointPlanCalculator for DynamicPlanCalculator {
+    fn calculate_checkpoint_plan(&self) -> CompletableFuture<Arc<dyn CheckpointPlan>> {
+        CompletableFuture::completed(Arc::clone(&self.plan) as Arc<dyn CheckpointPlan>)
+    }
+}
+
+struct CompletionFixture {
+    coordinator: Arc<CheckpointCoordinator>,
+    executor: Arc<TestExecutor>,
+    timer: Arc<TestTimer>,
+    cleaner: CheckpointsCleaner,
+    tasks: Vec<Arc<AckTask>>,
+    completed: Arc<Mutex<Vec<(i64, i64, i64)>>>,
+    service: TestProcessingTimeService,
+    callback: Arc<RecordingCallback>,
+}
+
+impl CompletionFixture {
+    fn only_pending_id(&self) -> i64 {
+        *self
+            .coordinator
+            .get_pending_checkpoints()
+            .keys()
+            .next()
+            .expect("one pending checkpoint")
+    }
+
+    fn acknowledge(
+        &self,
+        checkpoint_id: i64,
+        task: &AckTask,
+        state_byte: u8,
+    ) -> Result<bool, CheckpointException> {
+        let snapshot = TaskStateSnapshot::new().with_state(
+            task.operator_id(),
+            OperatorSubtaskState::new(vec![state_byte]),
+        );
+        self.coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new_with_subtask_state(
+                JOB_ID,
+                checkpoint_id,
+                task.attempt(),
+                snapshot,
+            ))
+    }
+}
+
+fn completion_fixture(task_count: usize, max_concurrent: i32) -> CompletionFixture {
+    completion_fixture_full(
+        Arc::new(StandaloneCompletedCheckpointStore::new(10)),
+        Arc::new(JobManagerCheckpointStorage::new()),
+        task_count,
+        max_concurrent,
+        0,
+        Arc::new(Mutex::new(Vec::new())),
+    )
+}
+
+fn completion_fixture_with_store(
+    store: Arc<dyn CompletedCheckpointStore>,
+    task_count: usize,
+    max_concurrent: i32,
+    tolerable_failures: i32,
+) -> CompletionFixture {
+    completion_fixture_full(
+        store,
+        Arc::new(JobManagerCheckpointStorage::new()),
+        task_count,
+        max_concurrent,
+        tolerable_failures,
+        Arc::new(Mutex::new(Vec::new())),
+    )
+}
+
+fn completion_fixture_with_storage(
+    store: Arc<dyn CompletedCheckpointStore>,
+    storage: Arc<dyn CheckpointStorage>,
+    task_count: usize,
+    tolerable_failures: i32,
+) -> CompletionFixture {
+    completion_fixture_full(
+        store,
+        storage,
+        task_count,
+        1,
+        tolerable_failures,
+        Arc::new(Mutex::new(Vec::new())),
+    )
+}
+
+fn completion_fixture_full(
+    store: Arc<dyn CompletedCheckpointStore>,
+    storage: Arc<dyn CheckpointStorage>,
+    task_count: usize,
+    max_concurrent: i32,
+    tolerable_failures: i32,
+    events: Arc<Mutex<Vec<&'static str>>>,
+) -> CompletionFixture {
+    let callback = recording_callback();
+    let completed = Arc::new(Mutex::new(Vec::new()));
+    let mut tasks = Vec::with_capacity(task_count);
+    for index in 0..task_count {
+        tasks.push(Arc::new(AckTask {
+            attempt: ExecutionAttemptId::new(index, 0),
+            operator_id: OperatorId::new(100 + index as u128),
+            completed: Arc::clone(&completed),
+            events: Arc::clone(&events),
+        }));
+    }
+    let plan = Arc::new(DynamicPlan {
+        tasks: tasks
+            .iter()
+            .map(|task| Arc::clone(task) as Arc<dyn CheckpointTask>)
+            .collect(),
+    });
+    let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_checkpoint_interval(10)
+        .set_checkpoint_timeout(10)
+        .set_max_concurrent_checkpoints(max_concurrent)
+        .set_tolerable_checkpoint_failure_number(tolerable_failures)
+        .build();
+    let executor = Arc::new(TestExecutor::new());
+    let timer = Arc::new(TestTimer::new());
+    let cleaner = CheckpointsCleaner::new();
+    let service = TestProcessingTimeService::with_current_time(0);
+    let coordinator = Arc::new(
+        CheckpointCoordinator::new(
+            JOB_ID,
+            configuration,
+            storage,
+            store,
+            Arc::new(StandaloneCheckpointIdCounter::new()),
+            Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
+            cleaner.clone(),
+            Arc::new(CheckpointFailureManager::new(
+                tolerable_failures,
+                Arc::clone(&callback) as Arc<dyn FailJobCallback>,
+            )),
+            Arc::new(DynamicPlanCalculator { plan }),
+            service.get_clock(),
+            Arc::clone(&timer) as Arc<dyn koral_runtime::coordination::Timer>,
+        )
+        .expect("the coordinator is constructed"),
+    );
+    CompletionFixture {
+        coordinator,
+        executor,
+        timer,
+        cleaner,
+        tasks,
+        completed,
+        service,
+        callback,
+    }
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_else(|| "non-string panic".to_owned())
+}
+
+#[test]
+fn an_acknowledged_checkpoint_completes_and_notifies_the_committing_tasks() {
+    let fixture = completion_fixture(1, 1);
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+    let timestamp = fixture
+        .coordinator
+        .get_pending_checkpoint(checkpoint_id)
+        .expect("the checkpoint is pending")
+        .checkpoint_timestamp();
+
+    assert!(
+        fixture
+            .acknowledge(checkpoint_id, &fixture.tasks[0], 3)
+            .expect("the acknowledgement is accepted")
+    );
+
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+    assert_eq!(
+        fixture
+            .coordinator
+            .get_number_of_retained_successful_checkpoints(),
+        1
+    );
+    let mut completed = fixture.coordinator.get_successful_checkpoints();
+    let completed = completed.remove(0);
+    assert_eq!(completed.checkpoint_id(), checkpoint_id);
+    assert_eq!(
+        completed.operator_states()[&fixture.tasks[0].operator_id()].subtask_states()[&0]
+            .list_state(),
+        &[3]
+    );
+    assert_eq!(
+        future
+            .get()
+            .expect("the checkpoint completed")
+            .checkpoint_id(),
+        checkpoint_id
+    );
+    assert_eq!(
+        *fixture.completed.lock().unwrap(),
+        vec![(checkpoint_id, timestamp, -1)]
+    );
+    assert!(fixture.callback.failures.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_duplicate_acknowledgement_neither_advances_nor_completes_the_checkpoint() {
+    let fixture = completion_fixture(2, 1);
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+
+    assert!(
+        fixture
+            .acknowledge(checkpoint_id, &fixture.tasks[0], 1)
+            .expect("the first acknowledgement is accepted")
+    );
+    let pending = fixture
+        .coordinator
+        .get_pending_checkpoint(checkpoint_id)
+        .expect("the checkpoint is still pending");
+    assert_eq!(pending.number_of_acknowledged_tasks(), 1);
+
+    assert!(
+        fixture
+            .acknowledge(checkpoint_id, &fixture.tasks[0], 2)
+            .expect("the duplicate acknowledgement is accepted")
+    );
+    assert_eq!(pending.number_of_acknowledged_tasks(), 1);
+    assert_eq!(pending.number_of_non_acknowledged_tasks(), 1);
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 1);
+    assert_eq!(
+        fixture
+            .coordinator
+            .get_number_of_retained_successful_checkpoints(),
+        0
+    );
+
+    assert!(
+        fixture
+            .acknowledge(checkpoint_id, &fixture.tasks[1], 3)
+            .expect("the last acknowledgement is accepted")
+    );
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+    assert_eq!(
+        future
+            .get()
+            .expect("the checkpoint completed")
+            .checkpoint_id(),
+        checkpoint_id
+    );
+    let mut completed = fixture.coordinator.get_successful_checkpoints();
+    let completed = completed.remove(0);
+    assert_eq!(
+        completed.operator_states()[&fixture.tasks[0].operator_id()].subtask_states()[&0]
+            .list_state(),
+        &[1],
+        "the duplicate state is not written over the first one"
+    );
+    assert_eq!(fixture.completed.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn an_unknown_acknowledgement_is_ignored_and_a_late_expired_one_is_reported() {
+    let fixture = completion_fixture(1, 1);
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+
+    assert!(
+        fixture
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JOB_ID,
+                checkpoint_id,
+                ExecutionAttemptId::new(9, 9),
+            ))
+            .expect("the unknown acknowledgement is ignored")
+    );
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 1);
+    assert_eq!(
+        fixture
+            .coordinator
+            .get_pending_checkpoint(checkpoint_id)
+            .expect("the checkpoint is still pending")
+            .number_of_non_acknowledged_tasks(),
+        1
+    );
+
+    assert!(fixture.timer.fire_next(), "the checkpoint expires");
+    assert!(future.get().is_err());
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+
+    assert!(
+        fixture
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JOB_ID,
+                checkpoint_id,
+                fixture.tasks[0].attempt(),
+            ))
+            .expect("the late acknowledgement is accepted"),
+        "a late acknowledgement for an expired checkpoint reports the known id"
+    );
+    assert!(
+        !fixture
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JOB_ID,
+                checkpoint_id + 1,
+                fixture.tasks[0].attempt(),
+            ))
+            .expect("the unknown acknowledgement is accepted")
+    );
+}
+
+#[test]
+fn a_decline_aborts_with_the_task_exception_and_unknown_declines_are_ignored() {
+    let fixture = completion_fixture(1, 1);
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+    let task = &fixture.tasks[0];
+
+    fixture
+        .coordinator
+        .receive_decline_message(DeclineCheckpoint::new(
+            JOB_ID,
+            checkpoint_id + 1,
+            task.attempt(),
+            CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
+        ));
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 1);
+
+    let exception = CheckpointException::new_with_message(
+        "task says no",
+        CheckpointFailureReason::CheckpointDeclined,
+    );
+    fixture
+        .coordinator
+        .receive_decline_message(DeclineCheckpoint::new(
+            JOB_ID,
+            checkpoint_id,
+            task.attempt(),
+            exception,
+        ));
+
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+    match future.get().expect_err("the decline fails the request") {
+        FutureError::CheckpointFailure(error) => {
+            assert_eq!(
+                error.checkpoint_failure_reason(),
+                CheckpointFailureReason::CheckpointDeclined
+            );
+            assert!(error.to_string().contains("task says no"));
+        }
+        other => panic!("unexpected future error: {other:?}"),
+    }
+    assert_eq!(fixture.callback.failures.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_decline_for_another_job_panics() {
+    let fixture = completion_fixture(1, 1);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture
+            .coordinator
+            .receive_decline_message(DeclineCheckpoint::new(
+                JobId::new(8),
+                0,
+                fixture.tasks[0].attempt(),
+                CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
+            ));
+    }));
+    let message = panic_text(outcome.expect_err("the wrong job is rejected"));
+    assert!(message.contains("while this coordinator handles job"));
+}
+
+#[test]
+fn an_acknowledgement_for_a_discarded_pending_checkpoint_panics() {
+    let fixture = completion_fixture(1, 1);
+    let task = Arc::clone(&fixture.tasks[0]);
+    let pending = Arc::new(PendingCheckpoint::new(
+        JOB_ID,
+        7,
+        0,
+        Arc::new(DynamicPlan {
+            tasks: vec![Arc::clone(&task) as Arc<dyn CheckpointTask>],
+        }),
+        Vec::new(),
+        CheckpointProperties::for_checkpoint(
+            CheckpointRetentionPolicy::NeverRetainAfterTermination,
+        ),
+        CompletableFuture::new(),
+    ));
+    pending.abort_with_exception(
+        &CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
+        &fixture.cleaner,
+        Arc::new(|| {}),
+        Arc::clone(&fixture.executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
+    );
+    fixture
+        .coordinator
+        .add_pending_checkpoint_for_testing(Arc::clone(&pending));
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(JOB_ID, 7, task.attempt()))
+            .expect("the panicking acknowledgement returns nothing");
+    }));
+    let message = panic_text(outcome.expect_err("the discarded checkpoint panics"));
+    assert!(message.contains("Received message for discarded but non-removed checkpoint 7"));
+}
+
+struct FailingStore {
+    seen: Mutex<Option<Arc<CompletedCheckpoint>>>,
+}
+
+impl FailingStore {
+    fn new() -> Self {
+        Self {
+            seen: Mutex::new(None),
+        }
+    }
+}
+
+impl CompletedCheckpointStore for FailingStore {
+    fn add_checkpoint_and_subsume_oldest_one(
+        &self,
+        checkpoint: Arc<CompletedCheckpoint>,
+        _checkpoints_cleaner: &CheckpointsCleaner,
+        _post_cleanup: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Arc<CompletedCheckpoint>>, koral_connector_api::SourceError> {
+        *self.seen.lock().unwrap() = Some(checkpoint);
+        Err(Box::new(std::io::Error::other("store says no")))
+    }
+
+    fn shutdown(
+        &self,
+        _job_status: JobStatus,
+        _checkpoints_cleaner: &CheckpointsCleaner,
+    ) -> Result<(), koral_connector_api::SourceError> {
+        Ok(())
+    }
+
+    fn get_all_checkpoints(&self) -> Vec<Arc<CompletedCheckpoint>> {
+        Vec::new()
+    }
+
+    fn get_number_of_retained_checkpoints(&self) -> usize {
+        0
+    }
+
+    fn get_max_number_of_retained_checkpoints(&self) -> usize {
+        1
+    }
+}
+
+#[test]
+fn a_store_failure_fails_the_request_and_reports_the_finalize_reason() {
+    let store = Arc::new(FailingStore::new());
+    let fixture = completion_fixture_with_store(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        1,
+        1,
+        0,
+    );
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+
+    let error = fixture
+        .acknowledge(checkpoint_id, &fixture.tasks[0], 1)
+        .expect_err("storing the completed checkpoint fails");
+    assert_eq!(
+        error.checkpoint_failure_reason(),
+        CheckpointFailureReason::FinalizeCheckpointFailure
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("Could not complete the pending checkpoint")
+    );
+    assert!(error.to_string().contains("store says no"));
+
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+    match future.get().expect_err("the request fails") {
+        FutureError::CheckpointFailure(error) => assert_eq!(
+            error.checkpoint_failure_reason(),
+            CheckpointFailureReason::FinalizeCheckpointFailure
+        ),
+        other => panic!("unexpected future error: {other:?}"),
+    }
+    assert_eq!(fixture.callback.failures.lock().unwrap().len(), 1);
+    let seen = store
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the completed checkpoint was offered to the store");
+    assert!(
+        seen.is_marked_as_discarded(),
+        "a failed storing cleans the completed checkpoint"
+    );
+}
+
+#[test]
+fn a_completed_checkpoint_subsumes_older_pending_checkpoints() {
+    let fixture = completion_fixture(1, 2);
+    let first = fixture.coordinator.trigger_checkpoint(false);
+    let second = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    fixture.executor.run_all();
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 2);
+    let ids: Vec<i64> = fixture
+        .coordinator
+        .get_pending_checkpoints()
+        .keys()
+        .copied()
+        .collect();
+    let second_id = ids[1];
+
+    assert!(
+        fixture
+            .acknowledge(second_id, &fixture.tasks[0], 2)
+            .expect("the newer checkpoint completes")
+    );
+
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+    assert_eq!(
+        fixture
+            .coordinator
+            .get_number_of_retained_successful_checkpoints(),
+        1
+    );
+    match first
+        .get()
+        .expect_err("the older pending checkpoint is subsumed")
+    {
+        FutureError::CheckpointFailure(error) => assert_eq!(
+            error.checkpoint_failure_reason(),
+            CheckpointFailureReason::CheckpointSubsumed
+        ),
+        other => panic!("unexpected future error: {other:?}"),
+    }
+    assert_eq!(
+        second
+            .get()
+            .expect("the newer checkpoint completed")
+            .checkpoint_id(),
+        second_id
+    );
+    assert_eq!(
+        *fixture.completed.lock().unwrap(),
+        vec![(second_id, 0, -1)],
+        "a subsumed pending checkpoint is not a completed-store subsumption"
+    );
+}
+
+#[test]
+fn a_completed_checkpoint_reports_the_store_subsumed_id_to_the_committing_tasks() {
+    let fixture = completion_fixture_with_store(
+        Arc::new(StandaloneCompletedCheckpointStore::new(1)),
+        1,
+        1,
+        0,
+    );
+
+    let first = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let first_id = fixture.only_pending_id();
+    assert!(
+        fixture
+            .acknowledge(first_id, &fixture.tasks[0], 1)
+            .expect("the first checkpoint completes")
+    );
+    let first_completed = first.get().expect("the first checkpoint completed");
+
+    let second = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let second_id = fixture.only_pending_id();
+    assert!(
+        fixture
+            .acknowledge(second_id, &fixture.tasks[0], 2)
+            .expect("the second checkpoint completes")
+    );
+    assert_eq!(
+        second
+            .get()
+            .expect("the second checkpoint completed")
+            .checkpoint_id(),
+        second_id
+    );
+    assert_eq!(
+        *fixture.completed.lock().unwrap(),
+        vec![
+            (first_id, first_completed.timestamp(), -1),
+            (second_id, 0, first_id),
+        ]
+    );
+}
+
+// --- finalize failure, shutdown guards and completion bookkeeping --------
+
+#[derive(Clone, Copy)]
+enum MetadataFailure {
+    Error,
+    Panic,
+}
+
+struct FailingMetadataStorage {
+    inner: JobManagerCheckpointStorage,
+    failure: MetadataFailure,
+}
+
+impl FailingMetadataStorage {
+    fn new(failure: MetadataFailure) -> Self {
+        Self {
+            inner: JobManagerCheckpointStorage::new(),
+            failure,
+        }
+    }
+}
+
+impl CheckpointStorage for FailingMetadataStorage {
+    fn resolve_checkpoint(
+        &self,
+        external_pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        self.inner.resolve_checkpoint(external_pointer)
+    }
+
+    fn create_checkpoint_storage(
+        &self,
+        job_id: JobId,
+    ) -> std::io::Result<Arc<dyn CheckpointStorageAccess>> {
+        let inner = self.inner.create_checkpoint_storage(job_id)?;
+        Ok(Arc::new(FailingMetadataAccess {
+            inner,
+            failure: self.failure,
+        }))
+    }
+}
+
+struct FailingMetadataAccess {
+    inner: Arc<dyn CheckpointStorageAccess>,
+    failure: MetadataFailure,
+}
+
+impl CheckpointStorageAccess for FailingMetadataAccess {
+    fn supports_highly_available_storage(&self) -> bool {
+        self.inner.supports_highly_available_storage()
+    }
+
+    fn has_default_savepoint_location(&self) -> bool {
+        self.inner.has_default_savepoint_location()
+    }
+
+    fn initialize_base_locations_for_checkpoint(&self) -> std::io::Result<()> {
+        self.inner.initialize_base_locations_for_checkpoint()
+    }
+
+    fn initialize_location_for_checkpoint(
+        &self,
+        checkpoint_id: i64,
+    ) -> std::io::Result<Box<dyn CheckpointStorageLocation>> {
+        let inner = self
+            .inner
+            .initialize_location_for_checkpoint(checkpoint_id)?;
+        Ok(Box::new(FailingMetadataLocation {
+            inner,
+            failure: self.failure,
+        }))
+    }
+
+    fn create_task_owned_state_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        self.inner.create_task_owned_state_stream()
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        self.inner.resolve_checkpoint(pointer)
+    }
+}
+
+struct FailingMetadataLocation {
+    inner: Box<dyn CheckpointStorageLocation>,
+    failure: MetadataFailure,
+}
+
+impl CheckpointStreamFactory for FailingMetadataLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        scope: CheckpointedStateScope,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        self.inner.create_checkpoint_state_output_stream(scope)
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        self.inner.resolve_checkpoint(pointer)
+    }
+}
+
+impl CheckpointStorageLocation for FailingMetadataLocation {
+    fn create_metadata_output_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        match self.failure {
+            MetadataFailure::Error => Err(std::io::Error::other("metadata write failed")),
+            MetadataFailure::Panic => panic!("metadata write failed"),
+        }
+    }
+
+    fn dispose_on_failure(&self) -> std::io::Result<()> {
+        self.inner.dispose_on_failure()
+    }
+}
+
+struct PanickingStore;
+
+impl CompletedCheckpointStore for PanickingStore {
+    fn add_checkpoint_and_subsume_oldest_one(
+        &self,
+        _checkpoint: Arc<CompletedCheckpoint>,
+        _checkpoints_cleaner: &CheckpointsCleaner,
+        _post_cleanup: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Arc<CompletedCheckpoint>>, koral_connector_api::SourceError> {
+        panic!("store panics")
+    }
+
+    fn shutdown(
+        &self,
+        _job_status: JobStatus,
+        _checkpoints_cleaner: &CheckpointsCleaner,
+    ) -> Result<(), koral_connector_api::SourceError> {
+        Ok(())
+    }
+
+    fn get_all_checkpoints(&self) -> Vec<Arc<CompletedCheckpoint>> {
+        Vec::new()
+    }
+
+    fn get_number_of_retained_checkpoints(&self) -> usize {
+        0
+    }
+
+    fn get_max_number_of_retained_checkpoints(&self) -> usize {
+        1
+    }
+}
+
+struct RecordingStore {
+    inner: StandaloneCompletedCheckpointStore,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RecordingStore {
+    fn new(events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+        Self {
+            inner: StandaloneCompletedCheckpointStore::new(10),
+            events,
+        }
+    }
+}
+
+impl CompletedCheckpointStore for RecordingStore {
+    fn add_checkpoint_and_subsume_oldest_one(
+        &self,
+        checkpoint: Arc<CompletedCheckpoint>,
+        checkpoints_cleaner: &CheckpointsCleaner,
+        post_cleanup: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Arc<CompletedCheckpoint>>, koral_connector_api::SourceError> {
+        self.events.lock().unwrap().push("store");
+        self.inner.add_checkpoint_and_subsume_oldest_one(
+            checkpoint,
+            checkpoints_cleaner,
+            post_cleanup,
+        )
+    }
+
+    fn shutdown(
+        &self,
+        job_status: JobStatus,
+        checkpoints_cleaner: &CheckpointsCleaner,
+    ) -> Result<(), koral_connector_api::SourceError> {
+        self.inner.shutdown(job_status, checkpoints_cleaner)
+    }
+
+    fn get_all_checkpoints(&self) -> Vec<Arc<CompletedCheckpoint>> {
+        self.inner.get_all_checkpoints()
+    }
+
+    fn get_number_of_retained_checkpoints(&self) -> usize {
+        self.inner.get_number_of_retained_checkpoints()
+    }
+
+    fn get_max_number_of_retained_checkpoints(&self) -> usize {
+        self.inner.get_max_number_of_retained_checkpoints()
+    }
+}
+
+struct SubsumingStore {
+    subsumed: Arc<CompletedCheckpoint>,
+}
+
+impl CompletedCheckpointStore for SubsumingStore {
+    fn add_checkpoint_and_subsume_oldest_one(
+        &self,
+        _checkpoint: Arc<CompletedCheckpoint>,
+        _checkpoints_cleaner: &CheckpointsCleaner,
+        _post_cleanup: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Arc<CompletedCheckpoint>>, koral_connector_api::SourceError> {
+        Ok(Some(Arc::clone(&self.subsumed)))
+    }
+
+    fn shutdown(
+        &self,
+        _job_status: JobStatus,
+        _checkpoints_cleaner: &CheckpointsCleaner,
+    ) -> Result<(), koral_connector_api::SourceError> {
+        Ok(())
+    }
+
+    fn get_all_checkpoints(&self) -> Vec<Arc<CompletedCheckpoint>> {
+        Vec::new()
+    }
+
+    fn get_number_of_retained_checkpoints(&self) -> usize {
+        0
+    }
+
+    fn get_max_number_of_retained_checkpoints(&self) -> usize {
+        1
+    }
+}
+
+fn retained_without_discard_on_subsume(id: i64) -> Arc<CompletedCheckpoint> {
+    Arc::new(CompletedCheckpoint::new(
+        JOB_ID,
+        id,
+        0,
+        0,
+        CheckpointProperties::new(
+            false,
+            CheckpointType::CHECKPOINT,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+        ),
+        None,
+        Arc::new(CompletedLocation),
+        Vec::new(),
+    ))
+}
+
+#[test]
+fn a_finalize_failure_aborts_the_pending_checkpoint_and_reports_it() {
+    let fixture = completion_fixture_with_storage(
+        Arc::new(StandaloneCompletedCheckpointStore::new(10)),
+        Arc::new(FailingMetadataStorage::new(MetadataFailure::Error)),
+        1,
+        0,
+    );
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+
+    let error = fixture
+        .acknowledge(checkpoint_id, &fixture.tasks[0], 1)
+        .expect_err("the metadata write fails");
+    assert_eq!(
+        error.checkpoint_failure_reason(),
+        CheckpointFailureReason::FinalizeCheckpointFailure
+    );
+    assert!(error.to_string().contains(&format!(
+        "Could not finalize the pending checkpoint {checkpoint_id}."
+    )));
+    assert!(error.to_string().contains("metadata write failed"));
+
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+    assert!(future.get().is_err());
+    let failures = fixture.callback.failures.lock().unwrap();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the aborted pending checkpoint is reported exactly once"
+    );
+    assert!(failures[0].contains("Failure to finalize checkpoint."));
+}
+
+#[test]
+fn a_finalize_panic_pumps_a_queued_request() {
+    let fixture = completion_fixture_with_storage(
+        Arc::new(StandaloneCompletedCheckpointStore::new(10)),
+        Arc::new(FailingMetadataStorage::new(MetadataFailure::Panic)),
+        1,
+        0,
+    );
+    let first = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+    let second = fixture.coordinator.trigger_checkpoint(false);
+    assert!(!second.is_done(), "the second request is queued");
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = fixture.acknowledge(checkpoint_id, &fixture.tasks[0], 1);
+    }));
+    assert!(outcome.is_err(), "the metadata panic is resumed");
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+    assert!(first.get().is_err());
+
+    fixture.executor.run_all();
+    assert_eq!(
+        fixture.coordinator.get_number_of_pending_checkpoints(),
+        1,
+        "the completion finally step pumps the queued request"
+    );
+    assert!(!second.is_done());
+}
+
+#[test]
+fn a_completion_panic_still_removes_the_entry_and_fails_the_request() {
+    let fixture = completion_fixture_with_store(Arc::new(PanickingStore), 1, 1, 0);
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = fixture.acknowledge(checkpoint_id, &fixture.tasks[0], 1);
+    }));
+    assert!(outcome.is_err(), "the store panic is resumed");
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
+    let error = future
+        .get_timeout(Duration::from_secs(2))
+        .expect_err("the panic fails the request future");
+    assert!(error.to_string().contains("store panics"));
+}
+
+#[test]
+fn the_completion_time_is_recorded() {
+    let fixture = completion_fixture(1, 1);
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+    fixture.service.set_current_time(42);
+
+    assert!(
+        fixture
+            .acknowledge(checkpoint_id, &fixture.tasks[0], 1)
+            .expect("the checkpoint completes")
+    );
+    assert!(future.get().is_ok());
+    assert_eq!(
+        fixture
+            .coordinator
+            .get_last_checkpoint_completion_relative_time(),
+        42
+    );
+}
+
+#[test]
+fn a_completed_checkpoint_is_stored_before_the_committing_tasks_are_notified() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let fixture = completion_fixture_full(
+        Arc::new(RecordingStore::new(Arc::clone(&events))),
+        Arc::new(JobManagerCheckpointStorage::new()),
+        1,
+        1,
+        0,
+        Arc::clone(&events),
+    );
+    let _future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+
+    assert!(
+        fixture
+            .acknowledge(checkpoint_id, &fixture.tasks[0], 1)
+            .expect("the checkpoint completes")
+    );
+    assert_eq!(*events.lock().unwrap(), vec!["store", "notify"]);
+}
+
+#[test]
+fn a_subsumed_checkpoint_without_discard_on_subsume_reports_the_invalid_id() {
+    let subsumed = retained_without_discard_on_subsume(99);
+    let fixture = completion_fixture_with_store(
+        Arc::new(SubsumingStore {
+            subsumed: Arc::clone(&subsumed),
+        }),
+        1,
+        1,
+        0,
+    );
+    let _future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+
+    assert!(
+        fixture
+            .acknowledge(checkpoint_id, &fixture.tasks[0], 1)
+            .expect("the checkpoint completes")
+    );
+    assert_eq!(
+        *fixture.completed.lock().unwrap(),
+        vec![(checkpoint_id, 0, -1)],
+        "a subsumed checkpoint without discard-on-subsume reports -1"
+    );
+}
+
+#[test]
+fn a_late_acknowledgement_after_shutdown_returns_false() {
+    let fixture = completion_fixture(1, 1);
+    let future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+    assert!(fixture.timer.fire_next(), "the checkpoint expires");
+    assert!(future.get().is_err());
+    fixture.coordinator.shutdown();
+
+    assert!(
+        !fixture
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JOB_ID,
+                checkpoint_id,
+                fixture.tasks[0].attempt(),
+            ))
+            .expect("the shutdown acknowledgement is ignored"),
+        "the shutdown guard wins over the remembered expired id"
+    );
+}
+
+#[test]
+fn a_wrong_job_decline_after_shutdown_is_ignored() {
+    let fixture = completion_fixture(1, 1);
+    fixture.coordinator.shutdown();
+    fixture
+        .coordinator
+        .receive_decline_message(DeclineCheckpoint::new(
+            JobId::new(8),
+            0,
+            fixture.tasks[0].attempt(),
+            CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
+        ));
+}
+
+#[test]
+fn an_acknowledgement_for_another_job_is_ignored() {
+    let fixture = completion_fixture(1, 1);
+    let _future = fixture.coordinator.trigger_checkpoint(false);
+    fixture.executor.run_all();
+    let checkpoint_id = fixture.only_pending_id();
+
+    assert!(
+        !fixture
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JobId::new(8),
+                checkpoint_id,
+                fixture.tasks[0].attempt(),
+            ))
+            .expect("the foreign job is rejected")
+    );
+    assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 1);
+    assert_eq!(
+        fixture
+            .coordinator
+            .get_pending_checkpoint(checkpoint_id)
+            .expect("the checkpoint is still pending")
+            .number_of_non_acknowledged_tasks(),
+        1
+    );
+}
+
+#[test]
+fn only_an_expired_checkpoint_is_remembered() {
+    let declined = completion_fixture(1, 1);
+    let declined_future = declined.coordinator.trigger_checkpoint(false);
+    declined.executor.run_all();
+    let declined_id = declined.only_pending_id();
+    declined
+        .coordinator
+        .receive_decline_message(DeclineCheckpoint::new(
+            JOB_ID,
+            declined_id,
+            declined.tasks[0].attempt(),
+            CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
+        ));
+    assert!(declined_future.get().is_err());
+    assert!(
+        !declined
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JOB_ID,
+                declined_id,
+                declined.tasks[0].attempt(),
+            ))
+            .expect("the declined acknowledgement is accepted"),
+        "a decline is not remembered as an expired checkpoint"
+    );
+
+    let completed = completion_fixture(1, 1);
+    let completed_future = completed.coordinator.trigger_checkpoint(false);
+    completed.executor.run_all();
+    let completed_id = completed.only_pending_id();
+    assert!(
+        completed
+            .acknowledge(completed_id, &completed.tasks[0], 1)
+            .expect("the checkpoint completes")
+    );
+    assert!(completed_future.get().is_ok());
+    assert!(
+        !completed
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JOB_ID,
+                completed_id,
+                completed.tasks[0].attempt(),
+            ))
+            .expect("the late acknowledgement is accepted"),
+        "a completed checkpoint is not remembered as expired"
+    );
+}
+
+#[test]
+fn the_recent_expired_list_keeps_at_most_sixteen_ids() {
+    let fixture = completion_fixture(1, 1);
+    let mut ids = Vec::new();
+    for _ in 0..17 {
+        let future = fixture.coordinator.trigger_checkpoint(false);
+        fixture.executor.run_all();
+        let checkpoint_id = fixture.only_pending_id();
+        ids.push(checkpoint_id);
+        assert!(fixture.timer.fire_next(), "the checkpoint expires");
+        assert!(future.get().is_err());
+    }
+
+    assert!(
+        !fixture
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JOB_ID,
+                ids[0],
+                fixture.tasks[0].attempt(),
+            ))
+            .expect("the oldest acknowledgement is accepted"),
+        "the oldest id has been evicted"
+    );
+    assert!(
+        fixture
+            .coordinator
+            .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                JOB_ID,
+                ids[16],
+                fixture.tasks[0].attempt(),
+            ))
+            .expect("the newest acknowledgement is accepted"),
+        "the newest id is still remembered"
+    );
 }
