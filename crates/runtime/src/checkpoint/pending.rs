@@ -254,6 +254,16 @@ impl PendingCheckpoint {
         );
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<Arc<CompletedCheckpoint>, SourceError> {
+                // Flink's `checkpointPlan.fulfillFinishedTaskStatus(operatorStates)`,
+                // inside the same `try` that writes the metadata; a failure
+                // here is caught below exactly like a storage failure. This
+                // also runs under the checkpoint lock (see the module doc);
+                // that is safe for the same reason as in `acknowledge_task`:
+                // the plan locks only its own mutex and never calls back
+                // into this pending checkpoint.
+                self.checkpoint_plan
+                    .fulfill_finished_task_status(&mut state.operator_states)
+                    .map_err(|error| Box::new(error) as SourceError)?;
                 let target_location = state.target_location.as_ref().ok_or_else(|| {
                     Box::new(std::io::Error::other(
                         "checkpoint target location has not been set",
@@ -316,6 +326,19 @@ impl PendingCheckpoint {
     }
 
     /// Flink `acknowledgeTask`; metrics and statistics are deferred.
+    ///
+    /// A deployed-as-finished snapshot reports `reportTaskFinishedOnRestore`
+    /// and skips the operator-state loop entirely, since a task deployed as
+    /// finished carries no state of its own. Otherwise the operator-state
+    /// loop runs as before, and a snapshot whose operators called their
+    /// finish method also reports `reportTaskHasFinishedOperators`.
+    ///
+    /// Both `report_*` calls run while `state` is still locked, matching
+    /// Flink's `synchronized(lock)`. Reporting after releasing the lock
+    /// would let a concurrent `finalize_checkpoint` run `fulfill_finished_task_status`
+    /// before this report lands, losing it. This is safe because the calls
+    /// lock only the plan's own, independent mutex and the plan never calls
+    /// back into this pending checkpoint, so there is no re-entrancy cycle.
     pub fn acknowledge_task(
         &self,
         attempt_id: ExecutionAttemptId,
@@ -333,21 +356,31 @@ impl PendingCheckpoint {
             };
         };
         state.acknowledged_tasks.insert(attempt_id);
-        let job_vertex = task.job_vertex();
-        for operator_id in job_vertex.operator_ids() {
-            let operator_state = state.operator_states.entry(operator_id).or_insert_with(|| {
-                OperatorState::new(
-                    operator_id,
-                    task.total_number_of_parallel_subtasks(),
-                    task.max_parallelism(),
-                )
-            });
-            if let Some(subtask_state) = operator_subtask_states
-                .and_then(|snapshot| snapshot.subtask_state_by_operator_id(operator_id))
-            {
-                operator_state
-                    .put_state(task.parallel_subtask_index(), subtask_state.clone())
-                    .expect("an operator state just inserted for this checkpoint is never fully finished");
+        if operator_subtask_states.is_some_and(TaskStateSnapshot::is_task_deployed_as_finished) {
+            self.checkpoint_plan
+                .report_task_finished_on_restore(Arc::clone(&task));
+        } else {
+            let job_vertex = task.job_vertex();
+            for operator_id in job_vertex.operator_ids() {
+                let operator_state =
+                    state.operator_states.entry(operator_id).or_insert_with(|| {
+                        OperatorState::new(
+                            operator_id,
+                            task.total_number_of_parallel_subtasks(),
+                            task.max_parallelism(),
+                        )
+                    });
+                if let Some(subtask_state) = operator_subtask_states
+                    .and_then(|snapshot| snapshot.subtask_state_by_operator_id(operator_id))
+                {
+                    operator_state
+                        .put_state(task.parallel_subtask_index(), subtask_state.clone())
+                        .expect("an operator state just inserted for this checkpoint is never fully finished");
+                }
+            }
+            if operator_subtask_states.is_some_and(TaskStateSnapshot::is_task_finished) {
+                self.checkpoint_plan
+                    .report_task_has_finished_operators(Arc::clone(&task));
             }
         }
         state.num_acknowledged_tasks += 1;

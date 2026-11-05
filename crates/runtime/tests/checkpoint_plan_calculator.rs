@@ -926,6 +926,27 @@ fn a_pointwise_edge_with_non_divisible_deficient_producer_parallelism_triggers_b
     );
 }
 
+/// `producer_parallelism = 7`, `consumer_parallelism = 3` (not divisible,
+/// `P > C`): the correct ranges are `{0,1}`, `{2,3}` and `{4,5,6}`. Producer
+/// 2 (the sole running producer) sits at the boundary between consumer 0's
+/// and consumer 1's range: a `start` computed by rounding up instead of down
+/// would exclude it from consumer 1's range (wrongly concluding no running
+/// precedent there), and an `end` rounded up instead of down would include
+/// it in consumer 0's range too (wrongly concluding a running precedent
+/// there). Only a floor-rounded range for both ends gives the correct
+/// trigger set.
+#[test]
+fn a_pointwise_edge_with_excess_producer_parallelism_distinguishes_floor_from_ceiling_ranges() {
+    run_single_test(
+        vec![
+            VertexSpec::new(7, [0, 1, 3, 4, 5, 6]),
+            VertexSpec::new(3, []),
+        ],
+        vec![EdgeSpec::new(0, 1, DistributionPattern::Pointwise)],
+        vec![TaskSpec::new(0, [2]), TaskSpec::new(1, [0, 2])],
+    );
+}
+
 /// Flink `testPlanAbortedWhenTaskIsFailingOverWhileOthersFinished`
 /// (`@EnumSource(names = {"FAILED", "CANCELED", "CANCELING"})`).
 #[test]
@@ -1114,7 +1135,7 @@ fn fulfilling_finished_task_status_replaces_a_fully_finished_operators_coordinat
     assert!(replaced_state.coordinator_state().is_none());
 }
 
-/// M4: a failed `checkState` precondition inside `fulfill_finished_task_status`
+/// A failed `checkState` precondition inside `fulfill_finished_task_status`
 /// must not poison the plan's internal lock for later calls.
 #[test]
 fn a_failed_fulfill_precondition_does_not_poison_the_plan() {
@@ -1150,7 +1171,7 @@ fn a_failed_fulfill_precondition_does_not_poison_the_plan() {
     assert_eq!(plan.fully_finished_job_vertex().len(), 1);
 }
 
-/// m2: `fulfill_finished_task_status` on an all-tasks-running plan
+/// `fulfill_finished_task_status` on an all-tasks-running plan
 /// (`may_have_finished_tasks = false`) is a no-op, matching Flink's early
 /// return before the plan has any finished-task bookkeeping to fulfil.
 #[test]
@@ -1176,7 +1197,52 @@ fn fulfilling_finished_task_status_on_an_all_running_plan_is_a_no_op() {
     assert!(!operator_states[&OperatorId::new(108)].is_fully_finished());
 }
 
-/// m3: the all-running branch and the after-finish branch are distinguished
+/// A flag-off plan that nonetheless has a vertex reported
+/// finished-on-restore must still not fulfil anything, so the early return
+/// on `!may_have_finished_tasks` is exercised with something to do if it
+/// were dropped. A mutant dropping that early return would make this plan
+/// insert a `FullyFinishedOperatorState` and fail the `is_empty` assertion.
+#[test]
+fn fulfilling_finished_task_status_on_a_flag_off_plan_ignores_a_reported_vertex() {
+    let source = running_vertex("source", true, 1);
+    source.add_operator(OperatorId::new(109));
+    let (future, executor) = plan_for(vec![Arc::clone(&source) as Arc<dyn CheckpointJobVertex>]);
+    let plan = resolve(future, &executor);
+    assert!(!plan.may_have_finished_tasks());
+
+    plan.report_task_finished_on_restore(Arc::clone(&source.task_vertices()[0]));
+    assert_eq!(plan.fully_finished_job_vertex().len(), 1);
+
+    let mut operator_states: HashMap<OperatorId, OperatorState> = HashMap::new();
+    plan.fulfill_finished_task_status(&mut operator_states)
+        .expect("the early return never fails");
+    assert!(operator_states.is_empty());
+}
+
+/// A mutant hardcoding `may_have_finished_tasks = false` in
+/// `calculate_with_all_tasks_running` would survive every other test in this
+/// file, since they all build their plan with the flag off. This asserts
+/// the flag is carried through on the all-running branch too.
+#[test]
+fn an_all_running_plan_still_carries_the_after_finish_flag() {
+    let source = running_vertex("source", true, 1);
+    let executor = Arc::new(TestExecutor::new());
+    let context = Arc::new(TestContext {
+        executor: Arc::clone(&executor),
+        has_finished: AtomicBool::new(false),
+    });
+    let calculator =
+        DefaultCheckpointPlanCalculator::new_with_allow_checkpoints_after_tasks_finished(
+            JobId::new(1),
+            context,
+            vec![source as Arc<dyn CheckpointJobVertex>],
+            true,
+        );
+    let plan = resolve(calculator.calculate_checkpoint_plan(), &executor);
+    assert!(plan.may_have_finished_tasks());
+}
+
+/// The all-running branch and the after-finish branch are distinguished
 /// even on a graph where every task happens to be running, so a calculator
 /// that always chose the after-finish branch (the two give the same trigger
 /// set here) still fails this test on `finished_tasks`/`fully_finished_job_vertex`.

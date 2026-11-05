@@ -190,10 +190,13 @@ impl CheckpointPlan for DefaultCheckpointPlan {
 
     fn report_task_finished_on_restore(&self, task: Arc<dyn CheckpointTask>) {
         let vertex = task.job_vertex();
+        // Bind the id before locking: a trait callback must not run while
+        // the guard is held (see `fulfill_fully_finished_or_finished_on_restore_operator_states`).
+        let vertex_id = vertex.job_vertex_id();
         self.fully_finished_or_finished_on_restore_vertices
             .lock()
             .unwrap()
-            .entry(vertex.job_vertex_id())
+            .entry(vertex_id)
             .or_insert(vertex);
     }
 

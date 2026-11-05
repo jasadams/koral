@@ -219,6 +219,12 @@ fn checkpoint_configuration_builder_uses_upstream_defaults_and_validation() {
     assert!(default.is_exactly_once());
     assert!(default.is_checkpointing_enabled());
     assert!(default.is_periodic_checkpointing_configured());
+    assert!(!default.is_enable_checkpoints_after_tasks_finish());
+
+    let after_tasks_finish = CheckpointCoordinatorConfiguration::builder()
+        .set_enable_checkpoints_after_tasks_finish(true)
+        .build();
+    assert!(after_tasks_finish.is_enable_checkpoints_after_tasks_finish());
 
     let raised = CheckpointCoordinatorConfiguration::builder()
         .set_checkpoint_interval(20)

@@ -19,15 +19,16 @@
 // deferred with those features.
 
 use koral_runtime::checkpoint::{
-    Checkpoint, CheckpointJobVertex, CheckpointPlan, CheckpointProperties,
-    CheckpointRetentionPolicy, CheckpointTask, CheckpointType, CheckpointsCleaner,
-    CompletedCheckpoint, JobManagerTaskRestore, OperatorState, OperatorSubtaskState,
+    Checkpoint, CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator,
+    CheckpointPlanCalculatorContext, CheckpointProperties, CheckpointRetentionPolicy,
+    CheckpointTask, CheckpointType, CheckpointsCleaner, CompletedCheckpoint,
+    DefaultCheckpointPlanCalculator, JobManagerTaskRestore, OperatorState, OperatorSubtaskState,
     PendingCheckpoint, TaskAcknowledgeResult, TaskStateSnapshot,
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
 use koral_runtime::executor_notifier::Executor;
-use koral_runtime::jobgraph::{JobVertexId, OperatorId};
+use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
     CheckpointStorage, CheckpointStorageLocation, CheckpointStreamFactory, CheckpointedStateScope,
@@ -36,7 +37,7 @@ use koral_runtime::state::{
 use koral_runtime::test_utils::TestExecutor;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const JOB_ID: JobId = JobId::new(7);
@@ -124,8 +125,13 @@ impl CheckpointTask for TestTask {
     }
 }
 
+#[derive(Default)]
 struct TestPlan {
     tasks: Vec<Arc<TestTask>>,
+    /// Flink `RecordCheckpointPlan`'s recorded `reportTaskFinishedOnRestore` calls.
+    reported_finished_on_restore: Mutex<Vec<ExecutionAttemptId>>,
+    /// Flink `RecordCheckpointPlan`'s recorded `reportTaskHasFinishedOperators` calls.
+    reported_has_finished_operators: Mutex<Vec<ExecutionAttemptId>>,
 }
 
 impl CheckpointPlan for TestPlan {
@@ -142,6 +148,20 @@ impl CheckpointPlan for TestPlan {
 
     fn tasks_to_commit(&self) -> Vec<Arc<dyn CheckpointTask>> {
         Vec::new()
+    }
+
+    fn report_task_finished_on_restore(&self, task: Arc<dyn CheckpointTask>) {
+        self.reported_finished_on_restore
+            .lock()
+            .unwrap()
+            .push(task.attempt_id());
+    }
+
+    fn report_task_has_finished_operators(&self, task: Arc<dyn CheckpointTask>) {
+        self.reported_has_finished_operators
+            .lock()
+            .unwrap()
+            .push(task.attempt_id());
     }
 }
 
@@ -163,7 +183,13 @@ fn task(attempt_number: usize) -> (Arc<TestTask>, ExecutionAttemptId) {
 
 fn plan_with_one_task() -> (Arc<TestPlan>, ExecutionAttemptId) {
     let (task, attempt_id) = task(0);
-    (Arc::new(TestPlan { tasks: vec![task] }), attempt_id)
+    (
+        Arc::new(TestPlan {
+            tasks: vec![task],
+            ..Default::default()
+        }),
+        attempt_id,
+    )
 }
 
 fn never_retained() -> CheckpointProperties {
@@ -224,7 +250,7 @@ fn a_plan_without_tasks_is_rejected() {
             JOB_ID,
             CHECKPOINT_ID,
             0,
-            Arc::new(TestPlan { tasks: Vec::new() }),
+            Arc::new(TestPlan::default()),
             Vec::new(),
             never_retained(),
             completion,
@@ -389,6 +415,85 @@ fn a_non_null_subtask_state_is_stored_for_the_subtask() {
             .expect("the subtask entry")
             .list_state(),
         &[4, 5, 6]
+    );
+}
+
+/// Flink `PendingCheckpointTest.testReportTaskFinishedOnRestore`.
+#[test]
+fn acknowledging_a_deployed_as_finished_snapshot_reports_finished_on_restore() {
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(
+        never_retained(),
+        Arc::clone(&plan) as Arc<dyn CheckpointPlan>,
+        Vec::new(),
+    );
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&TaskStateSnapshot::finished_on_restore())),
+        TaskAcknowledgeResult::Success
+    );
+    assert_eq!(
+        plan.reported_finished_on_restore.lock().unwrap().as_slice(),
+        &[attempt_id]
+    );
+    assert!(
+        plan.reported_has_finished_operators
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    // Deployed-as-finished skips the operator-state loop entirely.
+    assert!(pending.operator_states().is_empty());
+}
+
+/// Flink `PendingCheckpointTest.testReportTaskFinishedOperators`.
+#[test]
+fn acknowledging_a_task_finished_snapshot_reports_finished_operators() {
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(
+        never_retained(),
+        Arc::clone(&plan) as Arc<dyn CheckpointPlan>,
+        Vec::new(),
+    );
+    let snapshot = TaskStateSnapshot::new_with_task_finished(true);
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+    assert_eq!(
+        plan.reported_has_finished_operators
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[attempt_id]
+    );
+    assert!(plan.reported_finished_on_restore.lock().unwrap().is_empty());
+    // The operator-state loop still runs (unlike deployed-as-finished): the
+    // task's operator gets an (empty, since no bytes were supplied) entry.
+    assert!(pending.operator_states().contains_key(&OPERATOR_ID));
+}
+
+/// A plain snapshot (neither flag set) must report neither call, matching
+/// every pre-existing (flag-off) acknowledgement test unchanged.
+#[test]
+fn acknowledging_a_plain_snapshot_reports_neither_finished_flag() {
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(
+        never_retained(),
+        Arc::clone(&plan) as Arc<dyn CheckpointPlan>,
+        Vec::new(),
+    );
+    let snapshot =
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![1]));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+    assert!(plan.reported_finished_on_restore.lock().unwrap().is_empty());
+    assert!(
+        plan.reported_has_finished_operators
+            .lock()
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -1180,4 +1285,194 @@ fn finalize_is_fenced_while_the_checkpoint_disposes() {
         Some("checkpoint is discarded".to_owned())
     );
     assert!(pending.operator_states().is_empty());
+}
+
+// ------------------------- Fulfil error path in finalize ------------------
+//
+// A real finished-task plan, built so that `fulfill_finished_task_status`'s
+// `checkState` precondition fails: a running task's acknowledged state and a
+// separately finished vertex share one operator id, so the fully finished
+// replacement collides with already-recorded subtask state. The resulting
+// `FullyFinishedOperatorStateError` reaches the test through the public
+// `PendingCheckpoint`/`CheckpointPlan` API, the same way it reaches Flink's
+// `finalizeCheckpoint` through `fulfillFinishedTaskStatus`.
+
+struct FulfillFailureVertex {
+    id: JobVertexId,
+    operators: Vec<OperatorId>,
+    tasks: Mutex<Vec<Arc<FulfillFailureTask>>>,
+}
+
+impl CheckpointJobVertex for FulfillFailureVertex {
+    fn job_vertex_id(&self) -> JobVertexId {
+        self.id
+    }
+
+    fn name(&self) -> &str {
+        "fulfill-failure"
+    }
+
+    fn operator_ids(&self) -> Vec<OperatorId> {
+        self.operators.clone()
+    }
+
+    fn is_input_vertex(&self) -> bool {
+        true
+    }
+
+    fn task_vertices(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|task| Arc::clone(task) as Arc<dyn CheckpointTask>)
+            .collect()
+    }
+}
+
+struct FulfillFailureTask {
+    attempt: ExecutionAttemptId,
+    vertex: Arc<FulfillFailureVertex>,
+    state: ExecutionState,
+}
+
+impl CheckpointTask for FulfillFailureTask {
+    fn attempt_id(&self) -> ExecutionAttemptId {
+        self.attempt
+    }
+
+    fn job_vertex(&self) -> Arc<dyn CheckpointJobVertex> {
+        Arc::clone(&self.vertex) as Arc<dyn CheckpointJobVertex>
+    }
+
+    fn parallel_subtask_index(&self) -> usize {
+        0
+    }
+
+    fn total_number_of_parallel_subtasks(&self) -> usize {
+        1
+    }
+
+    fn max_parallelism(&self) -> i32 {
+        128
+    }
+
+    fn state(&self) -> ExecutionState {
+        self.state
+    }
+
+    fn trigger_checkpoint(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+    ) -> koral_runtime::concurrent::CompletableFuture<()> {
+        koral_runtime::concurrent::CompletableFuture::completed(())
+    }
+
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
+    }
+}
+
+struct FulfillFailureContext {
+    executor: Arc<TestExecutor>,
+}
+
+impl CheckpointPlanCalculatorContext for FulfillFailureContext {
+    fn main_executor(&self) -> Arc<dyn Executor> {
+        Arc::clone(&self.executor) as Arc<dyn Executor>
+    }
+
+    fn has_finished_tasks(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn finalize_fails_the_promise_when_fulfilling_finished_task_status_fails() {
+    let shared_operator = OperatorId::new(50);
+
+    let finished_vertex = Arc::new(FulfillFailureVertex {
+        id: JobVertexId::new_random(),
+        operators: vec![shared_operator],
+        tasks: Mutex::new(Vec::new()),
+    });
+    let finished_task = Arc::new(FulfillFailureTask {
+        attempt: ExecutionAttemptId::new(0, 0),
+        vertex: Arc::clone(&finished_vertex),
+        state: ExecutionState::Finished,
+    });
+    *finished_vertex.tasks.lock().unwrap() = vec![finished_task];
+
+    let running_vertex = Arc::new(FulfillFailureVertex {
+        id: JobVertexId::new_random(),
+        operators: vec![shared_operator],
+        tasks: Mutex::new(Vec::new()),
+    });
+    let running_task = Arc::new(FulfillFailureTask {
+        attempt: ExecutionAttemptId::new(0, 1),
+        vertex: Arc::clone(&running_vertex),
+        state: ExecutionState::Running,
+    });
+    *running_vertex.tasks.lock().unwrap() = vec![Arc::clone(&running_task)];
+
+    let plan_executor = Arc::new(TestExecutor::new());
+    let context = Arc::new(FulfillFailureContext {
+        executor: Arc::clone(&plan_executor),
+    });
+    let calculator =
+        DefaultCheckpointPlanCalculator::new_with_allow_checkpoints_after_tasks_finished(
+            JOB_ID,
+            context,
+            vec![
+                finished_vertex as Arc<dyn CheckpointJobVertex>,
+                running_vertex as Arc<dyn CheckpointJobVertex>,
+            ],
+            true,
+        );
+    let plan_future = calculator.calculate_checkpoint_plan();
+    plan_executor.run_all();
+    let plan = plan_future
+        .get_timeout(Duration::from_secs(1))
+        .expect("the finished-task plan resolves");
+
+    let (pending, future) = pending(never_retained(), plan, Vec::new());
+    // The running task acknowledges state for the operator that the other,
+    // fully finished vertex also owns.
+    let snapshot =
+        TaskStateSnapshot::new().with_state(shared_operator, OperatorSubtaskState::new(vec![9]));
+    assert_eq!(
+        pending.acknowledge_task(running_task.attempt_id(), Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+
+    // No target location is set: if `fulfill_finished_task_status` were not
+    // called, or its error ignored, finalize would instead fail (or
+    // succeed) past this point with a different message.
+    let outcome = pending.finalize_checkpoint(
+        &CheckpointsCleaner::new(),
+        Arc::new(|| {}),
+        Arc::new(TestExecutor::new()),
+    );
+    let error =
+        outcome.expect_err("the fulfil precondition fails before the target location check");
+    assert_eq!(
+        error.to_string(),
+        "There should be no states or only coordinator state reported for fully finished operators"
+    );
+    assert!(future.is_done());
+    let completion_error = future
+        .get()
+        .expect_err("the completion future is exceptional");
+    assert_eq!(
+        completion_error.to_string(),
+        "There should be no states or only coordinator state reported for fully finished operators"
+    );
+    assert!(!pending.is_disposed());
 }

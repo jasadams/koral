@@ -78,6 +78,28 @@
 //   restoring_skips_a_vertex_without_collected_state and
 //   restoring_skips_validation_for_a_vertex_without_collected_state.
 // - testJobGraphModificationsAreCheckedForSavepoint: skipped; savepoints are deferred.
+//
+// CheckpointCoordinatorTest (top-level; only the FLIP-147 cases this ticket
+// scopes in, not the rest of the class):
+// - testCheckpointAbortsIfTriggerTasksAreFinished ->
+//   a_trigger_fails_when_a_finished_trigger_vertex_disables_the_after_finish_flag.
+// - testCheckpointAbortsIfTriggerTasksAreFinishedAndIOException ->
+//   a_trigger_with_a_finished_vertex_never_touches_failing_storage_or_the_id_counter.
+// - testCheckpointTriggeredAfterSomeTasksFinishedIfAllowed (minus the stats
+//   assertions) ->
+//   a_trigger_succeeds_and_completes_from_only_the_running_tasks_when_finished_tasks_are_allowed.
+// - testTasksFinishDuringTriggering: skipped. The pinned test's real blocker is
+//   its assertion that the other task receives `notifyCheckpointAborted`;
+//   `CheckpointTask` has no such member, and task-side aborted messages are
+//   deferred (see `docs/flink-port.md:141`). `FailingTriggerTask` already
+//   covers the trigger-failure-aborts-the-pending-checkpoint behavior itself,
+//   with a flag-off plan.
+// - testWithNoOpCheckpointStatsTracker (`setAllowCheckpointsAfterTasksFinished(true)`,
+//   `CheckpointCoordinatorTriggeringTest`): skipped; statistics are deferred.
+// - testReportLatestCompletedCheckpointIdWithAbort
+//   (`setAllowCheckpointsAfterTasksFinished(true)`): skipped; it asserts a
+//   task-side abort notification, which is deferred with the rest of the
+//   task-side FLIP-147 work.
 
 use koral_runtime::checkpoint::value::CheckpointType;
 use koral_runtime::checkpoint::{
@@ -1069,6 +1091,432 @@ impl koral_runtime::checkpoint::CheckpointPlanCalculatorContext for PlanContext 
     fn has_finished_tasks(&self) -> bool {
         false
     }
+}
+
+// ------------------------- FLIP-147 end-to-end coordinator tests ----------
+//
+// A real `DefaultCheckpointPlanCalculator` wired to the coordinator, matching
+// the pinned `CheckpointCoordinatorTest`'s `testCheckpointAbortsIfTriggerTasksAreFinished`
+// and `testCheckpointTriggeredAfterSomeTasksFinishedIfAllowed`.
+
+static NEXT_FINISHED_PLAN_ATTEMPT: AtomicUsize = AtomicUsize::new(0);
+
+struct FinishedPlanContext {
+    executor: Arc<TestExecutor>,
+    has_finished: AtomicBool,
+}
+
+impl koral_runtime::checkpoint::CheckpointPlanCalculatorContext for FinishedPlanContext {
+    fn main_executor(&self) -> Arc<dyn koral_runtime::executor_notifier::Executor> {
+        Arc::clone(&self.executor) as Arc<dyn koral_runtime::executor_notifier::Executor>
+    }
+
+    fn has_finished_tasks(&self) -> bool {
+        self.has_finished.load(Ordering::SeqCst)
+    }
+}
+
+struct FinishedPlanVertex {
+    id: JobVertexId,
+    name: &'static str,
+    input: bool,
+    operators: Vec<OperatorId>,
+    tasks: Mutex<Vec<Arc<FinishedPlanTask>>>,
+}
+
+impl CheckpointJobVertex for FinishedPlanVertex {
+    fn job_vertex_id(&self) -> JobVertexId {
+        self.id
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn operator_ids(&self) -> Vec<OperatorId> {
+        self.operators.clone()
+    }
+
+    fn is_input_vertex(&self) -> bool {
+        self.input
+    }
+
+    fn task_vertices(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|task| Arc::clone(task) as Arc<dyn CheckpointTask>)
+            .collect()
+    }
+}
+
+struct FinishedPlanTask {
+    attempt: ExecutionAttemptId,
+    vertex: Arc<FinishedPlanVertex>,
+    subtask_index: usize,
+    parallelism: usize,
+    state: ExecutionState,
+    triggered: AtomicBool,
+}
+
+impl FinishedPlanTask {
+    fn attempt(&self) -> ExecutionAttemptId {
+        self.attempt
+    }
+
+    fn was_triggered(&self) -> bool {
+        self.triggered.load(Ordering::SeqCst)
+    }
+}
+
+impl CheckpointTask for FinishedPlanTask {
+    fn attempt_id(&self) -> ExecutionAttemptId {
+        self.attempt
+    }
+
+    fn job_vertex(&self) -> Arc<dyn CheckpointJobVertex> {
+        Arc::clone(&self.vertex) as Arc<dyn CheckpointJobVertex>
+    }
+
+    fn parallel_subtask_index(&self) -> usize {
+        self.subtask_index
+    }
+
+    fn total_number_of_parallel_subtasks(&self) -> usize {
+        self.parallelism
+    }
+
+    fn max_parallelism(&self) -> i32 {
+        256
+    }
+
+    fn state(&self) -> ExecutionState {
+        self.state
+    }
+
+    fn trigger_checkpoint(&self, _checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
+        self.triggered.store(true, Ordering::SeqCst);
+        CompletableFuture::completed(())
+    }
+
+    fn set_initial_state(&self, _restore: JobManagerTaskRestore) {}
+
+    fn notify_checkpoint_complete(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+        _last_subsumed_checkpoint_id: i64,
+    ) {
+    }
+}
+
+fn finished_plan_vertex(
+    name: &'static str,
+    input: bool,
+    states: &[ExecutionState],
+) -> Arc<FinishedPlanVertex> {
+    finished_plan_vertex_with_operators(name, input, states, Vec::new())
+}
+
+fn finished_plan_vertex_with_operators(
+    name: &'static str,
+    input: bool,
+    states: &[ExecutionState],
+    operators: Vec<OperatorId>,
+) -> Arc<FinishedPlanVertex> {
+    let vertex = Arc::new(FinishedPlanVertex {
+        id: JobVertexId::new_random(),
+        name,
+        input,
+        operators,
+        tasks: Mutex::new(Vec::new()),
+    });
+    let mut tasks = Vec::new();
+    for (index, state) in states.iter().copied().enumerate() {
+        tasks.push(Arc::new(FinishedPlanTask {
+            attempt: ExecutionAttemptId::new(
+                index,
+                NEXT_FINISHED_PLAN_ATTEMPT.fetch_add(1, Ordering::SeqCst),
+            ),
+            vertex: Arc::clone(&vertex),
+            subtask_index: index,
+            parallelism: states.len(),
+            state,
+            triggered: AtomicBool::new(false),
+        }));
+    }
+    *vertex.tasks.lock().unwrap() = tasks;
+    vertex
+}
+
+/// Flink `testCheckpointAbortsIfTriggerTasksAreFinished`.
+#[test]
+fn a_trigger_fails_when_a_finished_trigger_vertex_disables_the_after_finish_flag() {
+    // The pin connects v2 to v1 by an all-to-all edge and gives v1
+    // parallelism 1; this port uses two unconnected vertices and a
+    // parallelism-2 v1 instead. The topology is immaterial here: the flag-off
+    // gate in `calculate` rejects any finished task before the plan ever
+    // reads an edge, so neither vertex's edges or parallelism affect the
+    // outcome.
+    let v1 = finished_plan_vertex(
+        "v1",
+        true,
+        &[ExecutionState::Finished, ExecutionState::Finished],
+    );
+    let v2 = finished_plan_vertex("v2", false, &[ExecutionState::Running]);
+    let executor = Arc::new(TestExecutor::new());
+    let context = Arc::new(FinishedPlanContext {
+        executor: Arc::clone(&executor),
+        has_finished: AtomicBool::new(true),
+    });
+    let calculator = Arc::new(
+        koral_runtime::checkpoint::DefaultCheckpointPlanCalculator::new(
+            JOB_ID,
+            context,
+            vec![
+                v1 as Arc<dyn CheckpointJobVertex>,
+                v2 as Arc<dyn CheckpointJobVertex>,
+            ],
+        ),
+    );
+    let (coordinator, executor, _timer, counter) = trigger_fixture_with_executor(
+        calculator as Arc<dyn CheckpointPlanCalculator>,
+        recording_callback(),
+        Arc::clone(&executor),
+    );
+
+    // Nothing should be happening yet.
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+    assert_eq!(counter.get(), 1);
+
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    let error = future.get().expect_err("the plan must fail");
+    assert!(
+        error.to_string().contains(
+            "Some tasks of the job have already finished and checkpointing with finished \
+             tasks is not enabled."
+        ),
+        "unexpected message: {error}"
+    );
+    // The id counter must not have been touched: the plan failed before any
+    // checkpoint was allocated.
+    assert_eq!(counter.get(), 1);
+
+    // Still, nothing should be happening.
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+}
+
+/// Flink `testCheckpointAbortsIfTriggerTasksAreFinishedAndIOException`: the
+/// same finished-trigger-vertex, flag-off failure, but with a storage that
+/// would fail the location step and an id counter that records its own
+/// calls, to prove the plan failure is reached before either is touched.
+#[test]
+fn a_trigger_with_a_finished_vertex_never_touches_failing_storage_or_the_id_counter() {
+    let v1 = finished_plan_vertex("v1", true, &[ExecutionState::Finished]);
+    let v2 = finished_plan_vertex("v2", false, &[ExecutionState::Running]);
+    let executor = Arc::new(TestExecutor::new());
+    let context = Arc::new(FinishedPlanContext {
+        executor: Arc::clone(&executor),
+        has_finished: AtomicBool::new(true),
+    });
+    let calculator = Arc::new(
+        koral_runtime::checkpoint::DefaultCheckpointPlanCalculator::new(
+            JOB_ID,
+            context,
+            vec![
+                v1 as Arc<dyn CheckpointJobVertex>,
+                v2 as Arc<dyn CheckpointJobVertex>,
+            ],
+        ),
+    );
+
+    let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_checkpoint_interval(10)
+        .set_checkpoint_timeout(10)
+        .set_max_concurrent_checkpoints(1)
+        .set_tolerable_checkpoint_failure_number(0)
+        .build();
+    let sink = Arc::new(OrderSink {
+        order: Mutex::new(Vec::new()),
+    });
+    let coordinator = Arc::new(
+        CheckpointCoordinator::new(
+            JOB_ID,
+            configuration,
+            Arc::new(OrderStorage {
+                sink: Arc::clone(&sink),
+                fail_location: true,
+            }),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
+            Arc::new(OrderCounter {
+                sink: Arc::clone(&sink),
+            }),
+            Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
+            CheckpointsCleaner::new(),
+            Arc::new(CheckpointFailureManager::new(
+                0,
+                recording_callback() as Arc<dyn FailJobCallback>,
+            )),
+            calculator as Arc<dyn CheckpointPlanCalculator>,
+            TestProcessingTimeService::with_current_time(0).get_clock(),
+            Arc::new(TestTimer::new()) as Arc<dyn koral_runtime::coordination::Timer>,
+            Vec::new(),
+        )
+        .expect("the coordinator is constructed"),
+    );
+
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert!(future.get().is_err(), "the plan must fail");
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+    assert!(
+        sink.order.lock().unwrap().is_empty(),
+        "the id counter and the storage location must never be reached when the plan fails"
+    );
+}
+
+/// Flink `testCheckpointTriggeredAfterSomeTasksFinishedIfAllowed`, minus the
+/// stats assertions (statistics are deferred).
+#[test]
+fn a_trigger_succeeds_and_completes_from_only_the_running_tasks_when_finished_tasks_are_allowed() {
+    let v1_operator = OperatorId::new(201);
+    let v2_operator = OperatorId::new(202);
+    let v1 = finished_plan_vertex_with_operators(
+        "v1",
+        true,
+        &[
+            ExecutionState::Finished,
+            ExecutionState::Finished,
+            ExecutionState::Running,
+        ],
+        vec![v1_operator],
+    );
+    let v2 = finished_plan_vertex_with_operators(
+        "v2",
+        false,
+        &[
+            ExecutionState::Running,
+            ExecutionState::Finished,
+            ExecutionState::Running,
+        ],
+        vec![v2_operator],
+    );
+    let executor = Arc::new(TestExecutor::new());
+    let context = Arc::new(FinishedPlanContext {
+        executor: Arc::clone(&executor),
+        has_finished: AtomicBool::new(true),
+    });
+    let calculator = Arc::new(
+        koral_runtime::checkpoint::DefaultCheckpointPlanCalculator::new_with_allow_checkpoints_after_tasks_finished(
+            JOB_ID,
+            context,
+            vec![
+                Arc::clone(&v1) as Arc<dyn CheckpointJobVertex>,
+                Arc::clone(&v2) as Arc<dyn CheckpointJobVertex>,
+            ],
+            true,
+        ),
+    );
+    let (coordinator, executor, _timer, _counter) = trigger_fixture_with_executor(
+        calculator as Arc<dyn CheckpointPlanCalculator>,
+        recording_callback(),
+        Arc::clone(&executor),
+    );
+
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+
+    // Triggering succeeds despite the finished tasks, because the flag is on.
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert!(!future.is_done());
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 1);
+
+    let checkpoint_id = *coordinator
+        .get_pending_checkpoints()
+        .keys()
+        .next()
+        .expect("one pending checkpoint");
+
+    // Exactly the running tasks were triggered; the finished ones were not.
+    for vertex in [&v1, &v2] {
+        for task in vertex.tasks.lock().unwrap().iter() {
+            assert_eq!(
+                task.was_triggered(),
+                task.state == ExecutionState::Running,
+                "{} subtask {} triggered mismatch",
+                vertex.name,
+                task.subtask_index
+            );
+        }
+    }
+
+    // Only the running tasks need to acknowledge; the finished ones were
+    // never asked to, so they are absent from `tasks_to_wait_for`.
+    let v1_task_2 = Arc::clone(&v1.tasks.lock().unwrap()[2]);
+    let (v2_task_0, v2_task_2) = {
+        let v2_tasks = v2.tasks.lock().unwrap();
+        (Arc::clone(&v2_tasks[0]), Arc::clone(&v2_tasks[2]))
+    };
+    let running_tasks = [v1_task_2, v2_task_0, v2_task_2];
+    for task in &running_tasks {
+        assert!(
+            coordinator
+                .receive_acknowledge_message(AcknowledgeCheckpoint::new(
+                    JOB_ID,
+                    checkpoint_id,
+                    task.attempt(),
+                ))
+                .expect("the running task's acknowledgement succeeds")
+        );
+    }
+    executor.run_all();
+
+    assert!(
+        future.is_done(),
+        "the checkpoint completes from only the running tasks"
+    );
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+
+    // `PendingCheckpoint::finalize_checkpoint` must call
+    // `fulfill_finished_task_status`: the finished subtasks that never
+    // acknowledged any state (0 and 1 on v1, 1 on v2) must still show up as
+    // finished, and the running subtasks must not.
+    let completed = future.get().expect("the checkpoint completes");
+    let operator_states = completed.operator_states();
+    let v1_state = operator_states
+        .get(&v1_operator)
+        .expect("v1's operator state is present");
+    assert!(!v1_state.is_fully_finished());
+    assert!(
+        v1_state
+            .state(0)
+            .expect("subtask 0 reported finished")
+            .is_finished()
+    );
+    assert!(
+        v1_state
+            .state(1)
+            .expect("subtask 1 reported finished")
+            .is_finished()
+    );
+    assert!(v1_state.state(2).is_none());
+
+    let v2_state = operator_states
+        .get(&v2_operator)
+        .expect("v2's operator state is present");
+    assert!(!v2_state.is_fully_finished());
+    assert!(
+        v2_state
+            .state(1)
+            .expect("subtask 1 reported finished")
+            .is_finished()
+    );
+    assert!(v2_state.state(0).is_none());
+    assert!(v2_state.state(2).is_none());
 }
 
 struct PanicTask;

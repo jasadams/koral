@@ -49,7 +49,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpointing::async_checkpoint` | `streaming.runtime.tasks.AsyncCheckpointRunnable` and the task-side `OperatorSnapshotFutures` | Finalizes per-operator futures, reports the task snapshot, declines failures and discards on abort/close |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState,FullyFinishedOperatorState,FinishedOperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.{CheckpointPlan,FinishedTaskStateProvider}` | Serialized list state per subtask, `fully_finished`/`finished`/`is_task_(deployed_as_)finished` flags standing in for Flink's finished-state subclasses, and the narrow execution-graph plan view (folding `FinishedTaskStateProvider` directly into `CheckpointPlan`) used by the pending checkpoint |
 | `jobgraph::{JobEdge,DistributionPattern}` | `jobgraph.{JobEdge,DistributionPattern}` | Edge source vertex and distribution pattern, restricted to what the after-tasks-finish plan calculation needs |
-| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned and batch fields are deferred. The `enableCheckpointsAfterTasksFinish` configuration option is deferred; the plan calculator's own `allow_checkpoints_after_tasks_finished` seam is implemented |
+| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned and batch fields are deferred. `CheckpointCoordinatorConfiguration::enable_checkpoints_after_tasks_finish` carries the already-resolved flag; reading the `execution.checkpointing.checkpoints-after-tasks-finish` job configuration option into it is deferred |
 
 These are library components: executors and timers are injected, and the
 runtime code creates no threads. The sink drivers and source output run on the
@@ -156,8 +156,14 @@ and logs the exception.
 `CheckpointCoordinator::receive_acknowledge_message` stores each task's list
 state, treats duplicate and unknown attempts as no-ops, completes the checkpoint
 when every task has acknowledged, and reports late acknowledgements for recently
-expired ids. A decline aborts the pending checkpoint with the task's typed
-exception. Completion finalizes the pending checkpoint, adds it to the completed
+expired ids. A deployed-as-finished snapshot instead reports
+`report_task_finished_on_restore` and skips the list-state loop entirely; a
+snapshot whose operators called their finish method also reports
+`report_task_has_finished_operators` after the list-state loop runs. A decline
+aborts the pending checkpoint with the task's typed exception. Completion
+finalizes the pending checkpoint (calling `fulfill_finished_task_status` on the
+plan before writing the metadata, so fully finished and finished-on-restore
+operators are filled in), adds it to the completed
 store (subsuming the oldest retained checkpoint), records the success in the
 failure manager, completes the request future, removes the pending entry, pumps
 queued requests, aborts older pending checkpoints with `CHECKPOINT_SUBSUMED`,
@@ -436,11 +442,18 @@ not `koral-runtime` dependencies.
   tasks with no running precedent trigger, finished tasks and fully finished
   job vertices are tracked, and `fulfill_finished_task_status` fills in
   `FullyFinishedOperatorState`/`FinishedOperatorSubtaskState` equivalents).
-  Not yet wired in: `PendingCheckpoint` does not call
-  `fulfill_finished_task_status` from its own finalize path, restore does not
-  deploy a fully finished operator as finished on restore, the task side does
-  not report `report_task_finished_on_restore`/`report_task_has_finished_operators`,
-  and the aligned barrier handler does not treat end of partition as aligned.
+  `PendingCheckpoint::acknowledge_task` reports a deployed-as-finished or
+  task-finished snapshot to the plan, and `finalize_checkpoint` calls
+  `fulfill_finished_task_status` before writing the metadata.
+  `CheckpointCoordinatorConfiguration::enable_checkpoints_after_tasks_finish`
+  is the already-resolved flag the plan calculator takes; a composition root
+  still has to build that calculator with the flag and inject it, since the
+  coordinator and `CheckpointPlanCalculator` are already calculator-agnostic.
+  Not yet wired in: restore does not deploy a fully finished operator as
+  finished on restore, the task side (`SubtaskCheckpointCoordinatorImpl`,
+  `AsyncCheckpointRunnable`) does not produce a deployed-as-finished or
+  task-finished snapshot to acknowledge with, and the aligned barrier handler
+  does not treat end of partition as aligned.
   Union list state's partial-finishing checks are deferred with union list
   state itself. A vertex with no current attempt is represented by omitting
   that task; Flink's null-attempt check is deferred. `OperatorState`'s

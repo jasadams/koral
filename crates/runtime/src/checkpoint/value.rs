@@ -415,8 +415,11 @@ const MAX_MIN_PAUSE: i64 = 365 * 24 * 60 * 60 * 1_000;
 /// Flink `CheckpointCoordinatorConfiguration`.
 ///
 /// Only the in-scope fields are present. Backlog intervals, unaligned
-/// checkpoints, FLIP-147, output recovery and directory creation are deferred
-/// with those features.
+/// checkpoints, output recovery and directory creation are deferred with
+/// those features. `enable_checkpoints_after_tasks_finish` is the
+/// already-resolved flag the plan calculator takes; reading it from the
+/// `execution.checkpointing.checkpoints-after-tasks-finish` job configuration
+/// option is a different, deferred concern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointCoordinatorConfiguration {
     checkpoint_interval: i64,
@@ -427,6 +430,7 @@ pub struct CheckpointCoordinatorConfiguration {
     checkpoint_retention_policy: CheckpointRetentionPolicy,
     is_exactly_once: bool,
     checkpoint_id_of_ignored_in_flight_data: i64,
+    enable_checkpoints_after_tasks_finish: bool,
 }
 
 impl CheckpointCoordinatorConfiguration {
@@ -466,6 +470,11 @@ impl CheckpointCoordinatorConfiguration {
         self.checkpoint_id_of_ignored_in_flight_data
     }
 
+    /// Flink's `isEnableCheckpointsAfterTasksFinish`.
+    pub const fn is_enable_checkpoints_after_tasks_finish(&self) -> bool {
+        self.enable_checkpoints_after_tasks_finish
+    }
+
     /// Flink's `isCheckpointingEnabled`: a finite, positive interval.
     pub const fn is_checkpointing_enabled(&self) -> bool {
         self.checkpoint_interval > 0 && self.checkpoint_interval < DISABLED_CHECKPOINT_INTERVAL
@@ -488,6 +497,7 @@ pub struct CheckpointCoordinatorConfigurationBuilder {
     checkpoint_retention_policy: CheckpointRetentionPolicy,
     is_exactly_once: bool,
     checkpoint_id_of_ignored_in_flight_data: i64,
+    enable_checkpoints_after_tasks_finish: bool,
 }
 
 impl Default for CheckpointCoordinatorConfigurationBuilder {
@@ -501,6 +511,7 @@ impl Default for CheckpointCoordinatorConfigurationBuilder {
             checkpoint_retention_policy: CheckpointRetentionPolicy::NeverRetainAfterTermination,
             is_exactly_once: true,
             checkpoint_id_of_ignored_in_flight_data: 0,
+            enable_checkpoints_after_tasks_finish: false,
         }
     }
 }
@@ -546,6 +557,11 @@ impl CheckpointCoordinatorConfigurationBuilder {
         self
     }
 
+    pub fn set_enable_checkpoints_after_tasks_finish(mut self, enable: bool) -> Self {
+        self.enable_checkpoints_after_tasks_finish = enable;
+        self
+    }
+
     pub fn build(self) -> CheckpointCoordinatorConfiguration {
         assert!(
             self.checkpoint_interval >= MINIMAL_CHECKPOINT_TIME
@@ -566,6 +582,7 @@ impl CheckpointCoordinatorConfigurationBuilder {
             checkpoint_retention_policy: self.checkpoint_retention_policy,
             is_exactly_once: self.is_exactly_once,
             checkpoint_id_of_ignored_in_flight_data: self.checkpoint_id_of_ignored_in_flight_data,
+            enable_checkpoints_after_tasks_finish: self.enable_checkpoints_after_tasks_finish,
         }
     }
 }
