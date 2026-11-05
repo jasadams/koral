@@ -20,9 +20,11 @@
 //!
 //! The coordinator lock is Flink's reentrant monitor. Flink synchronizes almost
 //! every coordinator method on it; the port uses
-//! `parking_lot::ReentrantMutex<()>` for the same re-entry behaviour and keeps
-//! the pending map and request decider in short-lived inner mutexes so no lock
-//! is held across cleaner or executor callbacks. Periodic scheduling and the
+//! `parking_lot::ReentrantMutex<()>` for the same re-entry behaviour and holds
+//! it across cleaner and executor callbacks exactly where Flink synchronizes.
+//! The pending map and request decider use short-lived inner mutexes; those are
+//! never held across callbacks, and rejected requests are drained under the
+//! decider lock and completed after it is released. Periodic scheduling and the
 //! trigger path arrive with the next slices; until then the decider's
 //! reschedule callback and the post-cleanup trigger request are unreachable
 //! no-ops.
@@ -175,6 +177,15 @@ impl CheckpointCoordinator {
         self.abort_pending_checkpoints_with(|_| true, &exception);
     }
 
+    /// Test-visible wrapper for the internal queued+pending abort path.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn abort_pending_and_queued_checkpoints_for_testing(
+        &self,
+        exception: &CheckpointException,
+    ) {
+        self.abort_pending_and_queued_checkpoints(exception);
+    }
+
     /// Adds a pending checkpoint for tests; the trigger path is the production
     /// registration point.
     #[cfg(any(test, feature = "test-utils"))]
@@ -192,14 +203,17 @@ impl CheckpointCoordinator {
         is_triggering: bool,
         last_completion_ms: i64,
     ) -> Option<Arc<crate::checkpoint::decider::CheckpointTriggerRequest>> {
-        self.inner
+        let decision = self
+            .inner
             .request_decider
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .choose_request_to_execute(request, is_triggering, last_completion_ms)
+            .decide_request_to_execute(request, is_triggering, last_completion_ms);
+        // Complete rejected requests after releasing the decider lock.
+        decision.finish()
     }
 
-    pub fn abort_pending_and_queued_checkpoints(&self, exception: &CheckpointException) {
+    pub(crate) fn abort_pending_and_queued_checkpoints(&self, exception: &CheckpointException) {
         let _guard = self.inner.lock.lock();
         // Drain under the decider lock, then fail the requests after releasing
         // it: a completion callback may call back into the coordinator.

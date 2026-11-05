@@ -215,6 +215,7 @@ fn fixture_with_callback(callback: Arc<RecordingCallback>) -> Fixture {
     let (coordinator, cleaner, executor) = coordinator_with_failure(
         Arc::clone(&counter),
         Arc::clone(&callback) as Arc<dyn FailJobCallback>,
+        0,
     );
     callback.link(&coordinator);
     Fixture {
@@ -229,6 +230,7 @@ fn fixture_with_callback(callback: Arc<RecordingCallback>) -> Fixture {
 fn coordinator_with_failure(
     counter: Arc<StandaloneCheckpointIdCounter>,
     failure: Arc<dyn FailJobCallback>,
+    min_pause: i64,
 ) -> (
     Arc<CheckpointCoordinator>,
     CheckpointsCleaner,
@@ -238,6 +240,7 @@ fn coordinator_with_failure(
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(1)
+        .set_min_pause_between_checkpoints(min_pause)
         .set_tolerable_checkpoint_failure_number(0)
         .build();
     let failure_manager = Arc::new(CheckpointFailureManager::new(0, failure));
@@ -384,6 +387,7 @@ fn abort_removes_the_entry_even_when_the_failure_callback_panics() {
     let (coordinator, _, _) = coordinator_with_failure(
         Arc::new(StandaloneCheckpointIdCounter::new()),
         Arc::new(PanickingCallback),
+        0,
     );
     let (checkpoint, _) = pending(9);
     coordinator.add_pending_checkpoint_for_testing(Arc::clone(&checkpoint));
@@ -447,7 +451,7 @@ fn queued_request_failure_releases_the_decider_lock_before_callbacks() {
         .when_complete(Box::new(move |_| {
             // Re-enter the coordinator's queued-request path while it is completing
             // requests; this needs the decider lock and would deadlock if held.
-            coordinator_for_listener.abort_pending_and_queued_checkpoints(
+            coordinator_for_listener.abort_pending_and_queued_checkpoints_for_testing(
                 &CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
             );
             called_back_for_listener.store(true, Ordering::SeqCst);
@@ -462,9 +466,9 @@ fn queued_request_failure_releases_the_decider_lock_before_callbacks() {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let coordinator_for_abort = Arc::clone(&coordinator);
     std::thread::spawn(move || {
-        coordinator_for_abort.abort_pending_and_queued_checkpoints(&CheckpointException::new(
-            CheckpointFailureReason::CheckpointDeclined,
-        ));
+        coordinator_for_abort.abort_pending_and_queued_checkpoints_for_testing(
+            &CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
+        );
         done_tx.send(()).expect("the test waits");
     });
     done_rx
@@ -581,4 +585,144 @@ fn the_cleaner_count_supplier_queues_a_request() {
         "requests wait while more cleanups than attempts are running"
     );
     fixture.executor.run_all();
+}
+
+fn assert_reentrant_enqueue_completes(
+    coordinator: Arc<CheckpointCoordinator>,
+    listener_request: Arc<CheckpointTriggerRequest>,
+    enqueued_request: Arc<CheckpointTriggerRequest>,
+    is_triggering: bool,
+    last_completion_ms: i64,
+) {
+    let signalled = Arc::new(AtomicBool::new(false));
+    let signalled_for_callback = Arc::clone(&signalled);
+    let coordinator_for_callback = Arc::clone(&coordinator);
+    listener_request
+        .completion_future()
+        .when_complete(Box::new(move |_| {
+            // Re-enter the decider while the completion is being delivered.
+            let follow_up = Arc::new(CheckpointTriggerRequest::new_with_timestamp(
+                CheckpointProperties::for_checkpoint(
+                    CheckpointRetentionPolicy::NeverRetainAfterTermination,
+                ),
+                true,
+                5,
+            ));
+            let _ =
+                coordinator_for_callback.enqueue_trigger_request_for_testing(follow_up, true, 0);
+            signalled_for_callback.store(true, Ordering::SeqCst);
+        }));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = coordinator.enqueue_trigger_request_for_testing(
+            enqueued_request,
+            is_triggering,
+            last_completion_ms,
+        );
+        done_tx.send(()).expect("the test waits");
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the completion must not deadlock on the decider lock");
+    assert!(signalled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_minimum_pause_drop_completes_unlocked() {
+    let (coordinator, _, _) = coordinator_with_failure(
+        Arc::new(StandaloneCheckpointIdCounter::new()),
+        Arc::new(RecordingCallback {
+            failures: Mutex::new(Vec::new()),
+            coordinator: Mutex::new(None),
+            observed_pending: Mutex::new(None),
+        }),
+        10,
+    );
+    let request = Arc::new(CheckpointTriggerRequest::new_with_timestamp(
+        CheckpointProperties::for_checkpoint(
+            CheckpointRetentionPolicy::NeverRetainAfterTermination,
+        ),
+        true,
+        0,
+    ));
+    assert_reentrant_enqueue_completes(coordinator, Arc::clone(&request), request, false, 0);
+}
+
+#[test]
+fn a_queue_full_rejection_completes_unlocked() {
+    let fixture = fixture();
+    for _ in 0..1000 {
+        let request = Arc::new(CheckpointTriggerRequest::new_with_timestamp(
+            CheckpointProperties::for_checkpoint(
+                CheckpointRetentionPolicy::NeverRetainAfterTermination,
+            ),
+            false,
+            0,
+        ));
+        assert!(
+            fixture
+                .coordinator
+                .enqueue_trigger_request_for_testing(request, true, 0)
+                .is_none()
+        );
+    }
+    let rejected = Arc::new(CheckpointTriggerRequest::new_with_timestamp(
+        CheckpointProperties::for_checkpoint(
+            CheckpointRetentionPolicy::NeverRetainAfterTermination,
+        ),
+        false,
+        0,
+    ));
+    assert_reentrant_enqueue_completes(
+        Arc::clone(&fixture.coordinator),
+        Arc::clone(&rejected),
+        rejected,
+        true,
+        0,
+    );
+}
+
+#[test]
+fn a_pop_last_drop_completes_unlocked() {
+    let fixture = fixture();
+    let mut lowest_priority = None;
+    for timestamp in 1..=1000 {
+        let request = Arc::new(CheckpointTriggerRequest::new_with_timestamp(
+            CheckpointProperties::for_checkpoint(
+                CheckpointRetentionPolicy::NeverRetainAfterTermination,
+            ),
+            true,
+            timestamp,
+        ));
+        if timestamp == 1000 {
+            lowest_priority = Some(Arc::clone(&request));
+        }
+        assert!(
+            fixture
+                .coordinator
+                .enqueue_trigger_request_for_testing(request, true, 0)
+                .is_none()
+        );
+    }
+    let newest = Arc::new(CheckpointTriggerRequest::new_with_timestamp(
+        CheckpointProperties::for_checkpoint(
+            CheckpointRetentionPolicy::NeverRetainAfterTermination,
+        ),
+        true,
+        0,
+    ));
+    assert_reentrant_enqueue_completes(
+        Arc::clone(&fixture.coordinator),
+        Arc::clone(
+            lowest_priority
+                .as_ref()
+                .expect("the lowest-priority request"),
+        ),
+        newest,
+        true,
+        0,
+    );
+    let dropped = lowest_priority.expect("the lowest-priority request");
+    assert!(dropped.completion_future().is_done());
 }

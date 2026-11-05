@@ -40,6 +40,7 @@ pub use completed::{Checkpoint, CompletedCheckpoint, DiscardObject, NoopDiscardO
 pub use coordinator::CheckpointCoordinator;
 pub use decider::{
     CheckpointRequestDecider, CheckpointTriggerRequest, DEFAULT_MAX_QUEUED_REQUESTS,
+    RequestDecision,
 };
 pub use failure_manager::{
     CheckpointFailureManager, EXCEEDED_CHECKPOINT_TOLERABLE_FAILURE_MESSAGE, FailJobCallback,
