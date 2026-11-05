@@ -13,23 +13,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Modified for Koral from flink-runtime checkpoint/
-// {CheckpointPlan,CheckpointPlanCalculatorContext}.java and the execution
-// graph accessors used by PendingCheckpoint at
+// {CheckpointPlan,CheckpointPlanCalculatorContext,FinishedTaskStateProvider}.java
+// and the execution graph accessors used by PendingCheckpoint at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
 //! Narrow execution-graph view used by the checkpoint coordinator.
 //!
 //! Flink's `CheckpointPlan` and `ExecutionJobVertex` expose much more than the
-//! AckedCheckpoint path needs. The two traits below keep only the members the
-//! pending checkpoint, plan calculator and coordinator call. Finished-state
-//! reporting is part of the deferred after-tasks-finish checkpoint feature, so
-//! the plan carries only the tasks that must acknowledge.
+//! AckedCheckpoint path needs. The traits below keep only the members the
+//! pending checkpoint, plan calculator and coordinator call.
+//!
+//! Flink's `CheckpointPlan extends FinishedTaskStateProvider`; this port folds
+//! `FinishedTaskStateProvider`'s members directly into `CheckpointPlan` with
+//! default no-op implementations, since the split exists only for Java's
+//! interface segregation and `DefaultCheckpointPlan` is the sole real
+//! implementation of either. Every other implementor of this trait (test
+//! doubles that do not exercise checkpoints-after-tasks-finish) keeps the
+//! defaults unchanged.
 
+use crate::checkpoint::operator_state::{FullyFinishedOperatorStateError, OperatorState};
 use crate::checkpoint::restore::JobManagerTaskRestore;
 use crate::concurrent::CompletableFuture;
 use crate::coordination::ExecutionAttemptId;
 use crate::executor_notifier::Executor;
-use crate::jobgraph::{ExecutionState, JobVertexId, OperatorId};
+use crate::jobgraph::{ExecutionState, JobEdge, JobVertexId, OperatorId};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Flink `ExecutionJobVertex`, restricted to the checkpoint-relevant members.
@@ -46,6 +54,14 @@ pub trait CheckpointJobVertex: Send + Sync {
 
     /// The task attempts of this vertex, in subtask order.
     fn task_vertices(&self) -> Vec<Arc<dyn CheckpointTask>>;
+
+    /// Flink's `JobVertex::getInputs`, restricted to the source vertex and
+    /// distribution pattern the after-tasks-finish plan calculation needs.
+    /// Defaults to no inputs, matching every test double that models a
+    /// source vertex or does not exercise the finished-task plan branch.
+    fn inputs(&self) -> Vec<JobEdge> {
+        Vec::new()
+    }
 }
 
 /// Flink `Execution`, restricted to the checkpoint-relevant members.
@@ -82,10 +98,7 @@ pub trait CheckpointTask: Send + Sync {
     fn set_initial_state(&self, restore: JobManagerTaskRestore);
 }
 
-/// Flink `CheckpointPlan`.
-///
-/// The task list is fixed when the plan is created. Later slices add the
-/// finished-task queries together with their feature.
+/// Flink `CheckpointPlan` (`extends FinishedTaskStateProvider`).
 pub trait CheckpointPlan: Send + Sync {
     /// The tasks whose acknowledgement completes the checkpoint.
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>>;
@@ -95,6 +108,43 @@ pub trait CheckpointPlan: Send + Sync {
 
     /// The tasks that must commit their state after the barrier.
     fn tasks_to_commit(&self) -> Vec<Arc<dyn CheckpointTask>>;
+
+    /// Flink's `getFinishedTasks`: tasks already finished when this
+    /// checkpoint was planned.
+    fn finished_tasks(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        Vec::new()
+    }
+
+    /// Flink's `getFullyFinishedJobVertex`: job vertices every one of whose
+    /// tasks is finished when this checkpoint was planned.
+    fn fully_finished_job_vertex(&self) -> Vec<Arc<dyn CheckpointJobVertex>> {
+        Vec::new()
+    }
+
+    /// Flink's `mayHaveFinishedTasks`: whether this plan supports
+    /// checkpoints after some tasks finished.
+    fn may_have_finished_tasks(&self) -> bool {
+        false
+    }
+
+    /// Flink `FinishedTaskStateProvider::reportTaskFinishedOnRestore`.
+    fn report_task_finished_on_restore(&self, _task: Arc<dyn CheckpointTask>) {}
+
+    /// Flink `FinishedTaskStateProvider::reportTaskHasFinishedOperators`.
+    fn report_task_has_finished_operators(&self, _task: Arc<dyn CheckpointTask>) {}
+
+    /// Flink `FinishedTaskStateProvider::fulfillFinishedTaskStatus`. Flink
+    /// also throws `PartialFinishingNotSupportedByStateException` for a
+    /// partially finished vertex using union list state; that check is
+    /// deferred with union list state (see `docs/flink-port.md`), so the
+    /// only in-scope error source is `OperatorState::put_state`/
+    /// `set_coordinator_state` on an already fully finished operator state.
+    fn fulfill_finished_task_status(
+        &self,
+        _operator_states: &mut HashMap<OperatorId, OperatorState>,
+    ) -> Result<(), FullyFinishedOperatorStateError> {
+        Ok(())
+    }
 }
 
 /// Flink `CheckpointPlanCalculator`.
@@ -107,7 +157,7 @@ pub trait CheckpointPlanCalculatorContext: Send + Sync {
     /// The executor the plan is calculated on, normally the job main thread.
     fn main_executor(&self) -> Arc<dyn Executor>;
 
-    /// Whether any task has already finished. The finished-task plan is
-    /// deferred with FLIP-147, so a true value fails the calculation.
+    /// Whether any task has already finished. A true value fails the
+    /// calculation unless the calculator's after-tasks-finish flag is set.
     fn has_finished_tasks(&self) -> bool;
 }

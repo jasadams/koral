@@ -3703,7 +3703,9 @@ fn restore_operator_state(
 ) -> OperatorState {
     let mut state = OperatorState::new(operator_id, parallelism, max_parallelism);
     for (index, bytes) in states.iter().enumerate() {
-        state.put_state(index, OperatorSubtaskState::new(bytes.to_vec()));
+        state
+            .put_state(index, OperatorSubtaskState::new(bytes.to_vec()))
+            .unwrap();
     }
     state
 }
@@ -4136,7 +4138,7 @@ fn restore_coordinator_with(
 fn the_global_restore_resets_coordinators_with_the_checkpoint_state() {
     let operator = OperatorId::new(1);
     let mut state = restore_operator_state(operator, 1, 128, &[&[1]]);
-    state.set_coordinator_state(Some(vec![7, 8]));
+    state.set_coordinator_state(Some(vec![7, 8])).unwrap();
     let store = restore_store(restore_checkpoint(9, HashMap::from([(operator, state)])));
     let context = RecordingCoordinatorContext::new(operator);
     let coordinator = restore_coordinator_with(
@@ -5031,7 +5033,7 @@ fn a_panicking_abort_in_the_snapshot_continuation_does_not_wedge_the_coordinator
 fn a_restore_with_a_real_holder_resets_the_coordinator_on_its_thread() {
     let operator = OperatorId::new(1);
     let mut state = restore_operator_state(operator, 1, 128, &[&[1]]);
-    state.set_coordinator_state(Some(vec![7]));
+    state.set_coordinator_state(Some(vec![7])).unwrap();
     let store = restore_store(restore_checkpoint(9, HashMap::from([(operator, state)])));
     let holder_executor = HolderExecutor::new();
     let coordinator_state = Arc::new(Mutex::new(EndToEndCoordinator::default()));

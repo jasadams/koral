@@ -36,7 +36,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
-| `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan: every source triggers, every task waits and commits; runs on the injected main executor |
+| `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan (every source triggers, every task waits and commits) and the FLIP-147 after-tasks-finish plan (only running tasks with no running precedent trigger; finished tasks and fully finished job vertices are tracked and fulfilled into `OperatorState`); runs on the injected main executor |
 | `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, trigger, scheduler, aborts, shutdown, acknowledgement/decline, completion) | Starts the id counter, calculates the plan, creates and dispatches pending checkpoints, runs the periodic scheduler, aborts pending/queued checkpoints through the failure manager, and completes acknowledged checkpoints into the store with subsumption and completion notifications |
 | `stream_task` | `io.network.api.{CheckpointBarrier,CancelCheckpointMarker}`, `partition.consumer.CheckpointableInput`, `jobgraph.tasks.CheckpointableTask` and `streaming.runtime.io.checkpointing.{SingleCheckpointBarrierHandler,BarrierHandlerState,WaitingForFirstBarrier,CollectingBarriers,ChannelState}` | Aligned barrier values and handler: blocks consumption for the first barrier, triggers on the last aligned barrier, resumes late channels, and aborts on cancellation, subsumption or end of partition |
 | `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
@@ -47,8 +47,9 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `state::task_state_manager` | `taskmanager.TaskStateManager` | Task-side snapshot reporting, decline and completion/abort notification seam |
 | `checkpointing::subtask` | `streaming.runtime.tasks.{SubtaskCheckpointCoordinator,SubtaskCheckpointCoordinatorImpl}` | Task-side checkpoint registry: ordered snapshot/report, aborted-id tracking, chain hooks and async discard |
 | `checkpointing::async_checkpoint` | `streaming.runtime.tasks.AsyncCheckpointRunnable` and the task-side `OperatorSnapshotFutures` | Finalizes per-operator futures, reports the task snapshot, declines failures and discards on abort/close |
-| `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
-| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
+| `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState,FullyFinishedOperatorState,FinishedOperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.{CheckpointPlan,FinishedTaskStateProvider}` | Serialized list state per subtask, `fully_finished`/`finished`/`is_task_(deployed_as_)finished` flags standing in for Flink's finished-state subclasses, and the narrow execution-graph plan view (folding `FinishedTaskStateProvider` directly into `CheckpointPlan`) used by the pending checkpoint |
+| `jobgraph::{JobEdge,DistributionPattern}` | `jobgraph.{JobEdge,DistributionPattern}` | Edge source vertex and distribution pattern, restricted to what the after-tasks-finish plan calculation needs |
+| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned and batch fields are deferred. The `enableCheckpointsAfterTasksFinish` configuration option is deferred; the plan calculator's own `allow_checkpoints_after_tasks_finished` seam is implemented |
 
 These are library components: executors and timers are injected, and the
 runtime code creates no threads. The sink drivers and source output run on the
@@ -430,18 +431,27 @@ not `koral-runtime` dependencies.
   delay is zero because the configuration has no initial-delay option yet.
   Shutdown matches the pinned Flink: it does not shut down the store, id counter
   or cleaner.
-- The after-tasks-finish plan (FLIP-147) is absent; the plan calculator rejects
-  any finished task as `allowCheckpointsAfterTasksFinished = false`. The
-  constructor stores the `allow_checkpoints_after_tasks_finished` seam, but the
-  finished branch is not implemented. A vertex with no current attempt is
-  represented by omitting that task; Flink's null-attempt check is deferred.
+- The FLIP-147 after-tasks-finish plan is calculated
+  (`DefaultCheckpointPlanCalculator`/`DefaultCheckpointPlan`: only running
+  tasks with no running precedent trigger, finished tasks and fully finished
+  job vertices are tracked, and `fulfill_finished_task_status` fills in
+  `FullyFinishedOperatorState`/`FinishedOperatorSubtaskState` equivalents).
+  Not yet wired in: `PendingCheckpoint` does not call
+  `fulfill_finished_task_status` from its own finalize path, restore does not
+  deploy a fully finished operator as finished on restore, the task side does
+  not report `report_task_finished_on_restore`/`report_task_has_finished_operators`,
+  and the aligned barrier handler does not treat end of partition as aligned.
+  Union list state's partial-finishing checks are deferred with union list
+  state itself. A vertex with no current attempt is represented by omitting
+  that task; Flink's null-attempt check is deferred. `OperatorState`'s
+  `getDiscardables`, `copyWithNewIDs` and `copyAndDiscardInFlightData` are not
+  ported; the second is where preserving the `fully_finished` flag across a
+  copy would matter.
 - Pending-checkpoint master-hook state (including the separate master-trigger
-  completion promise), statistics and after-tasks-finish reporting.
-  `CheckpointPlan` carries only the tasks to wait for; the finished-task queries
-  arrive with FLIP-147. `finalize_checkpoint` holds the checkpoint lock while
-  the storage opens and finalizes the metadata stream, so a storage callback
-  must not re-enter the same pending checkpoint; the cleaner and canceller run
-  unlocked afterwards.
+  completion promise) and statistics. `finalize_checkpoint` holds the
+  checkpoint lock while the storage opens and finalizes the metadata stream,
+  so a storage callback must not re-enter the same pending checkpoint; the
+  cleaner and canceller run unlocked afterwards.
 - Flink's state-handle sets for operator state: a subtask state is the
   serialized `SPLIT_DISTRIBUTE` list and coordinator state is bytes. Keyed,
   channel, broadcast and union state remain deferred.

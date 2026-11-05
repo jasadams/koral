@@ -795,9 +795,92 @@ fn operator_state_rejects_invalid_parallelism_and_subtask_index() {
 
     let mut state = OperatorState::new(OPERATOR_ID, 2, 8);
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        state.put_state(2, OperatorSubtaskState::new(vec![1]));
+        state
+            .put_state(2, OperatorSubtaskState::new(vec![1]))
+            .unwrap();
     }));
     assert!(outcome.is_err(), "an out-of-range subtask index must panic");
+}
+
+/// Flink `FullyFinishedOperatorStateTest.testFullyFinishedOperatorState`.
+/// `testGetDiscardables` is not ported: it exercises channel and raw state
+/// handles, which are deferred with channel state.
+#[test]
+fn a_fully_finished_operator_state_rejects_put_state_and_coordinator_state() {
+    let mut state = OperatorState::new_fully_finished(OPERATOR_ID, 5, 256);
+    assert!(state.is_fully_finished());
+    assert!(state.subtask_states().is_empty());
+    assert_eq!(state.states().count(), 0);
+    assert_eq!(state.number_collected_states(), 0);
+
+    let put_error = state
+        .put_state(0, OperatorSubtaskState::new(Vec::new()))
+        .expect_err("a fully finished operator state refuses new subtask states");
+    assert_eq!(
+        put_error.to_string(),
+        "Could not put state to a fully finished operator state."
+    );
+
+    let coordinator_error = state
+        .set_coordinator_state(Some(vec![1, 2, 3, 4]))
+        .expect_err("a fully finished operator state refuses new coordinator state");
+    assert_eq!(
+        coordinator_error.to_string(),
+        "Could not set coordinator state to a fully finished operator state."
+    );
+}
+
+/// Flink `FinishedOperatorSubtaskState.INSTANCE` and `TaskStateSnapshot`'s
+/// `isTaskFinished`/`isTaskDeployedAsFinished` flags and `FINISHED_ON_RESTORE`
+/// constant.
+#[test]
+fn task_state_snapshot_finished_flags_and_finished_subtask_state() {
+    let running = OperatorSubtaskState::new(vec![1, 2]);
+    assert!(!running.is_finished());
+
+    let finished = OperatorSubtaskState::finished();
+    assert!(finished.is_finished());
+    assert!(!finished.has_state());
+    // Same (empty) list state but a different `finished` flag: the two must
+    // not be equal, unlike a mutant that drops the flag from `PartialEq`.
+    assert_ne!(finished, OperatorSubtaskState::new(Vec::new()));
+
+    let plain = TaskStateSnapshot::new();
+    assert!(!plain.is_task_finished());
+    assert!(!plain.is_task_deployed_as_finished());
+    assert!(!plain.has_state());
+
+    let task_finished_only = TaskStateSnapshot::new_with_task_finished(true);
+    assert!(task_finished_only.is_task_finished());
+    assert!(!task_finished_only.is_task_deployed_as_finished());
+    assert!(!task_finished_only.has_state());
+
+    let task_not_finished = TaskStateSnapshot::new_with_task_finished(false);
+    assert!(!task_not_finished.is_task_finished());
+    assert!(!task_not_finished.is_task_deployed_as_finished());
+
+    let restored_as_finished = TaskStateSnapshot::finished_on_restore();
+    assert!(restored_as_finished.is_task_deployed_as_finished());
+    assert!(restored_as_finished.is_task_finished());
+    // No operator carries bytes, but `has_state` is still true because the
+    // task was deployed as finished.
+    assert!(restored_as_finished.has_state());
+    assert!(
+        restored_as_finished
+            .subtask_state_by_operator_id(OPERATOR_ID)
+            .is_none()
+    );
+
+    let with_finished_subtask = TaskStateSnapshot::new().with_state(OPERATOR_ID, finished.clone());
+    // A finished subtask state carries no bytes, so `has_state` is false
+    // unless the task was also deployed as finished (Flink's
+    // `FinishedOperatorSubtaskState` does not override `hasState`).
+    assert!(!with_finished_subtask.has_state());
+    assert!(!with_finished_subtask.is_task_deployed_as_finished());
+    assert_eq!(
+        with_finished_subtask.subtask_state_by_operator_id(OPERATOR_ID),
+        Some(&finished)
+    );
 }
 
 #[test]

@@ -50,7 +50,9 @@ pub use failure_manager::{
 };
 pub use id_counter::{CheckpointIdCounter, StandaloneCheckpointIdCounter};
 pub use messages::{AcknowledgeCheckpoint, CheckpointResponder, DeclineCheckpoint};
-pub use operator_state::{OperatorState, OperatorSubtaskState, TaskStateSnapshot};
+pub use operator_state::{
+    FullyFinishedOperatorStateError, OperatorState, OperatorSubtaskState, TaskStateSnapshot,
+};
 pub use pending::{PendingCheckpoint, TaskAcknowledgeResult};
 pub use plan::{
     CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointPlanCalculatorContext,

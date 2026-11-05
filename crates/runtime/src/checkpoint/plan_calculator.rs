@@ -16,16 +16,28 @@
 // {DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}.java at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! Flink's default checkpoint-plan calculator for the all-tasks-running case.
+//! Flink's default checkpoint-plan calculator, for the all-tasks-running case
+//! and the FLIP-147 after-tasks-finish case.
 //!
 //! The calculator keeps the vertices and reads their current attempts on every
-//! calculation, as Flink does, so a failover between two plans is observed. The
-//! after-tasks-finish plan (FLIP-147) is deferred: the
-//! `allow_checkpoints_after_tasks_finished` flag is the FLIP-147 seam, but the
-//! finished branch is not implemented. Flink's "task has no current execution"
-//! check has no representation in the narrow task trait; a caller that has no
-//! attempt simply does not return a task for that vertex.
+//! calculation, as Flink does, so a failover between two plans is observed.
+//! Flink's "task has no current execution" check has no representation in the
+//! narrow task trait; a caller that has no attempt simply does not return a
+//! task for that vertex.
+//!
+//! Flink tracks running status per job vertex with a `BitSet` and compares
+//! `cardinality() == size()` to detect "every task of the vertex is running".
+//! `BitSet.size()` is the backing array's bit capacity rounded up to a
+//! multiple of 64, not the logical number of tracked subtasks, so that
+//! comparison only matches a parallelism that happens to be a multiple of 64.
+//! This port tracks running status with a plain `Vec<bool>` sized to the
+//! vertex's parallelism and compares against its logical length instead,
+//! which is the behavior the check is evidently meant to have; see
+//! `docs/flink-port.md`.
 
+use crate::checkpoint::operator_state::{
+    FullyFinishedOperatorStateError, OperatorState, OperatorSubtaskState,
+};
 use crate::checkpoint::plan::{
     CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointPlanCalculatorContext,
     CheckpointTask,
@@ -33,15 +45,117 @@ use crate::checkpoint::plan::{
 use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason};
 use crate::concurrent::CompletableFuture;
 use crate::coordination::JobId;
-use crate::jobgraph::ExecutionState;
+use crate::jobgraph::{DistributionPattern, ExecutionState, JobEdge, JobVertexId, OperatorId};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Flink `DefaultCheckpointPlan` for the in-scope fields.
 pub struct DefaultCheckpointPlan {
     tasks_to_trigger: Vec<Arc<dyn CheckpointTask>>,
     tasks_to_wait_for: Vec<Arc<dyn CheckpointTask>>,
     tasks_to_commit: Vec<Arc<dyn CheckpointTask>>,
+    finished_tasks: Vec<Arc<dyn CheckpointTask>>,
+    may_have_finished_tasks: bool,
+    fully_finished_or_finished_on_restore_vertices:
+        Mutex<HashMap<JobVertexId, Arc<dyn CheckpointJobVertex>>>,
+}
+
+impl DefaultCheckpointPlan {
+    fn new(
+        tasks_to_trigger: Vec<Arc<dyn CheckpointTask>>,
+        tasks_to_wait_for: Vec<Arc<dyn CheckpointTask>>,
+        tasks_to_commit: Vec<Arc<dyn CheckpointTask>>,
+        finished_tasks: Vec<Arc<dyn CheckpointTask>>,
+        fully_finished_job_vertex: Vec<Arc<dyn CheckpointJobVertex>>,
+        may_have_finished_tasks: bool,
+    ) -> Self {
+        let mut vertices = HashMap::new();
+        for vertex in fully_finished_job_vertex {
+            vertices.entry(vertex.job_vertex_id()).or_insert(vertex);
+        }
+        Self {
+            tasks_to_trigger,
+            tasks_to_wait_for,
+            tasks_to_commit,
+            finished_tasks,
+            may_have_finished_tasks,
+            fully_finished_or_finished_on_restore_vertices: Mutex::new(vertices),
+        }
+    }
+
+    /// Flink's `fulfillFullyFinishedOrFinishedOnRestoreOperatorStates`. Takes
+    /// a snapshot of the reported vertices and releases the lock before
+    /// calling into them or failing the `checkState` precondition below, so
+    /// a failure here cannot poison the mutex for later calls on this plan.
+    fn fulfill_fully_finished_or_finished_on_restore_operator_states(
+        &self,
+        operator_states: &mut HashMap<OperatorId, OperatorState>,
+    ) -> Result<(), FullyFinishedOperatorStateError> {
+        let vertices: Vec<Arc<dyn CheckpointJobVertex>> = self
+            .fully_finished_or_finished_on_restore_vertices
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for vertex in &vertices {
+            let tasks = vertex.task_vertices();
+            let parallelism = tasks.len();
+            let max_parallelism = tasks
+                .first()
+                .expect("a job vertex reported fully finished has at least one task")
+                .max_parallelism();
+            for operator_id in vertex.operator_ids() {
+                if let Some(existing) = operator_states.get(&operator_id)
+                    && existing.has_subtask_states()
+                {
+                    return Err(FullyFinishedOperatorStateError::new(
+                        "There should be no states or only coordinator state reported for \
+                         fully finished operators",
+                    ));
+                }
+                operator_states.insert(
+                    operator_id,
+                    OperatorState::new_fully_finished(operator_id, parallelism, max_parallelism),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Flink's `fulfillSubtaskStateForPartiallyFinishedOperators`.
+    fn fulfill_subtask_state_for_partially_finished_operators(
+        &self,
+        operator_states: &mut HashMap<OperatorId, OperatorState>,
+    ) -> Result<(), FullyFinishedOperatorStateError> {
+        for finished_task in &self.finished_tasks {
+            let vertex = finished_task.job_vertex();
+            let tasks = vertex.task_vertices();
+            let parallelism = tasks.len();
+            let max_parallelism = tasks
+                .first()
+                .expect("a job vertex with a finished task has at least one task")
+                .max_parallelism();
+            for operator_id in vertex.operator_ids() {
+                if operator_states
+                    .get(&operator_id)
+                    .is_some_and(OperatorState::is_fully_finished)
+                {
+                    continue;
+                }
+                let operator_state = operator_states.entry(operator_id).or_insert_with(|| {
+                    OperatorState::new(operator_id, parallelism, max_parallelism)
+                });
+                operator_state.put_state(
+                    finished_task.parallel_subtask_index(),
+                    OperatorSubtaskState::finished(),
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CheckpointPlan for DefaultCheckpointPlan {
@@ -55,6 +169,52 @@ impl CheckpointPlan for DefaultCheckpointPlan {
 
     fn tasks_to_commit(&self) -> Vec<Arc<dyn CheckpointTask>> {
         self.tasks_to_commit.clone()
+    }
+
+    fn finished_tasks(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.finished_tasks.clone()
+    }
+
+    fn fully_finished_job_vertex(&self) -> Vec<Arc<dyn CheckpointJobVertex>> {
+        self.fully_finished_or_finished_on_restore_vertices
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn may_have_finished_tasks(&self) -> bool {
+        self.may_have_finished_tasks
+    }
+
+    fn report_task_finished_on_restore(&self, task: Arc<dyn CheckpointTask>) {
+        let vertex = task.job_vertex();
+        self.fully_finished_or_finished_on_restore_vertices
+            .lock()
+            .unwrap()
+            .entry(vertex.job_vertex_id())
+            .or_insert(vertex);
+    }
+
+    // `report_task_has_finished_operators` keeps the trait's no-op default:
+    // Flink uses it only to detect a partially operator-finished vertex using
+    // UnionListState, and that check is deferred with union list state (see
+    // `docs/flink-port.md`), so there is nothing yet to accumulate the count
+    // for.
+
+    fn fulfill_finished_task_status(
+        &self,
+        operator_states: &mut HashMap<OperatorId, OperatorState>,
+    ) -> Result<(), FullyFinishedOperatorStateError> {
+        if !self.may_have_finished_tasks {
+            return Ok(());
+        }
+        // Flink also checks here that no partially (operator-)finished vertex
+        // used UnionListState; union list state is deferred (see
+        // `docs/flink-port.md`), so that check has no Koral equivalent yet.
+        self.fulfill_fully_finished_or_finished_on_restore_operator_states(operator_states)?;
+        self.fulfill_subtask_state_for_partially_finished_operators(operator_states)
     }
 }
 
@@ -81,9 +241,8 @@ impl DefaultCheckpointPlanCalculator {
         )
     }
 
-    /// Stores the FLIP-147 seam flag. The finished-task plan itself is deferred;
-    /// enabling the flag currently skips the "not enabled" failure and lets the
-    /// running-task checks decide.
+    /// Flink's `allowCheckpointsAfterTasksFinished` constructor argument:
+    /// when set, a checkpoint may be planned after some tasks have finished.
     pub fn new_with_allow_checkpoints_after_tasks_finished(
         job_id: JobId,
         context: Arc<dyn CheckpointPlanCalculatorContext>,
@@ -129,8 +288,7 @@ impl CheckpointPlanCalculator for DefaultCheckpointPlanCalculator {
     }
 }
 
-/// Flink `calculateWithAllTasksRunning`, reading the current attempts from the
-/// vertices at calculation time.
+/// Flink `DefaultCheckpointPlanCalculator::calculateCheckpointPlan`'s body.
 fn calculate(
     job_id: JobId,
     job_vertices: &[Arc<dyn CheckpointJobVertex>],
@@ -146,15 +304,11 @@ fn calculate(
     }
 
     let mut all_tasks = Vec::new();
-    let mut source_tasks = Vec::new();
     for job_vertex in job_vertices {
-        let tasks = job_vertex.task_vertices();
-        all_tasks.extend(tasks.iter().cloned());
-        if job_vertex.is_input_vertex() {
-            source_tasks.extend(tasks);
-        }
+        all_tasks.extend(job_vertex.task_vertices());
     }
 
+    // Flink's `checkAllTasksRunningOrFinished`.
     for task in &all_tasks {
         let state = task.state();
         if state != ExecutionState::Running && state != ExecutionState::Finished {
@@ -171,9 +325,19 @@ fn calculate(
         }
     }
 
-    // Flink's checkTasksStarted(result.getTasksToWaitFor()): every task the
+    let plan = if has_finished_tasks {
+        calculate_after_tasks_finished(job_vertices, allow_checkpoints_after_tasks_finished)
+    } else {
+        calculate_with_all_tasks_running(
+            job_vertices,
+            all_tasks,
+            allow_checkpoints_after_tasks_finished,
+        )
+    };
+
+    // Flink's `checkTasksStarted(result.getTasksToWaitFor())`: every task the
     // checkpoint waits for must be RUNNING; FINISHED is not enough.
-    for task in &all_tasks {
+    for task in &plan.tasks_to_wait_for {
         if task.state() != ExecutionState::Running {
             return Err(CheckpointException::new_with_message(
                 format!(
@@ -187,11 +351,196 @@ fn calculate(
         }
     }
 
-    Ok(DefaultCheckpointPlan {
-        tasks_to_trigger: source_tasks,
-        tasks_to_wait_for: all_tasks.clone(),
-        tasks_to_commit: all_tasks,
-    })
+    Ok(plan)
+}
+
+/// Flink `calculateWithAllTasksRunning`.
+fn calculate_with_all_tasks_running(
+    job_vertices: &[Arc<dyn CheckpointJobVertex>],
+    all_tasks: Vec<Arc<dyn CheckpointTask>>,
+    allow_checkpoints_after_tasks_finished: bool,
+) -> DefaultCheckpointPlan {
+    let mut source_tasks = Vec::new();
+    for job_vertex in job_vertices {
+        if job_vertex.is_input_vertex() {
+            source_tasks.extend(job_vertex.task_vertices());
+        }
+    }
+
+    DefaultCheckpointPlan::new(
+        source_tasks,
+        all_tasks.clone(),
+        all_tasks,
+        Vec::new(),
+        Vec::new(),
+        allow_checkpoints_after_tasks_finished,
+    )
+}
+
+/// Flink `calculateAfterTasksFinished`: finds the running tasks that have no
+/// running precedent task, to trigger the checkpoint on them instead of on
+/// the (possibly now finished) sources.
+fn calculate_after_tasks_finished(
+    job_vertices: &[Arc<dyn CheckpointJobVertex>],
+    allow_checkpoints_after_tasks_finished: bool,
+) -> DefaultCheckpointPlan {
+    let running_status_by_vertex = collect_task_running_status(job_vertices);
+
+    let mut tasks_to_trigger = Vec::new();
+    let mut tasks_to_wait_for = Vec::new();
+    let mut tasks_to_commit = Vec::new();
+    let mut finished_tasks = Vec::new();
+    let mut fully_finished_job_vertex = Vec::new();
+
+    for job_vertex in job_vertices {
+        let tasks = job_vertex.task_vertices();
+        let running_status = &running_status_by_vertex[&job_vertex.job_vertex_id()];
+
+        if !running_status.iter().any(|&running| running) {
+            fully_finished_job_vertex.push(Arc::clone(job_vertex));
+            finished_tasks.extend(tasks);
+            continue;
+        }
+
+        let prev_job_edges = job_vertex.inputs();
+        // Optimization at the job-vertex level: whether any task of this
+        // vertex could even be eligible for the "to trigger" set.
+        let some_tasks_must_be_triggered =
+            some_tasks_must_be_triggered(&running_status_by_vertex, &prev_job_edges);
+
+        for task in &tasks {
+            let index = task.parallel_subtask_index();
+            if running_status[index] {
+                tasks_to_wait_for.push(Arc::clone(task));
+                tasks_to_commit.push(Arc::clone(task));
+
+                if some_tasks_must_be_triggered
+                    && !has_running_precedent_tasks(
+                        index,
+                        tasks.len(),
+                        &prev_job_edges,
+                        &running_status_by_vertex,
+                    )
+                {
+                    tasks_to_trigger.push(Arc::clone(task));
+                }
+            } else {
+                finished_tasks.push(Arc::clone(task));
+            }
+        }
+    }
+
+    DefaultCheckpointPlan::new(
+        tasks_to_trigger,
+        tasks_to_wait_for,
+        tasks_to_commit,
+        finished_tasks,
+        fully_finished_job_vertex,
+        allow_checkpoints_after_tasks_finished,
+    )
+}
+
+/// Flink `collectTaskRunningStatus`, as a plain `Vec<bool>` per vertex instead
+/// of a `BitSet` (see the module doc for why). Flink writes `runningTasks.set(i)`
+/// by the task's array position within `getTaskVertices()` and later reads it
+/// by `ExecutionVertex::getParallelSubtaskIndex()`; this port writes and reads
+/// by `parallel_subtask_index()` in both places. The two agree here because
+/// `CheckpointJobVertex::task_vertices()` returns one task per subtask in
+/// subtask-index order, so a task's array position and its subtask index are
+/// always the same value.
+fn collect_task_running_status(
+    job_vertices: &[Arc<dyn CheckpointJobVertex>],
+) -> HashMap<JobVertexId, Vec<bool>> {
+    let mut result = HashMap::new();
+    for job_vertex in job_vertices {
+        let tasks = job_vertex.task_vertices();
+        let mut running = vec![false; tasks.len()];
+        for task in &tasks {
+            match task.state() {
+                ExecutionState::Running => running[task.parallel_subtask_index()] = true,
+                ExecutionState::Finished => {}
+                // Every other state was already rejected by the preceding
+                // `checkAllTasksRunningOrFinished` loop in `calculate`.
+                other => panic!("Task {:?} is {other}, not FINISHED", task.attempt_id()),
+            }
+        }
+        result.insert(job_vertex.job_vertex_id(), running);
+    }
+    result
+}
+
+/// Flink `someTasksMustBeTriggered`.
+fn some_tasks_must_be_triggered(
+    running_status_by_vertex: &HashMap<JobVertexId, Vec<bool>>,
+    prev_job_edges: &[JobEdge],
+) -> bool {
+    for edge in prev_job_edges {
+        let upstream_running = running_status_by_vertex
+            .get(&edge.source_job_vertex_id())
+            .expect("an edge's source vertex is one of the calculator's job vertices");
+        if has_active_upstream_vertex(edge.distribution_pattern(), upstream_running) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Flink `hasActiveUpstreamVertex`.
+fn has_active_upstream_vertex(
+    distribution: DistributionPattern,
+    upstream_running: &[bool],
+) -> bool {
+    match distribution {
+        DistributionPattern::AllToAll => upstream_running.iter().any(|&running| running),
+        DistributionPattern::Pointwise => upstream_running.iter().all(|&running| running),
+    }
+}
+
+/// Flink `hasRunningPrecedentTasks`. Flink walks
+/// `ExecutionVertex::getConsumedPartitionGroup` to the producing result
+/// partitions and reads their producer's running state; this port derives
+/// the same producer subtask range directly from the producer and consumer
+/// parallelism with `pointwise_producer_range`, which is equivalent for a
+/// pointwise edge and needs no partition-group bookkeeping.
+fn has_running_precedent_tasks(
+    consumer_index: usize,
+    consumer_parallelism: usize,
+    prev_job_edges: &[JobEdge],
+    running_status_by_vertex: &HashMap<JobVertexId, Vec<bool>>,
+) -> bool {
+    for edge in prev_job_edges {
+        if edge.distribution_pattern() != DistributionPattern::Pointwise {
+            continue;
+        }
+        let producer_running = running_status_by_vertex
+            .get(&edge.source_job_vertex_id())
+            .expect("an edge's source vertex is one of the calculator's job vertices");
+        let range =
+            pointwise_producer_range(producer_running.len(), consumer_parallelism, consumer_index);
+        if producer_running[range].iter().any(|&running| running) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The producer-side half of Flink's
+/// `VertexInputInfoComputationUtils::computeVertexInputInfoForPointwise`: the
+/// contiguous range of producer subtask indices connected to one consumer
+/// subtask index of a `POINTWISE` edge.
+fn pointwise_producer_range(
+    producer_parallelism: usize,
+    consumer_parallelism: usize,
+    consumer_index: usize,
+) -> Range<usize> {
+    if producer_parallelism >= consumer_parallelism {
+        let start = consumer_index * producer_parallelism / consumer_parallelism;
+        let end = (consumer_index + 1) * producer_parallelism / consumer_parallelism;
+        start..end
+    } else {
+        let producer_index = consumer_index * producer_parallelism / consumer_parallelism;
+        producer_index..(producer_index + 1)
+    }
 }
 
 fn task_name_with_subtask_index(task: &Arc<dyn CheckpointTask>) -> String {

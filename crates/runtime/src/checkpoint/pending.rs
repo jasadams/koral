@@ -345,7 +345,9 @@ impl PendingCheckpoint {
             if let Some(subtask_state) = operator_subtask_states
                 .and_then(|snapshot| snapshot.subtask_state_by_operator_id(operator_id))
             {
-                operator_state.put_state(task.parallel_subtask_index(), subtask_state.clone());
+                operator_state
+                    .put_state(task.parallel_subtask_index(), subtask_state.clone())
+                    .expect("an operator state just inserted for this checkpoint is never fully finished");
             }
         }
         state.num_acknowledged_tasks += 1;
@@ -379,7 +381,9 @@ impl PendingCheckpoint {
             OperatorState::new(operator_id, current_parallelism, max_parallelism)
         });
         if state_handle.is_some() {
-            operator_state.set_coordinator_state(state_handle);
+            operator_state.set_coordinator_state(state_handle).expect(
+                "an operator state just inserted for this checkpoint is never fully finished",
+            );
         }
         TaskAcknowledgeResult::Success
     }

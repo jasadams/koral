@@ -12,7 +12,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral from flink-runtime runtime/jobgraph/OperatorID.java at
+// Modified for Koral from flink-runtime runtime/jobgraph/
+// {OperatorID,JobEdge,DistributionPattern}.java at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
 //! Flink `OperatorID` as a `u128` newtype.
@@ -186,6 +187,48 @@ impl JobVertexId {
 impl fmt::Display for JobVertexId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
+    }
+}
+
+/// Flink `DistributionPattern`: which producer subtasks connect to which
+/// consumer subtasks of an edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistributionPattern {
+    /// Every producer subtask connects to every consumer subtask.
+    AllToAll,
+    /// Every producer subtask connects to one or more consumer subtasks.
+    Pointwise,
+}
+
+/// Flink `JobEdge`, restricted to the source vertex and distribution pattern
+/// `DefaultCheckpointPlanCalculator` needs. Flink's edge also carries the
+/// intermediate result and result-partition type, which the narrow checkpoint
+/// plan view in `checkpoint::plan` does not need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobEdge {
+    source_job_vertex_id: JobVertexId,
+    distribution_pattern: DistributionPattern,
+}
+
+impl JobEdge {
+    pub const fn new(
+        source_job_vertex_id: JobVertexId,
+        distribution_pattern: DistributionPattern,
+    ) -> Self {
+        Self {
+            source_job_vertex_id,
+            distribution_pattern,
+        }
+    }
+
+    /// Flink's `JobEdge::getSource().getProducer().getID()`.
+    pub const fn source_job_vertex_id(&self) -> JobVertexId {
+        self.source_job_vertex_id
+    }
+
+    /// Flink's `JobEdge::getDistributionPattern`.
+    pub const fn distribution_pattern(&self) -> DistributionPattern {
+        self.distribution_pattern
     }
 }
 
