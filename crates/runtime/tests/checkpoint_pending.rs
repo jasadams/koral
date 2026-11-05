@@ -26,6 +26,7 @@ use koral_runtime::checkpoint::{
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
+use koral_runtime::executor_notifier::Executor;
 use koral_runtime::jobgraph::{JobVertexId, OperatorId};
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
@@ -820,4 +821,190 @@ fn finalize_and_abort_are_serialized_by_the_checkpoint_lock() {
         .recv_timeout(Duration::from_secs(5))
         .expect("abort proceeds after finalize");
     aborter.join().expect("the aborter does not panic");
+}
+
+/// A location whose metadata stream panics on open.
+struct PanicLocation;
+
+impl CheckpointStreamFactory for PanicLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        _scope: CheckpointedStateScope,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        Err(std::io::Error::other("not used"))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        _pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Err(std::io::Error::other("not used"))
+    }
+}
+
+impl CheckpointStorageLocation for PanicLocation {
+    fn create_metadata_output_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        panic!("metadata panic")
+    }
+
+    fn dispose_on_failure(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs the queued task directly and probes the checkpoint from inside the
+/// cleaner's executor call.
+struct ProbeExecutor {
+    pending: Arc<PendingCheckpoint>,
+    attempt_id: ExecutionAttemptId,
+    acknowledgement: std::sync::Mutex<Option<TaskAcknowledgeResult>>,
+    canceller_accepted: AtomicBool,
+}
+
+impl Executor for ProbeExecutor {
+    fn execute(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        *self.acknowledgement.lock().unwrap() =
+            Some(self.pending.acknowledge_task(self.attempt_id, None));
+        self.canceller_accepted.store(
+            self.pending.set_canceller_handle(Arc::new(|| {})),
+            Ordering::SeqCst,
+        );
+        task();
+    }
+}
+
+#[test]
+fn late_acknowledgement_and_canceller_are_fenced_while_the_checkpoint_disposes() {
+    let cleaner = CheckpointsCleaner::new();
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let probe = Arc::new(ProbeExecutor {
+        pending: Arc::clone(&pending),
+        attempt_id,
+        acknowledgement: std::sync::Mutex::new(None),
+        canceller_accepted: AtomicBool::new(true),
+    });
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        probe.clone(),
+    );
+    assert_eq!(
+        *probe.acknowledgement.lock().unwrap(),
+        Some(TaskAcknowledgeResult::Discarded),
+        "an acknowledgement during the cleaner window must be refused"
+    );
+    assert!(
+        !probe.canceller_accepted.load(Ordering::SeqCst),
+        "a canceller installed during the cleaner window would never be invoked"
+    );
+}
+
+#[test]
+fn a_panic_during_the_metadata_write_fails_the_promise() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, future) = pending(never_retained(), plan, Vec::new());
+    pending.set_checkpoint_target_location(Arc::new(PanicLocation));
+    pending.acknowledge_task(attempt_id, None);
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        pending.finalize_checkpoint(&cleaner, Arc::new(|| {}), executor)
+    }));
+    assert!(outcome.is_err(), "the panic is resumed");
+    assert!(future.is_done());
+    assert_eq!(
+        future.get().expect_err("the promise fails").to_string(),
+        "metadata panic"
+    );
+    assert!(!pending.is_disposed());
+}
+
+#[test]
+fn a_serial_cleaner_discards_a_pending_checkpoint() {
+    let cleaner = CheckpointsCleaner::with_parallel_mode(false);
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let state =
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![8]));
+    pending.acknowledge_task(attempt_id, Some(&state));
+    let posted = Arc::new(AtomicUsize::new(0));
+    let posted_for_action = Arc::clone(&posted);
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(move || {
+            posted_for_action.fetch_add(1, Ordering::SeqCst);
+        }),
+        executor.clone(),
+    );
+    executor.run_all();
+    assert!(pending.operator_states().is_empty());
+    assert_eq!(posted.load(Ordering::SeqCst), 1);
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+}
+
+#[test]
+fn a_second_abort_does_not_clean_the_checkpoint_again() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, _) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let posted = Arc::new(AtomicUsize::new(0));
+    let post: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let posted = Arc::clone(&posted);
+        move || {
+            posted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::clone(&post),
+        executor.clone(),
+    );
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        post,
+        executor.clone(),
+    );
+    executor.run_all();
+    assert_eq!(posted.load(Ordering::SeqCst), 1);
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+}
+
+#[test]
+fn an_abort_after_finalize_does_not_clean_the_checkpoint_again() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    set_target_location(&pending);
+    pending.acknowledge_task(attempt_id, None);
+    let posted = Arc::new(AtomicUsize::new(0));
+    let post: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let posted = Arc::clone(&posted);
+        move || {
+            posted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    pending
+        .finalize_checkpoint(&cleaner, Arc::clone(&post), executor.clone())
+        .expect("finalize succeeds");
+    executor.run_all();
+    assert_eq!(posted.load(Ordering::SeqCst), 1);
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        post,
+        executor.clone(),
+    );
+    executor.run_all();
+    assert_eq!(posted.load(Ordering::SeqCst), 1);
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
 }

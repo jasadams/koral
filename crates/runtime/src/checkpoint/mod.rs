@@ -23,6 +23,7 @@
 
 pub mod cleaner;
 pub mod completed;
+pub mod decider;
 pub mod failure_manager;
 pub mod id_counter;
 pub mod operator_state;
@@ -34,6 +35,9 @@ pub mod value;
 
 pub use cleaner::CheckpointsCleaner;
 pub use completed::{Checkpoint, CompletedCheckpoint, DiscardObject, NoopDiscardObject};
+pub use decider::{
+    CheckpointRequestDecider, CheckpointTriggerRequest, DEFAULT_MAX_QUEUED_REQUESTS,
+};
 pub use failure_manager::{
     CheckpointFailureManager, EXCEEDED_CHECKPOINT_TOLERABLE_FAILURE_MESSAGE, FailJobCallback,
     UNLIMITED_TOLERABLE_FAILURE_NUMBER,

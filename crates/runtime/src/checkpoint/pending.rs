@@ -19,9 +19,13 @@
 //!
 //! The single Java monitor becomes one `Mutex<PendingCheckpointState>`; the
 //! cleaner is called after the lock is released so an inline executor may
-//! re-enter the checkpoint without deadlocking. Master-hook state, statistics,
+//! re-enter the checkpoint without deadlocking. `finalize_checkpoint` does hold
+//! the lock across the metadata-stream call, so a storage callback must not
+//! re-enter the same pending checkpoint. Master-hook state, statistics,
 //! savepoint checks and after-tasks-finish reporting are deferred with those
-//! features.
+//! features. Finalize clones the pending operator states into the completed
+//! checkpoint; the pending copy stays until the object is dropped, which is
+//! equivalent to Flink's shared map because both are immutable after finalize.
 
 use crate::checkpoint::cleaner::CheckpointsCleaner;
 use crate::checkpoint::completed::{Checkpoint, CompletedCheckpoint, DiscardObject};
@@ -200,7 +204,7 @@ impl PendingCheckpoint {
     pub fn set_canceller_handle(&self, canceller: Arc<dyn Fn() + Send + Sync>) -> bool {
         let mut state = self.lock();
         if state.canceller_handle.is_none() {
-            if state.disposed {
+            if state.disposed || state.num_acknowledged_tasks < 0 {
                 return false;
             }
             state.canceller_handle = Some(canceller);
@@ -240,28 +244,30 @@ impl PendingCheckpoint {
                 && state.not_yet_acknowledged_operator_coordinators.is_empty(),
             "Pending checkpoint has not been fully acknowledged yet"
         );
-        let outcome = (|| -> Result<Arc<CompletedCheckpoint>, SourceError> {
-            let target_location = state.target_location.as_ref().ok_or_else(|| {
-                Box::new(std::io::Error::other(
-                    "checkpoint target location has not been set",
-                )) as SourceError
-            })?;
-            let output = target_location.create_metadata_output_stream()?;
-            let completed_location = output.close_and_get_location()?;
-            Ok(Arc::new(CompletedCheckpoint::new_with_operator_states(
-                self.job_id,
-                self.checkpoint_id,
-                self.checkpoint_timestamp,
-                now_millis(),
-                self.props,
-                None,
-                completed_location.into(),
-                Vec::new(),
-                state.operator_states.clone(),
-            )))
-        })();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<Arc<CompletedCheckpoint>, SourceError> {
+                let target_location = state.target_location.as_ref().ok_or_else(|| {
+                    Box::new(std::io::Error::other(
+                        "checkpoint target location has not been set",
+                    )) as SourceError
+                })?;
+                let output = target_location.create_metadata_output_stream()?;
+                let completed_location = output.close_and_get_location()?;
+                Ok(Arc::new(CompletedCheckpoint::new_with_operator_states(
+                    self.job_id,
+                    self.checkpoint_id,
+                    self.checkpoint_timestamp,
+                    now_millis(),
+                    self.props,
+                    None,
+                    completed_location.into(),
+                    Vec::new(),
+                    state.operator_states.clone(),
+                )))
+            },
+        ));
         match outcome {
-            Ok(completed) => {
+            Ok(Ok(completed)) => {
                 let canceller = Self::mark_disposed(&mut state);
                 drop(state);
                 let cleaned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -278,11 +284,25 @@ impl PendingCheckpoint {
                 }
                 Ok(completed)
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 drop(state);
                 self.on_completion_promise
                     .complete_exceptionally(error.to_string());
                 Err(error)
+            }
+            Err(payload) => {
+                drop(state);
+                let message = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| {
+                        payload
+                            .downcast_ref::<&str>()
+                            .map(|text| (*text).to_owned())
+                    })
+                    .unwrap_or_else(|| "checkpoint metadata write panicked".to_owned());
+                self.on_completion_promise.complete_exceptionally(message);
+                std::panic::resume_unwind(payload)
             }
         }
     }
@@ -294,7 +314,7 @@ impl PendingCheckpoint {
         operator_subtask_states: Option<&TaskStateSnapshot>,
     ) -> TaskAcknowledgeResult {
         let mut state = self.lock();
-        if state.disposed {
+        if state.disposed || state.num_acknowledged_tasks < 0 {
             return TaskAcknowledgeResult::Discarded;
         }
         let Some(task) = state.not_yet_acknowledged_tasks.remove(&attempt_id) else {
@@ -333,7 +353,7 @@ impl PendingCheckpoint {
         state_handle: Option<Vec<u8>>,
     ) -> TaskAcknowledgeResult {
         let mut state = self.lock();
-        if state.disposed {
+        if state.disposed || state.num_acknowledged_tasks < 0 {
             return TaskAcknowledgeResult::Discarded;
         }
         if !state
@@ -390,16 +410,24 @@ impl PendingCheckpoint {
         post_cleanup: Arc<dyn Fn() + Send + Sync>,
         executor: Arc<dyn Executor>,
     ) {
-        let canceller = {
+        let (canceller, first_dispose) = {
             let mut state = self.lock();
+            // The counter is the dispose fence: finalize marks it negative
+            // before its own cleaner call, and a second dispose must not clean
+            // the same state twice.
+            let first_dispose = state.num_acknowledged_tasks >= 0;
             state.num_acknowledged_tasks = -1;
-            state.canceller_handle.take()
+            (state.canceller_handle.take(), first_dispose)
         };
         // Flink calls cleanCheckpoint first and marks the checkpoint disposed,
         // clears the acknowledgement sets and cancels in a `finally`.
-        let cleaned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            checkpoints_cleaner.clean_checkpoint(self, release_state, post_cleanup, executor);
-        }));
+        let cleaned = if first_dispose {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                checkpoints_cleaner.clean_checkpoint(self, release_state, post_cleanup, executor);
+            }))
+        } else {
+            Ok(())
+        };
         {
             let mut state = self.lock();
             let _ = Self::mark_disposed(&mut state);
