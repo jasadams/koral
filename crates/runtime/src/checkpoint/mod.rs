@@ -29,6 +29,7 @@ pub mod id_counter;
 pub mod operator_state;
 pub mod pending;
 pub mod plan;
+pub mod plan_calculator;
 pub mod store;
 pub mod subsume;
 pub mod value;
@@ -45,7 +46,11 @@ pub use failure_manager::{
 pub use id_counter::{CheckpointIdCounter, StandaloneCheckpointIdCounter};
 pub use operator_state::{OperatorState, OperatorSubtaskState, TaskStateSnapshot};
 pub use pending::{PendingCheckpoint, TaskAcknowledgeResult};
-pub use plan::{CheckpointJobVertex, CheckpointPlan, CheckpointTask};
+pub use plan::{
+    CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointPlanCalculatorContext,
+    CheckpointTask,
+};
+pub use plan_calculator::{DefaultCheckpointPlan, DefaultCheckpointPlanCalculator};
 pub use store::{CompletedCheckpointStore, StandaloneCompletedCheckpointStore};
 pub use subsume::subsume;
 pub use value::{

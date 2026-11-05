@@ -477,6 +477,9 @@ impl<S: SourceSplit + PartialEq + Clone> SourceCoordinatorContext<S> {
             Ok(Err(cause)) | Err(FutureError::Failed(cause)) => {
                 panic!("{error_message}: {cause}")
             }
+            Err(FutureError::CheckpointFailure(cause)) => {
+                panic!("{error_message}: {cause}")
+            }
             Err(FutureError::Timeout) => panic!("{error_message}: timed out"),
         }
     }

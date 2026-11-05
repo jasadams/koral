@@ -21,6 +21,7 @@
 //! on caller-supplied executors, so this type only needs completion, callback
 //! registration and a bounded blocking wait.
 
+use crate::checkpoint::value::CheckpointException;
 use crate::executor_notifier::Executor;
 use std::any::Any;
 use std::fmt;
@@ -34,6 +35,8 @@ use std::time::{Duration, Instant};
 pub enum FutureError {
     /// The future was completed exceptionally with a message.
     Failed(String),
+    /// The future failed with a typed checkpoint exception.
+    CheckpointFailure(CheckpointException),
     /// The wait exceeded its deadline.
     Timeout,
 }
@@ -42,6 +45,7 @@ impl fmt::Display for FutureError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Failed(message) => write!(formatter, "{message}"),
+            Self::CheckpointFailure(error) => write!(formatter, "{error}"),
             Self::Timeout => write!(formatter, "the future did not complete before the timeout"),
         }
     }
@@ -111,6 +115,11 @@ impl<T: Clone + Send + 'static> CompletableFuture<T> {
     /// Completes the future with an existing error, preserving its variant.
     pub(crate) fn complete_error(&self, error: FutureError) {
         self.finish(Err(error));
+    }
+
+    /// Completes the future with a typed checkpoint failure.
+    pub(crate) fn complete_checkpoint_failure(&self, error: CheckpointException) {
+        self.finish(Err(FutureError::CheckpointFailure(error)));
     }
 
     /// Applies `function` to a successful value; an error passes through. A

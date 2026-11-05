@@ -25,8 +25,10 @@
 //! reporting is part of the deferred after-tasks-finish checkpoint feature, so
 //! the plan carries only the tasks that must acknowledge.
 
+use crate::concurrent::CompletableFuture;
 use crate::coordination::ExecutionAttemptId;
-use crate::jobgraph::{JobVertexId, OperatorId};
+use crate::executor_notifier::Executor;
+use crate::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use std::sync::Arc;
 
 /// Flink `ExecutionJobVertex`, restricted to the checkpoint-relevant members.
@@ -37,6 +39,12 @@ pub trait CheckpointJobVertex: Send + Sync {
 
     /// The operators that run in this vertex.
     fn operator_ids(&self) -> Vec<OperatorId>;
+
+    /// Flink's `isInputVertex`: a vertex with no inputs.
+    fn is_input_vertex(&self) -> bool;
+
+    /// The task attempts of this vertex, in subtask order.
+    fn task_vertices(&self) -> Vec<Arc<dyn CheckpointTask>>;
 }
 
 /// Flink `Execution`, restricted to the checkpoint-relevant members.
@@ -50,6 +58,9 @@ pub trait CheckpointTask: Send + Sync {
     fn total_number_of_parallel_subtasks(&self) -> usize;
 
     fn max_parallelism(&self) -> i32;
+
+    /// The state of this execution attempt.
+    fn state(&self) -> ExecutionState;
 }
 
 /// Flink `CheckpointPlan`.
@@ -59,4 +70,25 @@ pub trait CheckpointTask: Send + Sync {
 pub trait CheckpointPlan: Send + Sync {
     /// The tasks whose acknowledgement completes the checkpoint.
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>>;
+
+    /// The source tasks that receive the barrier.
+    fn tasks_to_trigger(&self) -> Vec<Arc<dyn CheckpointTask>>;
+
+    /// The tasks that must commit their state after the barrier.
+    fn tasks_to_commit(&self) -> Vec<Arc<dyn CheckpointTask>>;
+}
+
+/// Flink `CheckpointPlanCalculator`.
+pub trait CheckpointPlanCalculator: Send + Sync {
+    fn calculate_checkpoint_plan(&self) -> CompletableFuture<Arc<dyn CheckpointPlan>>;
+}
+
+/// Flink `CheckpointPlanCalculatorContext`.
+pub trait CheckpointPlanCalculatorContext: Send + Sync {
+    /// The executor the plan is calculated on, normally the job main thread.
+    fn main_executor(&self) -> Arc<dyn Executor>;
+
+    /// Whether any task has already finished. The finished-task plan is
+    /// deferred with FLIP-147, so a true value fails the calculation.
+    fn has_finished_tasks(&self) -> bool;
 }

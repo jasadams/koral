@@ -35,6 +35,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
+| `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan: every source triggers, every task waits and commits; runs on the injected main executor |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
@@ -210,6 +211,11 @@ message names only the target subtask.
 - Savepoint requests are deferred, though the decider comparator keeps their
   priority rule. Queue-time logging and the deprecated test-only priority-queue
   view are absent.
+- The after-tasks-finish plan (FLIP-147) is absent; the plan calculator rejects
+  any finished task as `allowCheckpointsAfterTasksFinished = false`. The
+  constructor stores the `allow_checkpoints_after_tasks_finished` seam, but the
+  finished branch is not implemented. A vertex with no current attempt is
+  represented by omitting that task; Flink's null-attempt check is deferred.
 - Pending-checkpoint master-hook state (including the separate master-trigger
   completion promise), statistics and after-tasks-finish reporting.
   `CheckpointPlan` carries only the tasks to wait for; the finished-task queries

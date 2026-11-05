@@ -86,6 +86,14 @@ fn forced_request() -> Arc<CheckpointTriggerRequest> {
     ))
 }
 
+fn forced_periodic_request() -> Arc<CheckpointTriggerRequest> {
+    Arc::new(CheckpointTriggerRequest::new_with_timestamp(
+        forced_checkpoint(),
+        true,
+        123,
+    ))
+}
+
 fn decider(max_queued: usize, max_pending: usize, min_pause: i64) -> Fixture {
     let pending = Arc::new(AtomicUsize::new(0));
     let cleaning = Arc::new(AtomicUsize::new(0));
@@ -330,7 +338,8 @@ fn an_empty_queue_chooses_nothing() {
 fn forced_requests_are_ordered_before_periodic_ones() {
     let mut fixture = decider(10, 1, 1);
     let periodic = periodic_request();
-    let forced = forced_request();
+    // Both are periodic, so only the force rung can order them.
+    let forced = forced_periodic_request();
     let _ = fixture
         .decider
         .choose_request_to_execute(Arc::clone(&periodic), true, 123);

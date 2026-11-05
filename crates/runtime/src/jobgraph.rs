@@ -204,6 +204,23 @@ pub enum ExecutionState {
     Initializing,
 }
 
+impl fmt::Display for ExecutionState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Created => "CREATED",
+            Self::Scheduled => "SCHEDULED",
+            Self::Deploying => "DEPLOYING",
+            Self::Running => "RUNNING",
+            Self::Finished => "FINISHED",
+            Self::Canceling => "CANCELING",
+            Self::Canceled => "CANCELED",
+            Self::Failed => "FAILED",
+            Self::Reconciling => "RECONCILING",
+            Self::Initializing => "INITIALIZING",
+        })
+    }
+}
+
 impl ExecutionState {
     /// Whether this is a terminal state (`FINISHED`, `CANCELED` or `FAILED`).
     pub const fn is_terminal(self) -> bool {

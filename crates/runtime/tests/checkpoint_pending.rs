@@ -62,6 +62,14 @@ impl CheckpointJobVertex for TestVertex {
     fn operator_ids(&self) -> Vec<OperatorId> {
         self.operators.clone()
     }
+
+    fn is_input_vertex(&self) -> bool {
+        true
+    }
+
+    fn task_vertices(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        Vec::new()
+    }
 }
 
 struct TestTask {
@@ -92,6 +100,10 @@ impl CheckpointTask for TestTask {
     fn max_parallelism(&self) -> i32 {
         self.max_parallelism
     }
+
+    fn state(&self) -> koral_runtime::jobgraph::ExecutionState {
+        koral_runtime::jobgraph::ExecutionState::Running
+    }
 }
 
 struct TestPlan {
@@ -104,6 +116,14 @@ impl CheckpointPlan for TestPlan {
             .iter()
             .map(|task| Arc::clone(task) as Arc<dyn CheckpointTask>)
             .collect()
+    }
+
+    fn tasks_to_trigger(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        Vec::new()
+    }
+
+    fn tasks_to_commit(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        Vec::new()
     }
 }
 
@@ -1007,4 +1027,56 @@ fn an_abort_after_finalize_does_not_clean_the_checkpoint_again() {
     executor.run_all();
     assert_eq!(posted.load(Ordering::SeqCst), 1);
     assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+}
+
+/// Runs the queued task and probes finalize from inside the cleaner's executor
+/// call, where the checkpoint is disposing but not yet marked disposed.
+struct FinalizeProbeExecutor {
+    pending: Arc<PendingCheckpoint>,
+    panic_message: std::sync::Mutex<Option<String>>,
+}
+
+impl Executor for FinalizeProbeExecutor {
+    fn execute(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.pending.finalize_checkpoint(
+                &CheckpointsCleaner::new(),
+                Arc::new(|| {}),
+                Arc::new(TestExecutor::new()),
+            )
+        }));
+        let message = match outcome {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(payload) => payload.downcast_ref::<String>().cloned().or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+            }),
+        };
+        *self.panic_message.lock().unwrap() = message;
+        task();
+    }
+}
+
+#[test]
+fn finalize_is_fenced_while_the_checkpoint_disposes() {
+    let cleaner = CheckpointsCleaner::new();
+    let (plan, _) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let probe = Arc::new(FinalizeProbeExecutor {
+        pending: Arc::clone(&pending),
+        panic_message: std::sync::Mutex::new(None),
+    });
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        probe.clone(),
+    );
+    assert_eq!(
+        *probe.panic_message.lock().unwrap(),
+        Some("checkpoint is discarded".to_owned())
+    );
+    assert!(pending.operator_states().is_empty());
 }

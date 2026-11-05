@@ -238,7 +238,10 @@ impl PendingCheckpoint {
         // could dispose and release the state between the checks and the
         // completed checkpoint. The cleaner and canceller still run unlocked.
         let mut state = self.lock();
-        assert!(!state.disposed, "checkpoint is discarded");
+        assert!(
+            !state.disposed && state.num_acknowledged_tasks >= 0,
+            "checkpoint is discarded"
+        );
         assert!(
             state.not_yet_acknowledged_tasks.is_empty()
                 && state.not_yet_acknowledged_operator_coordinators.is_empty(),
