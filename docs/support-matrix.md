@@ -29,6 +29,7 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | CO2 | Hand-rolled future and injected-executor closing: callbacks, cross-thread wake, panic isolation, timeout, exceptional completion | `crates/runtime/tests/coordination.rs` |
 | CO3 | Standard source events: serializer version, raw split bytes, hostname, marker | `crates/runtime/tests/source_events.rs` |
 | CO4 | Source coordinator and context: reader registration/failure, split assignment and no-more-splits events, checkpoint/restore, subtask reset and split redistribution, job failure on enumerator errors | `crates/runtime/src/source/coordinator_tests.rs` |
+| CO5 | Recreate-on-reset coordinator and provider: deferred calls, quiescing, async close/reset, timeout failure, consecutive resets, provider checkpoint/restore and executor-factory naming | `crates/runtime/src/coordination_recreate_tests.rs`, `crates/runtime/src/source/provider_tests.rs` |
 | SA2 | `SourceReader` contract over the reader base: start, object-safe poll, snapshot, add/no-more-splits, events and checkpoint ids, plus a registered availability waiter completing without a lost signal | `crates/connector-base/tests/reader.rs` |
 | SK1 | Sink contract (`Sink`, `SinkWriter`, `Committer`, `CommitRequest`) with an in-memory transactional model: commit publishes exactly the written rows, replay does not duplicate, writer state round-trips, retry, exhausted retries, known and unknown failure | `crates/connector-conformance/tests/contracts.rs` |
 | SK2 | Sink writer and committer operators: flush and prepare at barriers, watermark, end of input, checkpoint-ordered commit with retries, all-subtasks-arrived rule, restore | `crates/runtime/tests/sink_operators.rs` |
@@ -42,9 +43,9 @@ Mappings to the pinned Flink files are in the
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 
-Not implemented: the source operator and coordinator provider, checkpoint coordination
-and storage, connector definitions and configuration, record formats, row-credit flow
-control, post-commit topology, and any file or Kafka connector.
+Not implemented: the source operator, checkpoint coordination and storage,
+connector definitions and configuration, record formats, row-credit flow control,
+post-commit topology, and any file or Kafka connector.
 
 ## Kafka client feasibility
 

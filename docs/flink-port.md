@@ -57,7 +57,10 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | `parking_lot::ReentrantMutex` plus Tokio notifications | Preserves Java `ReentrantLock` re-entry |
 | `Source::split_serializer` and `enumerator_checkpoint_serializer` return `Arc<dyn … + Send + Sync>` | The coordinator and the operator share one serializer across injected executors |
 | `SourceCoordinatorContext` keeps its mutable state in a mutex and takes an injected `CoordinatorExecutor` | Executor callbacks must be `'static`; this crate creates no threads and the injector owns executor shutdown |
-| `SourceCoordinator::close` marks the coordinator closed and closes the enumerator; an in-flight event-loop action closes the enumerator when it returns. It does not wait for queued executor work | Executor lifecycle belongs to the injector; the provider closes its executors after the coordinator |
+| `SourceCoordinatorProvider` takes injected coordinator/worker executor factories, a closing executor and a timer | This crate creates no threads; Flink's provider creates its thread factory and the wrapper its closing thread |
+| `SourceCoordinator::close` marks the coordinator closed and closes the enumerator; an in-flight event-loop action closes the enumerator when it returns. It does not wait for queued executor work | Executor lifecycle belongs to the injected factory; replacing a generation drops the provider's handles, and the factory owns shutdown |
+| `SourceCoordinator` shares the `Source` as `Arc<dyn Source>` | Flink shares a serializable source value; Rust needs shared ownership across recreated coordinators |
+| Coordinator thread names append the job id but not the job name | Rust `Context` exposes the job id only; Flink appends both |
 | Close drainer runs on its own named `std::thread` | Mirrors Flink's cached-pool guarantee |
 | Rust precondition panics, `close` returns `()` | Idiomatic equivalents of Java checks |
 | `SplitEnumeratorContext` is `Send + Sync`; `SourceReader::is_available` returns a `'static` boxed future and `close` is async | The coordinator shares one context across its executors; the operator retains the availability future without borrowing the reader and joins native fetch tasks on close. The availability contract is unchanged: a returned future must complete once data arrives |
@@ -96,7 +99,8 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `SinkWriterOperator` | `runtime` `sink_writer` | Done |
 | `CommitterOperator`, `CommittableCollector`, committable managers | `runtime` `committer`, `committable` | Done (see README for non-ports) |
 | `SourceCoordinator`, `SourceCoordinatorContext` | `runtime` `source::coordinator` | Done (see README for non-ports) |
-| `SourceOperator`, `SourceCoordinatorProvider`, `RecreateOnResetOperatorCoordinator` | not started | Next with the provider and operator steps |
+| `SourceCoordinatorProvider`, `RecreateOnResetOperatorCoordinator` | `runtime` `source::provider`, `coordination` | Done (see README for non-ports) |
+| `SourceOperator` | not started | Next |
 | Checkpoint coordinator and storage, source/sink snapshot wiring | not started | Add when a runtime needs it, following Flink's barrier and notify-complete model |
 | Connector discovery factories, configuration, formats | not started | Add with the first concrete connector, following Flink's factory and `ConfigOption` style |
 | File and Kafka connectors | not started | Implement Flink's interfaces; guarantees are each connector's own and need real fault tests |
@@ -126,9 +130,8 @@ of the ones we need.
 
 ## Next steps
 
-1. Port `SourceOperator`, `SourceCoordinatorProvider` and
-   `RecreateOnResetOperatorCoordinator` (task 7). Start from Flink; checkpoint
-   wiring follows in its own ticket.
+1. Port `SourceOperator` (task 7). Start from Flink; checkpoint wiring follows in
+   its own ticket.
 2. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
    (passed on rerun and 100/100 repeats; cause unknown).
 3. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`

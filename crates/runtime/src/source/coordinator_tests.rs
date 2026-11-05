@@ -28,9 +28,9 @@
 //   serialized assignment-tracker state, both deferred with batch checkpoints.
 // - testListeningEventsFromOtherCoordinators and testInferSourceParallelismAsync
 //   need the coordinator store and dynamic parallelism inference, both deferred.
-// - testBlockOnClose moves to the provider: this context does not own its
-//   executors, so executor shutdown (and its blocking wait) belongs to the
-//   injector that created them.
+// - testBlockOnClose is not ported as a blocking-wait test: this context does
+//   not own its executors and has no blocking shutdown. The closing timeout
+//   behaviour is covered in crates/runtime/tests/coordination.rs.
 
 use super::coordinator::{SourceCoordinator, SourceCoordinatorContext};
 use crate::concurrent::CompletableFuture;
@@ -65,14 +65,14 @@ const NUM_SUBTASKS: usize = 3;
 // Operator coordinator context
 // ---------------------------------------------------------------------------
 
-struct TestOperatorContext {
+pub(crate) struct TestOperatorContext {
     operator_id: OperatorId,
     parallelism: usize,
     failure: Mutex<Option<String>>,
 }
 
 impl TestOperatorContext {
-    fn new(parallelism: usize) -> Self {
+    pub(crate) fn new(parallelism: usize) -> Self {
         Self {
             operator_id: OperatorId::new(0x1234_5678),
             parallelism,
@@ -80,7 +80,7 @@ impl TestOperatorContext {
         }
     }
 
-    fn failure(&self) -> Option<String> {
+    pub(crate) fn failure(&self) -> Option<String> {
         self.failure.lock().unwrap().clone()
     }
 }
@@ -116,21 +116,21 @@ impl coordination::Context for TestOperatorContext {
 /// queued task runs, which is how the coordinator distinguishes its event loop
 /// from an external caller.
 #[derive(Default)]
-struct ManualCoordinatorExecutor {
+pub(crate) struct ManualCoordinatorExecutor {
     tasks: Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>,
     running_thread: Mutex<Option<ThreadId>>,
     name: String,
 }
 
 impl ManualCoordinatorExecutor {
-    fn new(name: impl Into<String>) -> Self {
+    pub(crate) fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             ..Self::default()
         }
     }
 
-    fn run_all(&self) {
+    pub(crate) fn run_all(&self) {
         loop {
             let task = {
                 let mut tasks = self.tasks.lock().unwrap();
@@ -234,13 +234,13 @@ impl CoordinatorExecutor for ThreadCoordinatorExecutor {
 /// [`Self::run_all`]; fixed-rate registrations are retained but not run,
 /// because no in-scope coordinator path registers one.
 #[derive(Default)]
-struct ManualWorkerExecutor {
+pub(crate) struct ManualWorkerExecutor {
     tasks: Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>,
     periodic: Mutex<Vec<Box<dyn FnMut() + Send + 'static>>>,
 }
 
 impl ManualWorkerExecutor {
-    fn run_all(&self) {
+    pub(crate) fn run_all(&self) {
         loop {
             let task = {
                 let mut tasks = self.tasks.lock().unwrap();
@@ -354,13 +354,13 @@ impl SubtaskGateway for RecordingGateway {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct EnumeratorState {
-    splits: VecDeque<TestSplit>,
+pub(crate) struct EnumeratorState {
+    pub(crate) splits: VecDeque<TestSplit>,
     handled_events: Vec<Box<dyn SourceEvent>>,
     successful_checkpoints: Vec<u64>,
     registered_readers: BTreeSet<usize>,
-    started: bool,
-    closed: bool,
+    pub(crate) started: bool,
+    pub(crate) closed: bool,
     panic_on_start: bool,
     panic_on_source_event: bool,
     panic_on_close: bool,
@@ -368,7 +368,7 @@ struct EnumeratorState {
     source_event_started: Option<mpsc::Sender<()>>,
 }
 
-struct TestSource {
+pub(crate) struct TestSource {
     state: Arc<Mutex<EnumeratorState>>,
     split_serializer: Arc<dyn SimpleVersionedSerializer<TestSplit> + Send + Sync>,
     checkpoint_serializer: Arc<dyn SimpleVersionedSerializer<Vec<TestSplit>> + Send + Sync>,
@@ -377,7 +377,7 @@ struct TestSource {
 }
 
 impl TestSource {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(EnumeratorState::default())),
             split_serializer: Arc::new(TestSplitSerializer),
@@ -387,21 +387,21 @@ impl TestSource {
         }
     }
 
-    fn failing(error: impl Into<String>) -> Self {
+    pub(crate) fn failing(error: impl Into<String>) -> Self {
         Self {
             create_error: Some(error.into()),
             ..Self::new()
         }
     }
 
-    fn panicking_creation(message: impl Into<String>) -> Self {
+    pub(crate) fn panicking_creation(message: impl Into<String>) -> Self {
         Self {
             create_panic: Some(message.into()),
             ..Self::new()
         }
     }
 
-    fn state(&self) -> Arc<Mutex<EnumeratorState>> {
+    pub(crate) fn state(&self) -> Arc<Mutex<EnumeratorState>> {
         Arc::clone(&self.state)
     }
 }
@@ -665,7 +665,7 @@ impl Harness {
             SplitAssignmentTracker::new(),
             false,
         ));
-        let coordinator = SourceCoordinator::new(OPERATOR_NAME, Box::new(source), context.clone());
+        let coordinator = SourceCoordinator::new(OPERATOR_NAME, Arc::new(source), context.clone());
 
         Self {
             coordinator,
@@ -698,7 +698,7 @@ impl Harness {
             false,
         ));
         (
-            SourceCoordinator::new(OPERATOR_NAME, Box::new(source), context),
+            SourceCoordinator::new(OPERATOR_NAME, Arc::new(source), context),
             state,
         )
     }
@@ -1665,7 +1665,7 @@ impl MockHarness {
             SplitAssignmentTracker::new(),
             false,
         ));
-        let coordinator = SourceCoordinator::new(OPERATOR_NAME, Box::new(MockSource), context);
+        let coordinator = SourceCoordinator::new(OPERATOR_NAME, Arc::new(MockSource), context);
         Self {
             coordinator,
             coordinator_executor,
@@ -1836,7 +1836,7 @@ impl ThreadHarness {
             SplitAssignmentTracker::new(),
             false,
         ));
-        let coordinator = SourceCoordinator::new(OPERATOR_NAME, Box::new(source), context.clone());
+        let coordinator = SourceCoordinator::new(OPERATOR_NAME, Arc::new(source), context.clone());
         Self {
             coordinator,
             context,

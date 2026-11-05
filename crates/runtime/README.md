@@ -15,6 +15,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `source::event` | `source.event.*` | Add-splits, no-more-splits, reader-registration, request-split and wrapped connector events |
 | `source::tracker` | `source.coordinator.{SplitAssignmentTracker,SourceCoordinatorSerdeUtils}` | Assignment history and its wire format |
 | `source::coordinator` | `source.coordinator.{SourceCoordinator,SourceCoordinatorContext}` | Owns the split enumerator, tracks readers and gateways, and runs every mutation on an injected coordinator executor |
+| `source::provider::SourceCoordinatorProvider` | `source.coordinator.SourceCoordinatorProvider` | Builds the source coordinator from injected executor factories and wraps it for reset |
+| `coordination::RecreateOnResetOperatorCoordinator` | `operators.coordination.RecreateOnResetOperatorCoordinator` | Replaces the coordinator on reset, queuing calls while the old one closes |
 | `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures` |
 
 None of these is an executor, scheduler, checkpoint coordinator or store. The
@@ -90,6 +92,14 @@ enumerator, dispatches operator events, checkpoints the enumerator and its serde
 version, notifies completion/abort, resets subtasks and returns uncheckpointed
 splits to the enumerator.
 
+The provider builds the coordinator's executors through
+`CoordinatorExecutorFactory`/`ScheduledExecutorFactory`, creates the context and
+coordinator, and returns it inside `RecreateOnResetOperatorCoordinator`. A reset
+swaps in a new deferrable coordinator, closes the old one on the injected closing
+executor, then recreates and restarts the inner coordinator and replays queued
+calls. A close timeout fails the job and the replacement still proceeds unless
+the whole wrapper is closed.
+
 Rust-forced boundaries:
 
 - The coordinator executor is injected as `coordination::CoordinatorExecutor`
@@ -105,18 +115,25 @@ Rust-forced boundaries:
   serializer across executors.
 - `SourceCoordinator::close` marks the coordinator closed and closes the
   enumerator; an in-flight event-loop action closes it when it returns. It does
-  not shut the injected executors down. The provider owns that lifecycle and
-  closes its executors after the coordinator. Upstream's blocking
-  `shutdownExecutorForcefully` wait is therefore a provider test, not a context
-  test.
+  not shut the injected executors down: the factory that created them owns
+  shutdown, and the provider holds its generation's handles only through the
+  coordinator/context. Replacing a generation drops those handles. Upstream's
+  blocking `shutdownExecutorForcefully` wait is not ported; the provider test
+  asserts that the old generation's executor handles are released after reset.
 - Failure causes are strings at `coordination::Context::fail_job`, so panic
   payloads are rendered into the job-failure cause.
+- Executor creation and naming come from injected factories; the closing executor
+  and close-timeout timer are injected too. Rust creates no threads, so the
+  provider has no `CoordinatorExecutorThreadFactory` and the provider thread-name
+  test is replaced by factory-name assertions.
+- The source is shared as `Arc` between provider-created coordinators.
 
 Not ported with this slice: watermark alignment and reported watermarks, the
 coordinator store and coordinator-listening events, dynamic filtering and
 parallelism inference, batch snapshots and the versioned assignment-tracker
 payload, class-loader and MDC handling, backlog reporting, intermediate
-no-more-splits (FLIP-147), and concurrent execution attempts. Split-assignment
+no-more-splits (FLIP-147), concurrent execution attempts, and the JVM thread
+factory/thread-name mechanics. Split-assignment
 error messages name the affected split ids instead of Java's whole-assignment
 `toString`; custom source events have no `Debug` requirement, so their failure
 message names only the target subtask.

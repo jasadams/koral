@@ -26,9 +26,10 @@
 //! Rust-forced differences from the Java classes:
 //!
 //! - The coordinator executor is injected as a [`CoordinatorExecutor`]; this
-//!   module creates no threads and does not own executor shutdown. The injector
-//!   (the provider) closes its executors after the coordinator is closed, which
-//!   is why `SourceCoordinator::close` does not wait for queued work itself.
+//!   module creates no threads and does not own executor shutdown. The injected
+//!   factory owns shutdown; the provider holds a generation's handles only
+//!   through its coordinator/context, so replacing a generation drops them.
+//!   `SourceCoordinator::close` therefore does not wait for queued work itself.
 //! - Shared serializers are `Arc<dyn ... + Send + Sync>` so the enumerator and
 //!   the operator can share them across executors.
 //! - The enumerator and mutable coordinator state live behind a mutex so event
@@ -41,7 +42,9 @@
 //!   not ported. Their call sites are absent rather than stubbed.
 
 use crate::concurrent::{CompletableFuture, FutureError};
-use crate::coordination::{self, CoordinatorExecutor, OperatorEvent, SubtaskGateway};
+use crate::coordination::{
+    self, CoordinatorExecutor, OperatorEvent, SubtaskGateway, panic_message,
+};
 use crate::executor_notifier::{Executor, ExecutorNotifier, ScheduledExecutor};
 use crate::source::event::{
     AddSplitEvent, NoMoreSplitsEvent, ReaderRegistrationEvent, RequestSplitEvent,
@@ -714,7 +717,7 @@ struct CoordinatorState<S: SourceSplit, C> {
 /// (`Source<?, SplitT, EnumChkT>`); Rust must name it to build the trait object.
 pub struct SourceCoordinator<S: SourceSplit + PartialEq + Clone, C, R> {
     operator_name: String,
-    source: Box<dyn Source<Record = R, Split = S, EnumCheckpoint = C>>,
+    source: Arc<dyn Source<Record = R, Split = S, EnumCheckpoint = C>>,
     split_serializer: Arc<dyn SimpleVersionedSerializer<S> + Send + Sync>,
     enum_checkpoint_serializer: Arc<dyn SimpleVersionedSerializer<C> + Send + Sync>,
     context: Arc<SourceCoordinatorContext<S>>,
@@ -730,7 +733,7 @@ where
     /// Creates a coordinator for one source and its already-built context.
     pub fn new(
         operator_name: impl Into<String>,
-        source: Box<dyn Source<Record = R, Split = S, EnumCheckpoint = C>>,
+        source: Arc<dyn Source<Record = R, Split = S, EnumCheckpoint = C>>,
         context: Arc<SourceCoordinatorContext<S>>,
     ) -> Self {
         let split_serializer = source.split_serializer();
@@ -1178,14 +1181,4 @@ where
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(&serialized);
     Ok(out)
-}
-
-fn panic_message(payload: Box<dyn Any + Send>) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "the coordinator action panicked".to_owned()
-    }
 }

@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Modified for Koral from flink-runtime runtime/operators/coordination/
-// {OperatorCoordinator,ComponentClosingUtils}.java at
-// c48b1f1746dfd8d38858fd35468f5ab90797513d.
+// {OperatorCoordinator,ComponentClosingUtils,RecreateOnResetOperatorCoordinator}.java
+// at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
 //! Flink's operator-coordination contracts.
 //!
@@ -22,12 +22,15 @@
 //! threads: the closing helper and the coordinator executors are injected.
 
 use crate::concurrent::CompletableFuture;
-use crate::executor_notifier::Executor;
+use crate::executor_notifier::{Executor, ScheduledExecutor};
 use crate::jobgraph::OperatorId;
 use koral_connector_api::SourceError;
 use std::any::Any;
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A statistically unique job identifier.
@@ -256,3 +259,646 @@ impl ComponentClosingUtils {
         result
     }
 }
+
+// ---------------------------------------------------------------------------
+// Injected factories and the recreate-on-reset wrapper
+// ---------------------------------------------------------------------------
+
+/// Creates the coordinator executor for one operator coordinator.
+///
+/// Flink's provider creates a single-threaded `ScheduledExecutorService` with a
+/// `CoordinatorExecutorThreadFactory`; this crate creates no threads, so the
+/// composition root supplies the factory.
+pub trait CoordinatorExecutorFactory: Send + Sync {
+    fn create_coordinator_executor(&self, thread_name: &str) -> Arc<dyn CoordinatorExecutor>;
+}
+
+/// Creates the worker executor that serves `SplitEnumeratorContext::call_async`.
+pub trait ScheduledExecutorFactory: Send + Sync {
+    fn create_scheduled_executor(&self, thread_name: &str) -> Arc<dyn ScheduledExecutor>;
+}
+
+/// Creates the inner coordinator that `RecreateOnResetOperatorCoordinator`
+/// recreates on every reset.
+///
+/// This is Flink's `RecreateOnResetOperatorCoordinator.Provider#getCoordinator`.
+/// `coordination::Provider::create` cannot serve both roles: a source provider
+/// returns the wrapper from `create`, while the wrapper needs a factory for the
+/// inner coordinator.
+pub trait InnerCoordinatorProvider: Send + Sync {
+    fn create_inner(
+        &self,
+        context: Arc<dyn Context>,
+    ) -> Result<Box<dyn OperatorCoordinator>, SourceError>;
+}
+
+type RecreateCall =
+    Box<dyn FnOnce(&mut dyn OperatorCoordinator) -> Result<(), SourceError> + Send + 'static>;
+type NamedCall = (&'static str, RecreateCall);
+
+/// Flink `RecreateOnResetOperatorCoordinator.QuiesceableContext`.
+///
+/// Reads always forward. `fail_job` is ignored after [`Self::quiesce`], so a
+/// coordinator being replaced cannot fail the job while its successor takes over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuiesceState {
+    Active,
+    Quiescing,
+    Failed,
+}
+
+pub struct QuiesceableContext {
+    context: Arc<dyn Context>,
+    quiesced: Mutex<QuiesceState>,
+}
+
+impl QuiesceableContext {
+    pub fn new(context: Arc<dyn Context>) -> Self {
+        Self {
+            context,
+            quiesced: Mutex::new(QuiesceState::Active),
+        }
+    }
+
+    pub fn quiesce(&self) {
+        let mut state = self
+            .quiesced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == QuiesceState::Active {
+            *state = QuiesceState::Quiescing;
+        }
+    }
+
+    pub fn is_quiesced(&self) -> bool {
+        *self
+            .quiesced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            != QuiesceState::Active
+    }
+}
+
+impl Context for QuiesceableContext {
+    fn job_id(&self) -> JobId {
+        self.context.job_id()
+    }
+
+    fn operator_id(&self) -> OperatorId {
+        self.context.operator_id()
+    }
+
+    fn fail_job(&self, cause: String) {
+        // Decide atomically with `quiesce`, then call the injected context
+        // without holding the guard: a reentrant `fail_job` implementation must
+        // not deadlock on a non-reentrant Rust mutex. A failure that wins the
+        // race is delivered even if quiesce follows immediately; a quiesce that
+        // wins suppresses it.
+        let mut state = self
+            .quiesced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state != QuiesceState::Active {
+            return;
+        }
+        *state = QuiesceState::Failed;
+        drop(state);
+        self.context.fail_job(cause);
+    }
+
+    fn current_parallelism(&self) -> usize {
+        self.context.current_parallelism()
+    }
+
+    fn is_concurrent_execution_attempts_supported(&self) -> bool {
+        self.context.is_concurrent_execution_attempts_supported()
+    }
+}
+
+type CoordinatorHandle = Arc<Mutex<Box<dyn OperatorCoordinator>>>;
+
+struct DeferrableState {
+    coordinator: Option<CoordinatorHandle>,
+    quiesceable: Option<Arc<QuiesceableContext>>,
+    pending: VecDeque<NamedCall>,
+    has_caught_up: bool,
+    /// True while a coordinator method runs on this generation. A reentrant
+    /// call from a synchronous future callback is queued instead of locking the
+    /// coordinator again on the same thread.
+    in_call: bool,
+    /// True while one thread drains the pending queue.
+    draining: bool,
+    closed: bool,
+    failed: bool,
+}
+
+/// Flink's `DeferrableCoordinator`: a coordinator plus calls deferred until it
+/// exists. Calls run on the caller's thread once the coordinator has caught up,
+/// matching upstream's scheduler-thread execution. The coordinator is kept in a
+/// detachable handle so pending calls run outside the deferrable's own lock and
+/// close/quiesce can proceed while a call is in flight.
+struct DeferrableCoordinator {
+    context: Arc<dyn Context>,
+    state: Mutex<DeferrableState>,
+}
+
+impl DeferrableCoordinator {
+    fn new(context: Arc<dyn Context>) -> Self {
+        Self {
+            context,
+            state: Mutex::new(DeferrableState {
+                coordinator: None,
+                quiesceable: None,
+                pending: VecDeque::new(),
+                has_caught_up: false,
+                in_call: false,
+                draining: false,
+                closed: false,
+                failed: false,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DeferrableState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_coordinator(
+        handle: &CoordinatorHandle,
+    ) -> std::sync::MutexGuard<'_, Box<dyn OperatorCoordinator>> {
+        handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn create_internal(&self, provider: &dyn InnerCoordinatorProvider) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        let quiesceable = Arc::new(QuiesceableContext::new(Arc::clone(&self.context)));
+        let created = catch_unwind(AssertUnwindSafe(|| {
+            let context: Arc<dyn Context> = Arc::clone(&quiesceable) as Arc<dyn Context>;
+            provider.create_inner(context)
+        }));
+        match created {
+            Ok(Ok(coordinator)) => {
+                state.coordinator = Some(Arc::new(Mutex::new(coordinator)));
+                state.quiesceable = Some(quiesceable);
+            }
+            Ok(Err(error)) => {
+                drop(state);
+                self.clean_and_fail_job(error.to_string());
+            }
+            Err(payload) => {
+                drop(state);
+                self.clean_and_fail_job(panic_message(payload));
+            }
+        }
+    }
+
+    fn apply_call(&self, _name: &'static str, call: RecreateCall) -> Result<(), SourceError> {
+        let handle = {
+            let mut state = self.lock();
+            if !state.has_caught_up || state.in_call {
+                state.pending.push_back((_name, call));
+                return Ok(());
+            }
+            state.in_call = true;
+            state.coordinator.clone()
+        };
+        let Some(handle) = handle else {
+            let mut state = self.lock();
+            state.in_call = false;
+            return Err("the coordinator is not available".into());
+        };
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut coordinator = Self::lock_coordinator(&handle);
+            call(coordinator.as_mut())
+        }));
+
+        let (failed, closed, drain) = {
+            let mut state = self.lock();
+            state.in_call = false;
+            (
+                state.failed,
+                state.closed,
+                state.has_caught_up && !state.pending.is_empty(),
+            )
+        };
+        if !failed && !closed && drain {
+            self.process_pending_calls();
+        }
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => {
+                self.clean_and_fail_job(panic_message(payload));
+                Err("the coordinator call panicked".into())
+            }
+        }
+    }
+
+    fn process_pending_calls(&self) {
+        {
+            let mut state = self.lock();
+            if state.draining {
+                return;
+            }
+            state.draining = true;
+        }
+        let _drain_guard = DrainGuard(self);
+        loop {
+            let (call, handle) = {
+                let mut state = self.lock();
+                if state.failed || state.closed {
+                    state.in_call = false;
+                    return;
+                }
+                let Some(handle) = state.coordinator.clone() else {
+                    state.in_call = false;
+                    return;
+                };
+                match state.pending.pop_front() {
+                    Some(call) => {
+                        state.in_call = true;
+                        (call, handle)
+                    }
+                    None => {
+                        state.has_caught_up = true;
+                        state.in_call = false;
+                        return;
+                    }
+                }
+            };
+            let (name, call) = call;
+
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let mut coordinator = Self::lock_coordinator(&handle);
+                call(coordinator.as_mut())
+            }));
+
+            let stop = {
+                let mut state = self.lock();
+                state.in_call = false;
+                state.failed || state.closed
+            };
+            if stop {
+                return;
+            }
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.clean_and_fail_job(format!("{name}: {error}"));
+                    return;
+                }
+                Err(payload) => {
+                    self.clean_and_fail_job(format!("{name}: {}", panic_message(payload)));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn reset_and_start(&self, checkpoint_id: Option<u64>, data: Option<&[u8]>, started: bool) {
+        let handle = {
+            let state = self.lock();
+            if state.failed || state.closed {
+                return;
+            }
+            state.coordinator.clone()
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut coordinator = Self::lock_coordinator(&handle);
+            coordinator.reset_to_checkpoint(checkpoint_id, data)?;
+            if started {
+                coordinator.start()?;
+            }
+            Ok::<(), SourceError>(())
+        }));
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => self.clean_and_fail_job(error.to_string()),
+            Err(payload) => self.clean_and_fail_job(panic_message(payload)),
+        }
+    }
+
+    fn close_async(
+        &self,
+        executor: &Arc<dyn Executor>,
+        timer: &Arc<dyn Timer>,
+        label: String,
+        timeout: Duration,
+    ) -> CompletableFuture<()> {
+        let (coordinator, quiesceable) = {
+            let mut state = self.lock();
+            state.closed = true;
+            state.pending.clear();
+            (state.coordinator.clone(), state.quiesceable.clone())
+        };
+        // Quiesce before touching the coordinator: a replay call that is still
+        // in flight can no longer fail the job through the replaced generation.
+        if let Some(quiesceable) = quiesceable {
+            quiesceable.quiesce();
+        }
+        let Some(coordinator) = coordinator else {
+            return CompletableFuture::completed(());
+        };
+        let context = Arc::clone(&self.context);
+        let future = ComponentClosingUtils::close_async_with_timeout(
+            executor.as_ref(),
+            timer.as_ref(),
+            &label,
+            Box::new(move || {
+                let mut coordinator = Self::lock_coordinator(&coordinator);
+                coordinator.close()
+            }),
+            timeout,
+        );
+        let failed = future.clone();
+        future.when_complete(Box::new(move |result| {
+            if let Err(error) = result {
+                context.fail_job(format!("Failed to close {label}: {error}"));
+            }
+        }));
+        failed
+    }
+
+    fn clean_and_fail_job(&self, cause: String) {
+        let mut state = self.lock();
+        if state.failed {
+            return;
+        }
+        state.failed = true;
+        state.pending.clear();
+        drop(state);
+        self.context.fail_job(cause);
+    }
+}
+
+struct DrainGuard<'a>(&'a DeferrableCoordinator);
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().draining = false;
+    }
+}
+
+struct RecreateShared {
+    context: Arc<dyn Context>,
+    provider: Arc<dyn InnerCoordinatorProvider>,
+    closing_executor: Arc<dyn Executor>,
+    timer: Arc<dyn Timer>,
+    closing_timeout: Duration,
+    label: String,
+    current: Mutex<Arc<DeferrableCoordinator>>,
+    started: AtomicBool,
+    closed: AtomicBool,
+}
+
+/// Flink `RecreateOnResetOperatorCoordinator`.
+///
+/// Holds one active `DeferrableCoordinator`. `reset_to_checkpoint` replaces it
+/// immediately and closes the old one asynchronously on the injected executor;
+/// calls made during the close are queued on the new coordinator and replayed
+/// once it exists and has been reset.
+pub struct RecreateOnResetOperatorCoordinator {
+    shared: Arc<RecreateShared>,
+}
+
+impl RecreateOnResetOperatorCoordinator {
+    pub fn new(
+        context: Arc<dyn Context>,
+        provider: Arc<dyn InnerCoordinatorProvider>,
+        closing_executor: Arc<dyn Executor>,
+        timer: Arc<dyn Timer>,
+        closing_timeout: Duration,
+    ) -> Self {
+        let label = format!("SourceCoordinator for {}", context.operator_id());
+        let coordinator = Arc::new(DeferrableCoordinator::new(Arc::clone(&context)));
+        coordinator.create_internal(provider.as_ref());
+        coordinator.process_pending_calls();
+        Self {
+            shared: Arc::new(RecreateShared {
+                context,
+                provider,
+                closing_executor,
+                timer,
+                closing_timeout,
+                label,
+                current: Mutex::new(coordinator),
+                started: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn current(&self) -> Arc<DeferrableCoordinator> {
+        Arc::clone(
+            &self
+                .shared
+                .current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn apply(&self, name: &'static str, call: RecreateCall) -> Result<(), SourceError> {
+        self.current().apply_call(name, call)
+    }
+
+    /// Waits until every call queued so far has been applied to the active
+    /// coordinator. Tests use it to synchronise resets and deferred calls.
+    pub fn wait_for_all_async_calls_finish(&self) {
+        let future = CompletableFuture::new();
+        let completed = future.clone();
+        let _ = self.apply(
+            "waitForAllAsyncCallsFinish",
+            Box::new(move |_| {
+                completed.complete(());
+                Ok(())
+            }),
+        );
+        future
+            .get_timeout(Duration::from_secs(30))
+            .expect("the coordinator generation did not catch up within 30 seconds");
+    }
+
+    /// The active coordinator's quiesceable context, for tests.
+    pub fn quiesceable_context(&self) -> Option<Arc<QuiesceableContext>> {
+        self.wait_for_all_async_calls_finish();
+        self.current().lock().quiesceable.clone()
+    }
+}
+
+impl OperatorCoordinator for RecreateOnResetOperatorCoordinator {
+    fn start(&mut self) -> Result<(), SourceError> {
+        assert!(
+            !self.shared.started.swap(true, Ordering::SeqCst),
+            "coordinator already started"
+        );
+        self.apply("start", Box::new(|coordinator| coordinator.start()))
+    }
+
+    fn close(&mut self) -> Result<(), SourceError> {
+        if self.shared.closed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let current = self.current();
+        let _ = current.close_async(
+            &self.shared.closing_executor,
+            &self.shared.timer,
+            self.shared.label.clone(),
+            self.shared.closing_timeout,
+        );
+        Ok(())
+    }
+
+    fn handle_event_from_operator(
+        &mut self,
+        subtask: usize,
+        attempt_number: usize,
+        event: Box<dyn OperatorEvent>,
+    ) -> Result<(), SourceError> {
+        self.apply(
+            "handleEventFromOperator",
+            Box::new(move |coordinator| {
+                coordinator.handle_event_from_operator(subtask, attempt_number, event)
+            }),
+        )
+    }
+
+    fn checkpoint_coordinator(
+        &mut self,
+        checkpoint_id: u64,
+        result: CompletableFuture<Vec<u8>>,
+    ) -> Result<(), SourceError> {
+        self.apply(
+            "checkpointCoordinator",
+            Box::new(move |coordinator| coordinator.checkpoint_coordinator(checkpoint_id, result)),
+        )
+    }
+
+    fn notify_checkpoint_complete(&mut self, checkpoint_id: u64) {
+        let _ = self.apply(
+            "checkpointComplete",
+            Box::new(move |coordinator| {
+                coordinator.notify_checkpoint_complete(checkpoint_id);
+                Ok(())
+            }),
+        );
+    }
+
+    fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) {
+        let _ = self.apply(
+            "checkpointAborted",
+            Box::new(move |coordinator| {
+                coordinator.notify_checkpoint_aborted(checkpoint_id);
+                Ok(())
+            }),
+        );
+    }
+
+    fn reset_to_checkpoint(
+        &mut self,
+        checkpoint_id: Option<u64>,
+        checkpoint_data: Option<&[u8]>,
+    ) -> Result<(), SourceError> {
+        let data = checkpoint_data.map(<[u8]>::to_vec);
+        let was_started = self.shared.started.load(Ordering::SeqCst);
+        let new = Arc::new(DeferrableCoordinator::new(Arc::clone(&self.shared.context)));
+        let old = {
+            let mut current = self
+                .shared
+                .current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *current, Arc::clone(&new))
+        };
+        let closing = old.close_async(
+            &self.shared.closing_executor,
+            &self.shared.timer,
+            self.shared.label.clone(),
+            self.shared.closing_timeout,
+        );
+        let shared = Arc::clone(&self.shared);
+        closing.when_complete(Box::new(move |_| {
+            if shared.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            new.create_internal(shared.provider.as_ref());
+            new.reset_and_start(checkpoint_id, data.as_deref(), was_started);
+            new.process_pending_calls();
+        }));
+        Ok(())
+    }
+
+    fn subtask_reset(&mut self, subtask: usize, checkpoint_id: Option<u64>) {
+        let _ = self.apply(
+            "subtaskReset",
+            Box::new(move |coordinator| {
+                coordinator.subtask_reset(subtask, checkpoint_id);
+                Ok(())
+            }),
+        );
+    }
+
+    fn execution_attempt_failed(
+        &mut self,
+        subtask: usize,
+        attempt_number: usize,
+        reason: Option<String>,
+    ) {
+        let _ = self.apply(
+            "executionAttemptFailed",
+            Box::new(move |coordinator| {
+                coordinator.execution_attempt_failed(subtask, attempt_number, reason);
+                Ok(())
+            }),
+        );
+    }
+
+    fn execution_attempt_ready(
+        &mut self,
+        subtask: usize,
+        attempt_number: usize,
+        gateway: Arc<dyn SubtaskGateway>,
+    ) {
+        let _ = self.apply(
+            "executionAttemptReady",
+            Box::new(move |coordinator| {
+                coordinator.execution_attempt_ready(subtask, attempt_number, gateway);
+                Ok(())
+            }),
+        );
+    }
+
+    fn supports_batch_snapshot(&self) -> bool {
+        self.wait_for_all_async_calls_finish();
+        let current = self.current();
+        let handle = current.lock().coordinator.clone();
+        let Some(handle) = handle else {
+            return false;
+        };
+        DeferrableCoordinator::lock_coordinator(&handle).supports_batch_snapshot()
+    }
+}
+
+pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "the coordinator action panicked".to_owned()
+    }
+}
+
+#[cfg(test)]
+#[path = "coordination_recreate_tests.rs"]
+mod recreate_tests;
