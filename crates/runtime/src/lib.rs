@@ -1,9 +1,9 @@
 //! Serialized connector operator drivers, the reader-side source output and
 //! event-time carriers, source events, assignment tracking, source coordination
 //! and its provider, coordinator contracts, processing-time timers, the
-//! hand-rolled future and executor notifications; not an executor, scheduler or
-//! checkpoint coordinator. Checkpoint value types and the coordinator
-//! configuration live in `checkpoint`.
+//! hand-rolled future and executor notifications, checkpoint coordination and
+//! storage, and task-side barrier and operator-state hooks. Executors, timers
+//! and schedulers are injected; the crate creates no threads.
 #![forbid(unsafe_code)]
 
 pub mod checkpoint;

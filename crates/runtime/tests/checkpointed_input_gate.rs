@@ -156,6 +156,7 @@ fn a_single_channel_without_barriers_returns_every_buffer_and_end_of_partition()
         assert!(gate.poll_next().expect("the gate is open").is_some());
     }
     assert!(gate.poll_next().unwrap().is_none());
+    assert!(gate.is_finished());
     assert_eq!(gate.get_latest_checkpoint_id(), -1);
     assert!(task.triggered.lock().unwrap().is_empty());
     assert!(input.blocked.lock().unwrap().is_empty());
@@ -186,6 +187,7 @@ fn a_multi_channel_without_barriers_preserves_the_input_sequence() {
         assert_eq!(&gate.poll_next().unwrap().expect("an event"), expected);
     }
     assert!(gate.poll_next().unwrap().is_none());
+    assert!(gate.is_finished());
 }
 
 #[test]

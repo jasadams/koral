@@ -322,9 +322,12 @@ fn a_future_for_an_unstarted_checkpoint_panics() {
 //   a gate-level version is deferred because the case varies the handler's
 //   open-channel count, while the gate's end-of-partition routing is covered by
 //   an_end_of_partition_while_pending_aborts_through_the_gate.
-// - testEndOfStreamWhileCheckpoint: both levels (the handler test
-//   an_end_of_partition_while_a_checkpoint_is_pending_aborts_it and the gate
-//   test with the same name).
+// - testEndOfStreamWhileCheckpoint: both levels, adapted at the gate level.
+//   The handler test
+//   an_end_of_partition_while_a_checkpoint_is_pending_aborts_it follows the
+//   port's default mode; the pinned gate test runs with FLIP-147 enabled, so
+//   its second checkpoint survives the first end-of-partition and the port's
+//   aborting gate test cannot reproduce that sequence verbatim.
 // - testSingleChannelAbortCheckpoint and testMultiChannelAbortCheckpoint:
 //   handler-level only (a_cancellation_barrier_aborts_the_pending_checkpoint);
 //   gate-level versions are deferred because they vary the handler's channel

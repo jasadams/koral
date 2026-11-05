@@ -649,6 +649,12 @@ impl BufferOrEvent {
 
 /// Flink `InputGate`, restricted to the aligned polling path.
 pub trait InputGate: CheckpointableInput {
+    /// Polls the next buffer or event.
+    ///
+    /// `None` is the end-of-input signal: the gate has no more buffers or
+    /// events, and the caller must not poll it again. Flink exposes this as the
+    /// gate's `isFinished` flag; in the reduced port the empty poll is the only
+    /// finished signal.
     fn poll_next(&self) -> Option<BufferOrEvent>;
 }
 
@@ -672,7 +678,11 @@ impl CheckpointedInputGate {
         }
     }
 
-    /// Flink `isFinished`: true once an empty poll observed the finished gate.
+    /// Flink `isFinished`: true after `poll_next` observed end of input.
+    ///
+    /// Flink's flag mirrors the underlying gate's finished state. The reduced
+    /// [`InputGate`] reports that state as an empty poll, so this gate records
+    /// it here and returns `None` without polling the gate again.
     pub const fn is_finished(&self) -> bool {
         self.finished
     }

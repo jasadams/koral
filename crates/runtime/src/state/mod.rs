@@ -12,14 +12,25 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral from flink-runtime runtime/state storage interfaces and
-// the in-memory JobManagerCheckpointStorage at
+// Modified for Koral from flink-runtime runtime/state storage interfaces, the
+// in-memory JobManagerCheckpointStorage, DefaultOperatorStateBackend and the
+// operator checkpoint hooks at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! Flink checkpoint storage interfaces and the in-memory implementation.
+//! Flink checkpoint storage interfaces, operator list state and the operator
+//! checkpoint hooks.
 
+pub mod checkpoint_hooks;
+pub mod operator_state_backend;
 pub mod storage;
 
+pub use checkpoint_hooks::{
+    CheckpointFunctionError, CheckpointListener, CheckpointedFunction, FunctionSnapshotContext,
+    StateInitializationContext,
+};
+pub use operator_state_backend::{
+    DefaultOperatorStateBackend, OPERATOR_STATE_ENVELOPE_VERSION, SimpleVersionedListState,
+};
 pub use storage::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
     CheckpointStorage, CheckpointStorageAccess, CheckpointStorageLocation, CheckpointStreamFactory,

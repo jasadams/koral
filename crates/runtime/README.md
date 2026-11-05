@@ -41,11 +41,14 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks |
+| `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,PartitionableListState}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and a deterministic in-memory snapshot envelope |
+| `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
-None of these is an executor, scheduler, checkpoint coordinator or store. The
-sink drivers and source output run on the caller's task; coordinator callbacks run
+These are library components: executors and timers are injected, and the
+runtime code creates no threads. The sink drivers and source output run on the
+caller's task; coordinator callbacks run
 on the injected `CoordinatorExecutor`, and the closing helper runs its sequence
 on the injected executor.
 
@@ -179,7 +182,9 @@ events, metrics/clock, FLIP-147 checkpoints-after-tasks-finished and the base
 `CheckpointBarrierHandler` are deferred with later task-side work. The
 `CheckpointedInputGate`, `InputGate`, `BufferOrEvent` and `InputEvent` wire the
 handler to buffer/event polling. The gate implements `is_finished` and `close`,
-and polling after the input ends returns `None`; `getAvailableFuture`,
+and polling after the input ends returns `None`; `InputGate::poll_next`
+returning `None` is the reduced end-of-input signal, where Flink exposes a
+separate `isFinished` flag on the gate. `getAvailableFuture`,
 `resumeGateConsumption`, the EndOfData arm, processed-byte accounting and the
 output/fetched-channel-state arms are deferred to the later
 StreamTask/network, record-processing/FLIP-147, metrics and
@@ -198,6 +203,30 @@ this reduced port. Trigger and resume I/O failures propagate as
 checkpoint, and a failed resume keeps the blocked set for a later retry. A
 pending checkpoint is aborted on end-of-partition, matching Flink's default
 mode; FLIP-147 checkpoints-after-tasks-finished is not ported.
+
+## Operator state
+
+`state::operator_state_backend` ports the list part of
+`DefaultOperatorStateBackend` and `SimpleVersionedListState`. A split-distributed
+list is registered by name on first access, and repeated access returns a handle
+over the same list, as Flink's `accessedStatesByName` does. Elements are stored as
+the serializer's version-prefixed bytes and decoded lazily. `snapshot()` returns
+`Ok(None)` when no name is registered and otherwise packs the names and
+length-prefixed elements into one versioned envelope in
+`OperatorSubtaskState::list_state`; `restore` accepts absent or empty bytes as an
+empty backend and rejects an unknown envelope version, negative lengths,
+truncation, duplicate names and trailing bytes. Names are encoded in sorted order
+so snapshots are reproducible.
+
+`state::checkpoint_hooks` ports `StateInitializationContextImpl`,
+`FunctionSnapshotContext`, `CheckpointedFunction` and `CheckpointListener`.
+`StateInitializationContext::from_task_restore` takes the task restore's
+checkpoint id and this operator's `OperatorSubtaskState`; `is_restored` follows
+the task restore, so an operator with no state in a restored task still reports
+restored. The hooks return `CheckpointFunctionError`; a caller maps that into the
+task's checkpoint failure. `notify_checkpoint_aborted` defaults to a no-op, as
+upstream. Keyed state, broadcast/union state, raw state streams, state migration
+and asynchronous snapshots are not ported.
 
 ## Source coordination
 
@@ -329,6 +358,11 @@ message names only the target subtask.
 - Flink's state-handle sets for operator state: a subtask state is the
   serialized `SPLIT_DISTRIBUTE` list and coordinator state is bytes. Keyed,
   channel, broadcast and union state remain deferred.
+- Operator list state is the only managed state. State migration and
+  type-serializer compatibility, raw operator/keyed state partitions, keyed
+  state stores, class-loader use and asynchronous/file-merging snapshots are
+  deferred; the in-memory envelope replaces Flink's per-state handle metadata and
+  streams.
 - `PendingCheckpoint`'s cancellation handle is a callback rather than a
   `ScheduledFuture`, and the completion future carries
   `Arc<CompletedCheckpoint>`; the runtime owns no scheduler and the future

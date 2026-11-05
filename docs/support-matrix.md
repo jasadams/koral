@@ -41,6 +41,7 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | CP3 | In-memory checkpoint storage: HA/savepoint flags, exclusive/shared state streams, close-time bound (Flink text), empty-stream null, metadata byte retention, memory pointer, pointer resolution, task-owned streams and cross-thread handles | `crates/runtime/tests/checkpoint_storage.rs` |
 | CP4 | Completed checkpoint and subsumption: marked/discarded state, ordered release with first-error collection, concurrent single release, retry after failure, async error propagation, retention-property shutdown decisions, identity/job matching, restored properties and debug text, latest/non-savepoint protection, savepoint subsumption and action-failure behaviour | `crates/runtime/tests/checkpoint_completed.rs` |
 | CP5 | Completed-checkpoint store and cleaner: retention bound, subsumption/discard, subsumed-cleanup bounds and still-in-use set, shutdown discard/retain by policy and status, failed-storing cleanup, close waiting/rejection | `crates/runtime/tests/checkpoint_store.rs` |
+| CP6 | Operator list state and checkpoint hooks: named list registration/sharing, update/add/clear, versioned element bytes, deterministic snapshot/restore envelope, corrupt-state rejection, task-restore context, initialize/snapshot hooks and listener notifications | `crates/runtime/tests/operator_state_backend.rs` |
 | ID1 | Abstract ids: bytes/parts/hex round-trips with a known layout vector, signed upper-then-lower ordering, vertex-id parsing, execution-state terminality | `crates/runtime/tests/abstract_id.rs` |
 | SA2 | `SourceReader` contract over the reader base: start, object-safe poll, snapshot, add/no-more-splits, events and checkpoint ids, plus a registered availability waiter completing without a lost signal | `crates/connector-base/tests/reader.rs` |
 | SK1 | Sink contract (`Sink`, `SinkWriter`, `Committer`, `CommitRequest`) with an in-memory transactional model: commit publishes exactly the written rows, replay does not duplicate, writer state round-trips, retry, exhausted retries, known and unknown failure | `crates/connector-conformance/tests/contracts.rs` |
@@ -55,9 +56,7 @@ Mappings to the pinned Flink files are in the
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 
-Not implemented: checkpoint coordination and storage, connector definitions and
-configuration, record formats, row-credit flow control, post-commit topology, and
-any file or Kafka connector.
+Not implemented: connector definitions and configuration, record formats, row-credit flow control, post-commit topology, and any file or Kafka connector.
 
 ## Kafka client feasibility
 
