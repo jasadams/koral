@@ -7,6 +7,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 |---|---|---|
 | `sink_writer::SinkWriterOperator` | `streaming.runtime.operators.sink.SinkWriterOperator` | Drives one writer on its task: write, flush and prepare at barriers, watermark, end of input |
 | `committable` | `sink.committables.CommittableCollector`, `CheckpointCommittableManagerImpl`, `SubtaskCommittableManager`, `CommittableMessage` | Groups committables by checkpoint and subtask; commits a checkpoint only when every subtask has reported |
+| `committable::CommittableCollectorSerializer` | `sink.committables.CommittableCollectorSerializer` | Version-2 committer state: magic number, checkpoint/subtask/request lists, retry counts and request states |
 | `committer::CommitterOperator` | `sink.CommitterOperator` | Commits checkpoints as they complete, with retries; commits restored checkpoints before taking input |
 | `executor_notifier::ExecutorNotifier` | `runtime.source.coordinator.ExecutorNotifier` | Hands callbacks from a worker to the mailbox executor |
 | `source::output::SourceOutputWithWatermarks` | `streaming.api.operators.source.SourceOutputWithWatermarks` | Assigns timestamps, emits the record before the generated watermark, and emits periodic watermarks on demand |
@@ -86,6 +87,31 @@ on the injected executor.
   fails the attempt.
 - A summary is accepted once per checkpoint and subtask. A committable must
   follow its summary and cannot exceed the announced count.
+
+## Committer state
+
+`CommittableCollectorSerializer` ports Flink's version-2 committable collector
+state. Koral committables are already connector-serialized bytes, so the inner
+serializer is an identity writer (version 0 plus length) rather than Flink's
+committable object serializer. The outer layout follows Flink's v2 order: magic
+number, checkpoint ids and subtask count, then each subtask's request list,
+expected count and failed count; request state ordinals are Flink's RECEIVED,
+RETRY, FAILED, COMMITTED. A golden-bytes test pins the layout. Requests are
+stored with their owning subtask so serialization can group them; committing
+still calls the committer once with every pending request in checkpoint order
+and keeps the original request order after attempts; retry exhaustion is
+reported once from the attempt helper.
+
+Restoring a request replays `retry_later` for its saved retry count with a
+10,000-step bound, then restores the state through the public `CommitRequest`
+API. Flink restores an arbitrary `int` count; the bound rejects corrupt states
+that would otherwise spin up to 2^31 times, and serialization rejects a request
+whose retry count exceeds the bound so every state this runtime writes is
+restorable. Restored requests are grouped by subtask, so interleaved arrivals
+commit in subtask order after restore. Restore never preallocates from an
+untrusted list count. The collector rejects trailing bytes at every level and
+more requests than a summary announced, both stricter than Flink. SinkV1 (version 1) state, metrics
+and the rescaling merge path are deferred.
 
 ## Coordinator contracts
 

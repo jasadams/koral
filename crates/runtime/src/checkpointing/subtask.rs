@@ -21,8 +21,8 @@
 //!
 //! Channel state, alignment timers, priority events, synchronous-phase
 //! watchdogs, file-merging snapshots, local recovery and metrics are deferred.
-//! The operator chain is a narrow trait so commit 13 can wire the source and
-//! sink operators without an execution-graph dependency.
+//! The operator chain is a narrow trait so the operator-wiring slice can wire
+//! the source and sink operators without an execution-graph dependency.
 
 use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason, CheckpointMetaData};
 use crate::checkpointing::async_checkpoint::{AsyncCheckpointRunnable, OperatorSnapshotFutures};
@@ -134,10 +134,7 @@ pub struct SubtaskCheckpointCoordinatorImpl {
     max_aborted_checkpoint_id: i64,
     aborted_checkpoint_ids: Vec<i64>,
     checkpoints: Arc<Mutex<BTreeMap<i64, Arc<AsyncCheckpointRunnable>>>>,
-    /// Registration is called from `&self` helpers; the mutex makes the closed
-    /// flag readable without a wider borrow. Other mutating methods take
-    /// `&mut self`.
-    closed: Mutex<bool>,
+    closed: bool,
 }
 
 impl SubtaskCheckpointCoordinatorImpl {
@@ -156,12 +153,12 @@ impl SubtaskCheckpointCoordinatorImpl {
             max_aborted_checkpoint_id: 0,
             aborted_checkpoint_ids: Vec::new(),
             checkpoints: Arc::new(Mutex::new(BTreeMap::new())),
-            closed: Mutex::new(false),
+            closed: false,
         }
     }
 
     fn finish_and_report_async(
-        &self,
+        &mut self,
         snapshots: BTreeMap<OperatorId, OperatorSnapshotFutures>,
         metadata: CheckpointMetaData,
         is_running: Arc<TaskRunning>,
@@ -194,15 +191,11 @@ impl SubtaskCheckpointCoordinatorImpl {
     }
 
     fn register_async_checkpoint_runnable(
-        &self,
+        &mut self,
         checkpoint_id: i64,
         runnable: Arc<AsyncCheckpointRunnable>,
     ) -> Result<(), CheckpointException> {
-        let closed = *self
-            .closed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if closed {
+        if self.closed {
             // Flink closes the runnable quietly and returns normally; the caller
             // still submits it, where the discarded state prevents a report.
             runnable.close();
@@ -286,7 +279,7 @@ impl SubtaskCheckpointCoordinatorImpl {
     /// Test seam for the closed/duplicate registration branches.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn register_async_checkpoint_runnable_for_test(
-        &self,
+        &mut self,
         checkpoint_id: i64,
         runnable: Arc<AsyncCheckpointRunnable>,
     ) -> Result<(), CheckpointException> {
@@ -397,14 +390,10 @@ impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
     fn wait_for_pending_checkpoints(&mut self) {}
 
     fn cancel(&mut self) {
-        let mut closed = self
-            .closed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *closed {
+        if self.closed {
             return;
         }
-        *closed = true;
+        self.closed = true;
         let runnables: Vec<_> = {
             let mut checkpoints = self
                 .checkpoints
@@ -412,7 +401,6 @@ impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *checkpoints).into_values().collect()
         };
-        drop(closed);
         for runnable in runnables {
             runnable.close();
         }

@@ -111,6 +111,7 @@ struct TestTaskStateManager {
     completed: Mutex<Vec<i64>>,
     aborted: Mutex<Vec<i64>>,
     report_error: Mutex<Option<CheckpointException>>,
+    order: Option<Arc<Mutex<Vec<&'static str>>>>,
 }
 
 impl TaskStateManager for TestTaskStateManager {
@@ -127,6 +128,9 @@ impl TaskStateManager for TestTaskStateManager {
     }
 
     fn decline_checkpoint(&self, checkpoint_id: i64, exception: CheckpointException) {
+        if let Some(order) = &self.order {
+            order.lock().unwrap().push("decline");
+        }
         self.declined.lock().unwrap().push((
             checkpoint_id,
             exception.checkpoint_failure_reason(),
@@ -157,6 +161,7 @@ struct TestOperatorChain {
     aborted: Vec<i64>,
     notify_complete_error: Option<CheckpointException>,
     notify_aborted_error: Option<CheckpointException>,
+    order: Option<Arc<Mutex<Vec<&'static str>>>>,
 }
 
 impl OperatorChain for TestOperatorChain {
@@ -198,6 +203,9 @@ impl OperatorChain for TestOperatorChain {
         cause: &CheckpointException,
     ) -> Result<(), CheckpointException> {
         self.events.push("abort");
+        if let Some(order) = &self.order {
+            order.lock().unwrap().push("abort");
+        }
         self.aborted_barriers
             .push((checkpoint_id, cause.checkpoint_failure_reason()));
         Ok(())
@@ -859,10 +867,11 @@ fn report_failure_when_not_running_does_not_decline() {
         Arc::new(InlineExecutor),
         16,
     );
+    let snapshot = operator_snapshot(vec![1]);
     let mut chain = TestOperatorChain::default();
     chain
         .snapshot_states
-        .insert(OperatorId::new(1), operator_snapshot(vec![1]));
+        .insert(OperatorId::new(1), snapshot.clone());
 
     let not_running: Arc<TaskRunning> = Arc::new(|| false);
     coordinator
@@ -870,6 +879,7 @@ fn report_failure_when_not_running_does_not_decline() {
         .unwrap();
 
     assert!(task_state_manager.declined.lock().unwrap().is_empty());
+    assert!(!snapshot.is_cancelled());
 }
 
 #[test]
@@ -1071,4 +1081,139 @@ fn abort_prunes_the_leading_aborted_ids() {
         1,
         "only the leading id smaller than 4 is pruned"
     );
+}
+
+#[test]
+fn report_failure_completes_the_finished_future() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    *task_state_manager.report_error.lock().unwrap() = Some(CheckpointException::new(
+        CheckpointFailureReason::IoException,
+    ));
+    let runnable = AsyncCheckpointRunnable::new(
+        "test",
+        BTreeMap::new(),
+        CheckpointMetaData::new(42, 1),
+        Arc::clone(&task_state_manager) as Arc<dyn TaskStateManager>,
+        Arc::new(|_| {}),
+        running(),
+    );
+    let finished = runnable.finished_future().clone();
+
+    runnable.run();
+
+    assert!(finished.is_done());
+    let declined = task_state_manager.declined.lock().unwrap();
+    assert_eq!(declined.len(), 1);
+    assert_eq!(
+        declined[0].1,
+        CheckpointFailureReason::CheckpointAsyncException
+    );
+}
+
+#[test]
+fn an_aborted_id_at_the_window_boundary_is_not_suppressed() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    let mut coordinator = coordinator(Arc::clone(&task_state_manager), Arc::new(InlineExecutor), 4);
+    let mut chain = TestOperatorChain::default();
+    let is_running = running();
+
+    coordinator
+        .notify_checkpoint_aborted(5, &mut chain, &*is_running)
+        .unwrap();
+    // 1 + 4 == 5: Flink's strict comparison keeps this checkpoint active.
+    coordinator
+        .checkpoint_state(
+            CheckpointMetaData::new(1, 7),
+            &mut chain,
+            Arc::clone(&is_running),
+        )
+        .unwrap();
+
+    assert_eq!(chain.snapshots.len(), 1);
+    assert!(chain.cancel_markers.is_empty());
+}
+
+#[test]
+fn duplicate_aborted_notifications_are_deduplicated() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    let mut coordinator = coordinator(
+        Arc::clone(&task_state_manager),
+        Arc::new(InlineExecutor),
+        16,
+    );
+    let mut chain = TestOperatorChain::default();
+    let is_running = running();
+
+    coordinator
+        .notify_checkpoint_aborted(5, &mut chain, &*is_running)
+        .unwrap();
+    coordinator
+        .notify_checkpoint_aborted(5, &mut chain, &*is_running)
+        .unwrap();
+
+    assert_eq!(coordinator.aborted_checkpoint_size(), 1);
+}
+
+#[test]
+fn abort_barrier_does_not_lower_the_last_checkpoint_id() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    let mut coordinator = coordinator(
+        Arc::clone(&task_state_manager),
+        Arc::new(InlineExecutor),
+        16,
+    );
+    let mut chain = TestOperatorChain::default();
+    let is_running = running();
+
+    coordinator
+        .checkpoint_state(
+            CheckpointMetaData::new(42, 7),
+            &mut chain,
+            Arc::clone(&is_running),
+        )
+        .unwrap();
+    coordinator
+        .abort_checkpoint_on_barrier(
+            41,
+            CheckpointException::new(CheckpointFailureReason::IoException),
+            &mut chain,
+        )
+        .unwrap();
+    coordinator
+        .checkpoint_state(
+            CheckpointMetaData::new(42, 8),
+            &mut chain,
+            Arc::clone(&is_running),
+        )
+        .unwrap();
+
+    assert_eq!(chain.snapshots.len(), 1);
+}
+
+#[test]
+fn abort_declines_before_aborting_the_chain() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let task_state_manager = Arc::new(TestTaskStateManager {
+        order: Some(Arc::clone(&order)),
+        ..TestTaskStateManager::default()
+    });
+    let mut coordinator = coordinator(
+        Arc::clone(&task_state_manager),
+        Arc::new(InlineExecutor),
+        16,
+    );
+    let mut chain = TestOperatorChain {
+        order: Some(Arc::clone(&order)),
+        ..TestOperatorChain::default()
+    };
+
+    coordinator
+        .abort_checkpoint_on_barrier(
+            42,
+            CheckpointException::new(CheckpointFailureReason::IoException),
+            &mut chain,
+        )
+        .unwrap();
+
+    assert_eq!(*order.lock().unwrap(), vec!["decline", "abort"]);
 }
