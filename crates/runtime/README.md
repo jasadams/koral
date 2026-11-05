@@ -24,7 +24,9 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `source::coordinator` | `source.coordinator.{SourceCoordinator,SourceCoordinatorContext}` | Owns the split enumerator, tracks readers and gateways, and runs every mutation on an injected coordinator executor |
 | `source::provider::SourceCoordinatorProvider` | `source.coordinator.SourceCoordinatorProvider` | Builds the source coordinator from injected executor factories and wraps it for reset |
 | `coordination::RecreateOnResetOperatorCoordinator` | `operators.coordination.RecreateOnResetOperatorCoordinator` | Replaces the coordinator on reset, queuing calls while the old one closes |
-| `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures` |
+| `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures`; includes the continuation and `allOf` helpers the checkpoint port calls |
+| `jobgraph::{AbstractId,JobVertexId,ExecutionState}` | `util.AbstractID`, `jobgraph.JobVertexID`, `execution.ExecutionState` | Shared 128-bit id, vertex id and task lifecycle state |
+| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
 None of these is an executor, scheduler, checkpoint coordinator or store. The
 sink drivers and source output run on the caller's task; coordinator callbacks run
@@ -134,6 +136,17 @@ Rust-forced boundaries:
   provider has no `CoordinatorExecutorThreadFactory` and the provider thread-name
   test is replaced by factory-name assertions.
 - The source is shared as `Arc` between provider-created coordinators.
+- `checkpoint::value` omits savepoint types/properties, unaligned-checkpoint
+  fields and the backlog interval; those features are deferred. The
+  configuration keeps Flink's defaults and validation for the in-scope fields.
+- `AbstractId` uses `getrandom` for its random constructor; `JobId` and
+  `OperatorId` remain the previously recorded `u128` newtypes rather than
+  `AbstractId` subclasses.
+- Deliberately not ported in the value slice: `CheckpointException` cause
+  constructors (Rust errors have no cause chain), `getInitialTriggeringDelay`
+  (arrives with the scheduler), `JobVertexID.writeTo`/`fromByteBuf` (no Netty),
+  the savepoint checkpoint-type/property factories (savepoints deferred) and
+  Java serialization of `AbstractID`.
 
 Not ported with this slice: watermark alignment and reported watermarks, the
 coordinator store and coordinator-listening events, dynamic filtering and

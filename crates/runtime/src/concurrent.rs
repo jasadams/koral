@@ -21,7 +21,11 @@
 //! on caller-supplied executors, so this type only needs completion, callback
 //! registration and a bounded blocking wait.
 
+use crate::executor_notifier::Executor;
+use std::any::Any;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -102,6 +106,133 @@ impl<T: Clone + Send + 'static> CompletableFuture<T> {
     /// Completes the future exceptionally with `message`.
     pub fn complete_exceptionally(&self, message: impl Into<String>) {
         self.finish(Err(FutureError::Failed(message.into())));
+    }
+
+    /// Completes the future with an existing error, preserving its variant.
+    pub(crate) fn complete_error(&self, error: FutureError) {
+        self.finish(Err(error));
+    }
+
+    /// Applies `function` to a successful value; an error passes through. A
+    /// panicking function completes the derived future exceptionally, as Java's
+    /// dependent stage does.
+    pub fn then_apply<U, F>(&self, function: F) -> CompletableFuture<U>
+    where
+        U: Clone + Send + 'static,
+        F: FnOnce(T) -> U + Send + 'static,
+    {
+        let next = CompletableFuture::new();
+        let completion = next.clone();
+        self.when_complete(Box::new(move |result| match result {
+            Ok(value) => match catch_unwind(AssertUnwindSafe(|| function(value))) {
+                Ok(value) => completion.complete(value),
+                Err(payload) => {
+                    completion.complete_error(FutureError::Failed(panic_message(payload)))
+                }
+            },
+            Err(error) => completion.complete_error(error),
+        }));
+        next
+    }
+
+    /// Applies `function` on `executor` to a successful value; an error passes
+    /// through. This is Flink's two-argument `thenApplyAsync(Function, Executor)`;
+    /// the port has no default executor, so the executor is always explicit.
+    pub fn then_apply_async_with_executor<U, F>(
+        &self,
+        executor: Arc<dyn Executor>,
+        function: F,
+    ) -> CompletableFuture<U>
+    where
+        U: Clone + Send + 'static,
+        F: FnOnce(T) -> U + Send + 'static,
+    {
+        let next = CompletableFuture::new();
+        let completion = next.clone();
+        self.when_complete(Box::new(move |result| match result {
+            Ok(value) => {
+                let completion = completion.clone();
+                executor.execute(Box::new(move || {
+                    match catch_unwind(AssertUnwindSafe(|| function(value))) {
+                        Ok(value) => completion.complete(value),
+                        Err(payload) => {
+                            completion.complete_error(FutureError::Failed(panic_message(payload)))
+                        }
+                    }
+                }));
+            }
+            Err(error) => completion.complete_error(error),
+        }));
+        next
+    }
+
+    /// Chains a successful value into another future; an error passes through.
+    /// A panicking function completes the derived future exceptionally.
+    pub fn then_compose<U, F>(&self, function: F) -> CompletableFuture<U>
+    where
+        U: Clone + Send + 'static,
+        F: FnOnce(T) -> CompletableFuture<U> + Send + 'static,
+    {
+        let next = CompletableFuture::new();
+        let completion = next.clone();
+        self.when_complete(Box::new(move |result| match result {
+            Ok(value) => {
+                let inner = match catch_unwind(AssertUnwindSafe(|| function(value))) {
+                    Ok(inner) => inner,
+                    Err(payload) => {
+                        completion.complete_error(FutureError::Failed(panic_message(payload)));
+                        return;
+                    }
+                };
+                let completion = completion.clone();
+                inner.when_complete(Box::new(move |result| match result {
+                    Ok(value) => completion.complete(value),
+                    Err(error) => completion.complete_error(error),
+                }));
+            }
+            Err(error) => completion.complete_error(error),
+        }));
+        next
+    }
+
+    /// Runs `consumer` for a successful value, completing with `()`. A
+    /// panicking consumer completes the derived future exceptionally.
+    pub fn then_accept<F>(&self, consumer: F) -> CompletableFuture<()>
+    where
+        F: FnOnce(T) + Send + 'static,
+    {
+        let next = CompletableFuture::new();
+        let completion = next.clone();
+        self.when_complete(Box::new(move |result| match result {
+            Ok(value) => match catch_unwind(AssertUnwindSafe(|| consumer(value))) {
+                Ok(()) => completion.complete(()),
+                Err(payload) => {
+                    completion.complete_error(FutureError::Failed(panic_message(payload)))
+                }
+            },
+            Err(error) => completion.complete_error(error),
+        }));
+        next
+    }
+
+    /// Applies `function` to the result, successful or exceptional. A panicking
+    /// function completes the derived future exceptionally.
+    pub fn handle<U, F>(&self, function: F) -> CompletableFuture<U>
+    where
+        U: Clone + Send + 'static,
+        F: FnOnce(Result<T, FutureError>) -> U + Send + 'static,
+    {
+        let next = CompletableFuture::new();
+        let completion = next.clone();
+        self.when_complete(Box::new(move |result| {
+            match catch_unwind(AssertUnwindSafe(|| function(result))) {
+                Ok(value) => completion.complete(value),
+                Err(payload) => {
+                    completion.complete_error(FutureError::Failed(panic_message(payload)))
+                }
+            }
+        }));
+        next
     }
 
     fn finish(&self, result: Result<T, FutureError>) {
@@ -185,6 +316,57 @@ impl<T: Clone + Send + 'static> CompletableFuture<T> {
             }
             state = self.inner.completed.wait(state).expect("future state lock");
         }
+    }
+}
+
+/// Completes when every future completed, in input order, or with the first
+/// error. An empty input completes with an empty vector.
+///
+/// This is Flink's `FutureUtils.combineAll` (fail-fast, ordered values), not
+/// Java `CompletableFuture.allOf`, which waits for every input and returns no
+/// values. The recorded deviation names that difference.
+pub fn all_of<T>(futures: Vec<CompletableFuture<T>>) -> CompletableFuture<Vec<T>>
+where
+    T: Clone + Send + 'static,
+{
+    let result = CompletableFuture::new();
+    if futures.is_empty() {
+        result.complete(Vec::new());
+        return result;
+    }
+    let count = futures.len();
+    let values: Arc<Mutex<Vec<Option<T>>>> = Arc::new(Mutex::new(vec![None; count]));
+    let remaining = Arc::new(AtomicUsize::new(count));
+    for (index, future) in futures.into_iter().enumerate() {
+        let result = result.clone();
+        let values = Arc::clone(&values);
+        let remaining = Arc::clone(&remaining);
+        future.when_complete(Box::new(move |outcome| match outcome {
+            Ok(value) => {
+                values.lock().expect("allOf slot lock")[index] = Some(value);
+                if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    let values = values
+                        .lock()
+                        .expect("allOf slot lock")
+                        .iter()
+                        .map(|value| value.clone().expect("every allOf value is present"))
+                        .collect();
+                    result.complete(values);
+                }
+            }
+            Err(error) => result.complete_error(error),
+        }));
+    }
+    result
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "the continuation panicked".to_owned()
     }
 }
 

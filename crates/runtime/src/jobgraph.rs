@@ -43,3 +43,170 @@ impl fmt::Display for OperatorId {
         write!(formatter, "{:032x}", self.0)
     }
 }
+
+/// Flink `AbstractID`: a 128-bit identifier in two 64-bit halves.
+///
+/// The byte layout matches upstream: the lower half occupies the first eight
+/// bytes and the upper half the last eight. Ordering follows Java's signed
+/// comparison of the upper half, then the lower half, so the ported
+/// `AbstractIDTest` compare cases hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AbstractId {
+    lower: u64,
+    upper: u64,
+}
+
+impl AbstractId {
+    /// The id size in bytes (`2 * 8` in upstream).
+    pub const SIZE: usize = 16;
+
+    /// Constructs a random id from the operating-system random source.
+    pub fn new_random() -> Self {
+        let mut bytes = [0u8; Self::SIZE];
+        getrandom::fill(&mut bytes).expect("the operating-system random source is available");
+        Self::from_bytes(bytes)
+    }
+
+    /// Constructs an id from its two halves, as upstream's two-argument
+    /// constructor does.
+    pub const fn from_parts(lower: u64, upper: u64) -> Self {
+        Self { lower, upper }
+    }
+
+    /// Constructs an id from exactly 16 bytes.
+    pub fn from_bytes(bytes: [u8; Self::SIZE]) -> Self {
+        let mut lower = [0u8; 8];
+        let mut upper = [0u8; 8];
+        lower.copy_from_slice(&bytes[..8]);
+        upper.copy_from_slice(&bytes[8..]);
+        Self {
+            lower: u64::from_be_bytes(lower),
+            upper: u64::from_be_bytes(upper),
+        }
+    }
+
+    /// Parses a 32-character hexadecimal id.
+    pub fn from_hex_string(hex: &str) -> Result<Self, String> {
+        if hex.len() != Self::SIZE * 2 {
+            return Err(format!(
+                "hex string must contain {} characters",
+                Self::SIZE * 2
+            ));
+        }
+        let mut bytes = [0u8; Self::SIZE];
+        for (index, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+            let text = std::str::from_utf8(chunk).map_err(|_| "hex string is not ASCII")?;
+            bytes[index] = u8::from_str_radix(text, 16).map_err(|_| "hex string is invalid")?;
+        }
+        Ok(Self::from_bytes(bytes))
+    }
+
+    /// The lower 64 bits.
+    pub const fn lower_part(self) -> u64 {
+        self.lower
+    }
+
+    /// The upper 64 bits.
+    pub const fn upper_part(self) -> u64 {
+        self.upper
+    }
+
+    /// The 16 underlying bytes, lower half first.
+    pub fn bytes(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0u8; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.lower.to_be_bytes());
+        bytes[8..].copy_from_slice(&self.upper.to_be_bytes());
+        bytes
+    }
+
+    /// The stable hexadecimal representation used by paths and logs.
+    pub fn to_hex_string(self) -> String {
+        let mut out = String::with_capacity(Self::SIZE * 2);
+        for byte in self.bytes() {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+impl PartialOrd for AbstractId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AbstractId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.upper as i64, self.lower as i64).cmp(&(other.upper as i64, other.lower as i64))
+    }
+}
+
+impl fmt::Display for AbstractId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.to_hex_string())
+    }
+}
+
+/// Flink's `JobVertexID`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobVertexId(AbstractId);
+
+impl JobVertexId {
+    pub fn new_random() -> Self {
+        Self(AbstractId::new_random())
+    }
+
+    pub const fn from_parts(lower: u64, upper: u64) -> Self {
+        Self(AbstractId::from_parts(lower, upper))
+    }
+
+    pub fn from_bytes(bytes: [u8; AbstractId::SIZE]) -> Self {
+        Self(AbstractId::from_bytes(bytes))
+    }
+
+    pub fn from_hex_string(hex: &str) -> Result<Self, String> {
+        AbstractId::from_hex_string(hex).map(Self)
+    }
+
+    pub fn to_hex_string(self) -> String {
+        self.0.to_hex_string()
+    }
+
+    /// The underlying abstract id.
+    pub const fn inner(self) -> AbstractId {
+        self.0
+    }
+
+    pub fn bytes(self) -> [u8; AbstractId::SIZE] {
+        self.0.bytes()
+    }
+}
+
+impl fmt::Display for JobVertexId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// Flink `ExecutionState`: the lifecycle state of a task execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExecutionState {
+    Created,
+    Scheduled,
+    Deploying,
+    Running,
+    Finished,
+    Canceling,
+    Canceled,
+    Failed,
+    Reconciling,
+    Initializing,
+}
+
+impl ExecutionState {
+    /// Whether this is a terminal state (`FINISHED`, `CANCELED` or `FAILED`).
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Finished | Self::Canceled | Self::Failed)
+    }
+}

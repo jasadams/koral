@@ -295,6 +295,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "getrandom 0.3.4",
  "koral-connector-api",
  "koral-runtime",
  "koral-types",

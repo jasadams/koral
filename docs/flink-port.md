@@ -61,6 +61,12 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | `SourceCoordinator::close` marks the coordinator closed and closes the enumerator; an in-flight event-loop action closes the enumerator when it returns. It does not wait for queued executor work | Executor lifecycle belongs to the injected factory; replacing a generation drops the provider's handles, and the factory owns shutdown |
 | `SourceCoordinator` shares the `Source` as `Arc<dyn Source>` | Flink shares a serializable source value; Rust needs shared ownership across recreated coordinators |
 | Coordinator thread names append the job id but not the job name | Rust `Context` exposes the job id only; Flink appends both |
+| `CheckpointCoordinatorConfiguration` omits unaligned, backlog, FLIP-147, output-recovery and directory-creation fields | Those features are deferred; the ported fields keep Flink's defaults, clamping and validation |
+| `CompletableFuture::all_of` is fail-fast and returns ordered values | This is Flink's `FutureUtils.combineAll`/`ConjunctFuture`, not Java `CompletableFuture.allOf`, which waits for all inputs and returns no values |
+| Checkpoint configuration uses `i64`/`i32` fields and `DISABLED_CHECKPOINT_INTERVAL = i64::MAX` | Java uses signed `long`/`int`; keeping signed types preserves the negative validation and avoids conflating a user-set `i64::MAX` with unsigned arithmetic. The later scheduler guards `initialDelay + 1` overflow |
+| Continuation overloads keep the contextual name: `CheckpointException::new_with_message`, `CompletableFuture::then_apply_async_with_executor` | The minimum-parameter overload keeps the base name; the explicit-overload forms carry `_with_<param>` per the port rules. Java's no-argument executor overload is absent because no thread is created |
+| Not ported in this slice: `CheckpointException` cause constructors, `CheckpointCoordinatorConfiguration.getInitialTriggeringDelay`, `JobVertexID.writeTo/fromByteBuf`, savepoint `CheckpointType`/`CheckpointProperties` factories, and Java serialization of `AbstractID` | No cause chain on Rust errors, no execution graph yet, no Netty, savepoints deferred, and no Java codec |
+| `AbstractId` is a Rust value type with `getrandom`; `JobId`/`OperatorId` stay `u128` newtypes | `getrandom` is the approved randomness source; the existing ids predate the shared abstract type and changing them would break accepted call sites |
 | Close drainer runs on its own named `std::thread` | Mirrors Flink's cached-pool guarantee |
 | Rust precondition panics, `close` returns `()` | Idiomatic equivalents of Java checks |
 | `DataOutput` is shared as `Rc<RefCell<dyn DataOutput<T>>>`; record emission borrows the `StreamRecord` | Java passes and reuses one mutable output and record; Rust has no shared mutable reference, and the source output must retain the value for the watermark generator after emitting it |
@@ -105,7 +111,8 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `Source`, `SplitEnumerator`, `SourceReader`, `Boundedness` | `connector-api` `source` | Done (interfaces) |
 | `SimpleVersionedSerializer`, `SimpleVersionedSerialization` | `connector-api` `io` | Done |
 | `OperatorCoordinator` (+ `Context`, `SubtaskGateway`, `Provider`), `ComponentClosingUtils` | `runtime` `coordination` | Done (see README for non-ports) |
-| `OperatorID` | `runtime` `jobgraph` | Done |
+| `OperatorID`, `AbstractID`, `JobVertexID`, `ExecutionState` | `runtime` `jobgraph` | Done (see README for non-ports) |
+| Checkpoint value types and `CheckpointCoordinatorConfiguration` | `runtime` `checkpoint::value` | Done (see README for non-ports) |
 | `AddSplitEvent`, `NoMoreSplitsEvent`, `ReaderRegistrationEvent`, `RequestSplitEvent`, `SourceEventWrapper` | `runtime` `source::event` | Done |
 | `SplitAssignmentTracker`, `SourceCoordinatorSerdeUtils` | `runtime` `source::tracker` | Done |
 | `CompletableFuture` | `runtime` `concurrent` | Done (hand-rolled; no Tokio/futures) |

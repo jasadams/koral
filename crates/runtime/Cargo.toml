@@ -11,6 +11,7 @@ test-utils = []
 [dependencies]
 koral-types.workspace = true
 koral-connector-api.workspace = true
+getrandom = { version = "=0.3.4" }
 
 [dev-dependencies]
 koral-runtime = { path = ".", features = ["test-utils"] }

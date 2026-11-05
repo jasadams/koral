@@ -2,9 +2,11 @@
 //! event-time carriers, source events, assignment tracking, source coordination
 //! and its provider, coordinator contracts, processing-time timers, the
 //! hand-rolled future and executor notifications; not an executor, scheduler or
-//! checkpoint coordinator.
+//! checkpoint coordinator. Checkpoint value types and the coordinator
+//! configuration live in `checkpoint`.
 #![forbid(unsafe_code)]
 
+pub mod checkpoint;
 pub mod committable;
 pub mod committer;
 pub mod concurrent;
