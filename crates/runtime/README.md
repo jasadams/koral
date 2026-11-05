@@ -27,6 +27,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures`; includes the continuation and `allOf` helpers the checkpoint port calls |
 | `jobgraph::{AbstractId,JobVertexId,ExecutionState}` | `util.AbstractID`, `jobgraph.JobVertexID`, `execution.ExecutionState` | Shared 128-bit id, vertex id and task lifecycle state |
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
+| `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject}` and `state.storage.JobManagerCheckpointStorage` | In-memory checkpoint storage with byte-array handles and bounded streams |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
@@ -138,12 +139,21 @@ Rust-forced boundaries:
   provider has no `CoordinatorExecutorThreadFactory` and the provider thread-name
   test is replaced by factory-name assertions.
 - The source is shared as `Arc` between provider-created coordinators.
-- `checkpoint::value` omits savepoint types/properties, unaligned-checkpoint
-  fields and the backlog interval; those features are deferred. The
+- `checkpoint::value` keeps only the `SAVEPOINT` marker constant; savepoint
+  factories/execution, unaligned-checkpoint fields and the backlog interval are
+  deferred. The
   configuration keeps Flink's defaults and validation for the in-scope fields.
 - `AbstractId` uses `getrandom` for its random constructor; `JobId` and
   `OperatorId` remain the previously recorded `u128` newtypes rather than
   `AbstractId` subclasses.
+- `state::storage` combines Flink's coordinator and worker storage views into
+  one `CheckpointStorageAccess` trait, asks for streams by checkpoint id instead
+  of a serialized location reference, and omits file merging, savepoint
+  locations, task-owned toolsets and stream sync/flush. The in-memory metadata
+  stream writes no `_metadata` bytes and produces a `memory://<job>/chk-<id>`
+  pointer; `resolve_checkpoint` echoes the pointer with an empty metadata
+  handle. Durable pointers and directory scanning belong to the deferred
+  durable-storage work.
 - `checkpoint::failure_manager` ports the job-level path and counter. The
   task-level path, `handleCheckpointException`, statistics, master hooks and
   savepoint branches need `PendingCheckpoint`, the stats tracker, master hooks

@@ -27,6 +27,7 @@ use std::fmt;
 pub enum SharingFilesStrategy {
     Forward,
     ForwardBackward,
+    NoSharing,
 }
 
 /// Flink `CheckpointType`.
@@ -37,22 +38,32 @@ pub enum SharingFilesStrategy {
 pub struct CheckpointType {
     name: &'static str,
     sharing_files_strategy: SharingFilesStrategy,
+    savepoint: bool,
 }
 
 impl CheckpointType {
     pub const CHECKPOINT: Self = Self {
         name: "Checkpoint",
         sharing_files_strategy: SharingFilesStrategy::ForwardBackward,
+        savepoint: false,
     };
 
     pub const FULL_CHECKPOINT: Self = Self {
         name: "Full Checkpoint",
         sharing_files_strategy: SharingFilesStrategy::Forward,
+        savepoint: false,
     };
 
-    /// Savepoints are not ported, so this is always `false`.
+    /// Savepoint execution is deferred; the marker preserves Flink's
+    /// `isSavepoint` branch for the value types.
+    pub const SAVEPOINT: Self = Self {
+        name: "Savepoint",
+        sharing_files_strategy: SharingFilesStrategy::NoSharing,
+        savepoint: true,
+    };
+
     pub const fn is_savepoint(self) -> bool {
-        false
+        self.savepoint
     }
 
     pub const fn name(self) -> &'static str {
@@ -69,6 +80,7 @@ impl fmt::Display for CheckpointType {
         let strategy = match self.sharing_files_strategy {
             SharingFilesStrategy::Forward => "FORWARD",
             SharingFilesStrategy::ForwardBackward => "FORWARD_BACKWARD",
+            SharingFilesStrategy::NoSharing => "NO_SHARING",
         };
         write!(
             formatter,
@@ -192,9 +204,8 @@ impl CheckpointProperties {
         self.discard_suspended
     }
 
-    /// Savepoints are deferred.
     pub const fn is_savepoint(self) -> bool {
-        false
+        self.checkpoint_type.is_savepoint()
     }
 
     /// Synchronous savepoints are deferred.
@@ -233,6 +244,39 @@ pub enum CheckpointFailureReason {
 }
 
 impl CheckpointFailureReason {
+    /// Every reason, in upstream declaration order.
+    pub const ALL: [Self; 24] = [
+        Self::PeriodicSchedulerShutdown,
+        Self::TooManyCheckpointRequests,
+        Self::MinimumTimeBetweenCheckpoints,
+        Self::NotAllRequiredTasksRunning,
+        Self::IoException,
+        Self::BlockingOutputExist,
+        Self::CheckpointAsyncException,
+        Self::ChannelStateSharedStreamException,
+        Self::CheckpointExpired,
+        Self::CheckpointSubsumed,
+        Self::CheckpointDeclined,
+        Self::CheckpointDeclinedTaskNotReady,
+        Self::CheckpointDeclinedTaskClosing,
+        Self::CheckpointDeclinedSubsumed,
+        Self::CheckpointDeclinedOnCancellationBarrier,
+        Self::CheckpointDeclinedInputEndOfStream,
+        Self::CheckpointCoordinatorShutdown,
+        Self::CheckpointCoordinatorSuspend,
+        Self::JobFailoverRegion,
+        Self::TaskFailure,
+        Self::TaskCheckpointFailure,
+        Self::UnknownTaskCheckpointNotificationFailure,
+        Self::FinalizeCheckpointFailure,
+        Self::TriggerCheckpointFailure,
+    ];
+
+    /// All reasons in upstream declaration order.
+    pub const fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
     /// Flink's `message()`.
     pub const fn message(self) -> &'static str {
         match self {

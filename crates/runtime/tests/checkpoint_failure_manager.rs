@@ -21,7 +21,8 @@
 
 use koral_runtime::checkpoint::{
     CheckpointException, CheckpointFailureManager, CheckpointFailureReason, CheckpointProperties,
-    CheckpointRetentionPolicy, FailJobCallback,
+    CheckpointRetentionPolicy, CheckpointType, EXCEEDED_CHECKPOINT_TOLERABLE_FAILURE_MESSAGE,
+    FailJobCallback, UNLIMITED_TOLERABLE_FAILURE_NUMBER,
 };
 use koral_runtime::coordination::ExecutionAttemptId;
 use std::sync::Arc;
@@ -135,35 +136,8 @@ fn total_count_covers_only_the_counted_reasons() {
     let callback = callback();
     let manager = CheckpointFailureManager::new(0, callback.clone());
     let props = properties();
-    use CheckpointFailureReason::*;
-    let reasons = [
-        PeriodicSchedulerShutdown,
-        TooManyCheckpointRequests,
-        MinimumTimeBetweenCheckpoints,
-        NotAllRequiredTasksRunning,
-        IoException,
-        BlockingOutputExist,
-        CheckpointAsyncException,
-        ChannelStateSharedStreamException,
-        CheckpointExpired,
-        CheckpointSubsumed,
-        CheckpointDeclined,
-        CheckpointDeclinedTaskNotReady,
-        CheckpointDeclinedTaskClosing,
-        CheckpointDeclinedSubsumed,
-        CheckpointDeclinedOnCancellationBarrier,
-        CheckpointDeclinedInputEndOfStream,
-        CheckpointCoordinatorShutdown,
-        CheckpointCoordinatorSuspend,
-        JobFailoverRegion,
-        TaskFailure,
-        TaskCheckpointFailure,
-        UnknownTaskCheckpointNotificationFailure,
-        FinalizeCheckpointFailure,
-        TriggerCheckpointFailure,
-    ];
-    for reason in reasons {
-        manager.handle_job_level_checkpoint_exception(props, CheckpointException::new(reason), -2);
+    for reason in CheckpointFailureReason::all() {
+        manager.handle_job_level_checkpoint_exception(props, CheckpointException::new(*reason), -2);
     }
     assert_eq!(callback.invocations.load(Ordering::SeqCst), 5);
 }
@@ -194,4 +168,88 @@ fn one_checkpoint_failure_counts_once() {
         2,
     );
     assert_eq!(callback.invocations.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn failure_message_matches_upstream_text() {
+    struct RecordingCallback(Arc<std::sync::Mutex<Vec<String>>>);
+    impl FailJobCallback for RecordingCallback {
+        fn fail_job(&self, cause: String) {
+            self.0.lock().unwrap().push(cause);
+        }
+        fn fail_job_due_to_task_failure(&self, cause: String, _task: ExecutionAttemptId) {
+            self.0.lock().unwrap().push(cause);
+        }
+    }
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let manager = CheckpointFailureManager::new(0, Arc::new(RecordingCallback(Arc::clone(&calls))));
+    manager.handle_job_level_checkpoint_exception(
+        properties(),
+        CheckpointException::new(CheckpointFailureReason::CheckpointExpired),
+        1,
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].starts_with(EXCEEDED_CHECKPOINT_TOLERABLE_FAILURE_MESSAGE));
+    assert!(calls[0].contains("Checkpoint expired before completing."));
+    assert!(calls[0].contains("Checkpoint History tab"));
+}
+
+#[test]
+fn savepoint_failures_do_not_count() {
+    let callback = callback();
+    let manager = CheckpointFailureManager::new(0, callback.clone());
+    let savepoint = CheckpointProperties::new(
+        false,
+        CheckpointType::SAVEPOINT,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    manager.handle_job_level_checkpoint_exception(
+        savepoint,
+        CheckpointException::new(CheckpointFailureReason::CheckpointExpired),
+        1,
+    );
+    assert_eq!(callback.invocations.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn unlimited_tolerable_failures_never_fail_the_job() {
+    let callback = callback();
+    let manager =
+        CheckpointFailureManager::new(UNLIMITED_TOLERABLE_FAILURE_NUMBER, callback.clone());
+    for id in 0..10 {
+        manager.handle_job_level_checkpoint_exception(
+            properties(),
+            CheckpointException::new(CheckpointFailureReason::CheckpointExpired),
+            id,
+        );
+    }
+    assert_eq!(callback.invocations.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn unknown_checkpoint_id_counts_every_failure() {
+    let callback = callback();
+    let manager = CheckpointFailureManager::new(1, callback.clone());
+    for _ in 0..2 {
+        manager.handle_job_level_checkpoint_exception(
+            properties(),
+            CheckpointException::new(CheckpointFailureReason::CheckpointExpired),
+            -1,
+        );
+    }
+    assert_eq!(callback.invocations.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[should_panic(
+    expected = "The tolerable checkpoint failure number is illegal, it must be greater than or equal to 0 ."
+)]
+fn negative_tolerable_failures_panics_with_upstream_text() {
+    let _ = CheckpointFailureManager::new(-1, callback());
 }

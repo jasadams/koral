@@ -52,9 +52,16 @@ fn concurrent_increments_hand_out_every_id_once() {
     for _ in 0..8 {
         let counter = Arc::clone(&counter);
         handles.push(std::thread::spawn(move || {
-            let mut ids = Vec::new();
+            let mut ids: Vec<i64> = Vec::new();
             for _ in 0..500 {
-                ids.push(counter.get_and_increment().unwrap());
+                let id = counter.get_and_increment().unwrap();
+                if let Some(previous) = ids.last() {
+                    assert!(
+                        id > *previous,
+                        "thread ids must increase: {previous} then {id}"
+                    );
+                }
+                ids.push(id);
             }
             ids
         }));

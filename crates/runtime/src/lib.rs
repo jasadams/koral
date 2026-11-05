@@ -16,6 +16,7 @@ pub mod jobgraph;
 pub mod processing_time;
 pub mod sink_writer;
 pub mod source;
+pub mod state;
 pub mod streamrecord;
 pub mod watermarkstatus;
 

@@ -49,6 +49,10 @@ pub trait FailJobCallback: Send + Sync {
 }
 
 /// Flink `CheckpointFailureManager`.
+///
+/// Callers must serialize calls, as Flink does with the checkpoint
+/// coordinator's lock. The threshold check and the counter update are not one
+/// atomic step across concurrent callers.
 pub struct CheckpointFailureManager {
     tolerable_checkpoint_failure_number: i32,
     failure_callback: Arc<dyn FailJobCallback>,
@@ -64,8 +68,7 @@ impl CheckpointFailureManager {
     ) -> Self {
         assert!(
             tolerable_checkpoint_failure_number >= 0,
-            "The tolerable checkpoint failure number is illegal, it must be greater than or \
-             equal to 0."
+            "The tolerable checkpoint failure number is illegal, it must be greater than or equal to 0 ."
         );
         Self {
             tolerable_checkpoint_failure_number,
