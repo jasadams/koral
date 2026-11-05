@@ -896,17 +896,17 @@ impl Harness {
     }
 
     pub fn poll_once(&mut self) -> io::Result<InputStatus> {
-        self.reader.poll_next(&mut self.output)
+        (*self.reader).poll_next(&mut self.output)
     }
 
     pub async fn poll_waiting(&mut self) -> io::Result<InputStatus> {
         bounded(async {
             loop {
-                let status = self.reader.poll_next(&mut self.output)?;
+                let status = (*self.reader).poll_next(&mut self.output)?;
                 if status != InputStatus::NothingAvailable {
                     return Ok(status);
                 }
-                self.reader.is_available().wait().await;
+                self.reader.availability().wait().await;
             }
         })
         .await
@@ -1058,7 +1058,7 @@ impl RateLimiter<Split> for ControlledRateLimiter {
         Box::pin(ControlledPermit { gate })
     }
 
-    fn notify_checkpoint_complete(&mut self, _checkpoint_id: i64) {
+    fn notify_checkpoint_complete(&mut self, _checkpoint_id: u64) {
         self.state.borrow_mut().checkpoint_complete_calls += 1;
     }
 

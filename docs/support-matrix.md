@@ -24,13 +24,16 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | ET1 | Event-time watermark generators and per-output watermark multiplexing | `crates/connector-api/tests/eventtime.rs`, `crates/connector-base/tests/reader.rs` |
 | ET2 | Absolute and relative clock readings on one process timeline | `crates/connector-api/tests/clock.rs` |
 | ET3 | Source output: record before generated watermark, no-timestamp value, watermark/idleness delegation, periodic emit | `crates/runtime/tests/source_output.rs` |
+| SA1 | Versioned serialization layout: version+length header, empty datum, lists, underflow rejection | `crates/connector-api/tests/serialization.rs` |
+| SA2 | `SourceReader` contract over the reader base: start, object-safe poll, snapshot, add/no-more-splits, events and checkpoint ids, plus a registered availability waiter completing without a lost signal | `crates/connector-base/tests/reader.rs` |
 | SK1 | Sink contract (`Sink`, `SinkWriter`, `Committer`, `CommitRequest`) with an in-memory transactional model: commit publishes exactly the written rows, replay does not duplicate, writer state round-trips, retry, exhausted retries, known and unknown failure | `crates/connector-conformance/tests/contracts.rs` |
 | SK2 | Sink writer and committer operators: flush and prepare at barriers, watermark, end of input, checkpoint-ordered commit with retries, all-subtasks-arrived rule, restore | `crates/runtime/tests/sink_operators.rs` |
 | DP1 | Dependency roles and the resolved dependency graph | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
 [connector-base](../crates/connector-base/README.md) README and the
-[connector-api](../crates/connector-api/src/source.rs) and
+[connector-api](../crates/connector-api/src/source.rs) source and
+[`io`](../crates/connector-api/src/io.rs) serializer, and
 [runtime](../crates/runtime/README.md) sources. Fetcher tests use mock readers and
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.

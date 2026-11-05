@@ -239,7 +239,7 @@ Closed.
 
 `tests/reader.rs` maps `SourceReaderTestBase`, `SourceReaderBaseTest`,
 `WatermarkOutputMultiplexerTest` and `GatedRateLimiterTest` scenarios in its
-source comments, with 40 reader tests. The `SourceOutputWithWatermarksTest`
+source comments, with 42 reader tests. The `SourceOutputWithWatermarksTest`
 scenarios live with that type in `crates/runtime/tests/source_output.rs`.
 
 ## Source coordination contexts
@@ -254,8 +254,15 @@ scenarios live with that type in `crates/runtime/tests/source_output.rs`.
 | `ReaderInfo<S>` | `ReaderInfo.java` |
 | `SplitsAssignment<S>` | `SplitsAssignment.java` |
 
-`SourceReaderBase` stores the supplied `Rc<dyn SourceReaderContext>` and exposes
-it through `context()`, matching Flink's protected `context` field; every reader
+`SourceReaderBase` and `SingleThreadMultiplexSourceReaderBase` implement the
+`koral-connector-api` `SourceReader` contract. Checkpoint ids are `u64`. The trait's
+`is_available` returns a `'static` boxed future built from the reader's
+`availability()` snapshot, so the operator can retain it across `poll_next` calls;
+every returned future wakes when the queue gains data. `close` is async because it
+awaits the fetcher manager's close/drain, joining the native tasks when that
+completes within `close_timeout`. `SourceReaderBase` stores the supplied
+`Rc<dyn SourceReaderContext>` and exposes it through `context()`, matching Flink's
+protected `context` field; every reader
 constructor takes it after `hooks`. A connector supplies the same `Rc` to its
 reader and to its hooks when a hook needs to request splits or send events.
 

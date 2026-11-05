@@ -37,7 +37,7 @@ pub trait RateLimiter<S: SourceSplit> {
 
     /// Notify that the checkpoint completed. This supports limiters that gate
     /// records per checkpoint cycle.
-    fn notify_checkpoint_complete(&mut self, _checkpoint_id: i64) {}
+    fn notify_checkpoint_complete(&mut self, _checkpoint_id: u64) {}
 
     /// Notify that a new split was added.
     fn notify_adding_split(&mut self, _split: S) {}
@@ -125,7 +125,7 @@ impl<S: SourceSplit> RateLimiter<S> for GatedRateLimiter {
         }
     }
 
-    fn notify_checkpoint_complete(&mut self, _checkpoint_id: i64) {
+    fn notify_checkpoint_complete(&mut self, _checkpoint_id: u64) {
         let wakers = {
             let mut state = self.state.borrow_mut();
             state.capacity_left = state.capacity_per_cycle - state.pending_events;

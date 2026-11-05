@@ -12,7 +12,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral from flink-core api/connector/source/{SourceSplit,
+// Modified for Koral from flink-core api/connector/source/{Source,
+// SourceReaderFactory,SourceReader,SplitEnumerator,Boundedness,SourceSplit,
 // SourceEvent,SourceOutput,ReaderOutput,SourceReaderContext,
 // SplitEnumeratorContext,ReaderInfo,SplitsAssignment}.java and
 // api/common/watermark/Watermark.java at c48b1f1746dfd8d38858fd35468f5ab90797513d.
@@ -24,12 +25,28 @@
 //! coordinator and operator drivers live in `koral-runtime`.
 
 use crate::eventtime::WatermarkOutput;
+use crate::io::{InputStatus, SimpleVersionedSerializer};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Any source failure fails the attempt that observed it (Flink throws).
+pub type SourceError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Flink's `Boundedness`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boundedness {
+    /// Finite records; the source declares its own boundary.
+    Bounded,
+    /// Infinite records; only cancellation or a source-specific condition stops it.
+    ContinuousUnbounded,
+}
 
 /// A connector-owned split descriptor, not an engine recovery DTO.
 pub trait SourceSplit: Send + Sync + 'static {
@@ -247,10 +264,14 @@ pub trait SourceReaderContext {
 /// by the erased `*_boxed` registrations; use [`SplitEnumeratorContextExt`] for the
 /// typed callable/handler form.
 ///
+/// `Send + Sync` is Rust-forced: the coordinator shares one context between the
+/// enumerator and its worker/coordinator executors, which live on other threads.
+/// Java relies on the JVM's own happens-before guarantees instead.
+///
 /// Java's `metricGroup` and `getJobInfo` are deliberately absent for the same
 /// accepted JVM/engine integration reasons as [`SourceReaderContext`]; they are
 /// not silently fabricated here.
-pub trait SplitEnumeratorContext<S: SourceSplit> {
+pub trait SplitEnumeratorContext<S: SourceSplit>: Send + Sync {
     /// Sends a source event to the reader for `subtask_id`.
     fn send_event_to_source_reader(&self, subtask_id: usize, event: Box<dyn SourceEvent>);
 
@@ -421,6 +442,147 @@ pub trait SplitEnumeratorContextExt<S: SourceSplit>: SplitEnumeratorContext<S> {
 }
 
 impl<S: SourceSplit, C: SplitEnumeratorContext<S> + ?Sized> SplitEnumeratorContextExt<S> for C {}
+
+/// Flink `Source<T, SplitT, EnumChkT>`: the connector factory for an enumerator
+/// and readers plus their serializers.
+///
+/// `Send + Sync` is Rust-forced: one source value is shared by the coordinator,
+/// which creates and restores the enumerator, and the operator's reader factory.
+pub trait Source: Send + Sync {
+    type Record;
+    type Split: SourceSplit;
+    type EnumCheckpoint;
+
+    /// Flink `getBoundedness`.
+    fn boundedness(&self) -> Boundedness;
+
+    /// Flink `createEnumerator`.
+    fn create_enumerator(
+        &self,
+        context: Arc<dyn SplitEnumeratorContext<Self::Split>>,
+    ) -> Result<Box<dyn SplitEnumerator<Self::Split, Self::EnumCheckpoint>>, SourceError>;
+
+    /// Flink `restoreEnumerator`.
+    fn restore_enumerator(
+        &self,
+        context: Arc<dyn SplitEnumeratorContext<Self::Split>>,
+        checkpoint: Self::EnumCheckpoint,
+    ) -> Result<Box<dyn SplitEnumerator<Self::Split, Self::EnumCheckpoint>>, SourceError>;
+
+    /// Flink `createReader` from `SourceReaderFactory`.
+    fn create_reader(
+        &self,
+        context: Rc<dyn SourceReaderContext>,
+    ) -> Result<Box<dyn SourceReader<Self::Record, Self::Split>>, SourceError>;
+
+    /// Flink `getSplitSerializer`.
+    fn split_serializer(&self) -> Rc<dyn SimpleVersionedSerializer<Self::Split>>;
+
+    /// Flink `getEnumeratorCheckpointSerializer`.
+    fn enumerator_checkpoint_serializer(
+        &self,
+    ) -> Rc<dyn SimpleVersionedSerializer<Self::EnumCheckpoint>>;
+
+    // Flink's `declareWatermarks()` is deliberately not ported: it declares
+    // datastream-v2 `WatermarkDeclaration` identifiers, which this port does not
+    // model beyond `DatastreamWatermark`. The default returns an empty set
+    // upstream, so omitting it removes no behaviour this runtime exercises.
+}
+
+/// Flink `SplitEnumerator<SplitT, CheckpointT>`.
+///
+/// `Send` is Rust-forced: the coordinator creates the enumerator on its own
+/// thread and then runs every call on the coordinator executor.
+pub trait SplitEnumerator<S: SourceSplit, C>: Send {
+    /// Flink `start`; the default does nothing.
+    fn start(&mut self) {}
+
+    /// Flink `handleSplitRequest`.
+    fn handle_split_request(&mut self, subtask_id: usize, requester_hostname: Option<&str>);
+
+    /// Flink `addSplitsBack`.
+    fn add_splits_back(&mut self, splits: Vec<S>, subtask_id: usize);
+
+    /// Flink `addReader`.
+    fn add_reader(&mut self, subtask_id: usize);
+
+    /// Flink `snapshotState`.
+    fn snapshot_state(&mut self, checkpoint_id: u64) -> Result<C, SourceError>;
+
+    /// Flink `notifyCheckpointComplete`; the default does nothing.
+    fn notify_checkpoint_complete(&mut self, _checkpoint_id: u64) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    /// Flink `notifyCheckpointAborted`; the default does nothing.
+    ///
+    /// Upstream declares `throws Exception`; this port has no failure channel on
+    /// the abort notification, as on the sink side.
+    fn notify_checkpoint_aborted(&mut self, _checkpoint_id: u64) {}
+
+    /// Flink `handleSourceEvent`; the default does nothing.
+    fn handle_source_event(&mut self, _subtask_id: usize, _source_event: Box<dyn SourceEvent>) {}
+
+    /// Flink `close`.
+    ///
+    /// Upstream declares this abstract; the Rust trait keeps no default so a
+    /// connector must state how it releases its own resources.
+    fn close(&mut self) -> io::Result<()>;
+}
+
+/// Flink `SourceReader<T, SplitT>`.
+///
+/// `is_available` returns a `'static` boxed future so the operator can retain it
+/// across `poll_next` calls without borrowing the reader. `close` is async
+/// because the reader owns native fetch tasks that must be joined.
+pub trait SourceReader<T, S: SourceSplit> {
+    /// Flink `start`.
+    fn start(&mut self);
+
+    /// Flink `pollNext`; must not block.
+    fn poll_next(&mut self, output: &mut dyn ReaderOutput<T>) -> Result<InputStatus, SourceError>;
+
+    /// Flink `snapshotState`.
+    fn snapshot_state(&mut self, checkpoint_id: u64) -> Vec<S>;
+
+    /// Flink `isAvailable`.
+    fn is_available(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+    /// Flink `addSplits`.
+    fn add_splits(&mut self, splits: Vec<S>);
+
+    /// Flink `notifyNoMoreSplits`.
+    fn notify_no_more_splits(&mut self);
+
+    /// Flink `handleSourceEvents`; the default does nothing.
+    ///
+    /// Upstream's default is `void` and cannot fail. The Rust signature surfaces
+    /// the reader hook's `io::Result` instead of swallowing it, so a connector
+    /// event failure fails the attempt rather than disappearing.
+    fn handle_source_events(&mut self, _source_event: Box<dyn SourceEvent>) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Flink `notifyCheckpointComplete`; the default does nothing.
+    fn notify_checkpoint_complete(&mut self, _checkpoint_id: u64) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Flink `notifyCheckpointAborted`; the default does nothing.
+    ///
+    /// Upstream declares `throws Exception`; this port has no failure channel on
+    /// the abort notification, as on the sink side.
+    fn notify_checkpoint_aborted(&mut self, _checkpoint_id: u64) {}
+
+    /// Flink `pauseOrResumeSplits`; the default is unsupported, as upstream.
+    fn pause_or_resume_splits(&self, splits_to_pause: &[String], splits_to_resume: &[String]) {
+        let _ = (splits_to_pause, splits_to_resume);
+        unsupported_operation("SourceReader::pause_or_resume_splits")
+    }
+
+    /// Flink `close`.
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>>;
+}
 
 fn unsupported_operation(operation: &str) -> ! {
     panic!(

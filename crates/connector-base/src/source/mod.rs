@@ -40,8 +40,8 @@ pub use koral_connector_api::eventtime::{
 pub use koral_connector_api::io::InputStatus;
 pub use koral_connector_api::source::{
     BoxedCallable, BoxedHandler, BoxedPeriodicCallable, DatastreamWatermark, ReaderInfo,
-    ReaderOutput, SourceEvent, SourceOutput, SourceReaderContext, SourceSplit,
-    SplitEnumeratorContext, SplitEnumeratorContextExt, SplitsAssignment,
+    ReaderOutput, SourceError, SourceEvent, SourceOutput, SourceReader, SourceReaderContext,
+    SourceSplit, SplitEnumeratorContext, SplitEnumeratorContextExt, SplitsAssignment,
 };
 pub use manager::{FetcherErrors, SingleThreadFetcherManager, SplitFetcherManager};
 pub use rate_limit::{

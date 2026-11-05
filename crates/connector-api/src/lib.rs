@@ -29,13 +29,14 @@ pub use eventtime::{
     NoOpWatermarkUpdateListener, TimestampAssigner, Watermark, WatermarkGenerator, WatermarkOutput,
     WatermarkOutputMultiplexer, WatermarkUpdateListener,
 };
-pub use io::InputStatus;
+pub use io::{InputStatus, SimpleVersionedSerialization, SimpleVersionedSerializer};
 pub use sink::{
     CommitRequest, CommitState, Committer, CommitterInit, Sink, SinkError, SinkWriter, WriterInit,
 };
 pub use source::{
-    BoxedCallable, BoxedHandler, BoxedPeriodicCallable, DatastreamWatermark, ReaderInfo,
-    ReaderOutput, SourceEvent, SourceOutput, SourceReaderContext, SourceSplit,
-    SplitEnumeratorContext, SplitEnumeratorContextExt, SplitsAssignment,
+    Boundedness, BoxedCallable, BoxedHandler, BoxedPeriodicCallable, DatastreamWatermark,
+    ReaderInfo, ReaderOutput, Source, SourceError, SourceEvent, SourceOutput, SourceReader,
+    SourceReaderContext, SourceSplit, SplitEnumerator, SplitEnumeratorContext,
+    SplitEnumeratorContextExt, SplitsAssignment,
 };
 pub use util::clock::{Clock, SystemClock};

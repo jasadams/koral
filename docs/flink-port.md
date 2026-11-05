@@ -57,6 +57,11 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | `parking_lot::ReentrantMutex` plus Tokio notifications | Preserves Java `ReentrantLock` re-entry |
 | Close drainer runs on its own named `std::thread` | Mirrors Flink's cached-pool guarantee |
 | Rust precondition panics, `close` returns `()` | Idiomatic equivalents of Java checks |
+| `SplitEnumeratorContext` is `Send + Sync`; `SourceReader::is_available` returns a `'static` boxed future and `close` is async | The coordinator shares one context across its executors; the operator retains the availability future without borrowing the reader and joins native fetch tasks on close. The availability contract is unchanged: a returned future must complete once data arrives |
+| Source checkpoint ids are `u64` | Rust has no in-band `-1`; the batch-snapshot sentinel that needs `Option` arrives with that feature |
+| `Source: Send + Sync`, `SplitEnumerator: Send`, `SplitEnumeratorContext: Send + Sync`, serializers as `Rc<dyn _>` | The coordinator, its executors and the operator share these values across threads; Java serializes the source per subtask instead |
+| `SourceReader::handle_source_events` returns `io::Result`; `notify_checkpoint_aborted` returns `()` | Upstream `handleSourceEvents` cannot fail and `notifyCheckpointAborted` throws; the Rust reader hook already returns `io::Result`, and the sink-side abort notification also has no failure channel |
+| `Source::declare_watermarks` not ported | Flink's `declareWatermarks` returns datastream-v2 `WatermarkDeclaration` sets, which this port does not model; `DatastreamWatermark` itself is ported, and the upstream default is empty |
 
 The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 
@@ -72,13 +77,15 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `Watermark`, `WatermarkOutput`, `WatermarkGenerator`, `TimestampAssigner`, `WatermarkOutputMultiplexer` | `connector-api` `eventtime` | Done |
 | `Clock`, `SystemClock` | `connector-api` `util::clock` | Done |
 | `SourceOutputWithWatermarks` | `runtime` `source::output` | Done |
+| `Source`, `SplitEnumerator`, `SourceReader`, `Boundedness` | `connector-api` `source` | Done (interfaces) |
+| `SimpleVersionedSerializer`, `SimpleVersionedSerialization` | `connector-api` `io` | Done |
 | `ExecutorNotifier` | `runtime` `executor_notifier` | Done |
 | `Sink`, `SinkWriter`, `Committer`, `CommitRequest` | `connector-api` `sink` | Done |
 | `SinkWriterOperator` | `runtime` `sink_writer` | Done |
 | `CommitterOperator`, `CommittableCollector`, committable managers | `runtime` `committer`, `committable` | Done (see README for non-ports) |
-| `SourceOperator`, `SourceCoordinator`, `Source`/`SplitEnumerator`/`SourceReader` interfaces | not started | Next. Port from Flink; the earlier design note depended on discarded infrastructure |
+| `SourceOperator`, `SourceCoordinator` | not started | Next. Port from Flink; the earlier design note depended on discarded infrastructure |
 | Checkpoint coordinator and storage, source/sink snapshot wiring | not started | Add when a runtime needs it, following Flink's barrier and notify-complete model |
-| Connector configuration, factories, formats | not started | Add with the first concrete connector, following Flink's factory and `ConfigOption` style |
+| Connector discovery factories, configuration, formats | not started | Add with the first concrete connector, following Flink's factory and `ConfigOption` style |
 | File and Kafka connectors | not started | Implement Flink's interfaces; guarantees are each connector's own and need real fault tests |
 
 `docs/support-matrix.md` is the status authority and lists the tests. Exact
@@ -106,8 +113,8 @@ of the ones we need.
 
 ## Next steps
 
-1. Port `SourceOperator`, `SourceCoordinator` and the source factory interfaces
-   (task 7). Start from Flink; expect the engine side (checkpoint wiring) to wait.
+1. Port `SourceOperator` and `SourceCoordinator` (task 7). Start from Flink;
+   expect the engine side (checkpoint wiring) to wait.
 2. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
    (passed on rerun and 100/100 repeats; cause unknown).
 3. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`

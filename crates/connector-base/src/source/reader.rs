@@ -24,8 +24,8 @@
 use super::rate_limit::{RateLimiter, RateLimiterStrategy};
 use super::{
     FetcherErrors, InputStatus, ReaderOutput, Records, RecordsWithSplitIds,
-    SingleThreadFetcherManager, SourceEvent, SourceOutput, SourceReaderContext, SourceSplit,
-    SplitFetcherManager, SplitReader, Watermark, WatermarkOutput,
+    SingleThreadFetcherManager, SourceError, SourceEvent, SourceOutput, SourceReader,
+    SourceReaderContext, SourceSplit, SplitFetcherManager, SplitReader, Watermark, WatermarkOutput,
 };
 use crate::handover::{Availability, Handover};
 use std::cell::{Cell, RefCell};
@@ -148,7 +148,7 @@ impl<E: 'static, S: SourceSplit> SourceReaderManager<E, S> for SingleThreadFetch
     }
 }
 
-/// Snapshot returned by [`SourceReaderBase::is_available`].
+/// Snapshot returned by [`SourceReaderBase::availability`].
 ///
 /// Java returns a `CompletableFuture` that is already complete while a fetch is
 /// being consumed. A ready snapshot has no queue registration; an empty reader
@@ -565,7 +565,7 @@ where
     }
 
     /// Snapshot of the reader's current availability.
-    pub fn is_available(&self) -> ReaderAvailability {
+    pub fn availability(&self) -> ReaderAvailability {
         let current_fetch = self.current_fetch.is_some();
         ReaderAvailability {
             current_fetch,
@@ -573,7 +573,7 @@ where
         }
     }
 
-    pub fn snapshot_state(&mut self, _checkpoint_id: i64) -> Vec<S> {
+    pub fn snapshot_state(&mut self, _checkpoint_id: u64) -> Vec<S> {
         let mut splits = Vec::with_capacity(self.split_states.len());
         for (id, context) in &self.split_states {
             let mut state = context.state.borrow_mut();
@@ -582,7 +582,7 @@ where
         splits
     }
 
-    pub fn notify_checkpoint_complete(&mut self, checkpoint_id: i64) {
+    pub fn notify_checkpoint_complete(&mut self, checkpoint_id: u64) {
         if let Some(rate_limiter) = self.rate_limiter.as_mut() {
             // Upstream sends one notification for every current split state.
             for _ in self.split_states.values() {
@@ -605,8 +605,10 @@ where
         self.split_fetcher_manager.queue().notify_available();
     }
 
-    pub fn handle_source_events(&mut self, source_event: &dyn SourceEvent) -> io::Result<()> {
-        self.hooks.borrow_mut().handle_source_event(source_event)
+    pub fn handle_source_events(&mut self, source_event: Box<dyn SourceEvent>) -> io::Result<()> {
+        self.hooks
+            .borrow_mut()
+            .handle_source_event(source_event.as_ref())
     }
 
     pub fn pause_or_resume_splits(&self, splits_to_pause: &[String], splits_to_resume: &[String]) {
@@ -615,6 +617,10 @@ where
     }
 
     pub async fn close(&mut self) {
+        self.close_inner().await;
+    }
+
+    async fn close_inner(&mut self) {
         self.hooks.borrow_mut().close();
         self.split_fetcher_manager.close(self.close_timeout).await;
     }
@@ -943,5 +949,114 @@ where
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inner
+    }
+}
+
+impl<E, T, S, SplitStateT, H, EM, M> SourceReader<T, S>
+    for SourceReaderBase<E, T, S, SplitStateT, H, EM, M>
+where
+    E: 'static,
+    T: 'static,
+    S: SourceSplit,
+    SplitStateT: 'static,
+    H: SourceReaderHooks<S, SplitStateT> + 'static,
+    EM: RecordEmitter<E, T, SplitStateT>,
+    M: SourceReaderManager<E, S>,
+{
+    fn start(&mut self) {
+        SourceReaderBase::start(self);
+    }
+
+    fn poll_next(&mut self, output: &mut dyn ReaderOutput<T>) -> Result<InputStatus, SourceError> {
+        SourceReaderBase::poll_next(self, output).map_err(Into::into)
+    }
+
+    fn snapshot_state(&mut self, checkpoint_id: u64) -> Vec<S> {
+        SourceReaderBase::snapshot_state(self, checkpoint_id)
+    }
+
+    fn is_available(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let availability = SourceReaderBase::availability(self);
+        Box::pin(async move { availability.wait().await })
+    }
+
+    fn add_splits(&mut self, splits: Vec<S>) {
+        SourceReaderBase::add_splits(self, splits);
+    }
+
+    fn notify_no_more_splits(&mut self) {
+        SourceReaderBase::notify_no_more_splits(self);
+    }
+
+    fn handle_source_events(&mut self, source_event: Box<dyn SourceEvent>) -> io::Result<()> {
+        SourceReaderBase::handle_source_events(self, source_event)
+    }
+
+    fn notify_checkpoint_complete(&mut self, checkpoint_id: u64) -> io::Result<()> {
+        SourceReaderBase::notify_checkpoint_complete(self, checkpoint_id);
+        Ok(())
+    }
+
+    fn pause_or_resume_splits(&self, splits_to_pause: &[String], splits_to_resume: &[String]) {
+        SourceReaderBase::pause_or_resume_splits(self, splits_to_pause, splits_to_resume);
+    }
+
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(self.close_inner())
+    }
+}
+
+impl<E, T, S, SplitStateT, H, EM> SourceReader<T, S>
+    for SingleThreadMultiplexSourceReaderBase<E, T, S, SplitStateT, H, EM>
+where
+    E: 'static,
+    T: 'static,
+    S: SourceSplit,
+    SplitStateT: 'static,
+    H: SourceReaderHooks<S, SplitStateT> + 'static,
+    EM: RecordEmitter<E, T, SplitStateT>,
+{
+    fn start(&mut self) {
+        SourceReader::start(&mut self.inner);
+    }
+
+    fn poll_next(&mut self, output: &mut dyn ReaderOutput<T>) -> Result<InputStatus, SourceError> {
+        SourceReader::poll_next(&mut self.inner, output)
+    }
+
+    fn snapshot_state(&mut self, checkpoint_id: u64) -> Vec<S> {
+        SourceReader::snapshot_state(&mut self.inner, checkpoint_id)
+    }
+
+    fn is_available(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        SourceReader::is_available(&self.inner)
+    }
+
+    fn add_splits(&mut self, splits: Vec<S>) {
+        SourceReader::add_splits(&mut self.inner, splits);
+    }
+
+    fn notify_no_more_splits(&mut self) {
+        SourceReader::notify_no_more_splits(&mut self.inner);
+    }
+
+    fn handle_source_events(&mut self, source_event: Box<dyn SourceEvent>) -> io::Result<()> {
+        SourceReader::handle_source_events(&mut self.inner, source_event)
+    }
+
+    fn notify_checkpoint_complete(&mut self, checkpoint_id: u64) -> io::Result<()> {
+        SourceReader::notify_checkpoint_complete(&mut self.inner, checkpoint_id)
+    }
+
+    fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) {
+        SourceReader::notify_checkpoint_aborted(&mut self.inner, checkpoint_id);
+    }
+
+    fn pause_or_resume_splits(&self, splits_to_pause: &[String], splits_to_resume: &[String]) {
+        SourceReader::pause_or_resume_splits(&self.inner, splits_to_pause, splits_to_resume);
+    }
+
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        SourceReader::close(&mut self.inner)
     }
 }

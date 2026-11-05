@@ -250,7 +250,7 @@ async fn flink_move_error_keeps_current_fetch_and_does_not_recycle() {
     let recycled = batch.recycled.clone();
     harness.emit(batch);
     harness.event(Event::Returned).await;
-    bounded(harness.reader.is_available().wait()).await;
+    bounded(harness.reader.availability().wait()).await;
 
     assert_eq!(harness.poll_once().unwrap(), InputStatus::MoreAvailable);
     let error = harness.poll_once().unwrap_err();
@@ -260,7 +260,7 @@ async fn flink_move_error_keeps_current_fetch_and_does_not_recycle() {
     );
     assert_eq!(recycled.load(Ordering::SeqCst), 0);
     assert!(
-        harness.reader.is_available().is_ready(),
+        harness.reader.availability().is_ready(),
         "the current fetch must remain owned after a move error"
     );
 
@@ -293,7 +293,7 @@ async fn flink_finish_error_clears_current_fetch_without_recycle() {
     let recycled = batch.recycled.clone();
     harness.emit(batch);
     harness.event(Event::Returned).await;
-    bounded(harness.reader.is_available().wait()).await;
+    bounded(harness.reader.availability().wait()).await;
 
     assert_eq!(harness.poll_once().unwrap(), InputStatus::MoreAvailable);
     let error = harness.poll_once().unwrap_err();
@@ -305,7 +305,7 @@ async fn flink_finish_error_clears_current_fetch_without_recycle() {
     );
     assert_eq!(recycled.load(Ordering::SeqCst), 0);
     assert!(
-        !harness.reader.is_available().is_ready(),
+        !harness.reader.availability().is_ready(),
         "finishCurrentFetch already cleared currentFetch"
     );
 
@@ -356,22 +356,22 @@ async fn flink_fetcher_error_surfaces_instead_of_idle_or_end() {
 #[tokio::test]
 async fn flink_availability_tracks_current_fetch_and_queue() {
     let mut harness = Harness::new(2);
-    assert!(!harness.reader.is_available().is_ready());
+    assert!(!harness.reader.availability().is_ready());
 
     harness.add(&["a"]);
     harness.event(Event::Added(vec!["a".into()])).await;
     harness.event(Event::Fetch).await;
     harness.emit(Batch::empty().with_records("a", &values(&[1, 2])));
 
-    bounded(harness.reader.is_available().wait()).await;
-    assert!(harness.reader.is_available().is_ready());
+    bounded(harness.reader.availability().wait()).await;
+    assert!(harness.reader.availability().is_ready());
 
     assert_eq!(harness.poll_once().unwrap(), InputStatus::MoreAvailable);
-    assert!(harness.reader.is_available().is_ready());
+    assert!(harness.reader.availability().is_ready());
     assert_eq!(harness.poll_once().unwrap(), InputStatus::MoreAvailable);
-    assert!(harness.reader.is_available().is_ready());
+    assert!(harness.reader.availability().is_ready());
     assert_eq!(harness.poll_once().unwrap(), InputStatus::NothingAvailable);
-    assert!(!harness.reader.is_available().is_ready());
+    assert!(!harness.reader.availability().is_ready());
     harness.close().await;
 }
 
@@ -576,7 +576,7 @@ async fn flink_add_splits_initializes_state_and_hands_to_manager() {
 #[tokio::test]
 async fn flink_notify_no_more_splits_wakes_availability_and_ends() {
     let mut harness = Harness::new(1);
-    let availability = harness.reader.is_available();
+    let availability = harness.reader.availability();
     assert!(!availability.is_ready());
 
     harness.reader.notify_no_more_splits();
@@ -615,7 +615,7 @@ async fn flink_source_events_are_routed_to_the_hook() {
     let mut harness = Harness::new(1);
     harness
         .reader
-        .handle_source_events(&CustomEvent { payload: 73 })
+        .handle_source_events(Box::new(CustomEvent { payload: 73 }))
         .expect("the default hook accepts the event");
     assert_eq!(harness.hooks.lock().unwrap().source_event_payloads, [73]);
     harness.close().await;
@@ -784,7 +784,7 @@ async fn flink_eof_on_one_split_leaves_the_other_split_intact() {
                 InputStatus::NothingAvailable,
                 "unexpected reader status before split a's finish"
             );
-            harness.reader.is_available().wait().await;
+            harness.reader.availability().wait().await;
         }
     })
     .await;
@@ -1248,12 +1248,82 @@ async fn flink_rate_limiter_gates_records_until_permit() {
     );
     assert_eq!(limiter.acquire_calls(), [1, 1, 1]);
 
-    harness.reader.notify_checkpoint_complete(9);
+    harness.reader.notify_checkpoint_complete(9).unwrap();
     assert_eq!(limiter.checkpoint_complete_calls(), 1);
     assert_eq!(
         limiter.notify_added(),
         ["a"],
         "notifyAddingSplit is sent when moving to the split"
+    );
+    harness.close().await;
+}
+
+// Flink's `SourceReader.isAvailable` contract: a future returned while the reader
+// is empty must complete once data arrives. Register the waiter first, then let
+// the producer deliver, and require completion within the deadline; a lost
+// wake-up leaves it parked.
+#[tokio::test]
+async fn flink_is_available_wakes_a_registered_waiter_without_lost_signal() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for _ in 0..50 {
+                let mut harness = Harness::new(4);
+                let availability = SourceReader::is_available(&harness.reader);
+                let waiter = tokio::task::spawn_local(availability);
+                // Let the waiter poll once and park before data arrives.
+                tokio::task::yield_now().await;
+                assert!(
+                    !waiter.is_finished(),
+                    "the waiter must still be parked before the producer runs"
+                );
+
+                harness.add(&["a"]);
+                harness.event(Event::Added(vec!["a".into()])).await;
+                harness.emit(Batch::empty().with_records("a", &values(&[1])));
+
+                bounded(waiter)
+                    .await
+                    .expect("the registered availability waiter must be woken");
+                harness.close().await;
+            }
+        })
+        .await;
+}
+
+// The runtime drives the reader through `dyn SourceReader`; poll after an
+// unsizing coercion to prove object safety and the error conversion, not just the
+// inherent base methods.
+#[tokio::test]
+async fn flink_source_reader_trait_object_polls_and_snapshots() {
+    let mut harness = Harness::new(4);
+    harness.add(&["a"]);
+    harness.event(Event::Added(vec!["a".into()])).await;
+    harness.event(Event::Fetch).await;
+    harness.emit(Batch::empty().with_records("a", &values(&[1, 2])));
+    harness.event(Event::Returned).await;
+
+    let reader: &mut dyn SourceReader<TestRecord, Split> = &mut harness.reader;
+    bounded(reader.is_available()).await;
+    assert_eq!(
+        reader.poll_next(&mut harness.output).unwrap(),
+        InputStatus::MoreAvailable
+    );
+    assert_eq!(
+        reader.poll_next(&mut harness.output).unwrap(),
+        InputStatus::MoreAvailable
+    );
+    assert_eq!(
+        reader.poll_next(&mut harness.output).unwrap(),
+        InputStatus::NothingAvailable
+    );
+
+    let snapshot = reader.snapshot_state(7);
+    assert_eq!(snapshot.len(), 1);
+    assert!(reader.notify_checkpoint_complete(7).is_ok());
+    assert_eq!(
+        harness.output_log.borrow().records,
+        [("a".to_owned(), 1), ("a".to_owned(), 2)]
     );
     harness.close().await;
 }

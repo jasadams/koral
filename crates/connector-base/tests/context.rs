@@ -92,13 +92,13 @@ impl SourceReaderContext for RecordingReaderContext {
 struct RecordingEnumeratorContext {
     parallelism: usize,
     readers: BTreeMap<usize, ReaderInfo<TestSplit>>,
-    events: RefCell<Vec<(usize, Box<dyn SourceEvent>)>>,
-    assignments: RefCell<Vec<SplitsAssignment<TestSplit>>>,
-    no_more_splits: RefCell<Vec<usize>>,
-    coordinator_thread: RefCell<Vec<Box<dyn FnOnce() + Send + 'static>>>,
-    one_time: RefCell<VecDeque<(BoxedCallable, BoxedHandler)>>,
-    periodic: RefCell<Vec<(BoxedPeriodicCallable, BoxedHandler, Duration, Duration)>>,
-    backlog: Cell<Option<bool>>,
+    events: Mutex<Vec<(usize, Box<dyn SourceEvent>)>>,
+    assignments: Mutex<Vec<SplitsAssignment<TestSplit>>>,
+    no_more_splits: Mutex<Vec<usize>>,
+    coordinator_thread: Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+    one_time: Mutex<VecDeque<(BoxedCallable, BoxedHandler)>>,
+    periodic: Mutex<Vec<(BoxedPeriodicCallable, BoxedHandler, Duration, Duration)>>,
+    backlog: Mutex<Option<bool>>,
 }
 
 impl RecordingEnumeratorContext {
@@ -106,18 +106,18 @@ impl RecordingEnumeratorContext {
         Self {
             parallelism,
             readers,
-            events: RefCell::new(Vec::new()),
-            assignments: RefCell::new(Vec::new()),
-            no_more_splits: RefCell::new(Vec::new()),
-            coordinator_thread: RefCell::new(Vec::new()),
-            one_time: RefCell::new(VecDeque::new()),
-            periodic: RefCell::new(Vec::new()),
-            backlog: Cell::new(None),
+            events: Mutex::new(Vec::new()),
+            assignments: Mutex::new(Vec::new()),
+            no_more_splits: Mutex::new(Vec::new()),
+            coordinator_thread: Mutex::new(Vec::new()),
+            one_time: Mutex::new(VecDeque::new()),
+            periodic: Mutex::new(Vec::new()),
+            backlog: Mutex::new(None),
         }
     }
 
     fn run_next_call_async(&self) -> bool {
-        let Some((callable, handler)) = self.one_time.borrow_mut().pop_front() else {
+        let Some((callable, handler)) = self.one_time.lock().unwrap().pop_front() else {
             return false;
         };
         let result = callable();
@@ -126,20 +126,20 @@ impl RecordingEnumeratorContext {
     }
 
     fn run_periodic(&self, index: usize) {
-        let mut periodic = self.periodic.borrow_mut();
+        let mut periodic = self.periodic.lock().unwrap();
         let (callable, handler, _, _) = &mut periodic[index];
         let result = callable();
         handler(result);
     }
 
     fn periodic_registration(&self, index: usize) -> (Duration, Duration) {
-        let periodic = self.periodic.borrow();
+        let periodic = self.periodic.lock().unwrap();
         let (_, _, initial_delay, period) = &periodic[index];
         (*initial_delay, *period)
     }
 
     fn run_coordinator_thread(&self) {
-        let tasks: Vec<_> = self.coordinator_thread.borrow_mut().drain(..).collect();
+        let tasks: Vec<_> = self.coordinator_thread.lock().unwrap().drain(..).collect();
         for task in tasks {
             task();
         }
@@ -148,7 +148,7 @@ impl RecordingEnumeratorContext {
 
 impl SplitEnumeratorContext<TestSplit> for RecordingEnumeratorContext {
     fn send_event_to_source_reader(&self, subtask_id: usize, event: Box<dyn SourceEvent>) {
-        self.events.borrow_mut().push((subtask_id, event));
+        self.events.lock().unwrap().push((subtask_id, event));
     }
 
     fn current_parallelism(&self) -> usize {
@@ -160,23 +160,23 @@ impl SplitEnumeratorContext<TestSplit> for RecordingEnumeratorContext {
     }
 
     fn assign_splits(&self, assignment: SplitsAssignment<TestSplit>) {
-        self.assignments.borrow_mut().push(assignment);
+        self.assignments.lock().unwrap().push(assignment);
     }
 
     fn signal_no_more_splits(&self, subtask: usize) {
-        self.no_more_splits.borrow_mut().push(subtask);
+        self.no_more_splits.lock().unwrap().push(subtask);
     }
 
     fn run_in_coordinator_thread(&self, runnable: Box<dyn FnOnce() + Send + 'static>) {
-        self.coordinator_thread.borrow_mut().push(runnable);
+        self.coordinator_thread.lock().unwrap().push(runnable);
     }
 
     fn set_is_processing_backlog(&self, is_processing_backlog: bool) {
-        self.backlog.set(Some(is_processing_backlog));
+        *self.backlog.lock().unwrap() = Some(is_processing_backlog);
     }
 
     fn call_async_boxed(&self, callable: BoxedCallable, handler: BoxedHandler) {
-        self.one_time.borrow_mut().push_back((callable, handler));
+        self.one_time.lock().unwrap().push_back((callable, handler));
     }
 
     fn call_async_periodic_boxed(
@@ -187,7 +187,8 @@ impl SplitEnumeratorContext<TestSplit> for RecordingEnumeratorContext {
         period: Duration,
     ) {
         self.periodic
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push((callable, handler, initial_delay, period));
     }
 }
@@ -359,7 +360,7 @@ fn enumerator_context_routes_events_no_more_splits_and_registrations() {
     assert_eq!(context.registered_readers(), readers);
 
     context.send_event_to_source_reader(1, Box::new(TestEvent { payload: 5 }));
-    let events = context.events.borrow();
+    let events = context.events.lock().unwrap();
     let (subtask, event) = &events[0];
     assert_eq!(*subtask, 1);
     assert_eq!(
@@ -373,7 +374,7 @@ fn enumerator_context_routes_events_no_more_splits_and_registrations() {
     );
 
     context.signal_no_more_splits(2);
-    assert_eq!(*context.no_more_splits.borrow(), [2]);
+    assert_eq!(*context.no_more_splits.lock().unwrap(), [2]);
 }
 
 #[test]
@@ -381,7 +382,7 @@ fn enumerator_assign_split_delegates_to_assign_splits() {
     let context = RecordingEnumeratorContext::new(1, BTreeMap::new());
     context.assign_split(TestSplit::new("s"), 3);
     assert_eq!(
-        context.assignments.borrow().as_slice(),
+        context.assignments.lock().unwrap().as_slice(),
         &[SplitsAssignment::single(TestSplit::new("s"), 3)]
     );
 }
@@ -399,7 +400,7 @@ fn enumerator_coordinator_thread_and_backlog_routing() {
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
     context.set_is_processing_backlog(true);
-    assert_eq!(context.backlog.get(), Some(true));
+    assert_eq!(*context.backlog.lock().unwrap(), Some(true));
 }
 
 #[test]
@@ -436,7 +437,7 @@ fn typed_call_async_delivers_success_and_error() {
             Err(error) => panic!("unexpected callAsync error: {error}"),
         },
     );
-    assert_eq!(context.one_time.borrow().len(), 1);
+    assert_eq!(context.one_time.lock().unwrap().len(), 1);
     assert!(context.run_next_call_async());
     assert!(!context.run_next_call_async());
     assert_eq!(*successes.lock().unwrap(), [7]);
