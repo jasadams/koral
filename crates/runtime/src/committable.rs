@@ -287,10 +287,12 @@ impl CommittableCollector {
             let entry = self.checkpoints.entry(checkpoint).or_default();
             entry.number_of_subtasks = entry.number_of_subtasks.max(incoming.number_of_subtasks);
             for (subtask, expected) in incoming.expected {
-                *entry.expected.entry(subtask).or_insert(0) += expected;
+                let current = entry.expected.entry(subtask).or_insert(0);
+                *current = current.saturating_add(expected);
             }
             for (subtask, received) in incoming.received {
-                *entry.received.entry(subtask).or_insert(0) += received;
+                let current = entry.received.entry(subtask).or_insert(0);
+                *current = current.saturating_add(received);
             }
             entry.requests.extend(incoming.requests);
             // Koral takes the maximum of the receiver's, incoming and union

@@ -593,3 +593,37 @@ fn a_split_state_update_failure_is_returned() {
     let error = harness.operator.snapshot_state_to_context(1).unwrap_err();
     assert!(error.to_string().contains("split serialization failed"));
 }
+
+#[test]
+fn corrupt_restored_split_state_returns_the_deserialization_error() {
+    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+
+    struct FailingDeserialize;
+
+    impl SimpleVersionedSerializer<TestSplit> for FailingDeserialize {
+        fn version(&self) -> i32 {
+            1
+        }
+
+        fn serialize(&self, value: &TestSplit) -> std::io::Result<Vec<u8>> {
+            Ok(value.id.as_bytes().to_vec())
+        }
+
+        fn deserialize(&self, _version: i32, _bytes: &[u8]) -> std::io::Result<TestSplit> {
+            Err(std::io::Error::other("split deserialization failed"))
+        }
+    }
+
+    let backend = DefaultOperatorStateBackend::new();
+    backend
+        .get_list_state("SourceReaderState", Rc::new(FailingDeserialize))
+        .add(&TestSplit::new("corrupt"))
+        .unwrap();
+    let context = StateInitializationContext::new(Some(1), backend);
+    let mut harness = harness_with_serializer(reader(), false, Rc::new(FailingDeserialize));
+    let error = harness
+        .operator
+        .initialize_state_from_context(&context)
+        .unwrap_err();
+    assert!(error.to_string().contains("split deserialization failed"));
+}

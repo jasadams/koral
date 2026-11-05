@@ -17,10 +17,12 @@
 //   sink_operators coverage.
 // - testWatermarkPropagatedToSinkWriter -> watermark_is_propagated_to_the_writer.
 // - testTimeBasedBufferingSinkWriter: skipped; time-based buffering is deferred.
-// - testHandleEndInputInStreamingMode: the end-input/checkpoint cases are
-//   covered by end_of_input_follows_the_last_barrier_checkpoint and
-//   end_of_input_does_not_commit_when_checkpointing_decides; savepoint mode is
-//   deferred.
+// - SinkV2SinkWriterOperatorTest.testHandleEndInputInStreamingMode: the writer
+//   cases are covered by end_of_input_follows_the_last_barrier_checkpoint;
+//   savepoint mode is deferred.
+// - SinkV2CommitterOperatorTest.testHandleEndInputInStreamingMode: the committer
+//   cases are covered by end_of_input_does_not_commit_when_checkpointing_decides
+//   and end_of_input_commits_everything_pending; savepoint mode is deferred.
 // - SinkV2CommitterOperatorTest.testEmitCommittables/testEmitCommittablesBatch ->
 //   complete_checkpoint_commits_every_committable and
 //   writer_messages_feed_the_committer_end_to_end.

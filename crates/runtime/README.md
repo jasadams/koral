@@ -298,7 +298,10 @@ moves a running runnable to discarded and cancels its futures.
 
 Channel state, alignment timers and priority events, the synchronous-phase
 watchdog, file-merging snapshots, local recovery, statistics/metrics and the
-FLIP-147 wait are deferred. `wait_for_pending_checkpoints` is a no-op because the
+FLIP-147 wait are deferred. Writer/committer list-state update failures and the
+writer snapshot-before-update ordering are known untested paths because their
+internal serializers have no failure-injection seam; the source update failure
+is tested. `wait_for_pending_checkpoints` is a no-op because the
 port never enables checkpoints after tasks finish. The abort-time close runs
 synchronously rather than on the async pool; close only cancels futures, so the
 observable state is the same.
@@ -407,6 +410,15 @@ factory/thread-name mechanics. Split-assignment
 error messages name the affected split ids instead of Java's whole-assignment
 `toString`; custom source events have no `Debug` requirement, so their failure
 message names only the target subtask.
+
+## Dependencies
+
+`koral-runtime` depends on `koral-types`, `koral-connector-api`, `getrandom`
+exactly `0.3.4`, and `parking_lot` `0.12.5`. Its dev-dependencies are the
+workspace's `arrow-array` and `arrow-schema`. It takes no other external crate.
+The branch's `Cargo.lock` also changes outside this crate (for example `tokio`
+through `koral-connector-base` and `parking_lot`'s transitive crates); those are
+not `koral-runtime` dependencies.
 
 ## Deliberately not ported
 

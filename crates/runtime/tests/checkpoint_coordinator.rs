@@ -15,8 +15,69 @@
 // Modified for Koral from flink-runtime checkpoint/CheckpointCoordinatorTest.java
 // at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 //
-// The scheduling and trigger cases arrive with those slices; these tests cover
-// construction, the pending registry, aborts and shutdown.
+// Pinned test mapping. Cases are handler/coordinator-level unless noted; every
+// pinned case is mapped to a Rust test or to a deferral reason.
+//
+// CheckpointCoordinatorTriggeringTest:
+// - testPeriodicTriggering -> the_scheduler_schedules_reschedules_and_stop_aborts.
+// - testTriggeringFullSnapshotAfterJobmasterFailover: skipped; full snapshots and
+//   JobMaster failover are deferred.
+// - testTriggeringFullCheckpoints -> a_trigger_creates_a_pending_checkpoint_and_dispatches_to_tasks.
+// - testTriggeringCheckpointsWithNullCheckpointType: skipped; the port has no
+//   null checkpoint type.
+// - testTriggeringCheckpointsWithIncrementalCheckpointType/testTriggeringCheckpointsWithFullCheckpointType:
+//   skipped; incremental and full snapshots are deferred.
+// - testTriggeringCheckpointsWithCheckpointTypeAfterNoClaimSavepoint: skipped;
+//   savepoints are deferred.
+// - testMinTimeBetweenCheckpointsInterval ->
+//   a_minimum_pause_drop_fails_the_request_and_reschedules and
+//   the_next_interval_is_scheduled_from_the_advanced_clock.
+// - testStopPeriodicScheduler -> the_scheduler_schedules_reschedules_and_stop_aborts
+//   and a_disabled_interval_cannot_start_the_scheduler.
+// - testWithNoOpCheckpointStatsTracker: skipped; statistics are deferred.
+// - testTriggerCheckpointWithShuttingDownCoordinator ->
+//   shutdown_aborts_queued_requests_and_the_guard_blocks_a_second_pass.
+// - testTriggerCheckpointBeforePreviousOneCompleted ->
+//   the_pending_count_supplier_queues_a_request and
+//   a_successful_dispatch_pumps_a_request_queued_behind_it.
+// - testTriggerCheckpointRequestQueuedWithFailure -> a_queued_request_runs_after_a_trigger_failure.
+// - testTriggerCheckpointRequestCancelled -> a_queued_request_runs_after_an_abort.
+// - testTriggerCheckpointInitializationFailed ->
+//   a_plan_failure_keeps_its_typed_reason and a_counter_failure_maps_to_the_io_exception_reason.
+// - testTriggerCheckpointSnapshotMasterHookFailed: skipped; master hooks are deferred.
+// - discardingTriggeringCheckpointWillExecuteNextCheckpointRequest ->
+//   a_queued_request_runs_after_an_abort.
+//
+// CheckpointCoordinatorFailureTest:
+// - testFailingCompletedCheckpointStoreAdd ->
+//   a_store_failure_fails_the_request_and_reports_the_finalize_reason.
+// - testCleanupForGenericFailure ->
+//   a_finalize_failure_aborts_the_pending_checkpoint_and_reports_it.
+// - testCleanupOmissionForPossibleInconsistentStateException: skipped; the
+//   possible-inconsistent-state path is deferred.
+//
+// CheckpointCoordinatorRestoringTest:
+// - testRestoreLatestCheckpointedState ->
+//   restoring_assigns_same_parallelism_state_to_every_subtask and
+//   restoring_without_a_checkpoint_returns_false_and_assigns_nothing.
+// - testRestoreLatestCheckpointedStateScaleIn/testRestoreLatestCheckpointedStateScaleOut
+//   and testStateRecoveryWhenTopologyChangeOut/testStateRecoveryWhenTopologyChangeIn/
+//   testStateRecoveryWhenTopologyChange: skipped; rescaling is deferred and the
+//   port refuses changed parallelism.
+// - testRestoreLatestCheckpointFailureWhenMaxParallelismChanges ->
+//   restoring_refuses_a_changed_max_parallelism.
+// - testRestoreLatestCheckpointedStateWithoutInFlightData: skipped; channel and
+//   in-flight state are deferred.
+// - testRestoreFinishedStateWithoutInFlightData: skipped; FLIP-147 is deferred.
+// - testJobGraphModificationsAreCheckedForInitialCheckpoint,
+//   testRestoreInitialCheckpointAllowsNonRestoredStateWhenTrue and
+//   testRestoreInitialCheckpointRejectsNonRestoredStateWhenFalse ->
+//   restoring_refuses_unmatched_operator_state_unless_allowed,
+//   restoring_assigns_empty_state_for_an_operator_without_a_checkpoint,
+//   restoring_does_not_partially_assign_when_a_later_vertex_fails,
+//   restoring_skips_a_vertex_without_collected_state and
+//   restoring_skips_validation_for_a_vertex_without_collected_state.
+// - testJobGraphModificationsAreCheckedForSavepoint: skipped; savepoints are deferred.
 
 use koral_runtime::checkpoint::value::CheckpointType;
 use koral_runtime::checkpoint::{
