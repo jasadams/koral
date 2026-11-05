@@ -37,6 +37,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
 | `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan: every source triggers, every task waits and commits; runs on the injected main executor |
 | `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, trigger, scheduler, aborts, shutdown, acknowledgement/decline, completion) | Starts the id counter, calculates the plan, creates and dispatches pending checkpoints, runs the periodic scheduler, aborts pending/queued checkpoints through the failure manager, and completes acknowledged checkpoints into the store with subsumption and completion notifications |
+| `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
@@ -149,8 +150,19 @@ checkpoint receives an empty subtask state; a vertex with no collected subtask
 state receives no initial state. `allow_non_restored_state` skips unmatched
 checkpoint state. Rescale repartitioning, key-group/channel/broadcast state,
 statistics, in-flight data, master-hook restore/reset, finished-state checks,
-savepoints, the variants' coordinator behavior and the keyed-vertex
-max-parallelism agreement check are deferred with their features.
+savepoints and the keyed-vertex max-parallelism agreement check are deferred
+with their features. Operator-coordinator contexts are restored or reset by the
+global variant, reset only when a checkpoint exists by the initial variant, and
+skipped by the subtasks variant. Triggering snapshots every coordinator before
+the task barriers: each holder marks its gateways, the returned state is
+acknowledged into the pending checkpoint, and only then are tasks triggered. A
+snapshot or acknowledgement failure aborts the pending checkpoint before any
+task barrier. The holder requires a queued `CoordinatorExecutor`; readiness is
+signalled with `subtask_ready`, and the `hasSwitchedToRunning` future and
+event-loss task failover are deferred. Restore coordinator failures panic
+because the restore signature has no error channel; the reduced tracker fails
+all pending sends on any attempt failure, where Flink fails them when the
+subtask has no running attempt.
 
 ## Source coordination
 
@@ -262,10 +274,11 @@ message names only the target subtask.
 - Savepoint requests are deferred, though the decider comparator keeps their
   priority rule. Queue-time logging and the deprecated test-only priority-queue
   view are absent.
-- The operator-coordinator hooks arrive with their own commit slice; the
-  scheduler's first delay is zero because the configuration has no
-  initial-delay option yet. Shutdown matches the pinned Flink: it does not shut
-  down the store, id counter or cleaner.
+- The operator-coordinator hooks are wired; `hasSwitchedToRunning` readiness
+  futures and event-loss task failover remain deferred. The scheduler's first
+  delay is zero because the configuration has no initial-delay option yet.
+  Shutdown matches the pinned Flink: it does not shut down the store, id counter
+  or cleaner.
 - The after-tasks-finish plan (FLIP-147) is absent; the plan calculator rejects
   any finished task as `allowCheckpointsAfterTasksFinished = false`. The
   constructor stores the `allow_checkpoints_after_tasks_finished` seam, but the

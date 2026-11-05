@@ -21,6 +21,13 @@
 //! Coordinators run on the caller's coordinator thread. This crate creates no
 //! threads: the closing helper and the coordinator executors are injected.
 
+pub mod holder;
+
+pub use holder::{
+    AcknowledgeCheckpointEvent, CoordinatorState, OperatorCoordinatorCheckpointContext,
+    OperatorCoordinatorHolder, SubtaskAccess, SubtaskAccessFactory,
+};
+
 use crate::concurrent::CompletableFuture;
 use crate::executor_notifier::{Executor, ScheduledExecutor};
 use crate::jobgraph::OperatorId;

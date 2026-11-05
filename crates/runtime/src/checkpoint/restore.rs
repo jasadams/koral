@@ -77,11 +77,20 @@ pub(crate) fn assign_states(
         }
     }
 
-    // Phase 1: validate every vertex before assigning anything. Flink runs all
-    // checks in repartitionState and only then applies the assignments.
+    // Phase 1: validate every vertex that Flink would repartition. Flink only
+    // validates vertices with collected state (hasNonFinishedState); a vertex
+    // absent from the checkpoint is not validated.
     for vertex in tasks {
         let task_attempts = vertex.task_vertices();
         if task_attempts.is_empty() {
+            continue;
+        }
+        let has_collected_state = vertex.operator_ids().iter().any(|operator_id| {
+            operator_states
+                .get(operator_id)
+                .is_some_and(|state| !state.subtask_states().is_empty())
+        });
+        if !has_collected_state {
             continue;
         }
         let parallelism = task_attempts.len();

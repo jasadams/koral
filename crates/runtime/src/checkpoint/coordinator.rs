@@ -32,6 +32,7 @@ use crate::checkpoint::decider::{CheckpointRequestDecider, CheckpointTriggerRequ
 use crate::checkpoint::failure_manager::CheckpointFailureManager;
 use crate::checkpoint::id_counter::CheckpointIdCounter;
 use crate::checkpoint::messages::{AcknowledgeCheckpoint, CheckpointResponder, DeclineCheckpoint};
+use crate::checkpoint::operator_state::OperatorState;
 use crate::checkpoint::pending::{PendingCheckpoint, TaskAcknowledgeResult};
 use crate::checkpoint::plan::CheckpointJobVertex;
 use crate::checkpoint::plan::CheckpointPlanCalculator;
@@ -41,13 +42,15 @@ use crate::checkpoint::value::{
     CheckpointProperties, DISABLED_CHECKPOINT_INTERVAL,
 };
 use crate::concurrent::{CompletableFuture, FutureError};
+use crate::coordination::OperatorCoordinatorCheckpointContext;
 use crate::coordination::{JobId, Timer};
 use crate::executor_notifier::Executor;
+use crate::jobgraph::OperatorId;
 use crate::state::{CheckpointStorage, CheckpointStorageAccess};
 use koral_connector_api::SourceError;
 use koral_connector_api::util::clock::Clock;
 use parking_lot::ReentrantMutex;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -57,6 +60,19 @@ const INVALID_CHECKPOINT_ID: i64 = -1;
 
 /// Flink's `NUM_GHOST_CHECKPOINT_IDS`.
 const NUM_GHOST_CHECKPOINT_IDS: usize = 16;
+
+/// Flink `CheckpointCoordinator.OperatorCoordinatorRestoreBehavior`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoordinatorRestoreBehavior {
+    Skip,
+    RestoreOrReset,
+    RestoreIfCheckpointPresent,
+}
+
+type CoordinatorSnapshot = (
+    Arc<dyn OperatorCoordinatorCheckpointContext>,
+    CompletableFuture<Vec<u8>>,
+);
 
 struct CoordinatorInner {
     job: JobId,
@@ -73,6 +89,7 @@ struct CoordinatorInner {
     timer: Arc<dyn Timer>,
     clock: Arc<dyn Clock>,
     scheduler: Arc<TriggerScheduler>,
+    operator_coordinators: Vec<Arc<dyn OperatorCoordinatorCheckpointContext>>,
     /// Flink uses a `LinkedHashMap`; ids are monotonic, so id order equals
     /// insertion order here.
     pending_checkpoints: Arc<Mutex<BTreeMap<i64, Arc<PendingCheckpoint>>>>,
@@ -195,6 +212,7 @@ impl CheckpointCoordinator {
         plan_calculator: Arc<dyn CheckpointPlanCalculator>,
         clock: Arc<dyn Clock>,
         timer: Arc<dyn Timer>,
+        operator_coordinators: Vec<Arc<dyn OperatorCoordinatorCheckpointContext>>,
     ) -> Result<Self, SourceError> {
         checkpoint_id_counter.start()?;
         let storage_access = checkpoint_storage.create_checkpoint_storage(job)?;
@@ -255,6 +273,7 @@ impl CheckpointCoordinator {
             timer,
             clock,
             scheduler,
+            operator_coordinators,
             pending_checkpoints,
             recent_expired_checkpoints: Mutex::new(VecDeque::with_capacity(
                 NUM_GHOST_CHECKPOINT_IDS,
@@ -339,23 +358,33 @@ impl CheckpointCoordinator {
     }
 
     /// Flink `restoreLatestCheckpointedStateToAll`: restores the latest completed
-    /// checkpoint to the given vertices and their tasks.
+    /// checkpoint to the given vertices and their tasks, then restores or resets
+    /// the operator coordinators.
     pub fn restore_latest_checkpointed_state_to_all(
         &self,
         tasks: &[Arc<dyn CheckpointJobVertex>],
         allow_non_restored_state: bool,
     ) -> bool {
-        self.restore_latest_checkpointed_state_internal(tasks, allow_non_restored_state)
-            .is_some()
+        self.restore_latest_checkpointed_state_internal(
+            tasks,
+            allow_non_restored_state,
+            CoordinatorRestoreBehavior::RestoreOrReset,
+        )
+        .is_some()
     }
 
     /// Flink `restoreLatestCheckpointedStateToSubtasks`: restores the latest
-    /// checkpoint to the given vertices, accepting unmatched state.
+    /// checkpoint to the given vertices, accepting unmatched state and skipping
+    /// the operator coordinators.
     pub fn restore_latest_checkpointed_state_to_subtasks(
         &self,
         tasks: &[Arc<dyn CheckpointJobVertex>],
     ) -> Option<i64> {
-        self.restore_latest_checkpointed_state_internal(tasks, true)
+        self.restore_latest_checkpointed_state_internal(
+            tasks,
+            true,
+            CoordinatorRestoreBehavior::Skip,
+        )
     }
 
     /// Flink `restoreInitialCheckpointIfPresent`: restores the latest checkpoint
@@ -365,18 +394,23 @@ impl CheckpointCoordinator {
         tasks: &[Arc<dyn CheckpointJobVertex>],
         allow_non_restored_state: bool,
     ) -> bool {
-        self.restore_latest_checkpointed_state_internal(tasks, allow_non_restored_state)
-            .is_some()
+        self.restore_latest_checkpointed_state_internal(
+            tasks,
+            allow_non_restored_state,
+            CoordinatorRestoreBehavior::RestoreIfCheckpointPresent,
+        )
+        .is_some()
     }
 
     /// Flink `restoreLatestCheckpointedStateInternal`, without statistics,
-    /// in-flight-data extraction, master hooks, finished-state checks or
-    /// operator-coordinator resets (deferred with those features). State is
-    /// assigned at the same parallelism; rescaling is deferred.
+    /// in-flight-data extraction, master hooks or finished-state checks
+    /// (deferred with those features). State is assigned at the same
+    /// parallelism; rescaling is deferred.
     fn restore_latest_checkpointed_state_internal(
         &self,
         tasks: &[Arc<dyn CheckpointJobVertex>],
         allow_non_restored_state: bool,
+        coordinator_behavior: CoordinatorRestoreBehavior,
     ) -> Option<i64> {
         let _guard = self.inner.lock.lock();
         assert!(
@@ -386,14 +420,41 @@ impl CheckpointCoordinator {
         let latest = self
             .inner
             .completed_checkpoint_store
-            .get_latest_checkpoint()?;
+            .get_latest_checkpoint();
+        let Some(latest) = latest else {
+            if coordinator_behavior == CoordinatorRestoreBehavior::RestoreOrReset {
+                self.reset_operator_coordinators(None, &HashMap::new());
+            }
+            return None;
+        };
         crate::checkpoint::restore::assign_states(
             latest.checkpoint_id(),
             tasks,
             &latest.operator_states(),
             allow_non_restored_state,
         );
+        if coordinator_behavior != CoordinatorRestoreBehavior::Skip {
+            self.reset_operator_coordinators(
+                Some(latest.checkpoint_id()),
+                &latest.operator_states(),
+            );
+        }
         Some(latest.checkpoint_id())
+    }
+
+    fn reset_operator_coordinators(
+        &self,
+        checkpoint_id: Option<i64>,
+        operator_states: &HashMap<OperatorId, OperatorState>,
+    ) {
+        for coordinator in &self.inner.operator_coordinators {
+            let data = operator_states
+                .get(&coordinator.operator_id())
+                .and_then(|state| state.coordinator_state());
+            coordinator
+                .reset_to_checkpoint(checkpoint_id, data)
+                .unwrap_or_else(|error| panic!("Error from OperatorCoordinator: {error}"));
+        }
     }
 
     /// Flink `receiveDeclineMessage`: aborts a known pending checkpoint with the
@@ -727,7 +788,7 @@ impl CoordinatorInner {
         let registered: Arc<Mutex<Option<Arc<PendingCheckpoint>>>> = Arc::new(Mutex::new(None));
         let registered_for_closure = Arc::clone(&registered);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || -> Result<(), CheckpointException> {
+            || -> Result<Option<Vec<CoordinatorSnapshot>>, CheckpointException> {
                 {
                     let _guard = self.lock.lock();
                     self.pre_check_global_state(request.is_periodic())?;
@@ -749,12 +810,17 @@ impl CoordinatorInner {
                                 CheckpointFailureReason::IoException,
                             )
                         })?;
+                    let coordinator_ids: Vec<OperatorId> = self
+                        .operator_coordinators
+                        .iter()
+                        .map(|coordinator| coordinator.operator_id())
+                        .collect();
                     let pending = Arc::new(PendingCheckpoint::new(
                         self.job,
                         checkpoint_id,
                         timestamp,
                         plan,
-                        Vec::new(),
+                        coordinator_ids,
                         request.properties(),
                         request.completion_future(),
                     ));
@@ -799,33 +865,38 @@ impl CoordinatorInner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone()
                     .expect("the pending checkpoint was registered");
-                for task in pending.checkpoint_plan().tasks_to_trigger() {
-                    if pending.is_disposed() {
-                        break;
-                    }
-                    let trigger = task.trigger_checkpoint(pending.checkpoint_id(), timestamp);
-                    let coordinator = Arc::downgrade(self);
-                    let pending_for_failure = Arc::clone(&pending);
-                    trigger.when_complete(Box::new(move |result| {
-                        if result.is_err()
-                            && let Some(coordinator) = coordinator.upgrade()
-                        {
-                            coordinator.abort_one(
-                                &pending_for_failure,
-                                &CheckpointException::new(
-                                    CheckpointFailureReason::TriggerCheckpointFailure,
-                                ),
-                            );
-                        }
-                    }));
+                if pending.is_disposed() {
+                    return Err(CheckpointException::new(
+                        CheckpointFailureReason::TriggerCheckpointFailure,
+                    ));
                 }
-                Ok(())
+                if self.operator_coordinators.is_empty() {
+                    self.dispatch_task_triggers(&pending, timestamp);
+                    Ok(None)
+                } else {
+                    let snapshots = self
+                        .operator_coordinators
+                        .iter()
+                        .map(|coordinator| {
+                            let result = CompletableFuture::new();
+                            coordinator
+                                .checkpoint_coordinator(pending.checkpoint_id(), result.clone());
+                            (Arc::clone(coordinator), result)
+                        })
+                        .collect();
+                    Ok(Some(snapshots))
+                }
             },
         ));
         match outcome {
-            Ok(Ok(())) => {
-                self.is_triggering.store(false, Ordering::SeqCst);
-                self.execute_queued_request();
+            Ok(Ok(None)) => self.finish_triggering(),
+            Ok(Ok(Some(snapshots))) => {
+                let pending = registered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .expect("the pending checkpoint was registered");
+                self.complete_coordinator_snapshots(pending, timestamp, snapshots);
             }
             Ok(Err(exception)) => {
                 self.on_trigger_failure(request, exception);
@@ -884,6 +955,152 @@ impl CoordinatorInner {
                 );
             }
         }
+    }
+
+    fn dispatch_task_triggers(self: &Arc<Self>, pending: &Arc<PendingCheckpoint>, timestamp: i64) {
+        for task in pending.checkpoint_plan().tasks_to_trigger() {
+            if pending.is_disposed() {
+                break;
+            }
+            let trigger = task.trigger_checkpoint(pending.checkpoint_id(), timestamp);
+            let coordinator = Arc::downgrade(self);
+            let pending_for_failure = Arc::clone(pending);
+            trigger.when_complete(Box::new(move |result| {
+                if result.is_err()
+                    && let Some(coordinator) = coordinator.upgrade()
+                {
+                    coordinator.abort_one(
+                        &pending_for_failure,
+                        &CheckpointException::new(
+                            CheckpointFailureReason::TriggerCheckpointFailure,
+                        ),
+                    );
+                }
+            }));
+        }
+    }
+
+    /// Flink's `triggerAndAcknowledgeAllCoordinatorCheckpoints`: waits for every
+    /// coordinator snapshot, acknowledges the states into the pending
+    /// checkpoint, and only then dispatches the task barriers.
+    fn complete_coordinator_snapshots(
+        self: &Arc<Self>,
+        pending: Arc<PendingCheckpoint>,
+        timestamp: i64,
+        snapshots: Vec<CoordinatorSnapshot>,
+    ) {
+        let futures = snapshots.iter().map(|(_, result)| result.clone()).collect();
+        let combined = crate::concurrent::all_of(futures);
+        let coordinator = Arc::clone(self);
+        combined.when_complete(Box::new(move |outcome| {
+            let coordinator = Arc::clone(&coordinator);
+            let executor = Arc::clone(&coordinator.executor);
+            let pending_for_finally = Arc::clone(&pending);
+            executor.execute(Box::new(move || {
+                let pending_for_body = Arc::clone(&pending);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match outcome {
+                        Ok(states) => {
+                            if pending_for_body.is_disposed() {
+                                coordinator.fail_disposed_trigger(&pending_for_body);
+                                return;
+                            }
+                            for ((context, _), state) in snapshots.iter().zip(states) {
+                                let result = pending_for_body.acknowledge_coordinator_state(
+                                    context.operator_id(),
+                                    context.current_parallelism(),
+                                    context.max_parallelism(),
+                                    Some(state),
+                                );
+                                if result != TaskAcknowledgeResult::Success {
+                                    let exception = CheckpointException::new_with_message(
+                                        format!(
+                                            "Coordinator state not acknowledged successfully: {result:?}"
+                                        ),
+                                        CheckpointFailureReason::TriggerCheckpointFailure,
+                                    );
+                                    coordinator.abort_one(&pending_for_body, &exception);
+                                    coordinator.abort_current_coordinator_triggering();
+                                    coordinator.finish_triggering();
+                                    return;
+                                }
+                            }
+                            let dispatched =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    coordinator.dispatch_task_triggers(&pending_for_body, timestamp)
+                                }));
+                            if dispatched.is_err() {
+                                if !pending_for_body.is_disposed() {
+                                    coordinator.abort_one(
+                                        &pending_for_body,
+                                        &CheckpointException::new(
+                                            CheckpointFailureReason::TriggerCheckpointFailure,
+                                        ),
+                                    );
+                                }
+                                coordinator.abort_current_coordinator_triggering();
+                            }
+                            coordinator.finish_triggering();
+                        }
+                        Err(_error) => {
+                            if pending_for_body.is_disposed() {
+                                coordinator.fail_disposed_trigger(&pending_for_body);
+                            } else {
+                                coordinator.abort_one(
+                                    &pending_for_body,
+                                    &CheckpointException::new(
+                                        CheckpointFailureReason::TriggerCheckpointFailure,
+                                    ),
+                                );
+                                coordinator.abort_current_coordinator_triggering();
+                                coordinator.finish_triggering();
+                            }
+                        }
+                    }
+                }));
+                if let Err(payload) = outcome {
+                    // Flink's `onTriggerFailure` finally-equivalent: abort any
+                    // registered pending checkpoint, open the coordinator
+                    // gateways and reset/pump even when the abort itself panics.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if !pending_for_finally.is_disposed() {
+                            coordinator.abort_one(
+                                &pending_for_finally,
+                                &CheckpointException::new(
+                                    CheckpointFailureReason::TriggerCheckpointFailure,
+                                ),
+                            );
+                        }
+                    }));
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        coordinator.abort_current_coordinator_triggering()
+                    }));
+                    coordinator.finish_triggering();
+                    std::panic::resume_unwind(payload);
+                }
+            }));
+        }));
+    }
+
+    fn fail_disposed_trigger(self: &Arc<Self>, pending: &Arc<PendingCheckpoint>) {
+        self.abort_current_coordinator_triggering();
+        self.failure_manager.handle_job_level_checkpoint_exception(
+            pending.properties(),
+            CheckpointException::new(CheckpointFailureReason::TriggerCheckpointFailure),
+            pending.checkpoint_id(),
+        );
+        self.finish_triggering();
+    }
+
+    fn abort_current_coordinator_triggering(&self) {
+        for coordinator in &self.operator_coordinators {
+            coordinator.abort_current_triggering();
+        }
+    }
+
+    fn finish_triggering(self: &Arc<Self>) {
+        self.is_triggering.store(false, Ordering::SeqCst);
+        self.execute_queued_request();
     }
 
     fn execute_queued_request(self: &Arc<Self>) {
@@ -1063,11 +1280,14 @@ impl CoordinatorInner {
                 completed.timestamp(),
                 last_subsumed_checkpoint_id,
             );
+            for coordinator in &self.operator_coordinators {
+                coordinator.notify_checkpoint_complete(checkpoint_id);
+            }
         }
     }
 
-    /// Flink `sendAcknowledgeMessages` for tasks. Operator-coordinator
-    /// completion notifications arrive with the coordinator-holder slice.
+    /// Flink `sendAcknowledgeMessages` for tasks; the caller then notifies the
+    /// operator coordinators, in Flink's order.
     fn send_acknowledge_messages(
         &self,
         tasks_to_commit: Vec<Arc<dyn crate::checkpoint::plan::CheckpointTask>>,
@@ -1118,6 +1338,7 @@ impl CoordinatorInner {
         exception: CheckpointException,
         report_to_failure_manager: bool,
     ) {
+        self.abort_current_coordinator_triggering();
         request.complete_exceptionally(exception.clone());
         let reported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if report_to_failure_manager {
@@ -1185,6 +1406,11 @@ impl CoordinatorInner {
                 checkpoint.checkpoint_id(),
             );
         }));
+        // Flink's finally sends the abort notification even when the abort or
+        // failure manager throws; keep it outside the guarded region.
+        for coordinator in &self.operator_coordinators {
+            coordinator.notify_checkpoint_aborted(checkpoint.checkpoint_id());
+        }
         self.lock_pending().remove(&checkpoint.checkpoint_id());
         if exception.checkpoint_failure_reason() == CheckpointFailureReason::CheckpointExpired {
             let mut recent = self
