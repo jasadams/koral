@@ -276,6 +276,7 @@ impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
     fn create_task_owned_state_stream(&self) -> io::Result<Box<dyn CheckpointStateOutputStream>> {
         Ok(Box::new(MemoryStateOutputStream {
             data: Vec::new(),
+            written: false,
             max_state_size: self.max_state_size,
         }))
     }
@@ -304,6 +305,7 @@ impl CheckpointStreamFactory for MemoryCheckpointStorageLocation {
     ) -> io::Result<Box<dyn CheckpointStateOutputStream>> {
         Ok(Box::new(MemoryStateOutputStream {
             data: Vec::new(),
+            written: false,
             max_state_size: self.max_state_size,
         }))
     }
@@ -334,17 +336,19 @@ impl CheckpointStorageLocation for MemoryCheckpointStorageLocation {
 
 struct MemoryStateOutputStream {
     data: Vec<u8>,
+    written: bool,
     max_state_size: usize,
 }
 
 impl CheckpointStateOutputStream for MemoryStateOutputStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.written = true;
         self.data.extend_from_slice(bytes);
         Ok(())
     }
 
     fn close_and_get_handle(self: Box<Self>) -> io::Result<Option<Arc<dyn StreamStateHandle>>> {
-        if self.data.is_empty() {
+        if !self.written {
             return Ok(None);
         }
         if self.data.len() > self.max_state_size {

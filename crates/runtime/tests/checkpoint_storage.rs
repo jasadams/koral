@@ -105,6 +105,18 @@ fn an_empty_stream_closes_without_a_handle() {
         .create_checkpoint_state_output_stream(CheckpointedStateScope::Exclusive)
         .unwrap();
     assert!(stream.close_and_get_handle().unwrap().is_none());
+
+    // Any write, including a zero-length one, makes the stream non-empty in
+    // Flink and produces a zero-byte handle.
+    let mut stream = location
+        .create_checkpoint_state_output_stream(CheckpointedStateScope::Exclusive)
+        .unwrap();
+    stream.write(&[]).unwrap();
+    let handle = stream
+        .close_and_get_handle()
+        .unwrap()
+        .expect("a written stream has a handle");
+    assert_eq!(handle.state_size(), 0);
 }
 
 #[test]

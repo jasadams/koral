@@ -210,3 +210,31 @@ impl ExecutionState {
         matches!(self, Self::Finished | Self::Canceled | Self::Failed)
     }
 }
+
+/// Flink `JobStatus`: the lifecycle state of a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JobStatus {
+    Initializing,
+    Created,
+    Running,
+    Failing,
+    Failed,
+    Cancelling,
+    Canceled,
+    Finished,
+    Restarting,
+    Suspended,
+    Reconciling,
+}
+
+impl JobStatus {
+    /// Flink's globally terminal states (`FAILED`, `CANCELED`, `FINISHED`).
+    pub const fn is_globally_terminal(self) -> bool {
+        matches!(self, Self::Failed | Self::Canceled | Self::Finished)
+    }
+
+    /// Flink's locally terminal states; `SUSPENDED` is locally but not globally terminal.
+    pub const fn is_terminal(self) -> bool {
+        self.is_globally_terminal() || matches!(self, Self::Suspended)
+    }
+}

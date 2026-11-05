@@ -26,6 +26,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `coordination::RecreateOnResetOperatorCoordinator` | `operators.coordination.RecreateOnResetOperatorCoordinator` | Replaces the coordinator on reset, queuing calls while the old one closes |
 | `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures`; includes the continuation and `allOf` helpers the checkpoint port calls |
 | `jobgraph::{AbstractId,JobVertexId,ExecutionState}` | `util.AbstractID`, `jobgraph.JobVertexID`, `execution.ExecutionState` | Shared 128-bit id, vertex id and task lifecycle state |
+| `checkpoint::completed` | `checkpoint.CompletedCheckpoint` and its discard object | Completed checkpoint value, discard flags and handle/location release |
+| `checkpoint::subsume` | `checkpoint.CheckpointSubsumeHelper` | Bounded retention with latest/non-savepoint protection |
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject}` and `state.storage.JobManagerCheckpointStorage` | In-memory checkpoint storage with byte-array handles and bounded streams |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
@@ -154,6 +156,20 @@ Rust-forced boundaries:
   pointer; `resolve_checkpoint` echoes the pointer with an empty metadata
   handle. Durable pointers and directory scanning belong to the deferred
   durable-storage work.
+- `checkpoint::completed` keeps the checkpoint id/timestamps, properties,
+  completed storage location, metadata handle and a list of state handles.
+  Flink's operator-state map, master-hook state and completed-checkpoint
+  statistics are deferred; the shared-state registry is deferred with durable
+  and incremental storage. `state_size` sums the state handles only, as Flink's
+  `getStateSize` does. Discard marks the checkpoint, then releases the metadata,
+  every state handle and the location in Flink's order, returns the first error
+  after all steps, and serializes concurrent callers so exactly one release
+  runs. A failed release is retryable; a successful one is final. `discard_async`
+  runs the whole sequence as one executor task (Flink schedules each handle
+  separately).
+- `checkpoint::subsume` keeps the latest checkpoint and the latest non-savepoint;
+  the synchronous-savepoint branch is retained but unreachable while savepoint
+  execution is deferred.
 - `checkpoint::failure_manager` ports the job-level path and counter. The
   task-level path, `handleCheckpointException`, statistics, master hooks and
   savepoint branches need `PendingCheckpoint`, the stats tracker, master hooks
