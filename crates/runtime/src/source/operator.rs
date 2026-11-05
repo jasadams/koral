@@ -116,20 +116,30 @@ impl Future for AvailabilityFuture {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        let reader = {
+            let mut state = self.state.lock().expect("availability state lock");
+            if state.complete {
+                return Poll::Ready(());
+            }
+            state.reader.take()
+        };
+        let Some(mut reader) = reader else {
+            return Poll::Pending;
+        };
+        let reader_ready = reader.as_mut().poll(context).is_ready();
+
         let mut state = self.state.lock().expect("availability state lock");
         if state.complete {
             return Poll::Ready(());
         }
-        let reader_ready = state
-            .reader
-            .as_mut()
-            .is_some_and(|reader| reader.as_mut().poll(context).is_ready());
         if reader_ready {
             state.complete = true;
             state.reader = None;
-            return Poll::Ready(());
+            Poll::Ready(())
+        } else {
+            state.reader = Some(reader);
+            Poll::Pending
         }
-        Poll::Pending
     }
 }
 
@@ -255,7 +265,7 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
             }
         }
 
-        self.availability = None;
+        self.force_availability();
         let output = self
             .current_main_output
             .as_mut()
@@ -373,14 +383,17 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
             OperatingMode::OutputNotInitialized | OperatingMode::Reading
         ) {
             match mode {
-                StopMode::Drain => self.operating_mode = OperatingMode::SourceDrained,
+                StopMode::Drain => {
+                    self.operating_mode = OperatingMode::SourceDrained;
+                    self.force_availability();
+                }
                 StopMode::NoDrain => {
                     self.operating_mode = OperatingMode::SourceStopped;
                     self.event_time_logic.stop_periodic_watermark_emits();
+                    self.force_availability();
                     self.finished.complete(());
                 }
             }
-            self.force_availability();
         }
         self.finished.clone()
     }

@@ -28,6 +28,7 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | ET5 | Processing-time service: one-shot, cancelled, fixed-rate and fixed-delay timers, deadline order, quiesce suppression | `crates/runtime/tests/processing_time.rs` |
 | ET6 | Source operator driver: restored splits, registration, add-splits events, snapshots, checkpoint notifications, stop/drain and cached availability | `crates/runtime/tests/source_operator.rs` |
 | ET7 | Progressive/no-op source event time: main and per-split watermarks, periodic emission, idleness and per-partition recovery | `crates/runtime/tests/source_operator_event_time.rs` |
+| ET8 | Cross-crate conformance: `SourceReaderBase` per-split watermarks behind `SourceOperator` | `crates/connector-conformance/tests/source_operator_watermarks.rs` |
 | SA1 | Versioned serialization layout: version+length header, empty datum, lists, underflow rejection | `crates/connector-api/tests/serialization.rs` |
 | CO1 | Split-assignment history: incremental records, checkpoint snapshot/restore, completion pruning and failed-subtask return | `crates/runtime/tests/tracker.rs` |
 | CO2 | Hand-rolled future and injected-executor closing: callbacks, cross-thread wake, panic isolation, timeout, exceptional completion | `crates/runtime/tests/coordination.rs` |

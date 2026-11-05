@@ -283,8 +283,10 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "koral-connector-api",
+ "koral-connector-base",
  "koral-runtime",
  "koral-types",
+ "tokio",
 ]
 
 [[package]]
