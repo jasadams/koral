@@ -33,6 +33,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject}` and `state.storage.JobManagerCheckpointStorage` | In-memory checkpoint storage with byte-array handles and bounded streams |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
+| `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
+| `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
 None of these is an executor, scheduler, checkpoint coordinator or store. The
@@ -204,6 +206,17 @@ message names only the target subtask.
 
 ## Deliberately not ported
 
+- Pending-checkpoint master-hook state (including the separate master-trigger
+  completion promise), statistics and after-tasks-finish reporting.
+  `CheckpointPlan` carries only the tasks to wait for; the finished-task queries
+  arrive with FLIP-147.
+- Flink's state-handle sets for operator state: a subtask state is the
+  serialized `SPLIT_DISTRIBUTE` list and coordinator state is bytes. Keyed,
+  channel, broadcast and union state remain deferred.
+- `PendingCheckpoint`'s cancellation handle is a callback rather than a
+  `ScheduledFuture`, and the completion future carries
+  `Arc<CompletedCheckpoint>`; the runtime owns no scheduler and the future
+  clones its value.
 - Post-commit emission (`CommittableSummary` with failed counts,
   `CommittableWithLineage` to a downstream operator) and the post-commit topology.
 - Collector merge for rescaled state. Koral has no rescaling in scope.

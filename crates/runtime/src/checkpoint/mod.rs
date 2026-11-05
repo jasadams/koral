@@ -25,17 +25,23 @@ pub mod cleaner;
 pub mod completed;
 pub mod failure_manager;
 pub mod id_counter;
+pub mod operator_state;
+pub mod pending;
+pub mod plan;
 pub mod store;
 pub mod subsume;
 pub mod value;
 
 pub use cleaner::CheckpointsCleaner;
-pub use completed::{CompletedCheckpoint, DiscardObject, NoopDiscardObject};
+pub use completed::{Checkpoint, CompletedCheckpoint, DiscardObject, NoopDiscardObject};
 pub use failure_manager::{
     CheckpointFailureManager, EXCEEDED_CHECKPOINT_TOLERABLE_FAILURE_MESSAGE, FailJobCallback,
     UNLIMITED_TOLERABLE_FAILURE_NUMBER,
 };
 pub use id_counter::{CheckpointIdCounter, StandaloneCheckpointIdCounter};
+pub use operator_state::{OperatorState, OperatorSubtaskState, TaskStateSnapshot};
+pub use pending::{PendingCheckpoint, TaskAcknowledgeResult};
+pub use plan::{CheckpointJobVertex, CheckpointPlan, CheckpointTask};
 pub use store::{CompletedCheckpointStore, StandaloneCompletedCheckpointStore};
 pub use subsume::subsume;
 pub use value::{

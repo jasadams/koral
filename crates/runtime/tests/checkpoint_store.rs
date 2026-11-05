@@ -23,8 +23,8 @@
 // already tolerates an action error.
 
 use koral_runtime::checkpoint::{
-    CheckpointProperties, CheckpointRetentionPolicy, CheckpointsCleaner, CompletedCheckpoint,
-    CompletedCheckpointStore, StandaloneCompletedCheckpointStore,
+    CheckpointProperties, CheckpointRetentionPolicy, CheckpointType, CheckpointsCleaner,
+    CompletedCheckpoint, CompletedCheckpointStore, StandaloneCompletedCheckpointStore,
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::JobId;
@@ -623,6 +623,23 @@ impl Executor for PanicExecutor {
     }
 }
 
+/// Panics on the first submission, then delegates to the inner executor. The
+/// retained checkpoint's post action is submitted first, so the panic lands in
+/// `clean_subsumed_checkpoints` rather than inside a queued discard task.
+struct PanicOnceExecutor {
+    inner: TestExecutor,
+    panicked: AtomicBool,
+}
+
+impl Executor for PanicOnceExecutor {
+    fn execute(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        if !self.panicked.swap(true, Ordering::SeqCst) {
+            panic!("executor panic");
+        }
+        self.inner.execute(task);
+    }
+}
+
 #[test]
 fn an_executor_panic_after_the_increment_decrements_and_posts() {
     let cleaner = CheckpointsCleaner::new();
@@ -648,7 +665,10 @@ fn an_executor_panic_after_the_increment_decrements_and_posts() {
 #[test]
 fn a_panicking_subsumed_checkpoint_does_not_drop_the_others() {
     let cleaner = CheckpointsCleaner::new();
-    let executor = Arc::new(TestExecutor::new());
+    let executor = Arc::new(PanicOnceExecutor {
+        inner: TestExecutor::new(),
+        panicked: AtomicBool::new(false),
+    });
     let metadata = Arc::new(TrackingHandle {
         discarded: Arc::new(AtomicBool::new(false)),
         calls: Arc::new(AtomicUsize::new(0)),
@@ -659,15 +679,27 @@ fn a_panicking_subsumed_checkpoint_does_not_drop_the_others() {
         disposed: Arc::new(AtomicBool::new(false)),
         fail_dispose: Arc::new(AtomicBool::new(false)),
     });
+    // Retained on subsumption, so the cleaner submits the post action directly
+    // and the synchronous executor panic reaches the loop-level catch.
+    let retained_properties = CheckpointProperties::new(
+        false,
+        CheckpointType::CHECKPOINT,
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+    );
     let panicking = Arc::new(CompletedCheckpoint::new(
         JobId::new(1),
         1,
         0,
         0,
-        never_retain(),
+        retained_properties,
         None,
         location,
-        vec![Arc::new(PanicHandle) as Arc<dyn StreamStateHandle>],
+        Vec::new(),
     ));
     let healthy = checkpoint(2, never_retain());
     cleaner.add_subsumed_checkpoint(panicking);
@@ -682,8 +714,24 @@ fn a_panicking_subsumed_checkpoint_does_not_drop_the_others() {
         }),
         executor.clone(),
     );
-    executor.run_all();
+    executor.inner.run_all();
     assert!(healthy.discarded.load(Ordering::SeqCst));
+    // Only the healthy checkpoint was cleaned.
+    assert_eq!(post.load(Ordering::SeqCst), 1);
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+
+    // The panicking checkpoint was retained for a later drain, not dropped.
+    let retry_executor = Arc::new(TestExecutor::new());
+    let post_for_retry = Arc::clone(&post);
+    cleaner.clean_subsumed_checkpoints(
+        3,
+        &HashSet::new(),
+        Arc::new(move || {
+            post_for_retry.fetch_add(1, Ordering::SeqCst);
+        }),
+        retry_executor.clone(),
+    );
+    retry_executor.run_all();
     assert_eq!(post.load(Ordering::SeqCst), 2);
     assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
 }

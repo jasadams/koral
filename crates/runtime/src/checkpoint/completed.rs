@@ -17,22 +17,24 @@
 
 //! Flink's completed checkpoint and its discard object.
 //!
-//! Operator state maps, master-hook state and statistics are deferred with
-//! those features. The port keeps the metadata handle, the completed storage
-//! location and a list of state handles so discard semantics are testable.
+//! Master-hook state and statistics are deferred with those features. The port
+//! keeps the metadata handle, the completed storage location, the checkpointed
+//! operator states and a list of state handles so discard semantics are testable.
 //!
 //! `discard` holds the discard-phase mutex while it waits on each state
 //! handle's `get()`. In-memory handles complete synchronously; a handle whose
 //! future required the same checkpoint's discard path would deadlock, so state
 //! handles must complete independently of it.
 
+use crate::checkpoint::operator_state::OperatorState;
 use crate::checkpoint::value::CheckpointProperties;
 use crate::concurrent::CompletableFuture;
 use crate::coordination::JobId;
 use crate::executor_notifier::Executor;
-use crate::jobgraph::JobStatus;
+use crate::jobgraph::{JobStatus, OperatorId};
 use crate::state::{CompletedCheckpointStorageLocation, StreamStateHandle};
 use koral_connector_api::SourceError;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -57,6 +59,16 @@ impl DiscardObject for NoopDiscardObject {
     }
 }
 
+/// Flink `Checkpoint`: a checkpoint that is pending or completed.
+pub trait Checkpoint: Send + Sync {
+    fn checkpoint_id(&self) -> i64;
+
+    /// Marks the checkpoint for discard; the returned object performs it.
+    /// Flink calls this from the coordinator lock and the returned object from
+    /// any thread.
+    fn mark_as_discarded(self: Arc<Self>) -> Arc<dyn DiscardObject>;
+}
+
 /// Flink `CompletedCheckpoint`.
 pub struct CompletedCheckpoint {
     job: JobId,
@@ -69,6 +81,7 @@ pub struct CompletedCheckpoint {
     metadata_handle: Arc<dyn StreamStateHandle>,
     external_pointer: String,
     state_handles: Mutex<Vec<Arc<dyn StreamStateHandle>>>,
+    operator_states: Mutex<HashMap<OperatorId, OperatorState>>,
     marked: AtomicBool,
     discard_phase: Mutex<DiscardPhase>,
     discard_attempts: AtomicUsize,
@@ -92,6 +105,32 @@ impl CompletedCheckpoint {
         storage_location: Arc<dyn CompletedCheckpointStorageLocation>,
         state_handles: Vec<Arc<dyn StreamStateHandle>>,
     ) -> Self {
+        Self::new_with_operator_states(
+            job,
+            checkpoint_id,
+            timestamp,
+            completion_timestamp,
+            properties,
+            restored_properties,
+            storage_location,
+            state_handles,
+            HashMap::new(),
+        )
+    }
+
+    /// Flink's constructor with the checkpointed operator states.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_operator_states(
+        job: JobId,
+        checkpoint_id: i64,
+        timestamp: i64,
+        completion_timestamp: i64,
+        properties: CheckpointProperties,
+        restored_properties: Option<CheckpointProperties>,
+        storage_location: Arc<dyn CompletedCheckpointStorageLocation>,
+        state_handles: Vec<Arc<dyn StreamStateHandle>>,
+        operator_states: HashMap<OperatorId, OperatorState>,
+    ) -> Self {
         assert!(checkpoint_id >= 0, "checkpoint id must not be negative");
         assert!(timestamp >= 0, "timestamp must not be negative");
         let metadata_handle = storage_location.metadata_handle();
@@ -107,6 +146,7 @@ impl CompletedCheckpoint {
             metadata_handle,
             external_pointer,
             state_handles: Mutex::new(state_handles),
+            operator_states: Mutex::new(operator_states),
             marked: AtomicBool::new(false),
             discard_phase: Mutex::new(DiscardPhase::NotStarted),
             discard_attempts: AtomicUsize::new(0),
@@ -145,15 +185,37 @@ impl CompletedCheckpoint {
         &self.external_pointer
     }
 
-    /// Flink's `getStateSize`: the sum of the operator state handles only. The
-    /// metadata handle is not part of this size, matching upstream.
+    /// Flink's `getStateSize`: the operator state sizes plus the retained state
+    /// handles. The metadata handle is not part of this size, matching upstream.
     pub fn state_size(&self) -> i64 {
-        self.state_handles
+        self.operator_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|handle| handle.state_size())
+            .values()
+            .map(OperatorState::state_size)
             .sum::<i64>()
+            + self
+                .state_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|handle| handle.state_size())
+                .sum::<i64>()
+    }
+
+    /// The operator states carried into in-process restore.
+    pub fn operator_states(&self) -> HashMap<OperatorId, OperatorState> {
+        self.operator_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn clear_operator_states(&self) {
+        self.operator_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Whether discard was marked (`markAsDiscarded`).
@@ -178,7 +240,13 @@ impl CompletedCheckpoint {
 
     /// Marks the checkpoint for discard and returns the object that performs it.
     /// The mark is immediate; the release happens in [`DiscardObject::discard`].
+    /// This inherent form serves callers that already hold an `Arc`; the
+    /// [`Checkpoint`] trait supplies the same operation for `Arc<dyn Checkpoint>`.
     pub fn mark_as_discarded(self: &Arc<Self>) -> Arc<dyn DiscardObject> {
+        self.discard_object()
+    }
+
+    fn discard_object(self: &Arc<Self>) -> Arc<dyn DiscardObject> {
         self.marked.store(true, Ordering::SeqCst);
         Arc::new(CompletedCheckpointDiscardObject {
             checkpoint: Arc::clone(self),
@@ -221,6 +289,16 @@ impl CompletedCheckpoint {
             && first.iter().zip(second).all(|(left, right)| {
                 left.checkpoint_id == right.checkpoint_id && left.job == right.job
             })
+    }
+}
+
+impl Checkpoint for CompletedCheckpoint {
+    fn checkpoint_id(&self) -> i64 {
+        self.checkpoint_id
+    }
+
+    fn mark_as_discarded(self: Arc<Self>) -> Arc<dyn DiscardObject> {
+        self.discard_object()
     }
 }
 
@@ -267,6 +345,8 @@ impl CompletedCheckpointDiscardObject {
                 first_error = Some(Box::new(error));
             }
         }
+        // The serialized operator state has no independent handles to release.
+        self.checkpoint.clear_operator_states();
         if let Err(error) = self.checkpoint.storage_location.dispose_storage_location()
             && first_error.is_none()
         {

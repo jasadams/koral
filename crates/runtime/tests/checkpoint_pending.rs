@@ -1,0 +1,823 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// Modified for Koral from flink-runtime checkpoint/PendingCheckpointTest.java
+// at c48b1f1746dfd8d38858fd35468f5ab90797513d.
+//
+// The savepoint, master-hook, statistics and after-tasks-finish cases are
+// deferred with those features.
+
+use koral_runtime::checkpoint::{
+    Checkpoint, CheckpointJobVertex, CheckpointPlan, CheckpointProperties,
+    CheckpointRetentionPolicy, CheckpointTask, CheckpointType, CheckpointsCleaner,
+    CompletedCheckpoint, OperatorState, OperatorSubtaskState, PendingCheckpoint,
+    TaskAcknowledgeResult, TaskStateSnapshot,
+};
+use koral_runtime::concurrent::CompletableFuture;
+use koral_runtime::coordination::{ExecutionAttemptId, JobId};
+use koral_runtime::jobgraph::{JobVertexId, OperatorId};
+use koral_runtime::state::{
+    ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
+    CheckpointStorage, CheckpointStorageLocation, CheckpointStreamFactory, CheckpointedStateScope,
+    CompletedCheckpointStorageLocation, JobManagerCheckpointStorage, StreamStateHandle,
+};
+use koral_runtime::test_utils::TestExecutor;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+const JOB_ID: JobId = JobId::new(7);
+const CHECKPOINT_ID: i64 = 11;
+const OPERATOR_ID: OperatorId = OperatorId::new(3);
+const PARALLELISM: usize = 2;
+const MAX_PARALLELISM: i32 = 128;
+
+struct TestVertex {
+    id: JobVertexId,
+    operators: Vec<OperatorId>,
+}
+
+impl CheckpointJobVertex for TestVertex {
+    fn job_vertex_id(&self) -> JobVertexId {
+        self.id
+    }
+
+    fn name(&self) -> &str {
+        "test vertex"
+    }
+
+    fn operator_ids(&self) -> Vec<OperatorId> {
+        self.operators.clone()
+    }
+}
+
+struct TestTask {
+    attempt_id: ExecutionAttemptId,
+    vertex: Arc<TestVertex>,
+    subtask_index: usize,
+    parallelism: usize,
+    max_parallelism: i32,
+}
+
+impl CheckpointTask for TestTask {
+    fn attempt_id(&self) -> ExecutionAttemptId {
+        self.attempt_id
+    }
+
+    fn job_vertex(&self) -> Arc<dyn CheckpointJobVertex> {
+        Arc::clone(&self.vertex) as Arc<dyn CheckpointJobVertex>
+    }
+
+    fn parallel_subtask_index(&self) -> usize {
+        self.subtask_index
+    }
+
+    fn total_number_of_parallel_subtasks(&self) -> usize {
+        self.parallelism
+    }
+
+    fn max_parallelism(&self) -> i32 {
+        self.max_parallelism
+    }
+}
+
+struct TestPlan {
+    tasks: Vec<Arc<TestTask>>,
+}
+
+impl CheckpointPlan for TestPlan {
+    fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.tasks
+            .iter()
+            .map(|task| Arc::clone(task) as Arc<dyn CheckpointTask>)
+            .collect()
+    }
+}
+
+fn task(attempt_number: usize) -> (Arc<TestTask>, ExecutionAttemptId) {
+    let vertex = Arc::new(TestVertex {
+        id: JobVertexId::new_random(),
+        operators: vec![OPERATOR_ID],
+    });
+    let attempt_id = ExecutionAttemptId::new(0, attempt_number);
+    let task = Arc::new(TestTask {
+        attempt_id,
+        vertex,
+        subtask_index: 0,
+        parallelism: PARALLELISM,
+        max_parallelism: MAX_PARALLELISM,
+    });
+    (task, attempt_id)
+}
+
+fn plan_with_one_task() -> (Arc<TestPlan>, ExecutionAttemptId) {
+    let (task, attempt_id) = task(0);
+    (Arc::new(TestPlan { tasks: vec![task] }), attempt_id)
+}
+
+fn never_retained() -> CheckpointProperties {
+    CheckpointProperties::for_checkpoint(CheckpointRetentionPolicy::NeverRetainAfterTermination)
+}
+
+fn savepoint_properties() -> CheckpointProperties {
+    CheckpointProperties::new(
+        false,
+        CheckpointType::SAVEPOINT,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
+}
+
+fn pending(
+    props: CheckpointProperties,
+    plan: Arc<dyn CheckpointPlan>,
+    coordinators: Vec<OperatorId>,
+) -> (
+    Arc<PendingCheckpoint>,
+    CompletableFuture<Arc<CompletedCheckpoint>>,
+) {
+    let completion = CompletableFuture::<Arc<CompletedCheckpoint>>::new();
+    (
+        Arc::new(PendingCheckpoint::new(
+            JOB_ID,
+            CHECKPOINT_ID,
+            123,
+            plan,
+            coordinators,
+            props,
+            completion.clone(),
+        )),
+        completion,
+    )
+}
+
+fn set_target_location(pending: &PendingCheckpoint) {
+    let storage = JobManagerCheckpointStorage::new()
+        .create_checkpoint_storage(JOB_ID)
+        .unwrap();
+    let location = storage
+        .initialize_location_for_checkpoint(CHECKPOINT_ID)
+        .unwrap();
+    pending.set_checkpoint_target_location(location.into());
+}
+
+#[test]
+fn a_plan_without_tasks_is_rejected() {
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let completion = CompletableFuture::<Arc<CompletedCheckpoint>>::new();
+        let _ = PendingCheckpoint::new(
+            JOB_ID,
+            CHECKPOINT_ID,
+            0,
+            Arc::new(TestPlan { tasks: Vec::new() }),
+            Vec::new(),
+            never_retained(),
+            completion,
+        );
+    }));
+    let payload = outcome.expect_err("the constructor must reject an empty plan");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .expect("panic message");
+    assert_eq!(
+        message,
+        "Checkpoint needs at least one vertex that commits the checkpoint"
+    );
+}
+
+#[test]
+fn checkpoints_can_be_subsumed_unless_they_are_savepoints() {
+    let (plan, _) = plan_with_one_task();
+    let (checkpoint, _) = pending(never_retained(), plan, Vec::new());
+    assert!(checkpoint.can_be_subsumed());
+
+    let (plan, _) = plan_with_one_task();
+    let (savepoint, _) = pending(savepoint_properties(), plan, Vec::new());
+    assert!(!savepoint.can_be_subsumed());
+
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        savepoint.abort(
+            koral_runtime::checkpoint::CheckpointFailureReason::CheckpointSubsumed,
+            &cleaner,
+            Arc::new(|| {}),
+            executor,
+        );
+    }));
+    assert!(outcome.is_err(), "savepoint subsumption must panic");
+    // Flink disposes in a `finally`; the panic must not skip disposal.
+    assert!(savepoint.is_disposed());
+}
+
+#[test]
+fn the_completion_future_fails_on_abort_and_succeeds_on_finalize() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+
+    let (plan, _) = plan_with_one_task();
+    let (aborted, aborted_future) = pending(never_retained(), plan, Vec::new());
+    assert!(!aborted_future.is_done());
+    aborted.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        executor.clone(),
+    );
+    assert!(aborted_future.is_done());
+    assert_eq!(
+        aborted
+            .failure_cause()
+            .map(|cause| cause.checkpoint_failure_reason()),
+        Some(koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined)
+    );
+    assert!(aborted_future.get().is_err());
+
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, future) = pending(never_retained(), plan, Vec::new());
+    set_target_location(&pending);
+    assert!(
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pending.finalize_checkpoint(&cleaner, Arc::new(|| {}), executor.clone())
+        }))
+        .is_err(),
+        "finalize must reject missing acknowledgements"
+    );
+    assert!(!future.is_done());
+
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, None),
+        TaskAcknowledgeResult::Success
+    );
+    assert!(pending.is_fully_acknowledged());
+    let completed = pending
+        .finalize_checkpoint(&cleaner, Arc::new(|| {}), executor.clone())
+        .expect("finalize succeeds after every task acknowledged");
+    assert!(pending.is_disposed());
+    assert_eq!(completed.job_id(), JOB_ID);
+    assert_eq!(completed.checkpoint_id(), CHECKPOINT_ID);
+    assert_eq!(completed.timestamp(), 123);
+    // The coordinator completes the promise after the store accepts the
+    // checkpoint, not in finalize, as upstream.
+    assert!(!future.is_done());
+    future.complete(Arc::clone(&completed));
+    assert_eq!(
+        future
+            .get_timeout(Duration::from_secs(1))
+            .expect("the completion future resolves")
+            .checkpoint_id(),
+        CHECKPOINT_ID
+    );
+    executor.run_all();
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+}
+
+#[test]
+fn abort_discards_the_operator_states() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let state =
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![1, 2, 3]));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&state)),
+        TaskAcknowledgeResult::Success
+    );
+    assert!(!pending.operator_states().is_empty());
+
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointExpired,
+        &cleaner,
+        Arc::new(|| {}),
+        executor.clone(),
+    );
+    executor.run_all();
+    assert!(pending.operator_states().is_empty());
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+}
+
+#[test]
+fn a_null_subtask_state_leaves_the_operator_stateless() {
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, None),
+        TaskAcknowledgeResult::Success
+    );
+    let states = pending.operator_states();
+    let operator = states.get(&OPERATOR_ID).expect("the operator entry");
+    assert_eq!(operator.operator_id(), OPERATOR_ID);
+    assert_eq!(operator.parallelism(), PARALLELISM);
+    assert_eq!(operator.max_parallelism(), MAX_PARALLELISM);
+    assert!(operator.subtask_states().is_empty());
+}
+
+#[test]
+fn a_non_null_subtask_state_is_stored_for_the_subtask() {
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let state =
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![4, 5, 6]));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&state)),
+        TaskAcknowledgeResult::Success
+    );
+    let states = pending.operator_states();
+    let operator = states.get(&OPERATOR_ID).expect("the operator entry");
+    assert_eq!(
+        operator
+            .subtask_states()
+            .get(&0)
+            .expect("the subtask entry")
+            .list_state(),
+        &[4, 5, 6]
+    );
+}
+
+#[test]
+fn unknown_and_duplicate_task_acknowledgements_are_reported() {
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let unknown = ExecutionAttemptId::new(9, 9);
+    assert_eq!(
+        pending.acknowledge_task(unknown, None),
+        TaskAcknowledgeResult::Unknown
+    );
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, None),
+        TaskAcknowledgeResult::Success
+    );
+    assert!(pending.is_acknowledged_by(attempt_id));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, None),
+        TaskAcknowledgeResult::Duplicate
+    );
+}
+
+#[test]
+fn the_canceller_is_called_on_abort_and_cannot_be_replaced() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+
+    let (plan, _) = plan_with_one_task();
+    let (aborted, _) = pending(never_retained(), plan, Vec::new());
+    aborted.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        executor.clone(),
+    );
+    assert!(aborted.is_disposed());
+    assert!(!aborted.set_canceller_handle(Arc::new(|| {})));
+
+    let (plan, _) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_for_handle = Arc::clone(&cancelled);
+    assert!(pending.set_canceller_handle(Arc::new(move || {
+        cancelled_for_handle.store(true, Ordering::SeqCst);
+    })));
+    assert!(
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pending.set_canceller_handle(Arc::new(|| {}))
+        }))
+        .is_err(),
+        "a second canceller handle must be rejected"
+    );
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        executor.clone(),
+    );
+    assert!(cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn coordinator_states_are_acknowledged_once_and_discarded_on_dispose() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, _) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, vec![OPERATOR_ID]);
+    assert_eq!(
+        pending.number_of_non_acknowledged_operator_coordinators(),
+        1
+    );
+    assert!(!pending.are_coordinators_fully_acknowledged());
+
+    assert_eq!(
+        pending.acknowledge_coordinator_state(OperatorId::new(99), 1, 128, None),
+        TaskAcknowledgeResult::Unknown
+    );
+    assert_eq!(
+        pending.acknowledge_coordinator_state(
+            OPERATOR_ID,
+            PARALLELISM,
+            MAX_PARALLELISM,
+            Some(vec![9])
+        ),
+        TaskAcknowledgeResult::Success
+    );
+    assert!(pending.are_coordinators_fully_acknowledged());
+    assert_eq!(
+        pending.operator_states()[&OPERATOR_ID].coordinator_state(),
+        Some(&[9][..])
+    );
+    assert_eq!(
+        pending.acknowledge_coordinator_state(
+            OPERATOR_ID,
+            PARALLELISM,
+            MAX_PARALLELISM,
+            Some(vec![10])
+        ),
+        TaskAcknowledgeResult::Duplicate
+    );
+
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        executor.clone(),
+    );
+    executor.run_all();
+    assert!(pending.operator_states().is_empty());
+    assert_eq!(
+        pending.acknowledge_coordinator_state(OPERATOR_ID, PARALLELISM, MAX_PARALLELISM, None),
+        TaskAcknowledgeResult::Discarded
+    );
+}
+
+struct TrackingCompletedLocation;
+
+impl CompletedCheckpointStorageLocation for TrackingCompletedLocation {
+    fn external_pointer(&self) -> &str {
+        "memory://tracked"
+    }
+
+    fn metadata_handle(&self) -> Arc<dyn StreamStateHandle> {
+        Arc::new(ByteStreamStateHandle::new(Vec::new()))
+    }
+
+    fn dispose_storage_location(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct EmptyMetadataStream;
+
+impl CheckpointMetadataOutputStream for EmptyMetadataStream {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn close_and_get_location(
+        self: Box<Self>,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Ok(Box::new(TrackingCompletedLocation))
+    }
+}
+
+/// A location that counts `dispose_on_failure` calls.
+struct DisposeTrackingLocation {
+    disposals: Arc<AtomicUsize>,
+}
+
+impl CheckpointStreamFactory for DisposeTrackingLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        _scope: CheckpointedStateScope,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        Err(std::io::Error::other("not used"))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        _pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Err(std::io::Error::other("not used"))
+    }
+}
+
+impl CheckpointStorageLocation for DisposeTrackingLocation {
+    fn create_metadata_output_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        Ok(Box::new(EmptyMetadataStream))
+    }
+
+    fn dispose_on_failure(&self) -> std::io::Result<()> {
+        self.disposals.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A location whose metadata stream cannot be opened.
+struct FailingLocation;
+
+impl CheckpointStreamFactory for FailingLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        _scope: CheckpointedStateScope,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        Err(std::io::Error::other("not used"))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        _pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Err(std::io::Error::other("not used"))
+    }
+}
+
+impl CheckpointStorageLocation for FailingLocation {
+    fn create_metadata_output_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        Err(std::io::Error::other("metadata failure"))
+    }
+
+    fn dispose_on_failure(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A location that blocks while its metadata stream is opened.
+struct BlockingLocation {
+    entered: mpsc::Sender<()>,
+    release: std::sync::Mutex<mpsc::Receiver<()>>,
+    disposals: Arc<AtomicUsize>,
+}
+
+impl CheckpointStreamFactory for BlockingLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        _scope: CheckpointedStateScope,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        Err(std::io::Error::other("not used"))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        _pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Err(std::io::Error::other("not used"))
+    }
+}
+
+impl CheckpointStorageLocation for BlockingLocation {
+    fn create_metadata_output_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        self.entered.send(()).expect("the test waits for entry");
+        self.release
+            .lock()
+            .unwrap()
+            .recv()
+            .expect("the test releases the stream");
+        Ok(Box::new(EmptyMetadataStream))
+    }
+
+    fn dispose_on_failure(&self) -> std::io::Result<()> {
+        self.disposals.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn finalize_carries_operator_states_and_counts_their_size() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    set_target_location(&pending);
+    let state = TaskStateSnapshot::new()
+        .with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![1, 2, 3, 4, 5]));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&state)),
+        TaskAcknowledgeResult::Success
+    );
+    let completed = pending
+        .finalize_checkpoint(&cleaner, Arc::new(|| {}), executor)
+        .expect("finalize succeeds");
+    let states = completed.operator_states();
+    assert_eq!(
+        states[&OPERATOR_ID].subtask_states()[&0].list_state(),
+        &[1, 2, 3, 4, 5]
+    );
+    // The completed checkpoint counts the operator state, not just handles.
+    assert_eq!(completed.state_size(), 5);
+}
+
+#[test]
+fn acknowledge_after_dispose_is_discarded() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        executor,
+    );
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, None),
+        TaskAcknowledgeResult::Discarded
+    );
+}
+
+#[test]
+fn a_panicking_canceller_does_not_skip_cleanup() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let state =
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![7]));
+    pending.acknowledge_task(attempt_id, Some(&state));
+    pending.set_canceller_handle(Arc::new(|| panic!("canceller panic")));
+    let posted = Arc::new(AtomicUsize::new(0));
+    let posted_for_action = Arc::clone(&posted);
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(move || {
+            posted_for_action.fetch_add(1, Ordering::SeqCst);
+        }),
+        executor.clone(),
+    );
+    executor.run_all();
+    assert!(pending.operator_states().is_empty());
+    assert_eq!(posted.load(Ordering::SeqCst), 1);
+    assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
+}
+
+#[test]
+fn finalize_fails_the_promise_when_storage_fails() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, future) = pending(never_retained(), plan, Vec::new());
+    pending.set_checkpoint_target_location(Arc::new(FailingLocation));
+    pending.acknowledge_task(attempt_id, None);
+    let outcome = pending.finalize_checkpoint(&cleaner, Arc::new(|| {}), executor);
+    assert!(outcome.is_err());
+    assert!(future.is_done());
+    assert!(future.get().is_err());
+    assert!(!pending.is_disposed());
+}
+
+#[test]
+fn finalize_without_a_target_location_fails_the_promise() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, future) = pending(never_retained(), plan, Vec::new());
+    pending.acknowledge_task(attempt_id, None);
+    let outcome = pending.finalize_checkpoint(&cleaner, Arc::new(|| {}), executor);
+    let error = outcome.expect_err("finalize requires a target location");
+    assert!(
+        error
+            .to_string()
+            .contains("checkpoint target location has not been set")
+    );
+    assert!(future.is_done());
+    assert!(future.get().is_err());
+    assert!(!pending.is_disposed());
+}
+
+#[test]
+fn the_pending_discard_object_releases_once_and_marks_async_synchronously() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let disposals = Arc::new(AtomicUsize::new(0));
+    let (plan, _) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    pending.set_checkpoint_target_location(Arc::new(DisposeTrackingLocation {
+        disposals: Arc::clone(&disposals),
+    }));
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        executor.clone(),
+    );
+    // The parallel cleaner marked the checkpoint discarded synchronously and
+    // queued the state release.
+    assert_eq!(disposals.load(Ordering::SeqCst), 0);
+    let repeat = Arc::clone(&pending).mark_as_discarded();
+    repeat.discard().expect("a repeat discard is a no-op");
+    assert_eq!(
+        disposals.load(Ordering::SeqCst),
+        0,
+        "the repeat discard must not release the state again"
+    );
+    executor.run_all();
+    assert_eq!(disposals.load(Ordering::SeqCst), 1);
+    repeat.discard().expect("a later discard is a no-op");
+    assert_eq!(disposals.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn operator_state_rejects_invalid_parallelism_and_subtask_index() {
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = OperatorState::new(OPERATOR_ID, 4, 2);
+    }));
+    let payload = outcome.expect_err("parallelism above max parallelism must panic");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .expect("panic message");
+    assert_eq!(
+        message,
+        "Parallelism 4 is not smaller or equal to max parallelism 2."
+    );
+
+    let mut state = OperatorState::new(OPERATOR_ID, 2, 8);
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        state.put_state(2, OperatorSubtaskState::new(vec![1]));
+    }));
+    assert!(outcome.is_err(), "an out-of-range subtask index must panic");
+}
+
+#[test]
+fn finalize_and_abort_are_serialized_by_the_checkpoint_lock() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let disposals = Arc::new(AtomicUsize::new(0));
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    pending.set_checkpoint_target_location(Arc::new(BlockingLocation {
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+        disposals,
+    }));
+    pending.acknowledge_task(attempt_id, None);
+
+    let finalizer = {
+        let pending = Arc::clone(&pending);
+        let cleaner = cleaner.clone();
+        let executor = Arc::clone(&executor);
+        std::thread::spawn(move || pending.finalize_checkpoint(&cleaner, Arc::new(|| {}), executor))
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("finalize enters the metadata stream");
+
+    let (abort_done_tx, abort_done_rx) = mpsc::channel();
+    let aborter = {
+        let pending = Arc::clone(&pending);
+        let cleaner = cleaner.clone();
+        let executor = Arc::clone(&executor);
+        std::thread::spawn(move || {
+            pending.abort(
+                koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+                &cleaner,
+                Arc::new(|| {}),
+                executor,
+            );
+            abort_done_tx.send(()).expect("the test observes the abort");
+        })
+    };
+    // finalize holds the lock while the metadata stream is open, so abort
+    // cannot have completed. recv_timeout is bounded by that lock, not timing.
+    assert!(
+        abort_done_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err()
+    );
+    release_tx.send(()).expect("release the metadata stream");
+    assert!(
+        finalizer
+            .join()
+            .expect("the finalizer does not panic")
+            .is_ok()
+    );
+    abort_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("abort proceeds after finalize");
+    aborter.join().expect("the aborter does not panic");
+}

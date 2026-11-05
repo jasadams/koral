@@ -17,7 +17,7 @@
 
 //! Flink's asynchronous completed-checkpoint cleaner.
 
-use crate::checkpoint::completed::CompletedCheckpoint;
+use crate::checkpoint::completed::{Checkpoint, CompletedCheckpoint};
 use crate::concurrent::CompletableFuture;
 use crate::coordination::panic_message;
 use crate::executor_notifier::Executor;
@@ -73,24 +73,30 @@ impl CheckpointsCleaner {
 
     /// Cleans one checkpoint, optionally running `post_clean_action` after the
     /// discard future completes (or submitting it directly when retained).
-    pub fn clean_checkpoint(
+    pub fn clean_checkpoint<C: Checkpoint + 'static>(
         &self,
-        checkpoint: &Arc<CompletedCheckpoint>,
+        checkpoint: &Arc<C>,
         should_discard: bool,
         post_clean_action: Arc<dyn Fn() + Send + Sync>,
         executor: Arc<dyn Executor>,
     ) {
+        let checkpoint = Self::as_checkpoint(checkpoint);
         assert!(
-            self.try_clean_checkpoint(checkpoint, should_discard, post_clean_action, executor),
+            self.try_clean_checkpoint(&checkpoint, should_discard, post_clean_action, executor),
             "CheckpointsCleaner has already been closed"
         );
+    }
+
+    fn as_checkpoint<C: Checkpoint + 'static>(checkpoint: &Arc<C>) -> Arc<dyn Checkpoint> {
+        let owned: Arc<C> = Arc::clone(checkpoint);
+        owned
     }
 
     /// The per-checkpoint form used by subsumed cleanup: returns `false` for a
     /// closed cleaner instead of panicking, so the checkpoint can be retained.
     fn try_clean_checkpoint(
         &self,
-        checkpoint: &Arc<CompletedCheckpoint>,
+        checkpoint: &Arc<dyn Checkpoint>,
         should_discard: bool,
         post_clean_action: Arc<dyn Fn() + Send + Sync>,
         executor: Arc<dyn Executor>,
@@ -106,7 +112,7 @@ impl CheckpointsCleaner {
             }
             state.number_of_checkpoints_to_clean += 1;
         }
-        let discard = checkpoint.mark_as_discarded();
+        let discard = Arc::clone(checkpoint).mark_as_discarded();
         let cleaner = self.clone();
         let post = Arc::clone(&post_clean_action);
         let future = if self.parallel_mode {
@@ -169,9 +175,10 @@ impl CheckpointsCleaner {
             if checkpoint.checkpoint_id() < up_to
                 && !still_in_use.contains(&checkpoint.checkpoint_id())
             {
+                let dyn_checkpoint = Self::as_checkpoint(&checkpoint);
                 let cleaned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.try_clean_checkpoint(
-                        &checkpoint,
+                        &dyn_checkpoint,
                         checkpoint.should_be_discarded_on_subsume(),
                         Arc::clone(&post_clean_action),
                         Arc::clone(&executor),
