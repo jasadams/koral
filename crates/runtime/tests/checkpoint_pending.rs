@@ -104,6 +104,14 @@ impl CheckpointTask for TestTask {
     fn state(&self) -> koral_runtime::jobgraph::ExecutionState {
         koral_runtime::jobgraph::ExecutionState::Running
     }
+
+    fn trigger_checkpoint(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+    ) -> koral_runtime::concurrent::CompletableFuture<()> {
+        koral_runtime::concurrent::CompletableFuture::completed(())
+    }
 }
 
 struct TestPlan {

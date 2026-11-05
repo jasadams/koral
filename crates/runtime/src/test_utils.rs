@@ -225,6 +225,7 @@ pub fn splits_assignment(
 #[derive(Default)]
 pub struct TestTimer {
     tasks: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+    delays: std::sync::Mutex<Vec<std::time::Duration>>,
 }
 
 impl TestTimer {
@@ -235,20 +236,37 @@ impl TestTimer {
     /// Fires every currently scheduled timer.
     pub fn fire_all(&self) {
         loop {
-            let task = {
-                let mut tasks = self.tasks.lock().unwrap();
-                if tasks.is_empty() {
-                    return;
-                }
-                tasks.remove(0)
-            };
-            task();
+            if !self.fire_next() {
+                return;
+            }
         }
+    }
+
+    /// Fires the oldest scheduled timer, returning false when none is queued.
+    pub fn fire_next(&self) -> bool {
+        let task = {
+            let mut tasks = self.tasks.lock().unwrap();
+            if tasks.is_empty() {
+                return false;
+            }
+            tasks.remove(0)
+        };
+        task();
+        true
+    }
+
+    pub fn pending(&self) -> usize {
+        self.tasks.lock().unwrap().len()
+    }
+
+    pub fn scheduled_delays(&self) -> Vec<std::time::Duration> {
+        self.delays.lock().unwrap().clone()
     }
 }
 
 impl crate::coordination::Timer for TestTimer {
-    fn schedule_once(&self, _delay: std::time::Duration, task: Box<dyn FnOnce() + Send + 'static>) {
+    fn schedule_once(&self, delay: std::time::Duration, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.delays.lock().unwrap().push(delay);
         self.tasks.lock().unwrap().push(task);
     }
 }

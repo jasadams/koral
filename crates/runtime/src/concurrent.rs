@@ -118,7 +118,7 @@ impl<T: Clone + Send + 'static> CompletableFuture<T> {
     }
 
     /// Completes the future with a typed checkpoint failure.
-    pub(crate) fn complete_checkpoint_failure(&self, error: CheckpointException) {
+    pub fn complete_checkpoint_failure(&self, error: CheckpointException) {
         self.finish(Err(FutureError::CheckpointFailure(error)));
     }
 

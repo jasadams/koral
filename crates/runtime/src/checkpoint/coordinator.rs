@@ -15,37 +15,38 @@
 // Modified for Koral from flink-runtime checkpoint/CheckpointCoordinator.java
 // at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! The checkpoint coordinator's construction, pending-checkpoint registry,
-//! abort paths and shutdown.
+//! The checkpoint coordinator: construction, trigger path, periodic scheduler,
+//! pending-checkpoint registry, aborts and shutdown.
 //!
 //! The coordinator lock is Flink's reentrant monitor. Flink synchronizes almost
 //! every coordinator method on it; the port uses
 //! `parking_lot::ReentrantMutex<()>` for the same re-entry behaviour and holds
 //! it across cleaner and executor callbacks exactly where Flink synchronizes.
 //! The pending map and request decider use short-lived inner mutexes; those are
-//! never held across callbacks, and rejected requests are drained under the
-//! decider lock and completed after it is released. Periodic scheduling and the
-//! trigger path arrive with the next slices; until then the decider's
-//! reschedule callback and the post-cleanup trigger request are unreachable
-//! no-ops.
+//! never held across callbacks. Scheduled work goes through the injected
+//! [`Timer`], generation-fenced so a cancelled trigger is a no-op.
 
 use crate::checkpoint::cleaner::CheckpointsCleaner;
-use crate::checkpoint::decider::CheckpointRequestDecider;
+use crate::checkpoint::decider::{CheckpointRequestDecider, CheckpointTriggerRequest};
 use crate::checkpoint::failure_manager::CheckpointFailureManager;
 use crate::checkpoint::id_counter::CheckpointIdCounter;
 use crate::checkpoint::pending::PendingCheckpoint;
+use crate::checkpoint::plan::CheckpointPlanCalculator;
 use crate::checkpoint::value::{
     CheckpointCoordinatorConfiguration, CheckpointException, CheckpointFailureReason,
-    CheckpointProperties,
+    CheckpointProperties, DISABLED_CHECKPOINT_INTERVAL,
 };
-use crate::coordination::JobId;
+use crate::concurrent::{CompletableFuture, FutureError};
+use crate::coordination::{JobId, Timer};
 use crate::executor_notifier::Executor;
+use crate::state::{CheckpointStorage, CheckpointStorageAccess};
 use koral_connector_api::SourceError;
 use koral_connector_api::util::clock::Clock;
 use parking_lot::ReentrantMutex;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 struct CoordinatorInner {
     job: JobId,
@@ -55,12 +56,104 @@ struct CoordinatorInner {
     checkpoints_cleaner: CheckpointsCleaner,
     failure_manager: Arc<CheckpointFailureManager>,
     request_decider: Mutex<CheckpointRequestDecider>,
+    storage_access: Arc<dyn CheckpointStorageAccess>,
+    checkpoint_id_counter: Arc<dyn CheckpointIdCounter>,
+    plan_calculator: Arc<dyn CheckpointPlanCalculator>,
+    timer: Arc<dyn Timer>,
+    clock: Arc<dyn Clock>,
+    scheduler: Arc<TriggerScheduler>,
     /// Flink uses a `LinkedHashMap`; ids are monotonic, so id order equals
     /// insertion order here.
     pending_checkpoints: Arc<Mutex<BTreeMap<i64, Arc<PendingCheckpoint>>>>,
-    lock: ReentrantMutex<()>,
+    lock: Arc<ReentrantMutex<()>>,
     shutdown: AtomicBool,
     periodic_scheduling: AtomicBool,
+    is_triggering: AtomicBool,
+    trigger_delay_millis: AtomicI64,
+    last_checkpoint_completion_relative_time: AtomicI64,
+}
+
+/// Flink's `ScheduledTrigger` bookkeeping.
+struct TriggerScheduler {
+    timer: Arc<dyn Timer>,
+    clock: Arc<dyn Clock>,
+    lock: Arc<ReentrantMutex<()>>,
+    interval: i64,
+    generation: AtomicU64,
+    next_triggering_relative_time: AtomicI64,
+    scheduled: AtomicBool,
+    coordinator: OnceLock<Weak<CoordinatorInner>>,
+}
+
+impl TriggerScheduler {
+    fn new(
+        timer: Arc<dyn Timer>,
+        clock: Arc<dyn Clock>,
+        lock: Arc<ReentrantMutex<()>>,
+        interval: i64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            timer,
+            clock,
+            lock,
+            interval,
+            generation: AtomicU64::new(0),
+            next_triggering_relative_time: AtomicI64::new(i64::MAX),
+            scheduled: AtomicBool::new(false),
+            coordinator: OnceLock::new(),
+        })
+    }
+
+    fn schedule(self: &Arc<Self>, current_relative_time: i64, delay_millis: i64) {
+        let delay = delay_millis.max(0);
+        self.next_triggering_relative_time.store(
+            current_relative_time.saturating_add(delay),
+            Ordering::SeqCst,
+        );
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.scheduled.store(true, Ordering::SeqCst);
+        let scheduler = Arc::clone(self);
+        self.timer.schedule_once(
+            Duration::from_millis(u64::try_from(delay).unwrap_or(u64::MAX)),
+            Box::new(move || scheduler.fire(generation)),
+        );
+    }
+
+    fn cancel(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.scheduled.store(false, Ordering::SeqCst);
+        self.next_triggering_relative_time
+            .store(i64::MAX, Ordering::SeqCst);
+    }
+
+    fn fire(self: &Arc<Self>, generation: u64) {
+        // The generation check and the re-arm are one atomic step under the
+        // coordinator's reentrant lock. Flink holds its monitor across both.
+        {
+            let _guard = self.lock.lock();
+            if generation != self.generation.load(Ordering::SeqCst) {
+                return;
+            }
+            self.scheduled.store(false, Ordering::SeqCst);
+            if self.interval != DISABLED_CHECKPOINT_INTERVAL {
+                let now = self.clock.relative_time_millis();
+                let next = self
+                    .next_triggering_relative_time
+                    .load(Ordering::SeqCst)
+                    .saturating_add(self.interval);
+                if next == i64::MAX {
+                    self.cancel();
+                } else {
+                    self.schedule(now, next.saturating_sub(now));
+                }
+            } else {
+                self.cancel();
+            }
+        }
+        if let Some(inner) = self.coordinator.get().and_then(Weak::upgrade) {
+            inner.trigger_periodic();
+        }
+    }
 }
 
 /// Flink `CheckpointCoordinator`.
@@ -72,31 +165,45 @@ pub struct CheckpointCoordinator {
 }
 
 impl CheckpointCoordinator {
-    /// Builds the coordinator, starts the checkpoint id counter and installs the
-    /// request decider. Checkpoint storage, the completed store, the plan
-    /// calculator, the timer, statistics and master hooks join in the trigger,
-    /// scheduling and later slices.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         job: JobId,
         configuration: CheckpointCoordinatorConfiguration,
+        checkpoint_storage: Arc<dyn CheckpointStorage>,
         checkpoint_id_counter: Arc<dyn CheckpointIdCounter>,
         executor: Arc<dyn Executor>,
         checkpoints_cleaner: CheckpointsCleaner,
         failure_manager: Arc<CheckpointFailureManager>,
+        plan_calculator: Arc<dyn CheckpointPlanCalculator>,
         clock: Arc<dyn Clock>,
+        timer: Arc<dyn Timer>,
     ) -> Result<Self, SourceError> {
         checkpoint_id_counter.start()?;
+        let storage_access = checkpoint_storage.create_checkpoint_storage(job)?;
+        if configuration.checkpoint_interval() != DISABLED_CHECKPOINT_INTERVAL {
+            storage_access.initialize_base_locations_for_checkpoint()?;
+        }
         let checkpoint_properties =
             CheckpointProperties::for_checkpoint(configuration.checkpoint_retention_policy());
         let pending_checkpoints = Arc::new(Mutex::new(BTreeMap::new()));
         let pending_for_decider = Arc::clone(&pending_checkpoints);
         let cleaner_for_decider = checkpoints_cleaner.clone();
+        let lock = Arc::new(ReentrantMutex::new(()));
+        let scheduler = TriggerScheduler::new(
+            Arc::clone(&timer),
+            Arc::clone(&clock),
+            Arc::clone(&lock),
+            configuration.checkpoint_interval(),
+        );
+        let scheduler_for_decider = Arc::clone(&scheduler);
         let request_decider = CheckpointRequestDecider::new(
             usize::try_from(configuration.max_concurrent_checkpoints())
                 .expect("the concurrency is positive"),
-            // The periodic scheduler installs the real reschedule in its slice.
-            Arc::new(|_, _| {}),
-            clock,
+            Arc::new(move |current, delay| {
+                let _guard = scheduler_for_decider.lock.lock();
+                scheduler_for_decider.schedule(current, delay);
+            }),
+            Arc::clone(&clock),
             configuration.min_pause_between_checkpoints(),
             Arc::new(move || {
                 pending_for_decider
@@ -106,21 +213,30 @@ impl CheckpointCoordinator {
             }),
             Arc::new(move || cleaner_for_decider.number_of_checkpoints_to_clean()),
         );
-        Ok(Self {
-            inner: Arc::new(CoordinatorInner {
-                job,
-                configuration,
-                checkpoint_properties,
-                executor,
-                checkpoints_cleaner,
-                failure_manager,
-                request_decider: Mutex::new(request_decider),
-                pending_checkpoints,
-                lock: ReentrantMutex::new(()),
-                shutdown: AtomicBool::new(false),
-                periodic_scheduling: AtomicBool::new(false),
-            }),
-        })
+        let inner = Arc::new(CoordinatorInner {
+            job,
+            configuration,
+            checkpoint_properties,
+            executor,
+            checkpoints_cleaner,
+            failure_manager,
+            request_decider: Mutex::new(request_decider),
+            storage_access,
+            checkpoint_id_counter,
+            plan_calculator,
+            timer,
+            clock,
+            scheduler,
+            pending_checkpoints,
+            lock,
+            shutdown: AtomicBool::new(false),
+            periodic_scheduling: AtomicBool::new(false),
+            is_triggering: AtomicBool::new(false),
+            trigger_delay_millis: AtomicI64::new(0),
+            last_checkpoint_completion_relative_time: AtomicI64::new(0),
+        });
+        let _ = inner.scheduler.coordinator.set(Arc::downgrade(&inner));
+        Ok(Self { inner })
     }
 
     pub fn job_id(&self) -> JobId {
@@ -143,17 +259,25 @@ impl CheckpointCoordinator {
         self.inner.periodic_scheduling.load(Ordering::SeqCst)
     }
 
+    pub fn is_periodic_checkpointing_configured(&self) -> bool {
+        self.inner.configuration.checkpoint_interval() != DISABLED_CHECKPOINT_INTERVAL
+    }
+
+    pub fn is_current_periodic_trigger_available(&self) -> bool {
+        self.inner.scheduler.scheduled.load(Ordering::SeqCst)
+    }
+
     pub fn get_number_of_pending_checkpoints(&self) -> usize {
-        self.lock_pending().len()
+        self.inner.lock_pending().len()
     }
 
     pub fn get_pending_checkpoint(&self, checkpoint_id: i64) -> Option<Arc<PendingCheckpoint>> {
-        self.lock_pending().get(&checkpoint_id).cloned()
+        self.inner.lock_pending().get(&checkpoint_id).cloned()
     }
 
     /// A snapshot of the pending checkpoints, as Flink's test-visible map.
     pub fn get_pending_checkpoints(&self) -> BTreeMap<i64, Arc<PendingCheckpoint>> {
-        self.lock_pending().clone()
+        self.inner.lock_pending().clone()
     }
 
     /// Flink's clean shutdown: stop scheduling, fail queued requests and abort
@@ -166,15 +290,84 @@ impl CheckpointCoordinator {
         self.inner
             .periodic_scheduling
             .store(false, Ordering::SeqCst);
+        self.inner.scheduler.cancel();
         let exception =
             CheckpointException::new(CheckpointFailureReason::CheckpointCoordinatorShutdown);
         self.abort_pending_and_queued_checkpoints(&exception);
     }
 
+    pub fn start_checkpoint_scheduler(&self) {
+        let _guard = self.inner.lock.lock();
+        assert!(!self.is_shutdown(), "Checkpoint coordinator is shut down");
+        assert!(
+            self.is_periodic_checkpointing_configured(),
+            "Can not start checkpoint scheduler, if no periodic checkpointing is configured"
+        );
+        if self.is_periodic_checkpointing_started() {
+            self.stop_checkpoint_scheduler();
+        }
+        self.inner.periodic_scheduling.store(true, Ordering::SeqCst);
+        let now = self.inner.clock.relative_time_millis();
+        let delay = self.inner.trigger_delay_millis.load(Ordering::SeqCst);
+        self.inner.scheduler.schedule(now, delay);
+        // A restart of the scheduler is delayed by the minimum pause, as in Flink.
+        self.inner.trigger_delay_millis.store(
+            self.inner.configuration.min_pause_between_checkpoints(),
+            Ordering::SeqCst,
+        );
+    }
+
+    pub fn stop_checkpoint_scheduler(&self) {
+        let _guard = self.inner.lock.lock();
+        self.inner
+            .periodic_scheduling
+            .store(false, Ordering::SeqCst);
+        self.inner.scheduler.cancel();
+        let exception =
+            CheckpointException::new(CheckpointFailureReason::CheckpointCoordinatorSuspend);
+        self.abort_pending_and_queued_checkpoints(&exception);
+    }
+
+    /// Triggers a checkpoint and returns the request's completion future.
+    pub fn trigger_checkpoint(
+        &self,
+        is_periodic: bool,
+    ) -> CompletableFuture<Arc<crate::checkpoint::completed::CompletedCheckpoint>> {
+        let request = Arc::new(CheckpointTriggerRequest::new(
+            self.inner.checkpoint_properties,
+            is_periodic,
+        ));
+        self.schedule_request(Arc::clone(&request));
+        request.completion_future()
+    }
+
+    fn schedule_request(&self, request: Arc<CheckpointTriggerRequest>) {
+        let _guard = self.inner.lock.lock();
+        let decision = {
+            self.inner
+                .request_decider
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .decide_request_to_execute(
+                    Arc::clone(&request),
+                    self.inner.is_triggering.load(Ordering::SeqCst),
+                    self.inner
+                        .last_checkpoint_completion_relative_time
+                        .load(Ordering::SeqCst),
+                )
+        };
+        // Completions and the reschedule run under the coordinator's reentrant
+        // lock, but with the decider mutex released, as Flink does.
+        if let Some(chosen) = decision.finish() {
+            self.inner.start_triggering_checkpoint(chosen);
+        }
+    }
+
     /// Aborts every pending checkpoint with the given exception.
     pub fn abort_pending_checkpoints(&self, exception: CheckpointException) {
         let _guard = self.inner.lock.lock();
-        self.abort_pending_checkpoints_with(|_| true, &exception);
+        self.inner
+            .abort_pending_checkpoints_with(|_| true, &exception);
     }
 
     /// Test-visible wrapper for the internal queued+pending abort path.
@@ -190,7 +383,8 @@ impl CheckpointCoordinator {
     /// registration point.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn add_pending_checkpoint_for_testing(&self, checkpoint: Arc<PendingCheckpoint>) {
-        self.lock_pending()
+        self.inner
+            .lock_pending()
             .insert(checkpoint.checkpoint_id(), checkpoint);
     }
 
@@ -199,24 +393,21 @@ impl CheckpointCoordinator {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn enqueue_trigger_request_for_testing(
         &self,
-        request: Arc<crate::checkpoint::decider::CheckpointTriggerRequest>,
+        request: Arc<CheckpointTriggerRequest>,
         is_triggering: bool,
         last_completion_ms: i64,
-    ) -> Option<Arc<crate::checkpoint::decider::CheckpointTriggerRequest>> {
+    ) -> Option<Arc<CheckpointTriggerRequest>> {
         let decision = self
             .inner
             .request_decider
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .decide_request_to_execute(request, is_triggering, last_completion_ms);
-        // Complete rejected requests after releasing the decider lock.
         decision.finish()
     }
 
     pub(crate) fn abort_pending_and_queued_checkpoints(&self, exception: &CheckpointException) {
         let _guard = self.inner.lock.lock();
-        // Drain under the decider lock, then fail the requests after releasing
-        // it: a completion callback may call back into the coordinator.
         let queued = self
             .inner
             .request_decider
@@ -226,11 +417,310 @@ impl CheckpointCoordinator {
         for request in queued {
             request.complete_exceptionally(exception.clone());
         }
-        self.abort_pending_checkpoints_with(|_| true, exception);
+        self.inner
+            .abort_pending_checkpoints_with(|_| true, exception);
+    }
+}
+
+impl CoordinatorInner {
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<i64, Arc<PendingCheckpoint>>> {
+        self.pending_checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn abort_pending_checkpoints_with<F>(&self, predicate: F, exception: &CheckpointException)
-    where
+    fn pre_check_global_state(&self, is_periodic: bool) -> Result<(), CheckpointException> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CheckpointException::new(
+                CheckpointFailureReason::CheckpointCoordinatorShutdown,
+            ));
+        }
+        if is_periodic && !self.periodic_scheduling.load(Ordering::SeqCst) {
+            return Err(CheckpointException::new(
+                CheckpointFailureReason::PeriodicSchedulerShutdown,
+            ));
+        }
+        Ok(())
+    }
+
+    fn trigger_periodic(self: &Arc<Self>) {
+        let request = Arc::new(CheckpointTriggerRequest::new(
+            self.checkpoint_properties,
+            true,
+        ));
+        self.schedule_request_for_inner(Arc::clone(&request));
+    }
+
+    fn schedule_request_for_inner(self: &Arc<Self>, request: Arc<CheckpointTriggerRequest>) {
+        let _guard = self.lock.lock();
+        let decision = {
+            self.request_decider
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .decide_request_to_execute(
+                    Arc::clone(&request),
+                    self.is_triggering.load(Ordering::SeqCst),
+                    self.last_checkpoint_completion_relative_time
+                        .load(Ordering::SeqCst),
+                )
+        };
+        if let Some(chosen) = decision.finish() {
+            self.start_triggering_checkpoint(chosen);
+        }
+    }
+
+    fn start_triggering_checkpoint(self: &Arc<Self>, request: Arc<CheckpointTriggerRequest>) {
+        let timestamp = self.clock.absolute_time_millis();
+        {
+            let _guard = self.lock.lock();
+            if let Err(exception) = self.pre_check_global_state(request.is_periodic()) {
+                drop(_guard);
+                self.on_trigger_failure(request, exception);
+                return;
+            }
+            assert!(
+                !self.is_triggering.swap(true, Ordering::SeqCst),
+                "the coordinator is already triggering a checkpoint"
+            );
+        }
+        let plan_future = self.plan_calculator.calculate_checkpoint_plan();
+        let inner = Arc::clone(self);
+        plan_future.when_complete(Box::new(move |result| match result {
+            Ok(plan) => {
+                let inner_for_executor = Arc::clone(&inner);
+                inner.executor.execute(Box::new(move || {
+                    inner_for_executor.create_pending_checkpoint(request, plan, timestamp);
+                }));
+            }
+            Err(FutureError::CheckpointFailure(exception)) => {
+                inner.on_trigger_failure(request, exception);
+            }
+            Err(error) => {
+                inner.on_trigger_failure(
+                    request,
+                    CheckpointException::new_with_message(
+                        error.to_string(),
+                        CheckpointFailureReason::TriggerCheckpointFailure,
+                    ),
+                );
+            }
+        }));
+    }
+
+    fn create_pending_checkpoint(
+        self: &Arc<Self>,
+        request: Arc<CheckpointTriggerRequest>,
+        plan: Arc<dyn crate::checkpoint::plan::CheckpointPlan>,
+        timestamp: i64,
+    ) {
+        let registered: Arc<Mutex<Option<Arc<PendingCheckpoint>>>> = Arc::new(Mutex::new(None));
+        let registered_for_closure = Arc::clone(&registered);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), CheckpointException> {
+                {
+                    let _guard = self.lock.lock();
+                    self.pre_check_global_state(request.is_periodic())?;
+                    let checkpoint_id =
+                        self.checkpoint_id_counter
+                            .get_and_increment()
+                            .map_err(|error| {
+                                CheckpointException::new_with_message(
+                                    error.to_string(),
+                                    CheckpointFailureReason::IoException,
+                                )
+                            })?;
+                    let storage_location = self
+                        .storage_access
+                        .initialize_location_for_checkpoint(checkpoint_id)
+                        .map_err(|error| {
+                            CheckpointException::new_with_message(
+                                error.to_string(),
+                                CheckpointFailureReason::IoException,
+                            )
+                        })?;
+                    let pending = Arc::new(PendingCheckpoint::new(
+                        self.job,
+                        checkpoint_id,
+                        timestamp,
+                        plan,
+                        Vec::new(),
+                        request.properties(),
+                        request.completion_future(),
+                    ));
+                    pending.set_checkpoint_target_location(storage_location.into());
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let cancelled_for_handle = Arc::clone(&cancelled);
+                    let has_canceller = pending.set_canceller_handle(Arc::new(move || {
+                        cancelled_for_handle.store(true, Ordering::SeqCst);
+                    }));
+                    self.lock_pending()
+                        .insert(checkpoint_id, Arc::clone(&pending));
+                    *registered_for_closure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Arc::clone(&pending));
+                    if has_canceller {
+                        let pending_for_timeout = Arc::clone(&pending);
+                        let coordinator = Arc::downgrade(self);
+                        let timeout = self.configuration.checkpoint_timeout().max(0);
+                        self.timer.schedule_once(
+                            Duration::from_millis(u64::try_from(timeout).unwrap_or(u64::MAX)),
+                            Box::new(move || {
+                                if cancelled.load(Ordering::SeqCst)
+                                    || pending_for_timeout.is_disposed()
+                                {
+                                    return;
+                                }
+                                if let Some(coordinator) = coordinator.upgrade() {
+                                    coordinator.abort_one(
+                                        &pending_for_timeout,
+                                        &CheckpointException::new(
+                                            CheckpointFailureReason::CheckpointExpired,
+                                        ),
+                                    );
+                                }
+                            }),
+                        );
+                    }
+                }
+                let pending = registered_for_closure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .expect("the pending checkpoint was registered");
+                for task in pending.checkpoint_plan().tasks_to_trigger() {
+                    if pending.is_disposed() {
+                        break;
+                    }
+                    let trigger = task.trigger_checkpoint(pending.checkpoint_id(), timestamp);
+                    let coordinator = Arc::downgrade(self);
+                    let pending_for_failure = Arc::clone(&pending);
+                    trigger.when_complete(Box::new(move |result| {
+                        if result.is_err()
+                            && let Some(coordinator) = coordinator.upgrade()
+                        {
+                            coordinator.abort_one(
+                                &pending_for_failure,
+                                &CheckpointException::new(
+                                    CheckpointFailureReason::TriggerCheckpointFailure,
+                                ),
+                            );
+                        }
+                    }));
+                }
+                Ok(())
+            },
+        ));
+        match outcome {
+            Ok(Ok(())) => {
+                self.is_triggering.store(false, Ordering::SeqCst);
+                self.execute_queued_request();
+            }
+            Ok(Err(exception)) => {
+                self.on_trigger_failure(request, exception);
+            }
+            Err(payload) => {
+                let had_pending = if let Some(pending) = registered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    self.abort_one(
+                        &pending,
+                        &CheckpointException::new(
+                            CheckpointFailureReason::TriggerCheckpointFailure,
+                        ),
+                    );
+                    true
+                } else {
+                    false
+                };
+                let message = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| {
+                        payload
+                            .downcast_ref::<&str>()
+                            .map(|text| (*text).to_owned())
+                    })
+                    .unwrap_or_else(|| "checkpoint trigger panicked".to_owned());
+                // The abort above already reported the failure with the
+                // checkpoint id; do not count the same failure again under -1.
+                self.on_trigger_failure_with_report(
+                    request,
+                    CheckpointException::new_with_message(
+                        message,
+                        CheckpointFailureReason::TriggerCheckpointFailure,
+                    ),
+                    !had_pending,
+                );
+            }
+        }
+    }
+
+    fn execute_queued_request(self: &Arc<Self>) {
+        let _guard = self.lock.lock();
+        let decision = {
+            let mut decider = self
+                .request_decider
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            decider.decide_queued_request_to_execute(
+                self.is_triggering.load(Ordering::SeqCst),
+                self.last_checkpoint_completion_relative_time
+                    .load(Ordering::SeqCst),
+            )
+        };
+        if let Some(chosen) = decision.finish() {
+            self.start_triggering_checkpoint(chosen);
+        }
+    }
+
+    fn on_trigger_failure(
+        self: &Arc<Self>,
+        request: Arc<CheckpointTriggerRequest>,
+        exception: CheckpointException,
+    ) {
+        self.on_trigger_failure_with_report(request, exception, true);
+    }
+
+    fn on_trigger_failure_with_report(
+        self: &Arc<Self>,
+        request: Arc<CheckpointTriggerRequest>,
+        exception: CheckpointException,
+        report_to_failure_manager: bool,
+    ) {
+        request.complete_exceptionally(exception.clone());
+        let reported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if report_to_failure_manager {
+                self.failure_manager.handle_job_level_checkpoint_exception(
+                    request.properties(),
+                    exception,
+                    -1,
+                );
+            }
+        }));
+        self.is_triggering.store(false, Ordering::SeqCst);
+        self.execute_queued_request();
+        if let Err(payload) = reported {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn abort_one(
+        self: &Arc<Self>,
+        pending: &Arc<PendingCheckpoint>,
+        exception: &CheckpointException,
+    ) {
+        let _guard = self.lock.lock();
+        self.abort_pending_checkpoint(pending, exception);
+    }
+
+    fn abort_pending_checkpoints_with<F>(
+        self: &Arc<Self>,
+        predicate: F,
+        exception: &CheckpointException,
+    ) where
         F: Fn(&Arc<PendingCheckpoint>) -> bool,
     {
         let to_abort: Vec<_> = self
@@ -245,7 +735,7 @@ impl CheckpointCoordinator {
     }
 
     fn abort_pending_checkpoint(
-        &self,
+        self: &Arc<Self>,
         checkpoint: &Arc<PendingCheckpoint>,
         exception: &CheckpointException,
     ) {
@@ -253,34 +743,31 @@ impl CheckpointCoordinator {
             return;
         }
         let properties = checkpoint.properties();
-        // Flink removes the entry in a `finally`; a panicking abort or failure
-        // callback must not leave a disposed checkpoint counted as pending.
+        let coordinator = Arc::downgrade(self);
+        let post_cleanup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(coordinator) = coordinator.upgrade() {
+                let cleanup = Arc::clone(&coordinator);
+                coordinator.executor.execute(Box::new(move || {
+                    cleanup.execute_queued_request();
+                }));
+            }
+        });
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             checkpoint.abort_with_exception(
                 exception,
-                &self.inner.checkpoints_cleaner,
-                // The trigger path installs the real post-cleanup reschedule.
-                Arc::new(|| {}),
-                Arc::clone(&self.inner.executor),
+                &self.checkpoints_cleaner,
+                post_cleanup,
+                Arc::clone(&self.executor),
             );
-            self.inner
-                .failure_manager
-                .handle_job_level_checkpoint_exception(
-                    properties,
-                    exception.clone(),
-                    checkpoint.checkpoint_id(),
-                );
+            self.failure_manager.handle_job_level_checkpoint_exception(
+                properties,
+                exception.clone(),
+                checkpoint.checkpoint_id(),
+            );
         }));
         self.lock_pending().remove(&checkpoint.checkpoint_id());
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }
-    }
-
-    fn lock_pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<i64, Arc<PendingCheckpoint>>> {
-        self.inner
-            .pending_checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

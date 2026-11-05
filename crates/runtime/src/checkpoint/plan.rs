@@ -61,6 +61,10 @@ pub trait CheckpointTask: Send + Sync {
 
     /// The state of this execution attempt.
     fn state(&self) -> ExecutionState;
+
+    /// Flink's `Execution.triggerCheckpoint`: asks the task to take its
+    /// snapshot. The future completes when the request is accepted.
+    fn trigger_checkpoint(&self, checkpoint_id: i64, timestamp: i64) -> CompletableFuture<()>;
 }
 
 /// Flink `CheckpointPlan`.

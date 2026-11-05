@@ -100,6 +100,14 @@ impl CheckpointTask for TestTask {
     fn state(&self) -> ExecutionState {
         self.state
     }
+
+    fn trigger_checkpoint(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+    ) -> koral_runtime::concurrent::CompletableFuture<()> {
+        koral_runtime::concurrent::CompletableFuture::completed(())
+    }
 }
 
 struct PanickingTask;
@@ -132,6 +140,14 @@ impl CheckpointTask for PanickingTask {
 
     fn state(&self) -> ExecutionState {
         panic!("state panic")
+    }
+
+    fn trigger_checkpoint(
+        &self,
+        _checkpoint_id: i64,
+        _timestamp: i64,
+    ) -> koral_runtime::concurrent::CompletableFuture<()> {
+        koral_runtime::concurrent::CompletableFuture::completed(())
     }
 }
 

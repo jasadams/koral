@@ -141,9 +141,9 @@ pub struct RequestDecision {
 }
 
 impl RequestDecision {
-    /// The request that may run now, if any.
-    pub fn to_execute(&self) -> Option<Arc<CheckpointTriggerRequest>> {
-        self.to_execute.clone()
+    /// Whether a request may run now. Callers must still call [`Self::finish`].
+    pub fn has_request_to_execute(&self) -> bool {
+        self.to_execute.is_some()
     }
 
     /// The requests whose futures the caller must complete.
@@ -167,11 +167,15 @@ impl RequestDecision {
 
 impl Drop for RequestDecision {
     fn drop(&mut self) {
-        if !self.failures.is_empty() && !std::thread::panicking() {
+        if !std::thread::panicking() {
             debug_assert!(
-                false,
+                self.failures.is_empty(),
                 "RequestDecision dropped with {} uncompleted request failures",
                 self.failures.len()
+            );
+            debug_assert!(
+                self.reschedule.is_none(),
+                "RequestDecision dropped with an unrun reschedule"
             );
         }
     }
@@ -468,7 +472,7 @@ mod tests {
         let first = decider.decide_request_to_execute(Arc::clone(&queued), true, 0);
         assert!(first.failures().is_empty());
         let decision = decider.decide_request_to_execute(Arc::clone(&rejected), true, 0);
-        assert!(decision.to_execute().is_none());
+        assert!(!decision.has_request_to_execute());
         assert_eq!(decision.failures().len(), 1);
         assert!(Arc::ptr_eq(&decision.failures()[0].0, &rejected));
         assert!(!rejected.completion_future().is_done());
@@ -497,7 +501,7 @@ mod tests {
         let mut decider = decider(10, 10);
         let dropped = request(true, 0);
         let decision = decider.decide_request_to_execute(Arc::clone(&dropped), false, 0);
-        assert!(decision.to_execute().is_none());
+        assert!(!decision.has_request_to_execute());
         assert_eq!(decision.failures().len(), 1);
         assert_eq!(
             decision.failures()[0].1.checkpoint_failure_reason(),
