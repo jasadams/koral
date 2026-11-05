@@ -67,7 +67,7 @@ struct CoordinatorInner {
     pending_checkpoints: Arc<Mutex<BTreeMap<i64, Arc<PendingCheckpoint>>>>,
     lock: Arc<ReentrantMutex<()>>,
     shutdown: AtomicBool,
-    periodic_scheduling: AtomicBool,
+    periodic_scheduling: Arc<AtomicBool>,
     is_triggering: AtomicBool,
     trigger_delay_millis: AtomicI64,
     last_checkpoint_completion_relative_time: AtomicI64,
@@ -78,6 +78,7 @@ struct TriggerScheduler {
     timer: Arc<dyn Timer>,
     clock: Arc<dyn Clock>,
     lock: Arc<ReentrantMutex<()>>,
+    periodic_scheduling: Arc<AtomicBool>,
     interval: i64,
     generation: AtomicU64,
     next_triggering_relative_time: AtomicI64,
@@ -90,12 +91,14 @@ impl TriggerScheduler {
         timer: Arc<dyn Timer>,
         clock: Arc<dyn Clock>,
         lock: Arc<ReentrantMutex<()>>,
+        periodic_scheduling: Arc<AtomicBool>,
         interval: i64,
     ) -> Arc<Self> {
         Arc::new(Self {
             timer,
             clock,
             lock,
+            periodic_scheduling,
             interval,
             generation: AtomicU64::new(0),
             next_triggering_relative_time: AtomicI64::new(i64::MAX),
@@ -189,10 +192,12 @@ impl CheckpointCoordinator {
         let pending_for_decider = Arc::clone(&pending_checkpoints);
         let cleaner_for_decider = checkpoints_cleaner.clone();
         let lock = Arc::new(ReentrantMutex::new(()));
+        let periodic_scheduling = Arc::new(AtomicBool::new(false));
         let scheduler = TriggerScheduler::new(
             Arc::clone(&timer),
             Arc::clone(&clock),
             Arc::clone(&lock),
+            Arc::clone(&periodic_scheduling),
             configuration.checkpoint_interval(),
         );
         let scheduler_for_decider = Arc::clone(&scheduler);
@@ -201,7 +206,14 @@ impl CheckpointCoordinator {
                 .expect("the concurrency is positive"),
             Arc::new(move |current, delay| {
                 let _guard = scheduler_for_decider.lock.lock();
-                scheduler_for_decider.schedule(current, delay);
+                // A stop/shutdown can complete after a fire releases the lock but
+                // before the periodic request is decided; do not re-arm then.
+                if scheduler_for_decider
+                    .periodic_scheduling
+                    .load(Ordering::SeqCst)
+                {
+                    scheduler_for_decider.schedule(current, delay);
+                }
             }),
             Arc::clone(&clock),
             configuration.min_pause_between_checkpoints(),
@@ -230,7 +242,7 @@ impl CheckpointCoordinator {
             pending_checkpoints,
             lock,
             shutdown: AtomicBool::new(false),
-            periodic_scheduling: AtomicBool::new(false),
+            periodic_scheduling,
             is_triggering: AtomicBool::new(false),
             trigger_delay_millis: AtomicI64::new(0),
             last_checkpoint_completion_relative_time: AtomicI64::new(0),
@@ -625,12 +637,27 @@ impl CoordinatorInner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
                 {
-                    self.abort_one(
-                        &pending,
-                        &CheckpointException::new(
-                            CheckpointFailureReason::TriggerCheckpointFailure,
-                        ),
-                    );
+                    let abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.abort_one(
+                            &pending,
+                            &CheckpointException::new(
+                                CheckpointFailureReason::TriggerCheckpointFailure,
+                            ),
+                        );
+                    }));
+                    self.lock_pending().remove(&pending.checkpoint_id());
+                    if let Err(payload) = abort {
+                        // Reset the flag and pump before resuming the abort panic.
+                        self.on_trigger_failure_with_report(
+                            request,
+                            CheckpointException::new_with_message(
+                                "abort panicked during trigger failure",
+                                CheckpointFailureReason::TriggerCheckpointFailure,
+                            ),
+                            false,
+                        );
+                        std::panic::resume_unwind(payload);
+                    }
                     true
                 } else {
                     false

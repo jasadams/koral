@@ -1389,7 +1389,7 @@ fn a_fire_racing_stop_cannot_rearm_the_scheduler() {
     // The op lock is held across the re-arm, so stop cannot complete yet.
     assert!(
         stop_done_rx
-            .recv_timeout(Duration::from_millis(100))
+            .recv_timeout(Duration::from_millis(20))
             .is_err()
     );
     timer.release();
@@ -1512,7 +1512,7 @@ impl CheckpointIdCounter for FailingCounter {
 }
 
 #[test]
-fn a_counter_failure_maps_to_trigger_checkpoint_failure() {
+fn a_counter_failure_maps_to_the_io_exception_reason() {
     let configuration = CheckpointCoordinatorConfiguration::builder()
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
@@ -1872,7 +1872,7 @@ fn a_minimum_pause_reschedule_racing_stop_cannot_rearm() {
     // finish() holds the op lock, so stop cannot complete during the re-arm.
     assert!(
         stop_done_rx
-            .recv_timeout(Duration::from_millis(100))
+            .recv_timeout(Duration::from_millis(20))
             .is_err()
     );
     timer.release();
@@ -1949,4 +1949,22 @@ fn a_panicking_failure_callback_still_resets_the_triggering_flag() {
     }));
     assert!(outcome.is_err());
     assert!(retry.get().is_err());
+}
+
+#[test]
+fn a_minimum_pause_reschedule_does_not_arm_when_the_scheduler_is_stopped() {
+    let (coordinator, _, _, timer, _) = coordinator_with_failure(
+        Arc::new(StandaloneCheckpointIdCounter::new()),
+        recording_callback() as Arc<dyn FailJobCallback>,
+        10,
+        10,
+    );
+    let future = coordinator.trigger_checkpoint(true);
+    assert!(future.get().is_err());
+    assert_eq!(
+        timer.scheduled_delays(),
+        Vec::<Duration>::new(),
+        "a stopped scheduler must not re-arm from the decider callback"
+    );
+    assert!(!coordinator.is_current_periodic_trigger_available());
 }
