@@ -90,8 +90,8 @@ pub trait ProcessingTimeService {
         period: i64,
     ) -> Box<dyn TimerHandle>;
 
-    /// Prevents pending timers from firing and returns a never-firing mock
-    /// handle for later registrations, as upstream's timer service does.
+    /// Prevents pending timers from firing. Later registrations return a
+    /// never-firing mock handle, as upstream's timer service does.
     ///
     /// Timers already running are allowed to finish; the returned future is
     /// completed when quiescing is done.

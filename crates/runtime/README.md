@@ -11,10 +11,12 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `executor_notifier::ExecutorNotifier` | `runtime.source.coordinator.ExecutorNotifier` | Hands callbacks from a worker to the mailbox executor |
 | `source::output::SourceOutputWithWatermarks` | `streaming.api.operators.source.SourceOutputWithWatermarks` | Assigns timestamps, emits the record before the generated watermark, and emits periodic watermarks on demand |
 | `source::output::{DataOutput, WatermarkToDataOutput}` | `streaming.runtime.io.PushingAsyncDataInput.DataOutput`, `streaming.api.operators.source.WatermarkToDataOutput` | The record/watermark/status sink and the monotonic watermark-to-output adapter |
-| `source::timestamps::TimestampsAndWatermarks` | `streaming.api.operators.source.TimestampsAndWatermarks` | Event-time logic contract; the progressive and no-op implementations land with `SourceOperator` |
+| `source::timestamps::TimestampsAndWatermarks` | `streaming.api.operators.source.TimestampsAndWatermarks` | Event-time logic contract; the progressive and no-op implementations are below |
+| `source::timestamps::{ProgressiveTimestampsAndWatermarks, NoOpTimestampsAndWatermarks}` | `streaming.api.operators.source.{ProgressiveTimestampsAndWatermarks,NoOpTimestampsAndWatermarks}` | Per-split generators, multiplexed watermarks, idleness and periodic emission; timestamp-only no-op mode |
+| `source::operator::SourceOperator` | `streaming.api.operators.SourceOperator` | Drives one reader: restored splits, registration, operator-event dispatch, snapshots, checkpoint notifications, stop/drain and cached availability |
 | `streamrecord::StreamRecord` | `streaming.runtime.streamrecord.StreamRecord` | One value with an optional event-time timestamp |
 | `watermarkstatus::WatermarkStatus` | `streaming.runtime.watermarkstatus.WatermarkStatus` | Idle/active status emitted by a source |
-| `processing_time::ProcessingTimeService` | `streaming.runtime.tasks.ProcessingTimeService` | Injected processing-time clock, one-shot timers and periodic callbacks |
+| `processing_time::ProcessingTimeService` | `streaming.runtime.tasks.ProcessingTimeService` | Processing-time service contract: clock, one-shot and periodic timers |
 | `coordination` | `operators.coordination.{OperatorCoordinator,ComponentClosingUtils}` | Coordinator/provider/gateway contracts and injected-executor closing |
 | `jobgraph::OperatorId` | `jobgraph.OperatorID` | A `u128` newtype |
 | `source::event` | `source.event.*` | Add-splits, no-more-splits, reader-registration, request-split and wrapped connector events |
@@ -155,6 +157,18 @@ message names only the target subtask.
   service are ported; `ProcessingTimeCallback` and `TimerHandle` carry no `Send`
   bound, so a future driver must run on the caller's task loop rather than on an
   injected executor thread.
+- `SourceOperator` metrics, watermark alignment and reported watermarks,
+  back-pressure input-activity clocks, latency markers, backlog attributes and
+  concurrent execution attempts.
+- `SourceOperator`'s operator-state-backend wiring, pause-until-checkpoint,
+  final-savepoint and task-side checkpoint plumbing. Restored splits are supplied
+  directly through `initialize_state`, and `snapshot_state` returns the reader's
+  splits to the caller.
+- Driving `SourceOperator::close`; the operator returns the reader's async close
+  future for the task integration, because this crate has no injected executor
+  and must not block.
+- `StopMode` beyond a drained/no-drain source stop; savepoint semantics belong to
+  the task-side checkpoint integration.
 - `DataOutput`'s latency-marker, record-attribute and datastream-watermark
   methods; those carriers belong to deferred features.
 - `StreamRecord`'s `replace`, `copyTo` and `setValue` in-place reuse helpers.

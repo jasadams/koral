@@ -357,7 +357,7 @@ impl Clock for TestClock {
     }
 
     fn relative_time_nanos(&self) -> i64 {
-        self.get().saturating_mul(1_000_000)
+        self.get().wrapping_mul(1_000_000)
     }
 }
 
@@ -491,13 +491,22 @@ impl TestProcessingTimeService {
 
             match timer.period {
                 Some(period) if timer.state.get() == TestTimerState::Created => {
-                    self.inner.queue.borrow_mut().push(QueuedTimer {
-                        timestamp: timer.timestamp.saturating_add(period),
-                        sequence: self.next_sequence(),
-                        callback: timer.callback,
-                        period: Some(period),
-                        state: timer.state,
-                    });
+                    let next_timestamp = timer.timestamp.wrapping_add(period);
+                    if next_timestamp > timer.timestamp {
+                        self.inner.queue.borrow_mut().push(QueuedTimer {
+                            timestamp: next_timestamp,
+                            sequence: self.next_sequence(),
+                            callback: timer.callback,
+                            period: Some(period),
+                            state: timer.state,
+                        });
+                    } else {
+                        // Upstream's Java long addition wraps; a wrapped deadline
+                        // that is not later than the current one would spin the
+                        // test loop. Stop that timer instead of re-firing it
+                        // forever.
+                        timer.state.set(TestTimerState::Done);
+                    }
                 }
                 _ => {
                     // A callback may have cancelled its own timer. Preserve that
@@ -550,13 +559,13 @@ impl ProcessingTimeService for TestProcessingTimeService {
         if self.inner.terminated.get() {
             panic!("terminated");
         }
-        assert!(period > 0, "The period must be greater than 0.");
         if self.inner.quiesced.get() {
             return Self::mock_handle();
         }
+        assert!(period > 0, "The period must be greater than 0.");
         self.enqueue(
             self.get_current_processing_time()
-                .saturating_add(initial_delay),
+                .wrapping_add(initial_delay),
             callback,
             Some(period),
         )

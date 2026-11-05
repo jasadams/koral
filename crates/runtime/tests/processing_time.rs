@@ -20,10 +20,12 @@
 //! Behaviour of the injected processing-time service, exercised through the
 //! deterministic test implementation.
 
-use koral_runtime::processing_time::{ProcessingTimeCallback, ProcessingTimeService};
+use koral_connector_api::util::clock::Clock;
+use koral_runtime::processing_time::{ProcessingTimeCallback, ProcessingTimeService, TimerHandle};
 use koral_runtime::test_utils::TestProcessingTimeService;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 struct RecordCallback {
     timestamps: Rc<RefCell<Vec<i64>>>,
@@ -153,4 +155,151 @@ fn timers_fire_in_deadline_order() {
     service.set_current_time(30);
 
     assert_eq!(*timestamps.borrow(), [10, 20, 30]);
+}
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn absolute_time_millis(&self) -> i64 {
+        123
+    }
+
+    fn relative_time_millis(&self) -> i64 {
+        456
+    }
+
+    fn relative_time_nanos(&self) -> i64 {
+        789
+    }
+}
+
+struct DefaultMethodService;
+
+impl ProcessingTimeService for DefaultMethodService {
+    fn get_clock(&self) -> Arc<dyn Clock> {
+        Arc::new(FixedClock)
+    }
+
+    fn register_timer(
+        &self,
+        _timestamp: i64,
+        _target: Box<dyn ProcessingTimeCallback>,
+    ) -> Box<dyn TimerHandle> {
+        panic!("not used")
+    }
+
+    fn schedule_at_fixed_rate(
+        &self,
+        _callback: Box<dyn ProcessingTimeCallback>,
+        _initial_delay: i64,
+        _period: i64,
+    ) -> Box<dyn TimerHandle> {
+        panic!("not used")
+    }
+
+    fn schedule_with_fixed_delay(
+        &self,
+        _callback: Box<dyn ProcessingTimeCallback>,
+        _initial_delay: i64,
+        _period: i64,
+    ) -> Box<dyn TimerHandle> {
+        panic!("not used")
+    }
+
+    fn quiesce(&self) -> koral_runtime::concurrent::CompletableFuture<()> {
+        panic!("not used")
+    }
+}
+
+struct CancelSelf {
+    handle: Rc<RefCell<Option<Box<dyn TimerHandle>>>>,
+    fired: Rc<Cell<bool>>,
+}
+
+impl ProcessingTimeCallback for CancelSelf {
+    fn on_processing_time(&mut self, _timestamp: i64) {
+        self.fired.set(true);
+        if let Some(handle) = self.handle.borrow().as_ref() {
+            handle.cancel();
+        }
+    }
+}
+
+#[test]
+fn the_default_processing_time_uses_the_clock() {
+    assert_eq!(DefaultMethodService.get_current_processing_time(), 123);
+}
+
+#[test]
+fn a_callback_can_cancel_its_own_timer() {
+    let service = TestProcessingTimeService::with_current_time(0);
+    let handle_slot = Rc::new(RefCell::new(None));
+    let fired = Rc::new(Cell::new(false));
+    let handle = service.register_timer(
+        10,
+        Box::new(CancelSelf {
+            handle: handle_slot.clone(),
+            fired: fired.clone(),
+        }),
+    );
+    *handle_slot.borrow_mut() = Some(handle);
+
+    service.set_current_time(10);
+
+    assert!(fired.get());
+    let slot = handle_slot.borrow();
+    let handle = slot.as_ref().expect("the handle is stored");
+    assert!(handle.is_cancelled());
+    assert!(!handle.cancel());
+}
+
+#[test]
+fn a_periodic_timer_at_max_stops_instead_of_spinning() {
+    let service = TestProcessingTimeService::with_current_time(0);
+    let timestamps = Rc::new(RefCell::new(Vec::new()));
+    service.schedule_at_fixed_rate(callback(&timestamps), i64::MAX, 1);
+
+    service.set_current_time(i64::MAX);
+
+    assert_eq!(*timestamps.borrow(), [i64::MAX]);
+    assert_eq!(service.get_num_active_timers(), 0);
+}
+
+#[test]
+fn the_default_clock_wraps_relative_nanos_as_upstream_does() {
+    let service = TestProcessingTimeService::new();
+    assert_eq!(service.get_clock().relative_time_nanos(), 0);
+}
+
+#[test]
+fn post_quiesce_fixed_rate_returns_a_mock_for_any_period() {
+    let service = TestProcessingTimeService::with_current_time(0);
+    service.quiesce();
+    let timestamps = Rc::new(RefCell::new(Vec::new()));
+    let mock = service.schedule_at_fixed_rate(callback(&timestamps), 10, 0);
+
+    assert!(!mock.is_cancelled());
+    assert!(mock.cancel());
+    service.set_current_time(100);
+    assert!(timestamps.borrow().is_empty());
+}
+
+#[test]
+#[should_panic(expected = "terminated")]
+fn fixed_rate_after_shutdown_panics() {
+    let service = TestProcessingTimeService::with_current_time(0);
+    service.shutdown_service();
+    service.schedule_with_fixed_delay(callback(&Rc::new(RefCell::new(Vec::new()))), 1, 1);
+}
+
+#[test]
+fn the_initial_fixed_rate_deadline_wraps_like_upstream() {
+    let service = TestProcessingTimeService::with_current_time(10);
+    let timestamps = Rc::new(RefCell::new(Vec::new()));
+    let deadline = 10i64.wrapping_add(i64::MAX);
+    service.schedule_at_fixed_rate(callback(&timestamps), i64::MAX, 5);
+
+    service.set_current_time(deadline);
+
+    assert_eq!(*timestamps.borrow(), [deadline]);
 }
