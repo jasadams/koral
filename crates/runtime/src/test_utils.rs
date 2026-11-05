@@ -77,3 +77,128 @@ impl WatermarkOutput for RecordingWatermarkOutput {
         self.active.set(self.active.get() + 1);
     }
 }
+
+/// A test split modelled on Flink's `MockSourceSplit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestSplit {
+    pub id: String,
+}
+
+impl TestSplit {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into() }
+    }
+}
+
+impl koral_connector_api::SourceSplit for TestSplit {
+    fn split_id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Flink's `MockSourceSplitSerializer`: the id is the payload.
+#[derive(Default)]
+pub struct TestSplitSerializer;
+
+impl koral_connector_api::SimpleVersionedSerializer<TestSplit> for TestSplitSerializer {
+    fn version(&self) -> i32 {
+        1
+    }
+
+    fn serialize(&self, value: &TestSplit) -> io::Result<Vec<u8>> {
+        Ok(value.id.as_bytes().to_vec())
+    }
+
+    fn deserialize(&self, _version: i32, bytes: &[u8]) -> io::Result<TestSplit> {
+        Ok(TestSplit::new(String::from_utf8(bytes.to_vec()).map_err(
+            |_| io::Error::other("the test split id is UTF-8"),
+        )?))
+    }
+}
+
+/// Flink's `CoordinatorTestUtils.getSplitsAssignment`: subtask `i` gets `i + 1`
+/// splits, numbered consecutively from `starting_split_id`.
+pub fn splits_assignment(
+    num_subtasks: usize,
+    starting_split_id: usize,
+) -> koral_connector_api::SplitsAssignment<TestSplit> {
+    let mut assignment = std::collections::BTreeMap::new();
+    let mut split_id = starting_split_id;
+    for subtask in 0..num_subtasks {
+        let mut splits = Vec::new();
+        for _ in 0..=subtask {
+            splits.push(TestSplit::new(split_id.to_string()));
+            split_id += 1;
+        }
+        assignment.insert(subtask, splits);
+    }
+    koral_connector_api::SplitsAssignment::new(assignment)
+}
+
+/// A manually fired timer, so tests decide when the deadline expires.
+#[derive(Default)]
+pub struct TestTimer {
+    tasks: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+}
+
+impl TestTimer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fires every currently scheduled timer.
+    pub fn fire_all(&self) {
+        loop {
+            let task = {
+                let mut tasks = self.tasks.lock().unwrap();
+                if tasks.is_empty() {
+                    return;
+                }
+                tasks.remove(0)
+            };
+            task();
+        }
+    }
+}
+
+impl crate::coordination::Timer for TestTimer {
+    fn schedule_once(&self, _delay: std::time::Duration, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.tasks.lock().unwrap().push(task);
+    }
+}
+
+/// A manually drained executor, so tests decide when submitted work runs.
+#[derive(Default)]
+pub struct TestExecutor {
+    tasks: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+}
+
+impl TestExecutor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs every currently queued task.
+    pub fn run_all(&self) {
+        loop {
+            let task = {
+                let mut tasks = self.tasks.lock().unwrap();
+                if tasks.is_empty() {
+                    return;
+                }
+                tasks.remove(0)
+            };
+            task();
+        }
+    }
+
+    pub fn pending(&self) -> usize {
+        self.tasks.lock().unwrap().len()
+    }
+}
+
+impl crate::executor_notifier::Executor for TestExecutor {
+    fn execute(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.tasks.lock().unwrap().push(task);
+    }
+}

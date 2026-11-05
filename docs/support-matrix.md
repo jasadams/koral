@@ -25,6 +25,9 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | ET2 | Absolute and relative clock readings on one process timeline | `crates/connector-api/tests/clock.rs` |
 | ET3 | Source output: record before generated watermark, no-timestamp value, watermark/idleness delegation, periodic emit | `crates/runtime/tests/source_output.rs` |
 | SA1 | Versioned serialization layout: version+length header, empty datum, lists, underflow rejection | `crates/connector-api/tests/serialization.rs` |
+| CO1 | Split-assignment history: incremental records, checkpoint snapshot/restore, completion pruning and failed-subtask return | `crates/runtime/tests/tracker.rs` |
+| CO2 | Hand-rolled future and injected-executor closing: callbacks, cross-thread wake, panic isolation, timeout, exceptional completion | `crates/runtime/tests/coordination.rs` |
+| CO3 | Standard source events: serializer version, raw split bytes, hostname, marker | `crates/runtime/tests/source_events.rs` |
 | SA2 | `SourceReader` contract over the reader base: start, object-safe poll, snapshot, add/no-more-splits, events and checkpoint ids, plus a registered availability waiter completing without a lost signal | `crates/connector-base/tests/reader.rs` |
 | SK1 | Sink contract (`Sink`, `SinkWriter`, `Committer`, `CommitRequest`) with an in-memory transactional model: commit publishes exactly the written rows, replay does not duplicate, writer state round-trips, retry, exhausted retries, known and unknown failure | `crates/connector-conformance/tests/contracts.rs` |
 | SK2 | Sink writer and committer operators: flush and prepare at barriers, watermark, end of input, checkpoint-ordered commit with retries, all-subtasks-arrived rule, restore | `crates/runtime/tests/sink_operators.rs` |

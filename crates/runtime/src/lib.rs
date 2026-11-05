@@ -1,11 +1,15 @@
-//! Serialized connector operator drivers, the reader-side source output and
-//! source-coordinator executor notifications; not an executor or checkpoint
-//! coordinator.
+//! Serialized connector operator drivers, the reader-side source output, source
+//! events and assignment tracking, coordinator contracts, the hand-rolled future
+//! and source-coordinator executor notifications; not an executor, scheduler or
+//! checkpoint coordinator.
 #![forbid(unsafe_code)]
 
 pub mod committable;
 pub mod committer;
+pub mod concurrent;
+pub mod coordination;
 pub mod executor_notifier;
+pub mod jobgraph;
 pub mod sink_writer;
 pub mod source;
 

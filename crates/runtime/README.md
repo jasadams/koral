@@ -10,9 +10,16 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `committer::CommitterOperator` | `sink.CommitterOperator` | Commits checkpoints as they complete, with retries; commits restored checkpoints before taking input |
 | `executor_notifier::ExecutorNotifier` | `runtime.source.coordinator.ExecutorNotifier` | Hands callbacks from a worker to the mailbox executor |
 | `source::output::SourceOutputWithWatermarks` | `streaming.api.operators.source.SourceOutputWithWatermarks` | Assigns timestamps, emits the record before the generated watermark, and emits periodic watermarks on demand |
+| `coordination` | `operators.coordination.{OperatorCoordinator,ComponentClosingUtils}` | Coordinator/provider/gateway contracts and injected-executor closing |
+| `jobgraph::OperatorId` | `jobgraph.OperatorID` | A `u128` newtype |
+| `source::event` | `source.event.*` | Add-splits, no-more-splits, reader-registration, request-split and wrapped connector events |
+| `source::tracker` | `source.coordinator.{SplitAssignmentTracker,SourceCoordinatorSerdeUtils}` | Assignment history and its wire format |
+| `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures` |
 
-None of these is an executor, scheduler, checkpoint coordinator or store. Each
-runs on the caller's task and is driven by the caller.
+None of these is an executor, scheduler, checkpoint coordinator or store. The
+sink drivers and source output run on the caller's task; coordinator callbacks run
+on the completing or registering thread, and the closing helper runs its sequence
+on the injected executor.
 
 ## Sink lifecycle
 
@@ -45,6 +52,31 @@ runs on the caller's task and is driven by the caller.
   fails the attempt.
 - A summary is accepted once per checkpoint and subtask. A committable must
   follow its summary and cannot exceed the announced count.
+
+## Coordinator contracts
+
+`coordination` has no store or checkpoint coordinator context: Flink's
+`CoordinatorStore`, `getCheckpointCoordinator`, metrics and classloader access are
+deferred with those features. `ComponentClosingUtils` starts no thread; the
+closing sequence runs on the injected `Executor`, the injected `Timer` completes
+the future exceptionally at `close_timeout`, and callers observe the result with
+`when_complete` rather than blocking the coordinator thread. The executor and
+timer must make progress independently of the coordinator thread.
+
+`source::event` ports the five standard events. The events keep raw split bytes;
+`AddSplitEvent` also keeps its serializer version, while
+`ReaderRegistrationEvent` reads with the serializer's current version, as
+upstream does.
+Watermark-alignment, reported watermark and backlog events belong to deferred
+features and are absent.
+
+Further non-ports: `Context.getJobInfo` (job identity is the caller's), typed
+`Acknowledge` (an event send completes with `()`), typed `Throwable` reasons
+(strings cross the boundary), upstream's deserializing `AddSplitEvent.splits` and
+`ReaderRegistrationEvent.splits` (the events keep raw split bytes; the operator
+owns the serializer), and
+`tryShutdownExecutorElegantly`/`shutdownExecutorForcefully` (there are no
+executors to shut down here).
 
 ## Deliberately not ported
 

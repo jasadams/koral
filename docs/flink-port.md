@@ -61,6 +61,10 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | Source checkpoint ids are `u64` | Rust has no in-band `-1`; the batch-snapshot sentinel that needs `Option` arrives with that feature |
 | `Source: Send + Sync`, `SplitEnumerator: Send`, `SplitEnumeratorContext: Send + Sync`, serializers as `Rc<dyn _>` | The coordinator, its executors and the operator share these values across threads; Java serializes the source per subtask instead |
 | `SourceReader::handle_source_events` returns `io::Result`; `notify_checkpoint_aborted` returns `()` | Upstream `handleSourceEvents` cannot fail and `notifyCheckpointAborted` throws; the Rust reader hook already returns `io::Result`, and the sink-side abort notification also has no failure channel |
+| `ComponentClosingUtils` runs the close on an injected executor and arms `close_timeout` on an injected timer | This crate creates no threads and Rust cannot interrupt one safely; the future still completes exceptionally at the deadline, and a late completion is ignored |
+| `SplitAssignmentTracker` keeps per-subtask split `Vec`s instead of `LinkedHashSet` | Order is preserved and duplicates are collapsed by `PartialEq`, as upstream's set does; only the concrete container differs |
+| `ExecutionAttemptId` is `(subtask, attempt)`, `JobId` is `u128`, `reset_to_checkpoint`/`subtask_reset` take `Option<u64>` | Flink uses opaque random ids and a `-1` sentinel; Koral's ids are explicit and the sentinel is expressed in the type |
+| `SourceCoordinatorSerdeUtils` ports the assignment codec only | The coordinator-checkpoint version envelope (`writeCoordinatorSerdeVersion`/`readAndVerifyCoordinatorSerdeVersion`) arrives with `SourceCoordinator` |
 | `Source::declare_watermarks` not ported | Flink's `declareWatermarks` returns datastream-v2 `WatermarkDeclaration` sets, which this port does not model; `DatastreamWatermark` itself is ported, and the upstream default is empty |
 
 The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
@@ -79,6 +83,11 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `SourceOutputWithWatermarks` | `runtime` `source::output` | Done |
 | `Source`, `SplitEnumerator`, `SourceReader`, `Boundedness` | `connector-api` `source` | Done (interfaces) |
 | `SimpleVersionedSerializer`, `SimpleVersionedSerialization` | `connector-api` `io` | Done |
+| `OperatorCoordinator` (+ `Context`, `SubtaskGateway`, `Provider`), `ComponentClosingUtils` | `runtime` `coordination` | Done (see README for non-ports) |
+| `OperatorID` | `runtime` `jobgraph` | Done |
+| `AddSplitEvent`, `NoMoreSplitsEvent`, `ReaderRegistrationEvent`, `RequestSplitEvent`, `SourceEventWrapper` | `runtime` `source::event` | Done |
+| `SplitAssignmentTracker`, `SourceCoordinatorSerdeUtils` | `runtime` `source::tracker` | Done |
+| `CompletableFuture` | `runtime` `concurrent` | Done (hand-rolled; no Tokio/futures) |
 | `ExecutorNotifier` | `runtime` `executor_notifier` | Done |
 | `Sink`, `SinkWriter`, `Committer`, `CommitRequest` | `connector-api` `sink` | Done |
 | `SinkWriterOperator` | `runtime` `sink_writer` | Done |

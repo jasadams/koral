@@ -208,6 +208,11 @@ impl<S: SourceSplit> SplitsAssignment<S> {
     pub fn assignment(&self) -> &BTreeMap<usize, Vec<S>> {
         &self.assignment
     }
+
+    /// Consumes the assignment into its owned map.
+    pub fn into_assignment(self) -> BTreeMap<usize, Vec<S>> {
+        self.assignment
+    }
 }
 
 impl<S: SourceSplit + fmt::Debug> fmt::Display for SplitsAssignment<S> {

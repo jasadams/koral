@@ -1,6 +1,7 @@
-//! Flink `flink-runtime` source output port. Source operator and coordinator
-//! drivers are added with their own steps.
+//! Flink `flink-runtime` source output, events and coordinator ports.
 
+pub mod event;
 pub mod output;
+pub mod tracker;
 
 pub use output::{RecordOutput, SourceOutputWithWatermarks};
