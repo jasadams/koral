@@ -73,6 +73,10 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | Storage validates `maxStateSize > 0` and `checkpointId >= 0`; other Flink checks are absent with their features | These two checks are cheap and kept; savepoint/location-reference validation is deferred with those interfaces |
 | `max_state_size` is `usize`; Flink's `maxStateSize` is an `int` | Rust sizes are unsigned; the constructor rejects zero, and a value above `i32::MAX` is accepted rather than narrowed. No current caller configures such a size |
 | `CheckpointIdCounter::shutdown` has no `JobStatus` parameter | The standalone counter retains nothing, so the status cannot alter its shutdown |
+| The in-memory store has no shared-state registry and no externalized checkpoint requirement; `new(max)` uses a direct executor while `with_executor` injects one | Durable/incremental shared state is deferred; the direct executor mirrors Flink's test-visible constructor without creating a thread |
+| `CheckpointsCleaner` runs one discard task per checkpoint in both modes and waits for started discards on close | Flink's parallel mode schedules handle discards separately; the in-memory handle discard is one no-op task, and the close contract is the same |
+| `CheckpointsCleaner::clean_checkpoint` takes `&Arc<CompletedCheckpoint>` instead of Flink's `Checkpoint` interface | `PendingCheckpoint` cleanup is deferred with `PendingCheckpoint`; the in-memory completed store is the only caller today |
+| A failed discard clears the state-handle list before the retry | Matches Flink's `finally` clearing operator state, so a retry repeats only metadata and location |
 | `CompletedCheckpoint` holds a list of state handles instead of Flink's operator-state map; no shared-state registry, master-hook state or completed-checkpoint statistics | Operator state arrives with the operator-state commits; the in-memory store needs handles only, and durable/shared state is deferred |
 | `CompletedCheckpoint::state_size` sums the state handles only | Matches Flink's `getStateSize`; the metadata handle is not part of the reported size |
 | `mark_as_discarded` marks immediately; `discard` serializes concurrent callers, releases metadata then state handles then the location, returns the first error after all steps, and allows a retry after failure | Flink is not thread-safe and re-runs the work on a retry; the port makes the single-release guarantee explicit and keeps the same order/error collection |
@@ -132,6 +136,8 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `CheckpointFailureManager` | `runtime` `checkpoint::failure_manager` | Job-level path done; task-level/stats/master-hook paths deferred with `PendingCheckpoint` |
 | `CompletedCheckpoint`, `JobStatus` | `runtime` `checkpoint::completed`, `jobgraph` | Done for the id/timestamps/properties/location/handles/discard surface; operator state, master hooks and stats deferred |
 | `CheckpointSubsumeHelper` | `runtime` `checkpoint::subsume` | Done; synchronous-savepoint branch retained but unreachable with savepoints deferred |
+| `CompletedCheckpointStore`, `StandaloneCompletedCheckpointStore` | `runtime` `checkpoint::store` | In-memory store done; shared-state registry, externalized metadata and durable recovery deferred |
+| `CheckpointsCleaner` | `runtime` `checkpoint::cleaner` | Done; cleanup runs on the injected executor |
 | Checkpoint storage interfaces and `JobManagerCheckpointStorage` | `runtime` `state::storage` | In-memory storage done; durable/file storage and savepoint locations deferred |
 | `AddSplitEvent`, `NoMoreSplitsEvent`, `ReaderRegistrationEvent`, `RequestSplitEvent`, `SourceEventWrapper` | `runtime` `source::event` | Done |
 | `SplitAssignmentTracker`, `SourceCoordinatorSerdeUtils` | `runtime` `source::tracker` | Done |

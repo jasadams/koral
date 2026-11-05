@@ -139,6 +139,19 @@ fn checkpoint_with(id: i64, properties: CheckpointProperties) -> Fixture {
     checkpoint_with_job(id, properties, JobId::new(1))
 }
 
+fn retained_checkpoint_properties() -> CheckpointProperties {
+    CheckpointProperties::new(
+        false,
+        CheckpointType::CHECKPOINT,
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+    )
+}
+
 fn never_retain() -> CheckpointProperties {
     CheckpointProperties::for_checkpoint(CheckpointRetentionPolicy::NeverRetainAfterTermination)
 }
@@ -203,7 +216,8 @@ fn failed_location_dispose_is_returned_and_retry_reruns_the_work() {
         .expect_err("the location failure is returned");
     assert!(error.to_string().contains("location dispose failed"));
     assert!(!fixture.checkpoint.is_discarded());
-    // Metadata and state were still attempted; the location was attempted twice.
+    // Metadata and state were still attempted once; the failed location was
+    // attempted once and will be retried below.
     assert_eq!(fixture.metadata.calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.state.calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.location.dispose_calls.load(Ordering::SeqCst), 1);
@@ -279,19 +293,9 @@ fn discard_on_subsume_respects_the_property() {
         .unwrap();
     assert!(default.state.discarded.load(Ordering::SeqCst));
 
-    let retained = checkpoint_with(
-        2,
-        CheckpointProperties::new(
-            false,
-            CheckpointType::CHECKPOINT,
-            false,
-            true,
-            true,
-            true,
-            true,
-            false,
-        ),
-    );
+    // forced=false, checkpoint type, discard subsumed=false, finished=true,
+    // cancelled=true, failed=true, suspended=true, unclaimed=false.
+    let retained = checkpoint_with(2, retained_checkpoint_properties());
     assert!(!retained.checkpoint.should_be_discarded_on_subsume());
     retained
         .checkpoint
@@ -350,6 +354,8 @@ fn shutdown_discard_follows_the_retention_policy() {
             .should_be_discarded_on_shutdown(JobStatus::Failed)
     );
 
+    // forced=false, checkpoint type, discard subsumed=true, finished=true,
+    // cancelled=true, failed=true, suspended=false, unclaimed=false.
     let retained_on_suspend = checkpoint_with(
         4,
         CheckpointProperties::new(
@@ -523,4 +529,225 @@ fn job_status_terminality_matches_upstream() {
         assert!(!state.is_globally_terminal(), "{state:?}");
         assert!(!state.is_terminal(), "{state:?}");
     }
+}
+
+#[test]
+fn a_failed_retry_does_not_discard_the_state_handles_again() {
+    let failing_handle = Arc::new(TestHandle {
+        discarded: Arc::new(AtomicBool::new(false)),
+        calls: Arc::new(AtomicUsize::new(0)),
+        size: 5,
+        fail: true,
+    });
+    let location = Arc::new(TestLocation {
+        pointer: "memory://job/chk-8".to_owned(),
+        metadata: Arc::new(TestHandle {
+            discarded: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            size: 0,
+            fail: false,
+        }),
+        disposed: Arc::new(AtomicBool::new(false)),
+        dispose_calls: Arc::new(AtomicUsize::new(0)),
+        fail: Arc::new(AtomicBool::new(true)),
+    });
+    let checkpoint = Arc::new(CompletedCheckpoint::new(
+        JobId::new(1),
+        8,
+        0,
+        0,
+        never_retain(),
+        None,
+        location.clone(),
+        vec![failing_handle.clone()],
+    ));
+    let discard = checkpoint.mark_as_discarded();
+    discard.discard().expect_err("the handle and location fail");
+    assert_eq!(failing_handle.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(location.dispose_calls.load(Ordering::SeqCst), 1);
+
+    location.fail.store(false, Ordering::SeqCst);
+    discard.discard().unwrap();
+    // The handle list was cleared, so the retry only repeats metadata/location.
+    assert_eq!(failing_handle.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(location.dispose_calls.load(Ordering::SeqCst), 2);
+    assert!(checkpoint.is_discarded());
+}
+
+#[test]
+fn concurrent_discard_overlaps_but_releases_once() {
+    let (entered_sender, entered_receiver) = std::sync::mpsc::channel();
+    let (second_started_sender, second_started_receiver) = std::sync::mpsc::channel();
+    let fixture = checkpoint_with(1, never_retain());
+    let blocking_location = Arc::new(BlockingLocation {
+        inner: Arc::clone(&fixture.location) as Arc<dyn CompletedCheckpointStorageLocation>,
+        entered: std::sync::Mutex::new(Some(entered_sender)),
+        // The first dispose blocks until the second thread is about to call
+        // discard, forcing genuine overlap.
+        release: std::sync::Mutex::new(Some(second_started_receiver)),
+    });
+    let checkpoint = Arc::new(CompletedCheckpoint::new(
+        JobId::new(1),
+        1,
+        0,
+        0,
+        never_retain(),
+        None,
+        blocking_location,
+        vec![fixture.state.clone()],
+    ));
+    let discard = checkpoint.mark_as_discarded();
+    let first = {
+        let discard = Arc::clone(&discard);
+        std::thread::spawn(move || discard.discard())
+    };
+    entered_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first discard reached the location");
+    let second = {
+        let discard = Arc::clone(&discard);
+        std::thread::spawn(move || {
+            second_started_sender.send(()).unwrap();
+            discard.discard()
+        })
+    };
+    first.join().unwrap().unwrap();
+    second.join().unwrap().unwrap();
+    assert_eq!(fixture.state.calls.load(Ordering::SeqCst), 1);
+}
+
+struct BlockingLocation {
+    inner: Arc<dyn CompletedCheckpointStorageLocation>,
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl CompletedCheckpointStorageLocation for BlockingLocation {
+    fn external_pointer(&self) -> &str {
+        self.inner.external_pointer()
+    }
+
+    fn metadata_handle(&self) -> Arc<dyn StreamStateHandle> {
+        self.inner.metadata_handle()
+    }
+
+    fn dispose_storage_location(&self) -> std::io::Result<()> {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        if let Some(release) = self.release.lock().unwrap().take() {
+            let _ = release.recv();
+        }
+        self.inner.dispose_storage_location()
+    }
+}
+
+#[test]
+fn discard_runs_metadata_then_state_then_location_and_keeps_the_first_error() {
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let metadata = Arc::new(OrderedHandle {
+        order: Arc::clone(&order),
+        label: "metadata",
+        fail: true,
+    });
+    let state = Arc::new(OrderedHandle {
+        order: Arc::clone(&order),
+        label: "state",
+        fail: true,
+    });
+    let location = Arc::new(OrderedLocation {
+        order: Arc::clone(&order),
+        metadata: Arc::clone(&metadata) as Arc<dyn StreamStateHandle>,
+        fail: true,
+    });
+    let checkpoint = Arc::new(CompletedCheckpoint::new(
+        JobId::new(1),
+        1,
+        0,
+        0,
+        never_retain(),
+        None,
+        location,
+        vec![state as Arc<dyn StreamStateHandle>],
+    ));
+    let error = checkpoint
+        .mark_as_discarded()
+        .discard()
+        .expect_err("both errors are collected");
+    assert!(error.to_string().contains("metadata failure"), "{error}");
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["metadata", "state", "location"]
+    );
+}
+
+struct OrderedHandle {
+    order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    label: &'static str,
+    fail: bool,
+}
+
+impl StateObject for OrderedHandle {
+    fn discard_state(&self) -> CompletableFuture<()> {
+        self.order.lock().unwrap().push(self.label);
+        let future = CompletableFuture::new();
+        if self.fail {
+            future.complete_exceptionally(format!("{} failure", self.label));
+        } else {
+            future.complete(());
+        }
+        future
+    }
+}
+
+impl StreamStateHandle for OrderedHandle {
+    fn state_size(&self) -> i64 {
+        0
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct OrderedLocation {
+    order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    metadata: Arc<dyn StreamStateHandle>,
+    fail: bool,
+}
+
+impl CompletedCheckpointStorageLocation for OrderedLocation {
+    fn external_pointer(&self) -> &str {
+        "memory://ordered"
+    }
+
+    fn metadata_handle(&self) -> Arc<dyn StreamStateHandle> {
+        Arc::clone(&self.metadata)
+    }
+
+    fn dispose_storage_location(&self) -> std::io::Result<()> {
+        self.order.lock().unwrap().push("location");
+        if self.fail {
+            return Err(std::io::Error::other("location failure"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn subsume_keeps_the_latest_non_savepoint_and_removes_the_mid_savepoint() {
+    let mut checkpoints = VecDeque::from([
+        checkpoint_with(1, never_retain()).checkpoint,
+        checkpoint_with(2, savepoint()).checkpoint,
+        checkpoint_with(3, savepoint()).checkpoint,
+    ]);
+    let last = subsume(&mut checkpoints, 1, |_| Ok(()));
+    assert_eq!(last.map(|checkpoint| checkpoint.checkpoint_id()), Some(2));
+    assert_eq!(
+        checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.checkpoint_id())
+            .collect::<Vec<_>>(),
+        vec![1, 3]
+    );
 }

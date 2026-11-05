@@ -26,6 +26,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `coordination::RecreateOnResetOperatorCoordinator` | `operators.coordination.RecreateOnResetOperatorCoordinator` | Replaces the coordinator on reset, queuing calls while the old one closes |
 | `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures`; includes the continuation and `allOf` helpers the checkpoint port calls |
 | `jobgraph::{AbstractId,JobVertexId,ExecutionState}` | `util.AbstractID`, `jobgraph.JobVertexID`, `execution.ExecutionState` | Shared 128-bit id, vertex id and task lifecycle state |
+| `checkpoint::store` | `checkpoint.{CompletedCheckpointStore,StandaloneCompletedCheckpointStore}` | Bounded completed-checkpoint store with subsumption and shutdown discard |
+| `checkpoint::cleaner` | `checkpoint.CheckpointsCleaner` | Asynchronous cleanup of subsumed/failed-storing checkpoints and close tracking |
 | `checkpoint::completed` | `checkpoint.CompletedCheckpoint` and its discard object | Completed checkpoint value, discard flags and handle/location release |
 | `checkpoint::subsume` | `checkpoint.CheckpointSubsumeHelper` | Bounded retention with latest/non-savepoint protection |
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
@@ -156,6 +158,15 @@ Rust-forced boundaries:
   pointer; `resolve_checkpoint` echoes the pointer with an empty metadata
   handle. Durable pointers and directory scanning belong to the deferred
   durable-storage work.
+- `checkpoint::store` keeps Flink's bounded retention, subsumption and shutdown
+  rules. The shared-state registry, externalized checkpoint metadata and
+  recovery from a durable store are deferred with durable/incremental storage;
+  `new(max)` uses the direct executor, while `with_executor` accepts an injected
+  one.
+- `checkpoint::cleaner` runs discard work on the injected executor and tracks
+  pending cleanups for `close_async`. The parallel/serial modes both run one
+  task per checkpoint in this in-memory port; `close_async` waits only for
+  started discards, as upstream.
 - `checkpoint::completed` keeps the checkpoint id/timestamps, properties,
   completed storage location, metadata handle and a list of state handles.
   Flink's operator-state map, master-hook state and completed-checkpoint
@@ -166,7 +177,8 @@ Rust-forced boundaries:
   after all steps, and serializes concurrent callers so exactly one release
   runs. A failed release is retryable; a successful one is final. `discard_async`
   runs the whole sequence as one executor task (Flink schedules each handle
-  separately).
+  separately). A failed release clears the state-handle list before retrying, so
+  a retry repeats only metadata and location, matching Flink's `finally`.
 - `checkpoint::subsume` keeps the latest checkpoint and the latest non-savepoint;
   the synchronous-savepoint branch is retained but unreachable while savepoint
   execution is deferred.

@@ -20,6 +20,11 @@
 //! Operator state maps, master-hook state and statistics are deferred with
 //! those features. The port keeps the metadata handle, the completed storage
 //! location and a list of state handles so discard semantics are testable.
+//!
+//! `discard` holds the discard-phase mutex while it waits on each state
+//! handle's `get()`. In-memory handles complete synchronously; a handle whose
+//! future required the same checkpoint's discard path would deadlock, so state
+//! handles must complete independently of it.
 
 use crate::checkpoint::value::CheckpointProperties;
 use crate::concurrent::CompletableFuture;
@@ -63,7 +68,7 @@ pub struct CompletedCheckpoint {
     storage_location: Arc<dyn CompletedCheckpointStorageLocation>,
     metadata_handle: Arc<dyn StreamStateHandle>,
     external_pointer: String,
-    state_handles: Vec<Arc<dyn StreamStateHandle>>,
+    state_handles: Mutex<Vec<Arc<dyn StreamStateHandle>>>,
     marked: AtomicBool,
     discard_phase: Mutex<DiscardPhase>,
 }
@@ -100,7 +105,7 @@ impl CompletedCheckpoint {
             storage_location,
             metadata_handle,
             external_pointer,
-            state_handles,
+            state_handles: Mutex::new(state_handles),
             marked: AtomicBool::new(false),
             discard_phase: Mutex::new(DiscardPhase::NotStarted),
         }
@@ -142,6 +147,8 @@ impl CompletedCheckpoint {
     /// metadata handle is not part of this size, matching upstream.
     pub fn state_size(&self) -> i64 {
         self.state_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|handle| handle.state_size())
             .sum::<i64>()
@@ -235,7 +242,17 @@ impl CompletedCheckpointDiscardObject {
         if let Err(error) = self.checkpoint.metadata_handle.discard_state().get() {
             first_error = Some(Box::new(error));
         }
-        for handle in &self.checkpoint.state_handles {
+        // Flink clears the operator state in a `finally`, so a retry repeats
+        // only the metadata and the location. Take the handles so a failed
+        // release cannot discard them twice.
+        let handles = std::mem::take(
+            &mut *self
+                .checkpoint
+                .state_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for handle in handles {
             if let Err(error) = handle.discard_state().get()
                 && first_error.is_none()
             {
@@ -284,9 +301,14 @@ impl DiscardObject for CompletedCheckpointDiscardObject {
         let completion = result.clone();
         executor.execute(Box::new(move || {
             let discarded = Arc::new(CompletedCheckpointDiscardObject { checkpoint });
-            match discarded.discard() {
-                Ok(()) => completion.complete(()),
-                Err(error) => completion.complete_exceptionally(error.to_string()),
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| discarded.discard()));
+            match outcome {
+                Ok(Ok(())) => completion.complete(()),
+                Ok(Err(error)) => completion.complete_exceptionally(error.to_string()),
+                Err(payload) => {
+                    completion.complete_exceptionally(crate::coordination::panic_message(payload))
+                }
             }
         }));
         result
