@@ -11,16 +11,20 @@ SPEC.loader.exec_module(ARCH)
 
 
 class ArchitectureTests(unittest.TestCase):
-    def fixture(self, edge='', role='checkpoint', policy_edge=True):
+    def fixture(self, edge='', role='checkpoint', policy_edge=True, types_edge='', workspace_deps=''):
         directory = tempfile.TemporaryDirectory(prefix='koral-architecture-')
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
-        (root/'Cargo.toml').write_text('[workspace]\nmembers=["types","checkpoint"]\nresolver="2"\n')
+        workspace = '[workspace]\nmembers=["types","checkpoint"]\nresolver="2"\n'
+        if workspace_deps:
+            workspace += f'[workspace.dependencies]\n{workspace_deps}'
+        (root/'Cargo.toml').write_text(workspace)
         for path, name in [('types', 'koral-types'), ('checkpoint', 'koral-checkpoint')]:
             folder = root/path
             (folder/'src').mkdir(parents=True)
             (folder/'src/lib.rs').write_text('')
-            (folder/'Cargo.toml').write_text(f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2024"\n' + (edge if path == 'checkpoint' else ''))
+            extra = edge if path == 'checkpoint' else types_edge
+            (folder/'Cargo.toml').write_text(f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2024"\n' + extra)
         subprocess.run(['cargo', 'generate-lockfile', '--offline'], cwd=root, check=True, capture_output=True)
         policy = {'koral-types': {'role': 'types', 'allows': []}, 'koral-checkpoint': {'role': role, 'allows': ['koral-types'] if policy_edge else []}}
         return root, policy
@@ -48,6 +52,46 @@ class ArchitectureTests(unittest.TestCase):
         root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='conformance')
         with self.assertRaisesRegex(ValueError, 'test-only'):
             ARCH.check(root, policy)
+
+    def test_self_test_utils_edge_is_allowed_only_as_a_dev_dependency(self):
+        features = '[features]\ntest-utils=[]\n'
+        root, policy = self.fixture(features + '[dev-dependencies]\nkoral-checkpoint={path=".",features=["test-utils"]}\n')
+        ARCH.check(root, policy)
+        root, policy = self.fixture(
+            features + '[dev-dependencies]\nkoral-checkpoint={workspace=true,features=["test-utils"]}\n',
+            workspace_deps='koral-checkpoint={path="checkpoint"}\n',
+        )
+        ARCH.check(root, policy)
+        root, policy = self.fixture(
+            '[features]\ntest-utils=[]\nother=[]\n[dependencies]\nkoral-types={workspace=true,features=["other"]}\n',
+            workspace_deps='koral-types={path="types",features=["test-utils"]}\n',
+            types_edge='[features]\ntest-utils=[]\nother=[]\n',
+        )
+        with self.assertRaisesRegex(ValueError, 'outside dev-dependencies'):
+            ARCH.check(root, policy)
+        root, policy = self.fixture(features + '[dev-dependencies]\nkoral-checkpoint={path="."}\n')
+        with self.assertRaisesRegex(ValueError, 'test-only'):
+            ARCH.check(root, policy)
+
+    def test_test_utils_cannot_be_default_or_reach_production(self):
+        root, policy = self.fixture('[features]\ntest-utils=[]\ndefault=["test-utils"]\n')
+        with self.assertRaisesRegex(ValueError, 'default feature'):
+            ARCH.check(root, policy)
+        root, policy = self.fixture('[features]\ntest-utils=[]\ndefault=["dev"]\ndev=["test-utils"]\n')
+        with self.assertRaisesRegex(ValueError, 'default feature'):
+            ARCH.check(root, policy)
+        root, policy = self.fixture('[features]\ntest-utils=[]\n[dependencies]\nkoral-types={path="../types",features=["test-utils"]}\n', types_edge='[features]\ntest-utils=[]\n')
+        with self.assertRaisesRegex(ValueError, 'outside dev-dependencies'):
+            ARCH.check(root, policy)
+        root, policy = self.fixture('[features]\ntest-utils=[]\n')
+        result = subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--format-version', '1', '--all-features'], cwd=root, check=True, capture_output=True, text=True)
+        graph = json.loads(result.stdout)
+        checkpoint = next(p['id'] for p in graph['packages'] if p['name'] == 'koral-checkpoint')
+        next(n for n in graph['resolve']['nodes'] if n['id'] == checkpoint)['deps'].append(
+            {'name': 'koral_checkpoint', 'pkg': checkpoint, 'dep_kinds': [{'kind': None, 'target': None}]}
+        )
+        with self.assertRaisesRegex(ValueError, 'test-only'):
+            ARCH.audit(root, policy, graph)
 
     def test_unknown_role_rejected(self):
         root, policy = self.fixture(role='fake-implementation')

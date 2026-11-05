@@ -10,12 +10,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral: deterministic collaborators translated from Flink's
+// Modified for Koral: shared test support, translated from Flink's
 // MockSourceReader, MockSplitReader, TestingSplitReader,
 // TestingRecordsWithSplitIds and TestingReaderOutput.
 
-use koral_connector_base::handover::Handover;
-use koral_connector_base::source::*;
+use crate::handover::Handover;
+use crate::source::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -83,6 +83,12 @@ pub fn values(records: &[i64]) -> Vec<TestRecord> {
 pub struct TestEmitter {
     /// Return an error after successfully collecting this value (test-only).
     pub fail_after_value: Option<i64>,
+}
+
+impl Default for TestEmitter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TestEmitter {
@@ -277,13 +283,21 @@ impl WatermarkOutput for RecordingWatermarkOutput {
     }
 }
 
-struct SplitRecordOutput {
+/// The record side of a reader test output.
+///
+/// Production uses `koral_runtime::source::output::RecordOutput`; this crate
+/// must not depend on the runtime, so the test double keeps its own seam.
+pub trait TestRecordOutput {
+    fn emit_record(&mut self, record: &TestRecord, timestamp: i64) -> io::Result<()>;
+}
+
+pub struct SplitRecordOutput {
     split_id: String,
     log: Rc<RefCell<OutputLog>>,
     fail_on: Rc<Cell<Option<i64>>>,
 }
 
-impl RecordOutput<TestRecord> for SplitRecordOutput {
+impl TestRecordOutput for SplitRecordOutput {
     fn emit_record(&mut self, record: &TestRecord, _timestamp: i64) -> io::Result<()> {
         if let TestRecord::Value(value) = record {
             if self.fail_on.get() == Some(*value) {
@@ -327,8 +341,84 @@ pub struct TestReaderOutput {
     pub log: Rc<RefCell<OutputLog>>,
     multiplexer: WatermarkOutputMultiplexer,
     registered: RefCell<HashSet<String>>,
-    outputs: RefCell<HashMap<String, Rc<RefCell<SourceOutputWithWatermarks<TestRecord>>>>>,
+    outputs: RefCell<HashMap<String, Rc<RefCell<WatermarkedSplitOutput>>>>,
     fail_record_on: Rc<Cell<Option<i64>>>,
+}
+
+/// Reader-side watermarked output for tests.
+///
+/// The production type is `koral_runtime::source::output::SourceOutputWithWatermarks`;
+/// `koral-connector-base` must not depend on the runtime crate, so the reader
+/// tests use this recording double of the same output contract. The production
+/// type is covered by `crates/runtime/tests/source_output.rs`.
+pub struct WatermarkedSplitOutput {
+    records_output: Box<dyn TestRecordOutput>,
+    timestamp_assigner: Box<dyn TimestampAssigner<TestRecord>>,
+    watermark_generator: Box<dyn WatermarkGenerator<TestRecord>>,
+    on_event_watermark_output: Box<dyn WatermarkOutput>,
+    periodic_watermark_output: Box<dyn WatermarkOutput>,
+}
+
+impl WatermarkedSplitOutput {
+    pub fn new(
+        records_output: Box<dyn TestRecordOutput>,
+        on_event_watermark_output: Box<dyn WatermarkOutput>,
+        periodic_watermark_output: Box<dyn WatermarkOutput>,
+        timestamp_assigner: Box<dyn TimestampAssigner<TestRecord>>,
+        watermark_generator: Box<dyn WatermarkGenerator<TestRecord>>,
+    ) -> Self {
+        Self {
+            records_output,
+            timestamp_assigner,
+            watermark_generator,
+            on_event_watermark_output,
+            periodic_watermark_output,
+        }
+    }
+
+    pub fn emit_periodic_watermark(&mut self) {
+        self.watermark_generator
+            .on_periodic_emit(self.periodic_watermark_output.as_mut());
+    }
+}
+
+impl SourceOutput<TestRecord> for WatermarkedSplitOutput {
+    fn collect(&mut self, record: TestRecord) -> io::Result<()> {
+        self.collect_with_timestamp(record, NO_TIMESTAMP)
+    }
+
+    fn collect_with_timestamp(&mut self, record: TestRecord, timestamp: i64) -> io::Result<()> {
+        let assigned = self
+            .timestamp_assigner
+            .extract_timestamp(&record, timestamp);
+        self.records_output.emit_record(&record, assigned)?;
+        self.watermark_generator.on_event(
+            &record,
+            assigned,
+            self.on_event_watermark_output.as_mut(),
+        );
+        Ok(())
+    }
+}
+
+impl WatermarkOutput for WatermarkedSplitOutput {
+    fn emit_watermark(&mut self, watermark: Watermark) {
+        self.on_event_watermark_output.emit_watermark(watermark);
+    }
+
+    fn mark_idle(&mut self) {
+        self.on_event_watermark_output.mark_idle();
+    }
+
+    fn mark_active(&mut self) {
+        self.on_event_watermark_output.mark_active();
+    }
+}
+
+impl Default for TestReaderOutput {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TestReaderOutput {
@@ -390,7 +480,7 @@ impl WatermarkOutput for TestReaderOutput {
 /// An owned handle to the single split-local output instance, preserving the
 /// Java identity requirement (and therefore a stateful generator's state).
 struct SharedSplitOutput {
-    inner: Rc<RefCell<SourceOutputWithWatermarks<TestRecord>>>,
+    inner: Rc<RefCell<WatermarkedSplitOutput>>,
 }
 
 impl SourceOutput<TestRecord> for SharedSplitOutput {
@@ -426,7 +516,7 @@ impl ReaderOutput<TestRecord> for TestReaderOutput {
         let shared = if let Some(existing) = existing {
             existing
         } else {
-            let output = SourceOutputWithWatermarks::with_separate_outputs(
+            let output = WatermarkedSplitOutput::new(
                 Box::new(SplitRecordOutput {
                     split_id: split_id.to_owned(),
                     log: self.log.clone(),
@@ -901,6 +991,12 @@ impl Clone for ControlledRateLimiter {
         Self {
             state: self.state.clone(),
         }
+    }
+}
+
+impl Default for ControlledRateLimiter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

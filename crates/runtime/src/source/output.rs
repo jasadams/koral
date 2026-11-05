@@ -10,8 +10,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Modified for Koral from flink-runtime SourceOutputWithWatermarks and
-// flink-core SourceOutput at the module pin.
+// Modified for Koral from flink-runtime
+// streaming.api.operators.source.SourceOutputWithWatermarks and flink-core
+// SourceOutput at the module pin. Flink's WatermarkToDataOutput adapter is not
+// ported; callers pass the on-event and periodic watermark outputs directly, and
+// the `RecordOutput` seam stands in for PushingAsyncDataInput.DataOutput until
+// that carrier is ported.
 
 //! Flink's `SourceOutputWithWatermarks`: records go to one output, event-time
 //! watermarks to a (possibly different) watermark output.

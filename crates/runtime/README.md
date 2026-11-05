@@ -1,6 +1,6 @@
 # Runtime connector coordination
 
-Three small drivers, each a port of one Flink unit at the pinned commit
+Small drivers and the reader-side output, each a port of one Flink unit at the pinned commit
 `c48b1f1746dfd8d38858fd35468f5ab90797513d`:
 
 | Module | Flink unit | Role |
@@ -9,6 +9,7 @@ Three small drivers, each a port of one Flink unit at the pinned commit
 | `committable` | `sink.committables.CommittableCollector`, `CheckpointCommittableManagerImpl`, `SubtaskCommittableManager`, `CommittableMessage` | Groups committables by checkpoint and subtask; commits a checkpoint only when every subtask has reported |
 | `committer::CommitterOperator` | `sink.CommitterOperator` | Commits checkpoints as they complete, with retries; commits restored checkpoints before taking input |
 | `executor_notifier::ExecutorNotifier` | `runtime.source.coordinator.ExecutorNotifier` | Hands callbacks from a worker to the mailbox executor |
+| `source::output::SourceOutputWithWatermarks` | `streaming.api.operators.source.SourceOutputWithWatermarks` | Assigns timestamps, emits the record before the generated watermark, and emits periodic watermarks on demand |
 
 None of these is an executor, scheduler, checkpoint coordinator or store. Each
 runs on the caller's task and is driven by the caller.
@@ -60,3 +61,16 @@ must not call them.
 
 The drivers depend only on `koral-connector-api` and `koral-types`. They do not
 depend on checkpoint, connector or conformance crates.
+
+`RecordOutput` is a Rust seam standing in for
+`PushingAsyncDataInput.DataOutput` until that carrier is ported; it is the only
+record sink `SourceOutputWithWatermarks` needs.
+
+## Test support
+
+The `test-utils` feature exposes `test_utils` recording collaborators used by
+`tests/source_output.rs`, and available to later conformance tests that drive a
+source operator. The crate also dev-depends on itself with that feature so its
+tests see the same module; the architecture checker allows a self edge only as a
+dev-dependency that names at least one feature, and it rejects activating any
+crate's `test-utils` feature outside dev-dependencies or through `default`.

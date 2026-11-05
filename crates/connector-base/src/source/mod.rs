@@ -27,13 +27,11 @@
 
 mod fetcher;
 mod manager;
-mod output;
 mod rate_limit;
 mod reader;
 mod records;
 mod split_reader;
 
-pub use crate::source::output::{RecordOutput, SourceOutputWithWatermarks};
 pub use fetcher::{SplitFetcher, SplitFetcherTask};
 pub use koral_connector_api::eventtime::{
     NO_TIMESTAMP, NoOpWatermarkUpdateListener, TimestampAssigner, Watermark, WatermarkGenerator,

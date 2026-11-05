@@ -183,14 +183,26 @@ native-thread/lifecycle tests with mock readers, not file/Kafka I/O qualificatio
 
 ## Source reader base
 
-`src/source/{reader,output,rate_limit}.rs` port the layer above the fetchers.
-Paths are relative to the pinned Flink tree.
+`src/source/{reader,rate_limit}.rs` port the layer above the fetchers. Paths are
+relative to the pinned Flink tree.
 
 | Rust | Upstream implementation |
 |---|---|
 | `reader.rs` | connector-base `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, `RecordEmitter`, `RecordEvaluator` |
-| `output.rs` | runtime `SourceOutputWithWatermarks` |
 | `rate_limit.rs` | core `RateLimiter`, `RateLimiterStrategy`, `GatedRateLimiter`, `NoOpRateLimiter` |
+
+`SourceOutputWithWatermarks` lives in `koral-runtime` `source::output`, as Flink
+places the type in its runtime module. The reader tests use the `TestRecordOutput`
+seam and the `WatermarkedSplitOutput` recording double in `test_utils` because this
+crate must not depend on the runtime crate.
+
+## Test support
+
+The `test-utils` feature exposes `test_utils`: split/record readers, the reader
+context and output recorders, the controlled rate limiter and the async harness
+shared by this crate's tests. The crate
+dev-depends on itself with that feature; the architecture checker allows a self
+edge only as a dev-dependency that activates a declared feature.
 
 The flink-core `SourceSplit`, `SourceEvent`, `SourceOutput`, `ReaderOutput`,
 `InputStatus`, `Watermark`, `WatermarkOutput`, `WatermarkGenerator`,
@@ -226,8 +238,9 @@ outputs on first use and the tests pre-register explicitly where needed.
 Closed.
 
 `tests/reader.rs` maps `SourceReaderTestBase`, `SourceReaderBaseTest`,
-`WatermarkOutputMultiplexerTest`, `SourceOutputWithWatermarksTest` and
-`GatedRateLimiterTest` scenarios in its source comments, with 41 reader tests.
+`WatermarkOutputMultiplexerTest` and `GatedRateLimiterTest` scenarios in its
+source comments, with 40 reader tests. The `SourceOutputWithWatermarksTest`
+scenarios live with that type in `crates/runtime/tests/source_output.rs`.
 
 ## Source coordination contexts
 

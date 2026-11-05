@@ -329,7 +329,8 @@ The Rust reference is the public code and Rustdoc in:
 - `crates/connector-base`: ports of Flink's bounded handover, split fetcher and
   source reader base.
 - `crates/runtime`: ports of Flink's sink writer operator, committer operator,
-  committable collector and executor notifier. See its README for what is not ported.
+  committable collector, reader-side source output and executor notifier. See its
+  README for what is not ported.
 - `crates/connector-conformance`: an in-memory transactional sink exercised through
   the public sink traits. It qualifies the interface, not production delivery.
 

@@ -29,6 +29,17 @@ def audit(root, policy, metadata):
         if not manifest.is_relative_to(root):
             raise ValueError('workspace path escapes repository')
         doc = tomllib.loads(manifest.read_text())
+        features = doc.get('features', {})
+        pending_features = list(features.get('default', []))
+        seen_features = set()
+        while pending_features:
+            feature = pending_features.pop()
+            if feature == 'test-utils' or feature.endswith('/test-utils'):
+                raise ValueError('test support cannot be a default feature')
+            if feature in seen_features:
+                continue
+            seen_features.add(feature)
+            pending_features.extend(features.get(feature, []))
         tables = [doc]
         tables.extend(doc.get('target', {}).values())
         for table in tables:
@@ -36,16 +47,36 @@ def audit(root, policy, metadata):
                 for alias, dep in table.get(kind, {}).items():
                     dep = dep if isinstance(dep, dict) else {'version': dep}
                     if dep.get('workspace'):
-                        dep = tomllib.loads((root/'Cargo.toml').read_text())['workspace']['dependencies'][alias]
-                        dep = dep if isinstance(dep, dict) else {'version': dep}
+                        shared = tomllib.loads((root/'Cargo.toml').read_text())['workspace']['dependencies'][alias]
+                        shared = shared if isinstance(shared, dict) else {'version': shared}
+                        # Cargo unions feature lists and ORs `optional` between the
+                        # workspace entry and the member's activation.
+                        member_features = dep.get('features', [])
+                        member_optional = dep.get('optional', False)
+                        dep = {
+                            **shared,
+                            **{k: v for k, v in dep.items() if k not in ('workspace', 'features', 'optional')},
+                        }
+                        features = list(dict.fromkeys([*shared.get('features', []), *member_features]))
+                        if features:
+                            dep['features'] = features
+                        if shared.get('optional') or member_optional:
+                            dep['optional'] = True
                         base = root
                     else:
                         base = manifest.parent
                     actual = dep.get('package', alias)
+                    if kind != 'dev-dependencies' and 'test-utils' in dep.get('features', []):
+                        raise ValueError('test support feature outside dev-dependencies')
                     if actual in policy:
                         if 'path' not in dep:
                             raise ValueError('local contract must use its classified workspace path')
-                        if alias != actual or actual not in spec['allows']:
+                        if actual == name:
+                            # A crate may enable its own `test-utils` feature for its
+                            # unit and integration tests, never for production.
+                            if kind != 'dev-dependencies' or alias != actual or not dep.get('features'):
+                                raise ValueError('self dependency must be a test-only feature activation')
+                        elif alias != actual or actual not in spec['allows']:
                             raise ValueError('forbidden local alias/direct edge')
                         if spec['role'] == 'conformance' and kind != 'dev-dependencies':
                             raise ValueError('conformance implementation dependencies must be test-only')
@@ -67,7 +98,10 @@ def audit(root, policy, metadata):
         for edge in nodes[package['id']]['deps']:
             target = packages[edge['pkg']]
             if target['name'] in members:
-                if target['name'] not in spec['allows'] or edge['name'] != target['name'].replace('-', '_'):
+                if target['name'] == name:
+                    if any(k['kind'] != 'dev' for k in edge['dep_kinds']):
+                        raise ValueError('self dependency must be test-only')
+                elif target['name'] not in spec['allows'] or edge['name'] != target['name'].replace('-', '_'):
                     raise ValueError('forbidden resolved local edge/alias')
                 if spec['role'] == 'conformance' and any(k['kind'] != 'dev' for k in edge['dep_kinds']):
                     raise ValueError('conformance has production dependency')

@@ -66,11 +66,12 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 |---|---|---|
 | `FutureCompletingBlockingQueue` | `connector-base` `handover` | Done |
 | `SplitFetcher`, `SplitFetcherManager`, fetch tasks | `connector-base` `fetcher` | Done |
-| `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, emitters, outputs, rate limiters | `connector-base` `reader` | Done |
+| `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, emitters, rate limiters | `connector-base` `reader` | Done |
 | `SourceReaderContext`, `SplitEnumeratorContext`, `ReaderInfo`, `SplitsAssignment` | `connector-api` `source` | Done |
 | `InputStatus`, `SourceSplit`, `SourceEvent`, `SourceOutput`, `ReaderOutput` | `connector-api` `io`, `source` | Done |
 | `Watermark`, `WatermarkOutput`, `WatermarkGenerator`, `TimestampAssigner`, `WatermarkOutputMultiplexer` | `connector-api` `eventtime` | Done |
 | `Clock`, `SystemClock` | `connector-api` `util::clock` | Done |
+| `SourceOutputWithWatermarks` | `runtime` `source::output` | Done |
 | `ExecutorNotifier` | `runtime` `executor_notifier` | Done |
 | `Sink`, `SinkWriter`, `Committer`, `CommitRequest` | `connector-api` `sink` | Done |
 | `SinkWriterOperator` | `runtime` `sink_writer` | Done |

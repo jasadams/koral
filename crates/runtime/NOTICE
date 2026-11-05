@@ -1,4 +1,4 @@
-Koral runtime committer driver
+Koral runtime connector drivers and source output
 
 This product includes software adapted from Apache Flink
 (https://flink.apache.org/), revision c48b1f1746dfd8d38858fd35468f5ab90797513d.
@@ -9,9 +9,10 @@ Copyright 2014-2026 The Apache Software Foundation
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
 
-The committer driver and the source coordinator's ExecutorNotifier, together with
-their upstream-derived tests, have been modified for Rust ownership, Koral
-authorization, bounded admission, explicit retry controls, fallible callables,
-executor traits instead of JVM executors and a no-panic-catching policy.
+The committer driver, the source coordinator's ExecutorNotifier and the source
+output with watermarks, together with their upstream-derived tests, have been
+modified for Rust ownership, Koral authorization, bounded admission, explicit
+retry controls, fallible callables, executor traits instead of JVM executors, a
+no-panic-catching policy and a borrowed record-output seam.
 See README.md for source/test mappings. Upstream root LICENSE and NOTICE are
 retained at ../../licenses/flink/LICENSE and ../../licenses/flink/NOTICE.

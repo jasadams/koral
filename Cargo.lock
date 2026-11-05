@@ -271,6 +271,7 @@ name = "koral-connector-base"
 version = "0.1.0"
 dependencies = [
  "koral-connector-api",
+ "koral-connector-base",
  "parking_lot",
  "tokio",
 ]
@@ -293,6 +294,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "koral-connector-api",
+ "koral-runtime",
  "koral-types",
 ]
 

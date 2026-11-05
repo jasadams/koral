@@ -12,9 +12,9 @@
 // limitations under the License.
 // Modified for Koral from Flink's SourceReaderBaseTest.java,
 // SourceReaderTestBase.java, SingleThreadMultiplexSourceReaderBaseTest.java,
-// GatedRateLimiterTest.java, WatermarkOutputMultiplexerTest.java and
-// SourceOutputWithWatermarksTest.java, pinned at
-// c48b1f1746dfd8d38858fd35468f5ab90797513d.
+// GatedRateLimiterTest.java and WatermarkOutputMultiplexerTest.java, pinned at
+// c48b1f1746dfd8d38858fd35468f5ab90797513d. The SourceOutputWithWatermarks
+// scenarios moved to `crates/runtime/tests/source_output.rs` with the type.
 //
 // Excluded as JVM-only: SingleThreadMultiplexSourceReaderBaseTest's fetcher
 // thread-name/MDC attribution, SourceReaderTestBase.ensureNoDangling's JVM
@@ -22,11 +22,9 @@
 // The split-output registration those tests perform is supplied directly by
 // TestReaderOutput.pre_register_split.
 
-mod reader_support;
-
 use koral_connector_base::handover::{Handover, Producer};
 use koral_connector_base::source::*;
-use reader_support::*;
+use koral_connector_base::test_utils::*;
 use std::cell::RefCell;
 use std::future::Future;
 use std::io;
@@ -1057,96 +1055,6 @@ fn flink_duplicate_watermark_output_registration_panics() {
 fn flink_missing_watermark_output_panics() {
     let (multiplexer, _log) = recording_multiplexer();
     let _ = multiplexer.get_immediate_output("missing");
-}
-
-#[derive(Default)]
-struct OutputSequence {
-    events: Vec<&'static str>,
-    records: Vec<(i64, i64)>,
-    watermarks: Vec<i64>,
-}
-
-struct SequenceRecordOutput {
-    sequence: Rc<RefCell<OutputSequence>>,
-}
-
-impl RecordOutput<i64> for SequenceRecordOutput {
-    fn emit_record(&mut self, record: &i64, timestamp: i64) -> io::Result<()> {
-        let mut sequence = self.sequence.borrow_mut();
-        sequence.events.push("record");
-        sequence.records.push((*record, timestamp));
-        Ok(())
-    }
-}
-
-struct SequenceWatermarkOutput {
-    sequence: Rc<RefCell<OutputSequence>>,
-}
-
-impl WatermarkOutput for SequenceWatermarkOutput {
-    fn emit_watermark(&mut self, watermark: Watermark) {
-        let mut sequence = self.sequence.borrow_mut();
-        sequence.events.push("watermark");
-        sequence.watermarks.push(watermark.timestamp());
-    }
-
-    fn mark_idle(&mut self) {}
-
-    fn mark_active(&mut self) {}
-}
-
-struct EmitEventTimestamp;
-
-impl WatermarkGenerator<i64> for EmitEventTimestamp {
-    fn on_event(&mut self, _event: &i64, event_timestamp: i64, output: &mut dyn WatermarkOutput) {
-        output.emit_watermark(Watermark::new(event_timestamp));
-    }
-
-    fn on_periodic_emit(&mut self, _output: &mut dyn WatermarkOutput) {}
-}
-
-struct NoWatermarks;
-
-impl WatermarkGenerator<i64> for NoWatermarks {
-    fn on_event(&mut self, _event: &i64, _event_timestamp: i64, _output: &mut dyn WatermarkOutput) {
-    }
-
-    fn on_periodic_emit(&mut self, _output: &mut dyn WatermarkOutput) {}
-}
-
-fn sequence_output(
-    sequence: Rc<RefCell<OutputSequence>>,
-    generator: Box<dyn WatermarkGenerator<i64>>,
-) -> SourceOutputWithWatermarks<i64> {
-    SourceOutputWithWatermarks::with_separate_outputs(
-        Box::new(SequenceRecordOutput {
-            sequence: sequence.clone(),
-        }),
-        Box::new(SequenceWatermarkOutput {
-            sequence: sequence.clone(),
-        }),
-        Box::new(SequenceWatermarkOutput { sequence }),
-        Box::new(RecordTimestampAssigner),
-        generator,
-    )
-}
-
-// SourceOutputWithWatermarksTest.testNoTimestampValue and eventsAreBeforeWatermarks.
-#[tokio::test]
-async fn flink_source_output_uses_no_timestamp_and_emits_event_before_watermark() {
-    let no_timestamp_sequence = Rc::new(RefCell::new(OutputSequence::default()));
-    let mut no_timestamp_output =
-        sequence_output(no_timestamp_sequence.clone(), Box::new(NoWatermarks));
-    no_timestamp_output.collect(17).unwrap();
-    assert_eq!(no_timestamp_sequence.borrow().records, [(17, NO_TIMESTAMP)]);
-
-    let ordered_sequence = Rc::new(RefCell::new(OutputSequence::default()));
-    let mut ordered_output =
-        sequence_output(ordered_sequence.clone(), Box::new(EmitEventTimestamp));
-    ordered_output.collect_with_timestamp(42, 12345).unwrap();
-    assert_eq!(ordered_sequence.borrow().events, ["record", "watermark"]);
-    assert_eq!(ordered_sequence.borrow().records, [(42, 12345)]);
-    assert_eq!(ordered_sequence.borrow().watermarks, [12345]);
 }
 
 struct FirstPoll<F> {
