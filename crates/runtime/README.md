@@ -37,6 +37,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
 | `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan: every source triggers, every task waits and commits; runs on the injected main executor |
 | `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, trigger, scheduler, aborts, shutdown, acknowledgement/decline, completion) | Starts the id counter, calculates the plan, creates and dispatches pending checkpoints, runs the periodic scheduler, aborts pending/queued checkpoints through the failure manager, and completes acknowledged checkpoints into the store with subsumption and completion notifications |
+| `stream_task` | `io.network.api.{CheckpointBarrier,CancelCheckpointMarker}`, `partition.consumer.CheckpointableInput`, `jobgraph.tasks.CheckpointableTask` and `streaming.runtime.io.checkpointing.{SingleCheckpointBarrierHandler,BarrierHandlerState,WaitingForFirstBarrier,CollectingBarriers,ChannelState}` | Aligned barrier values and handler: blocks consumption for the first barrier, triggers on the last aligned barrier, resumes late channels, and aborts on cancellation, subsumption or end of partition |
 | `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks |
@@ -160,9 +161,31 @@ snapshot or acknowledgement failure aborts the pending checkpoint before any
 task barrier. The holder requires a queued `CoordinatorExecutor`; readiness is
 signalled with `subtask_ready`, and the `hasSwitchedToRunning` future and
 event-loss task failover are deferred. Restore coordinator failures panic
-because the restore signature has no error channel; the reduced tracker fails
-all pending sends on any attempt failure, where Flink fails them when the
-subtask has no running attempt.
+because the restore signature has no error channel; the holder-wide tracker
+fails the sends currently in flight on an attempt failure, where Flink scopes a
+tracker to each attempt. A pending checkpoint disposed before its snapshots
+start reports the trigger failure under the no-checkpoint id; once snapshots
+have started, the disposed arm reports under the checkpoint id.
+
+## Aligned checkpoint barriers
+
+`stream_task` ports the aligned path only: `CheckpointBarrier`,
+`CancelCheckpointMarker`, `InputChannelInfo`, `CheckpointableInput`,
+`CheckpointableTask`, and `SingleCheckpointBarrierHandler` with the
+`WaitingForFirstBarrier`/`CollectingBarriers` states and `ChannelState`. A
+barrier on every open channel triggers `trigger_checkpoint_on_barrier`. Unaligned
+and alternating checkpoints, alignment announcements and timeouts, priority
+events, metrics/clock, FLIP-147 checkpoints-after-tasks-finished, the base
+`CheckpointBarrierHandler` and the `CheckpointedInputGate`/buffer-level
+integration are deferred with later task-side work. The ticket's
+`AlignedCheckpointState` maps to the pinned
+`AbstractAlignedBarrierHandlerState`/`CollectingBarriers`; no such class exists
+at the pin. The two states duplicate the abstract base's barrier handling in
+this reduced port. Trigger and resume I/O failures propagate as
+`CheckpointException::IoException`; a trigger failure does not abort the
+checkpoint, and a failed resume keeps the blocked set for a later retry. A
+pending checkpoint is aborted on end-of-partition, matching Flink's default
+mode; FLIP-147 checkpoints-after-tasks-finished is not ported.
 
 ## Source coordination
 

@@ -770,6 +770,7 @@ impl IncompleteFuturesTracker {
             .remove(&id);
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     fn tracked_count(&self) -> usize {
         self.state
             .lock()

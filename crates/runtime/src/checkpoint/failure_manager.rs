@@ -59,6 +59,8 @@ pub struct CheckpointFailureManager {
     continuous_failure_counter: AtomicI32,
     counted_checkpoint_ids: Mutex<HashSet<i64>>,
     last_succeeded_checkpoint_id: Mutex<i64>,
+    #[cfg(any(test, feature = "test-utils"))]
+    reported_exceptions: Mutex<Vec<(CheckpointFailureReason, i64)>>,
 }
 
 impl CheckpointFailureManager {
@@ -76,6 +78,8 @@ impl CheckpointFailureManager {
             continuous_failure_counter: AtomicI32::new(0),
             counted_checkpoint_ids: Mutex::new(HashSet::new()),
             last_succeeded_checkpoint_id: Mutex::new(i64::MIN),
+            #[cfg(any(test, feature = "test-utils"))]
+            reported_exceptions: Mutex::new(Vec::new()),
         }
     }
 
@@ -91,9 +95,23 @@ impl CheckpointFailureManager {
         exception: CheckpointException,
         checkpoint_id: i64,
     ) {
+        #[cfg(any(test, feature = "test-utils"))]
+        self.reported_exceptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((exception.checkpoint_failure_reason(), checkpoint_id));
         if !properties.is_savepoint() {
             self.check_failure_against_counter(exception, checkpoint_id);
         }
+    }
+
+    /// The `(reason, checkpoint id)` pairs reported through the job-level path, for tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn reported_exceptions(&self) -> Vec<(CheckpointFailureReason, i64)> {
+        self.reported_exceptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Records a successful checkpoint and clears the continuous-failure count.

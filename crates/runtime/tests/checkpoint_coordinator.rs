@@ -1105,15 +1105,17 @@ fn trigger_fixture_with_executor(
     Arc<TestTimer>,
     Arc<StandardCounter>,
 ) {
-    trigger_fixture_with_cleaner(
+    let (coordinator, executor, timer, counter, _manager) = trigger_fixture_with_cleaner(
         plan_calculator,
         callback,
         CheckpointsCleaner::new(),
         executor,
         Vec::new(),
-    )
+    );
+    (coordinator, executor, timer, counter)
 }
 
+#[allow(clippy::type_complexity)]
 fn trigger_fixture_with_cleaner(
     plan_calculator: Arc<dyn CheckpointPlanCalculator>,
     callback: Arc<RecordingCallback>,
@@ -1125,6 +1127,7 @@ fn trigger_fixture_with_cleaner(
     Arc<TestExecutor>,
     Arc<TestTimer>,
     Arc<StandardCounter>,
+    Arc<CheckpointFailureManager>,
 ) {
     let configuration = CheckpointCoordinatorConfiguration::builder()
         .set_checkpoint_interval(10)
@@ -1148,7 +1151,7 @@ fn trigger_fixture_with_cleaner(
             Arc::clone(&counter) as Arc<dyn CheckpointIdCounter>,
             Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
             cleaner,
-            failure_manager,
+            Arc::clone(&failure_manager),
             plan_calculator,
             clock,
             Arc::clone(&timer) as Arc<dyn koral_runtime::coordination::Timer>,
@@ -1156,7 +1159,7 @@ fn trigger_fixture_with_cleaner(
         )
         .expect("the coordinator is constructed"),
     );
-    (coordinator, executor, timer, counter)
+    (coordinator, executor, timer, counter, failure_manager)
 }
 
 // Alias for the standalone counter to keep the fixture tuple readable.
@@ -1282,7 +1285,7 @@ fn a_task_trigger_panic_fails_the_request_and_clears_the_pending_checkpoint() {
 #[test]
 fn a_panic_while_aborting_the_trigger_still_resets_the_triggering_flag() {
     let cleaner = CheckpointsCleaner::new();
-    let (coordinator, executor, _timer, _counter) = trigger_fixture_with_cleaner(
+    let (coordinator, executor, _timer, _counter, _manager) = trigger_fixture_with_cleaner(
         Arc::new(PanicPlanCalculator {
             task: Arc::new(PanicTask),
         }),
@@ -3965,6 +3968,9 @@ type RecordedResets = Mutex<Vec<(Option<i64>, Option<Vec<u8>>)>>;
 struct RecordingCoordinatorContext {
     operator: Option<OperatorId>,
     fail_snapshot: AtomicBool,
+    hold_snapshot: AtomicBool,
+    held_snapshot: Mutex<Option<CompletableFuture<Vec<u8>>>>,
+    snapshot_calls: AtomicUsize,
     resets: RecordedResets,
     completed: Mutex<Vec<i64>>,
     aborted: Mutex<Vec<i64>>,
@@ -3995,7 +4001,10 @@ impl OperatorCoordinatorCheckpointContext for RecordingCoordinatorContext {
     }
 
     fn checkpoint_coordinator(&self, _checkpoint_id: i64, result: CompletableFuture<Vec<u8>>) {
-        if self.fail_snapshot.load(Ordering::SeqCst) {
+        self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hold_snapshot.load(Ordering::SeqCst) {
+            *self.held_snapshot.lock().unwrap() = Some(result);
+        } else if self.fail_snapshot.load(Ordering::SeqCst) {
             result.complete_exceptionally("snapshot failed");
         } else {
             result.complete(Vec::new());
@@ -4188,7 +4197,7 @@ fn a_decline_notifies_operator_coordinators() {
 fn a_trigger_failure_aborts_current_coordinator_triggering() {
     let operator = OperatorId::new(1);
     let context = RecordingCoordinatorContext::new(operator);
-    let (coordinator, executor, _timer, _counter) = trigger_fixture_with_cleaner(
+    let (coordinator, executor, _timer, _counter, _manager) = trigger_fixture_with_cleaner(
         Arc::new(PanicPlanCalculator {
             task: Arc::new(PanicTask),
         }),
@@ -4459,6 +4468,7 @@ fn end_to_end_fixture() -> (
     Arc<ProbeTask>,
     TriggerRecords,
     Arc<OperatorCoordinatorHolder>,
+    Arc<CheckpointFailureManager>,
 ) {
     let operator = OperatorId::new(1);
     let holder_executor = HolderExecutor::new();
@@ -4482,6 +4492,7 @@ fn end_to_end_fixture() -> (
         tasks: vec![Arc::clone(&task) as Arc<dyn CheckpointTask>],
     });
     let executor = Arc::new(TestExecutor::new());
+    let failure_manager = Arc::new(CheckpointFailureManager::new(0, recording_callback()));
     let checkpoint_coordinator = Arc::new(
         CheckpointCoordinator::new(
             JOB_ID,
@@ -4495,7 +4506,7 @@ fn end_to_end_fixture() -> (
             Arc::new(StandaloneCheckpointIdCounter::new()),
             Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
             CheckpointsCleaner::new(),
-            Arc::new(CheckpointFailureManager::new(0, recording_callback())),
+            Arc::clone(&failure_manager),
             Arc::new(DynamicPlanCalculator { plan }),
             TestProcessingTimeService::with_current_time(0).get_clock(),
             Arc::new(TestTimer::new()) as Arc<dyn koral_runtime::coordination::Timer>,
@@ -4512,6 +4523,7 @@ fn end_to_end_fixture() -> (
         task,
         triggered,
         holder,
+        failure_manager,
     )
 }
 
@@ -4671,7 +4683,7 @@ impl koral_runtime::coordination::OperatorCoordinator for HolderCoordinator {
 
 #[test]
 fn a_real_holder_snapshots_before_the_barrier_and_is_notified_on_completion() {
-    let (coordinator, executor, holder_executor, state, task, triggered, _holder) =
+    let (coordinator, executor, holder_executor, state, task, triggered, _holder, _manager) =
         end_to_end_fixture();
     let future = coordinator.trigger_checkpoint(false);
     executor.run_all();
@@ -4716,7 +4728,7 @@ fn a_real_holder_snapshots_before_the_barrier_and_is_notified_on_completion() {
 
 #[test]
 fn a_real_holder_is_aborted_when_the_checkpoint_is_declined() {
-    let (coordinator, executor, holder_executor, state, task, _triggered, holder) =
+    let (coordinator, executor, holder_executor, state, task, _triggered, holder, _manager) =
         end_to_end_fixture();
     let future = coordinator.trigger_checkpoint(false);
     executor.run_all();
@@ -4743,7 +4755,7 @@ fn a_real_holder_is_aborted_when_the_checkpoint_is_declined() {
 
 #[test]
 fn a_coordinator_snapshot_failure_aborts_before_the_task_barrier() {
-    let (coordinator, executor, holder_executor, state, _task, triggered, holder) =
+    let (coordinator, executor, holder_executor, state, _task, triggered, holder, _manager) =
         end_to_end_fixture();
     state
         .lock()
@@ -4791,7 +4803,7 @@ impl CheckpointPlanCalculator for FailingPlanCalculator {
 #[test]
 fn a_plan_failure_aborts_current_coordinator_triggering() {
     let context = RecordingCoordinatorContext::new(OperatorId::new(1));
-    let (coordinator, executor, _timer, _counter) = trigger_fixture_with_cleaner(
+    let (coordinator, executor, _timer, _counter, _manager) = trigger_fixture_with_cleaner(
         Arc::new(FailingPlanCalculator),
         recording_callback(),
         CheckpointsCleaner::new(),
@@ -4806,7 +4818,7 @@ fn a_plan_failure_aborts_current_coordinator_triggering() {
 
 #[test]
 fn an_abort_during_the_snapshot_wait_releases_the_gateway() {
-    let (coordinator, executor, holder_executor, _state, task, _triggered, holder) =
+    let (coordinator, executor, holder_executor, _state, task, _triggered, holder, manager) =
         end_to_end_fixture();
     let future = coordinator.trigger_checkpoint(false);
     executor.run_all();
@@ -4820,11 +4832,24 @@ fn an_abort_during_the_snapshot_wait_releases_the_gateway() {
     ));
     assert!(future.get_timeout(Duration::from_secs(2)).is_err());
     holder_executor.run_all();
+    executor.run_all();
     assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
     assert!(
         holder.marked_checkpoint_ids_for_testing(0).is_empty(),
         "a disposed pending checkpoint leaves no stale mark"
     );
+    assert!(
+        manager.reported_exceptions().contains(&(
+            CheckpointFailureReason::TriggerCheckpointFailure,
+            checkpoint_id
+        )),
+        "the disposed-success arm reports under the checkpoint id"
+    );
+    let _retry = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    holder_executor.run_all();
+    executor.run_all();
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 1);
 }
 
 #[test]
@@ -4837,7 +4862,7 @@ fn a_snapshot_failure_resets_the_triggering_flag_and_aborts_current() {
             triggered: Arc::new(Mutex::new(Vec::new())),
         })],
     });
-    let (coordinator, executor, _timer, _counter) = trigger_fixture_with_cleaner(
+    let (coordinator, executor, _timer, _counter, _manager) = trigger_fixture_with_cleaner(
         Arc::new(TestPlanCalculator { plan }),
         recording_callback(),
         CheckpointsCleaner::new(),
@@ -4872,7 +4897,7 @@ fn a_coordinator_state_acknowledgement_failure_resets_the_triggering_flag() {
             triggered: Arc::new(Mutex::new(Vec::new())),
         })],
     });
-    let (coordinator, executor, _timer, _counter) = trigger_fixture_with_cleaner(
+    let (coordinator, executor, _timer, _counter, _manager) = trigger_fixture_with_cleaner(
         Arc::new(TestPlanCalculator { plan }),
         recording_callback(),
         CheckpointsCleaner::new(),
@@ -4913,7 +4938,7 @@ fn a_coordinator_state_acknowledgement_failure_resets_the_triggering_flag() {
 fn a_panicking_abort_in_the_snapshot_continuation_does_not_wedge_the_coordinator() {
     let cleaner = CheckpointsCleaner::new();
     let context = RecordingCoordinatorContext::new(OperatorId::new(1));
-    let (coordinator, executor, _timer, _counter) = trigger_fixture_with_cleaner(
+    let (coordinator, executor, _timer, _counter, _manager) = trigger_fixture_with_cleaner(
         Arc::new(PanicPlanCalculator {
             task: Arc::new(PanicTask),
         }),
@@ -4969,4 +4994,153 @@ fn a_restore_with_a_real_holder_resets_the_coordinator_on_its_thread() {
         *coordinator_state.lock().unwrap().resets.lock().unwrap(),
         vec![(Some(9), Some(vec![7]))]
     );
+}
+
+#[test]
+fn a_snapshot_success_after_the_pending_checkpoint_was_aborted_releases_the_gateway() {
+    let context = RecordingCoordinatorContext::new(OperatorId::new(1));
+    context.hold_snapshot.store(true, Ordering::SeqCst);
+    let plan = Arc::new(TestPlan {
+        tasks: vec![Arc::new(TestTask {
+            vertex: Arc::new(TestVertex),
+            triggered: Arc::new(Mutex::new(Vec::new())),
+        })],
+    });
+    let (coordinator, executor, _timer, _counter, manager) = trigger_fixture_with_cleaner(
+        Arc::new(TestPlanCalculator { plan }),
+        recording_callback(),
+        CheckpointsCleaner::new(),
+        Arc::new(TestExecutor::new()),
+        vec![Arc::clone(&context) as Arc<dyn OperatorCoordinatorCheckpointContext>],
+    );
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    let checkpoint_id = *coordinator.get_pending_checkpoints().keys().next().unwrap();
+    coordinator.receive_decline_message(DeclineCheckpoint::new(
+        JOB_ID,
+        checkpoint_id,
+        ExecutionAttemptId::new(0, 0),
+        CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
+    ));
+    assert!(future.get_timeout(Duration::from_secs(2)).is_err());
+    context
+        .held_snapshot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the snapshot is waiting")
+        .complete(Vec::new());
+    executor.run_all();
+    assert_eq!(context.abort_current.load(Ordering::SeqCst), 1);
+    assert!(
+        manager.reported_exceptions().contains(&(
+            CheckpointFailureReason::TriggerCheckpointFailure,
+            checkpoint_id
+        )),
+        "the disposed-success arm reports under the checkpoint id"
+    );
+    let _retry = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 1);
+}
+
+#[test]
+fn a_snapshot_error_after_the_pending_checkpoint_was_aborted_reports_and_resets() {
+    let context = RecordingCoordinatorContext::new(OperatorId::new(1));
+    context.hold_snapshot.store(true, Ordering::SeqCst);
+    let plan = Arc::new(TestPlan {
+        tasks: vec![Arc::new(TestTask {
+            vertex: Arc::new(TestVertex),
+            triggered: Arc::new(Mutex::new(Vec::new())),
+        })],
+    });
+    let (coordinator, executor, _timer, _counter, manager) = trigger_fixture_with_cleaner(
+        Arc::new(TestPlanCalculator { plan }),
+        recording_callback(),
+        CheckpointsCleaner::new(),
+        Arc::new(TestExecutor::new()),
+        vec![Arc::clone(&context) as Arc<dyn OperatorCoordinatorCheckpointContext>],
+    );
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    let checkpoint_id = *coordinator.get_pending_checkpoints().keys().next().unwrap();
+    coordinator.receive_decline_message(DeclineCheckpoint::new(
+        JOB_ID,
+        checkpoint_id,
+        ExecutionAttemptId::new(0, 0),
+        CheckpointException::new(CheckpointFailureReason::CheckpointDeclined),
+    ));
+    assert!(future.get_timeout(Duration::from_secs(2)).is_err());
+    context
+        .held_snapshot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the snapshot is waiting")
+        .complete_exceptionally("snapshot failed after abort");
+    executor.run_all();
+    assert_eq!(context.abort_current.load(Ordering::SeqCst), 1);
+    assert!(
+        manager.reported_exceptions().contains(&(
+            CheckpointFailureReason::TriggerCheckpointFailure,
+            checkpoint_id
+        )),
+        "the disposed-error arm reports under the checkpoint id"
+    );
+    let _retry = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 1);
+}
+
+struct ImmediateTimer;
+
+impl koral_runtime::coordination::Timer for ImmediateTimer {
+    fn schedule_once(&self, _delay: Duration, task: Box<dyn FnOnce() + Send + 'static>) {
+        task();
+    }
+}
+
+#[test]
+fn a_pending_checkpoint_aborted_before_the_snapshot_is_skipped() {
+    let context = RecordingCoordinatorContext::new(OperatorId::new(1));
+    let plan = Arc::new(TestPlan {
+        tasks: vec![Arc::new(TestTask {
+            vertex: Arc::new(TestVertex),
+            triggered: Arc::new(Mutex::new(Vec::new())),
+        })],
+    });
+    let counter = Arc::new(StandaloneCheckpointIdCounter::new());
+    let callback = recording_callback();
+    let executor = Arc::new(TestExecutor::new());
+    let coordinator = Arc::new(
+        CheckpointCoordinator::new(
+            JOB_ID,
+            CheckpointCoordinatorConfiguration::builder()
+                .set_checkpoint_interval(10)
+                .set_checkpoint_timeout(10)
+                .set_max_concurrent_checkpoints(1)
+                .build(),
+            Arc::new(JobManagerCheckpointStorage::new()),
+            Arc::new(StandaloneCompletedCheckpointStore::new(10)),
+            Arc::clone(&counter) as Arc<dyn CheckpointIdCounter>,
+            Arc::clone(&executor) as Arc<dyn koral_runtime::executor_notifier::Executor>,
+            CheckpointsCleaner::new(),
+            Arc::new(CheckpointFailureManager::new(
+                0,
+                Arc::clone(&callback) as Arc<dyn FailJobCallback>,
+            )),
+            Arc::new(TestPlanCalculator { plan }),
+            TestProcessingTimeService::with_current_time(0).get_clock(),
+            Arc::new(ImmediateTimer) as Arc<dyn koral_runtime::coordination::Timer>,
+            vec![Arc::clone(&context) as Arc<dyn OperatorCoordinatorCheckpointContext>],
+        )
+        .expect("the coordinator is constructed"),
+    );
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert!(future.get_timeout(Duration::from_secs(2)).is_err());
+    assert_eq!(context.snapshot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(context.abort_current.load(Ordering::SeqCst), 1);
+    assert_eq!(callback.failures.lock().unwrap().len(), 1);
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
 }
