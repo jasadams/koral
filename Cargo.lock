@@ -299,6 +299,7 @@ dependencies = [
  "koral-connector-api",
  "koral-runtime",
  "koral-types",
+ "parking_lot",
 ]
 
 [[package]]

@@ -279,9 +279,18 @@ impl CheckpointRequestDecider {
         self.queued_requests.pop_first()
     }
 
+    /// Removes and returns every queued request without completing it. Callers
+    /// that hold an outer lock use this so completion callbacks run unlocked.
+    pub fn take_all_queued(&mut self) -> Vec<Arc<CheckpointTriggerRequest>> {
+        std::mem::take(&mut self.queued_requests)
+            .into_iter()
+            .collect()
+    }
+
     /// Fails every queued request with the given exception.
     pub fn abort_all(&mut self, exception: &CheckpointException) {
-        while let Some(request) = self.queued_requests.pop_first() {
+        let queued = self.take_all_queued();
+        for request in queued {
             request.complete_exceptionally(exception.clone());
         }
     }

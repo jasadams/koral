@@ -36,6 +36,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
 | `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan: every source triggers, every task waits and commits; runs on the injected main executor |
+| `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, aborts, shutdown) | Starts the id counter, owns the pending-checkpoint registry and reentrant operation lock, aborts pending and queued checkpoints through the failure manager |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.CheckpointPlan` | Serialized list state per subtask and the narrow execution-graph plan view used by the pending checkpoint |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
@@ -211,6 +212,7 @@ message names only the target subtask.
 - Savepoint requests are deferred, though the decider comparator keeps their
   priority rule. Queue-time logging and the deprecated test-only priority-queue
   view are absent.
+- Periodic scheduling, the trigger path, acknowledge/decline/complete, restore and the operator-coordinator hooks arrive with their own commit slices; the coordinator currently exposes construction, aborts and shutdown. Shutdown matches the pinned Flink: it does not shut down the store, id counter or cleaner. The retained-checkpoint count getter is deferred with the completed store.
 - The after-tasks-finish plan (FLIP-147) is absent; the plan calculator rejects
   any finished task as `allowCheckpointsAfterTasksFinished = false`. The
   constructor stores the `allow_checkpoints_after_tasks_finished` seam, but the

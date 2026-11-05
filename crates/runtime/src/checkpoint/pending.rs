@@ -199,6 +199,11 @@ impl PendingCheckpoint {
         !self.props.is_savepoint()
     }
 
+    /// Flink's package-private `getProps`.
+    pub const fn properties(&self) -> CheckpointProperties {
+        self.props
+    }
+
     /// Sets the canceller to invoke when the checkpoint is disposed. Returns
     /// `false` when the checkpoint is already disposed.
     pub fn set_canceller_handle(&self, canceller: Arc<dyn Fn() + Send + Sync>) -> bool {
@@ -388,7 +393,25 @@ impl PendingCheckpoint {
         post_cleanup: Arc<dyn Fn() + Send + Sync>,
         executor: Arc<dyn Executor>,
     ) {
-        let failure = CheckpointException::new(reason);
+        self.abort_with_exception(
+            &CheckpointException::new(reason),
+            checkpoints_cleaner,
+            post_cleanup,
+            executor,
+        );
+    }
+
+    /// Flink's `abort(reason, cause, ...)`; the port carries the whole
+    /// `CheckpointException` (reason and message) instead of a throwable cause.
+    pub fn abort_with_exception(
+        self: &Arc<Self>,
+        exception: &CheckpointException,
+        checkpoints_cleaner: &CheckpointsCleaner,
+        post_cleanup: Arc<dyn Fn() + Send + Sync>,
+        executor: Arc<dyn Executor>,
+    ) {
+        let reason = exception.checkpoint_failure_reason();
+        let failure = exception.clone();
         self.lock().failure_cause = Some(failure.clone());
         self.on_completion_promise
             .complete_exceptionally(failure.to_string());
