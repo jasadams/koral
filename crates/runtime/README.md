@@ -195,8 +195,9 @@ rethrows it as an unchecked `ExceptionInChainedOperatorException`, and
 ## Test support
 
 The `test-utils` feature exposes `test_utils` recording collaborators used by
-`tests/source_output.rs`, and available to later conformance tests that drive a
-source operator. The crate also dev-depends on itself with that feature so its
-tests see the same module; the architecture checker allows a self edge only as a
-dev-dependency that names at least one feature, and it rejects activating any
-crate's `test-utils` feature outside dev-dependencies or through `default`.
+`tests/source_output.rs` and by the cross-crate source-operator conformance test
+in `koral-connector-conformance`. The crate also dev-depends on itself with that
+feature so its tests see the same module; the architecture checker allows a self
+edge only as a dev-dependency that names at least one feature, and it rejects
+activating any crate's `test-utils` feature outside dev-dependencies or through
+`default`.

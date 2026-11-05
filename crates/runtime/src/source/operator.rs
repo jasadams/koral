@@ -40,7 +40,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 /// Flink's internal `DataInputStatus`.
@@ -70,7 +70,7 @@ pub trait OperatorEventGateway {
 /// `AvailabilityProvider.AVAILABLE`.
 #[derive(Clone)]
 pub struct AvailabilityFuture {
-    state: Rc<Mutex<AvailabilityState>>,
+    state: Arc<Mutex<AvailabilityState>>,
 }
 
 struct AvailabilityState {
@@ -81,7 +81,7 @@ struct AvailabilityState {
 impl AvailabilityFuture {
     fn new(reader: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> Self {
         Self {
-            state: Rc::new(Mutex::new(AvailabilityState {
+            state: Arc::new(Mutex::new(AvailabilityState {
                 complete: false,
                 reader: Some(reader),
             })),
@@ -90,7 +90,7 @@ impl AvailabilityFuture {
 
     fn complete_now() -> Self {
         Self {
-            state: Rc::new(Mutex::new(AvailabilityState {
+            state: Arc::new(Mutex::new(AvailabilityState {
                 complete: true,
                 reader: None,
             })),
@@ -106,7 +106,7 @@ impl AvailabilityFuture {
 
 impl PartialEq for AvailabilityFuture {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.state, &other.state)
+        Arc::ptr_eq(&self.state, &other.state)
     }
 }
 
@@ -395,6 +395,15 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
                 }
             }
         }
+        self.finished.clone()
+    }
+
+    /// The operator's completion future, shared by every `stop` call.
+    ///
+    /// Exposed so a caller can observe lifecycle ordering without racing the
+    /// stop call; the future is completed when the operator is stopped
+    /// no-drain or finished.
+    pub fn completion_future(&self) -> CompletableFuture<()> {
         self.finished.clone()
     }
 

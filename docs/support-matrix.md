@@ -48,9 +48,9 @@ Mappings to the pinned Flink files are in the
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 
-Not implemented: the source operator, checkpoint coordination and storage,
-connector definitions and configuration, record formats, row-credit flow control,
-post-commit topology, and any file or Kafka connector.
+Not implemented: checkpoint coordination and storage, connector definitions and
+configuration, record formats, row-credit flow control, post-commit topology, and
+any file or Kafka connector.
 
 ## Kafka client feasibility
 

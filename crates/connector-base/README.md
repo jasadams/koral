@@ -231,9 +231,9 @@ EOF/rate-limit features are constructor-final, matching upstream.
 
 Known port boundaries: the Guava-backed `perSecond` strategy is an external-library
 feature (like the JVM/MDC exclusions); the traits remain available for a connector
-implementation. `SourceOperator`'s eager split-output pre-registration belongs to
-the later source-operator/runtime integration; the reader base creates split
-outputs on first use and the tests pre-register explicitly where needed.
+implementation. `SourceOperator` performs eager split-output pre-registration in
+`emit_next`/`handle_add_splits`; this reader base still creates its own split
+outputs on first use, and the tests pre-register explicitly where needed.
 `close(timeout)` keeps the manager-helper semantics above and is not participant
 Closed.
 
@@ -301,18 +301,19 @@ target adds `flink_reader_context_is_shared_with_the_start_hook`.
 
 ## Integration gaps
 
-The next slice must supply graph-facing source controls, source coordination and
-connector-owned recovery. The queue does not close automatically on producer
-exhaustion and does not declare source End outside the reader's upstream End
-logic. The reader/fetcher owner must explicitly notify control/error changes and
-supervise tasks through shutdown.
+The next slice must supply graph-facing source controls and connector-owned
+recovery. The queue does not close automatically on producer exhaustion and does
+not declare source End outside the reader's upstream End logic. The reader/fetcher
+owner must explicitly notify control/error changes and supervise tasks through
+shutdown.
 
-The source operator, source coordinator and checkpoint integration are not implemented.
-Generic items can represent caller-owned batches; this alone does not establish
-those batches' admission or recovery correctness. Parent canonical documentation
-owns the approved architecture/status changes. The new classified connector-base
-role allows only `koral-connector-api`, Tokio and the owner-pinned `parking_lot` in
-this slice; no contract crate gains an implementation dependency and
+The source operator and source coordinator are implemented in `koral-runtime`;
+the checkpoint integration and concrete connectors remain future slices. Generic
+items can represent caller-owned batches; this alone does not establish those
+batches' admission or recovery correctness. Parent canonical documentation owns
+the approved architecture/status changes. The classified connector-base role
+allows only `koral-connector-api`, Tokio and the owner-pinned `parking_lot` in this
+slice; no contract crate gains an implementation dependency and
 conformance/test-support leakage remains forbidden.
 
 Focused checks: `RUSTC_WRAPPER= scripts/check test -p koral-connector-base --locked`

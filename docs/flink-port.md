@@ -67,7 +67,7 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | A sink failure during watermark or status emission panics | Flink rethrows it as an unchecked `ExceptionInChainedOperatorException`; `WatermarkOutput` has no error channel, while record emission still returns `io::Result` |
 | The source output allocates a `StreamRecord` per record; Java reuses one | Rust ownership cannot hand out a reused mutable record while retaining the value for the watermark generator; observable behaviour is unchanged |
 | `TimestampsAndWatermarks` has no `pauseOrResumeSplits`, and its generators come from `WatermarkGeneratorFactory` instead of `WatermarkStrategy` | Watermark alignment is deferred, and Koral has no `WatermarkStrategy`/metrics-context port; the assigner and generator contracts are separate |
-| `SourceOperator::emit_next` takes a shared `Rc<RefCell<dyn DataOutput<T>>>` and caches the reader's availability future as an `Rc`; the first output is pinned for the operator's lifetime | Java passes one reused mutable output and returns the same `CompletableFuture`; Rust needs shared ownership and the trait's boxed future cannot be cloned. Flink asserts later outputs are the same instance; this port documents that later arguments are ignored |
+| `SourceOperator::emit_next` takes a shared `Rc<RefCell<dyn DataOutput<T>>>` and caches the reader's availability future in a cloneable shared future (`Arc<Mutex<...>>`); the first output is pinned for the operator's lifetime | Java passes one reused mutable output and returns the same `CompletableFuture`; Rust needs shared ownership and the trait's boxed future cannot be cloned. Flink asserts later outputs are the same instance; this port documents that later arguments are ignored |
 | `SourceOperator::initialize_state` takes restored splits directly and `snapshot_state` returns them | The operator-state backend and task-side checkpoint plumbing are deferred; the caller supplies/consumes the split list |
 | `SourceOperator::close` returns the reader's async close future for the task integration to drive | The operator has no injected executor and must not block; dropping the reader does not run the future |
 | `SourceOperator` stop handles drain and no-drain only | Savepoint/final-checkpoint modes belong to the deferred task-side integration |
@@ -100,6 +100,7 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `TimestampsAndWatermarks` (+ listener, generator factory) | `runtime` `source::timestamps` | Done |
 | `ProgressiveTimestampsAndWatermarks`, `NoOpTimestampsAndWatermarks` | `runtime` `source::timestamps` | Done (metrics/alignment/input-activity clocks deferred) |
 | `SourceOperator` | `runtime` `source::operator` | Done (no metrics, alignment, backlog, latency or task-side checkpoint wiring) |
+| `SourceReaderBase` per-split watermarks behind `SourceOperator` | `connector-conformance` | Done (cross-crate conformance) |
 | `ProcessingTimeService` | `runtime` `processing_time` | Done (contract and deterministic test service; production driver not built) |
 | `Source`, `SplitEnumerator`, `SourceReader`, `Boundedness` | `connector-api` `source` | Done (interfaces) |
 | `SimpleVersionedSerializer`, `SimpleVersionedSerialization` | `connector-api` `io` | Done |
@@ -143,10 +144,9 @@ of the ones we need.
 
 ## Next steps
 
-1. Port `SourceReaderBase`'s per-split-watermark conformance behind `SourceOperator`.
-2. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
+1. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
    (passed on rerun and 100/100 repeats; cause unknown).
-3. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`
+2. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`
    wiring, in Flink's model. Row-based backpressure (previously `RowCredit`) returns
    when the runtime needs flow control.
-4. Then the file and Kafka connectors.
+3. Then the file and Kafka connectors.

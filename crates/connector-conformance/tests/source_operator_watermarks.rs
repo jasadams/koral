@@ -116,6 +116,12 @@ impl DataOutput<koral_connector_base::test_utils::TestRecord> for CollectingOutp
 
 #[tokio::test(flavor = "multi_thread")]
 async fn per_split_watermarks_behind_source_operator() {
+    for emit_before_split_addition in [false, true] {
+        run_scenario(emit_before_split_addition).await;
+    }
+}
+
+async fn run_scenario(emit_before_split_addition: bool) {
     let (mock, _events) = MockReader::new();
     let factory = mock.clone();
     let context = Rc::new(RecordingReaderContext::new()) as Rc<dyn SourceReaderContext>;
@@ -156,8 +162,25 @@ async fn per_split_watermarks_behind_source_operator() {
         "localhost".to_owned(),
         false,
     );
-    operator.initialize_state(vec![Split::new("0", 0), Split::new("1", 0)]);
+    let output = CollectingOutput::new();
+    let records = output.records.clone();
+    let watermarks = output.watermarks.clone();
+    let shared = output.shared();
+    operator.initialize_state(Vec::new());
     operator.open().expect("the operator opens");
+    if emit_before_split_addition {
+        assert_eq!(
+            operator.emit_next(shared.clone()).expect("the first poll"),
+            DataInputStatus::NothingAvailable
+        );
+    }
+    operator.handle_operator_event(Box::new(
+        koral_runtime::source::event::AddSplitEvent::new(
+            &[Split::new("0", 0), Split::new("1", 0)],
+            &SplitSerializer,
+        )
+        .expect("the splits serialize"),
+    ));
 
     mock.emit(
         Batch::empty()
@@ -166,15 +189,19 @@ async fn per_split_watermarks_behind_source_operator() {
     );
     mock.stop();
 
-    let output = CollectingOutput::new();
-    let records = output.records.clone();
-    let watermarks = output.watermarks.clone();
-    let shared = output.shared();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut checked_three = false;
     loop {
         let status = operator
             .emit_next(shared.clone())
             .expect("the source reader polls");
+        if !checked_three && records.borrow().len() >= 3 {
+            assert!(
+                watermarks.borrow().is_empty(),
+                "no watermark may be emitted after the first three records while the second split has not reported"
+            );
+            checked_three = true;
+        }
         if records.borrow().len() >= 6 || status == DataInputStatus::EndOfInput {
             break;
         }
@@ -185,6 +212,7 @@ async fn per_split_watermarks_behind_source_operator() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
+    assert!(checked_three, "the three-record phase was observed");
 
     let mut records = records.borrow().clone();
     records.sort_unstable();

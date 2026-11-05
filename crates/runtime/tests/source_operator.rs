@@ -38,6 +38,8 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Waker};
 
 struct RecordTimestampAssigner;
@@ -410,4 +412,60 @@ fn a_finished_operator_does_not_transition_to_drained() {
         harness.operator.emit_next(output).expect("poll succeeds"),
         DataInputStatus::EndOfInput
     );
+}
+
+#[test]
+fn emit_next_force_completes_a_previously_returned_availability_clone() {
+    let mut reader = reader();
+    reader.poll_status = Some(InputStatus::NothingAvailable);
+    let mut harness = harness(reader, false);
+    harness.operator.initialize_state(Vec::new());
+    harness.operator.open().expect("open succeeds");
+    let output = CollectingDataOutput::<i64>::new().shared();
+
+    operator_poll(&mut harness.operator, &output);
+    let mut future = harness.operator.is_available();
+    assert!(!availability_ready(&mut future));
+
+    operator_poll(&mut harness.operator, &output);
+    assert!(availability_ready(&mut future));
+}
+
+#[test]
+fn no_drain_completes_the_pre_stop_availability_clone() {
+    let mut reader = reader();
+    reader.poll_status = Some(InputStatus::NothingAvailable);
+    let mut harness = harness(reader, false);
+    harness.operator.initialize_state(Vec::new());
+    harness.operator.open().expect("open succeeds");
+    let output = CollectingDataOutput::<i64>::new().shared();
+
+    operator_poll(&mut harness.operator, &output);
+    let mut future = harness.operator.is_available();
+    assert!(!availability_ready(&mut future));
+
+    let observed_ready = Arc::new(AtomicBool::new(false));
+    let mut callback_future = future.clone();
+    let observed = observed_ready.clone();
+    let completion = harness.operator.completion_future();
+    completion.when_complete(Box::new(move |_| {
+        observed.store(availability_ready(&mut callback_future), Ordering::SeqCst);
+    }));
+    assert!(!observed_ready.load(Ordering::SeqCst));
+
+    harness.operator.stop(StopMode::NoDrain);
+
+    // Upstream forces availability before completing `finished`; a callback
+    // registered before stop must therefore observe the pre-stop clone ready.
+    assert!(observed_ready.load(Ordering::SeqCst));
+    assert!(availability_ready(&mut future));
+}
+
+fn operator_poll(
+    operator: &mut SourceOperator<i64, TestSplit>,
+    output: &koral_runtime::source::SharedDataOutput<i64>,
+) {
+    operator
+        .emit_next(output.clone())
+        .expect("the poll succeeds");
 }
