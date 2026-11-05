@@ -11,50 +11,175 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Modified for Koral from flink-runtime
-// streaming.api.operators.source.SourceOutputWithWatermarks and flink-core
-// SourceOutput at the module pin. Flink's WatermarkToDataOutput adapter is not
-// ported; callers pass the on-event and periodic watermark outputs directly, and
-// the `RecordOutput` seam stands in for PushingAsyncDataInput.DataOutput until
-// that carrier is ported.
+// streaming.api.operators.source.SourceOutputWithWatermarks,
+// streaming.api.operators.source.WatermarkToDataOutput,
+// streaming.runtime.io.PushingAsyncDataInput.DataOutput and flink-core
+// SourceOutput at the module pin.
 
-//! Flink's `SourceOutputWithWatermarks`: records go to one output, event-time
-//! watermarks to a (possibly different) watermark output.
+//! Flink's source-side output stack: the record/watermark/status sink
+//! (`DataOutput`), the `WatermarkOutput` adapter (`WatermarkToDataOutput`) and
+//! `SourceOutputWithWatermarks`.
 //!
-//! This output does not emit periodic watermarks automatically;
-//! [`SourceOutputWithWatermarks::emit_periodic_watermark`] must be called by the
-//! owner of the periodic clock.
+//! The output is shared through `Rc<RefCell<...>>`, the Rust mapping for Java's
+//! single reused `DataOutput` instance passed to `SourceOperator.emitNext`.
 
+use crate::source::timestamps::{NoOpWatermarkUpdateListener, WatermarkUpdateListener};
+use crate::streamrecord::StreamRecord;
+use crate::watermarkstatus::WatermarkStatus;
 use koral_connector_api::eventtime::{
     NO_TIMESTAMP, TimestampAssigner, Watermark, WatermarkGenerator, WatermarkOutput,
 };
 use koral_connector_api::source::SourceOutput;
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 
-/// The record side of `SourceOutputWithWatermarks`.
+/// A shared record/watermark/status sink.
+pub type SharedDataOutput<T> = Rc<RefCell<dyn DataOutput<T>>>;
+
+/// A shared watermark output.
+pub type SharedWatermarkOutput = Rc<RefCell<dyn WatermarkOutput>>;
+
+/// A shared timestamp assigner.
+pub type SharedTimestampAssigner<T> = Rc<RefCell<dyn TimestampAssigner<T>>>;
+
+/// Flink's `PushingAsyncDataInput.DataOutput`: the sink for one stream element.
 ///
-/// Flink writes a reused `StreamRecord` into `PushingAsyncDataInput.DataOutput`.
-/// The smallest mapping is a borrowed record plus its assigned timestamp.
-/// Borrowing keeps the event available for the watermark generator after the
-/// record has been emitted, exactly as the upstream ordering requires.
-pub trait RecordOutput<T> {
-    fn emit_record(&mut self, record: &T, timestamp: i64) -> io::Result<()>;
+/// Flink also has latency-marker, record-attribute and datastream-watermark
+/// methods on this interface. Those carriers and their deferred features are not
+/// ported; the source operator's three-element contract is complete here.
+///
+/// Record emission borrows the record because Flink reuses one `StreamRecord`
+/// instance and the source output must feed the same value to the watermark
+/// generator after emitting it.
+pub trait DataOutput<T> {
+    fn emit_record(&mut self, record: &StreamRecord<T>) -> io::Result<()>;
+
+    fn emit_watermark(&mut self, watermark: Watermark) -> io::Result<()>;
+
+    fn emit_watermark_status(&mut self, status: WatermarkStatus) -> io::Result<()>;
 }
 
-/// Flink's `SourceOutputWithWatermarks`.
+/// An adapter from [`WatermarkOutput`] to a [`DataOutput`].
+///
+/// Watermark emission is monotonic: a watermark that does not advance the
+/// maximum is dropped, but emitting any watermark still marks the output active,
+/// as upstream does. A `DataOutput` failure is fatal because Flink rethrows it as
+/// an unchecked `ExceptionInChainedOperatorException`; `WatermarkOutput` has no
+/// error channel.
+pub struct WatermarkToDataOutput<T> {
+    output: SharedDataOutput<T>,
+    watermark_emitted: Rc<RefCell<dyn WatermarkUpdateListener>>,
+    max_watermark_so_far: i64,
+    is_idle: bool,
+}
+
+impl<T> WatermarkToDataOutput<T> {
+    /// Creates an output with a listener that ignores updates, as Flink's
+    /// testing constructor does.
+    pub fn new(output: SharedDataOutput<T>) -> Self {
+        Self::with_listener(output, Rc::new(RefCell::new(NoOpWatermarkUpdateListener)))
+    }
+
+    /// Creates an output that reports updates to `watermark_emitted`.
+    pub fn with_listener(
+        output: SharedDataOutput<T>,
+        watermark_emitted: Rc<RefCell<dyn WatermarkUpdateListener>>,
+    ) -> Self {
+        Self {
+            output,
+            watermark_emitted,
+            max_watermark_so_far: i64::MIN,
+            is_idle: false,
+        }
+    }
+
+    fn emit_status(&mut self, status: WatermarkStatus) {
+        self.output
+            .borrow_mut()
+            .emit_watermark_status(status)
+            .unwrap_or_else(|error| panic!("failed to emit watermark status: {error}"));
+    }
+
+    fn mark_active_internally(&mut self) -> bool {
+        if !self.is_idle {
+            return true;
+        }
+
+        self.emit_status(WatermarkStatus::ACTIVE);
+        self.watermark_emitted.borrow_mut().update_idle(false);
+        self.is_idle = false;
+        false
+    }
+}
+
+impl<T> WatermarkOutput for WatermarkToDataOutput<T> {
+    fn emit_watermark(&mut self, watermark: Watermark) {
+        let new_watermark = watermark.timestamp();
+        let watermark_advanced = new_watermark > self.max_watermark_so_far;
+        if watermark_advanced {
+            self.max_watermark_so_far = new_watermark;
+            self.watermark_emitted
+                .borrow_mut()
+                .update_current_effective_watermark(self.max_watermark_so_far);
+        }
+
+        // Emitting a watermark implicitly marks this output active, independently
+        // of whether the watermark advances the effective watermark. Otherwise a
+        // source that resumes with watermarks that are not larger than the max
+        // watermark so far would stay idle downstream.
+        self.mark_active_internally();
+
+        if !watermark_advanced {
+            return;
+        }
+
+        self.output
+            .borrow_mut()
+            .emit_watermark(watermark)
+            .unwrap_or_else(|error| panic!("failed to emit watermark: {error}"));
+    }
+
+    fn mark_idle(&mut self) {
+        if self.is_idle {
+            return;
+        }
+
+        self.emit_status(WatermarkStatus::IDLE);
+        self.watermark_emitted.borrow_mut().update_idle(true);
+        self.is_idle = true;
+    }
+
+    fn mark_active(&mut self) {
+        self.mark_active_internally();
+    }
+}
+
+/// Flink's `SourceOutputWithWatermarks`: records go to one output, event-time
+/// watermarks to a (possibly different) watermark output.
+///
+/// This output does not emit periodic watermarks automatically;
+/// [`Self::emit_periodic_watermark`] must be called by the owner of the periodic
+/// clock.
 pub struct SourceOutputWithWatermarks<T> {
-    records_output: Box<dyn RecordOutput<T>>,
-    timestamp_assigner: Box<dyn TimestampAssigner<T>>,
+    records_output: SharedDataOutput<T>,
+    timestamp_assigner: SharedTimestampAssigner<T>,
     watermark_generator: Box<dyn WatermarkGenerator<T>>,
-    on_event_watermark_output: Box<dyn WatermarkOutput>,
-    periodic_watermark_output: Box<dyn WatermarkOutput>,
+    on_event_watermark_output: SharedWatermarkOutput,
+    periodic_watermark_output: SharedWatermarkOutput,
 }
 
 impl<T> SourceOutputWithWatermarks<T> {
+    /// Creates an output with separate on-event and periodic watermark outputs.
+    ///
+    /// The main output passes the same `WatermarkToDataOutput` handle for both,
+    /// as Flink does; split-local outputs pass the immediate and deferred
+    /// multiplexer outputs.
     pub fn with_separate_outputs(
-        records_output: Box<dyn RecordOutput<T>>,
-        on_event_watermark_output: Box<dyn WatermarkOutput>,
-        periodic_watermark_output: Box<dyn WatermarkOutput>,
-        timestamp_assigner: Box<dyn TimestampAssigner<T>>,
+        records_output: SharedDataOutput<T>,
+        on_event_watermark_output: SharedWatermarkOutput,
+        periodic_watermark_output: SharedWatermarkOutput,
+        timestamp_assigner: SharedTimestampAssigner<T>,
         watermark_generator: Box<dyn WatermarkGenerator<T>>,
     ) -> Self {
         Self {
@@ -66,10 +191,10 @@ impl<T> SourceOutputWithWatermarks<T> {
         }
     }
 
-    /// Emit a periodic watermark generated by the configured generator.
+    /// Emits a periodic watermark generated by the configured generator.
     pub fn emit_periodic_watermark(&mut self) {
         self.watermark_generator
-            .on_periodic_emit(self.periodic_watermark_output.as_mut());
+            .on_periodic_emit(&mut *self.periodic_watermark_output.borrow_mut());
     }
 }
 
@@ -81,16 +206,17 @@ impl<T> SourceOutput<T> for SourceOutputWithWatermarks<T> {
     fn collect_with_timestamp(&mut self, record: T, timestamp: i64) -> io::Result<()> {
         let assigned_timestamp = self
             .timestamp_assigner
+            .borrow_mut()
             .extract_timestamp(&record, timestamp);
 
         // IMPORTANT, as upstream: the event is emitted before the watermark
         // generator sees it, so a generated watermark never precedes its event.
-        self.records_output
-            .emit_record(&record, assigned_timestamp)?;
+        let record = StreamRecord::with_timestamp(record, assigned_timestamp);
+        self.records_output.borrow_mut().emit_record(&record)?;
         self.watermark_generator.on_event(
-            &record,
+            record.value(),
             assigned_timestamp,
-            self.on_event_watermark_output.as_mut(),
+            &mut *self.on_event_watermark_output.borrow_mut(),
         );
         Ok(())
     }
@@ -98,14 +224,16 @@ impl<T> SourceOutput<T> for SourceOutputWithWatermarks<T> {
 
 impl<T> WatermarkOutput for SourceOutputWithWatermarks<T> {
     fn emit_watermark(&mut self, watermark: Watermark) {
-        self.on_event_watermark_output.emit_watermark(watermark);
+        self.on_event_watermark_output
+            .borrow_mut()
+            .emit_watermark(watermark);
     }
 
     fn mark_idle(&mut self) {
-        self.on_event_watermark_output.mark_idle();
+        self.on_event_watermark_output.borrow_mut().mark_idle();
     }
 
     fn mark_active(&mut self) {
-        self.on_event_watermark_output.mark_active();
+        self.on_event_watermark_output.borrow_mut().mark_active();
     }
 }

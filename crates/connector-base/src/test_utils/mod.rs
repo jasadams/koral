@@ -285,8 +285,11 @@ impl WatermarkOutput for RecordingWatermarkOutput {
 
 /// The record side of a reader test output.
 ///
-/// Production uses `koral_runtime::source::output::RecordOutput`; this crate
-/// must not depend on the runtime, so the test double keeps its own seam.
+/// Production uses `koral_runtime::source::output::DataOutput`; this crate
+/// must not depend on the runtime, so the test double keeps its own seam. The
+/// local seam is deliberately narrower: it takes the record and timestamp
+/// directly instead of a `StreamRecord`, because the reader tests do not build
+/// runtime carriers.
 pub trait TestRecordOutput {
     fn emit_record(&mut self, record: &TestRecord, timestamp: i64) -> io::Result<()>;
 }

@@ -63,6 +63,10 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | Coordinator thread names append the job id but not the job name | Rust `Context` exposes the job id only; Flink appends both |
 | Close drainer runs on its own named `std::thread` | Mirrors Flink's cached-pool guarantee |
 | Rust precondition panics, `close` returns `()` | Idiomatic equivalents of Java checks |
+| `DataOutput` is shared as `Rc<RefCell<dyn DataOutput<T>>>`; record emission borrows the `StreamRecord` | Java passes and reuses one mutable output and record; Rust has no shared mutable reference, and the source output must retain the value for the watermark generator after emitting it |
+| A sink failure during watermark or status emission panics | Flink rethrows it as an unchecked `ExceptionInChainedOperatorException`; `WatermarkOutput` has no error channel, while record emission still returns `io::Result` |
+| The source output allocates a `StreamRecord` per record; Java reuses one | Rust ownership cannot hand out a reused mutable record while retaining the value for the watermark generator; observable behaviour is unchanged |
+| `TimestampsAndWatermarks` has no `pauseOrResumeSplits`, and its generators come from `WatermarkGeneratorFactory` instead of `WatermarkStrategy` | Watermark alignment is deferred, and Koral has no `WatermarkStrategy`/metrics-context port; the assigner and generator contracts are separate |
 | `SplitEnumeratorContext` is `Send + Sync`; `SourceReader::is_available` returns a `'static` boxed future and `close` is async | The coordinator shares one context across its executors; the operator retains the availability future without borrowing the reader and joins native fetch tasks on close. The availability contract is unchanged: a returned future must complete once data arrives |
 | Source checkpoint ids are `u64` | Rust has no in-band `-1`; the batch-snapshot sentinel that needs `Option` arrives with that feature |
 | `Source: Send + Sync`, `SplitEnumerator: Send`, `SplitEnumeratorContext: Send + Sync` | The coordinator, its executors and the operator share these values across threads; Java serializes the source per subtask instead |
@@ -87,6 +91,10 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `Watermark`, `WatermarkOutput`, `WatermarkGenerator`, `TimestampAssigner`, `WatermarkOutputMultiplexer` | `connector-api` `eventtime` | Done |
 | `Clock`, `SystemClock` | `connector-api` `util::clock` | Done |
 | `SourceOutputWithWatermarks` | `runtime` `source::output` | Done |
+| `DataOutput`, `WatermarkToDataOutput` | `runtime` `source::output` | Done |
+| `StreamRecord`, `WatermarkStatus` | `runtime` `streamrecord`, `watermarkstatus` | Done |
+| `TimestampsAndWatermarks` (+ listener, generator factory) | `runtime` `source::timestamps` | Done (contract; progressive/no-op implementations with `SourceOperator`) |
+| `ProcessingTimeService` | `runtime` `processing_time` | Done (contract and deterministic test service; production driver not built) |
 | `Source`, `SplitEnumerator`, `SourceReader`, `Boundedness` | `connector-api` `source` | Done (interfaces) |
 | `SimpleVersionedSerializer`, `SimpleVersionedSerialization` | `connector-api` `io` | Done |
 | `OperatorCoordinator` (+ `Context`, `SubtaskGateway`, `Provider`), `ComponentClosingUtils` | `runtime` `coordination` | Done (see README for non-ports) |

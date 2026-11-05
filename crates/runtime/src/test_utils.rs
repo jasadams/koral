@@ -18,34 +18,120 @@
 //! Reusable recording collaborators. Enabled by the `test-utils` feature and by
 //! this crate's own tests; it is never part of a production dependency closure.
 
-use crate::source::RecordOutput;
+use crate::processing_time::{ProcessingTimeCallback, ProcessingTimeService, TimerHandle};
+use crate::source::{DataOutput, SharedDataOutput};
+use crate::streamrecord::StreamRecord;
+use crate::watermarkstatus::WatermarkStatus;
 use koral_connector_api::eventtime::{Watermark, WatermarkOutput};
+use koral_connector_api::util::clock::Clock;
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
-/// Records every emitted record with its assigned timestamp.
-pub struct RecordingRecordOutput<T> {
+/// Records every emitted record and the watermark/status side events.
+pub struct RecordingDataOutput<T> {
     pub records: Rc<RefCell<Vec<(T, i64)>>>,
+    pub watermarks: Rc<RefCell<Vec<i64>>>,
+    pub statuses: Rc<RefCell<Vec<WatermarkStatus>>>,
 }
 
-impl<T> RecordingRecordOutput<T> {
+impl<T> RecordingDataOutput<T> {
     pub fn new() -> Self {
         Self {
             records: Rc::new(RefCell::new(Vec::new())),
+            watermarks: Rc::new(RefCell::new(Vec::new())),
+            statuses: Rc::new(RefCell::new(Vec::new())),
         }
+    }
+
+    pub fn shared(self) -> SharedDataOutput<T>
+    where
+        T: Clone + 'static,
+    {
+        Rc::new(RefCell::new(self))
     }
 }
 
-impl<T> Default for RecordingRecordOutput<T> {
+impl<T> Default for RecordingDataOutput<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Clone> RecordOutput<T> for RecordingRecordOutput<T> {
-    fn emit_record(&mut self, record: &T, timestamp: i64) -> io::Result<()> {
-        self.records.borrow_mut().push((record.clone(), timestamp));
+impl<T: Clone> DataOutput<T> for RecordingDataOutput<T> {
+    fn emit_record(&mut self, record: &StreamRecord<T>) -> io::Result<()> {
+        self.records
+            .borrow_mut()
+            .push((record.value().clone(), record.timestamp()));
+        Ok(())
+    }
+
+    fn emit_watermark(&mut self, watermark: Watermark) -> io::Result<()> {
+        self.watermarks.borrow_mut().push(watermark.timestamp());
+        Ok(())
+    }
+
+    fn emit_watermark_status(&mut self, status: WatermarkStatus) -> io::Result<()> {
+        self.statuses.borrow_mut().push(status);
+        Ok(())
+    }
+}
+
+/// One collected stream element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataOutputEvent<T> {
+    Record(StreamRecord<T>),
+    Watermark(Watermark),
+    WatermarkStatus(WatermarkStatus),
+}
+
+/// Flink's `CollectingDataOutput`: records every emitted element.
+pub struct CollectingDataOutput<T> {
+    pub events: Rc<RefCell<Vec<DataOutputEvent<T>>>>,
+}
+
+impl<T> CollectingDataOutput<T> {
+    pub fn new() -> Self {
+        Self {
+            events: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    pub fn shared(self) -> SharedDataOutput<T>
+    where
+        T: Clone + 'static,
+    {
+        Rc::new(RefCell::new(self))
+    }
+}
+
+impl<T> Default for CollectingDataOutput<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> DataOutput<T> for CollectingDataOutput<T> {
+    fn emit_record(&mut self, record: &StreamRecord<T>) -> io::Result<()> {
+        self.events
+            .borrow_mut()
+            .push(DataOutputEvent::Record(record.clone()));
+        Ok(())
+    }
+
+    fn emit_watermark(&mut self, watermark: Watermark) -> io::Result<()> {
+        self.events
+            .borrow_mut()
+            .push(DataOutputEvent::Watermark(watermark));
+        Ok(())
+    }
+
+    fn emit_watermark_status(&mut self, status: WatermarkStatus) -> io::Result<()> {
+        self.events
+            .borrow_mut()
+            .push(DataOutputEvent::WatermarkStatus(status));
         Ok(())
     }
 }
@@ -200,5 +286,298 @@ impl TestExecutor {
 impl crate::executor_notifier::Executor for TestExecutor {
     fn execute(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         self.tasks.lock().unwrap().push(task);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestTimerState {
+    Created,
+    Cancelled,
+    Done,
+}
+
+/// A timer handle for [`TestProcessingTimeService`].
+pub struct TestTimerHandle {
+    state: Rc<Cell<TestTimerState>>,
+}
+
+impl TimerHandle for TestTimerHandle {
+    fn cancel(&self) -> bool {
+        if self.state.get() == TestTimerState::Created {
+            self.state.set(TestTimerState::Cancelled);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state.get() == TestTimerState::Cancelled
+    }
+}
+
+struct QueuedTimer {
+    timestamp: i64,
+    sequence: u64,
+    callback: Rc<RefCell<Box<dyn ProcessingTimeCallback>>>,
+    period: Option<i64>,
+    state: Rc<Cell<TestTimerState>>,
+}
+
+/// Flink's `ManualMSClock`: the test service's absolute and relative readings
+/// are the same manually advanced millisecond value.
+#[derive(Clone, Default)]
+struct TestClock {
+    current_time: Arc<AtomicI64>,
+}
+
+impl TestClock {
+    fn new(timestamp: i64) -> Self {
+        Self {
+            current_time: Arc::new(AtomicI64::new(timestamp)),
+        }
+    }
+
+    fn get(&self) -> i64 {
+        self.current_time.load(Ordering::SeqCst)
+    }
+
+    fn set(&self, timestamp: i64) {
+        self.current_time.store(timestamp, Ordering::SeqCst);
+    }
+}
+
+impl Clock for TestClock {
+    fn absolute_time_millis(&self) -> i64 {
+        self.get()
+    }
+
+    fn relative_time_millis(&self) -> i64 {
+        self.get()
+    }
+
+    fn relative_time_nanos(&self) -> i64 {
+        self.get().saturating_mul(1_000_000)
+    }
+}
+
+struct TestProcessingTimeServiceInner {
+    clock: TestClock,
+    quiesced: Cell<bool>,
+    terminated: Cell<bool>,
+    queue: RefCell<Vec<QueuedTimer>>,
+    next_sequence: Cell<u64>,
+}
+
+/// Flink's `TestProcessingTimeService`: timers fire only when the test advances
+/// the clock.
+#[derive(Clone)]
+pub struct TestProcessingTimeService {
+    inner: Rc<TestProcessingTimeServiceInner>,
+}
+
+impl TestProcessingTimeService {
+    /// Creates a service at `Long.MIN_VALUE`, as upstream's test service does.
+    pub fn new() -> Self {
+        Self::with_current_time(i64::MIN)
+    }
+
+    /// Creates a service at the given processing time.
+    pub fn with_current_time(timestamp: i64) -> Self {
+        Self {
+            inner: Rc::new(TestProcessingTimeServiceInner {
+                clock: TestClock::new(timestamp),
+                quiesced: Cell::new(false),
+                terminated: Cell::new(false),
+                queue: RefCell::new(Vec::new()),
+                next_sequence: Cell::new(0),
+            }),
+        }
+    }
+
+    /// Advances the clock and fires every timer whose deadline has passed.
+    pub fn advance(&self, delta: i64) {
+        self.set_current_time(self.get_current_processing_time().saturating_add(delta));
+    }
+
+    /// Sets the clock and fires every timer whose deadline has passed.
+    pub fn set_current_time(&self, timestamp: i64) {
+        self.inner.clock.set(timestamp);
+        self.maybe_fire_timers();
+    }
+
+    /// The number of timers that have not fired or been cancelled.
+    pub fn get_num_active_timers(&self) -> usize {
+        self.inner
+            .queue
+            .borrow()
+            .iter()
+            .filter(|timer| timer.state.get() == TestTimerState::Created)
+            .count()
+    }
+
+    /// Marks the service terminated; registering another timer panics.
+    pub fn shutdown_service(&self) {
+        self.inner.terminated.set(true);
+    }
+
+    fn next_sequence(&self) -> u64 {
+        let sequence = self.inner.next_sequence.get();
+        self.inner.next_sequence.set(sequence + 1);
+        sequence
+    }
+
+    fn enqueue(
+        &self,
+        timestamp: i64,
+        callback: Box<dyn ProcessingTimeCallback>,
+        period: Option<i64>,
+    ) -> Box<dyn TimerHandle> {
+        let state = Rc::new(Cell::new(TestTimerState::Created));
+        self.inner.queue.borrow_mut().push(QueuedTimer {
+            timestamp,
+            sequence: self.next_sequence(),
+            callback: Rc::new(RefCell::new(callback)),
+            period,
+            state: state.clone(),
+        });
+        Box::new(TestTimerHandle { state })
+    }
+
+    /// Upstream's quiesced service returns a mock future: the registration is
+    /// accepted, but the task is never scheduled.
+    fn mock_handle() -> Box<dyn TimerHandle> {
+        Box::new(TestTimerHandle {
+            state: Rc::new(Cell::new(TestTimerState::Created)),
+        })
+    }
+
+    fn maybe_fire_timers(&self) {
+        if self.inner.quiesced.get() {
+            return;
+        }
+
+        loop {
+            let now = self.inner.clock.get();
+            let timer = {
+                let mut queue = self.inner.queue.borrow_mut();
+                // Upstream polls due entries and discards cancelled ones; do the
+                // same so a cancelled timer cannot accumulate forever.
+                queue.retain(|timer| {
+                    timer.state.get() == TestTimerState::Created || timer.timestamp > now
+                });
+                let next = queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, timer)| {
+                        timer.state.get() == TestTimerState::Created && timer.timestamp <= now
+                    })
+                    .min_by_key(|(_, timer)| (timer.timestamp, timer.sequence))
+                    .map(|(index, _)| index);
+                match next {
+                    Some(index) => queue.remove(index),
+                    None => break,
+                }
+            };
+
+            if timer.state.get() != TestTimerState::Created {
+                continue;
+            }
+
+            timer
+                .callback
+                .borrow_mut()
+                .on_processing_time(timer.timestamp);
+
+            match timer.period {
+                Some(period) if timer.state.get() == TestTimerState::Created => {
+                    self.inner.queue.borrow_mut().push(QueuedTimer {
+                        timestamp: timer.timestamp.saturating_add(period),
+                        sequence: self.next_sequence(),
+                        callback: timer.callback,
+                        period: Some(period),
+                        state: timer.state,
+                    });
+                }
+                _ => {
+                    // A callback may have cancelled its own timer. Preserve that
+                    // state instead of overwriting it with Done, as upstream's
+                    // compareAndSet(CREATED, DONE) does.
+                    if timer.state.get() == TestTimerState::Created {
+                        timer.state.set(TestTimerState::Done);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for TestProcessingTimeService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessingTimeService for TestProcessingTimeService {
+    fn get_clock(&self) -> Arc<dyn Clock> {
+        Arc::new(self.inner.clock.clone())
+    }
+
+    fn get_current_processing_time(&self) -> i64 {
+        self.inner.clock.get()
+    }
+
+    fn register_timer(
+        &self,
+        timestamp: i64,
+        target: Box<dyn ProcessingTimeCallback>,
+    ) -> Box<dyn TimerHandle> {
+        if self.inner.terminated.get() {
+            panic!("terminated");
+        }
+        if self.inner.quiesced.get() {
+            return Self::mock_handle();
+        }
+        self.enqueue(timestamp, target, None)
+    }
+
+    fn schedule_at_fixed_rate(
+        &self,
+        callback: Box<dyn ProcessingTimeCallback>,
+        initial_delay: i64,
+        period: i64,
+    ) -> Box<dyn TimerHandle> {
+        if self.inner.terminated.get() {
+            panic!("terminated");
+        }
+        assert!(period > 0, "The period must be greater than 0.");
+        if self.inner.quiesced.get() {
+            return Self::mock_handle();
+        }
+        self.enqueue(
+            self.get_current_processing_time()
+                .saturating_add(initial_delay),
+            callback,
+            Some(period),
+        )
+    }
+
+    fn schedule_with_fixed_delay(
+        &self,
+        callback: Box<dyn ProcessingTimeCallback>,
+        initial_delay: i64,
+        period: i64,
+    ) -> Box<dyn TimerHandle> {
+        // For the test service there is no difference between fixed rate and
+        // fixed delay, as upstream's test implementation notes.
+        self.schedule_at_fixed_rate(callback, initial_delay, period)
+    }
+
+    fn quiesce(&self) -> crate::concurrent::CompletableFuture<()> {
+        if !self.inner.terminated.get() {
+            self.inner.quiesced.set(true);
+            self.inner.queue.borrow_mut().clear();
+        }
+        crate::concurrent::CompletableFuture::completed(())
     }
 }

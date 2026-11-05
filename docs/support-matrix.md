@@ -24,6 +24,8 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | ET1 | Event-time watermark generators and per-output watermark multiplexing | `crates/connector-api/tests/eventtime.rs`, `crates/connector-base/tests/reader.rs` |
 | ET2 | Absolute and relative clock readings on one process timeline | `crates/connector-api/tests/clock.rs` |
 | ET3 | Source output: record before generated watermark, no-timestamp value, watermark/idleness delegation, periodic emit | `crates/runtime/tests/source_output.rs` |
+| ET4 | Watermark-to-data-output adapter: monotonic watermarks, idle/active status transitions, effective-watermark/idleness listener callbacks | `crates/runtime/tests/watermark_to_data_output.rs` |
+| ET5 | Processing-time service: one-shot, cancelled, fixed-rate and fixed-delay timers, deadline order, quiesce suppression | `crates/runtime/tests/processing_time.rs` |
 | SA1 | Versioned serialization layout: version+length header, empty datum, lists, underflow rejection | `crates/connector-api/tests/serialization.rs` |
 | CO1 | Split-assignment history: incremental records, checkpoint snapshot/restore, completion pruning and failed-subtask return | `crates/runtime/tests/tracker.rs` |
 | CO2 | Hand-rolled future and injected-executor closing: callbacks, cross-thread wake, panic isolation, timeout, exceptional completion | `crates/runtime/tests/coordination.rs` |

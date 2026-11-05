@@ -225,7 +225,7 @@ output, and the pending removal is issued immediately after the emitter returns,
 including on error. This is the Rust mapping of Flink's non-thread-safe reader.
 
 `SourceEvent` is downcastable (`Any`) because Java callers cast marker events.
-`RecordOutput`/`SourceOutput::collect` are fallible so a downstream emission error
+`DataOutput`/`SourceOutput::collect` are fallible so a downstream emission error
 surfaces through `poll_next` as Java's chained-operator exception does. Optional
 EOF/rate-limit features are constructor-final, matching upstream.
 

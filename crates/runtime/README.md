@@ -10,6 +10,11 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `committer::CommitterOperator` | `sink.CommitterOperator` | Commits checkpoints as they complete, with retries; commits restored checkpoints before taking input |
 | `executor_notifier::ExecutorNotifier` | `runtime.source.coordinator.ExecutorNotifier` | Hands callbacks from a worker to the mailbox executor |
 | `source::output::SourceOutputWithWatermarks` | `streaming.api.operators.source.SourceOutputWithWatermarks` | Assigns timestamps, emits the record before the generated watermark, and emits periodic watermarks on demand |
+| `source::output::{DataOutput, WatermarkToDataOutput}` | `streaming.runtime.io.PushingAsyncDataInput.DataOutput`, `streaming.api.operators.source.WatermarkToDataOutput` | The record/watermark/status sink and the monotonic watermark-to-output adapter |
+| `source::timestamps::TimestampsAndWatermarks` | `streaming.api.operators.source.TimestampsAndWatermarks` | Event-time logic contract; the progressive and no-op implementations land with `SourceOperator` |
+| `streamrecord::StreamRecord` | `streaming.runtime.streamrecord.StreamRecord` | One value with an optional event-time timestamp |
+| `watermarkstatus::WatermarkStatus` | `streaming.runtime.watermarkstatus.WatermarkStatus` | Idle/active status emitted by a source |
+| `processing_time::ProcessingTimeService` | `streaming.runtime.tasks.ProcessingTimeService` | Injected processing-time clock, one-shot timers and periodic callbacks |
 | `coordination` | `operators.coordination.{OperatorCoordinator,ComponentClosingUtils}` | Coordinator/provider/gateway contracts and injected-executor closing |
 | `jobgraph::OperatorId` | `jobgraph.OperatorID` | A `u128` newtype |
 | `source::event` | `source.event.*` | Add-splits, no-more-splits, reader-registration, request-split and wrapped connector events |
@@ -145,7 +150,17 @@ message names only the target subtask.
 - Collector merge for rescaled state. Koral has no rescaling in scope.
 - Legacy SinkV1 committables and the global committer.
 - `hasGloballyReceivedAll` (the summary carries no subtask count; the committer path does not use it).
-- Metrics and the `UserCodeClassLoader`/`ProcessingTimeService` contexts.
+- Metrics and the `UserCodeClassLoader` contexts.
+- A production processing-time service. The contract and the deterministic test
+  service are ported; `ProcessingTimeCallback` and `TimerHandle` carry no `Send`
+  bound, so a future driver must run on the caller's task loop rather than on an
+  injected executor thread.
+- `DataOutput`'s latency-marker, record-attribute and datastream-watermark
+  methods; those carriers belong to deferred features.
+- `StreamRecord`'s `replace`, `copyTo` and `setValue` in-place reuse helpers.
+  Koral's ownership model constructs or copies a record instead. The source
+  output allocates one `StreamRecord` per record where Java reuses one; this is
+  the recorded Rust ownership difference.
 
 `CommitRequest` transitions used by the driver (`select_for_attempt`,
 `commit_if_no_error`) are `#[doc(hidden)]` on the connector-api type. Connectors
@@ -154,9 +169,14 @@ must not call them.
 The drivers depend only on `koral-connector-api` and `koral-types`. They do not
 depend on checkpoint, connector or conformance crates.
 
-`RecordOutput` is a Rust seam standing in for
-`PushingAsyncDataInput.DataOutput` until that carrier is ported; it is the only
-record sink `SourceOutputWithWatermarks` needs.
+`DataOutput` is the record/watermark/status sink. It is shared through
+`Rc<RefCell<...>>` because Flink passes one reused output instance to every
+`emitNext` call and `SourceOutputWithWatermarks` retains it. Record emission
+borrows the `StreamRecord` so the watermark generator can see the value after it
+has been emitted. A failure while emitting a watermark or status is fatal: Flink
+rethrows it as an unchecked `ExceptionInChainedOperatorException`, and
+`WatermarkOutput` has no error channel; record emission still returns
+`io::Result`.
 
 ## Test support
 

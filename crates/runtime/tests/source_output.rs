@@ -24,8 +24,11 @@ use koral_connector_api::eventtime::{
     WatermarkOutput,
 };
 use koral_connector_api::source::SourceOutput;
-use koral_runtime::source::{RecordOutput, SourceOutputWithWatermarks};
-use koral_runtime::test_utils::{RecordingRecordOutput, RecordingWatermarkOutput};
+use koral_runtime::source::SourceOutputWithWatermarks;
+use koral_runtime::source::output::{DataOutput, SharedDataOutput, SharedWatermarkOutput};
+use koral_runtime::streamrecord::StreamRecord;
+use koral_runtime::test_utils::{RecordingDataOutput, RecordingWatermarkOutput};
+use koral_runtime::watermarkstatus::WatermarkStatus;
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
@@ -37,15 +40,23 @@ struct OutputSequence {
     watermarks: Vec<i64>,
 }
 
-struct SequenceRecordOutput {
+struct SequenceDataOutput {
     sequence: Rc<RefCell<OutputSequence>>,
 }
 
-impl RecordOutput<i64> for SequenceRecordOutput {
-    fn emit_record(&mut self, record: &i64, timestamp: i64) -> io::Result<()> {
+impl DataOutput<i64> for SequenceDataOutput {
+    fn emit_record(&mut self, record: &StreamRecord<i64>) -> io::Result<()> {
         let mut sequence = self.sequence.borrow_mut();
         sequence.events.push("record");
-        sequence.records.push((*record, timestamp));
+        sequence.records.push((*record.value(), record.timestamp()));
+        Ok(())
+    }
+
+    fn emit_watermark(&mut self, _watermark: Watermark) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn emit_watermark_status(&mut self, _status: WatermarkStatus) -> io::Result<()> {
         Ok(())
     }
 }
@@ -94,19 +105,27 @@ impl TimestampAssigner<i64> for RecordTimestampAssigner {
     }
 }
 
+fn shared<T: 'static>(value: T) -> Rc<RefCell<T>> {
+    Rc::new(RefCell::new(value))
+}
+
 fn sequence_output(
     sequence: Rc<RefCell<OutputSequence>>,
     generator: Box<dyn WatermarkGenerator<i64>>,
 ) -> SourceOutputWithWatermarks<i64> {
+    let records: SharedDataOutput<i64> = Rc::new(RefCell::new(SequenceDataOutput {
+        sequence: sequence.clone(),
+    }));
+    let on_event: SharedWatermarkOutput = Rc::new(RefCell::new(SequenceWatermarkOutput {
+        sequence: sequence.clone(),
+    }));
+    let periodic: SharedWatermarkOutput =
+        Rc::new(RefCell::new(SequenceWatermarkOutput { sequence }));
     SourceOutputWithWatermarks::with_separate_outputs(
-        Box::new(SequenceRecordOutput {
-            sequence: sequence.clone(),
-        }),
-        Box::new(SequenceWatermarkOutput {
-            sequence: sequence.clone(),
-        }),
-        Box::new(SequenceWatermarkOutput { sequence }),
-        Box::new(RecordTimestampAssigner),
+        records,
+        on_event,
+        periodic,
+        shared(RecordTimestampAssigner),
         generator,
     )
 }
@@ -137,17 +156,17 @@ fn events_are_before_watermarks() {
 fn delegates_watermarks_idleness_and_periodic_emission() {
     let on_event = RecordingWatermarkOutput::new();
     let periodic = RecordingWatermarkOutput::new();
-    let records = RecordingRecordOutput::<i64>::new();
+    let records = RecordingDataOutput::<i64>::new();
     let on_event_log = on_event.watermarks.clone();
     let on_event_idle = on_event.idle.clone();
     let on_event_active = on_event.active.clone();
     let periodic_log = periodic.watermarks.clone();
 
     let mut output = SourceOutputWithWatermarks::with_separate_outputs(
-        Box::new(records),
-        Box::new(on_event),
-        Box::new(periodic),
-        Box::new(RecordTimestampAssigner),
+        records.shared(),
+        shared(on_event),
+        shared(periodic),
+        shared(RecordTimestampAssigner),
         Box::new(AscendingTimestampsWatermarks::<i64>::new()),
     );
 
