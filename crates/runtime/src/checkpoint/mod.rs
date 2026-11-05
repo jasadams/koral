@@ -21,8 +21,15 @@
 //! absent with those deferred features; the in-scope fields keep Flink's names,
 //! defaults and validation.
 
+pub mod failure_manager;
+pub mod id_counter;
 pub mod value;
 
+pub use failure_manager::{
+    CheckpointFailureManager, EXCEEDED_CHECKPOINT_TOLERABLE_FAILURE_MESSAGE, FailJobCallback,
+    UNLIMITED_TOLERABLE_FAILURE_NUMBER,
+};
+pub use id_counter::{CheckpointIdCounter, StandaloneCheckpointIdCounter};
 pub use value::{
     CheckpointCoordinatorConfiguration, CheckpointCoordinatorConfigurationBuilder,
     CheckpointException, CheckpointFailureReason, CheckpointProperties, CheckpointRetentionPolicy,

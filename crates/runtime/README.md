@@ -26,6 +26,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `coordination::RecreateOnResetOperatorCoordinator` | `operators.coordination.RecreateOnResetOperatorCoordinator` | Replaces the coordinator on reset, queuing calls while the old one closes |
 | `concurrent::CompletableFuture` | `java.util.concurrent.CompletableFuture` | Hand-rolled; no Tokio or `futures`; includes the continuation and `allOf` helpers the checkpoint port calls |
 | `jobgraph::{AbstractId,JobVertexId,ExecutionState}` | `util.AbstractID`, `jobgraph.JobVertexID`, `execution.ExecutionState` | Shared 128-bit id, vertex id and task lifecycle state |
+| `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
+| `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
 | `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned, batch and FLIP-147 fields are deferred |
 
 None of these is an executor, scheduler, checkpoint coordinator or store. The
@@ -142,6 +144,10 @@ Rust-forced boundaries:
 - `AbstractId` uses `getrandom` for its random constructor; `JobId` and
   `OperatorId` remain the previously recorded `u128` newtypes rather than
   `AbstractId` subclasses.
+- `checkpoint::failure_manager` ports the job-level path and counter. The
+  task-level path, `handleCheckpointException`, statistics, master hooks and
+  savepoint branches need `PendingCheckpoint`, the stats tracker, master hooks
+  and savepoints; they arrive or remain deferred with those features.
 - Deliberately not ported in the value slice: `CheckpointException` cause
   constructors (Rust errors have no cause chain), `getInitialTriggeringDelay`
   (arrives with the scheduler), `JobVertexID.writeTo`/`fromByteBuf` (no Netty),

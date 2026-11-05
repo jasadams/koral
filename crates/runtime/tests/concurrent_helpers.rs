@@ -104,13 +104,17 @@ fn all_of_preserves_input_order_and_fails_on_the_first_error() {
 
 #[test]
 fn a_panicking_then_apply_completes_the_derived_future_exceptionally() {
+    // Register the panicking continuation first and a sibling second on a
+    // pending future, then complete it: the sibling must run even though the
+    // earlier continuation panicked.
     let sibling_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sibling = Arc::clone(&sibling_ran);
-    let source = CompletableFuture::completed(1usize);
+    let source = CompletableFuture::<usize>::new();
+    let derived = source.then_apply(|_| -> usize { panic!("continuation panic") });
     source.when_complete(Box::new(move |_| {
         sibling.store(true, std::sync::atomic::Ordering::SeqCst);
     }));
-    let derived = source.then_apply(|_| -> usize { panic!("continuation panic") });
+    source.complete(1);
     assert!(sibling_ran.load(std::sync::atomic::Ordering::SeqCst));
     let error = derived
         .get_timeout(Duration::from_secs(1))
