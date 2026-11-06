@@ -509,6 +509,106 @@ fn commit_after_recovery_is_a_no_op_when_neither_file_exists() {
     assert!(!temp_file.exists());
 }
 
+/// A `LocalFileSystem` whose `exists` always reports `false`, regardless
+/// of real disk state: `generate_staging_temp_file_path`'s retry loop
+/// then always returns on its first iteration, so a test using this fake
+/// cannot hang in that loop no matter what name it is given -- unlike
+/// `the_staging_name_collision_loop_retries_with_a_fresh_candidate`'s own
+/// `CollisionFs`, which deliberately still exercises retrying.
+struct NeverExistsFs {
+    inner: StdFileSystem,
+}
+
+impl LocalFileSystem for NeverExistsFs {
+    fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
+        self.inner.create(path, mode)
+    }
+    fn open(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+        self.inner.open(path)
+    }
+    fn delete(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.delete(path)
+    }
+    fn exists(&self, _path: &Path) -> std::io::Result<bool> {
+        Ok(false)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn file_size(&self, path: &Path) -> std::io::Result<i64> {
+        self.inner.file_size(path)
+    }
+    fn truncate(&self, path: &Path, length: i64) -> std::io::Result<()> {
+        self.inner.truncate(path, length)
+    }
+    fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
+        self.inner.open_for_append(path)
+    }
+}
+
+/// Two `open()`s on the same target must each generate a distinct staging
+/// name of the form `.<name>.inprogress.<uuid>`, not a fixed suffix: the
+/// `uuid` crate always renders its canonical form as 36 characters
+/// (32 hex digits plus 4 hyphens).
+///
+/// Routed through `NeverExistsFs` so this fails fast (an assertion or a
+/// `create(NoOverwrite)` `AlreadyExists` error, both in milliseconds) if
+/// the generated name is ever a constant, rather than hanging in the
+/// production retry loop: with a real collision-free random name,
+/// `exists` reporting `false` unconditionally is harmless (the loop
+/// still returns on its first, correct candidate), but with a constant
+/// name, the second `open()`'s `create(NoOverwrite)` call collides with
+/// the real file the first `open()` already created on disk -- `exists`
+/// would normally catch that before ever attempting to create, but this
+/// fake always says "no collision", so the failure surfaces at `create`
+/// instead, just as fast.
+#[test]
+fn two_opens_on_the_same_target_generate_distinct_staging_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part-0");
+    let writer = LocalRecoverableWriter::new(Arc::new(NeverExistsFs {
+        inner: StdFileSystem,
+    }));
+
+    let mut first = writer.open(&path).unwrap();
+    let mut second = writer.open(&path).unwrap();
+    let first_recoverable = first.persist().unwrap();
+    let second_recoverable = second.persist().unwrap();
+
+    let first_name = first_recoverable
+        .temp_file()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let second_name = second_recoverable
+        .temp_file()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_ne!(first_name, second_name);
+
+    for name in [first_name, second_name] {
+        let prefix = ".part-0.inprogress.";
+        assert!(name.starts_with(prefix), "unexpected staging name: {name}");
+        let uuid_part = &name[prefix.len()..];
+        assert_eq!(
+            uuid_part.len(),
+            36,
+            "staging suffix is not a canonical UUID: {name}"
+        );
+        assert_eq!(
+            uuid_part.chars().filter(|&c| c == '-').count(),
+            4,
+            "staging suffix is not a canonical UUID: {name}"
+        );
+    }
+}
+
 #[test]
 fn supports_resume_is_true() {
     assert!(writer().supports_resume());

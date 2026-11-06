@@ -18,4 +18,5 @@
 //! Flink `org.apache.flink.core.fs`, trimmed to the local file system.
 
 pub mod fs;
+pub mod metadata_output_stream;
 pub mod recoverable;

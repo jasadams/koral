@@ -35,6 +35,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject,PhysicalStateHandleID,OperatorStreamStateHandle,OperatorStateHandle.{Mode,StateMetaInfo}}` and `state.memory.{ByteStreamStateHandle,MemCheckpointStreamFactory.MemoryCheckpointOutputStream}` | In-memory checkpoint storage; readable/identified/named state handles (byte and delegating operator-partition kinds) and bounded streams |
 | `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | `LocalFileSystem`/`FsOutputStream` traits and the one production implementation (`StdFileSystem`), over `std::fs` |
 | `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | A recoverable, commit-on-close local file write: a hidden staging file, a best-effort no-overwrite rename to publish it (stricter than Flink's own, which silently replaces on this platform), and resuming an open write from a persisted `LocalRecoverable` |
+| `core::metadata_output_stream` | `runtime.state.filesystem.FsCheckpointMetadataOutputStream` | The checkpoint `_metadata` file's output stream: a `LocalRecoverableFsDataOutputStream` published only once `close_and_finalize_checkpoint` succeeds |
 | `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold |
 | `state::operator_backend_serialization_proxy` | `runtime.state.OperatorBackendSerializationProxy` | Koral version-1 read/write of the operator-state-stream header (registered state names and distribution modes), read either from a bounded buffer or straight off a stream ahead of the partition data |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
@@ -453,6 +454,55 @@ failure at any one of them. The one exception is
 precondition check, a direct `std::fs` stat matching Flink's own
 `checkArgument` on a raw `java.io.File`, not something either port routes
 through its `FileSystem` abstraction.
+
+## The checkpoint metadata output stream
+
+`core::metadata_output_stream` ports `FsCheckpointMetadataOutputStream`.
+`FsCheckpointMetadataOutputStream::new` rejects an already-existing target
+up front (Flink's own `fileSystem.exists` precondition), then opens a
+staging write through `LocalRecoverableWriter`, the same hidden-staging-file
+mechanism `core::recoverable` already provides; Flink's own
+`MetadataOutputStreamWrapper`/`RecoverableStreamWrapper`/
+`FSDataOutputStreamWrapper` abstract over two backends (recoverable and
+non-recoverable, direct-to-target), used when either
+`fileSystem.createRecoverableWriter()` or the recoverable writer's own
+`open` throws. The first case never happens here (this port's recoverable
+writer is an infallible construction), so the wrapper layer collapses
+away and this type holds a `LocalRecoverableFsDataOutputStream` directly;
+the second case can happen (a staging-file create can fail), and there
+Koral deliberately does not fall back the way Flink does -- `new` returns
+that `open` error rather than silently retrying as a direct, non-atomic
+write to the target. Writing goes straight through `std::io::Write`;
+nothing here builds the `_metadata` payload itself -- `checkpoint::metadata`'s
+`store_checkpoint_metadata` takes any `W: Write` and is the caller, using
+`exclusive_checkpoint_dir` to keep relative file references
+self-consistent, the same role Flink's own `getExclusiveCheckpointDir`
+plays. `close_and_finalize_checkpoint` persists, closes and commits the
+staging file in one step (Flink's own `closeForCommit().commit()`, with a
+single error path around both) and returns a `FinalizedCheckpointMetadataFile`
+-- the metadata handle and exclusive checkpoint directory a later,
+disposable `CompletedCheckpointStorageLocation` is built from, since that
+type's filesystem implementation belongs to the storage-access/location
+work and does not exist yet (the same reasoning `FsCheckpointStreamFactory`
+already gives for not implementing `CheckpointStreamFactory`); that later
+work will also need a way to get from a `FileStateHandle` back to its
+file system, which neither this type nor `FileStateHandle` currently
+exposes. The wrapped finalize error keeps Flink's own message text,
+original `io::ErrorKind` and the original error as its `source()` --
+matching what `new IOException(message, e)` preserves (a message with no
+cause text of its own, chained to `e`) -- rather than flattening the
+failure to a generic kind or losing the cause. Dropping the stream
+without finalizing is Flink's plain `close()`: it releases only the open
+staging-file handle, leaving the staging file itself on disk, exactly
+like an abandoned `LocalRecoverableFsDataOutputStream`. This type also
+has no `getPos`/`sync`/`isClosed`: no ported or pinned caller reads them
+(`Checkpoints.storeCheckpointMetadata` wraps the stream in a plain
+`DataOutputStream` and never calls `getPos`, and `isClosed` is moot once
+`close_and_finalize_checkpoint` takes `self` by value), so they are
+dropped rather than ported unused. `close_and_finalize_checkpoint`
+takes `self` by value, so a second call -- Flink's own defensive
+"already closed and discarded" `IOException` -- is a compile-time error
+instead, the same stronger guarantee `close_for_commit` already gets.
 
 ## Source coordination
 

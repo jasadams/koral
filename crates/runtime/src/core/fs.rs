@@ -80,8 +80,11 @@ pub trait LocalFileSystem: Send + Sync {
     /// written to refuse an existing target: it catches
     /// `FileAlreadyExistsException`. On Linux, though, the JDK implements
     /// `ATOMIC_MOVE` as a bare `rename(2)`, which silently **replaces**
-    /// an existing target; that catch branch is effectively dead on this
-    /// platform, so Flink's checkpoint commit actually overwrites a
+    /// an existing regular-file target; that catch branch is dead for the
+    /// regular-file target `LocalCommitter.commit` always renames onto (a
+    /// directory target can still raise `FileAlreadyExistsException` even
+    /// on Linux, for example when it is non-empty, but that case never
+    /// applies here), so Flink's checkpoint commit actually overwrites a
     /// pre-existing target file rather than refusing it. Koral chooses to
     /// refuse instead, since silently clobbering an already-published
     /// checkpoint file is worse than erroring: do not silently overwrite
