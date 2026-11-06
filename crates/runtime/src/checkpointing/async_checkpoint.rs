@@ -23,6 +23,13 @@
 //! serialized list state. Report failures decline without discarding the
 //! uploaded state, as upstream; materialization failures discard the snapshots
 //! and decline with the checkpoint-async reason.
+//!
+//! `is_task_deployed_as_finished` and `is_task_finished` are FLIP-147's
+//! task-side flags: the former reports `TaskStateSnapshot::finished_on_restore`
+//! directly, skipping the operator-state loop entirely; the latter is
+//! threaded into the snapshot's own `is_task_finished` flag. Deciding either
+//! value is `StreamTask`'s job and is deferred with the rest of the task
+//! side; this port only carries the flags through to the reported snapshot.
 
 use crate::checkpoint::operator_state::{OperatorSubtaskState, TaskStateSnapshot};
 use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason, CheckpointMetaData};
@@ -97,11 +104,14 @@ pub struct AsyncCheckpointRunnable {
     task_state_manager: Arc<dyn TaskStateManager>,
     unregister: Arc<dyn Fn(i64) + Send + Sync>,
     is_task_running: Arc<TaskRunning>,
+    is_task_deployed_as_finished: bool,
+    is_task_finished: bool,
     state: AtomicU8,
     finished: CompletableFuture<()>,
 }
 
 impl AsyncCheckpointRunnable {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         task_name: impl Into<String>,
         operator_snapshots: BTreeMap<OperatorId, OperatorSnapshotFutures>,
@@ -109,6 +119,8 @@ impl AsyncCheckpointRunnable {
         task_state_manager: Arc<dyn TaskStateManager>,
         unregister: Arc<dyn Fn(i64) + Send + Sync>,
         is_task_running: Arc<TaskRunning>,
+        is_task_deployed_as_finished: bool,
+        is_task_finished: bool,
     ) -> Self {
         Self {
             task_name: task_name.into(),
@@ -117,6 +129,8 @@ impl AsyncCheckpointRunnable {
             task_state_manager,
             unregister,
             is_task_running,
+            is_task_deployed_as_finished,
+            is_task_finished,
             state: AtomicU8::new(RUNNING),
             finished: CompletableFuture::new(),
         }
@@ -219,8 +233,17 @@ impl AsyncCheckpointRunnable {
         }
     }
 
+    /// Flink's `isTaskDeployedAsFinished ? finalizedFinishedSnapshots() :
+    /// finalizeNonFinishedSnapshots()`. A deployed-as-finished task skips
+    /// collecting per-operator state entirely and reports the
+    /// `FINISHED_ON_RESTORE` sentinel (Flink also waits for channel-state
+    /// futures there; channel state is deferred, so there is nothing to
+    /// wait for).
     fn collect_snapshot(&self) -> Result<TaskStateSnapshot, CheckpointException> {
-        let mut snapshot = TaskStateSnapshot::new();
+        if self.is_task_deployed_as_finished {
+            return Ok(TaskStateSnapshot::finished_on_restore());
+        }
+        let mut snapshot = TaskStateSnapshot::new_with_task_finished(self.is_task_finished);
         for (operator_id, futures) in &self.operator_snapshots {
             let state = futures
                 .state_future()

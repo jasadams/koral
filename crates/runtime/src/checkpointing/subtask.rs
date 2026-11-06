@@ -77,15 +77,26 @@ pub trait OperatorChain: Send {
 
     /// Flink `notifyCheckpointAborted`.
     fn notify_checkpoint_aborted(&mut self, checkpoint_id: i64) -> Result<(), CheckpointException>;
+
+    /// Flink `OperatorChain::isTaskDeployedAsFinished`. `RegularOperatorChain`
+    /// always returns `false`; only `FinishedOperatorChain` (deferred, no
+    /// stand-in) returns `true`, so this defaults to `false`.
+    fn is_task_deployed_as_finished(&self) -> bool {
+        false
+    }
 }
 
 /// Flink `SubtaskCheckpointCoordinator`.
 pub trait SubtaskCheckpointCoordinator {
     /// Flink `checkpointState`: snapshot the chain and start the async report.
+    /// `is_task_finished` is the task side's own finished flag (Flink's
+    /// `StreamTask`-supplied `isTaskFinished`), deferred with the rest of
+    /// the task side; every caller in this port passes `false`.
     fn checkpoint_state(
         &mut self,
         metadata: CheckpointMetaData,
         operator_chain: &mut dyn OperatorChain,
+        is_task_finished: bool,
         is_running: Arc<TaskRunning>,
     ) -> Result<(), CheckpointException>;
 
@@ -161,6 +172,8 @@ impl SubtaskCheckpointCoordinatorImpl {
         &mut self,
         snapshots: BTreeMap<OperatorId, OperatorSnapshotFutures>,
         metadata: CheckpointMetaData,
+        is_task_deployed_as_finished: bool,
+        is_task_finished: bool,
         is_running: Arc<TaskRunning>,
     ) -> Result<(), CheckpointException> {
         let checkpoint_id = metadata.checkpoint_id();
@@ -178,6 +191,8 @@ impl SubtaskCheckpointCoordinatorImpl {
             Arc::clone(&self.task_state_manager),
             unregister,
             is_running,
+            is_task_deployed_as_finished,
+            is_task_finished,
         ));
         if let Err(error) =
             self.register_async_checkpoint_runnable(checkpoint_id, Arc::clone(&runnable))
@@ -292,6 +307,7 @@ impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
         &mut self,
         metadata: CheckpointMetaData,
         operator_chain: &mut dyn OperatorChain,
+        is_task_finished: bool,
         is_running: Arc<TaskRunning>,
     ) -> Result<(), CheckpointException> {
         let checkpoint_id = metadata.checkpoint_id();
@@ -316,7 +332,14 @@ impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
             Self::cleanup(&snapshots);
             return Err(error);
         }
-        self.finish_and_report_async(snapshots, metadata, is_running)
+        let is_task_deployed_as_finished = operator_chain.is_task_deployed_as_finished();
+        self.finish_and_report_async(
+            snapshots,
+            metadata,
+            is_task_deployed_as_finished,
+            is_task_finished,
+            is_running,
+        )
     }
 
     fn abort_checkpoint_on_barrier(

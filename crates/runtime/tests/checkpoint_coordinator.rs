@@ -4442,6 +4442,43 @@ fn restoring_a_later_mixed_vertex_leaves_an_earlier_vertex_unassigned() {
     );
 }
 
+/// Phase 1a runs the mixed check regardless of subtask count: a vertex with
+/// zero task attempts still has its operator ids and recorded states, so a
+/// mixed vertex is refused even though phase 1b/2 would otherwise skip it
+/// outright for having no tasks to validate or assign. Flink's parallelism
+/// is always at least 1, so this case is unreachable there; it only tests
+/// this port's own phase split.
+#[test]
+fn restoring_checks_a_mixed_vertex_even_with_zero_task_attempts() {
+    let finished_operator = OperatorId::new(23);
+    let running_operator = OperatorId::new(24);
+    let states = HashMap::from([
+        (
+            finished_operator,
+            OperatorState::new_fully_finished(finished_operator, 0, 128),
+        ),
+        (
+            running_operator,
+            restore_operator_state(running_operator, 0, 128, &[]),
+        ),
+    ]);
+    let store = restore_store(restore_checkpoint(14, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (zero_task_vertex, _restored) =
+        restore_vertex(vec![finished_operator, running_operator], 0);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(
+            &[zero_task_vertex as Arc<dyn CheckpointJobVertex>],
+            false,
+        )
+    }));
+    assert_eq!(
+        panic_text(outcome.expect_err("the mixed vertex is refused even with no tasks")),
+        "JobVertex could not have mixed finished and unfinished operators"
+    );
+}
+
 /// Flink's `buildStateAssignments` (which runs the mixed `checkState` for
 /// every vertex) fully completes before `repartitionState` runs any
 /// parallelism check. A vertex with a parallelism mismatch earlier in the

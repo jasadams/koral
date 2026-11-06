@@ -52,8 +52,11 @@
 //   report_failure_wraps_with_async_reason_and_does_not_cancel.
 // - testReportFailureDoesNotDeclineWhenTaskNotRunning ->
 //   report_failure_when_not_running_does_not_decline.
-// - testReportFinishedOnRestoreTaskSnapshots: skipped; FLIP-147
-//   checkpoints-after-tasks-finished is deferred.
+// - testReportFinishedOnRestoreTaskSnapshots ->
+//   a_deployed_as_finished_runnable_reports_finished_on_restore. Flink also
+//   asserts getLastTaskManagerTaskStateSnapshot; dropped, since Koral's
+//   TaskStateManager seam has no local/task-manager-side state, only the one
+//   reported (job-manager-side) snapshot.
 
 use koral_runtime::checkpoint::{
     CheckpointException, CheckpointFailureReason, CheckpointMetaData, OperatorSubtaskState,
@@ -162,6 +165,7 @@ struct TestOperatorChain {
     notify_complete_error: Option<CheckpointException>,
     notify_aborted_error: Option<CheckpointException>,
     order: Option<Arc<Mutex<Vec<&'static str>>>>,
+    deployed_as_finished: bool,
 }
 
 impl OperatorChain for TestOperatorChain {
@@ -240,6 +244,10 @@ impl OperatorChain for TestOperatorChain {
             None => Ok(()),
         }
     }
+
+    fn is_task_deployed_as_finished(&self) -> bool {
+        self.deployed_as_finished
+    }
 }
 
 fn operator_snapshot(state: Vec<u8>) -> OperatorSnapshotFutures {
@@ -313,6 +321,7 @@ fn aborted_before_async_broadcasts_cancel_marker_and_skips_snapshot() {
         .checkpoint_state(
             CheckpointMetaData::new(42, 7),
             &mut chain,
+            false,
             Arc::clone(&is_running),
         )
         .unwrap();
@@ -358,7 +367,7 @@ fn checkpoint_state_reports_the_snapshot() {
     let metadata = CheckpointMetaData::new(42, 7);
 
     coordinator
-        .checkpoint_state(metadata, &mut chain, running())
+        .checkpoint_state(metadata, &mut chain, false, running())
         .unwrap();
 
     assert_eq!(chain.prepared, vec![42]);
@@ -380,6 +389,72 @@ fn checkpoint_state_reports_the_snapshot() {
             .list_state(),
         &[1, 2, 3]
     );
+    assert!(!state.is_task_finished());
+    assert!(!state.is_task_deployed_as_finished());
+}
+
+/// `is_task_finished` is the task-side flag `checkpoint_state` threads into
+/// the reported snapshot (Flink's `isTaskFinished` constructor argument of
+/// `AsyncCheckpointRunnable`, supplied by `StreamTask` and deferred; only the
+/// plumbing is ported here).
+#[test]
+fn checkpoint_state_threads_the_task_finished_flag_into_the_snapshot() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    let mut coordinator = coordinator(
+        Arc::clone(&task_state_manager),
+        Arc::new(InlineExecutor),
+        16,
+    );
+    let operator_id = OperatorId::new(1);
+    let mut chain = TestOperatorChain::default();
+    chain
+        .snapshot_states
+        .insert(operator_id, operator_snapshot(vec![9]));
+    let metadata = CheckpointMetaData::new(42, 7);
+
+    coordinator
+        .checkpoint_state(metadata, &mut chain, true, running())
+        .unwrap();
+
+    let reported = task_state_manager.reported.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1);
+    let state = reported[0]
+        .1
+        .as_ref()
+        .expect("a stateful snapshot is reported");
+    assert!(state.is_task_finished());
+    assert!(!state.is_task_deployed_as_finished());
+}
+
+/// `OperatorChain::is_task_deployed_as_finished` (Flink's
+/// `operatorChain.isTaskDeployedAsFinished()`) routes through
+/// `checkpoint_state` to report `FINISHED_ON_RESTORE` directly, skipping the
+/// operator-state loop entirely.
+#[test]
+fn checkpoint_state_reports_finished_on_restore_for_a_deployed_as_finished_chain() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    let mut coordinator = coordinator(
+        Arc::clone(&task_state_manager),
+        Arc::new(InlineExecutor),
+        16,
+    );
+    let mut chain = TestOperatorChain {
+        deployed_as_finished: true,
+        ..TestOperatorChain::default()
+    };
+    let metadata = CheckpointMetaData::new(42, 7);
+
+    coordinator
+        .checkpoint_state(metadata, &mut chain, false, running())
+        .unwrap();
+
+    assert_eq!(chain.events, vec!["prepare", "barrier", "snapshot"]);
+    let reported = task_state_manager.reported.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        reported[0].1,
+        Some(TaskStateSnapshot::finished_on_restore())
+    );
 }
 
 #[test]
@@ -396,7 +471,7 @@ fn a_stateless_snapshot_is_reported_as_none() {
         .insert(OperatorId::new(1), operator_snapshot(Vec::new()));
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
 
     let reported = task_state_manager.reported.lock().unwrap();
@@ -454,7 +529,7 @@ fn aborted_during_async_discards_the_runnable() {
     chain.snapshot_states.insert(operator_id, snapshot.clone());
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
     assert_eq!(coordinator.async_checkpoint_runnable_size(), 1);
     assert!(!snapshot.is_cancelled());
@@ -482,7 +557,7 @@ fn aborted_after_async_notifies_the_state_manager() {
         .insert(OperatorId::new(1), operator_snapshot(vec![1]));
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
     assert_eq!(coordinator.async_checkpoint_runnable_size(), 0);
 
@@ -508,10 +583,10 @@ fn out_of_order_checkpoint_is_ignored() {
         .insert(OperatorId::new(1), operator_snapshot(vec![1]));
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(43, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(43, 7), &mut chain, false, running())
         .unwrap();
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 8), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 8), &mut chain, false, running())
         .unwrap();
 
     assert_eq!(chain.snapshots.len(), 1);
@@ -537,7 +612,7 @@ fn snapshot_error_cancels_the_partial_snapshots() {
     ));
 
     let error = coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap_err();
     assert_eq!(
         error.checkpoint_failure_reason(),
@@ -564,7 +639,7 @@ fn materialization_failure_declines_with_the_failure_reason() {
     chain.snapshot_states.insert(operator_id, snapshot.clone());
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
     future.complete_checkpoint_failure(CheckpointException::new(
         CheckpointFailureReason::CheckpointAsyncException,
@@ -606,7 +681,7 @@ fn report_failure_wraps_with_async_reason_and_does_not_cancel() {
         .insert(OperatorId::new(1), snapshot.clone());
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
 
     assert!(!snapshot.is_cancelled());
@@ -638,7 +713,7 @@ fn close_discards_pending_runnables() {
         .insert(OperatorId::new(1), snapshot.clone());
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
     assert_eq!(coordinator.async_checkpoint_runnable_size(), 1);
 
@@ -669,6 +744,7 @@ fn an_expired_aborted_id_still_suppresses_an_old_checkpoint() {
         .checkpoint_state(
             CheckpointMetaData::new(1, 7),
             &mut chain,
+            false,
             Arc::clone(&is_running),
         )
         .unwrap();
@@ -752,6 +828,7 @@ fn aborted_ids_evict_the_eldest_insertion() {
         .checkpoint_state(
             CheckpointMetaData::new(5, 7),
             &mut chain,
+            false,
             Arc::clone(&is_running),
         )
         .unwrap();
@@ -777,7 +854,7 @@ fn materialization_failure_uses_async_reason_for_other_errors() {
     chain.snapshot_states.insert(OperatorId::new(1), snapshot);
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
     future.complete_exceptionally("boom");
     executor.run_all();
@@ -811,7 +888,7 @@ fn materialization_failure_preserves_an_original_checkpoint_reason() {
     chain.snapshot_states.insert(OperatorId::new(1), snapshot);
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
     future.complete_checkpoint_failure(CheckpointException::new(
         CheckpointFailureReason::CheckpointDeclinedInputEndOfStream,
@@ -848,7 +925,12 @@ fn materialization_failure_when_not_running_does_not_decline() {
 
     let not_running: Arc<TaskRunning> = Arc::new(|| false);
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, not_running)
+        .checkpoint_state(
+            CheckpointMetaData::new(42, 7),
+            &mut chain,
+            false,
+            not_running,
+        )
         .unwrap();
     future.complete_exceptionally("boom");
     executor.run_all();
@@ -875,7 +957,12 @@ fn report_failure_when_not_running_does_not_decline() {
 
     let not_running: Arc<TaskRunning> = Arc::new(|| false);
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, not_running)
+        .checkpoint_state(
+            CheckpointMetaData::new(42, 7),
+            &mut chain,
+            false,
+            not_running,
+        )
         .unwrap();
 
     assert!(task_state_manager.declined.lock().unwrap().is_empty());
@@ -899,7 +986,7 @@ fn notify_aborted_when_not_running_does_not_cancel_or_record() {
         .insert(OperatorId::new(1), snapshot.clone());
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
     assert_eq!(coordinator.async_checkpoint_runnable_size(), 1);
 
@@ -968,7 +1055,7 @@ fn checkpoint_after_close_returns_ok_and_discards_quietly() {
         .insert(OperatorId::new(1), snapshot.clone());
 
     coordinator
-        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, running())
+        .checkpoint_state(CheckpointMetaData::new(42, 7), &mut chain, false, running())
         .unwrap();
 
     assert!(snapshot.is_cancelled());
@@ -992,6 +1079,8 @@ fn duplicate_registration_is_rejected_and_the_argument_is_closed() {
             Arc::clone(&task_state_manager) as Arc<dyn TaskStateManager>,
             Arc::new(|_| {}),
             running(),
+            false,
+            false,
         ))
     };
 
@@ -1039,6 +1128,8 @@ fn run_unregisters_and_completes_the_finished_future_on_panic() {
             unregister.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }),
         running(),
+        false,
+        false,
     );
     let finished = runnable.finished_future().clone();
 
@@ -1096,6 +1187,8 @@ fn report_failure_completes_the_finished_future() {
         Arc::clone(&task_state_manager) as Arc<dyn TaskStateManager>,
         Arc::new(|_| {}),
         running(),
+        false,
+        false,
     );
     let finished = runnable.finished_future().clone();
 
@@ -1108,6 +1201,75 @@ fn report_failure_completes_the_finished_future() {
         declined[0].1,
         CheckpointFailureReason::CheckpointAsyncException
     );
+}
+
+/// Flink `AsyncCheckpointRunnableTest.testReportFinishedOnRestoreTaskSnapshots`.
+#[test]
+fn a_deployed_as_finished_runnable_reports_finished_on_restore() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    let metadata = CheckpointMetaData::new(1, 1);
+    let runnable = AsyncCheckpointRunnable::new(
+        "test",
+        BTreeMap::new(),
+        metadata,
+        Arc::clone(&task_state_manager) as Arc<dyn TaskStateManager>,
+        Arc::new(|_| {}),
+        running(),
+        true,
+        false,
+    );
+
+    runnable.run();
+
+    let reported = task_state_manager.reported.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].0, metadata);
+    assert_eq!(
+        reported[0].1,
+        Some(TaskStateSnapshot::finished_on_restore())
+    );
+    assert!(runnable.finished_future().is_done());
+}
+
+/// Pins that a deployed-as-finished runnable skips the per-operator loop
+/// entirely rather than running it and discarding the result: the one
+/// operator snapshot here never resolves its state future, so if
+/// `collect_snapshot` ran the loop before returning the sentinel, this test
+/// would hang instead of completing.
+#[test]
+fn a_deployed_as_finished_runnable_skips_the_operator_loop() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    let metadata = CheckpointMetaData::new(1, 1);
+    let pending_future: CompletableFuture<OperatorSubtaskState> = CompletableFuture::new();
+    let mut operator_snapshots = BTreeMap::new();
+    operator_snapshots.insert(
+        OperatorId::new(1),
+        OperatorSnapshotFutures::from_future(pending_future),
+    );
+    let runnable = AsyncCheckpointRunnable::new(
+        "test",
+        operator_snapshots,
+        metadata,
+        Arc::clone(&task_state_manager) as Arc<dyn TaskStateManager>,
+        Arc::new(|_| {}),
+        running(),
+        true,
+        false,
+    );
+
+    runnable.run();
+
+    let reported = task_state_manager.reported.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        reported[0].1,
+        Some(TaskStateSnapshot::finished_on_restore())
+    );
+    assert!(
+        task_state_manager.declined.lock().unwrap().is_empty(),
+        "the operator loop was skipped, not run and then discarded"
+    );
+    assert!(runnable.finished_future().is_done());
 }
 
 #[test]
@@ -1125,6 +1287,7 @@ fn an_aborted_id_at_the_window_boundary_is_not_suppressed() {
         .checkpoint_state(
             CheckpointMetaData::new(1, 7),
             &mut chain,
+            false,
             Arc::clone(&is_running),
         )
         .unwrap();
@@ -1169,6 +1332,7 @@ fn abort_barrier_does_not_lower_the_last_checkpoint_id() {
         .checkpoint_state(
             CheckpointMetaData::new(42, 7),
             &mut chain,
+            false,
             Arc::clone(&is_running),
         )
         .unwrap();
@@ -1183,6 +1347,7 @@ fn abort_barrier_does_not_lower_the_last_checkpoint_id() {
         .checkpoint_state(
             CheckpointMetaData::new(42, 8),
             &mut chain,
+            false,
             Arc::clone(&is_running),
         )
         .unwrap();

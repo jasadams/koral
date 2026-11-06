@@ -286,7 +286,9 @@ in-scope operator list state. `checkpoint_state` ignores an out-of-order or
 already-aborted checkpoint, broadcasts a cancel marker for a checkpoint aborted
 before the async phase, runs the chain's pre-barrier hook, broadcasts the
 checkpoint barrier, snapshots every operator into per-operator futures and
-registers one `AsyncCheckpointRunnable` on the injected executor. `abort_checkpoint_on_barrier`
+registers one `AsyncCheckpointRunnable` on the injected executor, carrying the
+operator chain's `is_task_deployed_as_finished()` and the caller's
+`is_task_finished` argument through to it. `abort_checkpoint_on_barrier`
 updates the last checkpoint, prunes the leading older aborted ids, declines through the task
 state manager, aborts the chain and broadcasts the cancel marker, in Flink's
 order. Completion and abort notifications call the chain only while the task is
@@ -300,13 +302,17 @@ normally; a duplicate id is closed and rejected with Flink's message.
 
 `checkpointing::async_checkpoint` finalizes the per-operator
 `OperatorSnapshotFutures`, reports a `TaskStateSnapshot` (or `None` when every
-operator state is empty), and completes its finished future. A materialization
-failure discards the futures and declines with the checkpoint-async reason,
-preserving an original checkpoint reason; a report failure declines with
-`CheckpointAsyncException` (report error in the message) without discarding the
-already-materialized state, as upstream. `run` catches a panic so the runnable
-unregisters and its finished future completes before the panic resumes. `close`
-moves a running runnable to discarded and cancels its futures.
+operator state is empty), and completes its finished future. When the task was
+deployed as finished, it skips the per-operator loop entirely and reports
+`TaskStateSnapshot::finished_on_restore()`; otherwise the snapshot carries the
+`is_task_finished` constructor argument as its own finished flag. A
+materialization failure discards the futures and declines with the
+checkpoint-async reason, preserving an original checkpoint reason; a report
+failure declines with `CheckpointAsyncException` (report error in the message)
+without discarding the already-materialized state, as upstream. `run` catches
+a panic so the runnable unregisters and its finished future completes before
+the panic resumes. `close` moves a running runnable to discarded and cancels
+its futures.
 
 Channel state, alignment timers and priority events, the synchronous-phase
 watchdog, file-merging snapshots, local recovery, statistics/metrics and the
@@ -456,11 +462,17 @@ not `koral-runtime` dependencies.
   coordinator and `CheckpointPlanCalculator` are already calculator-agnostic.
   `checkpoint::restore::assign_states` deploys a fully finished vertex as
   finished on restore (`TaskStateSnapshot::finished_on_restore`) and skips its
-  parallelism checks. Not yet wired in: the task side
-  (`SubtaskCheckpointCoordinatorImpl`, `AsyncCheckpointRunnable`) does not
-  produce a deployed-as-finished or task-finished snapshot to acknowledge
-  with, and the aligned barrier handler does not treat end of partition as
-  aligned.
+  parallelism checks. `SubtaskCheckpointCoordinatorImpl::checkpoint_state`
+  takes the task side's `is_task_finished` flag and the operator chain's
+  `is_task_deployed_as_finished()`, and threads both into the
+  `AsyncCheckpointRunnable` it registers, which reports the resulting
+  deployed-as-finished or task-finished snapshot. Not yet wired in: nothing
+  in this port ever calls `checkpoint_state` with `is_task_finished = true`
+  or builds an operator chain whose `is_task_deployed_as_finished()` returns
+  `true`, since deciding either is `StreamTask`'s job and deferred with the
+  rest of the task side (no `FinishedOperatorChain` equivalent exists here
+  either); and the aligned barrier handler does not treat end of partition
+  as aligned.
   Union list state's partial-finishing checks are deferred with union list
   state itself. A vertex with no current attempt is represented by omitting
   that task; Flink's null-attempt check is deferred. `OperatorState`'s

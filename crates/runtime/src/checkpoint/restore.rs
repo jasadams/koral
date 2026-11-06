@@ -101,6 +101,10 @@ pub(crate) fn assign_states(
         if task_attempts.is_empty() {
             continue;
         }
+        // Defensive: a fully finished vertex's `has_collected_state` below
+        // is already false (a fully finished `OperatorState` never has
+        // subtask states), so this `continue` is redundant today. It is
+        // kept so this phase does not rely on that invariant implicitly.
         if vertex_is_fully_finished(vertex, operator_states) {
             continue;
         }
