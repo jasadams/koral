@@ -128,6 +128,135 @@ fn the_output_streams_position_tracks_bytes_written_across_calls() {
     output.close().unwrap();
 }
 
+// `rename`/`file_size`/`truncate`/`open_for_append` are not a port of
+// `FileSystem.rename`/`File.length`/`FileChannel.truncate` as general,
+// directly exposed `FileSystem` members (`FileSystem.rename` itself stays
+// unported, per the mapping comment above; nothing in this port's scope
+// calls it). They model the specific, narrower primitives
+// `LocalRecoverableFsDataOutputStream`'s committer and resume path inline
+// directly (`java.nio.file.Files.move(..., ATOMIC_MOVE)`,
+// `FileChannel.truncate`, `FileChannel.open(..., APPEND)`), not reached
+// through Flink's own `FileSystem` interface either.
+
+#[test]
+fn rename_moves_the_file_and_refuses_to_replace_an_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    let fs = StdFileSystem;
+    fs.create(&from, WriteMode::NoOverwrite)
+        .unwrap()
+        .write_all(b"payload")
+        .unwrap();
+
+    fs.rename(&from, &to).unwrap();
+    assert!(!from.exists());
+    let mut read_back = Vec::new();
+    fs.open(&to).unwrap().read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, b"payload");
+
+    // A second file renamed onto the same, now-existing target must be
+    // refused, not silently overwrite it.
+    fs.create(&from, WriteMode::NoOverwrite)
+        .unwrap()
+        .write_all(b"other")
+        .unwrap();
+    let error = fs.rename(&from, &to).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    // The target is untouched, and the source was not consumed by the
+    // failed attempt.
+    let mut unchanged = Vec::new();
+    fs.open(&to).unwrap().read_to_end(&mut unchanged).unwrap();
+    assert_eq!(unchanged, b"payload");
+    assert!(from.exists());
+}
+
+#[test]
+fn rename_of_a_missing_source_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = StdFileSystem;
+    assert!(
+        fs.rename(&dir.path().join("missing"), &dir.path().join("to"))
+            .is_err()
+    );
+}
+
+#[test]
+fn file_size_matches_the_bytes_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+    fs.create(&path, WriteMode::NoOverwrite)
+        .unwrap()
+        .write_all(b"0123456789")
+        .unwrap();
+    assert_eq!(fs.file_size(&path).unwrap(), 10);
+}
+
+#[test]
+fn truncate_shortens_a_file_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+    fs.create(&path, WriteMode::NoOverwrite)
+        .unwrap()
+        .write_all(b"0123456789")
+        .unwrap();
+
+    fs.truncate(&path, 4).unwrap();
+    assert_eq!(fs.file_size(&path).unwrap(), 4);
+    let mut read_back = Vec::new();
+    fs.open(&path).unwrap().read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, b"0123");
+}
+
+/// Flink's `FileChannel.truncate(size)` never extends a file: a size at
+/// or above the current length leaves it unmodified. `File::set_len`
+/// would otherwise zero-extend it, which must not happen here.
+#[test]
+fn truncate_never_extends_a_shorter_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+    fs.create(&path, WriteMode::NoOverwrite)
+        .unwrap()
+        .write_all(b"0123")
+        .unwrap();
+
+    // Requesting a length greater than the current size must be a no-op.
+    fs.truncate(&path, 10).unwrap();
+    assert_eq!(fs.file_size(&path).unwrap(), 4);
+    let mut read_back = Vec::new();
+    fs.open(&path).unwrap().read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, b"0123");
+
+    // Requesting exactly the current length must also be a no-op.
+    fs.truncate(&path, 4).unwrap();
+    assert_eq!(fs.file_size(&path).unwrap(), 4);
+}
+
+#[test]
+fn open_for_append_reports_the_existing_length_and_appends_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+    fs.create(&path, WriteMode::NoOverwrite)
+        .unwrap()
+        .write_all(b"0123")
+        .unwrap();
+
+    let (mut output, starting_length) = fs.open_for_append(&path).unwrap();
+    assert_eq!(starting_length, 4);
+    assert_eq!(output.pos().unwrap(), 4);
+    output.write_all(b"45").unwrap();
+    assert_eq!(output.pos().unwrap(), 6);
+    output.close().unwrap();
+
+    let mut read_back = Vec::new();
+    fs.open(&path).unwrap().read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, b"012345");
+}
+
 #[test]
 fn the_input_streams_position_tracks_seeks_and_reads() {
     let dir = tempfile::tempdir().unwrap();

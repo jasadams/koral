@@ -329,7 +329,9 @@ fn a_max_parallelism_mismatch_panics() {
 /// operator with *no* matching vertex, never to one whose vertex exists
 /// but disagrees on max parallelism.
 #[test]
-#[should_panic(expected = "Max parallelism mismatch")]
+#[should_panic(
+    expected = "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator 00000000000000000000000000000001 with max parallelism 10 to new program with max parallelism 11. This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint."
+)]
 fn a_max_parallelism_mismatch_panics_even_when_non_restored_state_is_allowed() {
     let operator_id = OperatorId::new(1);
     let location = location_for(
@@ -380,7 +382,9 @@ fn non_restored_state_is_skipped_when_allowed() {
 }
 
 #[test]
-#[should_panic(expected = "allowNonRestoredState")]
+#[should_panic(
+    expected = "Failed to rollback to checkpoint/savepoint dummy/pointer. Cannot map checkpoint/savepoint state for operator 00000000000000000000000000000001 to the new program, because the operator is not available in the new program. If you want to allow to skip this, you can set the --allowNonRestoredState option on the CLI."
+)]
 fn unmatched_coordinator_only_state_panics() {
     let operator_id = OperatorId::new(1);
     let max_parallelism = 1234;
@@ -626,7 +630,9 @@ fn the_first_task_attempts_max_parallelism_is_the_one_compared() {
 }
 
 #[test]
-#[should_panic(expected = "Max parallelism mismatch")]
+#[should_panic(
+    expected = "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator 00000000000000000000000000000001 with max parallelism 2147483647 to new program with max parallelism -2147483648. This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint."
+)]
 fn max_parallelism_extremes_panic_cleanly_with_flinks_message() {
     let operator_id = OperatorId::new(1);
     let location = location_for(
@@ -793,10 +799,27 @@ fn a_byte_flip_and_truncation_sweep_never_panics_with_an_unexpected_message() {
         vertex_with_max_parallelism(relative_operator, 1),
     ];
 
-    let known_messages = [
-        "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch",
-        "Cannot map checkpoint/savepoint state for operator",
-    ];
+    // Matches the full fixed text of Flink's two validation messages
+    // (the only parts that vary across the sweep are the operator id and
+    // the two parallelism numbers, which no single literal can pin), not
+    // just a short, easily-false-positive prefix.
+    let non_restored_prefix = format!(
+        "Failed to rollback to checkpoint/savepoint {pointer}. Cannot map checkpoint/savepoint state for operator "
+    );
+    let matches_a_known_template = |message: &str| -> bool {
+        let is_mismatch = message.starts_with(
+            "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator ",
+        ) && message.contains(" with max parallelism ")
+            && message.contains(" to new program with max parallelism ")
+            && message.ends_with(
+                ". This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint.",
+            );
+        let is_non_restored = message.starts_with(&non_restored_prefix)
+            && message.ends_with(
+                " to the new program, because the operator is not available in the new program. If you want to allow to skip this, you can set the --allowNonRestoredState option on the CLI.",
+            );
+        is_mismatch || is_non_restored
+    };
     let try_run = |bytes: Vec<u8>, allow: bool| {
         let location = Arc::new(TestLocation {
             metadata: Arc::new(ByteStreamStateHandle::new("checkpoint", bytes)),
@@ -843,7 +866,7 @@ fn a_byte_flip_and_truncation_sweep_never_panics_with_an_unexpected_message() {
                     .or_else(|| payload.downcast_ref::<&str>().copied())
                     .expect("panic payload must be a message string");
                 assert!(
-                    known_messages.iter().any(|known| message.contains(known)),
+                    matches_a_known_template(message),
                     "unexpected panic message for a truncated file: {message}"
                 );
             }
@@ -865,7 +888,7 @@ fn a_byte_flip_and_truncation_sweep_never_panics_with_an_unexpected_message() {
                         .or_else(|| payload.downcast_ref::<&str>().copied())
                         .expect("panic payload must be a message string");
                     assert!(
-                        known_messages.iter().any(|known| message.contains(known)),
+                        matches_a_known_template(message),
                         "unexpected panic message at offset {offset} replacement {replacement:#x}: {message}"
                     );
                 }

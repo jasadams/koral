@@ -34,6 +34,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject,PhysicalStateHandleID,OperatorStreamStateHandle,OperatorStateHandle.{Mode,StateMetaInfo}}` and `state.memory.{ByteStreamStateHandle,MemCheckpointStreamFactory.MemoryCheckpointOutputStream}` | In-memory checkpoint storage; readable/identified/named state handles (byte and delegating operator-partition kinds) and bounded streams |
 | `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | `LocalFileSystem`/`FsOutputStream` traits and the one production implementation (`StdFileSystem`), over `std::fs` |
+| `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | A recoverable, commit-on-close local file write: a hidden staging file, a best-effort no-overwrite rename to publish it (stricter than Flink's own, which silently replaces on this platform), and resuming an open write from a persisted `LocalRecoverable` |
 | `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold |
 | `state::operator_backend_serialization_proxy` | `runtime.state.OperatorBackendSerializationProxy` | Koral version-1 read/write of the operator-state-stream header (registered state names and distribution modes), read either from a bounded buffer or straight off a stream ahead of the partition data |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
@@ -412,6 +413,46 @@ is tested. `wait_for_pending_checkpoints` is a no-op because the
 port never enables checkpoints after tasks finish. The abort-time close runs
 synchronously rather than on the async pool; close only cancels futures, so the
 observable state is the same.
+
+## Local recoverable writes
+
+`core::recoverable` ports `LocalRecoverableWriter`, `LocalRecoverableFsDataOutputStream`
+and `LocalRecoverableSerializer`. `LocalRecoverableWriter::open` creates a hidden
+staging file (`.{name}.inprogress.{uuid}`, matching Flink's naming) next to the
+target via `LocalFileSystem::create(..., WriteMode::NoOverwrite)`.
+`LocalRecoverableFsDataOutputStream::persist` flushes and syncs the staging
+file and snapshots a `LocalRecoverable` (target path, staging path, byte
+offset) that `LocalRecoverableWriter::recover` can later reopen for append
+and truncate back to that offset, even from a different process given the
+same staging file and a deserialized `LocalRecoverable`.
+`close_for_commit` does the same and returns a `LocalCommitter`, whose
+`commit` renames the staging file onto the target through
+`LocalFileSystem::rename`, which refuses (best-effort) to replace an
+existing target -- a deliberately stricter-than-Flink choice (see
+`LocalFileSystem::rename`'s own doc comment and docs/flink-port.md: on
+Linux Flink's own rename there silently replaces an existing target
+instead of refusing it) -- and whose `commit_after_recovery` tolerates a
+commit that already happened, retrying safely after a process restart. A plain
+`close` (never persisted or committed) releases only the open file handle;
+the staging file itself is left on disk, matching Flink's own
+`requiresCleanupOfRecoverableState`/`cleanupRecoverableState`, both
+always `false`/a no-op for the local writer, so an abandoned write is
+reclaimed only by whatever deletes the checkpoint directory it lives in.
+`LocalRecoverable`'s own serialized form matches Flink's exactly: little
+endian (Flink's own choice here, unlike the big-endian convention this
+port otherwise uses), a magic number, the offset, then each path's UTF-8
+byte length and bytes; every length is read bounded by bytes actually
+available and never used to preallocate, and a non-UTF-8 path is rejected
+at `serialize` time rather than written lossily, since this is recoverable
+state that may be corrupt or hostile once persisted and read back.
+`LocalFileSystem` grew `rename`/`file_size`/`truncate`/`open_for_append`
+for this: every fallible filesystem step a write, persist, commit or
+recovery takes goes through the injected trait, so a test can inject a
+failure at any one of them. The one exception is
+`generate_staging_temp_file_path`'s own `target_file.is_dir()`
+precondition check, a direct `std::fs` stat matching Flink's own
+`checkArgument` on a raw `java.io.File`, not something either port routes
+through its `FileSystem` abstraction.
 
 ## Source coordination
 

@@ -408,6 +408,22 @@ impl LocalFileSystem for FakeFileSystem {
     fn exists(&self, _path: &Path) -> io::Result<bool> {
         Ok(false)
     }
+
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        unreachable!("not exercised by these tests")
+    }
+
+    fn file_size(&self, _path: &Path) -> io::Result<i64> {
+        unreachable!("not exercised by these tests")
+    }
+
+    fn truncate(&self, _path: &Path, _length: i64) -> io::Result<()> {
+        unreachable!("not exercised by these tests")
+    }
+
+    fn open_for_append(&self, _path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
+        unreachable!("not exercised by these tests")
+    }
 }
 
 #[test]
@@ -698,6 +714,18 @@ fn a_create_failure_never_calls_delete_and_leaves_the_directory_alone() {
         fn exists(&self, path: &Path) -> io::Result<bool> {
             self.inner.exists(path)
         }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn file_size(&self, path: &Path) -> io::Result<i64> {
+            self.inner.file_size(path)
+        }
+        fn truncate(&self, path: &Path, length: i64) -> io::Result<()> {
+            self.inner.truncate(path, length)
+        }
+        fn open_for_append(&self, path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
+            self.inner.open_for_append(path)
+        }
     }
     let fs = Arc::new(CountingDeleteFs {
         inner: StdFileSystem,
@@ -967,6 +995,22 @@ impl LocalFileSystem for RecordingDeleteFs {
         self.exists_calls.lock().unwrap().push(path.to_path_buf());
         Ok(true)
     }
+
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn file_size(&self, _path: &Path) -> io::Result<i64> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn truncate(&self, _path: &Path, _length: i64) -> io::Result<()> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn open_for_append(&self, _path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
+        unreachable!("not exercised by this fake")
+    }
 }
 
 /// Flink `FileStateHandleTest.testDisposeDoesNotDeleteParentDirectory`:
@@ -1041,6 +1085,22 @@ impl LocalFileSystem for DeleteAlwaysFailsFs {
 
     fn exists(&self, _path: &Path) -> io::Result<bool> {
         Ok(self.file_still_exists)
+    }
+
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn file_size(&self, _path: &Path) -> io::Result<i64> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn truncate(&self, _path: &Path, _length: i64) -> io::Result<()> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn open_for_append(&self, _path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
+        unreachable!("not exercised by this fake")
     }
 }
 

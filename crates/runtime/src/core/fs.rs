@@ -68,6 +68,43 @@ pub trait LocalFileSystem: Send + Sync {
 
     /// Flink `FileSystem.exists`.
     fn exists(&self, path: &Path) -> io::Result<bool>;
+
+    /// Renames `from` to `to`, refusing (best-effort) to replace an
+    /// existing `to`.
+    ///
+    /// This is a deliberately **stricter-than-Flink** behaviour, not a
+    /// port of Flink's observable behaviour. `LocalCommitter.commit` (the
+    /// only caller of this, inlined there via `Files.move(ATOMIC_MOVE)`,
+    /// not through Flink's own `FileSystem.rename` member, which has
+    /// different, replace-permitting semantics and stays unported) is
+    /// written to refuse an existing target: it catches
+    /// `FileAlreadyExistsException`. On Linux, though, the JDK implements
+    /// `ATOMIC_MOVE` as a bare `rename(2)`, which silently **replaces**
+    /// an existing target; that catch branch is effectively dead on this
+    /// platform, so Flink's checkpoint commit actually overwrites a
+    /// pre-existing target file rather than refusing it. Koral chooses to
+    /// refuse instead, since silently clobbering an already-published
+    /// checkpoint file is worse than erroring: do not silently overwrite
+    /// a published checkpoint file.
+    ///
+    /// The refusal here is itself only best-effort: the existence check
+    /// and the rename are two separate calls, not one atomic operation
+    /// (`std::fs` has no portable "rename unless the destination
+    /// exists"), so a target created concurrently, between the check and
+    /// the rename, can still be silently replaced.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Flink `File.length()`.
+    fn file_size(&self, path: &Path) -> io::Result<i64>;
+
+    /// Flink `FileChannel.truncate`.
+    fn truncate(&self, path: &Path, length: i64) -> io::Result<()>;
+
+    /// Flink `FileChannel.open(path, WRITE, APPEND)` plus the channel's
+    /// starting `position()`: opens an existing file for appending, and
+    /// reports the length already on disk, so a resumed write can verify
+    /// and extend from the correct offset.
+    fn open_for_append(&self, path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)>;
 }
 
 /// Flink's local `FileSystem`: the one production implementation, a thin
@@ -107,6 +144,47 @@ impl LocalFileSystem for StdFileSystem {
         // directory) as "does not exist"; `Path::exists` has the same
         // swallow-errors behaviour, unlike `try_exists`.
         Ok(path.exists())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.exists(to)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Target file already exists: {}", to.display()),
+            ));
+        }
+        std::fs::rename(from, to)
+    }
+
+    fn file_size(&self, path: &Path) -> io::Result<i64> {
+        let len = std::fs::metadata(path)?.len();
+        i64::try_from(len)
+            .map_err(|_| io::Error::other(format!("file size {len} exceeds the i64 field")))
+    }
+
+    fn truncate(&self, path: &Path, length: i64) -> io::Result<()> {
+        let length = u64::try_from(length)
+            .map_err(|_| io::Error::other(format!("invalid truncate length {length}")))?;
+        let file = OpenOptions::new().write(true).open(path)?;
+        // Flink's `FileChannel.truncate(size)` only ever shrinks: "If the
+        // given size is greater than or equal to the file's current size
+        // then the file is not modified." `File::set_len` instead
+        // zero-extends a file shorter than `length`, so this checks first
+        // and leaves a file at or above `length` untouched, rather than
+        // padding it.
+        if file.metadata()?.len() > length {
+            file.set_len(length)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn open_for_append(&self, path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
+        let file = OpenOptions::new().append(true).open(path)?;
+        let len = file.metadata()?.len();
+        let written = i64::try_from(len)
+            .map_err(|_| io::Error::other(format!("file size {len} exceeds the i64 field")))?;
+        Ok((Box::new(StdOutputStream { file, written }), written))
     }
 }
 
