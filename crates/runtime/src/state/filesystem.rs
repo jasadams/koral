@@ -340,15 +340,6 @@ impl FsCheckpointStateOutputStream {
         }
     }
 
-    /// Flink's `getPos`.
-    pub fn pos(&self) -> io::Result<i64> {
-        let out_pos = match &self.out_stream {
-            Some(out_stream) => out_stream.pos()?,
-            None => 0,
-        };
-        Ok(self.pos as i64 + out_pos)
-    }
-
     /// Flink's `flush`: flushes to the file only once a file already exists
     /// or the buffered bytes exceed the inline-state threshold.
     pub fn flush(&mut self) -> io::Result<()> {
@@ -400,6 +391,15 @@ impl FsCheckpointStateOutputStream {
 }
 
 impl CheckpointStateOutputStream for FsCheckpointStateOutputStream {
+    /// Flink's `getPos`.
+    fn pos(&self) -> io::Result<i64> {
+        let out_pos = match &self.out_stream {
+            Some(out_stream) => out_stream.pos()?,
+            None => 0,
+        };
+        Ok(self.pos as i64 + out_pos)
+    }
+
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         let buffer_len = self.write_buffer.len();
         if bytes.len() < buffer_len {

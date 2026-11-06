@@ -222,6 +222,24 @@ fn handles_outlive_their_streams_and_cross_threads() {
     assert_eq!(thread.join().unwrap(), 7);
 }
 
+/// Flink's `MemoryCheckpointOutputStream.getPos`: the number of bytes
+/// buffered so far.
+#[test]
+fn a_memory_streams_position_tracks_bytes_written() {
+    let storage = JobManagerCheckpointStorage::new();
+    let access = storage.create_checkpoint_storage(JobId::new(7)).unwrap();
+    let location = access.initialize_location_for_checkpoint(3).unwrap();
+    let mut stream = location
+        .create_checkpoint_state_output_stream(CheckpointedStateScope::Exclusive)
+        .unwrap();
+
+    assert_eq!(stream.pos().unwrap(), 0);
+    stream.write(b"abc").unwrap();
+    assert_eq!(stream.pos().unwrap(), 3);
+    stream.write(b"de").unwrap();
+    assert_eq!(stream.pos().unwrap(), 5);
+}
+
 /// Flink `MemoryCheckpointOutputStreamTest.testStateStream`: a written
 /// stream's handle can be read back byte for byte.
 #[test]

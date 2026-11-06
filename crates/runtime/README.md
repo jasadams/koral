@@ -35,6 +35,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject,PhysicalStateHandleID,OperatorStreamStateHandle,OperatorStateHandle.{Mode,StateMetaInfo}}` and `state.memory.{ByteStreamStateHandle,MemCheckpointStreamFactory.MemoryCheckpointOutputStream}` | In-memory checkpoint storage; readable/identified/named state handles (byte and delegating operator-partition kinds) and bounded streams |
 | `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | `LocalFileSystem`/`FsOutputStream` traits and the one production implementation (`StdFileSystem`), over `std::fs` |
 | `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold |
+| `state::operator_backend_serialization_proxy` | `runtime.state.OperatorBackendSerializationProxy` | Koral version-1 read/write of the operator-state-stream header (registered state names and distribution modes); not yet wired into `DefaultOperatorStateBackend` |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
@@ -429,7 +430,24 @@ Rust-forced boundaries:
   the in-memory stream already uses, so there is no "write after close" error
   path to port. `FsCheckpointStreamFactory` does not implement the
   `CheckpointStreamFactory` trait; `resolve_checkpoint` belongs to the
-  storage-access/location work that does not exist yet.
+  storage-access/location work that does not exist yet. `CheckpointStateOutputStream`
+  now also has `pos` (Flink's `getPos`), implemented for both the memory and
+  file streams, since the operator state backend's real snapshot write
+  (reporting partition byte offsets, like Flink's `PartitionableListState.write`)
+  needs it.
+- `state::operator_backend_serialization_proxy` writes and reads the header
+  Flink's `OperatorBackendSerializationProxy` puts ahead of an operator
+  state stream's partition data: every registered state's name and
+  distribution mode. It is a new Koral version 1 format, not a byte-compatible
+  port of Flink's version 6: there are no Java `TypeSerializerSnapshot`s (a
+  Koral decision), so a state is just its name and
+  `OperatorStateDistributionMode`. Compression and broadcast state are
+  deferred; their slots are always written empty, and reading anything else
+  is an error, the same "write the empty forms, reject anything else on
+  read" rule the rest of this scope follows. This module is standalone and
+  not yet wired into `DefaultOperatorStateBackend`; `OperatorSubtaskState`
+  still holds the Koral envelope bytes described below until that wiring
+  (and the representation change it requires) lands.
 - `checkpoint::store` keeps Flink's bounded retention, subsumption and shutdown
   rules. The shared-state registry, externalized checkpoint metadata and
   recovery from a durable store are deferred with durable/incremental storage;

@@ -22,6 +22,7 @@
 
 pub mod checkpoint_hooks;
 pub mod filesystem;
+pub mod operator_backend_serialization_proxy;
 pub mod operator_state_backend;
 pub mod storage;
 pub mod task_state_manager;
@@ -33,6 +34,10 @@ pub use checkpoint_hooks::{
 pub use filesystem::{
     FileStateHandle, FsCheckpointStateOutputStream, FsCheckpointStreamFactory,
     MAX_FILE_STATE_THRESHOLD, RelativeFileStateHandle,
+};
+pub use operator_backend_serialization_proxy::{
+    OPERATOR_BACKEND_SERIALIZATION_PROXY_VERSION, read_operator_backend_serialization_proxy,
+    write_operator_backend_serialization_proxy,
 };
 pub use operator_state_backend::{
     DefaultOperatorStateBackend, OPERATOR_STATE_ENVELOPE_VERSION, SimpleVersionedListState,

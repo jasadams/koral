@@ -417,6 +417,9 @@ impl fmt::Debug for OperatorStreamStateHandle {
 pub trait CheckpointStateOutputStream: Send {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
 
+    /// Flink's `getPos`: the number of bytes written so far.
+    fn pos(&self) -> io::Result<i64>;
+
     /// Closes the stream and returns its handle, or `None` when nothing was
     /// written (Flink returns `null`). The size limit is enforced here, as in
     /// Flink's memory stream.
@@ -650,6 +653,10 @@ impl CheckpointStateOutputStream for MemoryCheckpointOutputStream {
         self.written = true;
         self.data.extend_from_slice(bytes);
         Ok(())
+    }
+
+    fn pos(&self) -> io::Result<i64> {
+        Ok(self.data.len() as i64)
     }
 
     fn close_and_get_handle(self: Box<Self>) -> io::Result<Option<Arc<dyn StreamStateHandle>>> {

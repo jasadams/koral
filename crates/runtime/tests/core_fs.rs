@@ -15,9 +15,18 @@
 // Modified for Koral from flink-core core/fs/{FileSystem,FSDataOutputStream}
 // at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 //
-// `LocalFileSystem` is Koral's own small trait, not a direct Flink class, so
-// there is no pinned test to map; these tests cover the members the file
-// checkpoint stream factory calls.
+// `LocalFileSystem` is Koral's own small trait, trimmed to four members
+// (`create`/`open`/`delete`/`exists`), not a direct Flink class, so there is
+// no single pinned test class for it. The closest pinned class,
+// `local.LocalFileSystemTest`, exercises `rename`, relative-path resolution
+// against a working directory, concurrent `mkdirs`, and the output stream's
+// behaviour after an explicit `close()` (`testFlushMethodFailsOnClosedOutputStream`
+// and its siblings) -- none of which this trimmed trait has (no `rename`, no
+// relative-path resolution since Koral uses `std::path::PathBuf` directly,
+// and no separate `close()` on `FsOutputStream`, matching
+// `FsCheckpointStateOutputStream`'s own lack of one). None of its cases map;
+// these tests instead cover the members the file checkpoint stream factory
+// calls.
 
 use koral_runtime::core::fs::{LocalFileSystem, StdFileSystem, WriteMode};
 use std::io::{Read, Write};
