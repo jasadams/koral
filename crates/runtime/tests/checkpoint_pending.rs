@@ -22,22 +22,29 @@ use koral_runtime::checkpoint::{
     Checkpoint, CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator,
     CheckpointPlanCalculatorContext, CheckpointProperties, CheckpointRetentionPolicy,
     CheckpointTask, CheckpointType, CheckpointsCleaner, CompletedCheckpoint,
-    DefaultCheckpointPlanCalculator, JobManagerTaskRestore, OperatorState, OperatorSubtaskState,
-    PendingCheckpoint, TaskAcknowledgeResult, TaskStateSnapshot,
+    DefaultCheckpointPlanCalculator, DeserializationContext, JobManagerTaskRestore, OperatorState,
+    OperatorSubtaskState, PendingCheckpoint, TaskAcknowledgeResult, TaskStateSnapshot,
+    load_checkpoint_metadata,
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::Executor;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
+use koral_runtime::state::filesystem_checkpoint_storage::{
+    FileSystemCheckpointStorage, FsCheckpointStorageAccess,
+};
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
-    CheckpointStorage, CheckpointStorageLocation, CheckpointStreamFactory, CheckpointedStateScope,
-    CompletedCheckpointStorageLocation, FileStateHandle, JobManagerCheckpointStorage,
-    OperatorStatePartitions, OperatorStreamStateHandle, StreamStateHandle,
+    CheckpointStorage, CheckpointStorageAccess, CheckpointStorageLocation, CheckpointStreamFactory,
+    CheckpointedStateScope, CompletedCheckpointStorageLocation, FileStateHandle,
+    JobManagerCheckpointStorage, OperatorStatePartitions, OperatorStreamStateHandle,
+    RelativeFileStateHandle, StreamStateHandle,
 };
 use koral_runtime::test_utils::TestExecutor;
+use std::io::Read;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -717,6 +724,252 @@ impl CheckpointStorageLocation for DisposeTrackingLocation {
     }
 }
 
+/// A metadata stream whose `write` always fails, so `finalize_checkpoint`
+/// never reaches `close_and_get_location`.
+struct FailingWriteMetadataStream;
+
+impl CheckpointMetadataOutputStream for FailingWriteMetadataStream {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("write failed"))
+    }
+
+    fn close_and_get_location(
+        self: Box<Self>,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        panic!("close_and_get_location must not run after a write failure");
+    }
+}
+
+/// A location whose metadata stream always fails to write, counting
+/// `dispose_on_failure` calls so a test can check that a failed finalize
+/// does not dispose the pending checkpoint itself (Flink's own
+/// `finalizeCheckpoint` catch block only completes the promise
+/// exceptionally and rethrows; only the coordinator's later `abort`
+/// disposes).
+struct FailingWriteLocation {
+    disposals: Arc<AtomicUsize>,
+}
+
+impl CheckpointStreamFactory for FailingWriteLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        _scope: CheckpointedStateScope,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        Err(std::io::Error::other("not used"))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        _pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Err(std::io::Error::other("not used"))
+    }
+}
+
+impl CheckpointStorageLocation for FailingWriteLocation {
+    fn create_metadata_output_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        Ok(Box::new(FailingWriteMetadataStream))
+    }
+
+    fn dispose_on_failure(&self) -> std::io::Result<()> {
+        self.disposals.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// `finalize_checkpoint` must propagate a metadata-write failure as an
+/// `Err`, fail the completion promise, and leave the pending checkpoint
+/// itself undisposed (Flink disposes only through a later `abort`, never
+/// inside `finalizeCheckpoint`'s own catch block).
+#[test]
+fn finalize_fails_cleanly_when_the_metadata_write_fails() {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, completion) = pending(never_retained(), plan, Vec::new());
+    let disposals = Arc::new(AtomicUsize::new(0));
+    pending.set_checkpoint_target_location(Arc::new(FailingWriteLocation {
+        disposals: Arc::clone(&disposals),
+    }));
+    let state =
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, operator_subtask_state(vec![1, 2, 3]));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&state)),
+        TaskAcknowledgeResult::Success
+    );
+
+    let error = pending
+        .finalize_checkpoint(&cleaner, Arc::new(|| {}), executor)
+        .expect_err("a write failure must surface as Err, not be swallowed");
+    assert!(
+        error.to_string().contains("write failed"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !pending.is_disposed(),
+        "finalize itself must not dispose the checkpoint on failure"
+    );
+    assert_eq!(
+        disposals.load(Ordering::SeqCst),
+        0,
+        "dispose_on_failure belongs to a later abort, not to finalize's own failure path"
+    );
+    assert!(
+        completion.get_timeout(Duration::from_secs(1)).is_err(),
+        "the completion promise must also fail"
+    );
+}
+
+/// A serialization failure (a handle whose path is not valid UTF-8,
+/// which `store_checkpoint_metadata` rejects before writing anything)
+/// must surface as `Err` without ever reaching `output.write`: no
+/// `_metadata` file is published, the promise fails, and the checkpoint
+/// stays undisposed until a later `abort` removes the whole directory
+/// (including whatever staging file the already-opened stream left
+/// behind) -- matching Flink's own try-with-resources `close()`, a
+/// no-op cleanup that leaves the abandoned staging file for whatever
+/// deletes the checkpoint directory.
+#[test]
+#[cfg(unix)]
+fn finalize_fails_cleanly_when_a_handle_cannot_be_serialized() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let access = FsCheckpointStorageAccess::new(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        JOB_ID,
+        0,
+        4096,
+    );
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access
+        .initialize_location_for_checkpoint(CHECKPOINT_ID)
+        .unwrap();
+    let checkpoint_dir = location.checkpoint_directory().to_path_buf();
+
+    let non_utf8_name = OsStr::from_bytes(&[b'a', 0xff, b'b']);
+    let bad_path = checkpoint_dir.join(non_utf8_name);
+    let handle: Arc<dyn StreamStateHandle> =
+        Arc::new(FileStateHandle::new(Arc::new(StdFileSystem), bad_path, 5));
+
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, completion) = pending(never_retained(), plan, Vec::new());
+    pending.set_checkpoint_target_location(Arc::new(location));
+    let snapshot = TaskStateSnapshot::new()
+        .with_state(OPERATOR_ID, operator_subtask_state_with_handle(handle));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let error = pending
+        .finalize_checkpoint(&cleaner, Arc::new(|| {}), executor.clone())
+        .expect_err("a non-UTF-8 path must be rejected, not written lossily");
+    assert!(
+        error.to_string().contains("non-UTF-8 path"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !checkpoint_dir.join("_metadata").exists(),
+        "no _metadata must be published on a serialization failure"
+    );
+    assert!(
+        completion.get_timeout(Duration::from_secs(1)).is_err(),
+        "the completion promise must also fail"
+    );
+
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointDeclined,
+        &cleaner,
+        Arc::new(|| {}),
+        executor.clone(),
+    );
+    executor.run_all();
+    assert!(
+        !checkpoint_dir.exists(),
+        "a later abort must remove the whole checkpoint directory, staging file included"
+    );
+}
+
+/// Finalizes a fresh pending checkpoint whose one task owns the given
+/// operators (in the given order), with identical per-operator state
+/// content across any order, and returns the raw `_metadata` bytes.
+fn finalize_metadata_bytes_with_operators_in_order(order: &[OperatorId]) -> Vec<u8> {
+    let vertex = Arc::new(TestVertex {
+        id: JobVertexId::new_random(),
+        operators: order.to_vec(),
+    });
+    let attempt_id = ExecutionAttemptId::new(0, 0);
+    let task = Arc::new(TestTask {
+        attempt_id,
+        vertex,
+        subtask_index: 0,
+        parallelism: 1,
+        max_parallelism: 1,
+    });
+    let plan = Arc::new(TestPlan {
+        tasks: vec![task],
+        ..Default::default()
+    });
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    set_target_location(&pending);
+
+    let mut snapshot = TaskStateSnapshot::new();
+    for &operator_id in order {
+        snapshot = snapshot.with_state(
+            operator_id,
+            operator_subtask_state(vec![u8::try_from(operator_id.value()).unwrap()]),
+        );
+    }
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let completed = pending
+        .finalize_checkpoint(&cleaner, Arc::new(|| {}), executor)
+        .expect("finalize succeeds");
+    let mut bytes = Vec::new();
+    completed
+        .metadata_handle()
+        .open_input_stream()
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+/// `_metadata` must not vary with the `HashMap`'s unspecified iteration
+/// order over `operator_states`: the same operator states acknowledged
+/// through two task vertices that list their operators in opposite
+/// orders (so the two `PendingCheckpoint`s build their internal
+/// `HashMap` with different insertion orders) must still finalize to
+/// byte-identical `_metadata`, since `finalize_checkpoint` sorts by
+/// `OperatorId` before serializing.
+#[test]
+fn finalize_produces_byte_identical_metadata_regardless_of_insertion_order() {
+    let ascending: Vec<OperatorId> = (0..8).map(OperatorId::new).collect();
+    let mut reversed = ascending.clone();
+    reversed.reverse();
+    assert_ne!(ascending, reversed, "the two orders must actually differ");
+
+    let bytes_ascending = finalize_metadata_bytes_with_operators_in_order(&ascending);
+    let bytes_reversed = finalize_metadata_bytes_with_operators_in_order(&reversed);
+    assert_eq!(
+        bytes_ascending, bytes_reversed,
+        "the same operator states in a different insertion order must still \
+         produce byte-identical _metadata"
+    );
+}
+
 /// A location whose metadata stream cannot be opened.
 struct FailingLocation;
 
@@ -847,6 +1100,227 @@ fn finalize_carries_operator_states_and_counts_their_size() {
     );
     // The completed checkpoint counts the operator state, not just handles.
     assert_eq!(completed.state_size(), 5);
+}
+
+/// `finalize_checkpoint` must actually serialize and write the `_metadata`
+/// bytes (Flink's `Checkpoints.storeCheckpointMetadata` call inside
+/// `finalizeCheckpoint`), not just open and close the stream: the real
+/// file-system storage location writes a real `_metadata` file on disk,
+/// and loading it back (`load_checkpoint_metadata`) must reproduce the
+/// acknowledged operator state, including a handle that was written
+/// through the location's own exclusive-scope stream and therefore
+/// encoded relative to the checkpoint directory
+/// (`CheckpointMetadataOutputStream::exclusive_checkpoint_dir`). Also
+/// proves: the checkpoint's own properties (not a different or dropped
+/// set) round-trip; the file holds exactly the serialized bytes, not a
+/// doubled or truncated copy; and the full restore-side path --
+/// `external_pointer` -> `resolve_checkpoint` -> `load_and_validate_checkpoint`
+/// -- reads the same checkpoint back, not only the lower-level
+/// `load_checkpoint_metadata`.
+#[test]
+fn finalize_writes_real_metadata_bytes_that_round_trip_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    // A zero threshold forces even a tiny write to a real file, so the
+    // resulting handle is a genuine `RelativeFileStateHandle` under the
+    // checkpoint's exclusive directory, not an inlined `ByteStreamStateHandle`
+    // that would never exercise `exclusive_checkpoint_dir`'s wiring at all.
+    let storage = FileSystemCheckpointStorage::with_thresholds(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        0,
+        4096,
+    );
+    let access = storage.create_checkpoint_storage(JOB_ID).unwrap();
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access
+        .initialize_location_for_checkpoint(CHECKPOINT_ID)
+        .unwrap();
+
+    let mut state_stream = location
+        .create_checkpoint_state_output_stream(CheckpointedStateScope::Exclusive)
+        .unwrap();
+    state_stream.write(&[9, 8, 7, 6, 5]).unwrap();
+    let state_handle = state_stream.close_and_get_handle().unwrap().unwrap();
+    assert!(
+        state_handle
+            .as_any()
+            .downcast_ref::<koral_runtime::state::RelativeFileStateHandle>()
+            .is_some(),
+        "exclusive-scope state above the threshold must be a RelativeFileStateHandle"
+    );
+
+    // A non-default policy: `never_retained()` is what every other
+    // finalize test in this file already uses, so reusing it here would
+    // not actually distinguish the real properties from a dropped or
+    // swapped set.
+    let properties =
+        CheckpointProperties::for_checkpoint(CheckpointRetentionPolicy::RetainOnFailure);
+    let (task, attempt_id) = task(0);
+    let plan = Arc::new(TestPlan {
+        tasks: vec![Arc::clone(&task)],
+        ..Default::default()
+    });
+    let (pending, _) = pending(properties, plan, Vec::new());
+    pending.set_checkpoint_target_location(location.into());
+    let snapshot = TaskStateSnapshot::new().with_state(
+        OPERATOR_ID,
+        operator_subtask_state_with_handle(state_handle),
+    );
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let completed = pending
+        .finalize_checkpoint(&cleaner, Arc::new(|| {}), executor)
+        .expect("finalize succeeds");
+
+    let checkpoint_dir = std::path::PathBuf::from(
+        completed
+            .external_pointer()
+            .strip_prefix("file:")
+            .expect("a file-system pointer always carries the file: prefix"),
+    );
+    let metadata_path = checkpoint_dir.join("_metadata");
+    let bytes = std::fs::read(&metadata_path).expect("finalize wrote a real _metadata file");
+    // The header alone is 8 bytes; a real body for one operator state with
+    // one subtask must be larger.
+    assert!(
+        bytes.len() > 8,
+        "expected real serialized metadata, got {} bytes",
+        bytes.len()
+    );
+
+    let context = DeserializationContext::new(Arc::new(StdFileSystem), Some(checkpoint_dir));
+    let mut reader = &bytes[..];
+    let loaded = load_checkpoint_metadata(&mut reader, &context)
+        .expect("the bytes finalize wrote must decode cleanly");
+    // Every byte on disk belongs to exactly one decode: a doubled write
+    // would leave a second, unconsumed copy here instead of an empty tail.
+    assert!(
+        reader.is_empty(),
+        "{} trailing bytes after one decode -- the file holds more than one copy",
+        reader.len()
+    );
+    assert_eq!(loaded.checkpoint_id(), CHECKPOINT_ID);
+    assert_eq!(loaded.checkpoint_properties(), Some(properties));
+    let loaded_operator_state = loaded
+        .operator_states()
+        .iter()
+        .find(|state| state.operator_id() == OPERATOR_ID)
+        .expect("the acknowledged operator state is present");
+    let loaded_handle = loaded_operator_state.subtask_states()[&0]
+        .managed_operator_state()
+        .expect("a managed operator state handle is present")
+        .delegate_state_handle();
+    let mut read_back = Vec::new();
+    loaded_handle
+        .open_input_stream()
+        .expect("the relative handle resolves against the exclusive dir")
+        .read_to_end(&mut read_back)
+        .unwrap();
+    assert_eq!(read_back, vec![9, 8, 7, 6, 5]);
+
+    // The restore-side path: the external pointer resolves back through
+    // the public API, and `load_and_validate_checkpoint` -- not just the
+    // lower-level `load_checkpoint_metadata` above -- reconstructs an
+    // equivalent `CompletedCheckpoint` from it.
+    let resolved_location: Arc<dyn CompletedCheckpointStorageLocation> = access
+        .resolve_checkpoint(completed.external_pointer())
+        .expect("the pointer this checkpoint just wrote resolves cleanly")
+        .into();
+    let tasks: Vec<Arc<dyn CheckpointJobVertex>> = vec![task.job_vertex()];
+    let validated = koral_runtime::checkpoint::load_and_validate_checkpoint(
+        JOB_ID,
+        &tasks,
+        resolved_location,
+        false,
+        properties,
+    )
+    .expect("the resolved location validates against the same job vertex");
+    assert_eq!(validated.checkpoint_id(), CHECKPOINT_ID);
+    assert_eq!(validated.properties(), properties);
+}
+
+/// `finalize_checkpoint` must pass the metadata output stream's own
+/// `exclusive_checkpoint_dir`, not a hardcoded `None`, into the
+/// serializer: a `RelativeFileStateHandle` whose real file lives outside
+/// this checkpoint's exclusive directory (reused state from elsewhere,
+/// the scenario `exclusive_checkpoint_dir` exists for) must be persisted
+/// as an absolute handle, which only happens when the serializer is
+/// actually told the real exclusive directory to compare against.
+#[test]
+fn a_relative_handle_pointing_outside_the_checkpoint_dir_is_persisted_absolute() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = FileSystemCheckpointStorage::with_thresholds(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        0,
+        4096,
+    );
+    let access = storage.create_checkpoint_storage(JOB_ID).unwrap();
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access
+        .initialize_location_for_checkpoint(CHECKPOINT_ID)
+        .unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let real_file = elsewhere.path().join("reused-state");
+    std::fs::write(&real_file, b"reused").unwrap();
+    let handle: Arc<dyn StreamStateHandle> = Arc::new(RelativeFileStateHandle::new(
+        Arc::new(StdFileSystem),
+        real_file,
+        "reused-state".to_owned(),
+        6,
+    ));
+
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    pending.set_checkpoint_target_location(location.into());
+    let snapshot = TaskStateSnapshot::new()
+        .with_state(OPERATOR_ID, operator_subtask_state_with_handle(handle));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let completed = pending
+        .finalize_checkpoint(&cleaner, Arc::new(|| {}), executor)
+        .expect("finalize succeeds");
+
+    let checkpoint_dir = PathBuf::from(
+        completed
+            .external_pointer()
+            .strip_prefix("file:")
+            .expect("a file-system pointer always carries the file: prefix"),
+    );
+    let bytes = std::fs::read(checkpoint_dir.join("_metadata")).unwrap();
+    let context = DeserializationContext::new(Arc::new(StdFileSystem), Some(checkpoint_dir));
+    let mut reader = &bytes[..];
+    let loaded = load_checkpoint_metadata(&mut reader, &context)
+        .expect("the bytes finalize wrote must decode cleanly");
+    let loaded_handle = loaded.operator_states()[0].subtask_states()[&0]
+        .managed_operator_state()
+        .expect("a managed operator state handle is present")
+        .delegate_state_handle();
+    assert!(
+        loaded_handle
+            .as_any()
+            .downcast_ref::<FileStateHandle>()
+            .is_some(),
+        "a handle outside the exclusive dir must round-trip as absolute, not relative"
+    );
+    let mut read_back = Vec::new();
+    loaded_handle
+        .open_input_stream()
+        .expect("the absolute handle resolves to the real file")
+        .read_to_end(&mut read_back)
+        .unwrap();
+    assert_eq!(read_back, b"reused");
 }
 
 #[test]

@@ -216,6 +216,10 @@ impl CheckpointMetadataOutputStream for FsCheckpointMetadataOutputStream {
         io::Write::write_all(self, bytes)
     }
 
+    fn exclusive_checkpoint_dir(&self) -> Option<&Path> {
+        Some(&self.exclusive_checkpoint_dir)
+    }
+
     fn close_and_get_location(
         self: Box<Self>,
     ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {

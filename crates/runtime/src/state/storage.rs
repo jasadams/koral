@@ -55,6 +55,7 @@ use crate::coordination::JobId;
 use std::any::Any;
 use std::fmt;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Flink `PhysicalStateHandleID`: a unique identifier that allows physical
@@ -460,6 +461,19 @@ pub trait CheckpointMetadataOutputStream: Send {
     fn close_and_get_location(
         self: Box<Self>,
     ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>>;
+
+    /// Flink `getExclusiveCheckpointDir`: the exclusive checkpoint
+    /// directory this stream's metadata is written for, used while
+    /// serializing to keep a `RelativeFileStateHandle` self-consistent
+    /// (see `checkpoint::metadata`). The default of `None` matches
+    /// Flink's own default and is correct for storage with no exclusive-
+    /// directory layout (every storage but the file system's); it keeps
+    /// every relative handle relative unconditionally rather than
+    /// rejecting one that is not actually in this (nonexistent)
+    /// directory.
+    fn exclusive_checkpoint_dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Flink `CompletedCheckpointStorageLocation`.

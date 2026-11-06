@@ -366,6 +366,28 @@ fn dispose_storage_location_refuses_non_empty_succeeds_once_empty_and_is_idempot
 /// trailing slash, all resolve to the same external pointer and the same
 /// metadata content.
 #[test]
+fn a_directory_pointer_missing_metadata_names_the_file_and_tells_the_caller_to_use_it_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("empty-checkpoint-dir");
+    std::fs::create_dir_all(&folder).unwrap();
+    let storage = storage(dir.path().to_path_buf());
+
+    let error = match storage.resolve_checkpoint(&format!("file:{}", folder.display())) {
+        Ok(_) => panic!("expected a directory with no _metadata file to be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Cannot find meta data file '_metadata' in directory '{}'. Please try to load the \
+             checkpoint/savepoint directly from the metadata file instead of the directory.",
+            folder.display()
+        )
+    );
+}
+
+#[test]
 fn pointer_resolution_handles_the_file_the_parent_dir_and_a_trailing_slash() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("folder");
@@ -393,7 +415,12 @@ fn pointer_resolution_handles_the_file_the_parent_dir_and_a_trailing_slash() {
 
 /// Restores the process's working directory on drop, so a test that
 /// changes it (to exercise a relative pointer) cannot leak that change
-/// into any test running after it.
+/// into any test running after it. This is only safe because every
+/// other test in this binary (which runs its tests on multiple threads
+/// in one process) uses an absolute tempdir path and never a relative
+/// one: a future test that adds a relative path in this file must
+/// serialize on the current directory instead of relying on this guard
+/// alone, or move to its own test binary.
 struct RestoreCurrentDir(PathBuf);
 impl Drop for RestoreCurrentDir {
     fn drop(&mut self) {
@@ -629,11 +656,118 @@ fn a_failing_mkdirs_propagates_from_initialize_base_locations() {
     let error = storage
         .initialize_base_locations_for_checkpoint()
         .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Other);
     assert_eq!(
         error.to_string(),
         format!(
             "Failed to create directory for shared state: {}",
             storage.shared_state_directory().display()
+        )
+    );
+    let source =
+        std::error::Error::source(&error).expect("the original mkdirs error is kept as source");
+    assert!(
+        source.to_string().contains("Test mkdirs IOException."),
+        "unexpected source: {source}"
+    );
+}
+
+/// `LocalFileSystem` that fails `mkdirs` with a chosen `io::ErrorKind` for
+/// exactly one target directory and delegates every other call,
+/// including `mkdirs` on any other path, to the real file system -- so
+/// the shared-state `mkdirs` in `initialize_base_locations_for_checkpoint`
+/// still succeeds and only the task-owned one fails.
+struct FailingMkdirsForPathFs {
+    inner: StdFileSystem,
+    failing_path: PathBuf,
+    kind: std::io::ErrorKind,
+}
+
+impl LocalFileSystem for FailingMkdirsForPathFs {
+    fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
+        self.inner.create(path, mode)
+    }
+    fn open(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+        self.inner.open(path)
+    }
+    fn delete(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.delete(path)
+    }
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        self.inner.exists(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn file_size(&self, path: &Path) -> std::io::Result<i64> {
+        self.inner.file_size(path)
+    }
+    fn truncate(&self, path: &Path, length: i64) -> std::io::Result<()> {
+        self.inner.truncate(path, length)
+    }
+    fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
+        self.inner.open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        if path == self.failing_path {
+            Err(std::io::Error::new(self.kind, "Test mkdirs IOException."))
+        } else {
+            self.inner.mkdirs(path)
+        }
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        self.inner.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        self.inner.delete_directory(path, recursive)
+    }
+}
+
+/// The second `mkdirs` call in `initialize_base_locations_for_checkpoint`
+/// (task-owned state) is wrapped with its own role text and keeps the
+/// original `io::ErrorKind`, just like the first (shared state) above.
+#[test]
+fn a_failing_task_owned_mkdirs_propagates_from_initialize_base_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    // The failing path must match what `FsCheckpointStorageAccess::new`
+    // actually computes (under the job-id subdirectory), not a guess at
+    // its layout, so build a throwaway instance first just to read it.
+    let task_owned_dir = FsCheckpointStorageAccess::new(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        JobId::new(0),
+        FILE_SIZE_THRESHOLD,
+        WRITE_BUFFER_SIZE,
+    )
+    .task_owned_state_directory()
+    .to_path_buf();
+    let storage = FsCheckpointStorageAccess::new(
+        Arc::new(FailingMkdirsForPathFs {
+            inner: StdFileSystem,
+            failing_path: task_owned_dir.clone(),
+            kind: std::io::ErrorKind::PermissionDenied,
+        }),
+        dir.path().to_path_buf(),
+        JobId::new(0),
+        FILE_SIZE_THRESHOLD,
+        WRITE_BUFFER_SIZE,
+    );
+
+    let error = storage
+        .initialize_base_locations_for_checkpoint()
+        .unwrap_err();
+    // The shared-state mkdirs must have actually run (and succeeded)
+    // before the task-owned one failed, not been skipped.
+    assert!(storage.shared_state_directory().is_dir());
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Failed to create directory for task owned state: {}",
+            task_owned_dir.display()
         )
     );
     let source =
@@ -822,34 +956,48 @@ fn close_and_get_location_adapter_pointer_is_the_qualified_file_prefixed_directo
 #[test]
 fn every_adapter_works_through_its_boxed_trait_object() {
     let dir = tempfile::tempdir().unwrap();
-    let access: std::sync::Arc<dyn CheckpointStorageAccess> = {
-        let storage = FileSystemCheckpointStorage::with_thresholds(
-            Arc::new(StdFileSystem),
-            dir.path().to_path_buf(),
-            0,
-            WRITE_BUFFER_SIZE,
-        );
-        storage.create_checkpoint_storage(JobId::new(0)).unwrap()
-    };
-    access.initialize_base_locations_for_checkpoint().unwrap();
+    let concrete_access = FsCheckpointStorageAccess::new(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        JobId::new(0),
+        0,
+        WRITE_BUFFER_SIZE,
+    );
+    concrete_access
+        .initialize_base_locations_for_checkpoint()
+        .unwrap();
+    let concrete_location = concrete_access
+        .initialize_location_for_checkpoint(1)
+        .unwrap();
+    // Recorded from the concrete types before erasing them below, so the
+    // exclusive/shared assertions can pin the exact directory each scope
+    // must use, not just that the two differ (which a scope-swapped
+    // adapter would also satisfy).
+    let expected_exclusive_dir = concrete_location.checkpoint_directory().to_path_buf();
+    let expected_shared_dir = concrete_location.shared_state_directory().to_path_buf();
+
+    let access: std::sync::Arc<dyn CheckpointStorageAccess> = Arc::new(concrete_access);
     let location: Box<dyn koral_runtime::state::storage::CheckpointStorageLocation> =
-        access.initialize_location_for_checkpoint(1).unwrap();
+        Box::new(concrete_location);
 
     let mut exclusive = location
         .create_checkpoint_state_output_stream(CheckpointedStateScope::Exclusive)
         .unwrap();
     exclusive.write(&[1]).unwrap();
     let exclusive_handle = exclusive.close_and_get_handle().unwrap().unwrap();
+    assert_eq!(
+        exclusive_handle.maybe_get_path().unwrap().parent().unwrap(),
+        expected_exclusive_dir
+    );
 
     let mut shared = location
         .create_checkpoint_state_output_stream(CheckpointedStateScope::Shared)
         .unwrap();
     shared.write(&[1]).unwrap();
     let shared_handle = shared.close_and_get_handle().unwrap().unwrap();
-
-    assert_ne!(
-        exclusive_handle.maybe_get_path().unwrap().parent().unwrap(),
-        shared_handle.maybe_get_path().unwrap().parent().unwrap()
+    assert_eq!(
+        shared_handle.maybe_get_path().unwrap().parent().unwrap(),
+        expected_shared_dir
     );
 
     let mut task_owned = access.create_task_owned_state_stream().unwrap();
@@ -861,9 +1009,29 @@ fn every_adapter_works_through_its_boxed_trait_object() {
     let completed = metadata_out.close_and_get_location().unwrap();
     let pointer = completed.external_pointer().to_string();
 
-    let resolved = access.resolve_checkpoint(&pointer).unwrap();
+    // Resolved through both the storage-access adapter and the
+    // location's own `CheckpointStreamFactory::resolve_checkpoint`
+    // adapter (inherited via `CheckpointStorageLocation`'s supertrait),
+    // since each is a separate, independently boxed trait-method
+    // forwarder to the same free function.
+    let resolved_via_access = access.resolve_checkpoint(&pointer).unwrap();
     assert_eq!(
-        read_all(resolved.metadata_handle().open_input_stream().unwrap()),
+        read_all(
+            resolved_via_access
+                .metadata_handle()
+                .open_input_stream()
+                .unwrap()
+        ),
+        [9, 9, 9]
+    );
+    let resolved_via_location = location.resolve_checkpoint(&pointer).unwrap();
+    assert_eq!(
+        read_all(
+            resolved_via_location
+                .metadata_handle()
+                .open_input_stream()
+                .unwrap()
+        ),
         [9, 9, 9]
     );
 }

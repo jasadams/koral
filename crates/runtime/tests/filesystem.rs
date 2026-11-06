@@ -87,7 +87,7 @@
 
 use koral_runtime::core::fs::{FsOutputStream, LocalFileSystem, StdFileSystem, WriteMode};
 use koral_runtime::state::{
-    CheckpointStateOutputStream, CheckpointedStateScope, FileStateHandle,
+    CheckpointStateOutputStream, CheckpointStreamFactory, CheckpointedStateScope, FileStateHandle,
     FsCheckpointStateOutputStream, FsCheckpointStreamFactory, RelativeFileStateHandle, StateObject,
     StreamStateHandle,
 };
@@ -1225,4 +1225,36 @@ fn a_relative_file_handle_delegates_to_its_file_handle() {
         .get_timeout(std::time::Duration::from_secs(1))
         .unwrap();
     assert!(!path.exists());
+}
+
+/// `FsCheckpointStreamFactory`'s own `CheckpointStreamFactory::resolve_checkpoint`
+/// adapter (separate from `FsCheckpointStorageAccess`'s and
+/// `FsCheckpointStorageLocation`'s identical forwarders) must actually
+/// resolve through its boxed trait object, not just compile.
+#[test]
+fn resolve_checkpoint_works_through_the_boxed_checkpoint_stream_factory_trait_object() {
+    let exclusive_dir = tempfile::tempdir().unwrap();
+    let shared_dir = tempfile::tempdir().unwrap();
+    let checkpoint_dir = exclusive_dir.path().join("chk-1");
+    std::fs::create_dir_all(&checkpoint_dir).unwrap();
+    std::fs::write(checkpoint_dir.join("_metadata"), b"factory resolve").unwrap();
+
+    let factory: Box<dyn CheckpointStreamFactory> = Box::new(FsCheckpointStreamFactory::new(
+        Arc::new(StdFileSystem),
+        exclusive_dir.path().to_path_buf(),
+        shared_dir.path().to_path_buf(),
+        100,
+        4096,
+    ));
+
+    let pointer = format!("file:{}", checkpoint_dir.display());
+    let resolved = factory.resolve_checkpoint(&pointer).unwrap();
+    let mut read_back = Vec::new();
+    resolved
+        .metadata_handle()
+        .open_input_stream()
+        .unwrap()
+        .read_to_end(&mut read_back)
+        .unwrap();
+    assert_eq!(read_back, b"factory resolve");
 }

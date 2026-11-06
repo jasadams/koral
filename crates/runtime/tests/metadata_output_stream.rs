@@ -59,7 +59,7 @@
 
 use koral_runtime::core::fs::{FsOutputStream, LocalFileSystem, StdFileSystem, WriteMode};
 use koral_runtime::core::metadata_output_stream::FsCheckpointMetadataOutputStream;
-use koral_runtime::state::storage::StreamStateHandle;
+use koral_runtime::state::storage::{CheckpointMetadataOutputStream, StreamStateHandle};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -534,4 +534,47 @@ fn exclusive_checkpoint_dir_returns_the_constructor_argument() {
     let path = dir.path().join("_metadata");
     let stream = FsCheckpointMetadataOutputStream::new(std_fs(), path, dir.path().into()).unwrap();
     assert_eq!(stream.exclusive_checkpoint_dir(), dir.path());
+}
+
+/// The generic `CheckpointMetadataOutputStream` trait's own
+/// `exclusive_checkpoint_dir` -- a separate override from the inherent
+/// method above, reachable by a caller holding only a boxed trait
+/// object, such as `PendingCheckpoint::finalize_checkpoint` -- must
+/// return the real directory too, not fall back to the trait's own
+/// `None` default (which is correct for storage with no exclusive-
+/// directory layout, but not for this one).
+#[test]
+fn the_trait_objects_exclusive_checkpoint_dir_matches_the_inherent_method() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("_metadata");
+    let stream: Box<dyn CheckpointMetadataOutputStream> =
+        Box::new(FsCheckpointMetadataOutputStream::new(std_fs(), path, dir.path().into()).unwrap());
+    assert_eq!(stream.exclusive_checkpoint_dir(), Some(dir.path()));
+}
+
+/// An implementor that does not override `exclusive_checkpoint_dir` at
+/// all, to pin the trait's own default separately from
+/// `FsCheckpointMetadataOutputStream`'s override above: storage with no
+/// exclusive-directory layout (the in-memory backend is one) must get
+/// `None`, matching Flink's own `CheckpointMetadataOutputStream.getExclusiveCheckpointDir`
+/// default, not some other directory a changed default might substitute.
+struct NoExclusiveDirStream;
+
+impl CheckpointMetadataOutputStream for NoExclusiveDirStream {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn close_and_get_location(
+        self: Box<Self>,
+    ) -> std::io::Result<Box<dyn koral_runtime::state::storage::CompletedCheckpointStorageLocation>>
+    {
+        unimplemented!("not exercised by this test")
+    }
+}
+
+#[test]
+fn the_trait_default_exclusive_checkpoint_dir_is_none() {
+    let stream: Box<dyn CheckpointMetadataOutputStream> = Box::new(NoExclusiveDirStream);
+    assert_eq!(stream.exclusive_checkpoint_dir(), None);
 }

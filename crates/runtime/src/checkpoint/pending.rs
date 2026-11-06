@@ -29,6 +29,7 @@
 
 use crate::checkpoint::cleaner::CheckpointsCleaner;
 use crate::checkpoint::completed::{Checkpoint, CompletedCheckpoint, DiscardObject};
+use crate::checkpoint::metadata::{CheckpointMetadata, store_checkpoint_metadata};
 use crate::checkpoint::operator_state::{OperatorState, TaskStateSnapshot};
 use crate::checkpoint::plan::{CheckpointPlan, CheckpointTask};
 use crate::checkpoint::value::{
@@ -229,9 +230,19 @@ impl PendingCheckpoint {
 
     /// Flink `finalizeCheckpoint`.
     ///
-    /// In-memory storage writes no `_metadata` bytes, so the metadata stream is
-    /// opened and finalized without writing; the operator states travel with the
-    /// completed checkpoint for in-process restore.
+    /// The `_metadata` bytes are always written, whichever storage the
+    /// target location belongs to (Flink's own `Checkpoints.storeCheckpointMetadata`
+    /// has no storage-specific branch either): the serializer asks the
+    /// stream itself for its exclusive checkpoint directory
+    /// (`CheckpointMetadataOutputStream::exclusive_checkpoint_dir`,
+    /// Flink's `getExclusiveCheckpointDir`) to decide whether a
+    /// `RelativeFileStateHandle` stays relative, so storage without an
+    /// exclusive directory (the in-memory backend) gets `None` and every
+    /// relative handle there is written relative unconditionally, which
+    /// is correct since such storage never produces relative handles
+    /// pointing outside of it in the first place. The operator states
+    /// also travel with the completed checkpoint for in-process restore,
+    /// independent of what the serialized bytes say.
     pub fn finalize_checkpoint(
         self: &Arc<Self>,
         checkpoints_cleaner: &CheckpointsCleaner,
@@ -269,7 +280,22 @@ impl PendingCheckpoint {
                         "checkpoint target location has not been set",
                     )) as SourceError
                 })?;
-                let output = target_location.create_metadata_output_stream()?;
+                let mut output = target_location.create_metadata_output_stream()?;
+                // Flink's `operatorStates.values()` iterates a plain `HashMap`,
+                // whose order is unspecified; sorting by `OperatorId` gives
+                // this port a deterministic `_metadata` byte sequence for the
+                // same checkpoint instead of one that varies run to run (see
+                // docs/flink-port.md), which is one valid deterministic order
+                // among the many Flink itself does not guarantee.
+                let mut operator_states: Vec<OperatorState> =
+                    state.operator_states.values().cloned().collect();
+                operator_states.sort_by_key(OperatorState::operator_id);
+                let metadata = CheckpointMetadata::new(self.checkpoint_id, operator_states)
+                    .with_properties(self.props);
+                let mut bytes = Vec::new();
+                store_checkpoint_metadata(&metadata, &mut bytes, output.exclusive_checkpoint_dir())
+                    .map_err(|error| Box::new(error) as SourceError)?;
+                output.write(&bytes)?;
                 let completed_location = output.close_and_get_location()?;
                 Ok(Arc::new(CompletedCheckpoint::new_with_operator_states(
                     self.job_id,

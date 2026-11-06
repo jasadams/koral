@@ -18,6 +18,13 @@
 //
 // The synchronous-savepoint branch of canSubsume is unreachable: savepoint
 // execution is deferred, so `CheckpointProperties::is_synchronous` is false.
+//
+// CompletedCheckpointTest's testRegisterStatesAtRegistry, testCompletedCheckpointStatsCallbacks
+// and testIsJavaSerializable have no counterpart here and are not ported:
+// the first needs a SharedStateRegistry, deferred with keyed/shared state;
+// the second needs CompletedCheckpointStats, deferred with statistics; the
+// third exercises Java's own Serializable contract, which has no Rust
+// analogue to port.
 
 use koral_runtime::checkpoint::{
     CheckpointProperties, CheckpointRetentionPolicy, CheckpointType, CompletedCheckpoint,
