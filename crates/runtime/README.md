@@ -32,7 +32,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::completed` | `checkpoint.CompletedCheckpoint` and its discard object | Completed checkpoint value, discard flags and handle/location release |
 | `checkpoint::subsume` | `checkpoint.CheckpointSubsumeHelper` | Bounded retention with latest/non-savepoint protection |
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
-| `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject}` and `state.storage.JobManagerCheckpointStorage` | In-memory checkpoint storage with byte-array handles and bounded streams |
+| `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject,PhysicalStateHandleID,OperatorStreamStateHandle,OperatorStateHandle.{Mode,StateMetaInfo}}` and `state.memory.{ByteStreamStateHandle,MemCheckpointStreamFactory.MemoryCheckpointOutputStream}` | In-memory checkpoint storage; readable/identified/named state handles (byte and delegating operator-partition kinds) and bounded streams |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
@@ -398,7 +398,17 @@ Rust-forced boundaries:
   stream writes no `_metadata` bytes and produces a `memory://<job>/chk-<id>`
   pointer; `resolve_checkpoint` echoes the pointer with an empty metadata
   handle. Durable pointers and directory scanning belong to the deferred
-  durable-storage work.
+  durable-storage work. `StreamStateHandle` carries the full handle
+  identity: `open_input_stream`, `as_bytes_if_in_memory` and
+  `stream_state_handle_id` (`PhysicalStateHandleID`). `ByteStreamStateHandle`
+  names itself with a random UUID on every close, as Flink's
+  `MemoryCheckpointOutputStream`/`NonPersistentMetadataCheckpointStorageLocation`
+  do. `OperatorStreamStateHandle` wraps a delegate handle with a named,
+  registration-ordered partition-offset map (`OperatorStatePartitions`) and
+  delegates every `StreamStateHandle` method to it. `OperatorStateHandle::Mode`'s
+  three ordinals are fixed for serialization, but only `SplitDistribute` is ever
+  produced; `equals`/`hashCode`, `maybe_get_path` and `collect_size_stats` (and
+  the stats-collector/location toolset they feed) are deferred.
 - `checkpoint::store` keeps Flink's bounded retention, subsumption and shutdown
   rules. The shared-state registry, externalized checkpoint metadata and
   recovery from a durable store are deferred with durable/incremental storage;
@@ -446,8 +456,13 @@ message names only the target subtask.
 ## Dependencies
 
 `koral-runtime` depends on `koral-types`, `koral-connector-api`, `getrandom`
-exactly `0.3.4`, and `parking_lot` `0.12.5`. Its dev-dependencies are the
-workspace's `arrow-array` and `arrow-schema`. It takes no other external crate.
+exactly `0.3.4`, `parking_lot` `0.12.5`, and `uuid` exactly `1.29.0` with no
+default features and no other features: the random handle names
+`ByteStreamStateHandle` generates on close are built with
+`uuid::Builder::from_random_bytes` over bytes from the already-pinned
+`getrandom`, so `uuid`'s own `v4`/`rng` feature and its separate `getrandom`
+major version are not pulled in. Its dev-dependencies are the workspace's
+`arrow-array` and `arrow-schema`. It takes no other external crate.
 The branch's `Cargo.lock` also changes outside this crate (for example `tokio`
 through `koral-connector-base` and `parking_lot`'s transitive crates); those are
 not `koral-runtime` dependencies.

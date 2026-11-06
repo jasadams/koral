@@ -68,7 +68,20 @@
 //   restoring_refuses_a_changed_max_parallelism.
 // - testRestoreLatestCheckpointedStateWithoutInFlightData: skipped; channel and
 //   in-flight state are deferred.
-// - testRestoreFinishedStateWithoutInFlightData: skipped; FLIP-147 is deferred.
+// - testRestoreFinishedStateWithoutInFlightData: replaced by
+//   restoring_deploys_a_fully_finished_vertex_as_finished_on_restore, itself a
+//   same-parallelism replacement for
+//   StateAssignmentOperationTest::testStateWithFullyFinishedOperators (see
+//   that test's own doc comment); the entry point differs too (Flink's test
+//   calls restoreInitialCheckpointIfPresent, the Rust test calls
+//   restore_latest_checkpointed_state_to_all). Both Koral entry points share
+//   the same restore_latest_checkpointed_state_internal -> assign_states
+//   state-assignment logic that the assertion exercises; Flink's internal
+//   also runs VertexFinishedStateChecker::validateOperatorsFinishedState,
+//   which Rust defers until that checker itself is ported.
+//   checkpointIdOfIgnoredInFlightData only affects in-flight channel state,
+//   deferred with channel state, and is not exercised by either entry
+//   point's state assignment.
 // - testJobGraphModificationsAreCheckedForInitialCheckpoint,
 //   testRestoreInitialCheckpointAllowsNonRestoredStateWhenTrue and
 //   testRestoreInitialCheckpointRejectsNonRestoredStateWhenFalse ->
@@ -297,7 +310,7 @@ impl CompletedCheckpointStorageLocation for CompletedLocation {
     }
 
     fn metadata_handle(&self) -> Arc<dyn StreamStateHandle> {
-        Arc::new(ByteStreamStateHandle::new(Vec::new()))
+        Arc::new(ByteStreamStateHandle::new("test", Vec::new()))
     }
 
     fn dispose_storage_location(&self) -> std::io::Result<()> {

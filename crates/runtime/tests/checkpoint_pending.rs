@@ -618,7 +618,7 @@ impl CompletedCheckpointStorageLocation for TrackingCompletedLocation {
     }
 
     fn metadata_handle(&self) -> Arc<dyn StreamStateHandle> {
-        Arc::new(ByteStreamStateHandle::new(Vec::new()))
+        Arc::new(ByteStreamStateHandle::new("test", Vec::new()))
     }
 
     fn dispose_storage_location(&self) -> std::io::Result<()> {

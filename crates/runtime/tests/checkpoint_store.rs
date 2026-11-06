@@ -30,8 +30,11 @@ use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::JobId;
 use koral_runtime::executor_notifier::Executor;
 use koral_runtime::jobgraph::JobStatus;
-use koral_runtime::state::{CompletedCheckpointStorageLocation, StateObject, StreamStateHandle};
-use koral_runtime::test_utils::TestExecutor;
+use koral_runtime::state::{
+    CompletedCheckpointStorageLocation, PhysicalStateHandleId, StateInputStream, StateObject,
+    StreamStateHandle,
+};
+use koral_runtime::test_utils::{NoopStateInputStream, TestExecutor};
 use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -52,6 +55,18 @@ impl StateObject for TrackingHandle {
 }
 
 impl StreamStateHandle for TrackingHandle {
+    fn open_input_stream(&self) -> std::io::Result<Box<dyn StateInputStream>> {
+        Ok(Box::new(NoopStateInputStream))
+    }
+
+    fn as_bytes_if_in_memory(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn stream_state_handle_id(&self) -> PhysicalStateHandleId {
+        PhysicalStateHandleId::new("TrackingHandle")
+    }
+
     fn state_size(&self) -> i64 {
         1
     }
@@ -524,6 +539,18 @@ impl StateObject for PanicHandle {
 }
 
 impl StreamStateHandle for PanicHandle {
+    fn open_input_stream(&self) -> std::io::Result<Box<dyn StateInputStream>> {
+        Ok(Box::new(NoopStateInputStream))
+    }
+
+    fn as_bytes_if_in_memory(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn stream_state_handle_id(&self) -> PhysicalStateHandleId {
+        PhysicalStateHandleId::new("PanicHandle")
+    }
+
     fn state_size(&self) -> i64 {
         0
     }

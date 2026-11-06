@@ -16,13 +16,15 @@
 // {CheckpointStorage,CheckpointStorageAccess,CheckpointStorageCoordinatorView,
 // CheckpointStorageWorkerView,CheckpointStorageLocation,
 // CompletedCheckpointStorageLocation,CheckpointStreamFactory,
-// CheckpointStateOutputStream,CheckpointedStateScope}.java,
+// CheckpointStateOutputStream,CheckpointedStateScope,StreamStateHandle,
+// OperatorStreamStateHandle,OperatorStateHandle,PhysicalStateHandleID}.java,
 // state/memory/{MemoryBackendCheckpointStorageAccess,MemCheckpointStreamFactory,
 // NonPersistentMetadataCheckpointStorageLocation,ByteStreamStateHandle}.java and
 // state/storage/JobManagerCheckpointStorage.java at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! Flink's checkpoint storage interfaces and the in-memory storage.
+//! Flink's checkpoint storage interfaces, state handles and the in-memory
+//! storage.
 //!
 //! Rust-forced simplifications:
 //!
@@ -39,6 +41,14 @@
 //!   path. Flink's explicit "already closed" errors therefore do not exist.
 //! - The maximum-state-size check runs at close, as Flink's memory stream does,
 //!   and an empty stream returns `None` (Flink returns `null`).
+//! - `StateInputStream::read` takes a whole destination buffer (`std::io::Read`),
+//!   not Java's `(byte[] b, int off, int len)`; a caller slices the destination
+//!   itself, so the explicit `IndexOutOfBoundsException` bounds checks on
+//!   `off`/`len` are structurally impossible and are not ported.
+//! - `StreamStateHandle::maybe_get_path` and `collect_size_stats` (and the
+//!   `StateObjectSizeStatsCollector`/`StateObjectLocation` metrics toolset they
+//!   feed) are deferred with the rest of the state-toolset/metrics surface; no
+//!   handle in scope reports size-by-location statistics.
 
 use crate::concurrent::CompletableFuture;
 use crate::coordination::JobId;
@@ -46,6 +56,37 @@ use std::any::Any;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+
+/// Flink `PhysicalStateHandleID`: a unique identifier that allows physical
+/// comparison between state handles. Different state objects representing
+/// the same piece of data must have different IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalStateHandleId(String);
+
+impl PhysicalStateHandleId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PhysicalStateHandleId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Flink `FSDataInputStream`: a seekable readable stream over state bytes.
+pub trait StateInputStream: io::Read + Send {
+    /// Flink `FSDataInputStream.seek`: seeks to an absolute byte position.
+    fn seek_to(&mut self, desired: i64) -> io::Result<()>;
+
+    /// Flink `FSDataInputStream.getPos`.
+    fn pos(&self) -> i64;
+}
 
 /// Flink's default in-memory state size (5 MiB).
 pub const DEFAULT_MAX_STATE_SIZE: usize = 5 * 1024 * 1024;
@@ -64,22 +105,55 @@ pub trait StateObject: Send + Sync {
 
 /// Flink `StreamStateHandle`.
 pub trait StreamStateHandle: StateObject {
+    /// Returns a stream that can be used to read back the data that was
+    /// previously written to the stream.
+    fn open_input_stream(&self) -> io::Result<Box<dyn StateInputStream>>;
+
+    /// The content of this handle as bytes if it is already in memory.
+    fn as_bytes_if_in_memory(&self) -> Option<&[u8]>;
+
+    /// A unique identifier of this handle.
+    fn stream_state_handle_id(&self) -> PhysicalStateHandleId;
+
     fn state_size(&self) -> i64;
     fn as_any(&self) -> &dyn Any;
 }
 
-/// Flink `ByteStreamStateHandle`: an in-memory state handle.
+/// Flink's `UUID.randomUUID().toString()`, used by
+/// `MemoryCheckpointOutputStream.closeAndGetHandle` and
+/// `NonPersistentMetadataCheckpointStorageLocation`'s metadata stream to name
+/// each closed handle. Built from `getrandom`, the same random source
+/// `AbstractId::new_random` uses, instead of pulling in `uuid`'s own `v4`/`rng`
+/// feature and its separate `getrandom` major version (see docs/flink-port.md).
+fn random_handle_name() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating-system random source is available");
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+/// Flink `ByteStreamStateHandle`: an in-memory state handle. Like a filename,
+/// every handle with the same `handle_name` must carry the exact same bytes.
 pub struct ByteStreamStateHandle {
-    data: Vec<u8>,
+    handle_name: String,
+    data: Arc<Vec<u8>>,
 }
 
 impl ByteStreamStateHandle {
-    pub fn new(data: Vec<u8>) -> Self {
-        Self { data }
+    pub fn new(handle_name: impl Into<String>, data: Vec<u8>) -> Self {
+        Self {
+            handle_name: handle_name.into(),
+            data: Arc::new(data),
+        }
     }
 
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    pub fn handle_name(&self) -> &str {
+        &self.handle_name
     }
 }
 
@@ -90,6 +164,21 @@ impl StateObject for ByteStreamStateHandle {
 }
 
 impl StreamStateHandle for ByteStreamStateHandle {
+    fn open_input_stream(&self) -> io::Result<Box<dyn StateInputStream>> {
+        Ok(Box::new(ByteStateHandleInputStream {
+            data: Arc::clone(&self.data),
+            index: 0,
+        }))
+    }
+
+    fn as_bytes_if_in_memory(&self) -> Option<&[u8]> {
+        Some(&self.data)
+    }
+
+    fn stream_state_handle_id(&self) -> PhysicalStateHandleId {
+        PhysicalStateHandleId::new(self.handle_name.clone())
+    }
+
     fn state_size(&self) -> i64 {
         self.data.len() as i64
     }
@@ -103,8 +192,206 @@ impl fmt::Debug for ByteStreamStateHandle {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "ByteStreamStateHandle({} bytes)",
+            "ByteStreamStateHandle{{handleName='{}', dataBytes={}}}",
+            self.handle_name,
             self.data.len()
+        )
+    }
+}
+
+/// Flink `ByteStreamStateHandle`'s private `ByteStateHandleInputStream`: a
+/// seekable view over the handle's byte array.
+struct ByteStateHandleInputStream {
+    data: Arc<Vec<u8>>,
+    index: usize,
+}
+
+impl io::Read for ByteStateHandleInputStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let bytes_left = self.data.len() - self.index;
+        if bytes_left == 0 {
+            return Ok(0);
+        }
+        let to_copy = buf.len().min(bytes_left);
+        buf[..to_copy].copy_from_slice(&self.data[self.index..self.index + to_copy]);
+        self.index += to_copy;
+        Ok(to_copy)
+    }
+}
+
+impl StateInputStream for ByteStateHandleInputStream {
+    fn seek_to(&mut self, desired: i64) -> io::Result<()> {
+        // Compare as `u64` so a huge `desired` cannot alias into range by
+        // truncating to `usize` on a 32-bit target.
+        match u64::try_from(desired) {
+            Ok(desired) if desired <= self.data.len() as u64 => {
+                self.index = desired as usize;
+                Ok(())
+            }
+            _ => Err(io::Error::other("position out of bounds")),
+        }
+    }
+
+    fn pos(&self) -> i64 {
+        self.index as i64
+    }
+}
+
+/// Flink `OperatorStateHandle.Mode`: how an operator state partition is
+/// assigned to tasks during restore. The byte values are fixed because they
+/// are serialized; only `SplitDistribute` is ever produced by this port, per
+/// scope (broadcast and union state are deferred).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatorStateDistributionMode {
+    SplitDistribute = 0,
+    Union = 1,
+    Broadcast = 2,
+}
+
+/// Flink `OperatorStateHandle.StateMetaInfo`: a named partition's byte
+/// offsets within the delegate stream, and how it is distributed on restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorStateMetaInfo {
+    offsets: Vec<i64>,
+    distribution_mode: OperatorStateDistributionMode,
+}
+
+impl OperatorStateMetaInfo {
+    pub fn new(offsets: Vec<i64>, distribution_mode: OperatorStateDistributionMode) -> Self {
+        Self {
+            offsets,
+            distribution_mode,
+        }
+    }
+
+    pub fn offsets(&self) -> &[i64] {
+        &self.offsets
+    }
+
+    pub const fn distribution_mode(&self) -> OperatorStateDistributionMode {
+        self.distribution_mode
+    }
+}
+
+/// Flink's `Map<String, OperatorStateHandle.StateMetaInfo>` on
+/// `OperatorStreamStateHandle`, kept in registration order. Koral's own
+/// metadata serializer and golden-bytes fixtures need one deterministic
+/// order for a handle with more than one named partition; see
+/// docs/flink-port.md for why this is not simply "Flink's order".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OperatorStatePartitions {
+    entries: Vec<(String, OperatorStateMetaInfo)>,
+}
+
+impl OperatorStatePartitions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Flink `Map.put`: registering an already-registered name replaces its
+    /// value without moving its position, as `LinkedHashMap.put` does for an
+    /// existing key.
+    pub fn insert(&mut self, name: impl Into<String>, meta: OperatorStateMetaInfo) {
+        let name = name.into();
+        match self
+            .entries
+            .iter_mut()
+            .find(|(existing, _)| *existing == name)
+        {
+            Some((_, existing_meta)) => *existing_meta = meta,
+            None => self.entries.push((name, meta)),
+        }
+    }
+
+    /// Flink's `Map.get`.
+    pub fn get(&self, name: &str) -> Option<&OperatorStateMetaInfo> {
+        self.entries
+            .iter()
+            .find(|(existing, _)| existing == name)
+            .map(|(_, meta)| meta)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Flink's `Map.entrySet` iteration, in registration order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &OperatorStateMetaInfo)> {
+        self.entries
+            .iter()
+            .map(|(name, meta)| (name.as_str(), meta))
+    }
+}
+
+/// Flink `OperatorStreamStateHandle`: a `StreamStateHandle` for partitionable
+/// operator state, with a map from named partition to its byte offsets in the
+/// delegate stream.
+pub struct OperatorStreamStateHandle {
+    state_name_to_partition_offsets: OperatorStatePartitions,
+    delegate_state_handle: Arc<dyn StreamStateHandle>,
+}
+
+impl OperatorStreamStateHandle {
+    pub fn new(
+        state_name_to_partition_offsets: OperatorStatePartitions,
+        delegate_state_handle: Arc<dyn StreamStateHandle>,
+    ) -> Self {
+        Self {
+            state_name_to_partition_offsets,
+            delegate_state_handle,
+        }
+    }
+
+    /// Flink's `getStateNameToPartitionOffsets`.
+    pub fn state_name_to_partition_offsets(&self) -> &OperatorStatePartitions {
+        &self.state_name_to_partition_offsets
+    }
+
+    /// Flink's `getDelegateStateHandle`.
+    pub fn delegate_state_handle(&self) -> &Arc<dyn StreamStateHandle> {
+        &self.delegate_state_handle
+    }
+}
+
+impl StateObject for OperatorStreamStateHandle {
+    fn discard_state(&self) -> CompletableFuture<()> {
+        self.delegate_state_handle.discard_state()
+    }
+}
+
+impl StreamStateHandle for OperatorStreamStateHandle {
+    fn open_input_stream(&self) -> io::Result<Box<dyn StateInputStream>> {
+        self.delegate_state_handle.open_input_stream()
+    }
+
+    fn as_bytes_if_in_memory(&self) -> Option<&[u8]> {
+        self.delegate_state_handle.as_bytes_if_in_memory()
+    }
+
+    fn stream_state_handle_id(&self) -> PhysicalStateHandleId {
+        self.delegate_state_handle.stream_state_handle_id()
+    }
+
+    fn state_size(&self) -> i64 {
+        self.delegate_state_handle.state_size()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl fmt::Debug for OperatorStreamStateHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "OperatorStateHandle{{stateNameToPartitionOffsets={:?}, delegateStateHandle={}}}",
+            self.state_name_to_partition_offsets,
+            self.delegate_state_handle.stream_state_handle_id()
         )
     }
 }
@@ -274,7 +561,7 @@ impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
     }
 
     fn create_task_owned_state_stream(&self) -> io::Result<Box<dyn CheckpointStateOutputStream>> {
-        Ok(Box::new(MemoryStateOutputStream {
+        Ok(Box::new(MemoryCheckpointOutputStream {
             data: Vec::new(),
             written: false,
             max_state_size: self.max_state_size,
@@ -303,7 +590,7 @@ impl CheckpointStreamFactory for MemoryCheckpointStorageLocation {
         &self,
         _scope: CheckpointedStateScope,
     ) -> io::Result<Box<dyn CheckpointStateOutputStream>> {
-        Ok(Box::new(MemoryStateOutputStream {
+        Ok(Box::new(MemoryCheckpointOutputStream {
             data: Vec::new(),
             written: false,
             max_state_size: self.max_state_size,
@@ -334,13 +621,14 @@ impl CheckpointStorageLocation for MemoryCheckpointStorageLocation {
     }
 }
 
-struct MemoryStateOutputStream {
+/// Flink `MemCheckpointStreamFactory.MemoryCheckpointOutputStream`.
+struct MemoryCheckpointOutputStream {
     data: Vec<u8>,
     written: bool,
     max_state_size: usize,
 }
 
-impl CheckpointStateOutputStream for MemoryStateOutputStream {
+impl CheckpointStateOutputStream for MemoryCheckpointOutputStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.written = true;
         self.data.extend_from_slice(bytes);
@@ -360,7 +648,10 @@ impl CheckpointStateOutputStream for MemoryStateOutputStream {
                 self.max_state_size
             )));
         }
-        Ok(Some(Arc::new(ByteStreamStateHandle::new(self.data))))
+        Ok(Some(Arc::new(ByteStreamStateHandle::new(
+            random_handle_name(),
+            self.data,
+        ))))
     }
 }
 
@@ -394,7 +685,7 @@ impl MemoryCompletedCheckpointStorageLocation {
     fn new(pointer: String, metadata: Vec<u8>) -> Self {
         Self {
             pointer,
-            metadata: Arc::new(ByteStreamStateHandle::new(metadata)),
+            metadata: Arc::new(ByteStreamStateHandle::new(random_handle_name(), metadata)),
         }
     }
 }

@@ -25,7 +25,11 @@ use koral_runtime::checkpoint::{
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::JobId;
 use koral_runtime::jobgraph::JobStatus;
-use koral_runtime::state::{CompletedCheckpointStorageLocation, StateObject, StreamStateHandle};
+use koral_runtime::state::{
+    CompletedCheckpointStorageLocation, PhysicalStateHandleId, StateInputStream, StateObject,
+    StreamStateHandle,
+};
+use koral_runtime::test_utils::NoopStateInputStream;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -54,6 +58,18 @@ impl StateObject for TestHandle {
 }
 
 impl StreamStateHandle for TestHandle {
+    fn open_input_stream(&self) -> std::io::Result<Box<dyn StateInputStream>> {
+        Ok(Box::new(NoopStateInputStream))
+    }
+
+    fn as_bytes_if_in_memory(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn stream_state_handle_id(&self) -> PhysicalStateHandleId {
+        PhysicalStateHandleId::new("TestHandle")
+    }
+
     fn state_size(&self) -> i64 {
         self.size
     }
@@ -708,6 +724,18 @@ impl StateObject for OrderedHandle {
 }
 
 impl StreamStateHandle for OrderedHandle {
+    fn open_input_stream(&self) -> std::io::Result<Box<dyn StateInputStream>> {
+        Ok(Box::new(NoopStateInputStream))
+    }
+
+    fn as_bytes_if_in_memory(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn stream_state_handle_id(&self) -> PhysicalStateHandleId {
+        PhysicalStateHandleId::new(self.label)
+    }
+
     fn state_size(&self) -> i64 {
         0
     }

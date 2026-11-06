@@ -608,3 +608,23 @@ impl ProcessingTimeService for TestProcessingTimeService {
         crate::concurrent::CompletableFuture::completed(())
     }
 }
+
+/// A `StateInputStream` that reads nothing, for `StreamStateHandle` test
+/// doubles that never exercise their stream.
+pub struct NoopStateInputStream;
+
+impl io::Read for NoopStateInputStream {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl crate::state::StateInputStream for NoopStateInputStream {
+    fn seek_to(&mut self, _desired: i64) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn pos(&self) -> i64 {
+        0
+    }
+}

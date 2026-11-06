@@ -36,6 +36,8 @@ pub use storage::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
     CheckpointStorage, CheckpointStorageAccess, CheckpointStorageLocation, CheckpointStreamFactory,
     CheckpointedStateScope, CompletedCheckpointStorageLocation, DEFAULT_MAX_STATE_SIZE,
-    JobManagerCheckpointStorage, StateObject, StreamStateHandle,
+    JobManagerCheckpointStorage, OperatorStateDistributionMode, OperatorStateMetaInfo,
+    OperatorStatePartitions, OperatorStreamStateHandle, PhysicalStateHandleId, StateInputStream,
+    StateObject, StreamStateHandle,
 };
 pub use task_state_manager::TaskStateManager;

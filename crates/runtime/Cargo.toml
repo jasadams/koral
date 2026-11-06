@@ -13,6 +13,7 @@ koral-types.workspace = true
 koral-connector-api.workspace = true
 getrandom = { version = "=0.3.4" }
 parking_lot = { version = "=0.12.5", default-features = false }
+uuid.workspace = true
 
 [dev-dependencies]
 koral-runtime = { path = ".", features = ["test-utils"] }

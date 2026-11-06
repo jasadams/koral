@@ -14,6 +14,7 @@ koral-runtime = { path = "crates/runtime" }
 arrow-array = { version = "=55.2.0", default-features = false }
 arrow-schema = { version = "=55.2.0", default-features = false }
 tokio = { version = "=1.48.0", default-features = false }
+uuid = { version = "=1.29.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
