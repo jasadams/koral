@@ -17,8 +17,10 @@
 // CheckpointMetadata}.java at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
 //! Checkpoint `_metadata` serialization: the header, the body Flink's
-//! `MetadataV3Serializer` writes, and (a Koral addition) checkpoint
-//! properties.
+//! `MetadataV3Serializer` writes, (a Koral addition) checkpoint
+//! properties, pointer resolution, and `load_and_validate_checkpoint`
+//! (Flink `Checkpoints.loadAndValidateCheckpoint`): mapping the loaded
+//! operator states onto a job's execution graph and validating them.
 //!
 //! In scope: checkpoint id, operator states (operator id, parallelism,
 //! coordinator state, subtask states), each subtask's managed operator
@@ -49,15 +51,19 @@
 //! metadata read back from disk, so corrupt or hostile bytes must produce a
 //! clean `Err`, never a panic.
 
+use crate::checkpoint::completed::CompletedCheckpoint;
 use crate::checkpoint::operator_state::{OperatorState, OperatorSubtaskState};
+use crate::checkpoint::plan::CheckpointJobVertex;
 use crate::checkpoint::value::{CheckpointProperties, CheckpointType};
-use crate::core::fs::LocalFileSystem;
+use crate::coordination::JobId;
+use crate::core::fs::{LocalFileSystem, StdFileSystem};
 use crate::jobgraph::OperatorId;
 use crate::state::storage::{
-    ByteStreamStateHandle, OperatorStateDistributionMode, OperatorStateMetaInfo,
-    OperatorStatePartitions, OperatorStreamStateHandle, StreamStateHandle,
+    ByteStreamStateHandle, CompletedCheckpointStorageLocation, OperatorStateDistributionMode,
+    OperatorStateMetaInfo, OperatorStatePartitions, OperatorStreamStateHandle, StreamStateHandle,
 };
 use crate::state::{FileStateHandle, RelativeFileStateHandle};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -813,6 +819,118 @@ pub fn resolve_checkpoint_exclusive_dir(pointer: &str) -> io::Result<PathBuf> {
         return Err(unsupported());
     }
     Ok(PathBuf::from(path))
+}
+
+// ----------------------------------------------------------------------------
+//  Loading and validating a checkpoint
+// ----------------------------------------------------------------------------
+
+/// Flink `Checkpoints.loadAndValidateCheckpoint`: loads `_metadata` from
+/// `location`, maps its operator states onto `tasks` by operator id, and
+/// returns the resulting `CompletedCheckpoint`.
+///
+/// `tasks` is Flink's `Map<JobVertexID, ExecutionJobVertex>` reduced to a
+/// slice: nothing here looks a vertex up by its id, only iterates every
+/// vertex and its operator ids, so the map key serves no purpose, the same
+/// simplification `restore::assign_states` already makes. A later vertex's
+/// claim on an operator id silently overwrites an earlier one's, matching
+/// `HashMap.put`.
+///
+/// A vertex with no deployed task attempts (`task_vertices()` empty)
+/// cannot report a max parallelism to compare against; its operator
+/// states are kept unvalidated, the same choice
+/// `restore::check_parallelism_preconditions` makes for an empty vertex.
+/// Rescaling the max parallelism (Flink's `canRescaleMaxParallelism`) is
+/// deferred and always `false`, so a mismatch is unconditionally rejected.
+///
+/// Flink throws `IllegalStateException` for a max-parallelism mismatch and
+/// for non-restored state; its one caller (`CheckpointCoordinator.
+/// restoreSavepoint`) does not catch either, so both are a panic here with
+/// Flink's exact message, the same judgment call `restore::assign_states`
+/// and its `check_parallelism_preconditions` helper already make for the
+/// identical exception type. These two panics fire only on a structural
+/// mismatch between an already-decoded, valid `_metadata` file and the
+/// job it is being restored into (a changed program, or a checkpoint
+/// without `--allowNonRestoredState`), never on file corruption: a
+/// corrupt or truncated file fails earlier, inside `load_checkpoint_metadata`,
+/// as an `Err` this function propagates and never turns into a panic.
+///
+/// The classloader parameter Flink's version takes has no Rust
+/// equivalent and is dropped, matching every other metadata function here.
+pub fn load_and_validate_checkpoint(
+    job_id: JobId,
+    tasks: &[Arc<dyn CheckpointJobVertex>],
+    location: Arc<dyn CompletedCheckpointStorageLocation>,
+    allow_non_restored_state: bool,
+    checkpoint_properties: CheckpointProperties,
+) -> io::Result<CompletedCheckpoint> {
+    let metadata_handle = location.metadata_handle();
+    let checkpoint_pointer = location.external_pointer().to_owned();
+
+    // Flink's `DeserializationContext` resolves the exclusive directory
+    // from the external pointer lazily, only if a relative handle is
+    // actually encountered, so a pointer this port cannot parse (for
+    // example a test double's opaque pointer string) is harmless unless
+    // the metadata actually needs it. `resolve_checkpoint_exclusive_dir`
+    // is eager, so the same laziness is reproduced by discarding its
+    // error here: a decode that never needs the exclusive directory still
+    // succeeds, and one that does gets this port's existing "cannot
+    // deserialize ... without an exclusive checkpoint directory" error.
+    let exclusive_dir = resolve_checkpoint_exclusive_dir(&checkpoint_pointer).ok();
+    let context = DeserializationContext::new(Arc::new(StdFileSystem), exclusive_dir);
+    let mut input = metadata_handle.open_input_stream()?;
+    let checkpoint_metadata = load_checkpoint_metadata(&mut input, &context)?;
+
+    let mut operator_to_vertex: HashMap<OperatorId, &Arc<dyn CheckpointJobVertex>> = HashMap::new();
+    for vertex in tasks {
+        for operator_id in vertex.operator_ids() {
+            operator_to_vertex.insert(operator_id, vertex);
+        }
+    }
+
+    let mut operator_states = HashMap::new();
+    for operator_state in checkpoint_metadata.operator_states() {
+        let operator_id = operator_state.operator_id();
+        match operator_to_vertex.get(&operator_id) {
+            Some(vertex) => {
+                let vertex_max_parallelism = vertex
+                    .task_vertices()
+                    .first()
+                    .map(|task| task.max_parallelism());
+                if let Some(vertex_max_parallelism) = vertex_max_parallelism
+                    && vertex_max_parallelism != operator_state.max_parallelism()
+                {
+                    panic!(
+                        "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator {operator_id} with max parallelism {} to new program with max parallelism {vertex_max_parallelism}. This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint.",
+                        operator_state.max_parallelism()
+                    );
+                }
+                operator_states.insert(operator_id, operator_state.clone());
+            }
+            None if allow_non_restored_state => {}
+            None => {
+                let has_state = operator_state.coordinator_state().is_some()
+                    || operator_state.states().any(OperatorSubtaskState::has_state);
+                if has_state {
+                    panic!(
+                        "Failed to rollback to checkpoint/savepoint {checkpoint_pointer}. Cannot map checkpoint/savepoint state for operator {operator_id} to the new program, because the operator is not available in the new program. If you want to allow to skip this, you can set the --allowNonRestoredState option on the CLI."
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(CompletedCheckpoint::new_with_operator_states(
+        job_id,
+        checkpoint_metadata.checkpoint_id(),
+        0,
+        0,
+        checkpoint_properties,
+        checkpoint_metadata.checkpoint_properties(),
+        location,
+        Vec::new(),
+        operator_states,
+    ))
 }
 
 // ----------------------------------------------------------------------------

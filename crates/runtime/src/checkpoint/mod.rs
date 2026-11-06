@@ -53,8 +53,8 @@ pub use id_counter::{CheckpointIdCounter, StandaloneCheckpointIdCounter};
 pub use messages::{AcknowledgeCheckpoint, CheckpointResponder, DeclineCheckpoint};
 pub use metadata::{
     CheckpointMetadata, DeserializationContext, HEADER_MAGIC_NUMBER, METADATA_FORMAT_VERSION,
-    SerializationContext, load_checkpoint_metadata, resolve_checkpoint_exclusive_dir,
-    store_checkpoint_metadata,
+    SerializationContext, load_and_validate_checkpoint, load_checkpoint_metadata,
+    resolve_checkpoint_exclusive_dir, store_checkpoint_metadata,
 };
 pub use operator_state::{
     FullyFinishedOperatorStateError, OperatorState, OperatorSubtaskState, TaskStateSnapshot,

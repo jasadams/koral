@@ -45,7 +45,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation,TaskStateAssignment}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks; a vertex whose operator states are all fully finished skips the parallelism checks and deploys every subtask as finished on restore |
-| `checkpoint::metadata` | `checkpoint.{Checkpoints,metadata.{CheckpointMetadata,MetadataV2V3SerializerBase,MetadataV3Serializer}}` | The Koral version-1 `_metadata` header and body: checkpoint id, operator states (operator id, parallelism, coordinator state, subtask states with their managed operator state handle), (a Koral addition) checkpoint properties, and `resolve_checkpoint_exclusive_dir` pointer resolution |
+| `checkpoint::metadata` | `checkpoint.{Checkpoints,metadata.{CheckpointMetadata,MetadataV2V3SerializerBase,MetadataV3Serializer}}` | The Koral version-1 `_metadata` header and body: checkpoint id, operator states (operator id, parallelism, coordinator state, subtask states with their managed operator state handle), (a Koral addition) checkpoint properties, `resolve_checkpoint_exclusive_dir` pointer resolution, and `load_and_validate_checkpoint`'s operator-to-vertex mapping and validation |
 | `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,DefaultOperatorStateBackendSnapshotStrategy,PartitionableListState,OperatorStateRestoreOperation}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and snapshot/restore through a real `CheckpointStreamFactory` and the operator backend serialization proxy |
 | `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
 | `state::task_state_manager` | `taskmanager.TaskStateManager` | Task-side snapshot reporting, decline and completion/abort notification seam |
@@ -336,13 +336,37 @@ handle kinds this port has: `ByteStreamStateHandle`, `FileStateHandle` and
 `RelativeFileStateHandle` (kept relative only when its file actually lives
 in the given exclusive directory, otherwise written as an absolute
 `FileStateHandle`, exactly as Flink's `canKeepRelativeEncoding` decides).
-`resolve_checkpoint_exclusive_dir` strips the `"file:"` scheme this port's
-own pointers always use; any other scheme, or a bare path, is rejected.
+`resolve_checkpoint_exclusive_dir` accepts only `"file:/<absolute path>"`,
+the exact form this port's own pointers always use: a bare path, any other
+scheme, a `file:` with a relative (non-`/`-leading) path, and a `file://`
+or `file:///` authority form are all rejected.
 Every count, length and offset read from the file is bounded before use: a
 byte blob is read through `Read::take`, bounded by bytes actually
 available rather than preallocated from its declared length, and every
 arithmetic combination (the signed subtask index, the parallelism check) is
 checked, since this decodes a file that may be corrupt or hostile.
+
+`load_and_validate_checkpoint` ports `Checkpoints.loadAndValidateCheckpoint`:
+it loads `_metadata` from a `CompletedCheckpointStorageLocation` (an `Err`
+here is a genuine I/O or decode failure from `load_checkpoint_metadata`,
+never a panic), builds an operator-to-vertex map from
+`tasks: &[Arc<dyn CheckpointJobVertex>]` (a later vertex's claim on an
+operator id overwrites an earlier one's, matching `HashMap.put`), and for
+each decoded operator state either keeps it (its vertex's max parallelism
+matches), panics with Flink's exact "Max parallelism mismatch" message
+(a mismatch), skips it (`allow_non_restored_state` and no matching
+vertex), or panics with Flink's exact `--allowNonRestoredState` message
+(no matching vertex, `allow_non_restored_state` is `false`, and the state
+has a coordinator state or any subtask with state). Both panics fire only
+on a structural mismatch between an already-valid file and the job it is
+restored into, matching Flink's own uncaught `IllegalStateException` for
+both and the identical judgment call `restore::assign_states`/its
+`check_parallelism_preconditions` helper already make. A vertex with no
+deployed task attempts is left unvalidated, since there is no
+vertex-level max parallelism to compare against. The exclusive directory
+a relative handle needs is resolved from the location's external pointer
+lazily in effect: resolution failure is only surfaced if the metadata
+actually turns out to need it.
 
 ## Subtask checkpointing
 

@@ -1123,6 +1123,15 @@ fn operator_state_size_saturates_instead_of_overflowing() {
     state.put_state(0, huge_handle("a")).unwrap();
     state.put_state(1, huge_handle("b")).unwrap();
     assert_eq!(state.state_size(), i64::MAX);
+
+    // The outer `coordinator.saturating_add(subtasks)` must also saturate:
+    // the subtask total alone is already `i64::MAX`, so adding even a
+    // small, nonzero coordinator size would overflow under a plain or
+    // wrapping add.
+    state
+        .set_coordinator_state(Some(coordinator_state_handle(vec![1, 2, 3])))
+        .unwrap();
+    assert_eq!(state.state_size(), i64::MAX);
 }
 
 #[test]

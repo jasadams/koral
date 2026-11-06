@@ -142,6 +142,11 @@ fn golden_bytes_pin_format_v1_without_properties() {
     expected.extend_from_slice(&0i32.to_be_bytes()); // operator state count
     expected.push(0); // properties presence
     assert_eq!(written, expected);
+    // Pinned as a byte literal, not just through the `HEADER_MAGIC_NUMBER`
+    // constant both sides share: "KRLC" in ASCII, so a change to the
+    // constant's value is caught here even though every other assertion
+    // in this file goes through the same constant on both sides.
+    assert_eq!(&written[0..4], b"KRLC");
 
     let loaded = load_checkpoint_metadata(&mut written.as_slice(), &context(None)).unwrap();
     assert_eq!(loaded.checkpoint_id(), 5);
@@ -1184,6 +1189,98 @@ fn a_relative_file_state_handle_size_below_negative_one_is_rejected() {
             .contains("invalid relative file state handle size -2"),
         "unexpected error: {error}"
     );
+}
+
+/// `OperatorStatePartitions::from_entries` keeps Koral's own, stable
+/// insertion-ordered semantics for a file that (legitimately or not)
+/// declares the same partition name twice: the later value replaces the
+/// earlier one, but the name keeps the position it first appeared at,
+/// not moved to the end. (Flink's analogous map here is a plain
+/// `HashMap`, whose iteration order is unspecified; this is a Koral
+/// guarantee, not a port of Flink's own ordering.)
+#[test]
+fn decoding_a_duplicate_partition_name_keeps_the_first_position_and_the_last_value() {
+    let operator_id = OperatorId::new(1);
+    let mut body = Vec::new();
+    body.extend_from_slice(&operator_id.lower_part().to_be_bytes());
+    body.extend_from_slice(&operator_id.upper_part().to_be_bytes());
+    body.extend_from_slice(&1i32.to_be_bytes()); // parallelism
+    body.extend_from_slice(&1i32.to_be_bytes()); // max parallelism
+    body.push(0); // no coordinator state
+    body.extend_from_slice(&1i32.to_be_bytes()); // one subtask state
+    body.extend_from_slice(&0i32.to_be_bytes()); // subtask index 0, running
+    body.extend_from_slice(&1i32.to_be_bytes()); // managed operator state present
+    body.push(4); // PARTITIONABLE_OPERATOR_STATE_HANDLE
+    body.extend_from_slice(&3i32.to_be_bytes()); // 3 declared partitions, 1 duplicate
+    // "alpha" with offset [1]
+    body.extend_from_slice(&5u16.to_be_bytes());
+    body.extend_from_slice(b"alpha");
+    body.push(0); // SplitDistribute
+    body.extend_from_slice(&1i32.to_be_bytes());
+    body.extend_from_slice(&1i64.to_be_bytes());
+    // "beta" with offset [2]
+    body.extend_from_slice(&4u16.to_be_bytes());
+    body.extend_from_slice(b"beta");
+    body.push(0);
+    body.extend_from_slice(&1i32.to_be_bytes());
+    body.extend_from_slice(&2i64.to_be_bytes());
+    // "alpha" again, with a different mode and offset [99]: must replace
+    // the first "alpha" entry's value in place, not append a second one.
+    body.extend_from_slice(&5u16.to_be_bytes());
+    body.extend_from_slice(b"alpha");
+    body.push(2); // Broadcast
+    body.extend_from_slice(&1i32.to_be_bytes());
+    body.extend_from_slice(&99i64.to_be_bytes());
+    body.push(1); // BYTE_STREAM_STATE_HANDLE delegate
+    body.extend_from_slice(&4u16.to_be_bytes());
+    body.extend_from_slice(b"name");
+    body.extend_from_slice(&0i32.to_be_bytes());
+    body.extend_from_slice(&0i32.to_be_bytes()); // raw operator state
+    body.push(0); // managed keyed state
+    body.push(0); // raw keyed state
+    body.extend_from_slice(&0i32.to_be_bytes()); // input channel state
+    body.extend_from_slice(&0i32.to_be_bytes()); // result subpartition state
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&HEADER_MAGIC_NUMBER.to_be_bytes());
+    bytes.extend_from_slice(&METADATA_FORMAT_VERSION.to_be_bytes());
+    bytes.extend_from_slice(&1i64.to_be_bytes());
+    bytes.extend_from_slice(&0i32.to_be_bytes());
+    bytes.extend_from_slice(&1i32.to_be_bytes());
+    bytes.extend_from_slice(&body);
+    bytes.push(0); // no properties
+
+    let loaded = load_checkpoint_metadata(&mut bytes.as_slice(), &context(None)).unwrap();
+    let handle = loaded.operator_states()[0]
+        .state(0)
+        .unwrap()
+        .managed_operator_state()
+        .unwrap();
+    let partitions = handle.state_name_to_partition_offsets();
+    assert_eq!(
+        partitions.len(),
+        2,
+        "the duplicate name must be merged, not appended"
+    );
+    assert_eq!(
+        partitions
+            .iter()
+            .map(|(name, _)| name.to_owned())
+            .collect::<Vec<_>>(),
+        vec!["alpha".to_owned(), "beta".to_owned()],
+        "the duplicate's position is where it first appeared, not moved to the end"
+    );
+    let alpha = partitions.get("alpha").unwrap();
+    assert_eq!(
+        alpha.offsets(),
+        &[99],
+        "the later value must replace the earlier one"
+    );
+    assert_eq!(
+        alpha.distribution_mode(),
+        OperatorStateDistributionMode::Broadcast
+    );
+    assert_eq!(partitions.get("beta").unwrap().offsets(), &[2]);
 }
 
 /// A hostile partition count must not make decode quadratic:
