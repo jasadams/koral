@@ -36,8 +36,11 @@ use crate::jobgraph::OperatorId;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Flink `JobManagerTaskRestore`: the initial state assigned to one task.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Flink `JobManagerTaskRestore`: the initial state assigned to one task. No
+/// derived `PartialEq`/`Eq`: its task state snapshot can carry an
+/// `OperatorStreamStateHandle`, which has none yet (see docs/flink-port.md),
+/// and nothing compares two of these for equality.
+#[derive(Clone, Debug)]
 pub struct JobManagerTaskRestore {
     checkpoint_id: i64,
     task_state_snapshot: TaskStateSnapshot,

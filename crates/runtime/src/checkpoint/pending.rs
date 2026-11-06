@@ -38,7 +38,7 @@ use crate::concurrent::CompletableFuture;
 use crate::coordination::{ExecutionAttemptId, JobId};
 use crate::executor_notifier::Executor;
 use crate::jobgraph::OperatorId;
-use crate::state::CheckpointStorageLocation;
+use crate::state::{ByteStreamStateHandle, CheckpointStorageLocation};
 use koral_connector_api::SourceError;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -393,7 +393,7 @@ impl PendingCheckpoint {
         operator_id: OperatorId,
         current_parallelism: usize,
         max_parallelism: i32,
-        state_handle: Option<Vec<u8>>,
+        state_handle: Option<Arc<ByteStreamStateHandle>>,
     ) -> TaskAcknowledgeResult {
         let mut state = self.lock();
         if state.disposed || state.num_acknowledged_tasks < 0 {

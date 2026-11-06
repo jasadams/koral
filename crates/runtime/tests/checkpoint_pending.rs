@@ -32,7 +32,8 @@ use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
     CheckpointStorage, CheckpointStorageLocation, CheckpointStreamFactory, CheckpointedStateScope,
-    CompletedCheckpointStorageLocation, JobManagerCheckpointStorage, StreamStateHandle,
+    CompletedCheckpointStorageLocation, JobManagerCheckpointStorage, OperatorStatePartitions,
+    OperatorStreamStateHandle, StreamStateHandle,
 };
 use koral_runtime::test_utils::TestExecutor;
 use std::panic::AssertUnwindSafe;
@@ -45,6 +46,31 @@ const CHECKPOINT_ID: i64 = 11;
 const OPERATOR_ID: OperatorId = OperatorId::new(3);
 const PARALLELISM: usize = 2;
 const MAX_PARALLELISM: i32 = 128;
+
+/// A managed-operator-state handle carrying the given bytes, for tests that
+/// only care about a subtask state's presence or identity, not its content.
+fn operator_subtask_state(bytes: Vec<u8>) -> OperatorSubtaskState {
+    OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+        OperatorStatePartitions::new(),
+        Arc::new(ByteStreamStateHandle::new("test", bytes)),
+    ))))
+}
+
+/// A coordinator-state handle carrying the given bytes, for tests that only
+/// care about a coordinator state's presence or identity, not its content.
+fn coordinator_state_handle(bytes: Vec<u8>) -> Arc<ByteStreamStateHandle> {
+    Arc::new(ByteStreamStateHandle::new("test", bytes))
+}
+
+/// The bytes behind a subtask state built by `operator_subtask_state`.
+fn subtask_state_bytes(state: &OperatorSubtaskState) -> &[u8] {
+    state
+        .managed_operator_state()
+        .expect("a managed operator state handle is present")
+        .delegate_state_handle()
+        .as_bytes_if_in_memory()
+        .expect("the test handle is in-memory")
+}
 
 struct TestVertex {
     id: JobVertexId,
@@ -362,7 +388,7 @@ fn abort_discards_the_operator_states() {
     let (plan, attempt_id) = plan_with_one_task();
     let (pending, _) = pending(never_retained(), plan, Vec::new());
     let state =
-        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![1, 2, 3]));
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, operator_subtask_state(vec![1, 2, 3]));
     assert_eq!(
         pending.acknowledge_task(attempt_id, Some(&state)),
         TaskAcknowledgeResult::Success
@@ -401,7 +427,7 @@ fn a_non_null_subtask_state_is_stored_for_the_subtask() {
     let (plan, attempt_id) = plan_with_one_task();
     let (pending, _) = pending(never_retained(), plan, Vec::new());
     let state =
-        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![4, 5, 6]));
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, operator_subtask_state(vec![4, 5, 6]));
     assert_eq!(
         pending.acknowledge_task(attempt_id, Some(&state)),
         TaskAcknowledgeResult::Success
@@ -409,11 +435,12 @@ fn a_non_null_subtask_state_is_stored_for_the_subtask() {
     let states = pending.operator_states();
     let operator = states.get(&OPERATOR_ID).expect("the operator entry");
     assert_eq!(
-        operator
-            .subtask_states()
-            .get(&0)
-            .expect("the subtask entry")
-            .list_state(),
+        subtask_state_bytes(
+            operator
+                .subtask_states()
+                .get(&0)
+                .expect("the subtask entry")
+        ),
         &[4, 5, 6]
     );
 }
@@ -483,7 +510,7 @@ fn acknowledging_a_plain_snapshot_reports_neither_finished_flag() {
         Vec::new(),
     );
     let snapshot =
-        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![1]));
+        TaskStateSnapshot::new().with_state(OPERATOR_ID, operator_subtask_state(vec![1]));
     assert_eq!(
         pending.acknowledge_task(attempt_id, Some(&snapshot)),
         TaskAcknowledgeResult::Success
@@ -577,21 +604,24 @@ fn coordinator_states_are_acknowledged_once_and_discarded_on_dispose() {
             OPERATOR_ID,
             PARALLELISM,
             MAX_PARALLELISM,
-            Some(vec![9])
+            Some(coordinator_state_handle(vec![9]))
         ),
         TaskAcknowledgeResult::Success
     );
     assert!(pending.are_coordinators_fully_acknowledged());
     assert_eq!(
-        pending.operator_states()[&OPERATOR_ID].coordinator_state(),
-        Some(&[9][..])
+        pending.operator_states()[&OPERATOR_ID]
+            .coordinator_state()
+            .unwrap()
+            .data(),
+        &[9][..]
     );
     assert_eq!(
         pending.acknowledge_coordinator_state(
             OPERATOR_ID,
             PARALLELISM,
             MAX_PARALLELISM,
-            Some(vec![10])
+            Some(coordinator_state_handle(vec![10]))
         ),
         TaskAcknowledgeResult::Duplicate
     );
@@ -789,7 +819,7 @@ fn finalize_carries_operator_states_and_counts_their_size() {
     let (pending, _) = pending(never_retained(), plan, Vec::new());
     set_target_location(&pending);
     let state = TaskStateSnapshot::new()
-        .with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![1, 2, 3, 4, 5]));
+        .with_state(OPERATOR_ID, operator_subtask_state(vec![1, 2, 3, 4, 5]));
     assert_eq!(
         pending.acknowledge_task(attempt_id, Some(&state)),
         TaskAcknowledgeResult::Success
@@ -799,7 +829,7 @@ fn finalize_carries_operator_states_and_counts_their_size() {
         .expect("finalize succeeds");
     let states = completed.operator_states();
     assert_eq!(
-        states[&OPERATOR_ID].subtask_states()[&0].list_state(),
+        subtask_state_bytes(&states[&OPERATOR_ID].subtask_states()[&0]),
         &[1, 2, 3, 4, 5]
     );
     // The completed checkpoint counts the operator state, not just handles.
@@ -830,8 +860,7 @@ fn a_panicking_canceller_does_not_skip_cleanup() {
     let executor = Arc::new(TestExecutor::new());
     let (plan, attempt_id) = plan_with_one_task();
     let (pending, _) = pending(never_retained(), plan, Vec::new());
-    let state =
-        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![7]));
+    let state = TaskStateSnapshot::new().with_state(OPERATOR_ID, operator_subtask_state(vec![7]));
     pending.acknowledge_task(attempt_id, Some(&state));
     pending.set_canceller_handle(Arc::new(|| panic!("canceller panic")));
     let posted = Arc::new(AtomicUsize::new(0));
@@ -934,9 +963,7 @@ fn operator_state_rejects_invalid_parallelism_and_subtask_index() {
 
     let mut state = OperatorState::new(OPERATOR_ID, 2, 8);
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        state
-            .put_state(2, OperatorSubtaskState::new(vec![1]))
-            .unwrap();
+        state.put_state(2, operator_subtask_state(vec![1])).unwrap();
     }));
     assert!(outcome.is_err(), "an out-of-range subtask index must panic");
 }
@@ -953,7 +980,7 @@ fn a_fully_finished_operator_state_rejects_put_state_and_coordinator_state() {
     assert_eq!(state.number_collected_states(), 0);
 
     let put_error = state
-        .put_state(0, OperatorSubtaskState::new(Vec::new()))
+        .put_state(0, operator_subtask_state(Vec::new()))
         .expect_err("a fully finished operator state refuses new subtask states");
     assert_eq!(
         put_error.to_string(),
@@ -961,7 +988,7 @@ fn a_fully_finished_operator_state_rejects_put_state_and_coordinator_state() {
     );
 
     let coordinator_error = state
-        .set_coordinator_state(Some(vec![1, 2, 3, 4]))
+        .set_coordinator_state(Some(coordinator_state_handle(vec![1, 2, 3, 4])))
         .expect_err("a fully finished operator state refuses new coordinator state");
     assert_eq!(
         coordinator_error.to_string(),
@@ -974,15 +1001,16 @@ fn a_fully_finished_operator_state_rejects_put_state_and_coordinator_state() {
 /// constant.
 #[test]
 fn task_state_snapshot_finished_flags_and_finished_subtask_state() {
-    let running = OperatorSubtaskState::new(vec![1, 2]);
+    let running = operator_subtask_state(vec![1, 2]);
     assert!(!running.is_finished());
 
     let finished = OperatorSubtaskState::finished();
     assert!(finished.is_finished());
     assert!(!finished.has_state());
-    // Same (empty) list state but a different `finished` flag: the two must
-    // not be equal, unlike a mutant that drops the flag from `PartialEq`.
-    assert_ne!(finished, OperatorSubtaskState::new(Vec::new()));
+    // A subtask state that merely has no managed operator state (Flink's
+    // empty `StateObjectCollection`) is not finished: the two must not be
+    // confused.
+    assert!(!operator_subtask_state(Vec::new()).is_finished());
 
     let plain = TaskStateSnapshot::new();
     assert!(!plain.is_task_finished());
@@ -1016,10 +1044,11 @@ fn task_state_snapshot_finished_flags_and_finished_subtask_state() {
     // `FinishedOperatorSubtaskState` does not override `hasState`).
     assert!(!with_finished_subtask.has_state());
     assert!(!with_finished_subtask.is_task_deployed_as_finished());
-    assert_eq!(
-        with_finished_subtask.subtask_state_by_operator_id(OPERATOR_ID),
-        Some(&finished)
-    );
+    let stored_subtask_state = with_finished_subtask
+        .subtask_state_by_operator_id(OPERATOR_ID)
+        .expect("the finished subtask state is stored");
+    assert!(stored_subtask_state.is_finished());
+    assert!(!stored_subtask_state.has_state());
 }
 
 #[test]
@@ -1189,8 +1218,7 @@ fn a_serial_cleaner_discards_a_pending_checkpoint() {
     let executor = Arc::new(TestExecutor::new());
     let (plan, attempt_id) = plan_with_one_task();
     let (pending, _) = pending(never_retained(), plan, Vec::new());
-    let state =
-        TaskStateSnapshot::new().with_state(OPERATOR_ID, OperatorSubtaskState::new(vec![8]));
+    let state = TaskStateSnapshot::new().with_state(OPERATOR_ID, operator_subtask_state(vec![8]));
     pending.acknowledge_task(attempt_id, Some(&state));
     let posted = Arc::new(AtomicUsize::new(0));
     let posted_for_action = Arc::clone(&posted);
@@ -1480,7 +1508,7 @@ fn finalize_fails_the_promise_when_fulfilling_finished_task_status_fails() {
     // The running task acknowledges state for the operator that the other,
     // fully finished vertex also owns.
     let snapshot =
-        TaskStateSnapshot::new().with_state(shared_operator, OperatorSubtaskState::new(vec![9]));
+        TaskStateSnapshot::new().with_state(shared_operator, operator_subtask_state(vec![9]));
     assert_eq!(
         pending.acknowledge_task(running_task.attempt_id(), Some(&snapshot)),
         TaskAcknowledgeResult::Success

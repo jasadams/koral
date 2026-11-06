@@ -37,11 +37,9 @@ pub use filesystem::{
 };
 pub use operator_backend_serialization_proxy::{
     OPERATOR_BACKEND_SERIALIZATION_PROXY_VERSION, read_operator_backend_serialization_proxy,
-    write_operator_backend_serialization_proxy,
+    read_operator_backend_serialization_proxy_header, write_operator_backend_serialization_proxy,
 };
-pub use operator_state_backend::{
-    DefaultOperatorStateBackend, OPERATOR_STATE_ENVELOPE_VERSION, SimpleVersionedListState,
-};
+pub use operator_state_backend::{DefaultOperatorStateBackend, SimpleVersionedListState};
 pub use storage::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
     CheckpointStorage, CheckpointStorageAccess, CheckpointStorageLocation, CheckpointStreamFactory,

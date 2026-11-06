@@ -17,14 +17,26 @@
 //
 // `LocalFileSystem` is Koral's own small trait, trimmed to four members
 // (`create`/`open`/`delete`/`exists`), not a direct Flink class, so there is
-// no single pinned test class for it. The closest pinned class,
-// `local.LocalFileSystemTest`, exercises `rename`, relative-path resolution
-// against a working directory, concurrent `mkdirs`, and the output stream's
-// behaviour after an explicit `close()` (`testFlushMethodFailsOnClosedOutputStream`
-// and its siblings) -- none of which this trimmed trait has (no `rename`, no
-// relative-path resolution since Koral uses `std::path::PathBuf` directly,
-// and no separate `close()` on `FsOutputStream`, matching
-// `FsCheckpointStateOutputStream`'s own lack of one). None of its cases map;
+// no single pinned test class for it. The closest pinned class is
+// `local.LocalFileSystemTest`:
+// - testLocalFilesystem exercises exactly those four members (among others
+//   this trait does not have: mkdirs, listStatus, getFileStatus,
+//   getFileBlockLocations), partly mapped by
+//   create_no_overwrite_then_read_back_round_trips and
+//   exists_and_delete_agree_with_the_real_file_state.
+// - testRenamePath/testRenameNonExistingFile/testRenameFileWithNoAccess/
+//   testRenameToNonEmptyTargetDir: skipped; there is no `rename`.
+// - testConcurrentMkdirs: skipped; `mkdirs` is an internal step of
+//   `create`, not a member of this trait, and this port has no concurrent
+//   writers to the same directory in scope.
+// - testCreatingFileInCurrentDirectoryWithRelativePath: skipped; Koral uses
+//   `std::path::PathBuf` directly, with no relative-path resolution against
+//   a working directory.
+// - testFlushMethodFailsOnClosedOutputStream and its three siblings
+//   (write/int, write/bytes, write/sub-array, getPos): skipped; `FsOutputStream`
+//   has no separate `close()` to call before these, matching
+//   `FsCheckpointStateOutputStream`'s own lack of one.
+// None of its other cases map;
 // these tests instead cover the members the file checkpoint stream factory
 // calls.
 

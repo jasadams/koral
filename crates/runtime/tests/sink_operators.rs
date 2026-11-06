@@ -631,7 +631,17 @@ fn writer_messages_feed_the_committer_end_to_end() {
 
 #[test]
 fn sink_writer_context_state_restores_writer_states() {
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+    use koral_runtime::coordination::JobId;
+    use koral_runtime::state::{
+        CheckpointStorage, DefaultOperatorStateBackend, JobManagerCheckpointStorage,
+        StateInitializationContext,
+    };
+
+    let storage = JobManagerCheckpointStorage::new()
+        .create_checkpoint_storage(JobId::new(1))
+        .unwrap();
+    let location = storage.initialize_location_for_checkpoint(5).unwrap();
+    let stream_factory = &*location;
 
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().states = vec![b"offset-5".to_vec()];
@@ -651,7 +661,7 @@ fn sink_writer_context_state_restores_writer_states() {
     writer.snapshot_state_to_context(5).unwrap();
     let snapshot = context
         .operator_state_store()
-        .snapshot()
+        .snapshot(stream_factory)
         .unwrap()
         .expect("writer state is registered");
 
@@ -678,8 +688,18 @@ fn sink_writer_context_state_restores_writer_states() {
 #[test]
 fn committer_context_state_restores_the_collector() {
     use koral_runtime::committable::CommittableCollectorSerializer;
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+    use koral_runtime::coordination::JobId;
+    use koral_runtime::state::{
+        CheckpointStorage, DefaultOperatorStateBackend, JobManagerCheckpointStorage,
+        StateInitializationContext,
+    };
     use std::rc::Rc;
+
+    let storage = JobManagerCheckpointStorage::new()
+        .create_checkpoint_storage(JobId::new(1))
+        .unwrap();
+    let location = storage.initialize_location_for_checkpoint(1).unwrap();
+    let stream_factory = &*location;
 
     let mut collector = CommittableCollector::default();
     collector.add_message(summary(0, 1, 1)).unwrap();
@@ -708,7 +728,7 @@ fn committer_context_state_restores_the_collector() {
     op.snapshot_state_to_context().unwrap();
     let snapshot = context
         .operator_state_store()
-        .snapshot()
+        .snapshot(stream_factory)
         .unwrap()
         .expect("committer state is registered");
     let restored_backend = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
@@ -747,8 +767,18 @@ fn writer_context_checkpoint_overrides_the_caller_init() {
 #[test]
 fn committer_ignores_state_when_the_context_is_not_restored() {
     use koral_runtime::committable::CommittableCollectorSerializer;
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+    use koral_runtime::coordination::JobId;
+    use koral_runtime::state::{
+        CheckpointStorage, DefaultOperatorStateBackend, JobManagerCheckpointStorage,
+        StateInitializationContext,
+    };
     use std::rc::Rc;
+
+    let storage = JobManagerCheckpointStorage::new()
+        .create_checkpoint_storage(JobId::new(1))
+        .unwrap();
+    let location = storage.initialize_location_for_checkpoint(1).unwrap();
+    let stream_factory = &*location;
 
     let mut collector = CommittableCollector::default();
     collector.add_message(summary(0, 1, 1)).unwrap();
@@ -765,7 +795,10 @@ fn committer_ignores_state_when_the_context_is_not_restored() {
         .unwrap();
     for restored_checkpoint in [None, Some(-1)] {
         let context = StateInitializationContext::new(restored_checkpoint, {
-            let backend = backend.snapshot().unwrap().expect("collector state");
+            let backend = backend
+                .snapshot(stream_factory)
+                .unwrap()
+                .expect("collector state");
             DefaultOperatorStateBackend::restore(Some(&backend)).unwrap()
         });
         let committer = ScriptedCommitter::accept();
@@ -863,19 +896,31 @@ fn committer_rejects_an_incomplete_batch_then_commits_after_the_last_committable
 #[test]
 fn committer_context_closes_the_committer_on_corrupt_restored_state() {
     use koral_runtime::checkpoint::OperatorSubtaskState;
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+    use koral_runtime::state::{
+        ByteStreamStateHandle, DefaultOperatorStateBackend, OperatorStateDistributionMode,
+        OperatorStateMetaInfo, OperatorStatePartitions, OperatorStreamStateHandle,
+        StateInitializationContext, write_operator_backend_serialization_proxy,
+    };
 
-    let name = b"streaming_committer_raw_states";
+    let name = "streaming_committer_raw_states";
     let element = vec![0, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3]; // version 0 + bad collector bytes
-    let mut envelope = Vec::new();
-    envelope.extend_from_slice(&1i32.to_be_bytes()); // operator state envelope version
-    envelope.extend_from_slice(&1i32.to_be_bytes()); // state count
-    envelope.extend_from_slice(&(name.len() as i32).to_be_bytes());
-    envelope.extend_from_slice(name);
-    envelope.extend_from_slice(&1i32.to_be_bytes()); // element count
-    envelope.extend_from_slice(&(element.len() as i32).to_be_bytes());
-    envelope.extend_from_slice(&element);
-    let state = OperatorSubtaskState::new(envelope);
+    let mut data = write_operator_backend_serialization_proxy(&[(
+        name.to_owned(),
+        OperatorStateDistributionMode::SplitDistribute,
+    )])
+    .unwrap();
+    let offset = data.len() as i64;
+    data.extend_from_slice(&element);
+    let mut partitions = OperatorStatePartitions::new();
+    partitions.insert(
+        name,
+        OperatorStateMetaInfo::new(vec![offset], OperatorStateDistributionMode::SplitDistribute),
+    );
+    let handle = Arc::new(OperatorStreamStateHandle::new(
+        partitions,
+        Arc::new(ByteStreamStateHandle::new("test", data)),
+    ));
+    let state = OperatorSubtaskState::new(Some(handle));
     let backend = DefaultOperatorStateBackend::restore(Some(&state)).unwrap();
     let context = StateInitializationContext::new(Some(1), backend);
     let closed = Arc::new(Mutex::new(false));

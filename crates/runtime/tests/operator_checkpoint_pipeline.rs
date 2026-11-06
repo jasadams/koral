@@ -24,12 +24,16 @@ use koral_connector_api::source::{ReaderOutput, SourceReader};
 use koral_connector_api::{
     Committer, InputStatus, Sink, SinkError, SinkWriter, SourceError, Watermark, WriterInit,
 };
+use koral_runtime::coordination::JobId;
 use koral_runtime::coordination::OperatorEvent;
 use koral_runtime::sink_writer::SinkWriterOperator;
 use koral_runtime::source::event::AddSplitEvent;
 use koral_runtime::source::operator::{OperatorEventGateway, SourceOperator};
 use koral_runtime::source::timestamps::{NoOpTimestampsAndWatermarks, TimestampsAndWatermarks};
-use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+use koral_runtime::state::{
+    CheckpointStorage, CheckpointStreamFactory, DefaultOperatorStateBackend,
+    JobManagerCheckpointStorage, StateInitializationContext,
+};
 use koral_runtime::test_utils::{TestProcessingTimeService, TestSplit, TestSplitSerializer};
 use koral_types::ChangeBatch;
 use std::cell::RefCell;
@@ -173,6 +177,12 @@ fn source_operator(
 
 #[test]
 fn source_writer_and_committer_state_round_trip_through_the_backend() {
+    let storage = JobManagerCheckpointStorage::new()
+        .create_checkpoint_storage(JobId::new(1))
+        .unwrap();
+    let location = storage.initialize_location_for_checkpoint(4).unwrap();
+    let stream_factory: &dyn CheckpointStreamFactory = &*location;
+
     // Source: the assigned split is written to the SourceReaderState list and
     // restored into a fresh operator.
     let source_splits = Arc::new(Mutex::new(Vec::new()));
@@ -190,7 +200,7 @@ fn source_writer_and_committer_state_round_trip_through_the_backend() {
     source.snapshot_state_to_context(4).unwrap();
     let source_state = source_context
         .operator_state_store()
-        .snapshot()
+        .snapshot(stream_factory)
         .unwrap()
         .expect("source state");
 
@@ -232,7 +242,7 @@ fn source_writer_and_committer_state_round_trip_through_the_backend() {
     writer.snapshot_state_to_context(4).unwrap();
     let writer_state = writer_context
         .operator_state_store()
-        .snapshot()
+        .snapshot(stream_factory)
         .unwrap()
         .expect("writer state");
 
@@ -280,7 +290,7 @@ fn source_writer_and_committer_state_round_trip_through_the_backend() {
     committer.snapshot_state_to_context().unwrap();
     let committer_state = committer_context
         .operator_state_store()
-        .snapshot()
+        .snapshot(stream_factory)
         .unwrap()
         .expect("committer state");
     let restored_committer_backend =

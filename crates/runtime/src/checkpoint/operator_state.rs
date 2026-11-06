@@ -20,31 +20,46 @@
 //! Checkpoint state of one operator and its subtasks.
 //!
 //! The in-scope operator state is one named `SPLIT_DISTRIBUTE` list, so a subtask
-//! state is the serialized list bytes rather than Flink's set of state handles.
-//! Keyed, channel and broadcast state are deferred with those features.
+//! state holds at most one [`OperatorStreamStateHandle`] rather than Flink's
+//! collections of handles for every state kind (keyed, raw, channel and
+//! broadcast state are deferred with those features, so their collections do
+//! not exist here; there is never more than one managed-operator-state handle
+//! per subtask in this scope, so `Option` replaces Flink's
+//! `StateObjectCollection`).
 //!
 //! Flink models an operator or subtask that is finished (FLIP-147) with the
 //! subclasses `FullyFinishedOperatorState` and `FinishedOperatorSubtaskState`.
 //! This port keeps one concrete type per Java class and represents the
 //! distinction with a `fully_finished`/`finished` flag instead, per the
 //! project's rule that a Java subclass with no extra state becomes a flag.
+//!
+//! `OperatorSubtaskState` and `OperatorState` have no derived `PartialEq`/
+//! `Eq`: `OperatorStreamStateHandle` and `ByteStreamStateHandle` have no
+//! `equals` port yet (see docs/flink-port.md), and nothing in this port
+//! compares two `OperatorSubtaskState`s or `OperatorState`s for equality.
 
 use crate::jobgraph::OperatorId;
+use crate::state::storage::{ByteStreamStateHandle, OperatorStreamStateHandle, StreamStateHandle};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::Arc;
 
-/// Flink `OperatorSubtaskState` for the in-scope list state.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Flink `OperatorSubtaskState` for the in-scope managed operator list state.
+#[derive(Clone, Debug, Default)]
 pub struct OperatorSubtaskState {
-    list_state: Vec<u8>,
+    managed_operator_state: Option<Arc<OperatorStreamStateHandle>>,
     finished: bool,
 }
 
 impl OperatorSubtaskState {
-    /// The serialized `SPLIT_DISTRIBUTE` list state.
-    pub fn new(list_state: Vec<u8>) -> Self {
+    /// Flink's `StateObjectCollection`, reduced to the single in-scope
+    /// handle: `None` is Flink's empty collection (this operator contributed
+    /// no managed operator state, as when it only has keyed or raw state,
+    /// both out of scope here), distinct from [`Self::finished`]'s FLIP-147
+    /// finished sentinel.
+    pub fn new(managed_operator_state: Option<Arc<OperatorStreamStateHandle>>) -> Self {
         Self {
-            list_state,
+            managed_operator_state,
             finished: false,
         }
     }
@@ -53,23 +68,29 @@ impl OperatorSubtaskState {
     /// state carrying no actual state, standing for a finished subtask.
     pub const fn finished() -> Self {
         Self {
-            list_state: Vec::new(),
+            managed_operator_state: None,
             finished: true,
         }
     }
 
-    pub fn list_state(&self) -> &[u8] {
-        &self.list_state
+    /// Flink's `getManagedOperatorState`, reduced to the single in-scope
+    /// handle.
+    pub fn managed_operator_state(&self) -> Option<&Arc<OperatorStreamStateHandle>> {
+        self.managed_operator_state.as_ref()
     }
 
-    /// Flink's `hasState`: whether this subtask contributed any bytes.
+    /// Flink's `hasState`: whether this subtask contributed a state handle.
+    /// Flink's `StateObjectCollection.hasState` only checks for a non-null
+    /// entry, not a nonzero size, so an empty-but-present handle still counts.
     pub fn has_state(&self) -> bool {
-        !self.list_state.is_empty()
+        self.managed_operator_state.is_some()
     }
 
     /// Flink's `getStateSize` for the state objects this port keeps.
     pub fn state_size(&self) -> i64 {
-        self.list_state.len() as i64
+        self.managed_operator_state
+            .as_ref()
+            .map_or(0, |handle| handle.state_size())
     }
 
     /// Flink's `isFinished`.
@@ -79,7 +100,7 @@ impl OperatorSubtaskState {
 }
 
 /// Flink `TaskStateSnapshot`: the subtask state of every operator on a task.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct TaskStateSnapshot {
     operator_states: HashMap<OperatorId, OperatorSubtaskState>,
     is_task_deployed_as_finished: bool,
@@ -122,6 +143,13 @@ impl TaskStateSnapshot {
         operator_id: OperatorId,
     ) -> Option<&OperatorSubtaskState> {
         self.operator_states.get(&operator_id)
+    }
+
+    /// Flink's `getSubtaskStateMappings`.
+    pub fn subtask_state_mappings(
+        &self,
+    ) -> impl Iterator<Item = (&OperatorId, &OperatorSubtaskState)> {
+        self.operator_states.iter()
     }
 
     /// Flink's `hasState`: any operator subtask state carries bytes, or the
@@ -174,13 +202,13 @@ impl fmt::Display for FullyFinishedOperatorStateError {
 impl std::error::Error for FullyFinishedOperatorStateError {}
 
 /// Flink `OperatorState`: the checkpoint state of one operator.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct OperatorState {
     operator_id: OperatorId,
     parallelism: usize,
     max_parallelism: i32,
     subtask_states: BTreeMap<usize, OperatorSubtaskState>,
-    coordinator_state: Option<Vec<u8>>,
+    coordinator_state: Option<Arc<ByteStreamStateHandle>>,
     fully_finished: bool,
 }
 
@@ -285,15 +313,15 @@ impl OperatorState {
         Ok(())
     }
 
-    /// Flink's `getCoordinatorState`, as the coordinator's serialized bytes.
-    pub fn coordinator_state(&self) -> Option<&[u8]> {
-        self.coordinator_state.as_deref()
+    /// Flink's `getCoordinatorState`.
+    pub fn coordinator_state(&self) -> Option<&Arc<ByteStreamStateHandle>> {
+        self.coordinator_state.as_ref()
     }
 
     /// Flink's `setCoordinatorState`. See `put_state` for the `Result`.
     pub fn set_coordinator_state(
         &mut self,
-        state: Option<Vec<u8>>,
+        state: Option<Arc<ByteStreamStateHandle>>,
     ) -> Result<(), FullyFinishedOperatorStateError> {
         if self.fully_finished {
             return Err(FullyFinishedOperatorStateError {
@@ -308,7 +336,7 @@ impl OperatorState {
     pub fn state_size(&self) -> i64 {
         self.coordinator_state
             .as_ref()
-            .map_or(0, |state| state.len() as i64)
+            .map_or(0, |state| state.state_size())
             + self
                 .subtask_states
                 .values()

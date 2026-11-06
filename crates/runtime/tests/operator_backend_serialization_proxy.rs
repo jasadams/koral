@@ -203,7 +203,10 @@ fn more_than_65535_states_is_rejected() {
         })
         .collect();
     let error = write_operator_backend_serialization_proxy(&states).unwrap_err();
-    assert!(error.to_string().contains("u16"), "{error}");
+    assert!(
+        error.to_string().contains("operator state count"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -214,7 +217,76 @@ fn a_name_longer_than_65535_bytes_is_rejected() {
         OperatorStateDistributionMode::SplitDistribute,
     )])
     .unwrap_err();
-    assert!(error.to_string().contains("u16"), "{error}");
+    assert!(error.to_string().contains("string length"), "{error}");
+}
+
+fn distinct_names(count: usize) -> Vec<(String, OperatorStateDistributionMode)> {
+    (0..count)
+        .map(|i| {
+            (
+                i.to_string(),
+                OperatorStateDistributionMode::SplitDistribute,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn exactly_65535_states_is_accepted_but_65536_is_rejected() {
+    let bytes = write_operator_backend_serialization_proxy(&distinct_names(65535)).unwrap();
+    assert_eq!(
+        read_operator_backend_serialization_proxy(&bytes)
+            .unwrap()
+            .len(),
+        65535
+    );
+
+    let error = write_operator_backend_serialization_proxy(&distinct_names(65536)).unwrap_err();
+    assert!(
+        error.to_string().contains("operator state count"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_exactly_65535_byte_name_is_accepted_but_65536_is_rejected() {
+    let name_65535 = "x".repeat(65535);
+    let bytes = write_operator_backend_serialization_proxy(&[(
+        name_65535.clone(),
+        OperatorStateDistributionMode::SplitDistribute,
+    )])
+    .unwrap();
+    assert_eq!(
+        read_operator_backend_serialization_proxy(&bytes).unwrap(),
+        vec![(name_65535, OperatorStateDistributionMode::SplitDistribute)]
+    );
+
+    let name_65536 = "x".repeat(65536);
+    let error = write_operator_backend_serialization_proxy(&[(
+        name_65536,
+        OperatorStateDistributionMode::SplitDistribute,
+    )])
+    .unwrap_err();
+    assert!(error.to_string().contains("string length"), "{error}");
+}
+
+/// The name's length is measured in bytes, not characters: "é" is one
+/// character but two UTF-8 bytes, so measuring by `chars().count()` instead
+/// of `len()` would write the wrong length prefix.
+#[test]
+fn a_multibyte_names_length_is_measured_in_bytes() {
+    let states = vec![(
+        "é".to_owned(),
+        OperatorStateDistributionMode::SplitDistribute,
+    )];
+    let bytes = write_operator_backend_serialization_proxy(&states).unwrap();
+    // version(4) + compression(1) + state count(2) = 7, then the name
+    // length prefix.
+    assert_eq!(&bytes[7..9], &2u16.to_be_bytes(), "\"é\" is 2 UTF-8 bytes");
+    assert_eq!(
+        read_operator_backend_serialization_proxy(&bytes).unwrap(),
+        states
+    );
 }
 
 #[test]

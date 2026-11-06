@@ -32,11 +32,29 @@ use koral_runtime::executor_notifier::Executor;
 use koral_runtime::jobgraph::{
     DistributionPattern, ExecutionState, JobEdge, JobVertexId, OperatorId,
 };
+use koral_runtime::state::{
+    ByteStreamStateHandle, OperatorStatePartitions, OperatorStreamStateHandle,
+};
 use koral_runtime::test_utils::TestExecutor;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// A managed-operator-state handle carrying the given bytes, for tests that
+/// only care about a subtask state's presence or identity, not its content.
+fn operator_subtask_state(bytes: Vec<u8>) -> OperatorSubtaskState {
+    OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+        OperatorStatePartitions::new(),
+        Arc::new(ByteStreamStateHandle::new("test", bytes)),
+    ))))
+}
+
+/// A coordinator-state handle carrying the given bytes, for tests that only
+/// care about a coordinator state's presence or identity, not its content.
+fn coordinator_state_handle(bytes: Vec<u8>) -> Arc<ByteStreamStateHandle> {
+    Arc::new(ByteStreamStateHandle::new("test", bytes))
+}
 
 struct TestVertex {
     id: JobVertexId,
@@ -1122,7 +1140,9 @@ fn fulfilling_finished_task_status_replaces_a_fully_finished_operators_coordinat
 
     let mut operator_states = HashMap::new();
     let mut operator_state = OperatorState::new(operator_id, 1, 256);
-    operator_state.set_coordinator_state(Some(vec![9])).unwrap();
+    operator_state
+        .set_coordinator_state(Some(coordinator_state_handle(vec![9])))
+        .unwrap();
     operator_states.insert(operator_id, operator_state);
 
     plan.fulfill_finished_task_status(&mut operator_states)
@@ -1151,7 +1171,7 @@ fn a_failed_fulfill_precondition_does_not_poison_the_plan() {
     let mut operator_states = HashMap::new();
     let mut pre_existing_state = OperatorState::new(operator_id, 1, 256);
     pre_existing_state
-        .put_state(0, OperatorSubtaskState::new(vec![1]))
+        .put_state(0, operator_subtask_state(vec![1]))
         .unwrap();
     operator_states.insert(operator_id, pre_existing_state);
 

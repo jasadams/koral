@@ -69,7 +69,9 @@ use koral_runtime::checkpointing::{
 use koral_runtime::concurrent::{CompletableFuture, FutureError};
 use koral_runtime::executor_notifier::Executor;
 use koral_runtime::jobgraph::OperatorId;
-use koral_runtime::state::TaskStateManager;
+use koral_runtime::state::{
+    ByteStreamStateHandle, OperatorStatePartitions, OperatorStreamStateHandle, TaskStateManager,
+};
 use koral_runtime::stream_task::CheckpointBarrier;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -250,8 +252,47 @@ impl OperatorChain for TestOperatorChain {
     }
 }
 
+/// A managed-operator-state handle carrying the given bytes, for tests that
+/// only care about a subtask state's presence or identity, not its content.
+/// Empty bytes build Flink's empty `StateObjectCollection` instead of a
+/// handle over zero bytes, matching this file's existing convention that an
+/// empty state means this operator contributed no managed operator state.
+fn operator_subtask_state(bytes: Vec<u8>) -> OperatorSubtaskState {
+    if bytes.is_empty() {
+        return OperatorSubtaskState::new(None);
+    }
+    OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+        OperatorStatePartitions::new(),
+        Arc::new(ByteStreamStateHandle::new("test", bytes)),
+    ))))
+}
+
 fn operator_snapshot(state: Vec<u8>) -> OperatorSnapshotFutures {
-    OperatorSnapshotFutures::completed(OperatorSubtaskState::new(state))
+    OperatorSnapshotFutures::completed(operator_subtask_state(state))
+}
+
+/// Whether a reported snapshot matches `TaskStateSnapshot::finished_on_restore()`,
+/// which has no derived `PartialEq` (see `operator_state.rs`). Checking both
+/// flags it sets, and that it carries no per-operator subtask state (as
+/// `finished_on_restore` never does), is equivalent to the old equality
+/// check for these tests.
+fn is_finished_on_restore(snapshot: &Option<TaskStateSnapshot>) -> bool {
+    matches!(
+        snapshot,
+        Some(snapshot) if snapshot.is_task_deployed_as_finished()
+            && snapshot.is_task_finished()
+            && snapshot.subtask_state_mappings().next().is_none()
+    )
+}
+
+/// The bytes behind a subtask state built by `operator_subtask_state`.
+fn subtask_state_bytes(state: &OperatorSubtaskState) -> &[u8] {
+    state
+        .managed_operator_state()
+        .expect("a managed operator state handle is present")
+        .delegate_state_handle()
+        .as_bytes_if_in_memory()
+        .expect("the test handle is in-memory")
 }
 
 fn coordinator(
@@ -383,10 +424,11 @@ fn checkpoint_state_reports_the_snapshot() {
         .as_ref()
         .expect("a stateful snapshot is reported");
     assert_eq!(
-        state
-            .subtask_state_by_operator_id(operator_id)
-            .expect("the operator state is reported")
-            .list_state(),
+        subtask_state_bytes(
+            state
+                .subtask_state_by_operator_id(operator_id)
+                .expect("the operator state is reported")
+        ),
         &[1, 2, 3]
     );
     assert!(!state.is_task_finished());
@@ -451,10 +493,7 @@ fn checkpoint_state_reports_finished_on_restore_for_a_deployed_as_finished_chain
     assert_eq!(chain.events, vec!["prepare", "barrier", "snapshot"]);
     let reported = task_state_manager.reported.lock().unwrap().clone();
     assert_eq!(reported.len(), 1);
-    assert_eq!(
-        reported[0].1,
-        Some(TaskStateSnapshot::finished_on_restore())
-    );
+    assert!(is_finished_on_restore(&reported[0].1));
 }
 
 #[test]
@@ -1224,10 +1263,7 @@ fn a_deployed_as_finished_runnable_reports_finished_on_restore() {
     let reported = task_state_manager.reported.lock().unwrap().clone();
     assert_eq!(reported.len(), 1);
     assert_eq!(reported[0].0, metadata);
-    assert_eq!(
-        reported[0].1,
-        Some(TaskStateSnapshot::finished_on_restore())
-    );
+    assert!(is_finished_on_restore(&reported[0].1));
     assert!(runnable.finished_future().is_done());
 }
 
@@ -1261,10 +1297,7 @@ fn a_deployed_as_finished_runnable_skips_the_operator_loop() {
 
     let reported = task_state_manager.reported.lock().unwrap().clone();
     assert_eq!(reported.len(), 1);
-    assert_eq!(
-        reported[0].1,
-        Some(TaskStateSnapshot::finished_on_restore())
-    );
+    assert!(is_finished_on_restore(&reported[0].1));
     assert!(
         task_state_manager.declined.lock().unwrap().is_empty(),
         "the operator loop was skipped, not run and then discarded"

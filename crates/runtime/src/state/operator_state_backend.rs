@@ -14,7 +14,9 @@
 // limitations under the License.
 // Modified for Koral from flink-runtime
 // runtime/state/DefaultOperatorStateBackend.java,
-// runtime/state/PartitionableListState.java and
+// runtime/state/DefaultOperatorStateBackendSnapshotStrategy.java,
+// runtime/state/PartitionableListState.java,
+// runtime/state/OperatorStateRestoreOperation.java and
 // streaming/api/operators/util/SimpleVersionedListState.java at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
@@ -22,25 +24,83 @@
 //! and `SimpleVersionedListState`.
 //!
 //! The port keeps only split-distributed operator list state. Keyed, broadcast
-//! and union state are deferred with their features. Flink snapshots operator
-//! state into an `OperatorStateHandle` whose metadata names each state and whose
-//! streams hold the element bytes; the in-memory port packs the names and
-//! length-prefixed element bytes into one envelope stored in
-//! [`OperatorSubtaskState`]. The envelope starts with a format version so a
-//! restored state cannot be reinterpreted under another layout.
+//! and union state are deferred with their features. A snapshot writes the
+//! [`state::operator_backend_serialization_proxy`] header (every registered
+//! state's name and distribution mode) followed by each state's elements, and
+//! records each element's byte offset right before writing it, as Flink's
+//! `PartitionableListState.write` does; those offsets become the state's
+//! [`OperatorStateMetaInfo`](crate::state::storage::OperatorStateMetaInfo) in
+//! the returned [`OperatorStreamStateHandle`]. Restore reopens that handle's
+//! delegate stream, reads the header back, and seeks to each recorded offset
+//! to deserialize its elements, as `OperatorStateRestoreOperation` does.
+//!
+//! Flink's own registered-states map
+//! (`Map<String, PartitionableListState<?>>`) is a plain `HashMap` with no
+//! order guarantee; this port iterates its own registered states in
+//! registration order for the same reason `OperatorStatePartitions` does (see
+//! docs/flink-port.md): one deterministic order is needed for a golden-bytes
+//! fixture with more than one state.
+//!
+//! `snapshot`'s `stream_factory` parameter is this port's task-side storage
+//! view: Flink's `CheckpointStorageWorkerView`, reduced to the
+//! [`CheckpointStreamFactory`](crate::state::storage::CheckpointStreamFactory)
+//! a checkpoint id resolves to (see docs/flink-port.md for exactly which of
+//! that interface's methods exist and which are deferred).
+//!
+//! An offset recorded by a corrupt or hostile handle can still land inside
+//! the header itself, or otherwise misaligned; restore accepts it, exactly
+//! as Flink's `OperatorStateRestoreOperation` does, and any resulting
+//! corruption surfaces lazily from [`SimpleVersionedListState::get`] instead
+//! of at restore time.
 
 use crate::checkpoint::operator_state::OperatorSubtaskState;
+use crate::state::operator_backend_serialization_proxy::{
+    read_operator_backend_serialization_proxy_header, write_operator_backend_serialization_proxy,
+};
+use crate::state::storage::{
+    CheckpointStreamFactory, CheckpointedStateScope, OperatorStateDistributionMode,
+    OperatorStateMetaInfo, OperatorStatePartitions, OperatorStreamStateHandle,
+};
 use koral_connector_api::io::{SimpleVersionedSerialization, SimpleVersionedSerializer};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::io;
+use std::io::Read;
 use std::rc::Rc;
-
-/// The Koral operator-state envelope version.
-pub const OPERATOR_STATE_ENVELOPE_VERSION: i32 = 1;
+use std::sync::Arc;
 
 type RawList = Rc<RefCell<Vec<Vec<u8>>>>;
-type RegisteredStates = BTreeMap<String, RawList>;
+
+/// Flink's `Map<String, PartitionableListState<?>>`, kept in registration
+/// order; see the module doc for why this port does not sort by name.
+#[derive(Debug, Default)]
+struct RegisteredStates {
+    entries: Vec<(String, RawList)>,
+}
+
+impl RegisteredStates {
+    fn get_or_insert_with(&mut self, name: &str, default: impl FnOnce() -> RawList) -> RawList {
+        if let Some((_, existing)) = self.entries.iter().find(|(existing, _)| existing == name) {
+            return Rc::clone(existing);
+        }
+        let state = default();
+        self.entries.push((name.to_owned(), Rc::clone(&state)));
+        state
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.entries.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, &RawList)> {
+        self.entries
+            .iter()
+            .map(|(name, state)| (name.as_str(), state))
+    }
+}
 
 /// Flink `DefaultOperatorStateBackend` for split-distributed list state.
 ///
@@ -63,24 +123,106 @@ impl DefaultOperatorStateBackend {
     /// Creates an empty backend.
     pub fn new() -> Self {
         Self {
-            registered: RefCell::new(BTreeMap::new()),
+            registered: RefCell::new(RegisteredStates::default()),
         }
     }
 
-    /// Restores the backend from a subtask's serialized list state.
+    /// Restores the backend from a subtask's managed operator state handle.
     ///
-    /// `None` and an empty byte vector both mean no restored state: the task
-    /// restore assigns an empty subtask state to an operator that had none.
+    /// `None`, and a subtask state with no managed operator state handle,
+    /// both mean no restored state: the task restore assigns an empty
+    /// subtask state to an operator that had none.
     pub fn restore(state: Option<&OperatorSubtaskState>) -> io::Result<Self> {
         let backend = Self::new();
-        let Some(bytes) = state.map(OperatorSubtaskState::list_state) else {
+        let Some(handle) = state.and_then(OperatorSubtaskState::managed_operator_state) else {
             return Ok(backend);
         };
-        if bytes.is_empty() {
-            return Ok(backend);
+        let delegate = handle.delegate_state_handle();
+        let mut input = delegate.open_input_stream()?;
+        let header = read_operator_backend_serialization_proxy_header(&mut input)?;
+        let total_size = delegate.state_size();
+
+        // Flink's `OperatorStateHandle.StateMetaInfo` stores offsets per
+        // state, but this port's `SimpleVersionedSerializer` needs each
+        // element's exact byte range, not just its start. Every state's
+        // elements are written contiguously in header order (see
+        // `DefaultOperatorStateBackend::snapshot`), so one element's end is
+        // the next element's offset in that same order, regardless of which
+        // state owns either one, with the very last element ending at the
+        // delegate stream's total size.
+        let mut all_offsets = Vec::new();
+        let mut state_ranges = Vec::with_capacity(header.len());
+        for (name, _mode) in &header {
+            let meta = handle
+                .state_name_to_partition_offsets()
+                .get(name)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt operator state: no partition offsets for state {name:?}"),
+                    )
+                })?;
+            let start = all_offsets.len();
+            all_offsets.extend_from_slice(meta.offsets());
+            state_ranges.push(start..all_offsets.len());
         }
-        let decoded = decode_states(bytes)?;
-        *backend.registered.borrow_mut() = decoded;
+
+        let mut registered = backend.registered.borrow_mut();
+        for ((name, _mode), range) in header.iter().zip(state_ranges) {
+            let mut elements = Vec::with_capacity(range.len());
+            for index in range {
+                let offset = all_offsets[index];
+                // The last offset overall has no next offset to bound it;
+                // it runs to the end of the delegate stream instead. Every
+                // combination below uses checked arithmetic: a hostile or
+                // corrupt handle (for example `i64::MIN`) must return an
+                // `Err`, not panic on overflow in a debug build or silently
+                // wrap in release.
+                let end = all_offsets.get(index + 1).copied().unwrap_or(total_size);
+                let length = end
+                    .checked_sub(offset)
+                    .and_then(|length| usize::try_from(length).ok())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "corrupt operator state: a partition offset is out of order or exceeds the state size",
+                        )
+                    })?;
+                // `SimpleVersionedSerialization::read_version_and_deserialize`
+                // asserts (panics, not a `Result`) that an element is at
+                // least 8 bytes; reject a too-short element here instead of
+                // letting a corrupt checkpoint panic a later lazy `get()`.
+                if length < 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupt operator state: element is shorter than the versioned-serializer header",
+                    ));
+                }
+                input.seek_to(offset)?;
+                // `length` is a partition offset difference declared by the
+                // handle, not a count of bytes actually present in the
+                // delegate stream (a `FileStateHandle`'s declared
+                // `state_size` need not match its real file, and this is
+                // exactly the restore path that a later commit feeds from
+                // untrusted `_metadata`). Reading through `take` bounds the
+                // allocation by bytes actually read, not by `length` itself,
+                // so a huge declared length over a small real stream errors
+                // instead of aborting the process.
+                let mut element = Vec::new();
+                let read = Read::take(&mut *input, length as u64).read_to_end(&mut element)?;
+                if read != length {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "corrupt operator state: fewer bytes available than the partition offsets declare",
+                    ));
+                }
+                elements.push(element);
+            }
+            registered
+                .entries
+                .push((name.clone(), Rc::new(RefCell::new(elements))));
+        }
+        drop(registered);
         Ok(backend)
     }
 
@@ -94,26 +236,69 @@ impl DefaultOperatorStateBackend {
         name: &str,
         serializer: Rc<dyn SimpleVersionedSerializer<T>>,
     ) -> SimpleVersionedListState<T> {
-        let mut registered = self.registered.borrow_mut();
-        let raw_state = registered
-            .entry(name.to_owned())
-            .or_insert_with(|| Rc::new(RefCell::new(Vec::new())))
-            .clone();
+        let raw_state = self
+            .registered
+            .borrow_mut()
+            .get_or_insert_with(name, || Rc::new(RefCell::new(Vec::new())));
         SimpleVersionedListState::new(raw_state, serializer)
     }
 
-    /// Flink `getRegisteredStateNames`, in deterministic name order.
+    /// Flink `getRegisteredStateNames`, in registration order; see the
+    /// module doc for why this is not Flink's (unspecified) order.
     pub fn registered_state_names(&self) -> Vec<String> {
-        self.registered.borrow().keys().cloned().collect()
+        self.registered.borrow().names()
     }
 
-    /// Flink `snapshot`: the serialized list states, or `None` when empty.
-    pub fn snapshot(&self) -> io::Result<Option<OperatorSubtaskState>> {
+    /// Flink `DefaultOperatorStateBackendSnapshotStrategy.asyncSnapshot` for
+    /// split-distributed list state: `None` when no state is registered
+    /// (Flink's empty-maps shortcut), or a handle over a freshly written
+    /// stream otherwise.
+    pub fn snapshot(
+        &self,
+        stream_factory: &dyn CheckpointStreamFactory,
+    ) -> io::Result<Option<OperatorSubtaskState>> {
         let registered = self.registered.borrow();
         if registered.is_empty() {
             return Ok(None);
         }
-        Ok(Some(OperatorSubtaskState::new(encode_states(&registered)?)))
+
+        let header: Vec<(String, OperatorStateDistributionMode)> = registered
+            .iter()
+            .map(|(name, _)| {
+                (
+                    name.to_owned(),
+                    OperatorStateDistributionMode::SplitDistribute,
+                )
+            })
+            .collect();
+        let header_bytes = write_operator_backend_serialization_proxy(&header)?;
+
+        let mut stream = stream_factory
+            .create_checkpoint_state_output_stream(CheckpointedStateScope::Exclusive)?;
+        stream.write(&header_bytes)?;
+
+        let mut partitions = OperatorStatePartitions::new();
+        for (name, elements) in registered.iter() {
+            let elements = elements.borrow();
+            let mut offsets = Vec::with_capacity(elements.len());
+            for element in elements.iter() {
+                offsets.push(stream.pos()?);
+                stream.write(element)?;
+            }
+            partitions.insert(
+                name,
+                OperatorStateMetaInfo::new(offsets, OperatorStateDistributionMode::SplitDistribute),
+            );
+        }
+
+        let Some(delegate) = stream.close_and_get_handle()? else {
+            // The header is always written, so the stream is never empty;
+            // this falls back to Flink's own `null` handle outcome anyway.
+            return Ok(None);
+        };
+        Ok(Some(OperatorSubtaskState::new(Some(Arc::new(
+            OperatorStreamStateHandle::new(partitions, delegate),
+        )))))
     }
 }
 
@@ -198,122 +383,4 @@ impl<T: 'static> Iterator for SimpleVersionedListStateIterator<T> {
             &bytes,
         ))
     }
-}
-
-fn encode_states(states: &RegisteredStates) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&OPERATOR_STATE_ENVELOPE_VERSION.to_be_bytes());
-    push_length(&mut out, states.len(), "state count")?;
-    for (name, elements) in states {
-        push_bytes(&mut out, name.as_bytes())?;
-        let elements = elements.borrow();
-        push_length(&mut out, elements.len(), "element count")?;
-        for element in elements.iter() {
-            push_bytes(&mut out, element)?;
-        }
-    }
-    Ok(out)
-}
-
-fn decode_states(bytes: &[u8]) -> io::Result<RegisteredStates> {
-    let mut input = bytes;
-    let version = read_i32(&mut input, "envelope version")?;
-    if version != OPERATOR_STATE_ENVELOPE_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "unsupported operator state envelope version {version}, expected {OPERATOR_STATE_ENVELOPE_VERSION}"
-            ),
-        ));
-    }
-    let state_count = read_length(&mut input, "state count")?;
-    let mut states = BTreeMap::new();
-    for _ in 0..state_count {
-        let name = read_bytes(&mut input, "state name")?;
-        let name = String::from_utf8(name.to_vec()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "corrupt operator state: state name is not UTF-8",
-            )
-        })?;
-        let element_count = read_length(&mut input, "element count")?;
-        let mut elements = Vec::with_capacity(element_count);
-        for _ in 0..element_count {
-            let element = read_bytes(&mut input, "element")?;
-            if element.len() < 8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "corrupt operator state: element is shorter than the versioned-serializer header",
-                ));
-            }
-            elements.push(element.to_vec());
-        }
-        if states
-            .insert(name.clone(), Rc::new(RefCell::new(elements)))
-            .is_some()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("corrupt operator state: duplicate state name {name}"),
-            ));
-        }
-    }
-    if !input.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "corrupt operator state: trailing bytes after the last state",
-        ));
-    }
-    Ok(states)
-}
-
-fn push_length(out: &mut Vec<u8>, value: usize, field: &str) -> io::Result<()> {
-    let value = i32::try_from(value).map_err(|_| {
-        io::Error::other(format!(
-            "operator state {field} exceeds the i32 length field"
-        ))
-    })?;
-    out.extend_from_slice(&value.to_be_bytes());
-    Ok(())
-}
-
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
-    push_length(out, bytes.len(), "bytes")?;
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn read_i32(input: &mut &[u8], field: &str) -> io::Result<i32> {
-    if input.len() < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            format!("corrupt operator state: not enough bytes for the {field}"),
-        ));
-    }
-    let (head, rest) = input.split_at(4);
-    *input = rest;
-    Ok(i32::from_be_bytes([head[0], head[1], head[2], head[3]]))
-}
-
-fn read_length(input: &mut &[u8], field: &str) -> io::Result<usize> {
-    let value = read_i32(input, field)?;
-    usize::try_from(value).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("corrupt operator state: negative {field}"),
-        )
-    })
-}
-
-fn read_bytes<'a>(input: &mut &'a [u8], field: &str) -> io::Result<&'a [u8]> {
-    let length = read_length(input, &format!("{field} length"))?;
-    if input.len() < length {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            format!("corrupt operator state: {field} is shorter than its length field"),
-        ));
-    }
-    let (bytes, rest) = input.split_at(length);
-    *input = rest;
-    Ok(bytes)
 }

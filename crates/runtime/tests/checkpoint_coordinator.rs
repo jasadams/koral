@@ -135,7 +135,8 @@ use koral_runtime::state::JobManagerCheckpointStorage;
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
     CheckpointStorage, CheckpointStorageAccess, CheckpointStorageLocation, CheckpointStreamFactory,
-    CheckpointedStateScope, CompletedCheckpointStorageLocation, StreamStateHandle,
+    CheckpointedStateScope, CompletedCheckpointStorageLocation, OperatorStatePartitions,
+    OperatorStreamStateHandle, StreamStateHandle,
 };
 use koral_runtime::test_utils::{TestExecutor, TestProcessingTimeService, TestTimer};
 use std::collections::HashMap;
@@ -144,6 +145,31 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 const JOB_ID: JobId = JobId::new(7);
+
+/// A managed-operator-state handle carrying the given bytes, for tests that
+/// only care about a subtask state's presence or identity, not its content.
+fn operator_subtask_state(bytes: Vec<u8>) -> OperatorSubtaskState {
+    OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+        OperatorStatePartitions::new(),
+        Arc::new(ByteStreamStateHandle::new("test", bytes)),
+    ))))
+}
+
+/// A coordinator-state handle carrying the given bytes, for tests that only
+/// care about a coordinator state's presence or identity, not its content.
+fn coordinator_state_handle(bytes: Vec<u8>) -> Arc<ByteStreamStateHandle> {
+    Arc::new(ByteStreamStateHandle::new("test", bytes))
+}
+
+/// The bytes behind a subtask state built by `operator_subtask_state`.
+fn subtask_state_bytes(state: &OperatorSubtaskState) -> &[u8] {
+    state
+        .managed_operator_state()
+        .expect("a managed operator state handle is present")
+        .delegate_state_handle()
+        .as_bytes_if_in_memory()
+        .expect("the test handle is in-memory")
+}
 
 struct TestVertex;
 
@@ -2783,10 +2809,8 @@ impl CompletionFixture {
         task: &AckTask,
         state_byte: u8,
     ) -> Result<bool, CheckpointException> {
-        let snapshot = TaskStateSnapshot::new().with_state(
-            task.operator_id(),
-            OperatorSubtaskState::new(vec![state_byte]),
-        );
+        let snapshot = TaskStateSnapshot::new()
+            .with_state(task.operator_id(), operator_subtask_state(vec![state_byte]));
         self.coordinator
             .receive_acknowledge_message(AcknowledgeCheckpoint::new_with_subtask_state(
                 JOB_ID,
@@ -2968,8 +2992,9 @@ fn an_acknowledged_checkpoint_completes_and_notifies_the_committing_tasks() {
     let completed = completed.remove(0);
     assert_eq!(completed.checkpoint_id(), checkpoint_id);
     assert_eq!(
-        completed.operator_states()[&fixture.tasks[0].operator_id()].subtask_states()[&0]
-            .list_state(),
+        subtask_state_bytes(
+            &completed.operator_states()[&fixture.tasks[0].operator_id()].subtask_states()[&0]
+        ),
         &[3]
     );
     assert_eq!(
@@ -3035,8 +3060,9 @@ fn a_duplicate_acknowledgement_neither_advances_nor_completes_the_checkpoint() {
     let mut completed = fixture.coordinator.get_successful_checkpoints();
     let completed = completed.remove(0);
     assert_eq!(
-        completed.operator_states()[&fixture.tasks[0].operator_id()].subtask_states()[&0]
-            .list_state(),
+        subtask_state_bytes(
+            &completed.operator_states()[&fixture.tasks[0].operator_id()].subtask_states()[&0]
+        ),
         &[1],
         "the duplicate state is not written over the first one"
     );
@@ -4168,7 +4194,7 @@ fn restore_operator_state(
     let mut state = OperatorState::new(operator_id, parallelism, max_parallelism);
     for (index, bytes) in states.iter().enumerate() {
         state
-            .put_state(index, OperatorSubtaskState::new(bytes.to_vec()))
+            .put_state(index, operator_subtask_state(bytes.to_vec()))
             .unwrap();
     }
     state
@@ -4258,19 +4284,21 @@ fn restoring_assigns_same_parallelism_state_to_every_subtask() {
             .expect("the task received its initial state");
         assert_eq!(restore.checkpoint_id(), 7);
         assert_eq!(
-            restore
-                .task_state_snapshot()
-                .subtask_state_by_operator_id(operator_one)
-                .expect("operator one state")
-                .list_state(),
+            subtask_state_bytes(
+                restore
+                    .task_state_snapshot()
+                    .subtask_state_by_operator_id(operator_one)
+                    .expect("operator one state")
+            ),
             &[index as u8 + 1]
         );
         assert_eq!(
-            restore
-                .task_state_snapshot()
-                .subtask_state_by_operator_id(operator_two)
-                .expect("operator two state")
-                .list_state(),
+            subtask_state_bytes(
+                restore
+                    .task_state_snapshot()
+                    .subtask_state_by_operator_id(operator_two)
+                    .expect("operator two state")
+            ),
             &[index as u8 + 3]
         );
     }
@@ -4336,11 +4364,12 @@ fn restoring_deploys_a_fully_finished_vertex_as_finished_on_restore() {
             .expect("the running vertex's task received its initial state");
         assert!(!restore.task_state_snapshot().is_task_deployed_as_finished());
         assert_eq!(
-            restore
-                .task_state_snapshot()
-                .subtask_state_by_operator_id(running_operator)
-                .expect("the running operator's state")
-                .list_state(),
+            subtask_state_bytes(
+                restore
+                    .task_state_snapshot()
+                    .subtask_state_by_operator_id(running_operator)
+                    .expect("the running operator's state")
+            ),
             &[index as u8 + 3]
         );
     }
@@ -4700,20 +4729,20 @@ fn restoring_assigns_empty_state_for_an_operator_without_a_checkpoint() {
         .clone()
         .expect("the task received its initial state");
     assert_eq!(
-        restore
-            .task_state_snapshot()
-            .subtask_state_by_operator_id(operator)
-            .expect("the checkpointed operator state")
-            .list_state(),
+        subtask_state_bytes(
+            restore
+                .task_state_snapshot()
+                .subtask_state_by_operator_id(operator)
+                .expect("the checkpointed operator state")
+        ),
         &[5]
     );
-    assert_eq!(
-        restore
+    assert!(
+        !restore
             .task_state_snapshot()
             .subtask_state_by_operator_id(added)
             .expect("the new operator gets empty state")
-            .list_state(),
-        &[] as &[u8]
+            .has_state()
     );
 }
 
@@ -4889,7 +4918,9 @@ fn restore_coordinator_with(
 fn the_global_restore_resets_coordinators_with_the_checkpoint_state() {
     let operator = OperatorId::new(1);
     let mut state = restore_operator_state(operator, 1, 128, &[&[1]]);
-    state.set_coordinator_state(Some(vec![7, 8])).unwrap();
+    state
+        .set_coordinator_state(Some(coordinator_state_handle(vec![7, 8])))
+        .unwrap();
     let store = restore_store(restore_checkpoint(9, HashMap::from([(operator, state)])));
     let context = RecordingCoordinatorContext::new(operator);
     let coordinator = restore_coordinator_with(
@@ -5514,7 +5545,7 @@ fn a_real_holder_snapshots_before_the_barrier_and_is_notified_on_completion() {
         "the task barrier is dispatched only after the coordinator state is acknowledged"
     );
     let snapshot =
-        TaskStateSnapshot::new().with_state(task.operator_id(), OperatorSubtaskState::new(vec![1]));
+        TaskStateSnapshot::new().with_state(task.operator_id(), operator_subtask_state(vec![1]));
     assert!(
         coordinator
             .receive_acknowledge_message(AcknowledgeCheckpoint::new_with_subtask_state(
@@ -5784,7 +5815,9 @@ fn a_panicking_abort_in_the_snapshot_continuation_does_not_wedge_the_coordinator
 fn a_restore_with_a_real_holder_resets_the_coordinator_on_its_thread() {
     let operator = OperatorId::new(1);
     let mut state = restore_operator_state(operator, 1, 128, &[&[1]]);
-    state.set_coordinator_state(Some(vec![7])).unwrap();
+    state
+        .set_coordinator_state(Some(coordinator_state_handle(vec![7])))
+        .unwrap();
     let store = restore_store(restore_checkpoint(9, HashMap::from([(operator, state)])));
     let holder_executor = HolderExecutor::new();
     let coordinator_state = Arc::new(Mutex::new(EndToEndCoordinator::default()));

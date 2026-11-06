@@ -27,8 +27,10 @@ use crate::checkpoint::operator_state::TaskStateSnapshot;
 use crate::checkpoint::value::CheckpointException;
 use crate::coordination::{ExecutionAttemptId, JobId};
 
-/// Flink `AcknowledgeCheckpoint`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Flink `AcknowledgeCheckpoint`. No derived `PartialEq`/`Eq`: its subtask
+/// state can carry an `OperatorStreamStateHandle`, which has none yet (see
+/// docs/flink-port.md), and nothing compares two of these for equality.
+#[derive(Clone, Debug)]
 pub struct AcknowledgeCheckpoint {
     job: JobId,
     checkpoint_id: i64,

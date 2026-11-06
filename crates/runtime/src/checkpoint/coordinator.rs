@@ -46,7 +46,7 @@ use crate::coordination::OperatorCoordinatorCheckpointContext;
 use crate::coordination::{JobId, Timer};
 use crate::executor_notifier::Executor;
 use crate::jobgraph::OperatorId;
-use crate::state::{CheckpointStorage, CheckpointStorageAccess};
+use crate::state::{ByteStreamStateHandle, CheckpointStorage, CheckpointStorageAccess};
 use koral_connector_api::SourceError;
 use koral_connector_api::util::clock::Clock;
 use parking_lot::ReentrantMutex;
@@ -450,7 +450,8 @@ impl CheckpointCoordinator {
         for coordinator in &self.inner.operator_coordinators {
             let data = operator_states
                 .get(&coordinator.operator_id())
-                .and_then(|state| state.coordinator_state());
+                .and_then(|state| state.coordinator_state())
+                .map(|handle| handle.data());
             coordinator
                 .reset_to_checkpoint(checkpoint_id, data)
                 .unwrap_or_else(|error| panic!("Error from OperatorCoordinator: {error}"));
@@ -1006,11 +1007,19 @@ impl CoordinatorInner {
                                 return;
                             }
                             for ((context, _), state) in snapshots.iter().zip(states) {
+                                // Flink's `OperatorCoordinatorCheckpoints` wraps
+                                // each resolved coordinator checkpoint into a
+                                // `ByteStreamStateHandle` named after the
+                                // operator id as soon as the future completes.
+                                let state_handle = Arc::new(ByteStreamStateHandle::new(
+                                    context.operator_id().to_string(),
+                                    state,
+                                ));
                                 let result = pending_for_body.acknowledge_coordinator_state(
                                     context.operator_id(),
                                     context.current_parallelism(),
                                     context.max_parallelism(),
-                                    Some(state),
+                                    Some(state_handle),
                                 );
                                 if result != TaskAcknowledgeResult::Success {
                                     let exception = CheckpointException::new_with_message(

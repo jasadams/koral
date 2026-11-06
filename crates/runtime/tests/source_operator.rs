@@ -503,7 +503,17 @@ fn operator_poll(
 
 #[test]
 fn context_state_restores_and_snapshots_the_source_splits() {
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
+    use koral_runtime::coordination::JobId;
+    use koral_runtime::state::{
+        CheckpointStorage, DefaultOperatorStateBackend, JobManagerCheckpointStorage,
+        StateInitializationContext,
+    };
+
+    let storage = JobManagerCheckpointStorage::new()
+        .create_checkpoint_storage(JobId::new(1))
+        .unwrap();
+    let location = storage.initialize_location_for_checkpoint(7).unwrap();
+    let stream_factory = &*location;
 
     let split = TestSplit::new("restored");
     let backend = DefaultOperatorStateBackend::new();
@@ -511,7 +521,7 @@ fn context_state_restores_and_snapshots_the_source_splits() {
         .get_list_state("SourceReaderState", Rc::new(TestSplitSerializer))
         .add(&split)
         .unwrap();
-    let state = backend.snapshot().unwrap().unwrap();
+    let state = backend.snapshot(stream_factory).unwrap().unwrap();
     let backend = DefaultOperatorStateBackend::restore(Some(&state)).unwrap();
     let context = StateInitializationContext::new(Some(7), backend);
 
@@ -533,7 +543,7 @@ fn context_state_restores_and_snapshots_the_source_splits() {
     );
     let snapshot = context
         .operator_state_store()
-        .snapshot()
+        .snapshot(stream_factory)
         .unwrap()
         .expect("the source state is registered");
     let restored = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
