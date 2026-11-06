@@ -1,0 +1,158 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// Modified for Koral from flink-core core/fs/{FileSystem,FSDataOutputStream}
+// at c48b1f1746dfd8d38858fd35468f5ab90797513d.
+//
+// `LocalFileSystem` is Koral's own small trait, not a direct Flink class, so
+// there is no pinned test to map; these tests cover the members the file
+// checkpoint stream factory calls.
+
+use koral_runtime::core::fs::{LocalFileSystem, StdFileSystem, WriteMode};
+use std::io::{Read, Write};
+
+#[test]
+fn create_no_overwrite_then_read_back_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+
+    let mut output = fs.create(&path, WriteMode::NoOverwrite).unwrap();
+    output.write_all(b"hello checkpoint").unwrap();
+    output.close().unwrap();
+
+    let mut input = fs.open(&path).unwrap();
+    let mut read_back = Vec::new();
+    input.read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, b"hello checkpoint");
+}
+
+#[test]
+fn create_no_overwrite_fails_when_the_file_already_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+
+    fs.create(&path, WriteMode::NoOverwrite)
+        .unwrap()
+        .write_all(b"first")
+        .unwrap();
+
+    assert!(fs.create(&path, WriteMode::NoOverwrite).is_err());
+}
+
+#[test]
+fn create_overwrite_replaces_existing_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+
+    let mut first = fs.create(&path, WriteMode::NoOverwrite).unwrap();
+    first.write_all(b"first content").unwrap();
+    first.close().unwrap();
+
+    let mut second = fs.create(&path, WriteMode::Overwrite).unwrap();
+    second.write_all(b"ab").unwrap();
+    second.close().unwrap();
+
+    let mut input = fs.open(&path).unwrap();
+    let mut read_back = Vec::new();
+    input.read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, b"ab");
+}
+
+#[test]
+fn exists_and_delete_agree_with_the_real_file_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+
+    assert!(!fs.exists(&path).unwrap());
+
+    fs.create(&path, WriteMode::NoOverwrite)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert!(fs.exists(&path).unwrap());
+
+    fs.delete(&path).unwrap();
+    assert!(!fs.exists(&path).unwrap());
+    assert!(fs.delete(&path).is_err(), "deleting twice is an error");
+}
+
+#[test]
+fn the_output_streams_position_tracks_bytes_written_across_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+    let mut output = fs.create(&path, WriteMode::NoOverwrite).unwrap();
+
+    assert_eq!(output.pos().unwrap(), 0);
+    output.write_all(b"abc").unwrap();
+    assert_eq!(output.pos().unwrap(), 3);
+    output.write_all(b"de").unwrap();
+    assert_eq!(output.pos().unwrap(), 5);
+    output.sync().unwrap();
+    output.close().unwrap();
+}
+
+#[test]
+fn the_input_streams_position_tracks_seeks_and_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let fs = StdFileSystem;
+    fs.create(&path, WriteMode::NoOverwrite)
+        .unwrap()
+        .write_all(b"0123456789")
+        .unwrap();
+
+    let mut input = fs.open(&path).unwrap();
+    assert_eq!(input.pos(), 0);
+
+    let mut buffer = [0u8; 3];
+    input.read_exact(&mut buffer).unwrap();
+    assert_eq!(&buffer, b"012");
+    assert_eq!(input.pos(), 3);
+
+    input.seek_to(7).unwrap();
+    assert_eq!(input.pos(), 7);
+    input.read_exact(&mut buffer).unwrap();
+    assert_eq!(&buffer, b"789");
+
+    assert!(input.seek_to(-1).is_err());
+}
+
+/// Flink's `LocalFileSystem.create` always `mkdirs` the parent first.
+#[test]
+fn create_makes_missing_parent_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a").join("b").join("state");
+    let fs = StdFileSystem;
+
+    let mut output = fs.create(&path, WriteMode::NoOverwrite).unwrap();
+    output.write_all(b"nested").unwrap();
+    output.close().unwrap();
+
+    let mut input = fs.open(&path).unwrap();
+    let mut read_back = Vec::new();
+    input.read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, b"nested");
+}
+
+#[test]
+fn opening_a_missing_file_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = StdFileSystem;
+    assert!(fs.open(&dir.path().join("missing")).is_err());
+}

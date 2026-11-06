@@ -21,6 +21,7 @@
 //! manager and the operator checkpoint hooks.
 
 pub mod checkpoint_hooks;
+pub mod filesystem;
 pub mod operator_state_backend;
 pub mod storage;
 pub mod task_state_manager;
@@ -28,6 +29,10 @@ pub mod task_state_manager;
 pub use checkpoint_hooks::{
     CheckpointFunctionError, CheckpointListener, CheckpointedFunction, FunctionSnapshotContext,
     StateInitializationContext,
+};
+pub use filesystem::{
+    FileStateHandle, FsCheckpointStateOutputStream, FsCheckpointStreamFactory,
+    MAX_FILE_STATE_THRESHOLD, RelativeFileStateHandle,
 };
 pub use operator_state_backend::{
     DefaultOperatorStateBackend, OPERATOR_STATE_ENVELOPE_VERSION, SimpleVersionedListState,

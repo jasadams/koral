@@ -85,7 +85,10 @@ def audit(root, policy, metadata):
                         if actual not in members or target != Path(members[actual]['manifest_path']).resolve():
                             raise ValueError('unclassified/donor path dependency')
                     elif actual not in policy:
-                        if alias != actual or actual not in spec.get('external', []):
+                        allowed = spec.get('external', [])
+                        if kind == 'dev-dependencies':
+                            allowed = [*allowed, *spec.get('dev_external', [])]
+                        if alias != actual or actual not in allowed:
                             raise ValueError('unreviewed direct external dependency')
                         if not dep.get('version', '').startswith('='):
                             raise ValueError('direct external dependency must be exactly pinned')
@@ -105,8 +108,12 @@ def audit(root, policy, metadata):
                     raise ValueError('forbidden resolved local edge/alias')
                 if spec['role'] == 'conformance' and any(k['kind'] != 'dev' for k in edge['dep_kinds']):
                     raise ValueError('conformance has production dependency')
-            elif target['name'] not in spec.get('external', []):
-                raise ValueError('unreviewed resolved direct external dependency')
+            else:
+                allowed = spec.get('external', [])
+                if edge['dep_kinds'] and all(k['kind'] == 'dev' for k in edge['dep_kinds']):
+                    allowed = [*allowed, *spec.get('dev_external', [])]
+                if target['name'] not in allowed:
+                    raise ValueError('unreviewed resolved direct external dependency')
         # The shipped all-feature graph, including selected build/dev/target edges.
         pending = [package['id']]
         seen = set()

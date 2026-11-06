@@ -33,6 +33,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::subsume` | `checkpoint.CheckpointSubsumeHelper` | Bounded retention with latest/non-savepoint protection |
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject,PhysicalStateHandleID,OperatorStreamStateHandle,OperatorStateHandle.{Mode,StateMetaInfo}}` and `state.memory.{ByteStreamStateHandle,MemCheckpointStreamFactory.MemoryCheckpointOutputStream}` | In-memory checkpoint storage; readable/identified/named state handles (byte and delegating operator-partition kinds) and bounded streams |
+| `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | `LocalFileSystem`/`FsOutputStream` traits and the one production implementation (`StdFileSystem`), over `std::fs` |
+| `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
@@ -407,8 +409,27 @@ Rust-forced boundaries:
   registration-ordered partition-offset map (`OperatorStatePartitions`) and
   delegates every `StreamStateHandle` method to it. `OperatorStateHandle::Mode`'s
   three ordinals are fixed for serialization, but only `SplitDistribute` is ever
-  produced; `equals`/`hashCode`, `maybe_get_path` and `collect_size_stats` (and
-  the stats-collector/location toolset they feed) are deferred.
+  produced; `equals`/`hashCode` and `collect_size_stats` (and the
+  stats-collector/location toolset it feeds) are deferred.
+- `core::fs` is a small injected `LocalFileSystem` trait (`create`/`open`/
+  `delete`/`exists`) over `std::fs`, in place of Flink's pluggable,
+  scheme-keyed `FileSystem.get(URI)` registry; Koral supports only the local
+  file system. `state::filesystem` ports `FileStateHandle`/
+  `RelativeFileStateHandle` (constructed with an injected file system rather
+  than resolving one from a URI scheme) and `FsCheckpointStreamFactory`'s
+  stream, buffering writes up to a threshold and inlining anything smaller as
+  a `ByteStreamStateHandle`, exactly as Flink's class does. Entropy injection,
+  the fast-duplicate/duplicate toolset and `CloseableRegistry` are deferred;
+  the factory always behaves as Flink's own "disabled entropy" case does
+  (exclusive-scope state is a `RelativeFileStateHandle`, shared-scope state is
+  an absolute `FileStateHandle`). `create_stream` retries up to ten times
+  with a fresh random name on each attempt, matching Flink exactly. The
+  stream has no explicit `close()`; `Drop` deletes the
+  created file if `close_and_get_handle` never ran, the same simplification
+  the in-memory stream already uses, so there is no "write after close" error
+  path to port. `FsCheckpointStreamFactory` does not implement the
+  `CheckpointStreamFactory` trait; `resolve_checkpoint` belongs to the
+  storage-access/location work that does not exist yet.
 - `checkpoint::store` keeps Flink's bounded retention, subsumption and shutdown
   rules. The shared-state registry, externalized checkpoint metadata and
   recovery from a durable store are deferred with durable/incremental storage;
@@ -462,7 +483,11 @@ default features and no other features: the random handle names
 `uuid::Builder::from_random_bytes` over bytes from the already-pinned
 `getrandom`, so `uuid`'s own `v4`/`rng` feature and its separate `getrandom`
 major version are not pulled in. Its dev-dependencies are the workspace's
-`arrow-array` and `arrow-schema`. It takes no other external crate.
+`arrow-array`, `arrow-schema`, and `tempfile` exactly `3.27.0` (real temporary
+directories for the file checkpoint stream's tests; approved as a dev-only
+external dependency, listed in `scripts/architecture-policy.json`'s new
+`dev_external` key, which `scripts/architecture.py` only honours for
+`dev-dependencies` edges). It takes no other external crate.
 The branch's `Cargo.lock` also changes outside this crate (for example `tokio`
 through `koral-connector-base` and `parking_lot`'s transitive crates); those are
 not `koral-runtime` dependencies.

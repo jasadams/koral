@@ -13,6 +13,7 @@ pub mod committable;
 pub mod committer;
 pub mod concurrent;
 pub mod coordination;
+pub mod core;
 pub mod executor_notifier;
 pub mod jobgraph;
 pub mod processing_time;

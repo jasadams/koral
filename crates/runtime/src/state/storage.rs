@@ -115,6 +115,12 @@ pub trait StreamStateHandle: StateObject {
     /// A unique identifier of this handle.
     fn stream_state_handle_id(&self) -> PhysicalStateHandleId;
 
+    /// Flink's `maybeGetPath`: the path to an underlying file this handle
+    /// represents, if any.
+    fn maybe_get_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     fn state_size(&self) -> i64;
     fn as_any(&self) -> &dyn Any;
 }
@@ -125,7 +131,7 @@ pub trait StreamStateHandle: StateObject {
 /// each closed handle. Built from `getrandom`, the same random source
 /// `AbstractId::new_random` uses, instead of pulling in `uuid`'s own `v4`/`rng`
 /// feature and its separate `getrandom` major version (see docs/flink-port.md).
-fn random_handle_name() -> String {
+pub(crate) fn random_handle_name() -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("the operating-system random source is available");
     uuid::Builder::from_random_bytes(bytes)
@@ -278,8 +284,15 @@ impl OperatorStateMetaInfo {
 /// metadata serializer and golden-bytes fixtures need one deterministic
 /// order for a handle with more than one named partition; see
 /// docs/flink-port.md for why this is not simply "Flink's order".
+///
+/// The derived `PartialEq`/`Eq` compares entries in order, unlike Flink's
+/// `Map.equals` (and `OperatorStreamStateHandle.equals`), which compares by
+/// key regardless of order; see docs/flink-port.md.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OperatorStatePartitions {
+    /// Linear storage: a handle holds only a handful of named partitions
+    /// (Flink's own default operator state is one name), so `get`/`insert`
+    /// scan the whole list rather than hashing or indexing by name.
     entries: Vec<(String, OperatorStateMetaInfo)>,
 }
 
@@ -374,6 +387,10 @@ impl StreamStateHandle for OperatorStreamStateHandle {
 
     fn stream_state_handle_id(&self) -> PhysicalStateHandleId {
         self.delegate_state_handle.stream_state_handle_id()
+    }
+
+    fn maybe_get_path(&self) -> Option<&std::path::Path> {
+        self.delegate_state_handle.maybe_get_path()
     }
 
     fn state_size(&self) -> i64 {

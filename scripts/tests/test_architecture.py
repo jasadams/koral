@@ -128,6 +128,52 @@ class ArchitectureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'test support'):
             ARCH.check(root, policy)
 
+    def test_dev_external_allows_an_unreviewed_dev_only_dependency(self):
+        root, policy = self.fixture('[dev-dependencies]\ncfg-if="=1.0.5"\n')
+        policy['koral-checkpoint']['dev_external'] = ['cfg-if']
+        ARCH.check(root, policy)
+
+    def test_dev_external_does_not_cover_a_production_dependency(self):
+        root, policy = self.fixture('[dependencies]\ncfg-if="=1.0.5"\n')
+        policy['koral-checkpoint']['dev_external'] = ['cfg-if']
+        with self.assertRaisesRegex(ValueError, 'unreviewed'):
+            ARCH.check(root, policy)
+
+    def _metadata_with_edge_kind(self, manifest_edge, forced_dep_kind):
+        """Builds a real, offline-resolved graph for a `koral-checkpoint` ->
+        `cfg-if` edge declared as `manifest_edge` in Cargo.toml, then forces
+        the *resolved* edge's `dep_kinds` to `forced_dep_kind`, decoupling
+        the declared (Cargo.toml) layer from the resolved (cargo metadata)
+        layer so each can be tested on its own."""
+        root, policy = self.fixture(manifest_edge)
+        result = subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--format-version', '1', '--all-features'], cwd=root, check=True, capture_output=True, text=True)
+        graph = json.loads(result.stdout)
+        checkpoint = next(p['id'] for p in graph['packages'] if p['name'] == 'koral-checkpoint')
+        node = next(n for n in graph['resolve']['nodes'] if n['id'] == checkpoint)
+        edge = next(e for e in node['deps'] if e['name'] == 'cfg_if')
+        edge['dep_kinds'] = forced_dep_kind
+        return root, policy, graph
+
+    def test_dev_external_resolved_layer_rejects_on_its_own(self):
+        # Declared as a dev-dependency (the declared layer would allow it via
+        # dev_external), but the resolved edge is forced to look production;
+        # only the resolved layer can catch this.
+        root, policy, graph = self._metadata_with_edge_kind(
+            '[dev-dependencies]\ncfg-if="=1.0.5"\n', [{'kind': None, 'target': None}])
+        policy['koral-checkpoint']['dev_external'] = ['cfg-if']
+        with self.assertRaisesRegex(ValueError, 'unreviewed resolved direct external dependency'):
+            ARCH.audit(root, policy, graph)
+
+    def test_dev_external_declared_layer_rejects_on_its_own(self):
+        # Declared as a production dependency (the resolved layer, forced
+        # dev-only below, would allow it via dev_external); only the
+        # declared Cargo.toml layer can catch this.
+        root, policy, graph = self._metadata_with_edge_kind(
+            '[dependencies]\ncfg-if="=1.0.5"\n', [{'kind': 'dev', 'target': None}])
+        policy['koral-checkpoint']['dev_external'] = ['cfg-if']
+        with self.assertRaisesRegex(ValueError, '^unreviewed direct external dependency$'):
+            ARCH.audit(root, policy, graph)
+
     def test_unclassified_path_dependency(self):
         root, policy = self.fixture()
         donor = root/'donor'
