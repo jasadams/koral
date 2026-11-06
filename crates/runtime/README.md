@@ -43,12 +43,12 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
 | `checkpoint::decider` | `checkpoint.{CheckpointRequestDecider,CheckpointCoordinator.CheckpointTriggerRequest}` | Queues, drops or admits checkpoint requests by force/savepoint/periodic priority, pending and cleaning bounds, and the minimum pause |
 | `checkpoint::plan_calculator` | `checkpoint.{DefaultCheckpointPlan,DefaultCheckpointPlanCalculator}` | All-tasks-running plan (every source triggers, every task waits and commits) and the FLIP-147 after-tasks-finish plan (only running tasks with no running precedent trigger; finished tasks and fully finished job vertices are tracked and fulfilled into `OperatorState`); runs on the injected main executor |
-| `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, trigger, scheduler, aborts, shutdown, acknowledgement/decline, completion) | Starts the id counter, calculates the plan, creates and dispatches pending checkpoints, runs the periodic scheduler, aborts pending/queued checkpoints through the failure manager, and completes acknowledged checkpoints into the store with subsumption and completion notifications |
+| `checkpoint::coordinator` | `checkpoint.CheckpointCoordinator` (construction, trigger, scheduler, aborts, shutdown, acknowledgement/decline, completion, restore) | Starts the id counter, calculates the plan, creates and dispatches pending checkpoints, runs the periodic scheduler, aborts pending/queued checkpoints through the failure manager, completes acknowledged checkpoints into the store with subsumption and completion notifications, and restores state (from the store, or from an explicit checkpoint path via `restore_savepoint`) |
 | `stream_task` | `io.network.api.{CheckpointBarrier,CancelCheckpointMarker}`, `partition.consumer.CheckpointableInput`, `jobgraph.tasks.CheckpointableTask` and `streaming.runtime.io.checkpointing.{SingleCheckpointBarrierHandler,BarrierHandlerState,WaitingForFirstBarrier,CollectingBarriers,ChannelState}` | Aligned barrier values and handler: blocks consumption for the first barrier, triggers on the last aligned barrier, resumes late channels, and aborts on cancellation, subsumption or end of partition |
 | `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation,TaskStateAssignment}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks; a vertex whose operator states are all fully finished skips the parallelism checks and deploys every subtask as finished on restore |
-| `checkpoint::finished_state_checker` | `checkpoint.VertexFinishedStateChecker` | Validates that a checkpoint with partially or fully finished operator states can still be restored onto the current job graph: every operator in a vertex must agree on its finished state, a fully finished vertex needs fully finished predecessors, and a partially finished vertex needs its `AllToAll`-connected predecessors fully finished and its `Pointwise`-connected ones at least partially finished; run only by `CheckpointCoordinator::restore_initial_checkpoint_if_present` |
+| `checkpoint::finished_state_checker` | `checkpoint.VertexFinishedStateChecker` | Validates that a checkpoint with partially or fully finished operator states can still be restored onto the current job graph: every operator in a vertex must agree on its finished state, a fully finished vertex needs fully finished predecessors, and a partially finished vertex needs its `AllToAll`-connected predecessors fully finished and its `Pointwise`-connected ones at least partially finished; run by `CheckpointCoordinator::restore_initial_checkpoint_if_present` and `restore_savepoint` |
 | `checkpoint::metadata` | `checkpoint.{Checkpoints,metadata.{CheckpointMetadata,MetadataV2V3SerializerBase,MetadataV3Serializer}}` | The Koral version-1 `_metadata` header and body: checkpoint id, operator states (operator id, parallelism, coordinator state, subtask states with their managed operator state handle), (a Koral addition) checkpoint properties, `resolve_checkpoint_exclusive_dir` pointer resolution, and `load_and_validate_checkpoint`'s operator-to-vertex mapping and validation |
 | `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,DefaultOperatorStateBackendSnapshotStrategy,PartitionableListState,OperatorStateRestoreOperation}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and snapshot/restore through a real `CheckpointStreamFactory` and the operator backend serialization proxy |
 | `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
@@ -57,7 +57,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpointing::async_checkpoint` | `streaming.runtime.tasks.AsyncCheckpointRunnable` and the task-side `OperatorSnapshotFutures` | Finalizes per-operator futures, reports the task snapshot, declines failures and discards on abort/close |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState,FullyFinishedOperatorState,FinishedOperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.{CheckpointPlan,FinishedTaskStateProvider}` | At most one managed-operator-state handle per subtask, a coordinator-state handle per operator, `fully_finished`/`finished`/`is_task_(deployed_as_)finished` flags standing in for Flink's finished-state subclasses, and the narrow execution-graph plan view (folding `FinishedTaskStateProvider` directly into `CheckpointPlan`) used by the pending checkpoint |
 | `jobgraph::{JobEdge,DistributionPattern}` | `jobgraph.{JobEdge,DistributionPattern}` | Edge source vertex and distribution pattern, restricted to what the after-tasks-finish plan calculation needs |
-| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration` | Checkpoint value types and the coordinator's in-scope configuration; savepoint, unaligned and batch fields are deferred. `CheckpointCoordinatorConfiguration::enable_checkpoints_after_tasks_finish` carries the already-resolved flag; reading the `execution.checkpointing.checkpoints-after-tasks-finish` job configuration option into it is deferred |
+| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration`, plus `core.execution.RecoveryClaimMode` and `jobgraph.SavepointRestoreSettings` | Checkpoint value types and the coordinator's in-scope configuration; real savepoint types, unaligned and batch fields are deferred. `RecoveryClaimMode` keeps only `CLAIM`/`NO_CLAIM` (the deprecated `LEGACY` is out of scope), and `SavepointRestoreSettings` requires an explicit path with eager defaults. `CheckpointCoordinatorConfiguration::enable_checkpoints_after_tasks_finish` carries the already-resolved flag; reading the `execution.checkpointing.checkpoints-after-tasks-finish` job configuration option into it is deferred |
 
 These are library components: executors and timers are injected, and the
 runtime code creates no threads. The sink drivers and source output run on the
@@ -211,13 +211,15 @@ recorded parallelism; a vertex mixing a fully finished operator with one that
 is not panics with Flink's message. Inside a vertex with collected subtask
 state, an operator absent from the checkpoint receives an empty subtask state;
 a vertex with no collected subtask state receives no initial state.
-`allow_non_restored_state` skips unmatched checkpoint state. Only
-`restore_initial_checkpoint_if_present` additionally runs
-`checkpoint::finished_state_checker::validate_operators_finished_state` first
-(Flink's `VertexFinishedStateChecker`, run only when
-`checkForPartiallyFinishedOperators` is set, which is only for the initial
-restore, matching JobManager failover's guarantee that the job graph matches
-exactly): every operator in a vertex must agree on being all running,
+`allow_non_restored_state` skips unmatched checkpoint state.
+`restore_initial_checkpoint_if_present` and `restore_savepoint` additionally
+run `checkpoint::finished_state_checker::validate_operators_finished_state`
+first (Flink's `VertexFinishedStateChecker`, run only when
+`checkForPartiallyFinishedOperators` is set, which at the pin is only for
+those two entry points; the initial restore's own reason is JobManager
+failover's guarantee that the job graph matches exactly, and
+`restore_savepoint` passes the same flag unconditionally): every operator in
+a vertex must agree on being all running,
 partially finished or fully finished, a fully finished vertex's predecessors
 must all be fully finished too, and a partially finished vertex's predecessors
 must be fully finished if reached over an `AllToAll` edge (which wins over a
@@ -226,6 +228,35 @@ reached over `Pointwise`; any violation panics with Flink's message. Rescale
 repartitioning, key-group/channel/broadcast state, statistics, in-flight data,
 master-hook restore/reset, savepoints and the keyed-vertex max-parallelism
 agreement check are deferred with their features.
+
+`CheckpointCoordinator::restore_savepoint` is the one restore entry point
+that recovers a brand-new process rather than an in-memory completed-checkpoint
+store: it resolves an explicit `file:` pointer through the job's own
+`CheckpointStorageAccess`, loads and validates the `_metadata` at that path,
+adds the resulting checkpoint to the completed-checkpoint store, advances the
+checkpoint id counter past the restored id (the next checkpoint taken is
+`restored id + 1`), then runs the same internal restore as
+`restore_initial_checkpoint_if_present` -- including the finished-state
+checker -- with `errorIfNoCheckpoint` set, since a checkpoint it just added
+must be findable. `SavepointRestoreSettings` supplies the path,
+`allow_non_restored_state` (default `false`) and the `RecoveryClaimMode`:
+`CLAIM` keeps the coordinator's own configured `CheckpointProperties`, while
+`NO_CLAIM` (the default) uses `CheckpointProperties::for_unclaimed_snapshot`
+(a `SAVEPOINT`-typed, unclaimed snapshot with every discard flag `false`),
+matching Flink's own choice of properties by claim mode rather than by
+whatever `_metadata` happened to record. A pointer-resolution, decoding or
+store failure is an `io::Result` `Err`; the checker, the mapping/parallelism
+checks and `errorIfNoCheckpoint` still panic, since no ported caller catches
+Flink's exceptions there; a decoded checkpoint id whose next id would
+overflow (`i64::MAX`) is an `Err`, checked before the checkpoint is added
+to the store. Statistics, master hooks, `registerSharedStatesAfterRestored`
+(there is no shared-state registry) and real savepoint triggering remain
+deferred. See `tests/process_restart.rs` for the whole-process restart this
+restores from: the test binary re-executes itself once per phase, so a
+real second OS process writes a real `_metadata` under a temp directory
+and a third restores a fresh store, counter, coordinator and storage
+access from that directory's explicit pointer; an in-process variant runs
+the same two phases for speed.
 Operator-coordinator contexts are restored or reset by the
 global variant, reset only when a checkpoint exists by the initial variant, and
 skipped by the subtasks variant. Triggering snapshots every coordinator before
@@ -276,7 +307,7 @@ production because Flink only logs it, and records it solely for tests under
 `test-utils`. As in Flink's `MockInputGate`, the gate does not hold back data
 from blocked channels: the network layer owns blocking, and the test gate only
 records the blocked set. `SubtaskCheckpointCoordinator` and
-`AsyncCheckpointRunnable` remain in the subtask-checkpointing slice. The ticket's
+`AsyncCheckpointRunnable` remain in the subtask-checkpointing layer.
 `AlignedCheckpointState` maps to the pinned
 `AbstractAlignedBarrierHandlerState`/`CollectingBarriers`; no such class exists
 at the pin. The two states duplicate the abstract base's barrier handling in
@@ -657,7 +688,12 @@ Rust-forced boundaries:
   where it is simply never resolvable (its pinned `testNonPersistentCheckpointLocation`
   asserts `FileNotFoundException`); Koral's echo is a pre-existing
   deviation left unchanged here, since switching it to the real resolver
-  is an observable semantics change that needs owner approval.
+  is an observable semantics change that needs owner approval. Through
+  `restore_savepoint` that shows up as
+  `Err(UnexpectedEof, "not enough bytes for the magic number")` for every
+  pointer, because the echoed handle carries no metadata bytes; still an
+  `Err`, never a panic, but a different message from Flink's
+  `FileNotFoundException`.
   `with_checkpoint_path`/`with_checkpoint_path_and_max_state_size` (Flink's
   `JobManagerCheckpointStorage(String)`/`(Path, int)`) instead persist
   `_metadata` durably through the same `FsCheckpointMetadataOutputStream`

@@ -112,8 +112,8 @@ pub trait TimestampsAndWatermarks<T> {
 /// watermark-generator factory. Koral keeps the assigner and generator
 /// contracts separate; this factory supplies the per-split generator instances
 /// the progressive implementation needs. The progressive implementation lands
-/// with `SourceOperator`; the contract is kept here so step 8 consumes the
-/// approved shape rather than inventing a second factory.
+/// with `SourceOperator`; the contract is kept here so that implementation
+/// consumes the approved shape rather than inventing a second factory.
 pub trait WatermarkGeneratorFactory<T> {
     fn create_watermark_generator(&self) -> Box<dyn WatermarkGenerator<T>>;
 }

@@ -240,6 +240,102 @@ impl CheckpointProperties {
     pub const fn is_synchronous(self) -> bool {
         false
     }
+
+    /// Flink's `forUnclaimedSnapshot`: the checkpoint properties
+    /// `CheckpointCoordinator.restoreSavepoint` uses for the `NO_CLAIM`
+    /// claim mode. `SavepointType.savepoint(...)`'s format type carries no
+    /// weight here (Flink's own comment: "we do not care about the format
+    /// when restoring"), so the plain `SAVEPOINT` marker is enough.
+    pub const fn for_unclaimed_snapshot() -> Self {
+        Self::new(
+            false,
+            CheckpointType::SAVEPOINT,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+    }
+}
+
+/// Flink `RecoveryClaimMode`. The deprecated `LEGACY` mode has no port:
+/// real savepoints and `LEGACY` are out of scope (a Koral decision; see
+/// docs/flink-port.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RecoveryClaimMode {
+    Claim,
+    #[default]
+    NoClaim,
+}
+
+/// Flink `SavepointRestoreSettings`, reduced to what restoring from an
+/// explicit checkpoint path needs. `none()` and the configuration-layer
+/// conversions (`toConfiguration`/`fromConfiguration`) have no port:
+/// Koral's configuration layer is deferred, and `CheckpointCoordinator::restore_savepoint`
+/// always takes an explicit, required path, so there is no "don't restore"
+/// sentinel to represent. Flink resolves a `null` `allowNonRestoredState`/
+/// `recoveryClaimMode` lazily, from configuration, at `allowNonRestoredState()`/
+/// `getRecoveryClaimMode()` call time; with no configuration layer to read,
+/// this port resolves the same default values (`false`, `NO_CLAIM`)
+/// eagerly, at construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavepointRestoreSettings {
+    restore_path: String,
+    allow_non_restored_state: bool,
+    recovery_claim_mode: RecoveryClaimMode,
+}
+
+impl SavepointRestoreSettings {
+    /// Flink's `SavepointRestoreSettings.forPath(String)`.
+    pub fn for_path(restore_path: impl Into<String>) -> Self {
+        Self::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
+            restore_path,
+            false,
+            RecoveryClaimMode::default(),
+        )
+    }
+
+    /// Flink's `SavepointRestoreSettings.forPath(String, boolean)`.
+    pub fn for_path_with_allow_non_restored_state(
+        restore_path: impl Into<String>,
+        allow_non_restored_state: bool,
+    ) -> Self {
+        Self::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
+            restore_path,
+            allow_non_restored_state,
+            RecoveryClaimMode::default(),
+        )
+    }
+
+    /// Flink's `SavepointRestoreSettings.forPath(String, Boolean, RecoveryClaimMode)`.
+    pub fn for_path_with_allow_non_restored_state_and_recovery_claim_mode(
+        restore_path: impl Into<String>,
+        allow_non_restored_state: bool,
+        recovery_claim_mode: RecoveryClaimMode,
+    ) -> Self {
+        Self {
+            restore_path: restore_path.into(),
+            allow_non_restored_state,
+            recovery_claim_mode,
+        }
+    }
+
+    /// Flink's `getRestorePath`.
+    pub fn restore_path(&self) -> &str {
+        &self.restore_path
+    }
+
+    /// Flink's `allowNonRestoredState`.
+    pub const fn allow_non_restored_state(&self) -> bool {
+        self.allow_non_restored_state
+    }
+
+    /// Flink's `getRecoveryClaimMode`.
+    pub const fn recovery_claim_mode(&self) -> RecoveryClaimMode {
+        self.recovery_claim_mode
+    }
 }
 
 /// Flink `CheckpointFailureReason`.

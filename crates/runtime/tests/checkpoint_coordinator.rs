@@ -22,13 +22,20 @@
 // - testPeriodicTriggering -> the_scheduler_schedules_reschedules_and_stop_aborts.
 // - testTriggeringFullSnapshotAfterJobmasterFailover: skipped; full snapshots and
 //   JobMaster failover are deferred.
-// - testTriggeringFullCheckpoints -> a_trigger_creates_a_pending_checkpoint_and_dispatches_to_tasks.
+// - testTriggeringFullCheckpoints -> a_trigger_creates_a_pending_checkpoint_and_dispatches_to_tasks
+//   for its trigger-and-complete portion. Its other half -- restoring a
+//   savepoint in `NO_CLAIM` mode and asserting the next triggered
+//   checkpoint is forced to `FULL_CHECKPOINT` -- is skipped:
+//   `forceFullSnapshot = latest.isUnclaimed()` and checkpoint types are
+//   deferred with full snapshots.
 // - testTriggeringCheckpointsWithNullCheckpointType: skipped; the port has no
 //   null checkpoint type.
 // - testTriggeringCheckpointsWithIncrementalCheckpointType/testTriggeringCheckpointsWithFullCheckpointType:
 //   skipped; incremental and full snapshots are deferred.
 // - testTriggeringCheckpointsWithCheckpointTypeAfterNoClaimSavepoint: skipped;
-//   savepoints are deferred.
+//   it exists only to assert the same `forceFullSnapshot` behaviour (a
+//   `NO_CLAIM` restore forcing the next checkpoint to `FULL_CHECKPOINT`
+//   even when an incremental one is requested), which is deferred.
 // - testMinTimeBetweenCheckpointsInterval ->
 //   a_minimum_pause_drop_fails_the_request_and_reschedules and
 //   the_next_interval_is_scheduled_from_the_advanced_clock.
@@ -97,8 +104,14 @@
 // - testRestoreInitialCheckpointAllowsNonRestoredStateWhenTrue and
 //   testRestoreInitialCheckpointRejectsNonRestoredStateWhenFalse ->
 //   restoring_refuses_unmatched_operator_state_unless_allowed.
-// - testJobGraphModificationsAreCheckedForSavepoint: skipped; real savepoints
-//   and restore from an explicit checkpoint path are the next step.
+// - testJobGraphModificationsAreCheckedForSavepoint ->
+//   restore_savepoint_reuses_the_finished_state_checker: `restore_savepoint`
+//   reuses `checkpoint::finished_state_checker::validate_operators_finished_state`
+//   the same way `restore_initial_checkpoint_if_present` does (both set
+//   `checkForPartiallyFinishedOperators`/`check_for_partially_finished_operators`
+//   unconditionally), proven through observable behaviour, since this port
+//   has no injectable checker-factory seam to spy on (see docs/flink-port.md):
+//   a restore only the checker would reject must panic.
 //
 // CheckpointCoordinatorTest (top-level; only the FLIP-147 cases this ticket
 // scopes in, not the rest of the class):
@@ -126,20 +139,23 @@ use koral_runtime::checkpoint::value::CheckpointType;
 use koral_runtime::checkpoint::{
     AcknowledgeCheckpoint, CheckpointCoordinator, CheckpointCoordinatorConfiguration,
     CheckpointException, CheckpointFailureManager, CheckpointFailureReason, CheckpointIdCounter,
-    CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointProperties,
-    CheckpointRetentionPolicy, CheckpointTask, CheckpointTriggerRequest, CheckpointsCleaner,
-    CompletedCheckpoint, CompletedCheckpointStore, DeclineCheckpoint, FailJobCallback,
-    JobManagerTaskRestore, OperatorState, OperatorSubtaskState, PendingCheckpoint,
-    StandaloneCheckpointIdCounter, StandaloneCompletedCheckpointStore, TaskStateSnapshot,
+    CheckpointJobVertex, CheckpointMetadata, CheckpointPlan, CheckpointPlanCalculator,
+    CheckpointProperties, CheckpointRetentionPolicy, CheckpointTask, CheckpointTriggerRequest,
+    CheckpointsCleaner, CompletedCheckpoint, CompletedCheckpointStore, DeclineCheckpoint,
+    FailJobCallback, JobManagerTaskRestore, OperatorState, OperatorSubtaskState, PendingCheckpoint,
+    RecoveryClaimMode, SavepointRestoreSettings, StandaloneCheckpointIdCounter,
+    StandaloneCompletedCheckpointStore, TaskStateSnapshot, store_checkpoint_metadata,
 };
 use koral_runtime::concurrent::{CompletableFuture, FutureError};
 use koral_runtime::coordination::{
     CoordinatorExecutor, ExecutionAttemptId, JobId, OperatorCoordinatorCheckpointContext,
     OperatorCoordinatorHolder,
 };
+use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::jobgraph::{ExecutionState, JobStatus, JobVertexId, OperatorId};
 use koral_runtime::processing_time::ProcessingTimeService;
 use koral_runtime::state::JobManagerCheckpointStorage;
+use koral_runtime::state::filesystem_checkpoint_storage::FileSystemCheckpointStorage;
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
     CheckpointStorage, CheckpointStorageAccess, CheckpointStorageLocation, CheckpointStreamFactory,
@@ -5053,6 +5069,491 @@ fn the_subtasks_restore_does_not_check_finished_state() {
         Some(3)
     );
     assert!(restored[0].lock().unwrap().is_some());
+}
+
+// --- restore from an explicit checkpoint path (`restore_savepoint`) -------
+
+/// Writes a real, durable checkpoint under `checkpoint_dir` and returns the
+/// storage that wrote it plus the checkpoint's external pointer, so a
+/// freshly built `CheckpointCoordinator` can resolve and restore from it.
+fn write_real_checkpoint(
+    checkpoint_dir: &std::path::Path,
+    job_id: JobId,
+    checkpoint_id: i64,
+    operator_states: Vec<OperatorState>,
+) -> (Arc<dyn CheckpointStorage>, String) {
+    let storage =
+        FileSystemCheckpointStorage::new(Arc::new(StdFileSystem), checkpoint_dir.to_path_buf());
+    let access = storage.create_checkpoint_storage(job_id).unwrap();
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access
+        .initialize_location_for_checkpoint(checkpoint_id)
+        .unwrap();
+    let metadata = CheckpointMetadata::new(checkpoint_id, operator_states);
+    let mut bytes = Vec::new();
+    store_checkpoint_metadata(&metadata, &mut bytes, None).unwrap();
+    let mut out = location.create_metadata_output_stream().unwrap();
+    out.write(&bytes).unwrap();
+    let completed = out.close_and_get_location().unwrap();
+    (
+        Arc::new(storage) as Arc<dyn CheckpointStorage>,
+        completed.external_pointer().to_owned(),
+    )
+}
+
+fn restore_coordinator_with_storage(
+    store: Arc<dyn CompletedCheckpointStore>,
+    storage: Arc<dyn CheckpointStorage>,
+) -> Arc<CheckpointCoordinator> {
+    restore_coordinator_with_storage_and_counter(
+        store,
+        storage,
+        Arc::new(StandaloneCheckpointIdCounter::new()),
+    )
+}
+
+fn restore_coordinator_with_storage_and_counter(
+    store: Arc<dyn CompletedCheckpointStore>,
+    storage: Arc<dyn CheckpointStorage>,
+    counter: Arc<dyn CheckpointIdCounter>,
+) -> Arc<CheckpointCoordinator> {
+    restore_coordinator_full(store, storage, counter, Vec::new())
+}
+
+fn restore_coordinator_full(
+    store: Arc<dyn CompletedCheckpointStore>,
+    storage: Arc<dyn CheckpointStorage>,
+    counter: Arc<dyn CheckpointIdCounter>,
+    coordinators: Vec<Arc<dyn OperatorCoordinatorCheckpointContext>>,
+) -> Arc<CheckpointCoordinator> {
+    let plan = Arc::new(DynamicPlan { tasks: Vec::new() });
+    Arc::new(
+        CheckpointCoordinator::new(
+            JOB_ID,
+            CheckpointCoordinatorConfiguration::builder()
+                .set_checkpoint_interval(10)
+                .set_checkpoint_timeout(10)
+                .set_max_concurrent_checkpoints(1)
+                .build(),
+            storage,
+            store,
+            counter,
+            Arc::new(TestExecutor::new()),
+            CheckpointsCleaner::new(),
+            Arc::new(CheckpointFailureManager::new(0, recording_callback())),
+            Arc::new(DynamicPlanCalculator { plan }),
+            TestProcessingTimeService::with_current_time(0).get_clock(),
+            Arc::new(TestTimer::new()) as Arc<dyn koral_runtime::coordination::Timer>,
+            coordinators,
+        )
+        .expect("the coordinator is constructed"),
+    )
+}
+
+/// Flink `restoreSavepoint` with `RecoveryClaimMode::CLAIM`: the restored
+/// checkpoint keeps the coordinator's own configured checkpoint properties
+/// (a real `CHECKPOINT`, not an unclaimed snapshot), the checkpoint id
+/// counter advances past the restored id, and state is assigned to the
+/// vertex.
+#[test]
+fn restore_savepoint_with_claim_mode_assigns_state_and_advances_the_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let operator = OperatorId::new(1);
+    let state = restore_operator_state(operator, 1, 128, &[&[9]]);
+    let (storage, pointer) = write_real_checkpoint(dir.path(), JOB_ID, 41, vec![state]);
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let counter = Arc::new(StandaloneCheckpointIdCounter::new());
+    let coordinator = restore_coordinator_with_storage_and_counter(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        storage,
+        Arc::clone(&counter) as Arc<dyn CheckpointIdCounter>,
+    );
+    let (vertex, restored) = restore_vertex(vec![operator], 1);
+
+    let settings =
+        SavepointRestoreSettings::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
+            pointer,
+            false,
+            RecoveryClaimMode::Claim,
+        );
+    assert!(coordinator.restore_savepoint(&settings, &[vertex]).unwrap());
+
+    let restore = restored[0]
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the task received its initial state");
+    assert_eq!(restore.checkpoint_id(), 41);
+    // The counter is advanced past the restored id: the next checkpoint
+    // this coordinator hands out is `41 + 1`, not the untouched default.
+    assert_eq!(counter.get(), 42);
+    assert_eq!(store.get_latest_checkpoint_id(), 41);
+    let restored_checkpoint = store.get_latest_checkpoint().unwrap();
+    assert!(!restored_checkpoint.properties().is_unclaimed());
+    assert_eq!(
+        coordinator
+            .get_latest_completed_checkpoint()
+            .unwrap()
+            .checkpoint_id(),
+        41
+    );
+}
+
+/// Flink `restoreSavepoint` with `RecoveryClaimMode::NoClaim` (the
+/// default): the restored checkpoint's properties always come from
+/// `CheckpointProperties::for_unclaimed_snapshot` (a `SAVEPOINT`-typed,
+/// unclaimed snapshot with every discard flag `false`), never from
+/// whatever properties happened to be serialized into `_metadata`.
+#[test]
+fn restore_savepoint_with_no_claim_mode_marks_the_checkpoint_unclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let operator = OperatorId::new(1);
+    let state = restore_operator_state(operator, 1, 128, &[&[9]]);
+    let (storage, pointer) = write_real_checkpoint(dir.path(), JOB_ID, 42, vec![state]);
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let coordinator = restore_coordinator_with_storage(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        storage,
+    );
+    let (vertex, _restored) = restore_vertex(vec![operator], 1);
+
+    // No claim mode given: defaults to `NoClaim`.
+    let settings = SavepointRestoreSettings::for_path(pointer);
+    assert!(coordinator.restore_savepoint(&settings, &[vertex]).unwrap());
+
+    let restored_checkpoint = store.get_latest_checkpoint().unwrap();
+    let properties = restored_checkpoint.properties();
+    assert!(properties.is_unclaimed());
+    assert!(properties.checkpoint_type().is_savepoint());
+    assert!(!properties.discard_on_subsumed());
+    assert!(!properties.discard_on_job_finished());
+    assert!(!properties.discard_on_job_cancelled());
+    assert!(!properties.discard_on_job_failed());
+    assert!(!properties.discard_on_job_suspended());
+}
+
+/// `restore_savepoint` passes `allow_non_restored_state` through to
+/// `load_and_validate_checkpoint` unchanged: a checkpoint with state for an
+/// operator absent from `tasks` is rejected when `false`, matching
+/// `load_and_validate_checkpoint`'s own existing, already-pinned rule
+/// (`checkpoints_load_and_validate.rs`); this only pins that
+/// `restore_savepoint` actually forwards the real flag instead of a fixed
+/// one.
+#[test]
+fn restore_savepoint_rejects_unmatched_operator_state_unless_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let matched_op = OperatorId::new(1);
+    let orphaned_op = OperatorId::new(2);
+    let matched_state = restore_operator_state(matched_op, 1, 128, &[&[9]]);
+    let orphaned_state = restore_operator_state(orphaned_op, 1, 128, &[&[9]]);
+    let (storage, pointer) =
+        write_real_checkpoint(dir.path(), JOB_ID, 46, vec![matched_state, orphaned_state]);
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let coordinator = restore_coordinator_with_storage(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        storage,
+    );
+    let (vertex, _restored) = restore_vertex(vec![matched_op], 1);
+
+    let settings = SavepointRestoreSettings::for_path(pointer.clone());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_savepoint(
+            &settings,
+            &[Arc::clone(&vertex) as Arc<dyn CheckpointJobVertex>],
+        )
+    }));
+    assert!(
+        outcome.is_err(),
+        "unmatched operator state must panic when allow_non_restored_state is false"
+    );
+
+    let settings = SavepointRestoreSettings::for_path_with_allow_non_restored_state(pointer, true);
+    assert!(
+        coordinator
+            .restore_savepoint(&settings, &[vertex as Arc<dyn CheckpointJobVertex>])
+            .unwrap()
+    );
+}
+
+/// Flink `testJobGraphModificationsAreCheckedForSavepoint`: `restoreSavepoint`
+/// runs the finished-state checker too, the same as the initial restore.
+#[test]
+fn restore_savepoint_reuses_the_finished_state_checker() {
+    let dir = tempfile::tempdir().unwrap();
+    let running_op = OperatorId::new(1);
+    let partially_finished_op = OperatorId::new(2);
+    let running_state = restore_operator_state(running_op, 1, 128, &[&[1]]);
+    let mut partially_finished_state = OperatorState::new(partially_finished_op, 1, 128);
+    partially_finished_state
+        .put_state(0, OperatorSubtaskState::finished())
+        .unwrap();
+    let (storage, pointer) = write_real_checkpoint(
+        dir.path(),
+        JOB_ID,
+        43,
+        vec![running_state, partially_finished_state],
+    );
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let coordinator = restore_coordinator_with_storage(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        storage,
+    );
+    let (vertex, _restored) = restore_vertex(vec![running_op, partially_finished_op], 1);
+
+    let settings = SavepointRestoreSettings::for_path(pointer);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_savepoint(&settings, &[vertex])
+    }));
+    assert!(
+        panic_text(outcome.expect_err("the finished-state checker runs for restore_savepoint too"))
+            .contains("which contain mixed operator finished state")
+    );
+}
+
+/// Hostile pointers resolve to a clean `Err`, never a panic: `restore_savepoint`
+/// propagates `resolve_checkpoint`'s own `io::Error` unchanged.
+#[test]
+fn restore_savepoint_rejects_unresolvable_pointers() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(FileSystemCheckpointStorage::new(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+    )) as Arc<dyn CheckpointStorage>;
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let coordinator =
+        restore_coordinator_with_storage(store as Arc<dyn CompletedCheckpointStore>, storage);
+    let (vertex, _restored) = restore_vertex(vec![OperatorId::new(99)], 1);
+
+    for pointer in [
+        "",
+        "..",
+        "file:",
+        &dir.path().join("no-such-directory").display().to_string(),
+    ] {
+        let settings = SavepointRestoreSettings::for_path(pointer);
+        assert!(
+            coordinator
+                .restore_savepoint(
+                    &settings,
+                    &[Arc::clone(&vertex) as Arc<dyn CheckpointJobVertex>]
+                )
+                .is_err(),
+            "pointer {pointer:?} must be rejected with an Err, not panic or succeed"
+        );
+    }
+}
+
+/// A directory that exists but has no `_metadata` file in it, and a
+/// truncated/corrupt `_metadata`, are both clean `Err`s too (never a
+/// panic), through the same `restore_savepoint` path.
+#[test]
+fn restore_savepoint_rejects_a_directory_without_metadata_and_a_corrupt_metadata_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(FileSystemCheckpointStorage::new(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+    )) as Arc<dyn CheckpointStorage>;
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let coordinator = restore_coordinator_with_storage(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        Arc::clone(&storage),
+    );
+    let (vertex, _restored) = restore_vertex(vec![OperatorId::new(99)], 1);
+
+    let empty_checkpoint_dir = dir.path().join(JOB_ID.to_string()).join("chk-1");
+    std::fs::create_dir_all(&empty_checkpoint_dir).unwrap();
+    let settings = SavepointRestoreSettings::for_path(empty_checkpoint_dir.display().to_string());
+    assert!(
+        coordinator
+            .restore_savepoint(
+                &settings,
+                &[Arc::clone(&vertex) as Arc<dyn CheckpointJobVertex>]
+            )
+            .is_err()
+    );
+
+    let corrupt_checkpoint_dir = dir.path().join(JOB_ID.to_string()).join("chk-2");
+    std::fs::create_dir_all(&corrupt_checkpoint_dir).unwrap();
+    std::fs::write(
+        corrupt_checkpoint_dir.join("_metadata"),
+        b"not a real checkpoint",
+    )
+    .unwrap();
+    let settings = SavepointRestoreSettings::for_path(corrupt_checkpoint_dir.display().to_string());
+    assert!(
+        coordinator
+            .restore_savepoint(&settings, &[vertex as Arc<dyn CheckpointJobVertex>])
+            .is_err()
+    );
+}
+
+/// A truncated `_metadata` whose operator-state count claims five entries
+/// but carries none must be a clean `Err` (`UnexpectedEof` from the first
+/// operator-id read), never a panic, and must not be added to the store.
+#[test]
+fn restore_savepoint_rejects_metadata_whose_operator_count_overruns_the_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage =
+        FileSystemCheckpointStorage::new(Arc::new(StdFileSystem), dir.path().to_path_buf());
+    let access = storage.create_checkpoint_storage(JOB_ID).unwrap();
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access.initialize_location_for_checkpoint(44).unwrap();
+    let mut bytes = Vec::new();
+    store_checkpoint_metadata(&CheckpointMetadata::new(44, Vec::new()), &mut bytes, None).unwrap();
+    // Claims 5 operator states are present, but none follow: a truncated
+    // read, not a panic.
+    let operator_count_offset = bytes.len() - 5; // properties byte + 4-byte operator count.
+    bytes[operator_count_offset..operator_count_offset + 4].copy_from_slice(&5i32.to_be_bytes());
+    let mut out = location.create_metadata_output_stream().unwrap();
+    out.write(&bytes).unwrap();
+    let completed = out.close_and_get_location().unwrap();
+    let pointer = completed.external_pointer().to_owned();
+
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let coordinator = restore_coordinator_with_storage(
+        store as Arc<dyn CompletedCheckpointStore>,
+        Arc::new(storage) as Arc<dyn CheckpointStorage>,
+    );
+    let (vertex, _restored) = restore_vertex(vec![OperatorId::new(99)], 1);
+    let settings = SavepointRestoreSettings::for_path(pointer);
+    assert!(coordinator.restore_savepoint(&settings, &[vertex]).is_err());
+}
+
+/// A stub store whose `add_checkpoint_and_subsume_oldest_one` always
+/// succeeds but whose `get_latest_checkpoint` always reports empty,
+/// simulating the otherwise-unreachable race Flink's own `errorIfNoCheckpoint`
+/// guards: `restore_savepoint` just added a checkpoint, then immediately
+/// cannot find it again.
+struct VanishingStore;
+
+impl CompletedCheckpointStore for VanishingStore {
+    fn add_checkpoint_and_subsume_oldest_one(
+        &self,
+        _checkpoint: Arc<CompletedCheckpoint>,
+        _checkpoints_cleaner: &CheckpointsCleaner,
+        _post_cleanup: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Arc<CompletedCheckpoint>>, koral_connector_api::SourceError> {
+        Ok(None)
+    }
+
+    fn get_latest_checkpoint(&self) -> Option<Arc<CompletedCheckpoint>> {
+        None
+    }
+
+    fn shutdown(
+        &self,
+        _job_status: JobStatus,
+        _checkpoints_cleaner: &CheckpointsCleaner,
+    ) -> Result<(), koral_connector_api::SourceError> {
+        Ok(())
+    }
+
+    fn get_all_checkpoints(&self) -> Vec<Arc<CompletedCheckpoint>> {
+        Vec::new()
+    }
+
+    fn get_number_of_retained_checkpoints(&self) -> usize {
+        0
+    }
+
+    fn get_max_number_of_retained_checkpoints(&self) -> usize {
+        1
+    }
+}
+
+/// Flink's `errorIfNoCheckpoint` guard inside `restoreLatestCheckpointedStateInternal`,
+/// reached only from `restoreSavepoint` (`true`); the other three restore
+/// entry points all pass `false` and never panic on an empty store.
+#[test]
+fn restore_savepoint_panics_if_the_checkpoint_cannot_be_found_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let operator = OperatorId::new(1);
+    let state = restore_operator_state(operator, 1, 128, &[&[9]]);
+    let (storage, pointer) = write_real_checkpoint(dir.path(), JOB_ID, 45, vec![state]);
+    let coordinator = restore_coordinator_with_storage(
+        Arc::new(VanishingStore) as Arc<dyn CompletedCheckpointStore>,
+        storage,
+    );
+    let (vertex, _restored) = restore_vertex(vec![operator], 1);
+
+    let settings = SavepointRestoreSettings::for_path(pointer);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_savepoint(&settings, &[vertex])
+    }));
+    assert!(
+        panic_text(outcome.expect_err("no checkpoint found after adding one must panic"))
+            .contains("No completed checkpoint available")
+    );
+}
+
+/// `restore_savepoint` restores operator-coordinator state through the same
+/// `RestoreIfCheckpointPresent` behavior as the initial restore: the
+/// checkpoint's coordinator bytes reach every registered coordinator
+/// context, tagged with the restored checkpoint id (Flink's
+/// `restoreStateToCoordinators` inside the internal restore).
+#[test]
+fn restore_savepoint_restores_coordinator_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let operator = OperatorId::new(1);
+    let mut state = restore_operator_state(operator, 1, 128, &[&[1]]);
+    state
+        .set_coordinator_state(Some(coordinator_state_handle(vec![7, 8])))
+        .unwrap();
+    let (storage, pointer) = write_real_checkpoint(dir.path(), JOB_ID, 47, vec![state]);
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let context = RecordingCoordinatorContext::new(operator);
+    let coordinator = restore_coordinator_full(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        storage,
+        Arc::new(StandaloneCheckpointIdCounter::new()) as Arc<dyn CheckpointIdCounter>,
+        vec![Arc::clone(&context) as Arc<dyn OperatorCoordinatorCheckpointContext>],
+    );
+    let (vertex, _restored) = restore_vertex(vec![operator], 1);
+
+    let settings = SavepointRestoreSettings::for_path(pointer);
+    assert!(coordinator.restore_savepoint(&settings, &[vertex]).unwrap());
+    assert_eq!(
+        *context.resets.lock().unwrap(),
+        vec![(Some(47), Some(vec![7, 8]))]
+    );
+}
+
+/// A forged `_metadata` claiming checkpoint id `i64::MAX` must not panic
+/// with an arithmetic overflow when `restore_savepoint` computes the next
+/// checkpoint id: a decoded checkpoint id is untrusted input, the same as
+/// every other value `checkpoint::metadata` decodes. The check runs before
+/// the store add, so the store and the counter are both left untouched.
+#[test]
+fn restore_savepoint_rejects_a_checkpoint_id_that_would_overflow_the_next_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let operator = OperatorId::new(1);
+    let state = restore_operator_state(operator, 1, 128, &[&[9]]);
+    let (storage, pointer) = write_real_checkpoint(dir.path(), JOB_ID, i64::MAX, vec![state]);
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let counter = Arc::new(StandaloneCheckpointIdCounter::new());
+    let coordinator = restore_coordinator_with_storage_and_counter(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        storage,
+        Arc::clone(&counter) as Arc<dyn CheckpointIdCounter>,
+    );
+    let (vertex, _restored) = restore_vertex(vec![operator], 1);
+
+    let settings = SavepointRestoreSettings::for_path(pointer);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_savepoint(&settings, &[vertex])
+    }));
+    let error = outcome
+        .expect("an overflowing next id must be a clean Err, never a panic")
+        .expect_err("an overflowing next id must be rejected");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+    // Neither the store nor the counter changed: the overflow is caught
+    // before either is touched.
+    assert_eq!(store.get_number_of_retained_checkpoints(), 0);
+    assert_eq!(
+        counter.get(),
+        koral_runtime::checkpoint::id_counter::INITIAL_CHECKPOINT_ID
+    );
 }
 
 #[test]

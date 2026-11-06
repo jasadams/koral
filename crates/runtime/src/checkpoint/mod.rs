@@ -72,5 +72,6 @@ pub use subsume::subsume;
 pub use value::{
     CheckpointCoordinatorConfiguration, CheckpointCoordinatorConfigurationBuilder,
     CheckpointException, CheckpointFailureReason, CheckpointMetaData, CheckpointProperties,
-    CheckpointRetentionPolicy, CheckpointType, SharingFilesStrategy,
+    CheckpointRetentionPolicy, CheckpointType, RecoveryClaimMode, SavepointRestoreSettings,
+    SharingFilesStrategy,
 };

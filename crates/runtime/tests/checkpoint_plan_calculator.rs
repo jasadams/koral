@@ -1088,8 +1088,8 @@ fn fulfilling_finished_task_status_marks_fully_finished_and_partially_finished_o
             .expect("subtask 0 reported a finished state")
             .is_finished()
     );
-    // Only the finished subtask (0) is recorded; a mutant that also recorded
-    // the still-running subtask (1) would survive without this.
+    // Only the finished subtask (0) is recorded: recording the still-running
+    // subtask (1) too would otherwise go unnoticed.
     assert!(partially_finished_state.state(1).is_none());
 }
 
@@ -1220,8 +1220,8 @@ fn fulfilling_finished_task_status_on_an_all_running_plan_is_a_no_op() {
 /// A flag-off plan that nonetheless has a vertex reported
 /// finished-on-restore must still not fulfil anything, so the early return
 /// on `!may_have_finished_tasks` is exercised with something to do if it
-/// were dropped. A mutant dropping that early return would make this plan
-/// insert a `FullyFinishedOperatorState` and fail the `is_empty` assertion.
+/// were dropped: without that early return this plan would insert a
+/// `FullyFinishedOperatorState` and fail the `is_empty` assertion.
 #[test]
 fn fulfilling_finished_task_status_on_a_flag_off_plan_ignores_a_reported_vertex() {
     let source = running_vertex("source", true, 1);
@@ -1239,10 +1239,10 @@ fn fulfilling_finished_task_status_on_a_flag_off_plan_ignores_a_reported_vertex(
     assert!(operator_states.is_empty());
 }
 
-/// A mutant hardcoding `may_have_finished_tasks = false` in
-/// `calculate_with_all_tasks_running` would survive every other test in this
-/// file, since they all build their plan with the flag off. This asserts
-/// the flag is carried through on the all-running branch too.
+/// Hardcoding `may_have_finished_tasks = false` in
+/// `calculate_with_all_tasks_running` would go unnoticed by every other test
+/// in this file, since they all build their plan with the flag off. This
+/// asserts the flag is carried through on the all-running branch too.
 #[test]
 fn an_all_running_plan_still_carries_the_after_finish_flag() {
     let source = running_vertex("source", true, 1);

@@ -39,7 +39,8 @@ use crate::checkpoint::plan::CheckpointPlanCalculator;
 use crate::checkpoint::store::CompletedCheckpointStore;
 use crate::checkpoint::value::{
     CheckpointCoordinatorConfiguration, CheckpointException, CheckpointFailureReason,
-    CheckpointProperties, DISABLED_CHECKPOINT_INTERVAL,
+    CheckpointProperties, DISABLED_CHECKPOINT_INTERVAL, RecoveryClaimMode,
+    SavepointRestoreSettings,
 };
 use crate::concurrent::{CompletableFuture, FutureError};
 use crate::coordination::OperatorCoordinatorCheckpointContext;
@@ -51,6 +52,7 @@ use koral_connector_api::SourceError;
 use koral_connector_api::util::clock::Clock;
 use parking_lot::ReentrantMutex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -370,6 +372,7 @@ impl CheckpointCoordinator {
             allow_non_restored_state,
             CoordinatorRestoreBehavior::RestoreOrReset,
             false,
+            false,
         )
         .is_some()
     }
@@ -385,6 +388,7 @@ impl CheckpointCoordinator {
             tasks,
             true,
             CoordinatorRestoreBehavior::Skip,
+            false,
             false,
         )
     }
@@ -405,8 +409,76 @@ impl CheckpointCoordinator {
             allow_non_restored_state,
             CoordinatorRestoreBehavior::RestoreIfCheckpointPresent,
             true,
+            false,
         )
         .is_some()
+    }
+
+    /// Flink `CheckpointCoordinator.restoreSavepoint`: restores from an
+    /// explicit checkpoint path. In Koral's no-HA design this is the only
+    /// restore entry point that can recover a brand new process, since the
+    /// other restore methods only read the in-memory completed-checkpoint
+    /// store. The `userClassLoader` parameter (legacy-format class
+    /// resolution) has no port, matching every other metadata function.
+    /// `registerSharedStatesAfterRestored` has no port either: the
+    /// in-memory store has no shared-state registry at all (see
+    /// docs/flink-port.md).
+    pub fn restore_savepoint(
+        &self,
+        restore_settings: &SavepointRestoreSettings,
+        tasks: &[Arc<dyn CheckpointJobVertex>],
+    ) -> io::Result<bool> {
+        let checkpoint_location = self
+            .inner
+            .storage_access
+            .resolve_checkpoint(restore_settings.restore_path())?;
+        let checkpoint_properties = match restore_settings.recovery_claim_mode() {
+            RecoveryClaimMode::Claim => self.inner.checkpoint_properties,
+            RecoveryClaimMode::NoClaim => CheckpointProperties::for_unclaimed_snapshot(),
+        };
+        let savepoint = crate::checkpoint::metadata::load_and_validate_checkpoint(
+            self.inner.job,
+            tasks,
+            Arc::from(checkpoint_location),
+            restore_settings.allow_non_restored_state(),
+            checkpoint_properties,
+        )?;
+        let checkpoint_id = savepoint.checkpoint_id();
+        // A decoded checkpoint id is untrusted input (see
+        // `checkpoint::metadata`'s own checked-arithmetic rule); computed
+        // before the store add, so a hostile `_metadata` claiming
+        // `i64::MAX` fails cleanly without changing the store or the
+        // counter at all. Flink's own `long` addition would silently
+        // wrap instead, but every other arithmetic combination on a
+        // decoded value in this port already rejects overflow rather
+        // than reproducing Flink's wraparound (see docs/flink-port.md).
+        let next_checkpoint_id = checkpoint_id.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint id overflows the next checkpoint id",
+            )
+        })?;
+        self.inner
+            .completed_checkpoint_store
+            .add_checkpoint_and_subsume_oldest_one(
+                Arc::new(savepoint),
+                &self.inner.checkpoints_cleaner,
+                self.inner.post_cleanup(),
+            )
+            .map_err(io::Error::other)?;
+        self.inner
+            .checkpoint_id_counter
+            .set_count(next_checkpoint_id)
+            .map_err(io::Error::other)?;
+        Ok(self
+            .restore_latest_checkpointed_state_internal(
+                tasks,
+                restore_settings.allow_non_restored_state(),
+                CoordinatorRestoreBehavior::RestoreIfCheckpointPresent,
+                true,
+                true,
+            )
+            .is_some())
     }
 
     /// Flink `restoreLatestCheckpointedStateInternal`, without statistics,
@@ -419,6 +491,7 @@ impl CheckpointCoordinator {
         allow_non_restored_state: bool,
         coordinator_behavior: CoordinatorRestoreBehavior,
         check_for_partially_finished_operators: bool,
+        error_if_no_checkpoint: bool,
     ) -> Option<i64> {
         let _guard = self.inner.lock.lock();
         assert!(
@@ -430,6 +503,7 @@ impl CheckpointCoordinator {
             .completed_checkpoint_store
             .get_latest_checkpoint();
         let Some(latest) = latest else {
+            assert!(!error_if_no_checkpoint, "No completed checkpoint available");
             if coordinator_behavior == CoordinatorRestoreBehavior::RestoreOrReset {
                 self.reset_operator_coordinators(None, &HashMap::new());
             }
