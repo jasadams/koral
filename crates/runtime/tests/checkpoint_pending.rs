@@ -705,6 +705,40 @@ impl CheckpointStorageLocation for FailingLocation {
     }
 }
 
+/// A location that records whether its metadata stream was ever opened.
+struct RecordingLocation {
+    stream_opened: Arc<AtomicBool>,
+}
+
+impl CheckpointStreamFactory for RecordingLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        _scope: CheckpointedStateScope,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        Err(std::io::Error::other("not used"))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        _pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Err(std::io::Error::other("not used"))
+    }
+}
+
+impl CheckpointStorageLocation for RecordingLocation {
+    fn create_metadata_output_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        self.stream_opened.store(true, Ordering::SeqCst);
+        Err(std::io::Error::other("should not be reached"))
+    }
+
+    fn dispose_on_failure(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A location that blocks while its metadata stream is opened.
 struct BlockingLocation {
     entered: mpsc::Sender<()>,
@@ -1452,9 +1486,14 @@ fn finalize_fails_the_promise_when_fulfilling_finished_task_status_fails() {
         TaskAcknowledgeResult::Success
     );
 
-    // No target location is set: if `fulfill_finished_task_status` were not
-    // called, or its error ignored, finalize would instead fail (or
-    // succeed) past this point with a different message.
+    // A real target location is set, so a stream-open after the fulfil call
+    // would be observable; if `fulfill_finished_task_status` were not
+    // called, or its error ignored, finalize would instead open the stream
+    // and fail (or succeed) past this point with a different message.
+    let stream_opened = Arc::new(AtomicBool::new(false));
+    pending.set_checkpoint_target_location(Arc::new(RecordingLocation {
+        stream_opened: Arc::clone(&stream_opened),
+    }));
     let outcome = pending.finalize_checkpoint(
         &CheckpointsCleaner::new(),
         Arc::new(|| {}),
@@ -1465,6 +1504,10 @@ fn finalize_fails_the_promise_when_fulfilling_finished_task_status_fails() {
     assert_eq!(
         error.to_string(),
         "There should be no states or only coordinator state reported for fully finished operators"
+    );
+    assert!(
+        !stream_opened.load(Ordering::SeqCst),
+        "the metadata stream must not be opened when the fulfil call fails first"
     );
     assert!(future.is_done());
     let completion_error = future

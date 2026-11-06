@@ -41,7 +41,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `stream_task` | `io.network.api.{CheckpointBarrier,CancelCheckpointMarker}`, `partition.consumer.CheckpointableInput`, `jobgraph.tasks.CheckpointableTask` and `streaming.runtime.io.checkpointing.{SingleCheckpointBarrierHandler,BarrierHandlerState,WaitingForFirstBarrier,CollectingBarriers,ChannelState}` | Aligned barrier values and handler: blocks consumption for the first barrier, triggers on the last aligned barrier, resumes late channels, and aborts on cancellation, subsumption or end of partition |
 | `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
-| `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks |
+| `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation,TaskStateAssignment}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks; a vertex whose operator states are all fully finished skips the parallelism checks and deploys every subtask as finished on restore |
 | `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,PartitionableListState}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and a deterministic in-memory snapshot envelope |
 | `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
 | `state::task_state_manager` | `taskmanager.TaskStateManager` | Task-side snapshot reporting, decline and completion/abort notification seam |
@@ -190,14 +190,19 @@ bytes; the in-memory port has no external state handles to discard.
 assign each task a `JobManagerTaskRestore` with its per-subtask operator-state
 snapshot. The assignment validates every vertex before assigning any state: each
 checkpointed operator must map to a vertex, each recorded maximum parallelism
-must be compatible with the vertex, and the parallelism must be unchanged.
-Inside a vertex with collected subtask state, an operator absent from the
-checkpoint receives an empty subtask state; a vertex with no collected subtask
-state receives no initial state. `allow_non_restored_state` skips unmatched
-checkpoint state. Rescale repartitioning, key-group/channel/broadcast state,
-statistics, in-flight data, master-hook restore/reset, finished-state checks,
-savepoints and the keyed-vertex max-parallelism agreement check are deferred
-with their features. Operator-coordinator contexts are restored or reset by the
+must be compatible with the vertex, and the parallelism must be unchanged. A
+vertex whose operators are all recorded as fully finished is exempt from those
+checks and is instead deployed as finished on restore
+(`TaskStateSnapshot::finished_on_restore`) on every subtask, regardless of its
+recorded parallelism; a vertex mixing a fully finished operator with one that
+is not panics with Flink's message. Inside a vertex with collected subtask
+state, an operator absent from the checkpoint receives an empty subtask state;
+a vertex with no collected subtask state receives no initial state.
+`allow_non_restored_state` skips unmatched checkpoint state. Rescale
+repartitioning, key-group/channel/broadcast state, statistics, in-flight data,
+master-hook restore/reset, finished-state checks, savepoints and the
+keyed-vertex max-parallelism agreement check are deferred with their features.
+Operator-coordinator contexts are restored or reset by the
 global variant, reset only when a checkpoint exists by the initial variant, and
 skipped by the subtasks variant. Triggering snapshots every coordinator before
 the task barriers: each holder marks its gateways, the returned state is
@@ -449,11 +454,13 @@ not `koral-runtime` dependencies.
   is the already-resolved flag the plan calculator takes; a composition root
   still has to build that calculator with the flag and inject it, since the
   coordinator and `CheckpointPlanCalculator` are already calculator-agnostic.
-  Not yet wired in: restore does not deploy a fully finished operator as
-  finished on restore, the task side (`SubtaskCheckpointCoordinatorImpl`,
-  `AsyncCheckpointRunnable`) does not produce a deployed-as-finished or
-  task-finished snapshot to acknowledge with, and the aligned barrier handler
-  does not treat end of partition as aligned.
+  `checkpoint::restore::assign_states` deploys a fully finished vertex as
+  finished on restore (`TaskStateSnapshot::finished_on_restore`) and skips its
+  parallelism checks. Not yet wired in: the task side
+  (`SubtaskCheckpointCoordinatorImpl`, `AsyncCheckpointRunnable`) does not
+  produce a deployed-as-finished or task-finished snapshot to acknowledge
+  with, and the aligned barrier handler does not treat end of partition as
+  aligned.
   Union list state's partial-finishing checks are deferred with union list
   state itself. A vertex with no current attempt is represented by omitting
   that task; Flink's null-attempt check is deferred. `OperatorState`'s

@@ -1293,12 +1293,10 @@ fn a_trigger_fails_when_a_finished_trigger_vertex_disables_the_after_finish_flag
     let future = coordinator.trigger_checkpoint(false);
     executor.run_all();
     let error = future.get().expect_err("the plan must fail");
-    assert!(
-        error.to_string().contains(
-            "Some tasks of the job have already finished and checkpointing with finished \
-             tasks is not enabled."
-        ),
-        "unexpected message: {error}"
+    assert_eq!(
+        error.to_string(),
+        "Some tasks of the job have already finished and checkpointing with finished tasks \
+         is not enabled. Failure reason: Not all required tasks are currently running."
     );
     // The id counter must not have been touched: the plan failed before any
     // checkpoint was allocated.
@@ -1371,7 +1369,12 @@ fn a_trigger_with_a_finished_vertex_never_touches_failing_storage_or_the_id_coun
 
     let future = coordinator.trigger_checkpoint(false);
     executor.run_all();
-    assert!(future.get().is_err(), "the plan must fail");
+    let error = future.get().expect_err("the plan must fail");
+    assert_eq!(
+        error.to_string(),
+        "Some tasks of the job have already finished and checkpointing with finished tasks \
+         is not enabled. Failure reason: Not all required tasks are currently running."
+    );
     assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
     assert!(
         sink.order.lock().unwrap().is_empty(),
@@ -4259,6 +4262,256 @@ fn restoring_assigns_same_parallelism_state_to_every_subtask() {
         );
     }
     assert_eq!(store.get_latest_checkpoint_id(), 7);
+}
+
+/// Koral same-parallelism replacement for
+/// `StateAssignmentOperationTest.testStateWithFullyFinishedOperators`, which
+/// needs rescaling (its fully finished vertex restores at parallelism 3 onto
+/// a parallelism-2 vertex); rescaling is deferred. The pinned test's
+/// `recoverOutputOnDownstreamTask = true` parameterisation is not ported
+/// either; it is deferred with channel state.
+#[test]
+fn restoring_deploys_a_fully_finished_vertex_as_finished_on_restore() {
+    let finished_operator = OperatorId::new(1);
+    let running_operator = OperatorId::new(2);
+    let states = HashMap::from([
+        (
+            finished_operator,
+            OperatorState::new_fully_finished(finished_operator, 2, 128),
+        ),
+        (
+            running_operator,
+            restore_operator_state(running_operator, 2, 128, &[&[3], &[4]]),
+        ),
+    ]);
+    let store = restore_store(restore_checkpoint(7, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (finished_vertex, finished_restored) = restore_vertex(vec![finished_operator], 2);
+    let (running_vertex, running_restored) = restore_vertex(vec![running_operator], 2);
+
+    assert!(coordinator.restore_latest_checkpointed_state_to_all(
+        &[
+            Arc::clone(&finished_vertex) as Arc<dyn CheckpointJobVertex>,
+            Arc::clone(&running_vertex) as Arc<dyn CheckpointJobVertex>,
+        ],
+        false
+    ));
+
+    for slot in &finished_restored {
+        let restore = slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the finished vertex's task received its initial state");
+        assert_eq!(restore.checkpoint_id(), 7);
+        assert!(restore.task_state_snapshot().is_task_deployed_as_finished());
+        assert!(restore.task_state_snapshot().is_task_finished());
+        // A deployed-as-finished snapshot carries no operator state.
+        assert!(
+            restore
+                .task_state_snapshot()
+                .subtask_state_by_operator_id(finished_operator)
+                .is_none()
+        );
+    }
+
+    for (index, slot) in running_restored.iter().enumerate() {
+        let restore = slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the running vertex's task received its initial state");
+        assert!(!restore.task_state_snapshot().is_task_deployed_as_finished());
+        assert_eq!(
+            restore
+                .task_state_snapshot()
+                .subtask_state_by_operator_id(running_operator)
+                .expect("the running operator's state")
+                .list_state(),
+            &[index as u8 + 3]
+        );
+    }
+}
+
+/// Flink's `testStateWithFullyFinishedOperators`'s vertex 0: the recorded
+/// parallelism (3) and max parallelism (64) both differ from the vertex's
+/// current configuration (2 tasks, max parallelism 128). A fully finished
+/// vertex must still deploy as finished on restore without hitting the
+/// parallelism checks, which would otherwise reject both mismatches.
+#[test]
+fn restoring_deploys_a_fully_finished_vertex_with_a_different_recorded_parallelism() {
+    let finished_operator = OperatorId::new(10);
+    let states = HashMap::from([(
+        finished_operator,
+        OperatorState::new_fully_finished(finished_operator, 3, 64),
+    )]);
+    let store = restore_store(restore_checkpoint(9, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (finished_vertex, finished_restored) = restore_vertex(vec![finished_operator], 2);
+
+    assert!(coordinator.restore_latest_checkpointed_state_to_all(
+        &[Arc::clone(&finished_vertex) as Arc<dyn CheckpointJobVertex>],
+        false
+    ));
+
+    for slot in &finished_restored {
+        let restore =
+            slot.lock().unwrap().clone().expect(
+                "the finished vertex's task received its initial state despite the mismatch",
+            );
+        assert_eq!(restore.checkpoint_id(), 9);
+        assert!(restore.task_state_snapshot().is_task_deployed_as_finished());
+    }
+}
+
+/// Flink's `TaskStateAssignment` constructor `checkState`: a vertex may not
+/// mix a fully finished operator with a not-fully-finished one.
+#[test]
+fn restoring_refuses_a_vertex_with_mixed_finished_and_running_operators() {
+    let finished_operator = OperatorId::new(3);
+    let running_operator = OperatorId::new(4);
+    let states = HashMap::from([
+        (
+            finished_operator,
+            OperatorState::new_fully_finished(finished_operator, 1, 128),
+        ),
+        (
+            running_operator,
+            restore_operator_state(running_operator, 1, 128, &[&[9]]),
+        ),
+    ]);
+    let store = restore_store(restore_checkpoint(5, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (mixed_vertex, _restored) = restore_vertex(vec![finished_operator, running_operator], 1);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(&[mixed_vertex], false)
+    }));
+    assert_eq!(
+        panic_text(outcome.expect_err("a mixed vertex is refused")),
+        "JobVertex could not have mixed finished and unfinished operators"
+    );
+}
+
+/// Flink validates every vertex (`buildStateAssignments`, which runs the
+/// mixed `checkState` for each) before assigning any state
+/// (`repartitionState`/`applyStateAssignments`). A later vertex's mixed
+/// operators must therefore abort the whole restore before an earlier,
+/// valid vertex receives any state.
+#[test]
+fn restoring_a_later_mixed_vertex_leaves_an_earlier_vertex_unassigned() {
+    let valid_operator = OperatorId::new(20);
+    let mixed_finished_operator = OperatorId::new(21);
+    let mixed_running_operator = OperatorId::new(22);
+    let states = HashMap::from([
+        (
+            valid_operator,
+            restore_operator_state(valid_operator, 1, 128, &[&[7]]),
+        ),
+        (
+            mixed_finished_operator,
+            OperatorState::new_fully_finished(mixed_finished_operator, 1, 128),
+        ),
+        (
+            mixed_running_operator,
+            restore_operator_state(mixed_running_operator, 1, 128, &[&[8]]),
+        ),
+    ]);
+    let store = restore_store(restore_checkpoint(11, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (valid_vertex, valid_restored) = restore_vertex(vec![valid_operator], 1);
+    let (mixed_vertex, _mixed_restored) =
+        restore_vertex(vec![mixed_finished_operator, mixed_running_operator], 1);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(
+            &[
+                Arc::clone(&valid_vertex) as Arc<dyn CheckpointJobVertex>,
+                mixed_vertex as Arc<dyn CheckpointJobVertex>,
+            ],
+            false,
+        )
+    }));
+    assert_eq!(
+        panic_text(outcome.expect_err("the later mixed vertex is refused")),
+        "JobVertex could not have mixed finished and unfinished operators"
+    );
+    assert!(
+        valid_restored[0].lock().unwrap().is_none(),
+        "the earlier, valid vertex must not have been assigned before the later vertex's failure"
+    );
+}
+
+/// Flink's `buildStateAssignments` (which runs the mixed `checkState` for
+/// every vertex) fully completes before `repartitionState` runs any
+/// parallelism check. A vertex with a parallelism mismatch earlier in the
+/// list must not pre-empt a later vertex's mixed-operator error.
+#[test]
+fn restoring_raises_a_mixed_vertex_error_before_a_later_phases_parallelism_error() {
+    let parallelism_mismatch_operator = OperatorId::new(30);
+    let mixed_finished_operator = OperatorId::new(31);
+    let mixed_running_operator = OperatorId::new(32);
+    let states = HashMap::from([
+        (
+            parallelism_mismatch_operator,
+            restore_operator_state(parallelism_mismatch_operator, 2, 128, &[&[1], &[2]]),
+        ),
+        (
+            mixed_finished_operator,
+            OperatorState::new_fully_finished(mixed_finished_operator, 1, 128),
+        ),
+        (
+            mixed_running_operator,
+            restore_operator_state(mixed_running_operator, 1, 128, &[&[9]]),
+        ),
+    ]);
+    let store = restore_store(restore_checkpoint(12, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    // Recorded parallelism 2 against a 1-task vertex: a parallelism error if
+    // the parallelism check ever runs on it.
+    let (parallelism_mismatch_vertex, _restored) =
+        restore_vertex(vec![parallelism_mismatch_operator], 1);
+    let (mixed_vertex, _mixed_restored) =
+        restore_vertex(vec![mixed_finished_operator, mixed_running_operator], 1);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(
+            &[
+                parallelism_mismatch_vertex as Arc<dyn CheckpointJobVertex>,
+                mixed_vertex as Arc<dyn CheckpointJobVertex>,
+            ],
+            false,
+        )
+    }));
+    assert_eq!(
+        panic_text(outcome.expect_err("the mixed vertex error is raised")),
+        "JobVertex could not have mixed finished and unfinished operators"
+    );
+}
+
+/// The same precondition when the second operator is missing from the
+/// checkpoint entirely rather than present and running: Flink's
+/// `buildStateAssignments` stands in a fresh, non-finished `OperatorState`
+/// for it, so it still counts as "unfinished" for the mixed check.
+#[test]
+fn restoring_refuses_a_vertex_with_a_finished_operator_and_a_missing_one() {
+    let finished_operator = OperatorId::new(5);
+    let missing_operator = OperatorId::new(6);
+    let states = HashMap::from([(
+        finished_operator,
+        OperatorState::new_fully_finished(finished_operator, 1, 128),
+    )]);
+    let store = restore_store(restore_checkpoint(6, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (mixed_vertex, _restored) = restore_vertex(vec![finished_operator, missing_operator], 1);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(&[mixed_vertex], false)
+    }));
+    assert_eq!(
+        panic_text(outcome.expect_err("a finished operator next to a missing one is refused")),
+        "JobVertex could not have mixed finished and unfinished operators"
+    );
 }
 
 #[test]

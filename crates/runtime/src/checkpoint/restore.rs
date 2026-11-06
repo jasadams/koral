@@ -23,6 +23,12 @@
 //! broadcast, union and rescaling repartitioning are deferred. The mapping
 //! checks and their messages match Flink where the reduced model can express
 //! them.
+//!
+//! A vertex whose operator states are all `fully_finished` (FLIP-147) skips
+//! the parallelism checks entirely, matching Flink's `hasNonFinishedState`
+//! gate (a `FullyFinishedOperatorState` has no collected subtask states, so
+//! it never reaches `assignAttemptState`), and every subtask of that vertex
+//! is deployed as finished (`TaskStateSnapshot::finished_on_restore`).
 
 use crate::checkpoint::operator_state::{OperatorState, TaskStateSnapshot};
 use crate::checkpoint::plan::CheckpointJobVertex;
@@ -77,12 +83,25 @@ pub(crate) fn assign_states(
         }
     }
 
-    // Phase 1: validate every vertex that Flink would repartition. Flink only
-    // validates vertices with collected state (hasNonFinishedState); a vertex
-    // absent from the checkpoint is not validated.
+    // Phase 1a: the mixed finished/unfinished check runs for every vertex,
+    // regardless of subtask count, before any parallelism check. This
+    // matches Flink's `buildStateAssignments` fully constructing every
+    // `TaskStateAssignment` (and so raising every vertex's `checkState`)
+    // before `repartitionState` ever runs a parallelism check.
+    for vertex in tasks {
+        vertex_is_fully_finished(vertex, operator_states);
+    }
+
+    // Phase 1b: validate every vertex that Flink would repartition. Flink
+    // only validates vertices with collected state (hasNonFinishedState); a
+    // vertex absent from the checkpoint, or fully finished, is not
+    // validated.
     for vertex in tasks {
         let task_attempts = vertex.task_vertices();
         if task_attempts.is_empty() {
+            continue;
+        }
+        if vertex_is_fully_finished(vertex, operator_states) {
             continue;
         }
         let has_collected_state = vertex.operator_ids().iter().any(|operator_id| {
@@ -103,14 +122,26 @@ pub(crate) fn assign_states(
         }
     }
 
-    // Phase 2: assign only vertices with collected subtask state. This is
-    // Flink's TaskStateAssignment.hasNonFinishedState gate; a vertex wholly
-    // absent from the checkpoint receives no initial state at all.
+    // Phase 2: assign only vertices with collected subtask state, or that are
+    // fully finished. This is Flink's TaskStateAssignment.hasNonFinishedState/
+    // isFullyFinished gate; a vertex wholly absent from the checkpoint
+    // receives no initial state at all.
     for vertex in tasks {
         let task_attempts = vertex.task_vertices();
         if task_attempts.is_empty() {
             continue;
         }
+
+        if vertex_is_fully_finished(vertex, operator_states) {
+            for task in &task_attempts {
+                task.set_initial_state(JobManagerTaskRestore::new(
+                    checkpoint_id,
+                    TaskStateSnapshot::finished_on_restore(),
+                ));
+            }
+            continue;
+        }
+
         let has_collected_state = vertex.operator_ids().iter().any(|operator_id| {
             operator_states
                 .get(operator_id)
@@ -133,6 +164,33 @@ pub(crate) fn assign_states(
             task.set_initial_state(JobManagerTaskRestore::new(checkpoint_id, snapshot));
         }
     }
+}
+
+/// Flink `TaskStateAssignment.isFullyFinished`, with the constructor's
+/// "mixed finished and unfinished operators" `checkState` folded in. A
+/// missing operator stands in for Flink's freshly constructed, non-finished
+/// `OperatorState` for an operator absent from the checkpoint, so it counts
+/// as not finished rather than being skipped.
+fn vertex_is_fully_finished(
+    vertex: &Arc<dyn CheckpointJobVertex>,
+    operator_states: &HashMap<OperatorId, OperatorState>,
+) -> bool {
+    let mut any_finished = false;
+    let mut all_finished = true;
+    for operator_id in vertex.operator_ids() {
+        let is_finished = operator_states
+            .get(&operator_id)
+            .is_some_and(OperatorState::is_fully_finished);
+        any_finished |= is_finished;
+        all_finished &= is_finished;
+    }
+    if any_finished {
+        assert!(
+            all_finished,
+            "JobVertex could not have mixed finished and unfinished operators"
+        );
+    }
+    any_finished
 }
 
 fn check_parallelism_preconditions(
