@@ -52,10 +52,16 @@
 
 use crate::concurrent::CompletableFuture;
 use crate::coordination::JobId;
+use crate::core::fs::LocalFileSystem;
+use crate::core::metadata_output_stream::FsCheckpointMetadataOutputStream;
+use crate::state::filesystem::{METADATA_FILE_NAME, resolve_checkpoint_pointer};
+use crate::state::filesystem_checkpoint_storage::{
+    checkpoint_directory_for_job, create_checkpoint_directory,
+};
 use std::any::Any;
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Flink `PhysicalStateHandleID`: a unique identifier that allows physical
@@ -540,9 +546,28 @@ pub trait CheckpointStorageAccess: Send + Sync {
 }
 
 /// Flink `JobManagerCheckpointStorage`: in-memory checkpoint storage.
-#[derive(Clone, Debug)]
+/// `with_checkpoint_path`/`with_checkpoint_path_and_max_state_size`
+/// additionally persist `_metadata` durably to the given directory
+/// (Flink's `JobManagerCheckpointStorage(String)`/`(Path, int)`
+/// constructors); state itself always stays inline in memory. Flink
+/// resolves the file system for that path from a static, scheme-keyed
+/// registry; this port has only one local file system and injects it
+/// explicitly instead, the same choice already made for
+/// `FileSystemCheckpointStorage::new`.
+#[derive(Clone)]
 pub struct JobManagerCheckpointStorage {
     max_state_size: usize,
+    durable_checkpoint: Option<(Arc<dyn LocalFileSystem>, PathBuf)>,
+}
+
+impl fmt::Debug for JobManagerCheckpointStorage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "JobManagerCheckpointStorage (checkpoints to JobManager) ( maxStateSize: {})",
+            self.max_state_size
+        )
+    }
 }
 
 impl JobManagerCheckpointStorage {
@@ -550,16 +575,52 @@ impl JobManagerCheckpointStorage {
     pub fn new() -> Self {
         Self {
             max_state_size: DEFAULT_MAX_STATE_SIZE,
+            durable_checkpoint: None,
         }
     }
 
     pub fn with_max_state_size(max_state_size: usize) -> Self {
         assert!(max_state_size > 0, "maxStateSize must be greater than 0");
-        Self { max_state_size }
+        Self {
+            max_state_size,
+            durable_checkpoint: None,
+        }
+    }
+
+    /// Flink's `JobManagerCheckpointStorage(String checkpointPath)`.
+    pub fn with_checkpoint_path(
+        file_system: Arc<dyn LocalFileSystem>,
+        checkpoint_path: PathBuf,
+    ) -> Self {
+        Self::with_checkpoint_path_and_max_state_size(
+            file_system,
+            checkpoint_path,
+            DEFAULT_MAX_STATE_SIZE,
+        )
+    }
+
+    /// Flink's `JobManagerCheckpointStorage(Path checkpointPath, int maxStateSize)`.
+    pub fn with_checkpoint_path_and_max_state_size(
+        file_system: Arc<dyn LocalFileSystem>,
+        checkpoint_path: PathBuf,
+        max_state_size: usize,
+    ) -> Self {
+        assert!(max_state_size > 0, "maxStateSize must be greater than 0");
+        Self {
+            max_state_size,
+            durable_checkpoint: Some((file_system, checkpoint_path)),
+        }
     }
 
     pub fn max_state_size(&self) -> usize {
         self.max_state_size
+    }
+
+    /// Flink's `getCheckpointPath`.
+    pub fn checkpoint_path(&self) -> Option<&Path> {
+        self.durable_checkpoint
+            .as_ref()
+            .map(|(_, path)| path.as_path())
     }
 }
 
@@ -574,10 +635,31 @@ impl CheckpointStorage for JobManagerCheckpointStorage {
         &self,
         external_pointer: &str,
     ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
-        Ok(Box::new(MemoryCompletedCheckpointStorageLocation::new(
-            external_pointer.to_owned(),
-            Vec::new(),
-        )))
+        // Flink's own `JobManagerCheckpointStorage::resolveCheckpoint`
+        // always resolves through the real file-based pointer resolver,
+        // regardless of whether durable metadata is configured (a
+        // non-durable checkpoint's pointer, Flink's
+        // `<checkpoint-not-externally-addressable>` constant, is simply
+        // never resolvable either way; Flink's own pinned
+        // `testNonPersistentCheckpointLocation` asserts that resolving
+        // it throws `FileNotFoundException`). This port's own
+        // pre-existing non-durable pointer convention
+        // (`memory://<job>/chk-<id>`) predates this constructor; the
+        // no-path case is left unchanged here because switching it to
+        // the real resolver is an observable semantics change that
+        // needs owner approval, not something this step decides on its
+        // own. Only a durably configured storage gains the real
+        // resolver here.
+        match &self.durable_checkpoint {
+            Some((file_system, _)) => Ok(Box::new(resolve_checkpoint_pointer(
+                Arc::clone(file_system),
+                external_pointer,
+            )?)),
+            None => Ok(Box::new(MemoryCompletedCheckpointStorageLocation::new(
+                external_pointer.to_owned(),
+                Vec::new(),
+            ))),
+        }
     }
 
     fn create_checkpoint_storage(
@@ -587,6 +669,18 @@ impl CheckpointStorage for JobManagerCheckpointStorage {
         Ok(Arc::new(MemoryBackendCheckpointStorageAccess {
             job_id,
             max_state_size: self.max_state_size,
+            // `CREATE_CHECKPOINT_SUB_DIR` stays fixed at Flink's own
+            // default, `true` (a Koral decision, see docs/flink-port.md),
+            // so the job-id subdirectory is always appended here, the
+            // same as `FsCheckpointStorageAccess::new`.
+            durable_checkpoint: self.durable_checkpoint.as_ref().map(
+                |(file_system, checkpoint_path)| {
+                    (
+                        Arc::clone(file_system),
+                        checkpoint_directory_for_job(checkpoint_path, job_id),
+                    )
+                },
+            ),
         }))
     }
 }
@@ -594,11 +688,12 @@ impl CheckpointStorage for JobManagerCheckpointStorage {
 struct MemoryBackendCheckpointStorageAccess {
     job_id: JobId,
     max_state_size: usize,
+    durable_checkpoint: Option<(Arc<dyn LocalFileSystem>, PathBuf)>,
 }
 
 impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
     fn supports_highly_available_storage(&self) -> bool {
-        false
+        self.durable_checkpoint.is_some()
     }
 
     fn has_default_savepoint_location(&self) -> bool {
@@ -606,6 +701,11 @@ impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
     }
 
     fn initialize_base_locations_for_checkpoint(&self) -> io::Result<()> {
+        // Flink's own comment on `MemoryBackendCheckpointStorageAccess`:
+        // since the per-checkpoint directory under `checkpointsDirectory`
+        // is created by `initialize_location_for_checkpoint`, there is
+        // nothing to `mkdirs` here, even when durable metadata is
+        // configured.
         Ok(())
     }
 
@@ -614,11 +714,25 @@ impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
         checkpoint_id: i64,
     ) -> io::Result<Box<dyn CheckpointStorageLocation>> {
         assert!(checkpoint_id >= 0, "checkpointId must not be negative");
-        Ok(Box::new(MemoryCheckpointStorageLocation {
-            job_id: self.job_id,
-            checkpoint_id,
-            max_state_size: self.max_state_size,
-        }))
+        match &self.durable_checkpoint {
+            Some((file_system, checkpoints_directory)) => {
+                let checkpoint_directory =
+                    create_checkpoint_directory(checkpoints_directory, checkpoint_id);
+                file_system.mkdirs(&checkpoint_directory)?;
+                let metadata_file_path = checkpoint_directory.join(METADATA_FILE_NAME);
+                Ok(Box::new(PersistentMetadataCheckpointStorageLocation {
+                    file_system: Arc::clone(file_system),
+                    checkpoint_directory,
+                    metadata_file_path,
+                    max_state_size: self.max_state_size,
+                }))
+            }
+            None => Ok(Box::new(MemoryCheckpointStorageLocation {
+                job_id: self.job_id,
+                checkpoint_id,
+                max_state_size: self.max_state_size,
+            })),
+        }
     }
 
     fn create_task_owned_state_stream(&self) -> io::Result<Box<dyn CheckpointStateOutputStream>> {
@@ -633,10 +747,18 @@ impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
         &self,
         pointer: &str,
     ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
-        Ok(Box::new(MemoryCompletedCheckpointStorageLocation::new(
-            pointer.to_owned(),
-            Vec::new(),
-        )))
+        // Same real-resolver-only-when-durable split as
+        // `JobManagerCheckpointStorage::resolve_checkpoint` above.
+        match &self.durable_checkpoint {
+            Some((file_system, _)) => Ok(Box::new(resolve_checkpoint_pointer(
+                Arc::clone(file_system),
+                pointer,
+            )?)),
+            None => Ok(Box::new(MemoryCompletedCheckpointStorageLocation::new(
+                pointer.to_owned(),
+                Vec::new(),
+            ))),
+        }
     }
 }
 
@@ -679,6 +801,62 @@ impl CheckpointStorageLocation for MemoryCheckpointStorageLocation {
 
     fn dispose_on_failure(&self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// Flink `PersistentMetadataCheckpointStorageLocation`: the
+/// `JobManagerCheckpointStorage`-with-a-path variant. State still stays
+/// inline (`MemoryCheckpointOutputStream`, as `MemoryCheckpointStorageLocation`
+/// above), but `_metadata` is written durably through the same
+/// `FsCheckpointMetadataOutputStream` the file-system storage uses, and
+/// disposal is a real recursive directory delete rather than a no-op.
+struct PersistentMetadataCheckpointStorageLocation {
+    file_system: Arc<dyn LocalFileSystem>,
+    checkpoint_directory: PathBuf,
+    metadata_file_path: PathBuf,
+    max_state_size: usize,
+}
+
+impl CheckpointStreamFactory for PersistentMetadataCheckpointStorageLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        _scope: CheckpointedStateScope,
+    ) -> io::Result<Box<dyn CheckpointStateOutputStream>> {
+        Ok(Box::new(MemoryCheckpointOutputStream {
+            data: Vec::new(),
+            written: false,
+            max_state_size: self.max_state_size,
+        }))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        pointer: &str,
+    ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Ok(Box::new(resolve_checkpoint_pointer(
+            Arc::clone(&self.file_system),
+            pointer,
+        )?))
+    }
+}
+
+impl CheckpointStorageLocation for PersistentMetadataCheckpointStorageLocation {
+    fn create_metadata_output_stream(&self) -> io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        Ok(Box::new(FsCheckpointMetadataOutputStream::new(
+            Arc::clone(&self.file_system),
+            self.metadata_file_path.clone(),
+            self.checkpoint_directory.clone(),
+        )?))
+    }
+
+    /// Flink's `PersistentMetadataCheckpointStorageLocation.disposeOnFailure`:
+    /// on a failure, no chunk in the checkpoint directory needs to be
+    /// kept, so the whole directory is dropped at once, recursively --
+    /// the same choice `FsCheckpointStorageLocation::dispose_on_failure`
+    /// already makes for the durable file-system storage.
+    fn dispose_on_failure(&self) -> io::Result<()> {
+        self.file_system
+            .delete_directory(&self.checkpoint_directory, true)
     }
 }
 

@@ -634,13 +634,27 @@ Rust-forced boundaries:
 - `state::storage` combines Flink's coordinator and worker storage views into
   one `CheckpointStorageAccess` trait, asks for streams by checkpoint id instead
   of a serialized location reference, and omits file merging, savepoint
-  locations, task-owned toolsets and stream sync/flush. The in-memory metadata
-  stream produces a `memory://<job>/chk-<id>` pointer and accumulates
-  whatever bytes `finalize_checkpoint` writes into it, same as the
-  file-system stream; `resolve_checkpoint` echoes the pointer with an
-  empty metadata handle, since there is no durable store behind it to
-  resolve a pointer against. Durable pointers and directory scanning belong to the deferred
-  durable-storage work. `StreamStateHandle` carries the full handle
+  locations, task-owned toolsets and stream sync/flush. `JobManagerCheckpointStorage`'s
+  no-path construction (`new`/`with_max_state_size`) keeps the purely
+  in-memory behaviour: its metadata stream produces a `memory://<job>/chk-<id>`
+  pointer and accumulates whatever bytes `finalize_checkpoint` writes into
+  it, same as the file-system stream, and `resolve_checkpoint` echoes the
+  pointer with an empty metadata handle, since there is no durable store
+  behind it to resolve a pointer against. Flink's own `resolveCheckpoint`
+  always goes through the real resolver even for this non-durable case,
+  where it is simply never resolvable (its pinned `testNonPersistentCheckpointLocation`
+  asserts `FileNotFoundException`); Koral's echo is a pre-existing
+  deviation left unchanged here, since switching it to the real resolver
+  is an observable semantics change that needs owner approval.
+  `with_checkpoint_path`/`with_checkpoint_path_and_max_state_size` (Flink's
+  `JobManagerCheckpointStorage(String)`/`(Path, int)`) instead persist
+  `_metadata` durably through the same `FsCheckpointMetadataOutputStream`
+  the file-system storage uses (state itself still stays inline), and both
+  `resolve_checkpoint` and the per-job access object's own `resolve_checkpoint`
+  go through the real `resolve_checkpoint_pointer`, matching Flink's own
+  `MemoryBackendCheckpointStorageAccess`/`AbstractFsCheckpointStorageAccess`,
+  which always resolve through the real file-based pointer regardless of
+  whether metadata is durable. `StreamStateHandle` carries the full handle
   identity: `open_input_stream`, `as_bytes_if_in_memory` and
   `stream_state_handle_id` (`PhysicalStateHandleID`). `ByteStreamStateHandle`
   names itself with a random UUID on every close, as Flink's

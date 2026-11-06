@@ -119,13 +119,16 @@ pub const CHECKPOINT_TASK_OWNED_STATE_DIR: &str = "taskowned";
 pub const DEFAULT_FILE_STATE_THRESHOLD: usize = 20 * 1024;
 pub const DEFAULT_WRITE_BUFFER_SIZE: usize = 4 * 1024;
 
-/// Flink's `getCheckpointDirectoryForJob`.
-fn checkpoint_directory_for_job(base_checkpoint_path: &Path, job_id: JobId) -> PathBuf {
+/// Flink's `getCheckpointDirectoryForJob`: shared with `state::storage`'s
+/// `MemoryBackendCheckpointStorageAccess`, matching the same static method
+/// on their common Flink base class, `AbstractFsCheckpointStorageAccess`.
+pub(crate) fn checkpoint_directory_for_job(base_checkpoint_path: &Path, job_id: JobId) -> PathBuf {
     base_checkpoint_path.join(job_id.to_string())
 }
 
-/// Flink's `createCheckpointDirectory`.
-fn create_checkpoint_directory(base_directory: &Path, checkpoint_id: i64) -> PathBuf {
+/// Flink's `createCheckpointDirectory`: shared the same way as
+/// `checkpoint_directory_for_job` above.
+pub(crate) fn create_checkpoint_directory(base_directory: &Path, checkpoint_id: i64) -> PathBuf {
     base_directory.join(format!("{CHECKPOINT_DIR_PREFIX}{checkpoint_id}"))
 }
 
