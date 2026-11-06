@@ -45,6 +45,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation,TaskStateAssignment}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks; a vertex whose operator states are all fully finished skips the parallelism checks and deploys every subtask as finished on restore |
+| `checkpoint::metadata` | `checkpoint.{Checkpoints,metadata.{CheckpointMetadata,MetadataV2V3SerializerBase,MetadataV3Serializer}}` | The Koral version-1 `_metadata` header and body: checkpoint id, operator states (operator id, parallelism, coordinator state, subtask states with their managed operator state handle), (a Koral addition) checkpoint properties, and `resolve_checkpoint_exclusive_dir` pointer resolution |
 | `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,DefaultOperatorStateBackendSnapshotStrategy,PartitionableListState,OperatorStateRestoreOperation}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and snapshot/restore through a real `CheckpointStreamFactory` and the operator backend serialization proxy |
 | `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
 | `state::task_state_manager` | `taskmanager.TaskStateManager` | Task-side snapshot reporting, decline and completion/abort notification seam |
@@ -318,6 +319,30 @@ upstream. Keyed state, broadcast/union state, raw state streams, state migration
 and asynchronous snapshots are not ported. The backend, list state and context
 are `!Send` (`Rc`/`RefCell`, matching the caller-task model); the
 `CheckpointFunctionError` box is `Send + Sync`.
+
+`checkpoint::metadata` ports `Checkpoints.storeCheckpointMetadata`/
+`loadCheckpointMetadata` and the header/body layout `MetadataV2V3SerializerBase`
+and `MetadataV3Serializer` write: checkpoint id, master state count (always
+zero; a nonzero count is rejected), operator states (operator id as its
+lower/upper 64-bit halves, parallelism, coordinator state, and either a `-1`
+fully-finished marker or every subtask state, each as a signed index -
+negative means finished, matching Flink's own encoding - followed by its
+managed operator state handle; raw operator/keyed state and channel state
+are always written empty and rejected if not), then (a Koral addition,
+since the pinned `MetadataV3Serializer` never serializes them at all) an
+explicit, presence-flagged encoding of `CheckpointProperties`.
+`serialize_stream_state_handle`/`deserialize_stream_state_handle` cover the
+handle kinds this port has: `ByteStreamStateHandle`, `FileStateHandle` and
+`RelativeFileStateHandle` (kept relative only when its file actually lives
+in the given exclusive directory, otherwise written as an absolute
+`FileStateHandle`, exactly as Flink's `canKeepRelativeEncoding` decides).
+`resolve_checkpoint_exclusive_dir` strips the `"file:"` scheme this port's
+own pointers always use; any other scheme, or a bare path, is rejected.
+Every count, length and offset read from the file is bounded before use: a
+byte blob is read through `Read::take`, bounded by bytes actually
+available rather than preallocated from its declared length, and every
+arithmetic combination (the signed subtask index, the parallelism check) is
+checked, since this decodes a file that may be corrupt or hostile.
 
 ## Subtask checkpointing
 

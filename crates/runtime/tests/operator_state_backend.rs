@@ -819,6 +819,7 @@ fn restore_seeks_to_the_recorded_offset_across_a_gap() {
 
 struct FailingAfterNWritesStream {
     writes_remaining: usize,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CheckpointStateOutputStream for FailingAfterNWritesStream {
@@ -839,8 +840,16 @@ impl CheckpointStateOutputStream for FailingAfterNWritesStream {
     }
 }
 
+impl Drop for FailingAfterNWritesStream {
+    fn drop(&mut self) {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 struct FailingStreamFactory {
     writes_remaining: usize,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CheckpointStreamFactory for FailingStreamFactory {
@@ -850,6 +859,7 @@ impl CheckpointStreamFactory for FailingStreamFactory {
     ) -> io::Result<Box<dyn CheckpointStateOutputStream>> {
         Ok(Box::new(FailingAfterNWritesStream {
             writes_remaining: self.writes_remaining,
+            dropped: Arc::clone(&self.dropped),
         }))
     }
 
@@ -863,18 +873,25 @@ impl CheckpointStreamFactory for FailingStreamFactory {
 
 /// A write failure partway through `snapshot` (here, on the header write
 /// itself) surfaces as `Err` and leaves the backend's own registered state
-/// untouched; the partially written stream is dropped without ever being
-/// asked for a handle, so its own `Drop` (already pinned for the file
-/// stream in `filesystem.rs`) is solely responsible for any cleanup.
+/// untouched; the partially written stream is dropped (proven by the fake
+/// stream's own `Drop`, not inferred) without ever being asked for a
+/// handle, so its own `Drop` (already pinned for the file stream in
+/// `filesystem.rs`) is solely responsible for any further cleanup.
 #[test]
 fn a_write_failure_during_snapshot_leaves_the_backend_usable() {
     let backend = DefaultOperatorStateBackend::new();
     u64_state(&backend, "alpha").add(&1).unwrap();
 
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failing_factory = FailingStreamFactory {
         writes_remaining: 0,
+        dropped: Arc::clone(&dropped),
     };
     assert!(backend.snapshot(&failing_factory).is_err());
+    assert!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "the partially written stream must be dropped, not leaked"
+    );
 
     assert_eq!(backend.registered_state_names(), vec!["alpha".to_owned()]);
     let snapshot = backend

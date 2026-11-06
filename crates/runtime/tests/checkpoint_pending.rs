@@ -27,13 +27,14 @@ use koral_runtime::checkpoint::{
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
+use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::Executor;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStateOutputStream,
     CheckpointStorage, CheckpointStorageLocation, CheckpointStreamFactory, CheckpointedStateScope,
-    CompletedCheckpointStorageLocation, JobManagerCheckpointStorage, OperatorStatePartitions,
-    OperatorStreamStateHandle, StreamStateHandle,
+    CompletedCheckpointStorageLocation, FileStateHandle, JobManagerCheckpointStorage,
+    OperatorStatePartitions, OperatorStreamStateHandle, StreamStateHandle,
 };
 use koral_runtime::test_utils::TestExecutor;
 use std::panic::AssertUnwindSafe;
@@ -53,6 +54,18 @@ fn operator_subtask_state(bytes: Vec<u8>) -> OperatorSubtaskState {
     OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
         OperatorStatePartitions::new(),
         Arc::new(ByteStreamStateHandle::new("test", bytes)),
+    ))))
+}
+
+/// A managed-operator-state handle over the given delegate, for tests that
+/// need a delegate other than `ByteStreamStateHandle` (for example a
+/// `FileStateHandle` whose declared size does not reflect its data length).
+fn operator_subtask_state_with_handle(
+    delegate: Arc<dyn StreamStateHandle>,
+) -> OperatorSubtaskState {
+    OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+        OperatorStatePartitions::new(),
+        delegate,
     ))))
 }
 
@@ -1049,6 +1062,67 @@ fn task_state_snapshot_finished_flags_and_finished_subtask_state() {
         .expect("the finished subtask state is stored");
     assert!(stored_subtask_state.is_finished());
     assert!(!stored_subtask_state.has_state());
+}
+
+/// Flink's `StateObjectCollection.hasState` is non-null, not nonzero size:
+/// a present handle whose declared size happens to be zero still counts.
+#[test]
+fn an_empty_but_present_handle_still_has_state() {
+    let empty_but_present = operator_subtask_state(Vec::new());
+    assert!(empty_but_present.has_state());
+    assert_eq!(empty_but_present.state_size(), 0);
+
+    let snapshot = TaskStateSnapshot::new().with_state(OPERATOR_ID, empty_but_present);
+    assert!(snapshot.has_state());
+    assert!(snapshot.subtask_state_mappings().next().is_some());
+}
+
+/// `OperatorState::state_size` sums the coordinator state and every subtask
+/// state; neither contribution may be dropped.
+#[test]
+fn operator_state_size_sums_coordinator_and_subtask_state() {
+    let mut state = OperatorState::new(OPERATOR_ID, PARALLELISM, MAX_PARALLELISM);
+    assert_eq!(state.state_size(), 0);
+
+    state
+        .put_state(0, operator_subtask_state(vec![1, 2, 3]))
+        .unwrap();
+    assert_eq!(state.state_size(), 3, "subtask state alone");
+
+    state
+        .set_coordinator_state(Some(coordinator_state_handle(vec![1, 2, 3, 4, 5])))
+        .unwrap();
+    assert_eq!(
+        state.state_size(),
+        8,
+        "coordinator state must add to, not replace, the subtask total"
+    );
+
+    state
+        .put_state(1, operator_subtask_state(vec![9, 9]))
+        .unwrap();
+    assert_eq!(state.state_size(), 10);
+}
+
+/// Flink's `getStateSize` sums with plain Java `long` addition, which
+/// silently wraps on overflow; `_metadata` feeds these sizes from untrusted
+/// declared handle sizes. Koral saturates instead: two subtasks each
+/// declaring `i64::MAX` (via a `FileStateHandle`, whose declared size is
+/// independent of any real file) must not panic, and must report the
+/// saturated maximum rather than a wrapped, nonsensical total.
+#[test]
+fn operator_state_size_saturates_instead_of_overflowing() {
+    let huge_handle = |path: &str| {
+        operator_subtask_state_with_handle(Arc::new(FileStateHandle::new(
+            Arc::new(StdFileSystem),
+            std::path::PathBuf::from(path),
+            i64::MAX,
+        )))
+    };
+    let mut state = OperatorState::new(OPERATOR_ID, PARALLELISM, MAX_PARALLELISM);
+    state.put_state(0, huge_handle("a")).unwrap();
+    state.put_state(1, huge_handle("b")).unwrap();
+    assert_eq!(state.state_size(), i64::MAX);
 }
 
 #[test]

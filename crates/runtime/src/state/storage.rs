@@ -316,6 +316,33 @@ impl OperatorStatePartitions {
         }
     }
 
+    /// The same `Map.put` semantics as repeated `insert` calls (a repeated
+    /// name's value is replaced, its position is not), but in one `O(n)`
+    /// pass over `entries` instead of `entries.len()` separate linear scans.
+    /// A decoder reading an untrusted, possibly large partition count from a
+    /// file must not call `insert` in a loop: `entries` is a handful of
+    /// names in the normal, in-memory snapshot case `insert` is sized for,
+    /// but an adversarial file can make that count itself large, turning
+    /// repeated `insert` calls quadratic.
+    pub fn from_entries(entries: Vec<(String, OperatorStateMetaInfo)>) -> Self {
+        let mut index_by_name: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(entries.len());
+        let mut deduplicated: Vec<(String, OperatorStateMetaInfo)> =
+            Vec::with_capacity(entries.len());
+        for (name, meta) in entries {
+            match index_by_name.get(&name) {
+                Some(&index) => deduplicated[index].1 = meta,
+                None => {
+                    index_by_name.insert(name.clone(), deduplicated.len());
+                    deduplicated.push((name, meta));
+                }
+            }
+        }
+        Self {
+            entries: deduplicated,
+        }
+    }
+
     /// Flink's `Map.get`.
     pub fn get(&self, name: &str) -> Option<&OperatorStateMetaInfo> {
         self.entries

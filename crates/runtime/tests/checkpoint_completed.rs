@@ -20,18 +20,20 @@
 // execution is deferred, so `CheckpointProperties::is_synchronous` is false.
 
 use koral_runtime::checkpoint::{
-    CheckpointProperties, CheckpointRetentionPolicy, CheckpointType, CompletedCheckpoint, subsume,
+    CheckpointProperties, CheckpointRetentionPolicy, CheckpointType, CompletedCheckpoint,
+    OperatorState, OperatorSubtaskState, subsume,
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::JobId;
-use koral_runtime::jobgraph::JobStatus;
+use koral_runtime::jobgraph::{JobStatus, OperatorId};
 use koral_runtime::state::{
-    CompletedCheckpointStorageLocation, PhysicalStateHandleId, StateInputStream, StateObject,
+    CompletedCheckpointStorageLocation, FileStateHandle, OperatorStatePartitions,
+    OperatorStreamStateHandle, PhysicalStateHandleId, StateInputStream, StateObject,
     StreamStateHandle,
 };
 use koral_runtime::test_utils::NoopStateInputStream;
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -203,6 +205,78 @@ fn completed_checkpoint_discard_is_idempotent_and_releases_all_handles() {
     assert_eq!(fixture.metadata.calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.state.calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.location.dispose_calls.load(Ordering::SeqCst), 1);
+}
+
+/// `CompletedCheckpoint::state_size` sums the operator state sizes and the
+/// retained handle sizes with plain Java `long` addition in Flink, which
+/// silently wraps on overflow; `_metadata` feeds these sizes from untrusted
+/// declared handle sizes, so Koral saturates at `i64::MAX` instead of
+/// panicking (debug) or wrapping to a nonsensical, possibly negative, total
+/// (release). This exercises every saturating fold the type sums through:
+/// the operator states' own subtask-state fold, the retained-handles fold,
+/// and the outer fold between the two.
+#[test]
+fn completed_checkpoint_state_size_saturates_instead_of_overflowing() {
+    let huge_subtask_state = |path: &str| {
+        OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+            OperatorStatePartitions::new(),
+            Arc::new(FileStateHandle::new(
+                Arc::new(koral_runtime::core::fs::StdFileSystem),
+                std::path::PathBuf::from(path),
+                i64::MAX,
+            )),
+        ))))
+    };
+    let mut operator_state_one = OperatorState::new(OperatorId::new(1), 1, 1);
+    operator_state_one
+        .put_state(0, huge_subtask_state("a"))
+        .unwrap();
+    let mut operator_state_two = OperatorState::new(OperatorId::new(2), 1, 1);
+    operator_state_two
+        .put_state(0, huge_subtask_state("b"))
+        .unwrap();
+    // Two operator states, each already saturated to `i64::MAX` on its own
+    // (`OperatorState::state_size`'s own fold), so summing them here is a
+    // second, independent place the sum can overflow: `completed.rs`'s own
+    // fold over `operator_states.values()` must also saturate, not just
+    // rely on each individual `OperatorState::state_size()` already being
+    // saturated.
+    let mut operator_states = HashMap::new();
+    operator_states.insert(OperatorId::new(1), operator_state_one);
+    operator_states.insert(OperatorId::new(2), operator_state_two);
+
+    let huge_handle = |size: i64| {
+        Arc::new(TestHandle {
+            discarded: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            size,
+            fail: false,
+        }) as Arc<dyn StreamStateHandle>
+    };
+    let location = Arc::new(TestLocation {
+        pointer: "memory://job/chk-huge".to_owned(),
+        metadata: Arc::new(TestHandle {
+            discarded: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            size: 0,
+            fail: false,
+        }),
+        disposed: Arc::new(AtomicBool::new(false)),
+        dispose_calls: Arc::new(AtomicUsize::new(0)),
+        fail: Arc::new(AtomicBool::new(false)),
+    });
+    let checkpoint = CompletedCheckpoint::new_with_operator_states(
+        JobId::new(1),
+        1,
+        0,
+        0,
+        never_retain(),
+        None,
+        location,
+        vec![huge_handle(i64::MAX), huge_handle(i64::MAX)],
+        operator_states,
+    );
+    assert_eq!(checkpoint.state_size(), i64::MAX);
 }
 
 #[test]
