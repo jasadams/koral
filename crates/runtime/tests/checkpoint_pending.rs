@@ -426,6 +426,64 @@ fn abort_discards_the_operator_states() {
     assert_eq!(cleaner.number_of_checkpoints_to_clean(), 0);
 }
 
+/// Aborting a pending checkpoint must discard each acknowledged operator
+/// state's own handles (Flink's `PendingCheckpointDiscardObject.discard`:
+/// `StateUtil.bestEffortDiscardAllStateObjects(operatorStates.values())`
+/// before `targetLocation.disposeOnFailure()`), not rely only on the
+/// target location's own (recursive) `dispose_on_failure` to clean up --
+/// a handle whose real file lives OUTSIDE the checkpoint's exclusive
+/// directory, which the recursive delete never reaches, must still be
+/// deleted by abort.
+#[test]
+fn abort_discards_a_handle_outside_the_checkpoint_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let access = FsCheckpointStorageAccess::new(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        JOB_ID,
+        0,
+        4096,
+    );
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access
+        .initialize_location_for_checkpoint(CHECKPOINT_ID)
+        .unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside_file = elsewhere.path().join("outside-state");
+    std::fs::write(&outside_file, b"outside").unwrap();
+    let handle: Arc<dyn StreamStateHandle> = Arc::new(FileStateHandle::new(
+        Arc::new(StdFileSystem),
+        outside_file.clone(),
+        7,
+    ));
+
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    pending.set_checkpoint_target_location(Arc::new(location));
+    let snapshot = TaskStateSnapshot::new()
+        .with_state(OPERATOR_ID, operator_subtask_state_with_handle(handle));
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+    assert!(outside_file.exists());
+
+    pending.abort(
+        koral_runtime::checkpoint::CheckpointFailureReason::CheckpointExpired,
+        &cleaner,
+        Arc::new(|| {}),
+        executor.clone(),
+    );
+    executor.run_all();
+    assert!(
+        !outside_file.exists(),
+        "abort must discard the operator state's own handle, not only dispose the checkpoint directory"
+    );
+}
+
 #[test]
 fn a_null_subtask_state_leaves_the_operator_stateless() {
     let (plan, attempt_id) = plan_with_one_task();
@@ -2103,4 +2161,94 @@ fn finalize_fails_the_promise_when_fulfilling_finished_task_status_fails() {
         "There should be no states or only coordinator state reported for fully finished operators"
     );
     assert!(!pending.is_disposed());
+}
+
+/// `CompletedCheckpoint::discard` must actually empty a file-backed
+/// checkpoint directory before disposing the (non-recursive) location:
+/// the real managed operator state handle finalize wrote to disk, not
+/// just the metadata file, must be deleted by the operator-states step
+/// of discard (Flink's `StateUtil.bestEffortDiscardAllStateObjects(operatorStates.values())`),
+/// or the location's own non-recursive `dispose_storage_location` would
+/// fail on a directory that still has a state file in it. This is the
+/// end-to-end proof that finalize -> real file-backed state -> discard
+/// leaves nothing behind.
+#[test]
+fn discarding_a_real_filesystem_checkpoint_empties_its_whole_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = FileSystemCheckpointStorage::with_thresholds(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        0,
+        4096,
+    );
+    let access = storage.create_checkpoint_storage(JOB_ID).unwrap();
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access
+        .initialize_location_for_checkpoint(CHECKPOINT_ID)
+        .unwrap();
+
+    let mut state_stream = location
+        .create_checkpoint_state_output_stream(CheckpointedStateScope::Exclusive)
+        .unwrap();
+    state_stream.write(&[1, 2, 3, 4, 5]).unwrap();
+    let state_handle = state_stream.close_and_get_handle().unwrap().unwrap();
+    assert!(
+        state_handle
+            .as_any()
+            .downcast_ref::<koral_runtime::state::RelativeFileStateHandle>()
+            .is_some(),
+        "the state handle must be a real file on disk, not an inlined one"
+    );
+
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    pending.set_checkpoint_target_location(location.into());
+    let snapshot = TaskStateSnapshot::new().with_state(
+        OPERATOR_ID,
+        operator_subtask_state_with_handle(state_handle),
+    );
+    assert_eq!(
+        pending.acknowledge_task(attempt_id, Some(&snapshot)),
+        TaskAcknowledgeResult::Success
+    );
+
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let completed = pending
+        .finalize_checkpoint(&cleaner, Arc::new(|| {}), executor)
+        .expect("finalize succeeds");
+
+    let checkpoint_dir = std::path::PathBuf::from(
+        completed
+            .external_pointer()
+            .strip_prefix("file:")
+            .expect("a file-system pointer always carries the file: prefix"),
+    );
+    // There really is a state file in the directory before discard, not
+    // just the metadata: this is what a non-recursive dispose would
+    // otherwise trip over.
+    let entries_before: Vec<_> = std::fs::read_dir(&checkpoint_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        entries_before.len() > 1,
+        "expected a state file alongside _metadata, found {entries_before:?}"
+    );
+
+    let discard = completed.mark_as_discarded();
+    discard
+        .discard()
+        .expect("discard must succeed: the state file is deleted before the non-recursive dispose");
+    assert!(
+        !checkpoint_dir.exists(),
+        "discard must leave nothing behind, including the directory itself"
+    );
+
+    // A repeat discard must not try to re-delete the already-gone state
+    // file or directory (the operator-states map is taken, like
+    // `state_handles`, so nothing is discarded twice).
+    discard
+        .discard()
+        .expect("a repeat discard of an already-discarded checkpoint must still succeed");
 }

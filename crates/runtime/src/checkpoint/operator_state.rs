@@ -39,7 +39,9 @@
 //! compares two `OperatorSubtaskState`s or `OperatorState`s for equality.
 
 use crate::jobgraph::OperatorId;
-use crate::state::storage::{ByteStreamStateHandle, OperatorStreamStateHandle, StreamStateHandle};
+use crate::state::storage::{
+    ByteStreamStateHandle, OperatorStreamStateHandle, StateObject, StreamStateHandle,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
@@ -286,6 +288,36 @@ impl OperatorState {
     /// Flink's `isFullyFinished`.
     pub const fn is_fully_finished(&self) -> bool {
         self.fully_finished
+    }
+
+    /// Flink `OperatorState.discardState`: discards every subtask's
+    /// managed operator state handle, in subtask-index order, then the
+    /// coordinator state handle.
+    ///
+    /// `OperatorState.discardState` itself has no `try`/`catch` around
+    /// its loop, but each element it calls into
+    /// (`OperatorSubtaskState.discardState`) wraps
+    /// `StateUtil.bestEffortDiscardAllStateObjects` in its own `try` and
+    /// only logs a warning on failure -- so a failing subtask handle
+    /// never actually escapes `OperatorSubtaskState.discardState`, and
+    /// every subtask is always attempted regardless of an earlier one's
+    /// failure. This port has no logging boundary (see
+    /// `docs/flink-port.md`), so "log a warning" is simply swallowing
+    /// the error. Only the final `coordinatorState.discardState()` call
+    /// is unwrapped in Flink and can propagate; this port's coordinator
+    /// handle (`ByteStreamStateHandle`) never actually fails, so that
+    /// path is unreachable in practice, but the propagation is kept for
+    /// fidelity to the one call Flink itself does not guard.
+    pub fn discard_state(&self) -> Result<(), crate::concurrent::FutureError> {
+        for subtask_state in self.subtask_states.values() {
+            if let Some(handle) = subtask_state.managed_operator_state() {
+                let _ = handle.discard_state().get();
+            }
+        }
+        if let Some(coordinator_state) = &self.coordinator_state {
+            coordinator_state.discard_state().get()?;
+        }
+        Ok(())
     }
 
     /// Flink's `putState`. `FullyFinishedOperatorState::putState` throws

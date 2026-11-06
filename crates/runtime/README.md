@@ -552,11 +552,19 @@ builds its `CompletedCheckpoint` from exactly this real location (not a
 stub), so `CompletedCheckpoint`'s own discard path already calls
 `dispose_storage_location` polymorphically through the
 `CompletedCheckpointStorageLocation` trait, with no location-specific
-code in `checkpoint::completed`; retention (deciding when a completed
-checkpoint is discardable at all) is still deferred. Deleting a
-directory that is already gone is a silent no-op either way, matching
-Flink's own `delete` returning `false` with no exception for a missing
-path, which both disposal callers ignore.
+code in `checkpoint::completed`. Retention -- deciding whether a
+completed checkpoint should be discarded on subsume or on job shutdown
+(`CompletedCheckpoint::should_be_discarded_on_subsume`/`should_be_discarded_on_shutdown`,
+driven by `CheckpointProperties`'s retention-policy flags) and actually
+emptying the real checkpoint directory first (`OperatorState::discard_state`
+discarding every subtask's and the coordinator's handle, so the
+location's own non-recursive dispose above finds nothing left) -- is
+fully wired, not deferred; only the shared-state registry, master-hook
+state, statistics and externalized checkpoint metadata remain deferred
+with those features. Deleting a directory that is already gone is a
+silent no-op either way, matching Flink's own `delete` returning
+`false` with no exception for a missing path, which both disposal
+callers ignore.
 `FileSystemCheckpointStorage` is the top-level, user-facing policy:
 `create_checkpoint_storage(job_id)` builds an `FsCheckpointStorageAccess`
 for that job, using Flink's own configured defaults for the file-state
@@ -691,17 +699,27 @@ Rust-forced boundaries:
   task per checkpoint in this in-memory port; `close_async` waits only for
   started discards, as upstream.
 - `checkpoint::completed` keeps the checkpoint id/timestamps, properties,
-  completed storage location, metadata handle and a list of state handles.
-  Flink's operator-state map, master-hook state and completed-checkpoint
-  statistics are deferred; the shared-state registry is deferred with durable
-  and incremental storage. `state_size` sums the state handles only, as Flink's
-  `getStateSize` does. Discard marks the checkpoint, then releases the metadata,
-  every state handle and the location in Flink's order, returns the first error
-  after all steps, and serializes concurrent callers so exactly one release
-  runs. A failed release is retryable; a successful one is final. `discard_async`
-  runs the whole sequence as one executor task (Flink schedules each handle
-  separately). A failed release clears the state-handle list before retrying, so
-  a retry repeats only metadata and location, matching Flink's `finally`.
+  completed storage location, metadata handle, the checkpointed operator-state
+  map and a Koral-only list of state handles (no Flink counterpart; always
+  empty from the one production caller, `finalize_checkpoint`). Master-hook
+  state and completed-checkpoint statistics are deferred; the shared-state
+  registry is deferred with durable and incremental storage. `state_size` sums
+  the operator states (saturating, not Flink's wrapping `long` addition) and
+  the state handles, as Flink's `getStateSize` does. Discard marks the
+  checkpoint, then releases the metadata handle, the state-handle list, every
+  operator state's own handles, and the location, in that order: each operator
+  state's discard (`OperatorState::discard_state`) attempts every subtask's
+  handle best-effort, swallowing a failing one so it cannot stop the rest or
+  the coordinator handle from being attempted, matching Flink's
+  `OperatorSubtaskState.discardState`, which already swallows that failure
+  before it would ever reach `OperatorState.discardState`'s caller. Discard
+  returns the first error after all steps, and serializes concurrent callers
+  so exactly one release runs. A failed release is retryable; a successful one
+  is final. `discard_async` runs the whole sequence as one executor task
+  (Flink schedules each handle separately). A failed release takes (not
+  clones) both the state-handle list and the operator-state map before
+  retrying, so a retry repeats only metadata and location, never re-discarding
+  a handle the failed attempt already reached, matching Flink's `finally`.
 - `checkpoint::subsume` keeps the latest checkpoint and the latest non-savepoint;
   the synchronous-savepoint branch is retained but unreachable while savepoint
   execution is deferred.

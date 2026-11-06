@@ -20,6 +20,11 @@
 //! Master-hook state and statistics are deferred with those features. The port
 //! keeps the metadata handle, the completed storage location, the checkpointed
 //! operator states and a list of state handles so discard semantics are testable.
+//! `discard` releases the metadata handle, the Koral-only state-handles
+//! list, every operator state's own handles (`OperatorState::discard_state`),
+//! and the location, in that order; a failing subtask handle inside an
+//! operator state is swallowed (see `checkpoint::operator_state`), the
+//! same as Flink.
 //!
 //! `discard` holds the discard-phase mutex while it waits on each state
 //! handle's `get()`. In-memory handles complete synchronously; a handle whose
@@ -218,13 +223,6 @@ impl CompletedCheckpoint {
             .clone()
     }
 
-    fn clear_operator_states(&self) {
-        self.operator_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-
     /// Whether discard was marked (`markAsDiscarded`).
     pub fn is_marked_as_discarded(&self) -> bool {
         self.marked.load(Ordering::SeqCst)
@@ -328,8 +326,9 @@ struct CompletedCheckpointDiscardObject {
 }
 
 impl CompletedCheckpointDiscardObject {
-    /// Flink's discard order: metadata, state handles, then the location; the
-    /// first error is returned after every step has run.
+    /// Flink's discard order: metadata, [the Koral-only `state_handles`
+    /// list, always empty from production], operator states, then the
+    /// location; the first error is returned after every step has run.
     fn release(&self) -> Result<(), SourceError> {
         let mut first_error: Option<SourceError> = None;
         if let Err(error) = self.checkpoint.metadata_handle.discard_state().get() {
@@ -352,8 +351,28 @@ impl CompletedCheckpointDiscardObject {
                 first_error = Some(Box::new(error));
             }
         }
-        // The serialized operator state has no independent handles to release.
-        self.checkpoint.clear_operator_states();
+        // Flink's `StateUtil.bestEffortDiscardAllStateObjects(operatorStates.values())`:
+        // every operator's own `discardState` runs (which itself discards
+        // every subtask's managed operator state handle, then the
+        // coordinator state handle), continuing through the rest even if
+        // one operator's discard fails, keeping only the first error.
+        // Taking the map, like the `state_handles` take above, is what
+        // makes a retry after a failed release repeat only the metadata
+        // and the location, not the already-attempted operator states.
+        let operator_states = std::mem::take(
+            &mut *self
+                .checkpoint
+                .operator_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for operator_state in operator_states.values() {
+            if let Err(error) = operator_state.discard_state()
+                && first_error.is_none()
+            {
+                first_error = Some(Box::new(error));
+            }
+        }
         if let Err(error) = self.checkpoint.storage_location.dispose_storage_location()
             && first_error.is_none()
         {

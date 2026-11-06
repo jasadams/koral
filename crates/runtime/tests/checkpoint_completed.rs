@@ -34,9 +34,9 @@ use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::JobId;
 use koral_runtime::jobgraph::{JobStatus, OperatorId};
 use koral_runtime::state::{
-    CompletedCheckpointStorageLocation, FileStateHandle, OperatorStatePartitions,
-    OperatorStreamStateHandle, PhysicalStateHandleId, StateInputStream, StateObject,
-    StreamStateHandle,
+    ByteStreamStateHandle, CompletedCheckpointStorageLocation, FileStateHandle,
+    OperatorStatePartitions, OperatorStreamStateHandle, PhysicalStateHandleId, StateInputStream,
+    StateObject, StreamStateHandle,
 };
 use koral_runtime::test_utils::NoopStateInputStream;
 use std::any::Any;
@@ -120,6 +120,208 @@ struct Fixture {
     state: Arc<TestHandle>,
     metadata: Arc<TestHandle>,
     location: Arc<TestLocation>,
+}
+
+/// `OperatorState::discard_state` (Flink's `OperatorState.discardState`)
+/// must discard every subtask's managed operator state handle, not stop
+/// after the first or skip the loop entirely: this is the step
+/// `CompletedCheckpoint::discard` relies on to empty a checkpoint
+/// directory of real state files before the location's own
+/// non-recursive dispose runs.
+#[test]
+fn operator_state_discard_state_discards_every_subtask_handle() {
+    let mut state = OperatorState::new(OperatorId::new(9), 2, 2);
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let first_discarded = Arc::new(AtomicBool::new(false));
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let second_discarded = Arc::new(AtomicBool::new(false));
+    state
+        .put_state(
+            0,
+            OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+                OperatorStatePartitions::new(),
+                Arc::new(TestHandle {
+                    discarded: Arc::clone(&first_discarded),
+                    calls: Arc::clone(&first_calls),
+                    size: 1,
+                    fail: false,
+                }),
+            )))),
+        )
+        .unwrap();
+    state
+        .put_state(
+            1,
+            OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+                OperatorStatePartitions::new(),
+                Arc::new(TestHandle {
+                    discarded: Arc::clone(&second_discarded),
+                    calls: Arc::clone(&second_calls),
+                    size: 1,
+                    fail: false,
+                }),
+            )))),
+        )
+        .unwrap();
+
+    state.discard_state().expect("every handle succeeds");
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    assert!(first_discarded.load(Ordering::SeqCst));
+    assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    assert!(second_discarded.load(Ordering::SeqCst));
+}
+
+/// A failing subtask handle must NOT stop any other subtask (or the
+/// coordinator handle) from being discarded, and `discard_state` itself
+/// must still return `Ok`: Flink's `OperatorSubtaskState.discardState`
+/// wraps the failure in its own `try`/`catch` and only logs, so the
+/// failure never reaches `OperatorState.discardState` at all.
+#[test]
+fn operator_state_discard_state_swallows_a_failing_subtask_handle_and_discards_the_rest() {
+    let mut state = OperatorState::new(OperatorId::new(9), 2, 2);
+    let failing_calls = Arc::new(AtomicUsize::new(0));
+    let failing_discarded = Arc::new(AtomicBool::new(false));
+    state
+        .put_state(
+            0,
+            OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+                OperatorStatePartitions::new(),
+                Arc::new(TestHandle {
+                    discarded: Arc::clone(&failing_discarded),
+                    calls: Arc::clone(&failing_calls),
+                    size: 1,
+                    fail: true,
+                }),
+            )))),
+        )
+        .unwrap();
+    let healthy_calls = Arc::new(AtomicUsize::new(0));
+    let healthy_discarded = Arc::new(AtomicBool::new(false));
+    state
+        .put_state(
+            1,
+            OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+                OperatorStatePartitions::new(),
+                Arc::new(TestHandle {
+                    discarded: Arc::clone(&healthy_discarded),
+                    calls: Arc::clone(&healthy_calls),
+                    size: 1,
+                    fail: false,
+                }),
+            )))),
+        )
+        .unwrap();
+    state
+        .set_coordinator_state(Some(Arc::new(ByteStreamStateHandle::new(
+            "coord",
+            vec![1, 2, 3],
+        ))))
+        .unwrap();
+
+    state
+        .discard_state()
+        .expect("a failing subtask handle must not make discard_state fail, matching Flink");
+    assert_eq!(failing_calls.load(Ordering::SeqCst), 1);
+    assert!(!failing_discarded.load(Ordering::SeqCst));
+    assert_eq!(
+        healthy_calls.load(Ordering::SeqCst),
+        1,
+        "the second subtask must still be attempted after the first one's handle failed"
+    );
+    assert!(healthy_discarded.load(Ordering::SeqCst));
+}
+
+/// Subtask handles are discarded in subtask-index order (the
+/// `BTreeMap<usize, _>` `subtask_states` iterates in): a recording fake
+/// pins the exact order, not just that every handle eventually runs.
+#[test]
+fn operator_state_discard_state_discards_subtasks_in_index_order() {
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut state = OperatorState::new(OperatorId::new(9), 3, 3);
+    for index in 0..3 {
+        state
+            .put_state(
+                index,
+                OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
+                    OperatorStatePartitions::new(),
+                    Arc::new(OrderedHandle {
+                        order: Arc::clone(&order),
+                        label: match index {
+                            0 => "0",
+                            1 => "1",
+                            _ => "2",
+                        },
+                        fail: false,
+                    }),
+                )))),
+            )
+            .unwrap();
+    }
+
+    state.discard_state().unwrap();
+    assert_eq!(*order.lock().unwrap(), vec!["0", "1", "2"]);
+}
+
+/// A second discard after a failed first discard must not re-discard
+/// operator-state handles the first attempt already discarded: taking
+/// the operator-states map (not cloning it) is what makes a retry
+/// repeat only the metadata and the location, the same guarantee
+/// `a_failed_retry_does_not_discard_the_state_handles_again` already
+/// pins for the Koral-only `state_handles` list.
+#[test]
+fn a_failed_retry_does_not_discard_operator_state_handles_again() {
+    let handle_calls = Arc::new(AtomicUsize::new(0));
+    let handle_discarded = Arc::new(AtomicBool::new(false));
+    let handle = Arc::new(OperatorStreamStateHandle::new(
+        OperatorStatePartitions::new(),
+        Arc::new(TestHandle {
+            discarded: Arc::clone(&handle_discarded),
+            calls: Arc::clone(&handle_calls),
+            size: 5,
+            fail: false,
+        }),
+    ));
+    let mut operator_state = OperatorState::new(OperatorId::new(1), 1, 1);
+    operator_state
+        .put_state(0, OperatorSubtaskState::new(Some(handle)))
+        .unwrap();
+    let mut operator_states = HashMap::new();
+    operator_states.insert(OperatorId::new(1), operator_state);
+
+    let location = Arc::new(TestLocation {
+        pointer: "memory://job/chk-9".to_owned(),
+        metadata: Arc::new(TestHandle {
+            discarded: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            size: 0,
+            fail: false,
+        }),
+        disposed: Arc::new(AtomicBool::new(false)),
+        dispose_calls: Arc::new(AtomicUsize::new(0)),
+        fail: Arc::new(AtomicBool::new(true)),
+    });
+    let checkpoint = Arc::new(CompletedCheckpoint::new_with_operator_states(
+        JobId::new(1),
+        9,
+        0,
+        0,
+        never_retain(),
+        None,
+        location.clone(),
+        Vec::new(),
+        operator_states,
+    ));
+    let discard = checkpoint.mark_as_discarded();
+    discard.discard().expect_err("the location dispose fails");
+    assert_eq!(handle_calls.load(Ordering::SeqCst), 1);
+    assert!(handle_discarded.load(Ordering::SeqCst));
+
+    location.fail.store(false, Ordering::SeqCst);
+    discard.discard().unwrap();
+    // The operator-states map was taken, so the retry only repeats
+    // metadata and the location, not the already-discarded handle.
+    assert_eq!(handle_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(location.dispose_calls.load(Ordering::SeqCst), 2);
 }
 
 fn checkpoint_with_job(id: i64, properties: CheckpointProperties, job: JobId) -> Fixture {

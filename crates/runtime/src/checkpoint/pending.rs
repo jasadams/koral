@@ -572,12 +572,32 @@ impl PendingCheckpointDiscardObject {
         true
     }
 
+    /// Flink's `PendingCheckpointDiscardObject.discard`: `StateUtil.bestEffortDiscardAllStateObjects(operatorStates.values())`,
+    /// then `targetLocation.disposeOnFailure()`, both inside one
+    /// `try`/`catch` that only logs a warning on any failure from either
+    /// step (so a failure in the first skips the second entirely, the
+    /// same as Flink's structure), with `operatorStates.clear()` in a
+    /// `finally` that always runs. This port has no logging boundary
+    /// (see `docs/flink-port.md`), so "log a warning" is simply
+    /// swallowing the error, the same choice already made for
+    /// `dispose_on_failure`'s own failure below.
     fn clear_states(&self) {
-        let target_location = {
+        let (operator_states, target_location) = {
             let mut state = self.checkpoint.lock();
-            state.operator_states.clear();
-            state.target_location.clone()
+            (
+                std::mem::take(&mut state.operator_states),
+                state.target_location.clone(),
+            )
         };
+        let mut operator_discard_failed = false;
+        for operator_state in operator_states.values() {
+            if operator_state.discard_state().is_err() {
+                operator_discard_failed = true;
+            }
+        }
+        if operator_discard_failed {
+            return;
+        }
         if let Some(location) = target_location {
             // Flink logs and swallows a failure disposing the location here.
             let _ = location.dispose_on_failure();
