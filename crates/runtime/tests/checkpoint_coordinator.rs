@@ -78,19 +78,27 @@
 //   the same restore_latest_checkpointed_state_internal -> assign_states
 //   state-assignment logic that the assertion exercises; Flink's internal
 //   also runs VertexFinishedStateChecker::validateOperatorsFinishedState,
-//   which Rust defers until that checker itself is ported.
+//   which this port's restore_latest_checkpointed_state_to_all does not run
+//   (only restore_initial_checkpoint_if_present does -- see
+//   checkpoint::finished_state_checker and the mapping below).
 //   checkpointIdOfIgnoredInFlightData only affects in-flight channel state,
 //   deferred with channel state, and is not exercised by either entry
 //   point's state assignment.
-// - testJobGraphModificationsAreCheckedForInitialCheckpoint,
-//   testRestoreInitialCheckpointAllowsNonRestoredStateWhenTrue and
+// - testJobGraphModificationsAreCheckedForInitialCheckpoint ->
+//   the_initial_restore_checks_finished_state_but_the_global_restore_does_not.
+//   Flink's test replaces the checker with a recording subclass via the
+//   injectable vertexFinishedStateCheckerFactory constructor seam; this port
+//   calls checkpoint::finished_state_checker::validate_operators_finished_state
+//   directly (no such seam, see docs/flink-port.md), so the Rust test proves
+//   the wiring through observable behavior instead: a vertex with one
+//   AllRunning and one PartiallyFinished operator passes assign_states's own
+//   coarser check, so the global restore succeeds, but the initial restore
+//   panics with the checker's mixed-state message.
+// - testRestoreInitialCheckpointAllowsNonRestoredStateWhenTrue and
 //   testRestoreInitialCheckpointRejectsNonRestoredStateWhenFalse ->
-//   restoring_refuses_unmatched_operator_state_unless_allowed,
-//   restoring_assigns_empty_state_for_an_operator_without_a_checkpoint,
-//   restoring_does_not_partially_assign_when_a_later_vertex_fails,
-//   restoring_skips_a_vertex_without_collected_state and
-//   restoring_skips_validation_for_a_vertex_without_collected_state.
-// - testJobGraphModificationsAreCheckedForSavepoint: skipped; savepoints are deferred.
+//   restoring_refuses_unmatched_operator_state_unless_allowed.
+// - testJobGraphModificationsAreCheckedForSavepoint: skipped; real savepoints
+//   and restore from an explicit checkpoint path are the next step.
 //
 // CheckpointCoordinatorTest (top-level; only the FLIP-147 cases this ticket
 // scopes in, not the rest of the class):
@@ -4962,6 +4970,89 @@ fn the_initial_restore_does_not_reset_coordinators_without_a_checkpoint() {
 
     assert!(!coordinator.restore_initial_checkpoint_if_present(&[vertex], false));
     assert!(context.resets.lock().unwrap().is_empty());
+}
+
+/// Flink `testJobGraphModificationsAreCheckedForInitialCheckpoint`: only the
+/// initial restore checks for partially finished operators
+/// (`checkForPartiallyFinishedOperators = true`); the global restore to all
+/// vertices does not. A vertex with one `AllRunning` operator and one
+/// `PartiallyFinished` operator passes `assign_states`'s own, coarser
+/// fully-finished-vs-not check (neither operator is fully finished), so the
+/// global restore succeeds; only the dedicated finished-state checker
+/// rejects the mix.
+#[test]
+fn the_initial_restore_checks_finished_state_but_the_global_restore_does_not() {
+    let running_op = OperatorId::new(101);
+    let partially_finished_op = OperatorId::new(102);
+    let mut partially_finished_state = OperatorState::new(partially_finished_op, 1, 128);
+    partially_finished_state
+        .put_state(0, OperatorSubtaskState::finished())
+        .unwrap();
+    let states = HashMap::from([
+        (
+            running_op,
+            restore_operator_state(running_op, 1, 128, &[&[1]]),
+        ),
+        (partially_finished_op, partially_finished_state),
+    ]);
+    let store = restore_store(restore_checkpoint(3, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+
+    let (vertex_for_all, _restored_all) =
+        restore_vertex(vec![running_op, partially_finished_op], 1);
+    assert!(coordinator.restore_latest_checkpointed_state_to_all(
+        &[Arc::clone(&vertex_for_all) as Arc<dyn CheckpointJobVertex>],
+        false,
+    ));
+
+    let (vertex_for_initial, restored_initial) =
+        restore_vertex(vec![running_op, partially_finished_op], 1);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_initial_checkpoint_if_present(
+            &[Arc::clone(&vertex_for_initial) as Arc<dyn CheckpointJobVertex>],
+            false,
+        )
+    }));
+    assert!(
+        panic_text(outcome.expect_err("the initial restore checks for mixed finished state"))
+            .contains("which contain mixed operator finished state")
+    );
+    // The checker runs before `assign_states`, so the panic must leave the
+    // vertex's task with no initial state assigned at all.
+    assert!(
+        restored_initial[0].lock().unwrap().is_none(),
+        "a rejected restore must not have assigned any state first"
+    );
+}
+
+/// Flink only sets `checkForPartiallyFinishedOperators` for
+/// `restoreInitialCheckpointIfPresent`; `restoreLatestCheckpointedStateToSubtasks`
+/// never runs the checker. The same mixed-state vertex the initial restore
+/// rejects above restores fine through the subtasks path.
+#[test]
+fn the_subtasks_restore_does_not_check_finished_state() {
+    let running_op = OperatorId::new(103);
+    let partially_finished_op = OperatorId::new(104);
+    let mut partially_finished_state = OperatorState::new(partially_finished_op, 1, 128);
+    partially_finished_state
+        .put_state(0, OperatorSubtaskState::finished())
+        .unwrap();
+    let states = HashMap::from([
+        (
+            running_op,
+            restore_operator_state(running_op, 1, 128, &[&[1]]),
+        ),
+        (partially_finished_op, partially_finished_state),
+    ]);
+    let store = restore_store(restore_checkpoint(3, states));
+    let coordinator = restore_coordinator(Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>);
+    let (vertex, restored) = restore_vertex(vec![running_op, partially_finished_op], 1);
+
+    assert_eq!(
+        coordinator.restore_latest_checkpointed_state_to_subtasks(&[vertex]),
+        Some(3)
+    );
+    assert!(restored[0].lock().unwrap().is_some());
 }
 
 #[test]

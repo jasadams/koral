@@ -26,6 +26,7 @@ pub mod completed;
 pub mod coordinator;
 pub mod decider;
 pub mod failure_manager;
+pub mod finished_state_checker;
 pub mod id_counter;
 pub mod messages;
 pub mod metadata;

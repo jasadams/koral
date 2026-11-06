@@ -48,6 +48,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `coordination::holder` | `operators.coordination.{OperatorCoordinatorHolder,SubtaskGatewayImpl,IncompleteFuturesTracker}` and `checkpoint.OperatorCoordinatorCheckpointContext` | Wraps one coordinator on its injected executor; the holder delivers checkpoint, abort and reset hooks, and its gateways valve events at checkpoint completion and track unacknowledged sends |
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation,TaskStateAssignment}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks; a vertex whose operator states are all fully finished skips the parallelism checks and deploys every subtask as finished on restore |
+| `checkpoint::finished_state_checker` | `checkpoint.VertexFinishedStateChecker` | Validates that a checkpoint with partially or fully finished operator states can still be restored onto the current job graph: every operator in a vertex must agree on its finished state, a fully finished vertex needs fully finished predecessors, and a partially finished vertex needs its `AllToAll`-connected predecessors fully finished and its `Pointwise`-connected ones at least partially finished; run only by `CheckpointCoordinator::restore_initial_checkpoint_if_present` |
 | `checkpoint::metadata` | `checkpoint.{Checkpoints,metadata.{CheckpointMetadata,MetadataV2V3SerializerBase,MetadataV3Serializer}}` | The Koral version-1 `_metadata` header and body: checkpoint id, operator states (operator id, parallelism, coordinator state, subtask states with their managed operator state handle), (a Koral addition) checkpoint properties, `resolve_checkpoint_exclusive_dir` pointer resolution, and `load_and_validate_checkpoint`'s operator-to-vertex mapping and validation |
 | `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,DefaultOperatorStateBackendSnapshotStrategy,PartitionableListState,OperatorStateRestoreOperation}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and snapshot/restore through a real `CheckpointStreamFactory` and the operator backend serialization proxy |
 | `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
@@ -210,10 +211,21 @@ recorded parallelism; a vertex mixing a fully finished operator with one that
 is not panics with Flink's message. Inside a vertex with collected subtask
 state, an operator absent from the checkpoint receives an empty subtask state;
 a vertex with no collected subtask state receives no initial state.
-`allow_non_restored_state` skips unmatched checkpoint state. Rescale
+`allow_non_restored_state` skips unmatched checkpoint state. Only
+`restore_initial_checkpoint_if_present` additionally runs
+`checkpoint::finished_state_checker::validate_operators_finished_state` first
+(Flink's `VertexFinishedStateChecker`, run only when
+`checkForPartiallyFinishedOperators` is set, which is only for the initial
+restore, matching JobManager failover's guarantee that the job graph matches
+exactly): every operator in a vertex must agree on being all running,
+partially finished or fully finished, a fully finished vertex's predecessors
+must all be fully finished too, and a partially finished vertex's predecessors
+must be fully finished if reached over an `AllToAll` edge (which wins over a
+`Pointwise` edge from the same predecessor) or at least partially finished if
+reached over `Pointwise`; any violation panics with Flink's message. Rescale
 repartitioning, key-group/channel/broadcast state, statistics, in-flight data,
-master-hook restore/reset, finished-state checks, savepoints and the
-keyed-vertex max-parallelism agreement check are deferred with their features.
+master-hook restore/reset, savepoints and the keyed-vertex max-parallelism
+agreement check are deferred with their features.
 Operator-coordinator contexts are restored or reset by the
 global variant, reset only when a checkpoint exists by the initial variant, and
 skipped by the subtasks variant. Triggering snapshots every coordinator before

@@ -635,21 +635,13 @@ impl CheckpointStorage for JobManagerCheckpointStorage {
         &self,
         external_pointer: &str,
     ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
-        // Flink's own `JobManagerCheckpointStorage::resolveCheckpoint`
-        // always resolves through the real file-based pointer resolver,
-        // regardless of whether durable metadata is configured (a
-        // non-durable checkpoint's pointer, Flink's
-        // `<checkpoint-not-externally-addressable>` constant, is simply
-        // never resolvable either way; Flink's own pinned
-        // `testNonPersistentCheckpointLocation` asserts that resolving
-        // it throws `FileNotFoundException`). This port's own
-        // pre-existing non-durable pointer convention
-        // (`memory://<job>/chk-<id>`) predates this constructor; the
-        // no-path case is left unchanged here because switching it to
-        // the real resolver is an observable semantics change that
-        // needs owner approval, not something this step decides on its
-        // own. Only a durably configured storage gains the real
-        // resolver here.
+        // Flink's `resolveCheckpoint` always goes through the real
+        // resolver even for the non-durable case (where it is never
+        // resolvable; its pinned `testNonPersistentCheckpointLocation`
+        // asserts `FileNotFoundException`); the no-path echo is left
+        // unchanged here because switching it is an observable-semantics
+        // change that needs owner approval. Only a durably configured
+        // storage gains the real resolver here.
         match &self.durable_checkpoint {
             Some((file_system, _)) => Ok(Box::new(resolve_checkpoint_pointer(
                 Arc::clone(file_system),

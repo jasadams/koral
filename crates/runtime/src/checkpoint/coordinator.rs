@@ -369,6 +369,7 @@ impl CheckpointCoordinator {
             tasks,
             allow_non_restored_state,
             CoordinatorRestoreBehavior::RestoreOrReset,
+            false,
         )
         .is_some()
     }
@@ -384,11 +385,16 @@ impl CheckpointCoordinator {
             tasks,
             true,
             CoordinatorRestoreBehavior::Skip,
+            false,
         )
     }
 
     /// Flink `restoreInitialCheckpointIfPresent`: restores the latest checkpoint
-    /// when one exists and reports whether state was restored.
+    /// when one exists and reports whether state was restored. The only
+    /// restore entry point that checks for partially finished operators
+    /// (`checkForPartiallyFinishedOperators = true`), matching Flink: an
+    /// initial restore means JobManager failover, where the job graph is
+    /// guaranteed to match exactly.
     pub fn restore_initial_checkpoint_if_present(
         &self,
         tasks: &[Arc<dyn CheckpointJobVertex>],
@@ -398,19 +404,21 @@ impl CheckpointCoordinator {
             tasks,
             allow_non_restored_state,
             CoordinatorRestoreBehavior::RestoreIfCheckpointPresent,
+            true,
         )
         .is_some()
     }
 
     /// Flink `restoreLatestCheckpointedStateInternal`, without statistics,
-    /// in-flight-data extraction, master hooks or finished-state checks
-    /// (deferred with those features). State is assigned at the same
-    /// parallelism; rescaling is deferred.
+    /// in-flight-data extraction or master hooks (deferred with those
+    /// features). State is assigned at the same parallelism; rescaling is
+    /// deferred.
     fn restore_latest_checkpointed_state_internal(
         &self,
         tasks: &[Arc<dyn CheckpointJobVertex>],
         allow_non_restored_state: bool,
         coordinator_behavior: CoordinatorRestoreBehavior,
+        check_for_partially_finished_operators: bool,
     ) -> Option<i64> {
         let _guard = self.inner.lock.lock();
         assert!(
@@ -427,6 +435,12 @@ impl CheckpointCoordinator {
             }
             return None;
         };
+        if check_for_partially_finished_operators {
+            crate::checkpoint::finished_state_checker::validate_operators_finished_state(
+                tasks,
+                &latest.operator_states(),
+            );
+        }
         crate::checkpoint::restore::assign_states(
             latest.checkpoint_id(),
             tasks,
