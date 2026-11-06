@@ -75,8 +75,13 @@ on the injected executor.
 - `CommitterOperator::process_message` buffers messages.
   `notify_checkpoint_complete(cp)` commits and removes checkpoints up to `cp`,
   in order. `end_input` commits everything only when `commit_at_end_of_input` is set
-  (Flink: no checkpointing, or batch mode); otherwise the final checkpoint commits.
-  The restored checkpoint id is given to `open` by the caller and is not persisted.
+  (Flink: no checkpointing, or batch mode); otherwise, a checkpoint taken after
+  `end_input` commits the final batch once it completes. With checkpointing
+  and FLIP-147's task-side final-checkpoint wait deferred (see "Aligned
+  checkpoint barriers" below), nothing makes a finite-input task wait for
+  that checkpoint before finishing, so in this port a finite-input job's
+  final batch is not committed. The restored checkpoint id is given to `open`
+  by the caller and is not persisted.
 
 ## Commit semantics (Flink `CommittableManager`)
 
@@ -223,10 +228,21 @@ have started, the disposed arm reports under the checkpoint id.
 `CancelCheckpointMarker`, `InputChannelInfo`, `CheckpointableInput`,
 `CheckpointableTask`, and `SingleCheckpointBarrierHandler` with the
 `WaitingForFirstBarrier`/`CollectingBarriers` states and `ChannelState`. A
-barrier on every open channel triggers `trigger_checkpoint_on_barrier`. Unaligned
-and alternating checkpoints, alignment announcements and timeouts, priority
-events, metrics/clock, FLIP-147 checkpoints-after-tasks-finished and the base
-`CheckpointBarrierHandler` are deferred with later task-side work. The
+barrier on every open channel triggers `trigger_checkpoint_on_barrier`.
+`enable_checkpoints_after_tasks_finish` (FLIP-147's job-side flag, a
+constructor parameter rather than read from configuration) changes
+`process_end_of_partition`: off, a pending checkpoint aborts on end of
+partition, matching Flink's default mode; on, a finished channel's end of
+partition counts as aligned for any pending checkpoint instead, routed
+through `BarrierHandlerState::end_of_partition_received` and
+`ChannelState::channel_finished`, which drops the channel from the handler's
+own blocked-channel bookkeeping so a later abort does not try to resume it.
+FLIP-147's task side (`StreamTask`'s final-checkpoint wait, so a finishing
+task's last checkpoint still happens before it finishes) has no stand-in
+here, so a finite-input job's final batch is still not committed by a final
+checkpoint, even with this flag set. Unaligned and alternating checkpoints,
+alignment announcements and timeouts, priority events, metrics/clock and the
+base `CheckpointBarrierHandler` are deferred with later task-side work. The
 `CheckpointedInputGate`, `InputGate`, `BufferOrEvent` and `InputEvent` wire the
 handler to buffer/event polling. The gate implements `is_finished` and `close`,
 and polling after the input ends returns `None`; `InputGate::poll_next`
@@ -247,9 +263,7 @@ records the blocked set. `SubtaskCheckpointCoordinator` and
 at the pin. The two states duplicate the abstract base's barrier handling in
 this reduced port. Trigger and resume I/O failures propagate as
 `CheckpointException::IoException`; a trigger failure does not abort the
-checkpoint, and a failed resume keeps the blocked set for a later retry. A
-pending checkpoint is aborted on end-of-partition, matching Flink's default
-mode; FLIP-147 checkpoints-after-tasks-finished is not ported.
+checkpoint, and a failed resume keeps the blocked set for a later retry.
 
 ## Operator state
 
@@ -466,13 +480,16 @@ not `koral-runtime` dependencies.
   takes the task side's `is_task_finished` flag and the operator chain's
   `is_task_deployed_as_finished()`, and threads both into the
   `AsyncCheckpointRunnable` it registers, which reports the resulting
-  deployed-as-finished or task-finished snapshot. Not yet wired in: nothing
-  in this port ever calls `checkpoint_state` with `is_task_finished = true`
-  or builds an operator chain whose `is_task_deployed_as_finished()` returns
-  `true`, since deciding either is `StreamTask`'s job and deferred with the
-  rest of the task side (no `FinishedOperatorChain` equivalent exists here
-  either); and the aligned barrier handler does not treat end of partition
-  as aligned.
+  deployed-as-finished or task-finished snapshot. Not yet wired in: no
+  production caller in this port ever calls `checkpoint_state` with
+  `is_task_finished = true` or builds an operator chain whose
+  `is_task_deployed_as_finished()` returns `true`, since deciding either is
+  `StreamTask`'s job and deferred with the rest of the task side (no
+  `FinishedOperatorChain` equivalent exists here either). The aligned barrier
+  handler's `enable_checkpoints_after_tasks_finish` constructor parameter
+  does treat a finished channel's end of partition as aligned when set; no
+  production caller in this port sets it, since reading the real job
+  configuration option is deferred.
   Union list state's partial-finishing checks are deferred with union list
   state itself. A vertex with no current attempt is represented by omitting
   that task; Flink's null-attempt check is deferred. `OperatorState`'s

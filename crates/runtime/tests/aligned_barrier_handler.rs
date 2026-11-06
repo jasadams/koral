@@ -108,12 +108,26 @@ fn fixture(
     std::sync::Arc<TestInput>,
     std::sync::Arc<TestTask>,
 ) {
+    fixture_with_flag(channel_count, false)
+}
+
+/// Like [`fixture`], with FLIP-147's checkpoints-after-tasks-finished flag
+/// set explicitly.
+fn fixture_with_flag(
+    channel_count: usize,
+    enable_checkpoints_after_tasks_finish: bool,
+) -> (
+    SingleCheckpointBarrierHandler,
+    std::sync::Arc<TestInput>,
+    std::sync::Arc<TestTask>,
+) {
     let input = std::sync::Arc::new(TestInput::new(channel_count));
     let task = std::sync::Arc::new(TestTask::default());
     let handler = SingleCheckpointBarrierHandler::aligned(
         "task",
         task.clone() as std::sync::Arc<dyn CheckpointableTask>,
         channel_count,
+        enable_checkpoints_after_tasks_finish,
         vec![input.clone() as std::sync::Arc<dyn CheckpointableInput>],
     );
     (handler, input, task)
@@ -277,6 +291,173 @@ fn an_end_of_partition_while_a_checkpoint_is_pending_aborts_it() {
     assert_eq!(handler.get_num_open_channels(), 1);
 }
 
+/// Flink `processEndOfPartition`'s `isCheckpointAfterTasksFinishedEnabled`
+/// branch: with no pending checkpoint, end of partition only decrements the
+/// open-channel count and does not touch the barrier handler state.
+#[test]
+fn an_end_of_partition_without_a_pending_checkpoint_is_a_noop_when_enabled() {
+    let (mut handler, _input, task) = fixture_with_flag(3, true);
+    handler
+        .process_end_of_partition(InputChannelInfo::new(0, 2))
+        .unwrap();
+    assert!(task.triggered.lock().unwrap().is_empty());
+    assert!(task.aborted.lock().unwrap().is_empty());
+    assert_eq!(handler.get_num_open_channels(), 2);
+    assert!(!handler.is_checkpoint_pending());
+}
+
+/// A finished channel does not complete the alignment until every other
+/// open channel has also aligned, by barrier or end of partition.
+#[test]
+fn an_end_of_partition_channel_does_not_complete_alignment_alone() {
+    let (mut handler, input, task) = fixture_with_flag(3, true);
+    handler
+        .process_barrier(
+            CheckpointBarrier::new(1, 0),
+            InputChannelInfo::new(0, 0),
+            false,
+        )
+        .unwrap();
+    handler
+        .process_end_of_partition(InputChannelInfo::new(0, 1))
+        .unwrap();
+    assert!(task.triggered.lock().unwrap().is_empty());
+    assert!(task.aborted.lock().unwrap().is_empty());
+    assert!(handler.is_checkpoint_pending());
+    assert_eq!(handler.get_num_open_channels(), 2);
+
+    handler
+        .process_barrier(
+            CheckpointBarrier::new(1, 0),
+            InputChannelInfo::new(0, 2),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        *task.triggered.lock().unwrap(),
+        vec![CheckpointBarrier::new(1, 0)]
+    );
+    assert!(!handler.is_checkpoint_pending());
+    assert!(input.blocked.lock().unwrap().is_empty());
+}
+
+/// An end-of-partition that itself completes the alignment must still
+/// unblock every channel that aligned earlier by barrier, exactly as a
+/// completing barrier does.
+#[test]
+fn an_end_of_partition_that_completes_alignment_unblocks_the_barrier_channel() {
+    let (mut handler, input, task) = fixture_with_flag(2, true);
+    let channel0 = InputChannelInfo::new(0, 0);
+    handler
+        .process_barrier(CheckpointBarrier::new(1, 0), channel0, false)
+        .unwrap();
+    assert!(input.blocked.lock().unwrap().contains(&channel0));
+
+    handler
+        .process_end_of_partition(InputChannelInfo::new(0, 1))
+        .unwrap();
+
+    assert_eq!(
+        *task.triggered.lock().unwrap(),
+        vec![CheckpointBarrier::new(1, 0)]
+    );
+    assert!(!handler.is_checkpoint_pending());
+    assert!(
+        input.blocked.lock().unwrap().is_empty(),
+        "the trigger unblocks the channel that aligned by barrier"
+    );
+    assert_eq!(*input.resumed.lock().unwrap(), vec![channel0]);
+}
+
+/// A trigger failure on the end-of-partition path propagates exactly as it
+/// does on the barrier path: without aborting, and leaving the channel that
+/// aligned by barrier blocked (unblocking happens after the trigger call,
+/// which never returns).
+#[test]
+fn an_end_of_partition_trigger_error_propagates_without_aborting() {
+    let (mut handler, input, task) = fixture_with_flag(2, true);
+    let channel0 = InputChannelInfo::new(0, 0);
+    handler
+        .process_barrier(CheckpointBarrier::new(1, 0), channel0, false)
+        .unwrap();
+    task.fail_trigger.store(true, Ordering::SeqCst);
+
+    let error = handler
+        .process_end_of_partition(InputChannelInfo::new(0, 1))
+        .expect_err("the trigger error propagates");
+
+    assert_eq!(
+        error.checkpoint_failure_reason(),
+        CheckpointFailureReason::IoException
+    );
+    assert!(task.aborted.lock().unwrap().is_empty());
+    assert!(input.blocked.lock().unwrap().contains(&channel0));
+}
+
+/// The all-barriers-received future also completes when an end of partition
+/// is the aligning event, not only a barrier.
+#[test]
+fn an_end_of_partition_that_completes_alignment_resolves_the_future() {
+    let (mut handler, _input, _task) = fixture_with_flag(2, true);
+    handler
+        .process_barrier(
+            CheckpointBarrier::new(1, 0),
+            InputChannelInfo::new(0, 0),
+            false,
+        )
+        .unwrap();
+    let future = handler.get_all_barriers_received_future(1);
+
+    handler
+        .process_end_of_partition(InputChannelInfo::new(0, 1))
+        .unwrap();
+
+    assert!(future.get_timeout(Duration::from_secs(1)).is_ok());
+}
+
+/// Flink `ChannelState.channelFinished`: a channel that aligned by barrier
+/// and then also finished is dropped from the handler's own blocked-channel
+/// bookkeeping, so a later abort does not try to resume it.
+#[test]
+fn an_end_of_partition_on_an_aligned_channel_is_not_resumed_again_on_abort() {
+    let (mut handler, input, task) = fixture_with_flag(4, true);
+    handler
+        .process_barrier(
+            CheckpointBarrier::new(1, 0),
+            InputChannelInfo::new(0, 0),
+            false,
+        )
+        .unwrap();
+    handler
+        .process_barrier(
+            CheckpointBarrier::new(1, 0),
+            InputChannelInfo::new(0, 1),
+            false,
+        )
+        .unwrap();
+    handler
+        .process_end_of_partition(InputChannelInfo::new(0, 1))
+        .unwrap();
+    assert!(task.triggered.lock().unwrap().is_empty());
+    assert!(handler.is_checkpoint_pending());
+
+    handler
+        .process_cancellation_barrier(CancelCheckpointMarker::new(1), InputChannelInfo::new(0, 0))
+        .unwrap();
+    assert_eq!(
+        *task.aborted.lock().unwrap(),
+        vec![(
+            1,
+            CheckpointFailureReason::CheckpointDeclinedOnCancellationBarrier
+        )]
+    );
+    assert_eq!(
+        *input.resumed.lock().unwrap(),
+        vec![InputChannelInfo::new(0, 0)],
+        "the finished channel is never resumed"
+    );
+}
+
 #[test]
 fn a_future_for_an_unstarted_checkpoint_panics() {
     let (handler, _input, _task) = fixture(1);
@@ -338,10 +519,15 @@ fn a_future_for_an_unstarted_checkpoint_panics() {
 // - testMetrics: skipped with metrics.
 // - AlignedCheckpointsMassiveRandomTest: skipped as a randomized stress test;
 //   deterministic handler and input-gate sequences cover the same paths.
-// - testTriggerCheckpointsWithEndOfPartition,
-//   testDeduplicateChannelsWithBothBarrierAndEndOfPartition and
-//   testTriggerCheckpointsAfterReceivedEndOfPartition: skipped because FLIP-147
-//   checkpoints-after-tasks-finished is deferred.
+// - testTriggerCheckpointsWithEndOfPartition ->
+//   an_end_of_partition_channel_completes_the_checkpoint_when_enabled in
+//   checkpointed_input_gate.rs.
+// - testDeduplicateChannelsWithBothBarrierAndEndOfPartition ->
+//   an_end_of_partition_on_an_already_aligned_channel_is_not_double_counted
+//   in checkpointed_input_gate.rs.
+// - testTriggerCheckpointsAfterReceivedEndOfPartition ->
+//   a_channel_finished_before_any_checkpoint_shrinks_the_next_targets in
+//   checkpointed_input_gate.rs.
 // The tests below are handler-level, not buffer sequences. Buffer sequences are
 // in checkpointed_input_gate.rs. SubtaskCheckpointCoordinator and
 // AsyncCheckpointRunnable remain in the later subtask-checkpointing slice.

@@ -29,6 +29,13 @@
 //! ticket's older `AlignedCheckpointState` maps to the pinned
 //! `AbstractAlignedBarrierHandlerState`/`CollectingBarriers`; no such class
 //! exists at the pin.
+//!
+//! `enable_checkpoints_after_tasks_finish` is FLIP-147's job-side flag,
+//! passed into [`SingleCheckpointBarrierHandler::aligned`] as a constructor
+//! parameter rather than read from configuration (reading the real option is
+//! deferred). When set, [`SingleCheckpointBarrierHandler::process_end_of_partition`]
+//! treats a finished channel's end of partition as aligned for any pending
+//! checkpoint instead of aborting it.
 
 use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason};
 use crate::concurrent::CompletableFuture;
@@ -174,6 +181,12 @@ impl ChannelState {
         self.blocked_channels.insert(channel);
     }
 
+    /// Flink `ChannelState.channelFinished`: a finished channel is no longer
+    /// blocked and needs no resume, since it will never produce more data.
+    fn channel_finished(&mut self, channel: InputChannelInfo) {
+        self.blocked_channels.remove(&channel);
+    }
+
     fn unblock_all_channels(&mut self) -> Result<(), CheckpointException> {
         // Flink keeps the blocked set when a resume throws; clearing it after the
         // loop means a failed channel is retried instead of silently staying
@@ -202,6 +215,14 @@ trait BarrierHandlerState: Send {
         mark_channel_blocked: bool,
     ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException>;
 
+    /// Flink `BarrierHandlerState.endOfPartitionReceived`: treats a finished
+    /// channel's end of partition as aligned for FLIP-147.
+    fn end_of_partition_received(
+        &mut self,
+        controller: &mut dyn Controller,
+        channel: InputChannelInfo,
+    ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException>;
+
     fn abort(
         &mut self,
         cancelled_id: i64,
@@ -210,6 +231,9 @@ trait BarrierHandlerState: Send {
 
 trait Controller {
     fn all_barriers_received(&self) -> bool;
+
+    /// Flink `BarrierHandlerState.Controller.getPendingCheckpointBarrier`.
+    fn get_pending_checkpoint_barrier(&self) -> Option<CheckpointBarrier>;
 
     fn trigger_global_checkpoint(
         &self,
@@ -248,6 +272,24 @@ impl BarrierHandlerState for WaitingForFirstBarrier {
         }))
     }
 
+    fn end_of_partition_received(
+        &mut self,
+        _controller: &mut dyn Controller,
+        channel: InputChannelInfo,
+    ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
+        // Defensive, matching Flink's own "do nothing" comment: reaching this
+        // state requires a pending checkpoint (the caller only transforms
+        // state when one exists), but the first channel to align any pending
+        // checkpoint's barrier already moves the state to `CollectingBarriers`
+        // in the same call. So a pending checkpoint and this state never
+        // coincide through the public API; this exists only to implement the
+        // trait completely.
+        self.state.channel_finished(channel);
+        Ok(Box::new(WaitingForFirstBarrier {
+            state: self.state.clone_state(),
+        }))
+    }
+
     fn abort(
         &mut self,
         _cancelled_id: i64,
@@ -275,6 +317,25 @@ impl BarrierHandlerState for CollectingBarriers {
             self.state.block_channel(channel);
         }
         if controller.all_barriers_received() {
+            return trigger_global_checkpoint(controller, &mut self.state, barrier);
+        }
+        Ok(Box::new(CollectingBarriers {
+            state: self.state.clone_state(),
+        }))
+    }
+
+    fn end_of_partition_received(
+        &mut self,
+        controller: &mut dyn Controller,
+        channel: InputChannelInfo,
+    ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
+        self.state.channel_finished(channel);
+        if controller.all_barriers_received() {
+            let barrier = controller
+                .get_pending_checkpoint_barrier()
+                .unwrap_or_else(|| {
+                    panic!("At least one barrier received in collecting barrier state.")
+                });
             return trigger_global_checkpoint(controller, &mut self.state, barrier);
         }
         Ok(Box::new(CollectingBarriers {
@@ -325,6 +386,7 @@ pub struct SingleCheckpointBarrierHandler {
     last_cancelled_or_completed_checkpoint_id: i64,
     all_barriers_received: CompletableFuture<()>,
     state: Box<dyn BarrierHandlerState>,
+    enable_checkpoints_after_tasks_finish: bool,
     #[cfg(any(test, feature = "test-utils"))]
     last_cancellation_channel: Mutex<Option<InputChannelInfo>>,
     #[cfg(any(test, feature = "test-utils"))]
@@ -336,6 +398,7 @@ impl SingleCheckpointBarrierHandler {
         task_name: impl Into<String>,
         to_notify: Arc<dyn CheckpointableTask>,
         num_open_channels: usize,
+        enable_checkpoints_after_tasks_finish: bool,
         inputs: Vec<Arc<dyn CheckpointableInput>>,
     ) -> Self {
         Self {
@@ -350,6 +413,7 @@ impl SingleCheckpointBarrierHandler {
             target_channel_count: 0,
             last_cancelled_or_completed_checkpoint_id: -1,
             all_barriers_received: CompletableFuture::new(),
+            enable_checkpoints_after_tasks_finish,
             #[cfg(any(test, feature = "test-utils"))]
             last_cancellation_channel: Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
@@ -379,28 +443,35 @@ impl SingleCheckpointBarrierHandler {
         }
 
         self.check_new_checkpoint(barrier)?;
-        self.mark_checkpoint_aligned_and_transform(channel, barrier, !is_rpc_triggered)
+        let mark_channel_blocked = !is_rpc_triggered;
+        self.mark_checkpoint_aligned_and_transform(channel, move |state, controller| {
+            state.barrier_received(controller, channel, barrier, mark_channel_blocked)
+        })
     }
 
+    /// Flink `markCheckpointAlignedAndTransformState`, reduced to the state
+    /// transition: the alignment-timer bookkeeping it also does is deferred
+    /// with metrics and the alternating path. `state_transformer` is Flink's
+    /// `FunctionWithException` parameter, applying either `barrierReceived`
+    /// or `endOfPartitionReceived` to the current state.
     fn mark_checkpoint_aligned_and_transform(
         &mut self,
         aligned_channel: InputChannelInfo,
-        barrier: CheckpointBarrier,
-        mark_channel_blocked: bool,
+        state_transformer: impl FnOnce(
+            &mut dyn BarrierHandlerState,
+            &mut dyn Controller,
+        )
+            -> Result<Box<dyn BarrierHandlerState>, CheckpointException>,
     ) -> Result<(), CheckpointException> {
         self.aligned_channels.insert(aligned_channel);
 
         let outcome = {
             let mut controller = ControllerImpl {
                 all_barriers_received: self.aligned_channels.len() == self.target_channel_count,
+                pending_checkpoint_barrier: self.pending_checkpoint_barrier,
                 to_notify: Arc::clone(&self.to_notify),
             };
-            self.state.barrier_received(
-                &mut controller,
-                aligned_channel,
-                barrier,
-                mark_channel_blocked,
-            )
+            state_transformer(self.state.as_mut(), &mut controller)
         };
         self.state = outcome?;
 
@@ -462,27 +533,46 @@ impl SingleCheckpointBarrierHandler {
 
     pub fn process_end_of_partition(
         &mut self,
-        _channel: InputChannelInfo,
+        channel: InputChannelInfo,
     ) -> Result<(), CheckpointException> {
         #[cfg(any(test, feature = "test-utils"))]
         {
             *self
                 .last_end_of_partition_channel
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(_channel);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(channel);
         }
         self.num_open_channels = self.num_open_channels.saturating_sub(1);
-        if self.is_checkpoint_pending() {
-            // FLIP-147 checkpoints-after-tasks-finished is deferred; Flink aborts
-            // the pending checkpoint on end-of-partition in this mode.
-            self.abort_internal(
-                self.current_checkpoint_id,
-                CheckpointException::new(
-                    CheckpointFailureReason::CheckpointDeclinedInputEndOfStream,
-                ),
-            )?;
+
+        if !self.enable_checkpoints_after_tasks_finish {
+            if self.is_checkpoint_pending() {
+                self.abort_internal(
+                    self.current_checkpoint_id,
+                    CheckpointException::new(
+                        CheckpointFailureReason::CheckpointDeclinedInputEndOfStream,
+                    ),
+                )?;
+            }
+            return Ok(());
         }
-        Ok(())
+
+        if !self.is_checkpoint_pending() {
+            return Ok(());
+        }
+
+        // Defensive, matching Flink's own `checkState`: `check_new_checkpoint`
+        // always sets `pending_checkpoint_barrier` together with the
+        // `current_checkpoint_id` that makes `is_checkpoint_pending` true, so
+        // this is unreachable through the public API.
+        if self.pending_checkpoint_barrier.is_none() {
+            panic!(
+                "pending checkpoint barrier should not be null when there is pending checkpoint."
+            );
+        }
+
+        self.mark_checkpoint_aligned_and_transform(channel, move |state, controller| {
+            state.end_of_partition_received(controller, channel)
+        })
     }
 
     fn abort_internal(
@@ -560,12 +650,17 @@ impl SingleCheckpointBarrierHandler {
 
 struct ControllerImpl {
     all_barriers_received: bool,
+    pending_checkpoint_barrier: Option<CheckpointBarrier>,
     to_notify: Arc<dyn CheckpointableTask>,
 }
 
 impl Controller for ControllerImpl {
     fn all_barriers_received(&self) -> bool {
         self.all_barriers_received
+    }
+
+    fn get_pending_checkpoint_barrier(&self) -> Option<CheckpointBarrier> {
+        self.pending_checkpoint_barrier
     }
 
     fn trigger_global_checkpoint(

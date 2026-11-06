@@ -112,12 +112,22 @@ impl CheckpointableTask for TestTask {
 }
 
 fn fixture(channel_count: usize) -> (CheckpointedInputGate, Arc<TestGate>, Arc<TestTask>) {
+    fixture_with_flag(channel_count, false)
+}
+
+/// Like [`fixture`], with FLIP-147's checkpoints-after-tasks-finished flag
+/// set explicitly.
+fn fixture_with_flag(
+    channel_count: usize,
+    enable_checkpoints_after_tasks_finish: bool,
+) -> (CheckpointedInputGate, Arc<TestGate>, Arc<TestTask>) {
     let gate = TestGate::new(channel_count);
     let task = Arc::new(TestTask::default());
     let handler = SingleCheckpointBarrierHandler::aligned(
         "task",
         task.clone() as Arc<dyn CheckpointableTask>,
         channel_count,
+        enable_checkpoints_after_tasks_finish,
         vec![gate.clone() as Arc<dyn CheckpointableInput>],
     );
     (
@@ -439,4 +449,89 @@ fn a_handler_error_propagates_through_the_gate() {
     // Flink drops the event when the handler throws; the gate returns the error,
     // does not deliver the barrier, and the failed event is not redelivered.
     assert!(gate.poll_next().unwrap().is_none());
+}
+
+// FLIP-147 cases from the pinned `AlignedCheckpointsTest` (see the mapping
+// comment in aligned_barrier_handler.rs):
+// - testTriggerCheckpointsWithEndOfPartition ->
+//   an_end_of_partition_channel_completes_the_checkpoint_when_enabled.
+// - testDeduplicateChannelsWithBothBarrierAndEndOfPartition ->
+//   an_end_of_partition_on_an_already_aligned_channel_is_not_double_counted.
+// - testTriggerCheckpointsAfterReceivedEndOfPartition ->
+//   a_channel_finished_before_any_checkpoint_shrinks_the_next_targets.
+
+#[test]
+fn an_end_of_partition_channel_completes_the_checkpoint_when_enabled() {
+    let (mut gate, input, task) = fixture_with_flag(3, true);
+    let sequence = vec![barrier(0, 1), barrier(1, 1), end_of_partition(2)];
+    for event in &sequence {
+        input.push(event.clone());
+    }
+    for expected in &sequence {
+        assert_eq!(&gate.poll_next().unwrap().expect("an event"), expected);
+    }
+    assert_eq!(*task.triggered.lock().unwrap(), vec![1]);
+    assert!(task.aborted.lock().unwrap().is_empty());
+    assert!(!gate.barrier_handler().is_checkpoint_pending());
+    assert!(
+        input.blocked.lock().unwrap().is_empty(),
+        "the trigger unblocks every channel that aligned by barrier"
+    );
+    let mut resumed = input.resumed.lock().unwrap().clone();
+    resumed.sort_by_key(|channel| channel.channel_index());
+    assert_eq!(
+        resumed,
+        vec![InputChannelInfo::new(0, 0), InputChannelInfo::new(0, 1)]
+    );
+}
+
+#[test]
+fn an_end_of_partition_on_an_already_aligned_channel_is_not_double_counted() {
+    let (mut gate, input, task) = fixture_with_flag(3, true);
+    let sequence = vec![
+        barrier(0, 2),
+        barrier(1, 2),
+        end_of_partition(1),
+        barrier(2, 2),
+    ];
+    for event in &sequence {
+        input.push(event.clone());
+    }
+
+    for expected in &sequence[..3] {
+        assert_eq!(&gate.poll_next().unwrap().expect("an event"), expected);
+    }
+    assert!(task.triggered.lock().unwrap().is_empty());
+    assert!(task.aborted.lock().unwrap().is_empty());
+
+    assert_eq!(
+        &gate
+            .poll_next()
+            .unwrap()
+            .expect("the last checkpoint-2 barrier"),
+        &sequence[3]
+    );
+    assert_eq!(*task.triggered.lock().unwrap(), vec![2]);
+    assert!(!gate.barrier_handler().is_checkpoint_pending());
+}
+
+#[test]
+fn a_channel_finished_before_any_checkpoint_shrinks_the_next_targets() {
+    let (mut gate, input, task) = fixture_with_flag(3, true);
+    let sequence = vec![
+        end_of_partition(2),
+        barrier(0, 6),
+        barrier(1, 6),
+        end_of_partition(1),
+        barrier(0, 7),
+    ];
+    for event in &sequence {
+        input.push(event.clone());
+    }
+    for expected in &sequence {
+        assert_eq!(&gate.poll_next().unwrap().expect("an event"), expected);
+    }
+    assert_eq!(*task.triggered.lock().unwrap(), vec![6, 7]);
+    assert!(task.aborted.lock().unwrap().is_empty());
+    assert!(!gate.barrier_handler().is_checkpoint_pending());
 }

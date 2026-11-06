@@ -91,7 +91,7 @@ pub trait SubtaskCheckpointCoordinator {
     /// Flink `checkpointState`: snapshot the chain and start the async report.
     /// `is_task_finished` is the task side's own finished flag (Flink's
     /// `StreamTask`-supplied `isTaskFinished`), deferred with the rest of
-    /// the task side; every caller in this port passes `false`.
+    /// the task side; every production caller in this port passes `false`.
     fn checkpoint_state(
         &mut self,
         metadata: CheckpointMetaData,
