@@ -424,6 +424,18 @@ impl LocalFileSystem for FakeFileSystem {
     fn open_for_append(&self, _path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
         unreachable!("not exercised by these tests")
     }
+
+    fn mkdirs(&self, _path: &Path) -> io::Result<()> {
+        unreachable!("not exercised by these tests")
+    }
+
+    fn is_dir(&self, _path: &Path) -> io::Result<bool> {
+        unreachable!("not exercised by these tests")
+    }
+
+    fn delete_directory(&self, _path: &Path, _recursive: bool) -> io::Result<()> {
+        unreachable!("not exercised by these tests")
+    }
 }
 
 #[test]
@@ -726,6 +738,15 @@ fn a_create_failure_never_calls_delete_and_leaves_the_directory_alone() {
         fn open_for_append(&self, path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
             self.inner.open_for_append(path)
         }
+        fn mkdirs(&self, path: &Path) -> io::Result<()> {
+            self.inner.mkdirs(path)
+        }
+        fn is_dir(&self, path: &Path) -> io::Result<bool> {
+            self.inner.is_dir(path)
+        }
+        fn delete_directory(&self, path: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.delete_directory(path, recursive)
+        }
     }
     let fs = Arc::new(CountingDeleteFs {
         inner: StdFileSystem,
@@ -1011,6 +1032,18 @@ impl LocalFileSystem for RecordingDeleteFs {
     fn open_for_append(&self, _path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
         unreachable!("not exercised by this fake")
     }
+
+    fn mkdirs(&self, _path: &Path) -> io::Result<()> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn is_dir(&self, _path: &Path) -> io::Result<bool> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn delete_directory(&self, _path: &Path, _recursive: bool) -> io::Result<()> {
+        unreachable!("not exercised by this fake")
+    }
 }
 
 /// Flink `FileStateHandleTest.testDisposeDoesNotDeleteParentDirectory`:
@@ -1100,6 +1133,18 @@ impl LocalFileSystem for DeleteAlwaysFailsFs {
     }
 
     fn open_for_append(&self, _path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn mkdirs(&self, _path: &Path) -> io::Result<()> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn is_dir(&self, _path: &Path) -> io::Result<bool> {
+        unreachable!("not exercised by this fake")
+    }
+
+    fn delete_directory(&self, _path: &Path, _recursive: bool) -> io::Result<()> {
         unreachable!("not exercised by this fake")
     }
 }

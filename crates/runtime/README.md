@@ -36,7 +36,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | `LocalFileSystem`/`FsOutputStream` traits and the one production implementation (`StdFileSystem`), over `std::fs` |
 | `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | A recoverable, commit-on-close local file write: a hidden staging file, a best-effort no-overwrite rename to publish it (stricter than Flink's own, which silently replaces on this platform), and resuming an open write from a persisted `LocalRecoverable` |
 | `core::metadata_output_stream` | `runtime.state.filesystem.FsCheckpointMetadataOutputStream` | The checkpoint `_metadata` file's output stream: a `LocalRecoverableFsDataOutputStream` published only once `close_and_finalize_checkpoint` succeeds |
-| `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold |
+| `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream,FsCompletedCheckpointStorageLocation}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold; pointer-resolved completed-checkpoint locations |
+| `state::filesystem_checkpoint_storage` | `runtime.state.filesystem.{AbstractFsCheckpointStorageAccess,FsCheckpointStorageAccess,FsCheckpointStorageLocation}` and `runtime.state.storage.FileSystemCheckpointStorage` | Durable, directory-based checkpoint storage: `<job-id>/chk-<id>/{shared,taskowned}` and the access/location/top-level-policy types that lay it out |
 | `state::operator_backend_serialization_proxy` | `runtime.state.OperatorBackendSerializationProxy` | Koral version-1 read/write of the operator-state-stream header (registered state names and distribution modes), read either from a bounded buffer or straight off a stream ahead of the partition data |
 | `checkpoint::failure_manager` | `checkpoint.CheckpointFailureManager` | Continuous-failure accounting and the tolerable-failure decision |
 | `checkpoint::pending` | `checkpoint.PendingCheckpoint` | Task and coordinator acknowledgement, finalize into a completed checkpoint, abort/dispose and the pending discard object |
@@ -480,29 +481,79 @@ self-consistent, the same role Flink's own `getExclusiveCheckpointDir`
 plays. `close_and_finalize_checkpoint` persists, closes and commits the
 staging file in one step (Flink's own `closeForCommit().commit()`, with a
 single error path around both) and returns a `FinalizedCheckpointMetadataFile`
--- the metadata handle and exclusive checkpoint directory a later,
-disposable `CompletedCheckpointStorageLocation` is built from, since that
-type's filesystem implementation belongs to the storage-access/location
-work and does not exist yet (the same reasoning `FsCheckpointStreamFactory`
-already gives for not implementing `CheckpointStreamFactory`); that later
-work will also need a way to get from a `FileStateHandle` back to its
-file system, which neither this type nor `FileStateHandle` currently
-exposes. The wrapped finalize error keeps Flink's own message text,
-original `io::ErrorKind` and the original error as its `source()` --
-matching what `new IOException(message, e)` preserves (a message with no
-cause text of its own, chained to `e`) -- rather than flattening the
-failure to a generic kind or losing the cause. Dropping the stream
-without finalizing is Flink's plain `close()`: it releases only the open
-staging-file handle, leaving the staging file itself on disk, exactly
-like an abandoned `LocalRecoverableFsDataOutputStream`. This type also
-has no `getPos`/`sync`/`isClosed`: no ported or pinned caller reads them
-(`Checkpoints.storeCheckpointMetadata` wraps the stream in a plain
-`DataOutputStream` and never calls `getPos`, and `isClosed` is moot once
-`close_and_finalize_checkpoint` takes `self` by value), so they are
-dropped rather than ported unused. `close_and_finalize_checkpoint`
-takes `self` by value, so a second call -- Flink's own defensive
-"already closed and discarded" `IOException` -- is a compile-time error
-instead, the same stronger guarantee `close_for_commit` already gets.
+-- the metadata handle and exclusive checkpoint directory, nothing more.
+The generic `CheckpointMetadataOutputStream` trait implementation wraps
+that into an `FsCompletedCheckpointStorageLocation` for boxed callers;
+`FileStateHandle::file_system` is the accessor that adapter (and the
+location's own disposal) needs to get back from a handle to the file
+system it was built with. The wrapped finalize error keeps Flink's own
+message text, original `io::ErrorKind` and the original error as its
+`source()` -- matching what `new IOException(message, e)` preserves (a
+message with no cause text of its own, chained to `e`) -- rather than
+flattening the failure to a generic kind or losing the cause; `Display`
+renders the message alone (`source()` is where the cause lives), so an
+error reporter that walks both does not see the cause twice. Dropping
+the stream without finalizing is Flink's plain `close()`: it releases
+only the open staging-file handle, leaving the staging file itself on
+disk, exactly like an abandoned `LocalRecoverableFsDataOutputStream`.
+This type also has no `getPos`/`sync`/`isClosed`: no ported or pinned
+caller reads them (`Checkpoints.storeCheckpointMetadata` wraps the
+stream in a plain `DataOutputStream` and never calls `getPos`, and
+`isClosed` is moot once `close_and_finalize_checkpoint` takes `self` by
+value), so they are dropped rather than ported unused.
+`close_and_finalize_checkpoint` takes `self` by value, so a second call
+-- Flink's own defensive "already closed and discarded" `IOException`
+-- is a compile-time error instead, the same stronger guarantee
+`close_for_commit` already gets.
+
+## File-system checkpoint storage
+
+`state::filesystem_checkpoint_storage` ports `FsCheckpointStorageAccess`,
+`FsCheckpointStorageLocation` and `FileSystemCheckpointStorage`: the
+durable, directory-based checkpoint storage every earlier piece in this
+file builds toward. `FsCheckpointStorageAccess::new` lays out
+`<checkpoint_path>/<job-id>/{shared,taskowned}`;
+`initialize_base_locations_for_checkpoint` creates those two directories,
+and `initialize_location_for_checkpoint` creates and returns a
+`FsCheckpointStorageLocation` for `<job-dir>/chk-<id>/`, composed from
+(not Java-subclassing, since Rust has no inheritance) an
+`FsCheckpointStreamFactory` plus its own metadata-file path, task-owned
+directory and `dispose_on_failure` (a recursive delete of the whole
+checkpoint directory). `FsCompletedCheckpointStorageLocation` and the
+free function `resolve_checkpoint_pointer` (Flink's own `static
+resolveCheckpointPointer`, shared by every caller here exactly as Flink
+shares it) turn a pointer string -- the metadata file itself, its parent
+directory, or that directory with a trailing slash -- back into a
+`CompletedCheckpointStorageLocation`; a pointer naming any scheme other
+than Koral's own `file:` convention (or a bare path) is rejected, since
+this port resolves no other file system. `FsCheckpointStreamFactory` and
+`FsCheckpointMetadataOutputStream` both implement their generic traits
+(`CheckpointStreamFactory`/`CheckpointMetadataOutputStream`) by
+delegating to their own concrete methods -- the adapters those two
+types' own sections above already said this module would build.
+`core::fs::LocalFileSystem` grew `mkdirs`/`is_dir`/`delete_directory` to
+support all of this: creating directories, telling a file from a
+directory while resolving a pointer, and deleting a directory either
+recursively (`dispose_on_failure`) or only if already empty
+(`FsCompletedCheckpointStorageLocation::dispose_storage_location`,
+failing loudly rather than deleting state a retention/discard sequence
+has not already removed first -- that sequencing, and wiring this
+location into `CompletedCheckpoint`'s real discard path, are still
+deferred). Deleting a directory that is already gone is a silent
+no-op either way, matching Flink's own `delete` returning `false` with
+no exception for a missing path, which both disposal callers ignore.
+`FileSystemCheckpointStorage` is the top-level, user-facing policy:
+`create_checkpoint_storage(job_id)` builds an `FsCheckpointStorageAccess`
+for that job, using Flink's own configured defaults for the file-state
+and write-buffer thresholds directly, since reading and resolving
+configuration is a separate, not-yet-ported layer's job.
+`CREATE_CHECKPOINT_SUB_DIR` stays fixed at
+Flink's own default (`true`); savepoints, `CheckpointStorageLocationReference`
+and the file-merging/duplication toolset are all deferred with their own
+features, so none of `FsCheckpointStorageAccess`'s Flink methods for
+them (`initializeLocationForSavepoint`, `resolveCheckpointStorageLocation`,
+`createTaskOwnedCheckpointStateToolset`) exist on this port's trait at
+all.
 
 ## Source coordination
 
@@ -591,13 +642,13 @@ Rust-forced boundaries:
   stream has no explicit `close()`; `Drop` deletes the
   created file if `close_and_get_handle` never ran, the same simplification
   the in-memory stream already uses, so there is no "write after close" error
-  path to port. `FsCheckpointStreamFactory` does not implement the
-  `CheckpointStreamFactory` trait; `resolve_checkpoint` belongs to the
-  storage-access/location work that does not exist yet. `CheckpointStateOutputStream`
-  now also has `pos` (Flink's `getPos`), implemented for both the memory and
-  file streams, since the operator state backend's real snapshot write
-  (reporting partition byte offsets, like Flink's `PartitionableListState.write`)
-  needs it.
+  path to port. `FsCheckpointStreamFactory` implements the `CheckpointStreamFactory`
+  trait; `resolve_checkpoint` delegates to the storage-access/location work's
+  own pointer-resolution function (see "File-system checkpoint storage" below).
+  `CheckpointStateOutputStream` now also has `pos` (Flink's `getPos`),
+  implemented for both the memory and file streams, since the operator
+  state backend's real snapshot write (reporting partition byte offsets,
+  like Flink's `PartitionableListState.write`) needs it.
 - `state::operator_backend_serialization_proxy` writes and reads the header
   Flink's `OperatorBackendSerializationProxy` puts ahead of an operator
   state stream's partition data: every registered state's name and

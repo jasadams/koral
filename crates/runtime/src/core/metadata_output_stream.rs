@@ -41,16 +41,14 @@
 //! [`LocalRecoverableFsDataOutputStream`] directly, with no wrapper layer
 //! at all.
 //!
-//! This also does not implement the generic `CheckpointMetadataOutputStream`
-//! trait (`state::storage`): that trait's `close_and_get_location` returns
-//! a boxed `CompletedCheckpointStorageLocation`, whose filesystem
-//! implementation (with real checkpoint-directory disposal) belongs to
-//! the storage-access/location work, which does not exist yet (the same
-//! reasoning `FsCheckpointStreamFactory` already gives for not
-//! implementing `CheckpointStreamFactory`; see `state::filesystem`'s
-//! module doc comment). [`FsCheckpointMetadataOutputStream::close_and_finalize_checkpoint`]
-//! instead returns a [`FinalizedCheckpointMetadataFile`], the raw
-//! materials that later work builds a full, disposable location from.
+//! [`FsCheckpointMetadataOutputStream::close_and_finalize_checkpoint`]
+//! returns a [`FinalizedCheckpointMetadataFile`] (the metadata handle and
+//! exclusive checkpoint directory); the generic `CheckpointMetadataOutputStream`
+//! trait implementation (`state::storage`) below builds a
+//! `FsCompletedCheckpointStorageLocation` from exactly those two pieces
+//! plus this stream's own file system, for callers that hold a
+//! `Box<dyn CheckpointMetadataOutputStream>` rather than this concrete
+//! type.
 //!
 //! Nothing here builds the `_metadata` payload itself: a caller writes it
 //! through this stream's `Write` implementation (`checkpoint::metadata`'s
@@ -61,7 +59,8 @@
 
 use crate::core::fs::LocalFileSystem;
 use crate::core::recoverable::{LocalRecoverableFsDataOutputStream, LocalRecoverableWriter};
-use crate::state::filesystem::FileStateHandle;
+use crate::state::filesystem::{FileStateHandle, FsCompletedCheckpointStorageLocation};
+use crate::state::storage::{CheckpointMetadataOutputStream, CompletedCheckpointStorageLocation};
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -70,10 +69,12 @@ use std::sync::Arc;
 /// Flink's `new IOException(message, e)`: a message with no cause text of
 /// its own, chained to the original exception as its cause. `io::Error`
 /// has no built-in two-part constructor, so this carries the message and
-/// the original error separately, reporting the original both as
-/// [`std::error::Error::source`] and (via `Display`) appended after the
-/// message, the same total text Flink's own stack trace -- message line,
-/// then "Caused by: " -- shows end to end.
+/// the original error separately. `Display` renders the message alone,
+/// matching `Throwable.getMessage()`; the original error is reachable
+/// only through [`std::error::Error::source`], matching
+/// `Throwable.getCause()`. Appending the cause's text to `Display` too
+/// would print it twice for any error reporter that already walks the
+/// `source()` chain itself.
 #[derive(Debug)]
 struct FinalizeError {
     message: String,
@@ -82,7 +83,7 @@ struct FinalizeError {
 
 impl fmt::Display for FinalizeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}: {}", self.message, self.source)
+        formatter.write_str(&self.message)
     }
 }
 
@@ -93,17 +94,13 @@ impl std::error::Error for FinalizeError {
 }
 
 /// The metadata handle and exclusive checkpoint directory a disposable
-/// `CompletedCheckpointStorageLocation` is later built from (storage-
-/// access/location work); see the module doc comment for why this stream
-/// returns these raw materials rather than a full location itself.
-///
-/// These raw materials are not yet complete: a real
-/// `CompletedCheckpointStorageLocation::dispose_storage_location` needs a
-/// file system to delete the checkpoint directory with (Flink's own
-/// `FsCompletedCheckpointStorageLocation` keeps one for exactly this),
-/// and neither this type nor `FileStateHandle` currently exposes one.
-/// That later work will need to add an accessor or carry the file system
-/// separately, not assume this struct already has everything it needs.
+/// `CompletedCheckpointStorageLocation` is built from; see the module
+/// doc comment for why this stream returns these raw materials rather
+/// than a full location itself. The file system that location's own
+/// disposal needs is not carried here separately -- it is reached
+/// through `metadata_handle.file_system()`, which is how the generic
+/// `CheckpointMetadataOutputStream` adapter below builds an
+/// `FsCompletedCheckpointStorageLocation` from exactly these two fields.
 pub struct FinalizedCheckpointMetadataFile {
     pub metadata_handle: FileStateHandle,
     pub exclusive_checkpoint_dir: PathBuf,
@@ -211,5 +208,26 @@ impl Write for FsCheckpointMetadataOutputStream {
 
     fn flush(&mut self) -> io::Result<()> {
         self.output.flush()
+    }
+}
+
+impl CheckpointMetadataOutputStream for FsCheckpointMetadataOutputStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        io::Write::write_all(self, bytes)
+    }
+
+    fn close_and_get_location(
+        self: Box<Self>,
+    ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        let finalized = (*self).close_and_finalize_checkpoint()?;
+        let file_system = Arc::clone(finalized.metadata_handle.file_system());
+        let pointer =
+            crate::state::filesystem::external_pointer(&finalized.exclusive_checkpoint_dir)?;
+        Ok(Box::new(FsCompletedCheckpointStorageLocation::new(
+            file_system,
+            finalized.exclusive_checkpoint_dir,
+            finalized.metadata_handle,
+            pointer,
+        )))
     }
 }

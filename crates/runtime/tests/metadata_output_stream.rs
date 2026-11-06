@@ -210,6 +210,15 @@ impl LocalFileSystem for RecordingFs {
     fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
         self.inner.open_for_append(path)
     }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        self.inner.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        self.inner.delete_directory(path, recursive)
+    }
 }
 
 /// Flink's plain `close()` (never persisted or committed) releases only
@@ -316,6 +325,15 @@ impl LocalFileSystem for FailingCloseFs {
     fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
         self.inner.open_for_append(path)
     }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        self.inner.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        self.inner.delete_directory(path, recursive)
+    }
 }
 
 #[test]
@@ -362,6 +380,13 @@ fn finalizing_with_a_failing_close_returns_an_error_and_leaves_the_target_absent
     assert!(
         source.to_string().contains("Test IOException."),
         "unexpected source: {source}"
+    );
+    // `Display` carries the message alone (Flink's `getMessage()`), not
+    // the cause's text too: an error reporter that already walks
+    // `source()` must not see the cause's text twice.
+    assert!(
+        !error.to_string().contains("Test IOException."),
+        "the cause's text must not be duplicated into the top-level message: {error}"
     );
     assert!(!fs.exists(&path).unwrap());
 }
@@ -435,6 +460,15 @@ impl LocalFileSystem for FirstPosFailsFs {
     }
     fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
         self.inner.open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        self.inner.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        self.inner.delete_directory(path, recursive)
     }
 }
 

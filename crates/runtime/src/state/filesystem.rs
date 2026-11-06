@@ -29,11 +29,11 @@
 //! - The fast-duplicate/duplicate toolset (`FsCheckpointStateToolset`,
 //!   `canFastDuplicate`) is deferred with other state toolsets; this
 //!   factory does not implement them.
-//! - `FsCheckpointStreamFactory` does not implement the `CheckpointStreamFactory`
-//!   trait; that trait also carries `resolve_checkpoint`, which belongs to the
-//!   storage-access/location work (`FsCheckpointStorageAccess`), not the
-//!   stream factory itself. Tests and callers use its own methods directly,
-//!   as the pinned Flink tests do with the concrete class.
+//! - `FsCheckpointStreamFactory` implements the generic `CheckpointStreamFactory`
+//!   trait's `resolve_checkpoint` by delegating to [`resolve_checkpoint_pointer`],
+//!   the same free function `FsCheckpointStorageAccess`/`FileSystemCheckpointStorage`
+//!   use: Flink's own `resolveCheckpointPointer` is `static`, so every one of
+//!   these callers sharing it is faithful, not a shortcut.
 //! - A `FsCheckpointStateOutputStream` has no explicit, separate `close()`;
 //!   `CheckpointStateOutputStream::close_and_get_handle` consumes the boxed
 //!   stream, and dropping it without calling that method is the abort path
@@ -53,8 +53,8 @@
 use crate::concurrent::CompletableFuture;
 use crate::core::fs::{LocalFileSystem, WriteMode};
 use crate::state::storage::{
-    CheckpointStateOutputStream, PhysicalStateHandleId, StateInputStream, StateObject,
-    StreamStateHandle, random_handle_name,
+    CheckpointStateOutputStream, CheckpointStreamFactory, CompletedCheckpointStorageLocation,
+    PhysicalStateHandleId, StateInputStream, StateObject, StreamStateHandle, random_handle_name,
 };
 use std::any::Any;
 use std::fmt;
@@ -84,6 +84,15 @@ impl FileStateHandle {
     /// Flink's `getFilePath`.
     pub fn file_path(&self) -> &Path {
         &self.file_path
+    }
+
+    /// The file system this handle reads and discards through. Flink has
+    /// no equivalent accessor (it resolves a file system per path from a
+    /// static registry instead of carrying one), but storage-access/
+    /// location work that disposes a whole checkpoint directory needs the
+    /// same file system a handle inside it was built with.
+    pub fn file_system(&self) -> &Arc<dyn LocalFileSystem> {
+        &self.file_system
     }
 }
 
@@ -220,6 +229,165 @@ impl fmt::Debug for RelativeFileStateHandle {
     }
 }
 
+/// Flink `AbstractFsCheckpointStorageAccess.METADATA_FILE_NAME`.
+pub const METADATA_FILE_NAME: &str = "_metadata";
+
+/// Flink `FsCompletedCheckpointStorageLocation`.
+pub struct FsCompletedCheckpointStorageLocation {
+    file_system: Arc<dyn LocalFileSystem>,
+    exclusive_checkpoint_dir: PathBuf,
+    metadata_handle: Arc<FileStateHandle>,
+    external_pointer: String,
+}
+
+impl FsCompletedCheckpointStorageLocation {
+    pub fn new(
+        file_system: Arc<dyn LocalFileSystem>,
+        exclusive_checkpoint_dir: PathBuf,
+        metadata_handle: FileStateHandle,
+        external_pointer: String,
+    ) -> Self {
+        Self {
+            file_system,
+            exclusive_checkpoint_dir,
+            metadata_handle: Arc::new(metadata_handle),
+            external_pointer,
+        }
+    }
+
+    /// Flink's `getExclusiveCheckpointDir`.
+    pub fn exclusive_checkpoint_dir(&self) -> &Path {
+        &self.exclusive_checkpoint_dir
+    }
+}
+
+impl CompletedCheckpointStorageLocation for FsCompletedCheckpointStorageLocation {
+    fn external_pointer(&self) -> &str {
+        &self.external_pointer
+    }
+
+    fn metadata_handle(&self) -> Arc<dyn StreamStateHandle> {
+        Arc::clone(&self.metadata_handle) as Arc<dyn StreamStateHandle>
+    }
+
+    /// Flink's `disposeStorageLocation`: deletes the exclusive checkpoint
+    /// directory, non-recursively -- the directory is expected to be
+    /// empty by now (every state handle inside it, including the
+    /// metadata handle, is discarded individually first by the
+    /// retention/discard work that calls this), so a non-empty directory
+    /// here means something upstream left files behind, and this fails
+    /// loudly rather than silently deleting them.
+    fn dispose_storage_location(&self) -> io::Result<()> {
+        self.file_system
+            .delete_directory(&self.exclusive_checkpoint_dir, false)
+    }
+}
+
+/// Flink `AbstractFsCheckpointStorageAccess.resolveCheckpointPointer`
+/// (`@Internal`, called from both `CheckpointStorageAccess::resolveCheckpoint`
+/// and `FileSystemCheckpointStorage::resolveCheckpoint`): resolves a
+/// pointer string to the checkpoint/savepoint it names.
+///
+/// Flink accepts any URI scheme its `FileSystem` registry can resolve;
+/// this port supports only the local file system (a Koral decision, see
+/// docs/flink-port.md), so a pointer is either a bare path or one
+/// prefixed with Koral's own `file:` convention (see
+/// `PhysicalStateHandleId`'s `file:<path>` form), and any other scheme
+/// (`s3://`, `hdfs://`, ...) is rejected rather than silently
+/// mishandled.
+pub(crate) fn resolve_checkpoint_pointer(
+    file_system: Arc<dyn LocalFileSystem>,
+    checkpoint_pointer: &str,
+) -> io::Result<FsCompletedCheckpointStorageLocation> {
+    if checkpoint_pointer.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty checkpoint pointer",
+        ));
+    }
+
+    let path = match checkpoint_pointer.strip_prefix("file:") {
+        Some(rest) => PathBuf::from(rest),
+        None if checkpoint_pointer.contains("://") => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Checkpoint/savepoint path '{checkpoint_pointer}' is not a valid file URI. \
+                     Either the pointer path is invalid, or the checkpoint was created by a \
+                     different state backend."
+                ),
+            ));
+        }
+        None => PathBuf::from(checkpoint_pointer),
+    };
+    // A directory pointer may or may not carry a trailing slash (Flink's
+    // own pinned test exercises both); strip it so both forms resolve to
+    // the same path.
+    let path = match path.to_str() {
+        Some(as_str) if as_str.len() > 1 && as_str.ends_with('/') => {
+            PathBuf::from(as_str.trim_end_matches('/'))
+        }
+        _ => path,
+    };
+
+    if !file_system.exists(&path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Cannot find checkpoint or savepoint file/directory '{checkpoint_pointer}' on \
+                 file system 'file'."
+            ),
+        ));
+    }
+
+    let (checkpoint_dir, metadata_file_path) = if file_system.is_dir(&path)? {
+        let metadata_file_path = path.join(METADATA_FILE_NAME);
+        if !file_system.exists(&metadata_file_path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Cannot find meta data file '{METADATA_FILE_NAME}' in directory '{}'. \
+                     Please try to load the checkpoint/savepoint directly from the metadata \
+                     file instead of the directory.",
+                    path.display(),
+                ),
+            ));
+        }
+        (path.clone(), metadata_file_path)
+    } else {
+        let checkpoint_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(""));
+        (checkpoint_dir, path.clone())
+    };
+
+    let size = file_system.file_size(&metadata_file_path)?;
+    let metadata_handle = FileStateHandle::new(Arc::clone(&file_system), metadata_file_path, size);
+    let pointer = external_pointer(&checkpoint_dir)?;
+
+    Ok(FsCompletedCheckpointStorageLocation::new(
+        file_system,
+        checkpoint_dir,
+        metadata_handle,
+        pointer,
+    ))
+}
+
+/// Flink's `checkpointDir.makeQualified(fs).toString()`, prefixed with
+/// Koral's own `file:` convention: an absolute, canonical pointer, so
+/// two spellings of the same checkpoint directory (`chk-1` from the
+/// right working directory, or `/abs/.../chk-1`) produce the same
+/// external pointer rather than one depending on the current directory.
+/// `std::path::absolute` makes a relative path absolute against the
+/// current directory and collapses repeated separators without
+/// touching the file system or following symlinks -- the same
+/// lexical-only qualification `makeQualified` does.
+pub(crate) fn external_pointer(checkpoint_dir: &Path) -> io::Result<String> {
+    let qualified = std::path::absolute(checkpoint_dir)?;
+    Ok(format!("file:{}", qualified.display()))
+}
+
 /// Flink `CheckpointedStateScope`-keyed target: which of the factory's two
 /// directories a stream writes under. Re-exported here for callers that only
 /// need the file factory; see `state::storage::CheckpointedStateScope` for
@@ -290,6 +458,28 @@ impl FsCheckpointStreamFactory {
             self.file_state_threshold,
             allow_relative_paths,
         )
+    }
+}
+
+impl CheckpointStreamFactory for FsCheckpointStreamFactory {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        scope: CheckpointedStateScope,
+    ) -> io::Result<Box<dyn CheckpointStateOutputStream>> {
+        // Resolves to the inherent method above, not this one: Rust method
+        // resolution always prefers an inherent method over a trait method
+        // for the same name, so this is not infinite recursion.
+        Ok(Box::new(self.create_checkpoint_state_output_stream(scope)))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        pointer: &str,
+    ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Ok(Box::new(resolve_checkpoint_pointer(
+            Arc::clone(&self.file_system),
+            pointer,
+        )?))
     }
 }
 

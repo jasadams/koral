@@ -547,6 +547,15 @@ impl LocalFileSystem for NeverExistsFs {
     fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
         self.inner.open_for_append(path)
     }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        self.inner.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        self.inner.delete_directory(path, recursive)
+    }
 }
 
 /// Two `open()`s on the same target must each generate a distinct staging
@@ -664,6 +673,15 @@ impl LocalFileSystem for CollisionFs {
     }
     fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
         self.inner.open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        self.inner.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        self.inner.delete_directory(path, recursive)
     }
 }
 
@@ -884,6 +902,15 @@ fn close_for_commit_flushes_then_syncs_then_closes_in_order() {
         fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
             StdFileSystem.open_for_append(path)
         }
+        fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+            StdFileSystem.mkdirs(path)
+        }
+        fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+            StdFileSystem.is_dir(path)
+        }
+        fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+            StdFileSystem.delete_directory(path, recursive)
+        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -959,6 +986,15 @@ impl LocalFileSystem for RecordingArgsFs {
     }
     fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
         StdFileSystem.open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        StdFileSystem.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        StdFileSystem.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        StdFileSystem.delete_directory(path, recursive)
     }
 }
 

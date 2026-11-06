@@ -108,6 +108,29 @@ pub trait LocalFileSystem: Send + Sync {
     /// reports the length already on disk, so a resumed write can verify
     /// and extend from the correct offset.
     fn open_for_append(&self, path: &Path) -> io::Result<(Box<dyn FsOutputStream>, i64)>;
+
+    /// Flink `FileSystem.mkdirs`: creates `path` and any missing parent
+    /// directories, succeeding (as a no-op) if `path` already exists as a
+    /// directory.
+    fn mkdirs(&self, path: &Path) -> io::Result<()>;
+
+    /// Flink `FileStatus.isDir()`, reached through `FileSystem.getFileStatus`:
+    /// `true` if `path` is a directory, `false` if it is a regular file.
+    /// Unlike `exists`, this errors if `path` does not exist at all (the
+    /// same `FileNotFoundException` `getFileStatus` throws).
+    fn is_dir(&self, path: &Path) -> io::Result<bool>;
+
+    /// Flink `FileSystem.delete` for a directory (the single-file `delete`
+    /// above never handles directories). `recursive = false` fails if the
+    /// directory is not empty, matching Flink's own `LocalFileSystem.delete`
+    /// in that mode; `recursive = true` always removes the directory and
+    /// everything in it. A missing directory is not an error either way
+    /// (Flink's own `delete` returns `false`, with no exception, for a
+    /// path that does not exist, and both of its only two callers here --
+    /// a failed checkpoint's and a completed checkpoint's disposal --
+    /// ignore that return value), so disposing an already-disposed or
+    /// never-created location stays a silent, idempotent no-op.
+    fn delete_directory(&self, path: &Path, recursive: bool) -> io::Result<()>;
 }
 
 /// Flink's local `FileSystem`: the one production implementation, a thin
@@ -188,6 +211,26 @@ impl LocalFileSystem for StdFileSystem {
         let written = i64::try_from(len)
             .map_err(|_| io::Error::other(format!("file size {len} exceeds the i64 field")))?;
         Ok((Box::new(StdOutputStream { file, written }), written))
+    }
+
+    fn mkdirs(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> io::Result<bool> {
+        Ok(std::fs::metadata(path)?.is_dir())
+    }
+
+    fn delete_directory(&self, path: &Path, recursive: bool) -> io::Result<()> {
+        let result = if recursive {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_dir(path)
+        };
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 }
 

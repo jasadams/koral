@@ -306,3 +306,75 @@ fn opening_a_missing_file_fails() {
     let fs = StdFileSystem;
     assert!(fs.open(&dir.path().join("missing")).is_err());
 }
+
+/// Flink's `LocalFileSystem.mkdirs`: creates missing parents too, and is
+/// a no-op (not an error) if the directory already exists.
+#[test]
+fn mkdirs_creates_missing_parents_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a").join("b");
+    let fs = StdFileSystem;
+
+    fs.mkdirs(&path).unwrap();
+    assert!(path.is_dir());
+    fs.mkdirs(&path).unwrap();
+    assert!(path.is_dir());
+}
+
+#[test]
+fn is_dir_distinguishes_a_file_from_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("a-file");
+    std::fs::write(&file_path, b"x").unwrap();
+    let fs = StdFileSystem;
+
+    assert!(fs.is_dir(dir.path()).unwrap());
+    assert!(!fs.is_dir(&file_path).unwrap());
+    assert!(fs.is_dir(&dir.path().join("missing")).is_err());
+}
+
+/// Flink's `LocalFileSystem.delete(path, recursive)` on a directory:
+/// `recursive = true` removes everything in it; `recursive = false`
+/// fails if it is not empty, and succeeds (removing it) if it is.
+#[test]
+fn delete_directory_recursive_removes_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(target.join("nested")).unwrap();
+    std::fs::write(target.join("file"), b"x").unwrap();
+    let fs = StdFileSystem;
+
+    fs.delete_directory(&target, true).unwrap();
+    assert!(!target.exists());
+}
+
+#[test]
+fn delete_directory_non_recursive_fails_loudly_if_not_empty_else_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("file"), b"x").unwrap();
+    let fs = StdFileSystem;
+
+    assert!(fs.delete_directory(&target, false).is_err());
+    assert!(target.exists());
+
+    std::fs::remove_file(target.join("file")).unwrap();
+    fs.delete_directory(&target, false).unwrap();
+    assert!(!target.exists());
+}
+
+/// Flink's own `delete` returns `false`, with no exception, for a path
+/// that does not exist; both of `delete_directory`'s only two callers
+/// (a failed checkpoint's and a completed checkpoint's disposal) ignore
+/// that return value, so disposing an already-gone directory must stay a
+/// silent no-op here too, for both recursion modes.
+#[test]
+fn delete_directory_on_a_missing_path_is_a_silent_no_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("never-existed");
+    let fs = StdFileSystem;
+
+    fs.delete_directory(&missing, true).unwrap();
+    fs.delete_directory(&missing, false).unwrap();
+}

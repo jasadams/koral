@@ -22,6 +22,7 @@
 
 pub mod checkpoint_hooks;
 pub mod filesystem;
+pub mod filesystem_checkpoint_storage;
 pub mod operator_backend_serialization_proxy;
 pub mod operator_state_backend;
 pub mod storage;
