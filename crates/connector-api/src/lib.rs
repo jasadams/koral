@@ -18,12 +18,14 @@
 //! connectors implement and `koral-runtime` drives.
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod eventtime;
 pub mod io;
 pub mod sink;
 pub mod source;
 pub mod util;
 
+pub use config::{ConfigError, MemorySize, MemoryUnit, TimeUtils};
 pub use eventtime::{
     AscendingTimestampsWatermarks, BoundedOutOfOrdernessWatermarks, NO_TIMESTAMP,
     NoOpWatermarkUpdateListener, TimestampAssigner, Watermark, WatermarkGenerator, WatermarkOutput,
