@@ -72,6 +72,7 @@ validation. No production dependency closure may include test support.
 | `koral-plan` | Typed graph, bindings, native expression/rowset registration ports, shared physical codecs/readers | types |
 | `koral-state-api` | Owned bounded state access, snapshots, write scopes, resource/capture contracts | types |
 | `koral-connector-api` | Connector contracts: Flink sink2 traits, source API, event time and clock | types |
+| `koral-table-factory` | Flink table factory, source/sink declaration and format interfaces, with an explicit factory registry | types, connector-api |
 | `koral-aggregate-api` | Function definitions, eligibility, kernel/state contracts | types, plan, state-api |
 | `koral-sql` | SQL parsing, name/type/correlation binding, lowering and capability validation | types, plan, connector-api, aggregate-api |
 | `koral-runtime` | Scheduling, row queues, supervision, control and one checkpoint coordinator module | types, plan, connector-api, state-api |

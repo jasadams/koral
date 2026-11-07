@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/types", "crates/connector-api", "crates/connector-conformance", "crates/connector-base", "crates/runtime"]
+members = ["crates/types", "crates/connector-api", "crates/connector-conformance", "crates/connector-base", "crates/runtime", "crates/table-factory"]
 resolver = "2"
 
 [workspace.package]
@@ -11,6 +11,7 @@ rust-version = "1.96"
 koral-types = { path = "crates/types" }
 koral-connector-api = { path = "crates/connector-api" }
 koral-runtime = { path = "crates/runtime" }
+koral-table-factory = { path = "crates/table-factory" }
 arrow-array = { version = "=55.2.0", default-features = false }
 arrow-schema = { version = "=55.2.0", default-features = false }
 tokio = { version = "=1.48.0", default-features = false }

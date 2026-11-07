@@ -21,7 +21,8 @@ Arrow types, test-only file/log models,
 the [source](crates/connector-api/src/source.rs) and
 [event-time](crates/connector-api/src/eventtime.rs) contracts, and a
 [serialized committer driver, reader-side source output and executor
-notifier](crates/runtime/README.md) are implemented.
+notifier](crates/runtime/README.md) and the
+[table factory and format interfaces](crates/table-factory/README.md) are implemented.
 There is no engine executable, SQL runtime, production
 file/Kafka connector or RocksDB adapter. Model tests do not qualify production I/O.
 No UI or management platform is planned.

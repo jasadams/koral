@@ -23,6 +23,7 @@ pub mod eventtime;
 pub mod io;
 pub mod sink;
 pub mod source;
+pub mod types;
 pub mod util;
 
 pub use config::{ConfigError, MemorySize, MemoryUnit, TimeUtils};
@@ -41,4 +42,5 @@ pub use source::{
     SourceReaderContext, SourceSplit, SplitEnumerator, SplitEnumeratorContext,
     SplitEnumeratorContextExt, SplitsAssignment,
 };
+pub use types::{RowKind, UnsupportedRowKindByte};
 pub use util::clock::{Clock, SystemClock};

@@ -1,6 +1,6 @@
 # Connector contracts
 
-Shared Flink-shaped contracts used by `koral-runtime` and connector implementations.
+Shared Flink-shaped contracts used by `koral-runtime`, `koral-table-factory` and connector implementations.
 
 | Module | Flink unit | State |
 |---|---|---|
@@ -9,6 +9,7 @@ Shared Flink-shaped contracts used by `koral-runtime` and connector implementati
 | `eventtime` | `api.common.eventtime.*` | Done |
 | `sink` | `api.connector.sink2.*` | Done |
 | `source` | `api.connector.source.*` | Done |
+| `types` | `types.RowKind` | Done |
 | `util::clock` | `util.clock.{Clock,SystemClock}` | Done |
 
 ## Config utilities

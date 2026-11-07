@@ -146,6 +146,12 @@ impl<T> ConfigOption<T> {
         self.is_map
     }
 
+    /// Flink `canBePrefixMap`: a map option that is not a list of maps, whose entries
+    /// may be set as `<key>.<entry>` keys.
+    pub fn can_be_prefix_map(&self) -> bool {
+        self.is_map && !self.is_list
+    }
+
     pub(crate) fn parse_value(&self, value: &ConfigValue) -> Result<T, ConfigError> {
         (self.parse)(value)
     }

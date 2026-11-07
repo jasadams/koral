@@ -1,0 +1,18 @@
+Koral table-factory
+
+This product includes software adapted from Apache Flink
+(https://flink.apache.org/), revision c48b1f1746dfd8d38858fd35468f5ab90797513d.
+
+Apache Flink
+Copyright 2014-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+The table factory, format and source/sink declaration interfaces, the changelog
+mode, the object identifier and the validation exceptions have been modified for
+Rust ownership and object safety, an explicit factory registry in place of
+service-loader discovery, and a reduced catalog table.
+See the file headers for exact source paths and mappings.
+Upstream root LICENSE and NOTICE are retained at ../../licenses/flink/LICENSE
+and ../../licenses/flink/NOTICE.

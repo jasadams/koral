@@ -2336,3 +2336,41 @@ fn parse_map_to_string_is_checked() {
         "The map cannot be represented in the legacy map syntax."
     );
 }
+
+/// Flink `ConfigOption.canBePrefixMap`: only a map option that is not a list.
+#[test]
+fn only_a_plain_map_option_can_be_a_prefix_map() {
+    use koral_connector_api::config::ConfigOptions;
+    assert!(
+        ConfigOptions::key("m")
+            .map_type()
+            .no_default_value()
+            .can_be_prefix_map()
+    );
+    assert!(
+        !ConfigOptions::key("l")
+            .map_type()
+            .as_list()
+            .no_default_value()
+            .can_be_prefix_map()
+    );
+    assert!(
+        !ConfigOptions::key("s")
+            .string_type()
+            .no_default_value()
+            .can_be_prefix_map()
+    );
+    assert!(
+        !ConfigOptions::key("sl")
+            .string_type()
+            .as_list()
+            .no_default_value()
+            .can_be_prefix_map()
+    );
+    assert!(
+        !ConfigOptions::key("i")
+            .int_type()
+            .default_value(1)
+            .can_be_prefix_map()
+    );
+}
