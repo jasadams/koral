@@ -228,11 +228,15 @@ impl Path {
     /// `suffix`: a path with the same parent whose last element has the suffix
     /// appended.
     pub fn suffix(&self, suffix: &str) -> Result<Self, PathError> {
-        let name = format!("{}{suffix}", self.get_name());
-        match self.get_parent()? {
-            Some(parent) => Self::with_child(&parent, &name),
+        // `new Path(getParent(), getName() + suffix)`: the child is parsed before the parent
+        // is read, so a root path fails on a bad child with that error first.
+        let parent = self.get_parent()?;
+        let child = Self::new(&format!("{}{suffix}", self.get_name()))?;
+        match parent {
+            Some(parent) => Self::join(&parent, &child),
             None => Err(PathError(
-                "Can not create a Path from a null parent".to_owned(),
+                "java.lang.NullPointerException: Cannot read field \"uri\" because \"parent\" is null"
+                    .to_owned(),
             )),
         }
     }

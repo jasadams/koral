@@ -373,6 +373,14 @@ fn the_uri_string_is_the_text_java_keeps() {
         ("a b/c", "a%20b/c"),
         ("file:/x/../y", "file:/y"),
         ("C:/x", "/C:/x"),
+        // A normalized path rebuilds the text; an empty port is not written then.
+        ("hdfs://h:/x/./y", "hdfs://h/x/y"),
+        ("hdfs://h:/x", "hdfs://h:/x"),
+        ("s3://[::1]:/./k", "s3://[::1]/k"),
+        ("hdfs://u@h:/a/../b", "hdfs://u@h/b"),
+        ("hdfs://h:9/x/./y", "hdfs://h:9/x/y"),
+        ("hdfs://h:/", "hdfs://h:/"),
+        ("//h:/x/./y", "//h/x/y"),
     ] {
         assert_eq!(path(text).to_uri().to_uri_string(), expected, "{text}");
     }
@@ -392,6 +400,66 @@ fn an_opaque_uri_cannot_be_built() {
         assert!(
             error.to_string().contains("opaque"),
             "{scheme:?} {path:?}: {error}"
+        );
+    }
+}
+
+/// `Path.suffix` on OpenJDK 25: `new Path(getParent(), getName() + suffix)`.
+#[test]
+fn suffix_checks_the_child_before_the_parent_like_flink() {
+    for (base, suffix, expected) in [
+        ("/", "x", Err("java.lang.NullPointerException")),
+        (
+            "/",
+            "1:a",
+            Err("java.net.URISyntaxException: Relative path in absolute URI: 1:a"),
+        ),
+        ("/", "", Err("Can not create a Path from an empty string")),
+        ("/a", "x", Ok("/ax")),
+        (
+            "/a",
+            "1:a",
+            Err("java.net.URISyntaxException: Relative path in absolute URI: a1:a"),
+        ),
+        ("s3://b", "x", Err("java.lang.NullPointerException")),
+        (
+            "s3://b/",
+            "1:a",
+            Err("java.net.URISyntaxException: Relative path in absolute URI: 1:a"),
+        ),
+        ("hdfs://h/", "x", Err("java.lang.NullPointerException")),
+        ("/a/b", "..", Ok("/a/b..")),
+        ("a", "", Ok("a")),
+        ("/", "a/b", Err("java.lang.NullPointerException")),
+    ] {
+        match (path(base).suffix(suffix), expected) {
+            (Ok(result), Ok(text)) => assert_eq!(result.to_string(), text, "{base} {suffix}"),
+            (Err(error), Err(text)) => {
+                assert!(error.to_string().contains(text), "{base} {suffix}: {error}")
+            }
+            (got, want) => panic!("{base} {suffix}: got {got:?}, expected {want:?}"),
+        }
+    }
+}
+
+/// `new Path(scheme, authority, path).toUri().toString()` on OpenJDK 25: the text rebuilt
+/// after normalization keeps the escapes of the authority and writes a server authority as
+/// user info, host and port.
+#[test]
+fn the_uri_string_of_a_path_from_parts_is_the_text_java_rebuilds() {
+    for (scheme, authority, text, expected) in [
+        (Some("x:/"), Some("/"), "/C:", "x:/:/%2F/C:"),
+        (Some("x"), Some("h:"), "/./x", "x://h/x"),
+        (Some("s3"), Some("u@h:"), "/./y", "s3://u@h/y"),
+        (None, Some("h:"), "/./x", "//h/x"),
+        (Some("s3"), Some("a?b"), "/p", "s3://a%3Fb/p"),
+        (Some("s3"), Some("a/b"), "/q/./r", "s3://a%2Fb/q/r"),
+    ] {
+        let path = Path::from_parts(scheme, authority, text).unwrap();
+        assert_eq!(
+            path.to_uri().to_uri_string(),
+            expected,
+            "{scheme:?} {authority:?} {text}"
         );
     }
 }

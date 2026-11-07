@@ -27,10 +27,10 @@ absent.
 length, failing beyond 65535 bytes), `StringValue` strings (the length plus one and every UTF-16
 code unit as a variable-length integer) and the nullable-string form built on them. The bytes
 are compared in `tests/data.rs` with the output of the JDK's `DataOutputStream.writeUTF` and an
-independent copy of `StringValue.writeString`; 1,343 byte streams (odd, non-canonical and
+independent copy of `StringValue.writeString`; 1,432 byte streams (odd, non-canonical and
 overflowing lengths) run through `StringValue.readString` give the same strings, null and
 errors, with a negative length reported as `InvalidData` for Java's
-`StringIndexOutOfBoundsException` (streams that declare a length of more than a million units are left out: Java's result for them depends on the heap size, and a Rust read fails with end of file once the input is exhausted); 1,209 payloads (valid, truncated and malformed)
+`StringIndexOutOfBoundsException` (streams that declare more than 50 million units are left out: Java allocates the array before it reads the units, so its result there is an `OutOfMemoryError` or an end of file depending on the heap size, and a Rust read fails with end of file once the input is exhausted); 1,209 payloads (valid, truncated and malformed)
 run through the logic of `DataInputDeserializer.readString` on OpenJDK 25 give the expected
 strings and the exact `malformed input around byte N` messages. A Rust `String` cannot hold an unpaired
 surrogate, so reading one fails with `InvalidData` where Java returns it. Flink's streaming
@@ -48,13 +48,19 @@ its class, since the JDK's helpful message names the Java variable). JDK 25 prin
 a `URISyntaxException` without leading and trailing spaces and with each run of spaces
 collapsed to one; the error text does the same. `Uri::new` is `new URI(scheme, authority, path, null, null)` with its failures (for
 example a relative path under a scheme), returning `PathError`, and `to_uri_string` is the text
-Java's `toString` keeps. Where Java builds an opaque URI (a scheme containing a colon, or a path
+Java's `toString` returns: the text parsed, or, when `normalize` changed the path, the text
+rebuilt from the components (a server authority as user info, host and non-empty port). Where Java builds an opaque URI (a scheme containing a colon, or a path
 that reads as `scheme:rest`) the construction fails, because a `Uri` always has a path. A parent with an authority and
 no path (`s3://bucket`) resolves a relative child to an absolute path, as `URI.resolve` does.
 `tests/fs_path.rs` is `PathTest`. A `Path` stores the decoded scheme, authority and path.
-Opaque URIs (a first path segment with a colon read as a scheme) cannot be represented: the
-construction fails where Java builds a `Path` that throws a `NullPointerException` on first
-use. Query and fragment do not exist for a `Path` and are not modelled. `Path`'s constructors
+Opaque URIs cannot be represented, so `Path::from_parts` (the three-argument constructor, the
+only one that can reach one: a scheme containing a colon, or a path that reads as
+`scheme:rest`) fails where Java builds a `Path`; in Java `toString`, `toUri`, `hashCode` and
+`equals` work on that `Path` and `getName`, `getParent`, `depth` and `isAbsolute` throw a
+`NullPointerException`. Query and fragment do not exist for a `Path` and are not modelled. A scheme containing `?` or `#`
+(from `Path::from_parts`, or the text before the first colon of a path string) makes Java's URI
+parse one: the other getters agree, `to_uri_string` leaves it out of the text rebuilt after
+normalization, and a join with such a parent can differ. `Path`'s constructors
 return `PathError`, the `IllegalArgumentException` of Java, instead of panicking.
 `Path::from_local_file` is `fromLocalFile` over `File.toURI`: repeated slashes collapse, a
 trailing slash is dropped, a relative path is resolved against the working directory without

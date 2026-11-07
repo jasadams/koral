@@ -374,7 +374,7 @@ fn a_variable_length_integer_wider_than_32_bits_shifts_modulo_32_like_java() {
 /// Streams handed to the logic of `StringValue.readString` on OpenJDK 25 and what it did:
 /// `hex<TAB>OK<TAB>code units`, `NULL`, `EOF`, `SIOOBE` (a negative length) or `SURROGATE`.
 const STRING_CASES: &str = include_str!("fixtures/string_cases.txt");
-const STRING_CASE_COUNT: usize = 1343;
+const STRING_CASE_COUNT: usize = 1432;
 
 #[test]
 fn read_string_agrees_with_flink_on_odd_lengths() {

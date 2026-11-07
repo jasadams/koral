@@ -66,9 +66,9 @@ pub struct Uri {
     host: Option<String>,
     port: i32,
     path: String,
-    /// The text `java.net.URI.toString` returns for a URI that keeps the text it was parsed
-    /// from; `None` when it is built from the components.
-    text: Option<String>,
+    /// The text `java.net.URI.toString` returns: the text the URI was parsed from, or the
+    /// text `URI.normalize` builds from the components when it changed the path.
+    text: String,
 }
 
 impl Uri {
@@ -118,13 +118,7 @@ impl Uri {
 
     /// `toString`: the escaped form.
     pub fn to_uri_string(&self) -> String {
-        self.text.clone().unwrap_or_else(|| {
-            uri_text(
-                self.scheme.as_deref(),
-                self.authority.as_deref(),
-                &self.path,
-            )
-        })
+        self.text.clone()
     }
 }
 
@@ -470,7 +464,18 @@ fn parse_uri(
     } else {
         parsed_path.clone()
     };
-    let keeps_text = encoded_path == parsed_path;
+    let text = if encoded_path == parsed_path {
+        text
+    } else {
+        define_string(
+            parser.scheme.as_deref(),
+            parser.authority.as_deref(),
+            parser.user_info.as_deref(),
+            parser.host.as_deref(),
+            parser.port,
+            &encoded_path,
+        )
+    };
     Ok(Uri {
         scheme: parser.scheme,
         authority: parser.authority.map(|authority| decode(&authority)),
@@ -478,8 +483,49 @@ fn parse_uri(
         host: parser.host,
         port: parser.port,
         path: decode(&encoded_path),
-        text: keeps_text.then_some(text),
+        text,
     })
+}
+
+/// `URI.defineString`: the text of a hierarchical URI built from its components. A server
+/// authority is written as user info, host and port (none for an empty one); any other
+/// authority as it is.
+fn define_string(
+    scheme: Option<&str>,
+    authority: Option<&str>,
+    user_info: Option<&str>,
+    host: Option<&str>,
+    port: i32,
+    encoded_path: &str,
+) -> String {
+    let mut text = String::new();
+    if let Some(scheme) = scheme {
+        text.push_str(scheme);
+        text.push(':');
+    }
+    if let Some(host) = host {
+        text.push_str("//");
+        if let Some(user_info) = user_info {
+            text.push_str(user_info);
+            text.push('@');
+        }
+        if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
+            text.push('[');
+            text.push_str(host);
+            text.push(']');
+        } else {
+            text.push_str(host);
+        }
+        if port != -1 {
+            text.push(':');
+            text.push_str(&port.to_string());
+        }
+    } else if let Some(authority) = authority {
+        text.push_str("//");
+        text.push_str(authority);
+    }
+    text.push_str(encoded_path);
+    text
 }
 
 /// The text `new URI(scheme, authority, path, null, null)` parses.
