@@ -34,7 +34,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject,PhysicalStateHandleID,OperatorStreamStateHandle,OperatorStateHandle.{Mode,StateMetaInfo}}` and `state.memory.{ByteStreamStateHandle,MemCheckpointStreamFactory.MemoryCheckpointOutputStream}` | In-memory checkpoint storage; readable/identified/named state handles (byte and delegating operator-partition kinds) and bounded streams |
 | `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | `LocalFileSystem`/`FsOutputStream` traits and the one production implementation (`StdFileSystem`), over `std::fs` |
-| `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | A recoverable, commit-on-close local file write: a hidden staging file, a best-effort no-overwrite rename to publish it (stricter than Flink's own, which silently replaces on this platform), and resuming an open write from a persisted `LocalRecoverable` |
+| `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | A recoverable, commit-on-close local file write: a hidden staging file, an atomic no-replace move to publish it (stricter than Flink's own, which silently replaces on this platform), and resuming an open write from a persisted `LocalRecoverable` |
 | `core::metadata_output_stream` | `runtime.state.filesystem.FsCheckpointMetadataOutputStream` | The checkpoint `_metadata` file's output stream: a `LocalRecoverableFsDataOutputStream` published only once `close_and_finalize_checkpoint` succeeds |
 | `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream,FsCompletedCheckpointStorageLocation}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold; pointer-resolved completed-checkpoint locations |
 | `state::filesystem_checkpoint_storage` | `runtime.state.filesystem.{AbstractFsCheckpointStorageAccess,FsCheckpointStorageAccess,FsCheckpointStorageLocation}` and `runtime.state.storage.FileSystemCheckpointStorage` | Durable, directory-based checkpoint storage: `<job-id>/chk-<id>/{shared,taskowned}` and the access/location/top-level-policy types that lay it out |
@@ -474,13 +474,21 @@ offset) that `LocalRecoverableWriter::recover` can later reopen for append
 and truncate back to that offset, even from a different process given the
 same staging file and a deserialized `LocalRecoverable`.
 `close_for_commit` does the same and returns a `LocalCommitter`, whose
-`commit` renames the staging file onto the target through
-`LocalFileSystem::rename`, which refuses (best-effort) to replace an
-existing target -- a deliberately stricter-than-Flink choice (see
-`LocalFileSystem::rename`'s own doc comment and docs/flink-port.md: on
-Linux Flink's own rename there silently replaces an existing target
-instead of refusing it) -- and whose `commit_after_recovery` tolerates a
-commit that already happened, retrying safely after a process restart. A plain
+`commit` moves the staging file onto the target through
+`LocalFileSystem::rename_no_replace`, which never replaces an existing
+target and does so atomically (`StdFileSystem` links the new name, which
+fails with `AlreadyExists` if the target exists, then unlinks the staging
+file; it needs one file system with hard-link support and fails rather than
+falling back to a check and a rename; moving a file onto itself, or between
+two hard links of one file, succeeds and changes nothing, as `rename(2)`
+does) -- a deliberately stricter-than-Flink
+choice (see `LocalFileSystem::rename_no_replace`'s own doc comment and
+docs/flink-port.md: on Linux Flink's own rename there silently replaces an
+existing target instead of refusing it) -- and whose `commit_after_recovery` tolerates a
+commit that already happened, retrying safely after a process restart. When
+an earlier move linked the target but could not remove the staging name, both
+commit paths remove their own staging name (a second link of the target), so
+no leftover file remains beside it. A plain
 `close` (never persisted or committed) releases only the open file handle;
 the staging file itself is left on disk, matching Flink's own
 `requiresCleanupOfRecoverableState`/`cleanupRecoverableState`, both
@@ -493,7 +501,7 @@ byte length and bytes; every length is read bounded by bytes actually
 available and never used to preallocate, and a non-UTF-8 path is rejected
 at `serialize` time rather than written lossily, since this is recoverable
 state that may be corrupt or hostile once persisted and read back.
-`LocalFileSystem` grew `rename`/`file_size`/`truncate`/`open_for_append`
+`LocalFileSystem` grew `rename_no_replace`/`file_size`/`truncate`/`open_for_append`
 for this: every fallible filesystem step a write, persist, commit or
 recovery takes goes through the injected trait, so a test can inject a
 failure at any one of them. The one exception is
@@ -686,19 +694,14 @@ Rust-forced boundaries:
   no-path construction (`new`/`with_max_state_size`) keeps the purely
   in-memory behaviour: its metadata stream produces a `memory://<job>/chk-<id>`
   pointer and accumulates whatever bytes `finalize_checkpoint` writes into
-  it, same as the file-system stream, and `resolve_checkpoint` echoes the
-  pointer with an empty metadata handle, since there is no durable store
-  behind it to resolve a pointer against. Flink's own `resolveCheckpoint`
-  always goes through the real resolver even for this non-durable case,
-  where it is simply never resolvable (its pinned `testNonPersistentCheckpointLocation`
-  asserts `FileNotFoundException`); Koral's echo is a pre-existing
-  deviation left unchanged here, since switching it to the real resolver
-  is an observable semantics change that needs owner approval. Through
-  `restore_savepoint` that shows up as
-  `Err(UnexpectedEof, "not enough bytes for the magic number")` for every
-  pointer, because the echoed handle carries no metadata bytes; still an
-  `Err`, never a panic, but a different message from Flink's
-  `FileNotFoundException`.
+  it, same as the file-system stream. `resolve_checkpoint` goes through the
+  real resolver, as Flink's does even for this non-durable case, where the
+  pointer is never resolvable (its pinned `testNonPersistentCheckpointLocation`
+  asserts `FileNotFoundException`): the sentinel
+  `<checkpoint-not-externally-addressable>` fails with `NotFound`, and through
+  `restore_savepoint` that is the error, before any metadata is read. The
+  `memory://` pointer Koral's own stream returns is refused by the resolver for
+  its scheme (`InvalidInput`).
   `with_checkpoint_path`/`with_checkpoint_path_and_max_state_size` (Flink's
   `JobManagerCheckpointStorage(String)`/`(Path, int)`) instead persist
   `_metadata` durably through the same `FsCheckpointMetadataOutputStream`

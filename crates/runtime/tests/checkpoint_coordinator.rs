@@ -5247,6 +5247,30 @@ fn restore_savepoint_with_no_claim_mode_marks_the_checkpoint_unclaimed() {
     assert!(!properties.discard_on_job_suspended());
 }
 
+/// A storage without a checkpoint path has nothing to restore from: the restore
+/// fails fast with Flink's not-found error and leaves the store and the counter alone.
+#[test]
+fn restore_savepoint_on_a_storage_without_a_path_fails_as_not_found() {
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let counter = Arc::new(StandaloneCheckpointIdCounter::new());
+    let coordinator = restore_coordinator_with_storage_and_counter(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        Arc::new(JobManagerCheckpointStorage::new()),
+        Arc::clone(&counter) as Arc<dyn CheckpointIdCounter>,
+    );
+    let sentinel = "<checkpoint-not-externally-addressable>";
+    let settings = SavepointRestoreSettings::for_path(sentinel);
+    let error = coordinator.restore_savepoint(&settings, &[]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Cannot find checkpoint or savepoint file/directory '{sentinel}' on file system 'file'."
+        )
+    );
+    assert!(store.get_latest_checkpoint().is_none());
+}
+
 /// `restore_savepoint` passes `allow_non_restored_state` through to
 /// `load_and_validate_checkpoint` unchanged: a checkpoint with state for an
 /// operator absent from `tasks` is rejected when `false`, matching

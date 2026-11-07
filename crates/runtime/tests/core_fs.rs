@@ -25,7 +25,8 @@
 //   create_no_overwrite_then_read_back_round_trips and
 //   exists_and_delete_agree_with_the_real_file_state.
 // - testRenamePath/testRenameNonExistingFile/testRenameFileWithNoAccess/
-//   testRenameToNonEmptyTargetDir: skipped; there is no `rename`.
+//   testRenameToNonEmptyTargetDir: skipped; there is no general `rename`
+//   (`rename_no_replace` has its own tests below).
 // - testConcurrentMkdirs: skipped; `mkdirs` is an internal step of
 //   `create`, not a member of this trait, and this port has no concurrent
 //   writers to the same directory in scope.
@@ -128,7 +129,7 @@ fn the_output_streams_position_tracks_bytes_written_across_calls() {
     output.close().unwrap();
 }
 
-// `rename`/`file_size`/`truncate`/`open_for_append` are not a port of
+// `rename_no_replace`/`file_size`/`truncate`/`open_for_append` are not a port of
 // `FileSystem.rename`/`File.length`/`FileChannel.truncate` as general,
 // directly exposed `FileSystem` members (`FileSystem.rename` itself stays
 // unported, per the mapping comment above; nothing in this port's scope
@@ -139,7 +140,7 @@ fn the_output_streams_position_tracks_bytes_written_across_calls() {
 // through Flink's own `FileSystem` interface either.
 
 #[test]
-fn rename_moves_the_file_and_refuses_to_replace_an_existing_target() {
+fn rename_no_replace_moves_the_file_and_refuses_to_replace_an_existing_target() {
     let dir = tempfile::tempdir().unwrap();
     let from = dir.path().join("from");
     let to = dir.path().join("to");
@@ -149,7 +150,7 @@ fn rename_moves_the_file_and_refuses_to_replace_an_existing_target() {
         .write_all(b"payload")
         .unwrap();
 
-    fs.rename(&from, &to).unwrap();
+    fs.rename_no_replace(&from, &to).unwrap();
     assert!(!from.exists());
     let mut read_back = Vec::new();
     fs.open(&to).unwrap().read_to_end(&mut read_back).unwrap();
@@ -161,7 +162,7 @@ fn rename_moves_the_file_and_refuses_to_replace_an_existing_target() {
         .unwrap()
         .write_all(b"other")
         .unwrap();
-    let error = fs.rename(&from, &to).unwrap_err();
+    let error = fs.rename_no_replace(&from, &to).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     // The target is untouched, and the source was not consumed by the
     // failed attempt.
@@ -172,13 +173,251 @@ fn rename_moves_the_file_and_refuses_to_replace_an_existing_target() {
 }
 
 #[test]
-fn rename_of_a_missing_source_is_an_error() {
+fn rename_no_replace_of_a_missing_source_is_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let fs = StdFileSystem;
     assert!(
-        fs.rename(&dir.path().join("missing"), &dir.path().join("to"))
+        fs.rename_no_replace(&dir.path().join("missing"), &dir.path().join("to"))
             .is_err()
     );
+}
+
+#[test]
+fn rename_no_replace_error_text_names_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+    std::fs::write(&from, b"a").unwrap();
+    std::fs::write(&to, b"b").unwrap();
+    let error = StdFileSystem.rename_no_replace(&from, &to).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        error.to_string(),
+        format!("Target file already exists: {}", to.display())
+    );
+}
+
+/// Whatever exists at the target blocks the move: a directory, a symbolic link to
+/// a file, and a dangling symbolic link (which `exists` reports as absent).
+#[test]
+#[cfg(unix)]
+fn rename_no_replace_refuses_every_kind_of_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("from");
+    std::fs::write(&from, b"payload").unwrap();
+
+    let directory = dir.path().join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"keep").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let dangling = dir.path().join("dangling");
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+    assert!(!StdFileSystem.exists(&dangling).unwrap());
+
+    for target in [&directory, &file, &link, &dangling] {
+        let error = StdFileSystem.rename_no_replace(&from, target).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "{target:?}"
+        );
+        assert_eq!(std::fs::read(&from).unwrap(), b"payload");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    assert!(
+        std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!dir.path().join("nowhere").exists());
+}
+
+/// A directory cannot be hard-linked: the call fails and moves nothing, instead of
+/// falling back to a check followed by a rename.
+#[test]
+fn rename_no_replace_does_not_move_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let error = StdFileSystem
+        .rename_no_replace(&source, &dir.path().join("target"))
+        .unwrap_err();
+    assert_ne!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(source.is_dir());
+    assert!(!dir.path().join("target").exists());
+}
+
+/// Two names for one file (what a move interrupted after the link leaves) are a
+/// success that changes nothing, as in `rename(2)`; a different file with the same
+/// bytes is still a conflict.
+#[test]
+fn rename_no_replace_between_two_names_of_one_file_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+    std::fs::write(&from, b"payload").unwrap();
+    std::fs::hard_link(&from, &to).unwrap();
+    StdFileSystem.rename_no_replace(&from, &to).unwrap();
+    assert_eq!(std::fs::read(&from).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&to).unwrap(), b"payload");
+    assert!(StdFileSystem.is_second_link_of(&from, &to));
+    std::fs::remove_file(&from).unwrap();
+    assert!(!StdFileSystem.is_second_link_of(&from, &to));
+
+    std::fs::write(&from, b"payload").unwrap();
+    assert_eq!(
+        StdFileSystem
+            .rename_no_replace(&from, &to)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(from.exists());
+}
+
+/// Two writers racing to publish the same target: exactly one wins, and the target
+/// holds the winner's bytes, in every round.
+#[test]
+fn rename_no_replace_has_exactly_one_winner_under_a_race() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..300 {
+        let target = dir.path().join(format!("target-{round}"));
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|writer| {
+                let source = dir.path().join(format!("source-{round}-{writer}"));
+                std::fs::write(&source, format!("writer-{writer}")).unwrap();
+                let (barrier, target) = (Arc::clone(&barrier), target.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (
+                        writer,
+                        source.clone(),
+                        StdFileSystem.rename_no_replace(&source, &target),
+                    )
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<_> = results.iter().filter(|(_, _, r)| r.is_ok()).collect();
+        assert_eq!(winners.len(), 1, "round {round}");
+        let (winner, _, _) = winners[0];
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            format!("writer-{winner}").into_bytes()
+        );
+        for (writer, source, result) in &results {
+            if writer != winner {
+                assert_eq!(
+                    result.as_ref().unwrap_err().kind(),
+                    std::io::ErrorKind::AlreadyExists
+                );
+                assert!(source.exists(), "the loser's source is untouched");
+            } else {
+                assert!(!source.exists());
+            }
+        }
+    }
+}
+
+/// Moving a file onto itself is a no-op that leaves it in place, as `rename(2)` and
+/// Java's `Files.move` do, however the same entry is spelled.
+#[test]
+#[cfg(unix)]
+fn rename_no_replace_onto_the_same_entry_keeps_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p");
+    std::fs::write(&path, b"payload").unwrap();
+    StdFileSystem.rename_no_replace(&path, &path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+
+    let dotted = dir.path().join(".").join("p");
+    StdFileSystem.rename_no_replace(&path, &dotted).unwrap();
+    StdFileSystem.rename_no_replace(&dotted, &path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+
+    // A symbolic link that resolves to the file names the same entry, in either
+    // direction; both names stay.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    StdFileSystem.rename_no_replace(&path, &link).unwrap();
+    StdFileSystem.rename_no_replace(&link, &path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Through a directory symlink too.
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("q"), b"q").unwrap();
+    let via = dir.path().join("via");
+    std::os::unix::fs::symlink(&sub, &via).unwrap();
+    StdFileSystem
+        .rename_no_replace(&sub.join("q"), &via.join("q"))
+        .unwrap();
+    assert_eq!(std::fs::read(sub.join("q")).unwrap(), b"q");
+}
+
+/// Two hard links of one file are two entries for one file: the move succeeds and
+/// both names stay, exactly as `rename(2)` and `Files.move` behave.
+#[test]
+#[cfg(unix)]
+fn rename_no_replace_between_hard_links_leaves_both_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    std::fs::write(&first, b"payload").unwrap();
+    std::fs::hard_link(&first, &second).unwrap();
+    StdFileSystem.rename_no_replace(&first, &second).unwrap();
+    StdFileSystem.rename_no_replace(&second, &first).unwrap();
+    assert_eq!(std::fs::read(&first).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&second).unwrap(), b"payload");
+    assert!(StdFileSystem.is_second_link_of(&first, &second));
+    assert!(StdFileSystem.is_second_link_of(&second, &first));
+    // The same entry, a symbolic link and a missing path are not a second link.
+    assert!(!StdFileSystem.is_second_link_of(&first, &first));
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    assert!(!StdFileSystem.is_second_link_of(&first, &link));
+    assert!(!StdFileSystem.is_second_link_of(&first, &dir.path().join("missing")));
+}
+
+/// When unlinking the source fails after the link was made, the call fails with both
+/// names present; repeating it succeeds and, like `rename(2)` between two names of
+/// one file, changes nothing. Needs a directory the process cannot write to, so it
+/// is skipped for a user that ignores permissions.
+#[test]
+#[cfg(unix)]
+fn a_failed_unlink_leaves_both_names_and_a_retry_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (source_dir, target_dir) = (dir.path().join("source"), dir.path().join("target"));
+    std::fs::create_dir(&source_dir).unwrap();
+    std::fs::create_dir(&target_dir).unwrap();
+    let (from, to) = (source_dir.join("from"), target_dir.join("to"));
+    std::fs::write(&from, b"payload").unwrap();
+    std::fs::set_permissions(&source_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let restore =
+        || std::fs::set_permissions(&source_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if std::fs::write(source_dir.join("probe"), b"x").is_ok() {
+        restore();
+        return;
+    }
+
+    let error = StdFileSystem.rename_no_replace(&from, &to).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(&from).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&to).unwrap(), b"payload");
+    // The retry finds two names of one file and does nothing.
+    StdFileSystem.rename_no_replace(&from, &to).unwrap();
+    assert_eq!(std::fs::read(&from).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&to).unwrap(), b"payload");
+    restore();
 }
 
 #[test]

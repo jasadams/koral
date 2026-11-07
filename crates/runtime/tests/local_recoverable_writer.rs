@@ -267,7 +267,7 @@ fn commit_after_recovery_is_idempotent_on_a_retry() {
 /// `commit_after_recovery` when both the staging file and the target
 /// already exist: this is the case where Flink's own rename (a bare
 /// Linux `rename(2)` under `Files.move(ATOMIC_MOVE)`) would silently
-/// replace the target, but Koral's stricter `LocalFileSystem::rename`
+/// replace the target, but Koral's stricter `LocalFileSystem::rename_no_replace`
 /// refuses instead (see its own doc comment and docs/flink-port.md).
 #[test]
 fn commit_after_recovery_refuses_to_replace_an_existing_target() {
@@ -296,6 +296,369 @@ fn commit_after_recovery_refuses_to_replace_an_existing_target() {
     // Neither file is disturbed by the refused rename.
     assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_2);
     assert_eq!(std::fs::read(&temp_file).unwrap(), TEST_DATA_1);
+}
+
+/// `commit` onto an existing target is refused the same way, without replacing it.
+#[test]
+fn commit_refuses_to_replace_an_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part-0");
+    let writer = writer();
+    let mut stream = writer.open(&path).unwrap();
+    stream.write_all(TEST_DATA_1).unwrap();
+    let committer = stream.close_for_commit().unwrap();
+    let temp_file = committer.recoverable().temp_file().to_path_buf();
+    std::fs::write(&path, TEST_DATA_2).unwrap();
+
+    let error = committer.commit().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        error.to_string(),
+        format!("Target file already exists: {}", path.display())
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_2);
+    assert_eq!(std::fs::read(&temp_file).unwrap(), TEST_DATA_1);
+}
+
+/// An earlier commit that linked the target but could not remove the staging file
+/// leaves both names on one file; the recovery finishes the move.
+#[test]
+fn commit_after_recovery_completes_a_commit_interrupted_after_the_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part-0");
+    let writer = writer();
+    let mut stream = writer.open(&path).unwrap();
+    stream.write_all(TEST_DATA_1).unwrap();
+    let committer = stream.close_for_commit().unwrap();
+    let temp_file = committer.recoverable().temp_file().to_path_buf();
+    std::fs::hard_link(&temp_file, &path).unwrap();
+
+    committer.commit_after_recovery().unwrap();
+    assert!(!temp_file.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+    // The same state with different bytes in the target is not an interrupted move.
+    let mut stream = writer.open(&dir.path().join("part-1")).unwrap();
+    stream.write_all(TEST_DATA_1).unwrap();
+    let committer = stream.close_for_commit().unwrap();
+    std::fs::write(dir.path().join("part-1"), TEST_DATA_1).unwrap();
+    assert_eq!(
+        committer.commit_after_recovery().unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+}
+
+/// A committer on a recoverable whose staging file and target are the same path
+/// leaves the file in place.
+#[test]
+fn committing_a_recoverable_whose_staging_file_is_its_target_keeps_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t");
+    std::fs::write(&path, TEST_DATA_1).unwrap();
+    let writer = writer();
+    let recoverable = LocalRecoverable::new(path.clone(), path.clone(), TEST_DATA_1.len() as i64);
+    writer
+        .recover_for_commit(recoverable.clone())
+        .commit()
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+    writer
+        .recover_for_commit(recoverable)
+        .commit_after_recovery()
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+}
+
+/// A file system whose move fails: the commit reports it, and nothing moved.
+struct FailingMoveFs;
+
+impl LocalFileSystem for FailingMoveFs {
+    fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
+        StdFileSystem.create(path, mode)
+    }
+    fn open(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+        StdFileSystem.open(path)
+    }
+    fn delete(&self, path: &Path) -> std::io::Result<()> {
+        StdFileSystem.delete(path)
+    }
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        StdFileSystem.exists(path)
+    }
+    fn rename_no_replace(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected move failure"))
+    }
+    fn file_size(&self, path: &Path) -> std::io::Result<i64> {
+        StdFileSystem.file_size(path)
+    }
+    fn truncate(&self, path: &Path, length: i64) -> std::io::Result<()> {
+        StdFileSystem.truncate(path, length)
+    }
+    fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
+        StdFileSystem.open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        StdFileSystem.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        StdFileSystem.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        StdFileSystem.delete_directory(path, recursive)
+    }
+}
+
+#[test]
+fn a_failing_move_is_reported_by_both_commit_paths_and_nothing_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, recovery) in [("commit", false), ("recovery", true)] {
+        let path = dir.path().join(name);
+        let writer = LocalRecoverableWriter::new(Arc::new(FailingMoveFs));
+        let mut stream = writer.open(&path).unwrap();
+        stream.write_all(TEST_DATA_1).unwrap();
+        let committer = stream.close_for_commit().unwrap();
+        let temp_file = committer.recoverable().temp_file().to_path_buf();
+        let error = if recovery {
+            committer.commit_after_recovery().unwrap_err()
+        } else {
+            committer.commit().unwrap_err()
+        };
+        assert_eq!(error.to_string(), "injected move failure");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&temp_file).unwrap(), TEST_DATA_1);
+        // The same recoverable commits with a working file system.
+        let healthy = LocalRecoverableWriter::new(Arc::new(StdFileSystem));
+        healthy
+            .recover_for_commit(committer.recoverable().clone())
+            .commit()
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+    }
+}
+
+/// A commit whose unlink step fails reports it with the target already published;
+/// the recovery then completes.
+#[test]
+#[cfg(unix)]
+fn a_commit_whose_unlink_fails_is_completed_by_the_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let target_dir = dir.path().join("target");
+    std::fs::create_dir(&target_dir).unwrap();
+    let path = target_dir.join("part-0");
+    let writer = writer();
+    let mut stream = writer.open(&path).unwrap();
+    stream.write_all(TEST_DATA_1).unwrap();
+    let committer = stream.close_for_commit().unwrap();
+    let temp_file = committer.recoverable().temp_file().to_path_buf();
+    // The staging file lives next to the target, so a read-only directory would also
+    // block the link. Move the staging name under a read-only directory by linking.
+    let source_dir = dir.path().join("source");
+    std::fs::create_dir(&source_dir).unwrap();
+    let staged = source_dir.join("staged");
+    std::fs::rename(&temp_file, &staged).unwrap();
+    let recoverable = LocalRecoverable::new(path.clone(), staged.clone(), TEST_DATA_1.len() as i64);
+    let committer = writer.recover_for_commit(recoverable);
+    std::fs::set_permissions(&source_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let restore =
+        || std::fs::set_permissions(&source_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if std::fs::write(source_dir.join("probe"), b"x").is_ok() {
+        restore();
+        return;
+    }
+    let error = committer.commit().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+    assert!(staged.exists());
+    restore();
+    committer.commit_after_recovery().unwrap();
+    assert!(!staged.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+}
+
+/// `commit` itself finds the target linked by an earlier, interrupted commit: the
+/// committer removes its own staging name and the checkpoint counts as committed,
+/// so no leftover file stays in the directory.
+#[test]
+fn commit_removes_its_own_staging_name_when_the_target_is_already_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part-0");
+    let writer = writer();
+    let mut stream = writer.open(&path).unwrap();
+    stream.write_all(TEST_DATA_1).unwrap();
+    let committer = stream.close_for_commit().unwrap();
+    let temp_file = committer.recoverable().temp_file().to_path_buf();
+    std::fs::hard_link(&temp_file, &path).unwrap();
+
+    committer.commit().unwrap();
+    assert!(!temp_file.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(leftovers.len(), 1);
+}
+
+/// A file system whose delete fails: the committer reports it, with both names
+/// still there.
+struct FailingDeleteFs;
+
+impl LocalFileSystem for FailingDeleteFs {
+    fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
+        StdFileSystem.create(path, mode)
+    }
+    fn open(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+        StdFileSystem.open(path)
+    }
+    fn delete(&self, _path: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected delete failure"))
+    }
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        StdFileSystem.exists(path)
+    }
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdFileSystem.rename_no_replace(from, to)
+    }
+    fn file_size(&self, path: &Path) -> std::io::Result<i64> {
+        StdFileSystem.file_size(path)
+    }
+    fn truncate(&self, path: &Path, length: i64) -> std::io::Result<()> {
+        StdFileSystem.truncate(path, length)
+    }
+    fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
+        StdFileSystem.open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        StdFileSystem.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        StdFileSystem.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        StdFileSystem.delete_directory(path, recursive)
+    }
+}
+
+#[test]
+fn a_failing_cleanup_of_the_staging_name_is_reported_by_both_commit_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, recovery) in [("commit", false), ("recovery", true)] {
+        let path = dir.path().join(name);
+        let writer = LocalRecoverableWriter::new(Arc::new(FailingDeleteFs));
+        let mut stream = writer.open(&path).unwrap();
+        stream.write_all(TEST_DATA_1).unwrap();
+        let committer = stream.close_for_commit().unwrap();
+        let temp_file = committer.recoverable().temp_file().to_path_buf();
+        std::fs::hard_link(&temp_file, &path).unwrap();
+        let error = if recovery {
+            committer.commit_after_recovery().unwrap_err()
+        } else {
+            committer.commit().unwrap_err()
+        };
+        assert_eq!(error.to_string(), "injected delete failure");
+        assert!(temp_file.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+    }
+}
+
+/// A file system that, once armed, fails any `exists` call except for one path,
+/// which the recovery needs for its own staging file.
+struct ExistsGuardFs {
+    armed: std::sync::atomic::AtomicBool,
+    allowed: std::sync::Mutex<Option<std::path::PathBuf>>,
+    queried: std::sync::Mutex<Vec<std::path::PathBuf>>,
+}
+
+impl ExistsGuardFs {
+    fn new(allowed: Option<std::path::PathBuf>) -> Self {
+        Self {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            allowed: std::sync::Mutex::new(allowed),
+            queried: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl LocalFileSystem for ExistsGuardFs {
+    fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
+        StdFileSystem.create(path, mode)
+    }
+    fn open(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+        StdFileSystem.open(path)
+    }
+    fn delete(&self, path: &Path) -> std::io::Result<()> {
+        StdFileSystem.delete(path)
+    }
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return StdFileSystem.exists(path);
+        }
+        self.queried.lock().unwrap().push(path.to_path_buf());
+        if self.allowed.lock().unwrap().as_deref() != Some(path) {
+            panic!("exists({}) must not be consulted", path.display());
+        }
+        StdFileSystem.exists(path)
+    }
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdFileSystem.rename_no_replace(from, to)
+    }
+    fn file_size(&self, path: &Path) -> std::io::Result<i64> {
+        StdFileSystem.file_size(path)
+    }
+    fn truncate(&self, path: &Path, length: i64) -> std::io::Result<()> {
+        StdFileSystem.truncate(path, length)
+    }
+    fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
+        StdFileSystem.open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        StdFileSystem.mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        StdFileSystem.is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        StdFileSystem.delete_directory(path, recursive)
+    }
+}
+
+/// The refusal to replace is not a separate existence check: `commit` never asks
+/// whether the target exists, and the recovery asks only about its staging file.
+#[test]
+fn the_commit_paths_never_consult_exists_for_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part-0");
+    let guard = Arc::new(ExistsGuardFs::new(None));
+    let writer = LocalRecoverableWriter::new(guard.clone());
+    let mut stream = writer.open(&path).unwrap();
+    stream.write_all(TEST_DATA_1).unwrap();
+    let committer = stream.close_for_commit().unwrap();
+    guard.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    committer.commit().unwrap();
+    assert!(guard.queried.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
+
+    guard
+        .armed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let path = dir.path().join("part-1");
+    let writer = LocalRecoverableWriter::new(guard.clone());
+    let mut stream = writer.open(&path).unwrap();
+    stream.write_all(TEST_DATA_1).unwrap();
+    let committer = stream.close_for_commit().unwrap();
+    let temp_file = committer.recoverable().temp_file().to_path_buf();
+    guard.queried.lock().unwrap().clear();
+    *guard.allowed.lock().unwrap() = Some(temp_file.clone());
+    guard.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    committer.commit_after_recovery().unwrap();
+    assert_eq!(*guard.queried.lock().unwrap(), [temp_file]);
+    assert_eq!(std::fs::read(&path).unwrap(), TEST_DATA_1);
 }
 
 #[test]
@@ -535,8 +898,8 @@ impl LocalFileSystem for NeverExistsFs {
     fn exists(&self, _path: &Path) -> std::io::Result<bool> {
         Ok(false)
     }
-    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        self.inner.rename(from, to)
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename_no_replace(from, to)
     }
     fn file_size(&self, path: &Path) -> std::io::Result<i64> {
         self.inner.file_size(path)
@@ -662,8 +1025,8 @@ impl LocalFileSystem for CollisionFs {
             self.inner.exists(path)
         }
     }
-    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        self.inner.rename(from, to)
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename_no_replace(from, to)
     }
     fn file_size(&self, path: &Path) -> std::io::Result<i64> {
         self.inner.file_size(path)
@@ -890,8 +1253,8 @@ fn close_for_commit_flushes_then_syncs_then_closes_in_order() {
         fn exists(&self, path: &Path) -> std::io::Result<bool> {
             StdFileSystem.exists(path)
         }
-        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-            StdFileSystem.rename(from, to)
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            StdFileSystem.rename_no_replace(from, to)
         }
         fn file_size(&self, path: &Path) -> std::io::Result<i64> {
             StdFileSystem.file_size(path)
@@ -971,12 +1334,12 @@ impl LocalFileSystem for RecordingArgsFs {
     fn exists(&self, path: &Path) -> std::io::Result<bool> {
         StdFileSystem.exists(path)
     }
-    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         self.renamed
             .lock()
             .unwrap()
             .push((from.to_path_buf(), to.to_path_buf()));
-        StdFileSystem.rename(from, to)
+        StdFileSystem.rename_no_replace(from, to)
     }
     fn file_size(&self, path: &Path) -> std::io::Result<i64> {
         StdFileSystem.file_size(path)

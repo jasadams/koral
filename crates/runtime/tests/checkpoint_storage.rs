@@ -20,13 +20,16 @@
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
 use koral_runtime::coordination::JobId;
-use koral_runtime::core::fs::StdFileSystem;
+use koral_runtime::core::fs::{FsOutputStream, LocalFileSystem, StdFileSystem, WriteMode};
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointStorage, CheckpointedStateScope,
-    CompletedCheckpointStorageLocation, JobManagerCheckpointStorage, StreamStateHandle,
+    CompletedCheckpointStorageLocation, JobManagerCheckpointStorage, StateInputStream,
+    StreamStateHandle,
 };
 use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[test]
@@ -159,12 +162,137 @@ fn metadata_stream_produces_the_in_memory_pointer() {
     location.dispose_on_failure().unwrap();
 }
 
+/// Flink's `testNonPersistentCheckpointLocation`: the non-addressable pointer cannot
+/// be resolved, and the failure is `FileNotFoundException` with the resolver's text.
 #[test]
-fn resolve_checkpoint_echoes_the_pointer_with_empty_metadata() {
+fn resolving_without_a_checkpoint_path_fails_as_not_found() {
     let storage = JobManagerCheckpointStorage::new();
-    let resolved = storage.resolve_checkpoint("memory://job/chk-1").unwrap();
-    assert_eq!(resolved.external_pointer(), "memory://job/chk-1");
-    assert_eq!(resolved.metadata_handle().state_size(), 0);
+    let sentinel = "<checkpoint-not-externally-addressable>";
+    let error = storage.resolve_checkpoint(sentinel).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Cannot find checkpoint or savepoint file/directory '{sentinel}' on file system 'file'."
+        )
+    );
+    // The per-job access object and the location resolve the same way.
+    let access = storage.create_checkpoint_storage(JobId::new(1)).unwrap();
+    assert_eq!(
+        access
+            .resolve_checkpoint(sentinel)
+            .err()
+            .unwrap()
+            .to_string(),
+        error.to_string()
+    );
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access.initialize_location_for_checkpoint(1).unwrap();
+    assert_eq!(
+        location
+            .resolve_checkpoint(sentinel)
+            .err()
+            .unwrap()
+            .to_string(),
+        error.to_string()
+    );
+    // An empty pointer and a pointer with an unsupported scheme are refused by the
+    // real resolver, not echoed.
+    assert!(storage.resolve_checkpoint("").is_err());
+    assert_eq!(
+        storage
+            .resolve_checkpoint("memory://job/chk-1")
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+/// A pointer that names a real checkpoint directory resolves through the real
+/// resolver even though the storage has no checkpoint path of its own, as in Flink
+/// where the file system comes from the pointer.
+#[test]
+fn resolving_without_a_checkpoint_path_reads_a_real_checkpoint_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("chk-1");
+    std::fs::create_dir(&checkpoint).unwrap();
+    std::fs::write(checkpoint.join("_metadata"), b"metadata").unwrap();
+    let storage = JobManagerCheckpointStorage::new();
+    let resolved = storage
+        .resolve_checkpoint(&checkpoint.display().to_string())
+        .unwrap();
+    assert_eq!(resolved.metadata_handle().state_size(), 8);
+}
+
+/// Counts the file system calls made through it.
+#[derive(Default)]
+struct CountingFileSystem {
+    calls: AtomicUsize,
+}
+
+impl CountingFileSystem {
+    fn tick(&self) -> StdFileSystem {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        StdFileSystem
+    }
+}
+
+impl LocalFileSystem for CountingFileSystem {
+    fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
+        self.tick().create(path, mode)
+    }
+    fn open(&self, path: &Path) -> std::io::Result<Box<dyn StateInputStream>> {
+        self.tick().open(path)
+    }
+    fn delete(&self, path: &Path) -> std::io::Result<()> {
+        self.tick().delete(path)
+    }
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        self.tick().exists(path)
+    }
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.tick().rename_no_replace(from, to)
+    }
+    fn file_size(&self, path: &Path) -> std::io::Result<i64> {
+        self.tick().file_size(path)
+    }
+    fn truncate(&self, path: &Path, length: i64) -> std::io::Result<()> {
+        self.tick().truncate(path, length)
+    }
+    fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
+        self.tick().open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        self.tick().mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        self.tick().is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        self.tick().delete_directory(path, recursive)
+    }
+}
+
+/// A storage with a checkpoint path resolves pointers through its own file system.
+#[test]
+fn resolving_with_a_checkpoint_path_uses_the_storages_file_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("chk-1");
+    std::fs::create_dir(&checkpoint).unwrap();
+    std::fs::write(checkpoint.join("_metadata"), b"metadata").unwrap();
+    let fs = Arc::new(CountingFileSystem::default());
+    let storage = JobManagerCheckpointStorage::with_checkpoint_path(
+        Arc::clone(&fs) as Arc<dyn LocalFileSystem>,
+        dir.path().to_path_buf(),
+    );
+    let pointer = checkpoint.display().to_string();
+    storage.resolve_checkpoint(&pointer).unwrap();
+    let after_storage = fs.calls.load(Ordering::SeqCst);
+    assert!(after_storage > 0);
+    let access = storage.create_checkpoint_storage(JobId::new(1)).unwrap();
+    access.resolve_checkpoint(&pointer).unwrap();
+    assert!(fs.calls.load(Ordering::SeqCst) > after_storage);
 }
 
 #[test]
@@ -466,8 +594,8 @@ fn a_byte_handles_input_stream_on_empty_data_reads_nothing() {
 // `testNonPersistentCheckpointLocation` -- its handle-is-a-`ByteStreamStateHandle`
 // assertion is covered by the pre-existing `metadata_bytes_are_retained_in_memory`;
 // its "resolving the non-persistent pointer throws FileNotFoundException"
-// assertion is a justified skip, kept consistent with the no-path echo
-// deviation recorded in docs/flink-port.md --, `testTaskOwnedStateStream`,
+// assertion is `resolving_without_a_checkpoint_path_fails_as_not_found` --,
+// `testTaskOwnedStateStream`,
 // `testStorageLocationMkdirs`; `testLocationReference` has no counterpart --
 // this port has no `CheckpointStorageLocationReference` type at all, already
 // recorded as removed) and the `AbstractFileCheckpointStorageAccessTestBase`

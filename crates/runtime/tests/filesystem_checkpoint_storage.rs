@@ -617,8 +617,8 @@ impl LocalFileSystem for FailingMkdirsFs {
     fn exists(&self, path: &Path) -> std::io::Result<bool> {
         self.inner.exists(path)
     }
-    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        self.inner.rename(from, to)
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename_no_replace(from, to)
     }
     fn file_size(&self, path: &Path) -> std::io::Result<i64> {
         self.inner.file_size(path)
@@ -699,8 +699,8 @@ impl LocalFileSystem for FailingMkdirsForPathFs {
     fn exists(&self, path: &Path) -> std::io::Result<bool> {
         self.inner.exists(path)
     }
-    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        self.inner.rename(from, to)
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename_no_replace(from, to)
     }
     fn file_size(&self, path: &Path) -> std::io::Result<i64> {
         self.inner.file_size(path)

@@ -52,7 +52,7 @@
 
 use crate::concurrent::CompletableFuture;
 use crate::coordination::JobId;
-use crate::core::fs::LocalFileSystem;
+use crate::core::fs::{LocalFileSystem, StdFileSystem};
 use crate::core::metadata_output_stream::FsCheckpointMetadataOutputStream;
 use crate::state::externalized_snapshot_location::{
     ExternalizedSnapshotLocation, SnapshotPath, StorageConfigError,
@@ -698,28 +698,30 @@ impl Default for JobManagerCheckpointStorage {
     }
 }
 
+/// Resolves `pointer` with the file-based resolver. A storage with a checkpoint path
+/// uses its own file system; one without uses the local file system, as Flink takes
+/// the file system from the pointer.
+fn resolve_through_the_real_resolver(
+    durable_checkpoint: Option<&(Arc<dyn LocalFileSystem>, PathBuf)>,
+    pointer: &str,
+) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+    let file_system: Arc<dyn LocalFileSystem> = match durable_checkpoint {
+        Some((file_system, _)) => Arc::clone(file_system),
+        None => Arc::new(StdFileSystem),
+    };
+    Ok(Box::new(resolve_checkpoint_pointer(file_system, pointer)?))
+}
+
 impl CheckpointStorage for JobManagerCheckpointStorage {
     fn resolve_checkpoint(
         &self,
         external_pointer: &str,
     ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
-        // Flink's `resolveCheckpoint` always goes through the real
-        // resolver even for the non-durable case (where it is never
-        // resolvable; its pinned `testNonPersistentCheckpointLocation`
-        // asserts `FileNotFoundException`); the no-path echo is left
-        // unchanged here because switching it is an observable-semantics
-        // change that needs owner approval. Only a durably configured
-        // storage gains the real resolver here.
-        match &self.durable_checkpoint {
-            Some((file_system, _)) => Ok(Box::new(resolve_checkpoint_pointer(
-                Arc::clone(file_system),
-                external_pointer,
-            )?)),
-            None => Ok(Box::new(MemoryCompletedCheckpointStorageLocation::new(
-                external_pointer.to_owned(),
-                Vec::new(),
-            ))),
-        }
+        // Flink's `resolveCheckpoint` always goes through the real resolver, also
+        // for the non-durable case, where the pointer is never resolvable
+        // (its pinned `testNonPersistentCheckpointLocation` asserts
+        // `FileNotFoundException`).
+        resolve_through_the_real_resolver(self.durable_checkpoint.as_ref(), external_pointer)
     }
 
     fn create_checkpoint_storage(
@@ -807,18 +809,7 @@ impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
         &self,
         pointer: &str,
     ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
-        // Same real-resolver-only-when-durable split as
-        // `JobManagerCheckpointStorage::resolve_checkpoint` above.
-        match &self.durable_checkpoint {
-            Some((file_system, _)) => Ok(Box::new(resolve_checkpoint_pointer(
-                Arc::clone(file_system),
-                pointer,
-            )?)),
-            None => Ok(Box::new(MemoryCompletedCheckpointStorageLocation::new(
-                pointer.to_owned(),
-                Vec::new(),
-            ))),
-        }
+        resolve_through_the_real_resolver(self.durable_checkpoint.as_ref(), pointer)
     }
 }
 
@@ -844,10 +835,7 @@ impl CheckpointStreamFactory for MemoryCheckpointStorageLocation {
         &self,
         pointer: &str,
     ) -> io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
-        Ok(Box::new(MemoryCompletedCheckpointStorageLocation::new(
-            pointer.to_owned(),
-            Vec::new(),
-        )))
+        resolve_through_the_real_resolver(None, pointer)
     }
 }
 

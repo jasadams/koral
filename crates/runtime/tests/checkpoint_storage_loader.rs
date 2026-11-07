@@ -567,8 +567,8 @@ impl LocalFileSystem for CountingFileSystem {
     fn exists(&self, path: &Path) -> io::Result<bool> {
         self.tick().exists(path)
     }
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.tick().rename(from, to)
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.tick().rename_no_replace(from, to)
     }
     fn file_size(&self, path: &Path) -> io::Result<i64> {
         self.tick().file_size(path)
