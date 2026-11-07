@@ -692,16 +692,15 @@ Rust-forced boundaries:
   of a serialized location reference, and omits file merging, savepoint
   locations, task-owned toolsets and stream sync/flush. `JobManagerCheckpointStorage`'s
   no-path construction (`new`/`with_max_state_size`) keeps the purely
-  in-memory behaviour: its metadata stream produces a `memory://<job>/chk-<id>`
-  pointer and accumulates whatever bytes `finalize_checkpoint` writes into
+  in-memory behaviour: its metadata stream produces Flink's constant pointer
+  `<checkpoint-not-externally-addressable>` and accumulates whatever bytes `finalize_checkpoint` writes into
   it, same as the file-system stream. `resolve_checkpoint` goes through the
   real resolver, as Flink's does even for this non-durable case, where the
   pointer is never resolvable (its pinned `testNonPersistentCheckpointLocation`
   asserts `FileNotFoundException`): the sentinel
   `<checkpoint-not-externally-addressable>` fails with `NotFound`, and through
-  `restore_savepoint` that is the error, before any metadata is read. The
-  `memory://` pointer Koral's own stream returns is refused by the resolver for
-  its scheme (`InvalidInput`).
+  `restore_savepoint` that is the error, before any metadata is read, and the pointer
+  Koral's own stream returns is that same sentinel.
   `with_checkpoint_path`/`with_checkpoint_path_and_max_state_size` (Flink's
   `JobManagerCheckpointStorage(String)`/`(Path, int)`) instead persist
   `_metadata` durably through the same `FsCheckpointMetadataOutputStream`

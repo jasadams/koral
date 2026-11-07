@@ -147,7 +147,7 @@ fn metadata_bytes_are_retained_in_memory() {
 }
 
 #[test]
-fn metadata_stream_produces_the_in_memory_pointer() {
+fn metadata_stream_produces_the_constant_non_addressable_pointer() {
     let storage = JobManagerCheckpointStorage::new();
     let access = storage.create_checkpoint_storage(JobId::new(7)).unwrap();
     let location = access.initialize_location_for_checkpoint(11).unwrap();
@@ -155,11 +155,49 @@ fn metadata_stream_produces_the_in_memory_pointer() {
     let completed = metadata.close_and_get_location().unwrap();
     assert_eq!(
         completed.external_pointer(),
-        "memory://00000000000000000000000000000007/chk-11"
+        "<checkpoint-not-externally-addressable>"
     );
     assert_eq!(completed.metadata_handle().state_size(), 0);
     completed.dispose_storage_location().unwrap();
     location.dispose_on_failure().unwrap();
+}
+
+/// The pointer is one constant: another job and another checkpoint id produce the
+/// same text, and resolving what the location produced fails as not found through
+/// the storage, the access object and the location.
+#[test]
+fn the_non_addressable_pointer_is_constant_and_never_resolvable() {
+    let storage = JobManagerCheckpointStorage::new();
+    let mut pointers = Vec::new();
+    for (job, id) in [(1, 1), (2, 1), (1, 9)] {
+        let access = storage.create_checkpoint_storage(JobId::new(job)).unwrap();
+        let location = access.initialize_location_for_checkpoint(id).unwrap();
+        let completed = location
+            .create_metadata_output_stream()
+            .unwrap()
+            .close_and_get_location()
+            .unwrap();
+        pointers.push(completed.external_pointer().to_owned());
+        let pointer = completed.external_pointer();
+        for error in [
+            storage.resolve_checkpoint(pointer).err().unwrap(),
+            access.resolve_checkpoint(pointer).err().unwrap(),
+            location.resolve_checkpoint(pointer).err().unwrap(),
+        ] {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Cannot find checkpoint or savepoint file/directory '{pointer}' on file system 'file'."
+                )
+            );
+        }
+    }
+    assert!(
+        pointers
+            .iter()
+            .all(|p| p == "<checkpoint-not-externally-addressable>")
+    );
 }
 
 /// Flink's `testNonPersistentCheckpointLocation`: the non-addressable pointer cannot
@@ -201,7 +239,7 @@ fn resolving_without_a_checkpoint_path_fails_as_not_found() {
     assert!(storage.resolve_checkpoint("").is_err());
     assert_eq!(
         storage
-            .resolve_checkpoint("memory://job/chk-1")
+            .resolve_checkpoint("hdfs://job/chk-1")
             .err()
             .unwrap()
             .kind(),

@@ -729,7 +729,6 @@ impl CheckpointStorage for JobManagerCheckpointStorage {
         job_id: JobId,
     ) -> io::Result<Arc<dyn CheckpointStorageAccess>> {
         Ok(Arc::new(MemoryBackendCheckpointStorageAccess {
-            job_id,
             max_state_size: self.max_state_size,
             // `CREATE_CHECKPOINT_SUB_DIR` stays fixed at Flink's own
             // default, `true` (a Koral decision, see docs/flink-port.md),
@@ -748,7 +747,6 @@ impl CheckpointStorage for JobManagerCheckpointStorage {
 }
 
 struct MemoryBackendCheckpointStorageAccess {
-    job_id: JobId,
     max_state_size: usize,
     durable_checkpoint: Option<(Arc<dyn LocalFileSystem>, PathBuf)>,
 }
@@ -790,8 +788,6 @@ impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
                 }))
             }
             None => Ok(Box::new(MemoryCheckpointStorageLocation {
-                job_id: self.job_id,
-                checkpoint_id,
                 max_state_size: self.max_state_size,
             })),
         }
@@ -813,9 +809,12 @@ impl CheckpointStorageAccess for MemoryBackendCheckpointStorageAccess {
     }
 }
 
+/// The external pointer of every checkpoint kept only in memory, as Flink's
+/// `NonPersistentMetadataCheckpointStorageLocation.EXTERNAL_POINTER`: one constant
+/// that names no resolvable location.
+const NON_PERSISTENT_EXTERNAL_POINTER: &str = "<checkpoint-not-externally-addressable>";
+
 struct MemoryCheckpointStorageLocation {
-    job_id: JobId,
-    checkpoint_id: i64,
     max_state_size: usize,
 }
 
@@ -842,7 +841,7 @@ impl CheckpointStreamFactory for MemoryCheckpointStorageLocation {
 impl CheckpointStorageLocation for MemoryCheckpointStorageLocation {
     fn create_metadata_output_stream(&self) -> io::Result<Box<dyn CheckpointMetadataOutputStream>> {
         Ok(Box::new(MemoryMetadataOutputStream {
-            pointer: format!("memory://{}/chk-{}", self.job_id, self.checkpoint_id),
+            pointer: NON_PERSISTENT_EXTERNAL_POINTER.to_owned(),
             data: Vec::new(),
         }))
     }

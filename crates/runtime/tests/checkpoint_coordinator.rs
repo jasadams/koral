@@ -5258,8 +5258,22 @@ fn restore_savepoint_on_a_storage_without_a_path_fails_as_not_found() {
         Arc::new(JobManagerCheckpointStorage::new()),
         Arc::clone(&counter) as Arc<dyn CheckpointIdCounter>,
     );
+    // The pointer a non-durable checkpoint publishes is the pointer that cannot be
+    // restored from.
+    let published = JobManagerCheckpointStorage::new()
+        .create_checkpoint_storage(JobId::new(1))
+        .unwrap()
+        .initialize_location_for_checkpoint(3)
+        .unwrap()
+        .create_metadata_output_stream()
+        .unwrap()
+        .close_and_get_location()
+        .unwrap()
+        .external_pointer()
+        .to_owned();
     let sentinel = "<checkpoint-not-externally-addressable>";
-    let settings = SavepointRestoreSettings::for_path(sentinel);
+    assert_eq!(published, sentinel);
+    let settings = SavepointRestoreSettings::for_path(published);
     let error = coordinator.restore_savepoint(&settings, &[]).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     assert_eq!(
