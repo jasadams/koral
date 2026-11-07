@@ -6,11 +6,91 @@ Shared Flink-shaped contracts used by `koral-runtime`, `koral-table-factory` and
 |---|---|---|
 | `config` | `flink-core` `configuration.{StructuredOptionsSplitter,ConfigOption,ConfigOptions,FallbackKey,Configuration,DelegatingConfiguration,ReadableConfig,ConfigurationUtils,GlobalConfiguration}` and `util.TimeUtils`; `flink-core-api` `configuration.MemorySize` | Done for the string-backed configuration model and the listed helpers; YAML/config-file loading, binary `IOReadableWritable` serialization, `byte[]` storage, `Properties`, file-writable/YAML output, rich-text descriptions and fallback logging are deferred |
 | `io` | `core.io.{InputStatus,SimpleVersionedSerializer,SimpleVersionedSerialization}` | Done |
+| `data` | `core.memory.{DataOutputSerializer,DataInputDeserializer}`, `types.StringValue` (`writeString`, `readString`), `util.StringUtils` (`writeNullableString`, `readNullableString`) | Done for the in-memory serializers and the `DataOutput` layout |
+| `fs` | `core.fs.{Path,FileStatus,LocatedFileStatus,BlockLocation,FSDataInputStream,FileSystem,FileSystemFactory,FileSystemKind}`, `core.fs.local.*`, and the part of `java.net.URI` that `Path` uses | Done for the read side; see below |
 | `eventtime` | `api.common.eventtime.*` | Done |
 | `sink` | `api.connector.sink2.*` | Done |
 | `source` | `api.connector.source.*` | Done |
 | `types` | `types.RowKind` | Done |
 | `util::clock` | `util.clock.{Clock,SystemClock}` | Done |
+
+## Source reader context
+
+`SourceReaderContext::configuration` is Flink's `getConfiguration`: the configuration of the
+task the reader runs in. `metricGroup`, `getUserCodeClassLoader` and `getJobInfo` remain
+absent.
+
+## Data serializers
+
+`DataOutputSerializer` and `DataInputDeserializer` write and read the layout of Flink's
+`DataOutput`: big-endian primitives, `writeUTF` (modified UTF-8 behind an unsigned 16-bit
+length, failing beyond 65535 bytes), `StringValue` strings (the length plus one and every UTF-16
+code unit as a variable-length integer) and the nullable-string form built on them. The bytes
+are compared in `tests/data.rs` with the output of the JDK's `DataOutputStream.writeUTF` and an
+independent copy of `StringValue.writeString`; 1,343 byte streams (odd, non-canonical and
+overflowing lengths) run through `StringValue.readString` give the same strings, null and
+errors, with a negative length reported as `InvalidData` for Java's
+`StringIndexOutOfBoundsException` (streams that declare a length of more than a million units are left out: Java's result for them depends on the heap size, and a Rust read fails with end of file once the input is exhausted); 1,209 payloads (valid, truncated and malformed)
+run through the logic of `DataInputDeserializer.readString` on OpenJDK 25 give the expected
+strings and the exact `malformed input around byte N` messages. A Rust `String` cannot hold an unpaired
+surrogate, so reading one fails with `InvalidData` where Java returns it. Flink's streaming
+`DataOutputView` and `DataInputView` interfaces are not ported; nothing reads a stream.
+
+## File systems
+
+`Path` and `Uri` port `core.fs.Path` over the hierarchical subset of `java.net.URI` that it
+uses: the five-argument constructor with its parser and error messages, `normalize` and
+`resolve`. `tests/fs_path_corpus.rs` compares 2,218 inputs (1,846 strings and 372 parent/child pairs,
+valid and invalid, with multi-byte characters and spaces) with the unmodified `Path` running on
+OpenJDK 25's `URI`: schemes, authorities, user info, hosts, ports, `toString`, name, parent,
+depth, absoluteness and every error message agree (a `NullPointerException` row is compared by
+its class, since the JDK's helpful message names the Java variable). JDK 25 prints the input of
+a `URISyntaxException` without leading and trailing spaces and with each run of spaces
+collapsed to one; the error text does the same. `Uri::new` is `new URI(scheme, authority, path, null, null)` with its failures (for
+example a relative path under a scheme), returning `PathError`, and `to_uri_string` is the text
+Java's `toString` keeps. Where Java builds an opaque URI (a scheme containing a colon, or a path
+that reads as `scheme:rest`) the construction fails, because a `Uri` always has a path. A parent with an authority and
+no path (`s3://bucket`) resolves a relative child to an absolute path, as `URI.resolve` does.
+`tests/fs_path.rs` is `PathTest`. A `Path` stores the decoded scheme, authority and path.
+Opaque URIs (a first path segment with a colon read as a scheme) cannot be represented: the
+construction fails where Java builds a `Path` that throws a `NullPointerException` on first
+use. Query and fragment do not exist for a `Path` and are not modelled. `Path`'s constructors
+return `PathError`, the `IllegalArgumentException` of Java, instead of panicking.
+`Path::from_local_file` is `fromLocalFile` over `File.toURI`: repeated slashes collapse, a
+trailing slash is dropped, a relative path is resolved against the working directory without
+touching `.` and `..`, and the path of an existing directory ends with a slash.
+
+`FileSystem` is the read side of Flink's class: `get_working_directory`, `get_home_directory`,
+`get_uri`, `get_file_status`, `get_file_block_locations`, `open`, `open_with_buffer_size`,
+`list_status`, `exists`, `is_distributed_fs`, `get_kind` and `get_default_block_size`. A missing file is
+`ErrorKind::NotFound`, Java's `FileNotFoundException`; `list_status` returns `None` where Java
+returns `null`. `FileSystem::get` resolves a URI: a path without a scheme is read as a local
+path, a `file` URI with an authority is refused with Flink's hint, and the file systems are
+looked up by scheme and authority in a cache filled from the registered `FileSystemFactory`s.
+The `file` scheme is registered; `register_factory` and `unregister_factory` add others (the
+replacement for the plugin loading of `FileSystem.initialize`). A scheme without a
+registered factory fails with Flink's message: the plugin-listing message for `wasb`, `wasbs`,
+`abfs`, `abfss`, `oss`, `s3`, `s3a`, `s3p` and `gs`, and the not-directly-supported message
+for any other. `LocalFileSystem` and its
+status, block location and input stream follow the Java classes; a local file is one block at
+offset zero without hosts, opening a directory fails with `NotFound` and `(Is a directory)` as
+`FileInputStream` does, and a modification time before 1970 is negative.
+
+Not ported from `core.fs`: the write side (`create`, `delete`, `mkdirs`, `rename`, recoverable
+writers, `FSDataOutputStream`), `FileSystem.initialize` and the plugin manager, the
+`fs.default-scheme` option, the Hadoop fallback and the loading of those plugins, `FileSystemSafetyNet`, the
+limited-connections wrapper, entropy injection, `ByteBufferReadable` (`read(ByteBuffer)` and the
+positional read), `InputStream.available` and `skip`, the deprecated `IOReadableWritable` form
+of `Path`, and the Windows branch of `LocalFileSystem` (the `Path` logic for drives is ported).
+`FSDataInputStream` is `Read` plus `seek` and `get_pos`; a read of zero bytes is Java's `-1`. The
+user name in the `FileNotFoundException` text comes from `USER` or `LOGNAME`.
+
+`koral-runtime`'s `core::fs` is a second, separate file system abstraction: it serves checkpoint
+storage and carries the write side with recoverable streams. Flink has one `FileSystem`.
+Rebuilding `runtime::core::fs` over this module (and its `SnapshotPath` on `Path`) is deferred;
+the two traits share the method names `open` and `exists` with different signatures and
+eighteen test doubles besides `StdFileSystem` implement the runtime trait. It is the first named next step in
+`docs/flink-port.md`.
 
 ## Config utilities
 

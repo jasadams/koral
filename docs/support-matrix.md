@@ -67,6 +67,17 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | SA2 | `SourceReader` contract over the reader base: start, object-safe poll, snapshot, add/no-more-splits, events and checkpoint ids, plus a registered availability waiter completing without a lost signal | `crates/connector-base/tests/reader.rs` |
 | SK1 | Sink contract (`Sink`, `SinkWriter`, `Committer`, `CommitRequest`) with an in-memory transactional model: commit publishes exactly the written rows, replay does not duplicate, writer state round-trips, retry, exhausted retries, known and unknown failure | `crates/connector-conformance/tests/contracts.rs` |
 | SK2 | Sink writer and committer operators: flush and prepare at barriers, watermark, end of input, checkpoint-ordered commit with retries, all-subtasks-arrived rule, restore | `crates/runtime/tests/sink_operators.rs` |
+| FS1 | `Path` and its URI logic: parsing, normalization, resolution, name, parent, suffix, depth, absoluteness, qualification, `toString` and serialization (2,218 inputs compared with the logic of `Path` running on OpenJDK 25's `URI`, and the pinned `PathTest`) | `crates/connector-api/tests/fs_path.rs`, `crates/connector-api/tests/fs_path_corpus.rs`, `crates/connector-api/tests/fs_local.rs` |
+| FS2 | Local file system and registry: status, listing, block locations, seekable streams, `FileSystem.get` resolution, factory registration and caching by scheme and authority | `crates/connector-api/tests/fs_local.rs` |
+| FS3 | In-memory data serializers: big-endian primitives, `writeUTF` and `StringValue` strings against the bytes of the JDK and Flink, nullable strings, end of data and malformed input | `crates/connector-api/tests/data.rs` |
+| FS4 | Source reader options and the reader constructor that takes a configuration | `crates/connector-base/tests/reader_options.rs` |
+| FF1 | File source splits: serializers (byte layout against Flink's), split state, pending-splits checkpoint serializer and its cache | `crates/connector-files/tests/split.rs` |
+| FF2 | Split assigners: locality-aware and simple assignment, host normalization, remaining splits | `crates/connector-files/tests/assigners.rs` |
+| FF3 | File enumerators: nested and hidden paths, blocks and hosts, non-splittable suffixes, split ids, filters, all-directories variants | `crates/connector-files/tests/enumerate.rs`, `crates/connector-files/tests/enumerate_all_dir.rs` |
+| FF4 | Static and continuous split enumerators: requests from registered and unregistered readers, discovery, processed paths, taken-back splits, failed discovery | `crates/connector-files/tests/enumerators.rs` |
+| FF5 | Formats and reader: stream-format adapter batching and recovery, stream closing on failure, line-text format, file records, file source reader requests, checkpoint and restore | `crates/connector-files/tests/stream_format_adapter.rs`, `crates/connector-files/tests/text_line.rs`, `crates/connector-files/tests/reader.rs` |
+| FF6 | File source and builder: boundedness, default enumerator and assigner, enumerator creation and restore, serializers, parallelism inference | `crates/connector-files/tests/file_source.rs`, `crates/connector-files/tests/util.rs` |
+| FF7 | File source end to end behind `SourceOperator`, `SourceCoordinator` and the checkpoint coordinator: every line exactly once across a checkpoint and a restore, in one process and across a real second OS process after the first is killed; a continuous source rereads nothing it processed | `crates/connector-conformance/tests/file_source_end_to_end.rs` |
 | DP1 | Dependency roles and the resolved dependency graph | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
@@ -77,8 +88,9 @@ Mappings to the pinned Flink files are in the
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 
-Not implemented: connector definitions and configuration, record formats,
-row-credit flow control, post-commit topology, and any file or Kafka connector.
+Not implemented: connector definitions and configuration, record formats other than
+the line-text format, row-credit flow control, post-commit topology, the file
+sink, decompression of compressed files and any Kafka connector.
 
 ## Kafka client feasibility
 

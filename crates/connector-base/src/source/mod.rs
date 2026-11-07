@@ -29,6 +29,7 @@ mod fetcher;
 mod manager;
 mod rate_limit;
 mod reader;
+mod reader_options;
 mod records;
 mod split_reader;
 
@@ -51,6 +52,10 @@ pub use rate_limit::{
 pub use reader::{
     ReaderAvailability, RecordEmitter, RecordEvaluator, SingleThreadMultiplexSourceReaderBase,
     SourceReaderBase, SourceReaderHooks, SourceReaderManager, SplitStateHandle,
+};
+pub use reader_options::{
+    ALLOW_UNALIGNED_SOURCE_SPLITS, ELEMENT_QUEUE_CAPACITY, SOURCE_READER_CLOSE_TIMEOUT,
+    SourceReaderOptions,
 };
 pub use records::{Records, RecordsWithSplitIds};
 pub use split_reader::{SplitReader, SplitsChange};

@@ -19,7 +19,9 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod data;
 pub mod eventtime;
+pub mod fs;
 pub mod io;
 pub mod sink;
 pub mod source;

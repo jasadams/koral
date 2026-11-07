@@ -300,8 +300,18 @@ dependencies = [
  "arrow-schema",
  "koral-connector-api",
  "koral-connector-base",
+ "koral-connector-files",
  "koral-runtime",
  "koral-types",
+ "tokio",
+]
+
+[[package]]
+name = "koral-connector-files"
+version = "0.1.0"
+dependencies = [
+ "koral-connector-api",
+ "koral-connector-base",
  "tokio",
 ]
 

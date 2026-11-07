@@ -86,6 +86,10 @@ impl SourceReaderContext for RecordingReaderContext {
     fn send_source_event_to_coordinator(&self, event: Box<dyn SourceEvent>) {
         self.events.borrow_mut().push(event);
     }
+
+    fn configuration(&self) -> koral_connector_api::config::Configuration {
+        koral_connector_api::config::Configuration::new()
+    }
 }
 
 /// Test translator of the recording half of `MockSplitEnumeratorContext`.

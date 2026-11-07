@@ -24,6 +24,7 @@
 //! Reader/fetcher implementation machinery lives in `koral-connector-base`;
 //! coordinator and operator drivers live in `koral-runtime`.
 
+use crate::config::Configuration;
 use crate::eventtime::WatermarkOutput;
 use crate::io::{InputStatus, SimpleVersionedSerializer};
 use std::any::Any;
@@ -227,8 +228,8 @@ impl<S: SourceSplit + fmt::Debug> fmt::Display for SplitsAssignment<S> {
 /// defaults panic with the same unsupported-operation reason. A runtime that
 /// supports the operation must override it.
 ///
-/// Deliberately absent JVM/engine members: `metricGroup`, `getConfiguration`,
-/// `getUserCodeClassLoader` and `getJobInfo`. These are accepted integration
+/// Deliberately absent JVM/engine members: `metricGroup`, `getUserCodeClassLoader`
+/// and `getJobInfo`. These are accepted integration
 /// exclusions rather than silently fabricated values.
 pub trait SourceReaderContext {
     /// The hostname of the machine running this reader, used for locality-aware
@@ -243,6 +244,9 @@ pub trait SourceReaderContext {
 
     /// Sends a source event to the source coordinator.
     fn send_source_event_to_coordinator(&self, event: Box<dyn SourceEvent>);
+
+    /// `getConfiguration`: the configuration of the task the reader runs in.
+    fn configuration(&self) -> Configuration;
 
     /// The current parallelism of the source.
     ///

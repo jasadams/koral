@@ -190,6 +190,15 @@ relative to the pinned Flink tree.
 |---|---|
 | `reader.rs` | connector-base `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, `RecordEmitter`, `RecordEvaluator` |
 | `rate_limit.rs` | core `RateLimiter`, `RateLimiterStrategy`, `GatedRateLimiter`, `NoOpRateLimiter` |
+| `reader_options.rs` | connector-base `SourceReaderOptions` and core `PipelineOptions.ALLOW_UNALIGNED_SOURCE_SPLITS` |
+
+`SingleThreadMultiplexSourceReaderBase::from_configuration` is the constructor taking a
+`Configuration`: it reads the element queue capacity, the close timeout (milliseconds) and
+whether unaligned source splits are allowed from the options in `reader_options.rs`, and
+refuses a capacity that is not positive with the text of
+`FutureCompletingBlockingQueue`, `capacity must be > 0`. A negative close timeout acts as
+zero (`close_timeout()` returns the value used; the accessor has no Flink counterpart), as in Flink, where `close` then skips its drain loop and `awaitTermination` returns at once.
+`tests/reader_options.rs` checks the keys, defaults, parsing and this constructor.
 
 `SourceOutputWithWatermarks` lives in `koral-runtime` `source::output`, as Flink
 places the type in its runtime module. The reader tests use the `TestRecordOutput`

@@ -625,6 +625,12 @@ where
         self.split_fetcher_manager.close(self.close_timeout).await;
     }
 
+    /// How long `close` waits for the fetchers: `source.reader.close.timeout`, with a
+    /// negative value as zero.
+    pub fn close_timeout(&self) -> Duration {
+        self.close_timeout
+    }
+
     /// The splits added and not yet finished by a fetch batch.
     pub fn get_number_of_currently_assigned_splits(&self) -> usize {
         self.split_states.len()
@@ -850,6 +856,44 @@ where
             context,
             close_timeout,
         )
+    }
+
+    /// Construct from the reader options in `config`, as Java's constructor taking a
+    /// `Configuration`: the element queue capacity, the close timeout and whether
+    /// unaligned source splits are allowed.
+    ///
+    /// Fails when an option cannot be parsed or when the queue capacity is not positive
+    /// (Java's `IllegalArgumentException` from the queue).
+    pub fn from_configuration(
+        handle: Handle,
+        split_reader_factory: impl Fn() -> std::sync::Arc<dyn SplitReader<E, S>> + Send + Sync + 'static,
+        record_emitter: EM,
+        hooks: H,
+        config: &koral_connector_api::config::Configuration,
+        context: Rc<dyn SourceReaderContext>,
+    ) -> Result<Self, koral_connector_api::config::ConfigError> {
+        let options = super::SourceReaderOptions::new(config)?;
+        let capacity = usize::try_from(options.element_queue_capacity)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| koral_connector_api::config::ConfigError::new("capacity must be > 0"))?;
+        let allow_unaligned = config
+            .get(&super::ALLOW_UNALIGNED_SOURCE_SPLITS)?
+            .unwrap_or_default();
+        // A negative timeout behaves as zero in Flink: `close` skips its drain loop and
+        // `awaitTermination` returns at once. `Duration` cannot be negative.
+        let close_timeout =
+            Duration::from_millis(u64::try_from(options.source_reader_close_timeout).unwrap_or(0));
+        Ok(Self::new(
+            handle,
+            split_reader_factory,
+            capacity,
+            allow_unaligned,
+            record_emitter,
+            hooks,
+            context,
+            close_timeout,
+        ))
     }
 
     /// Construct with the optional EOF evaluator and rate-limiter strategy
