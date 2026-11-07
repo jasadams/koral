@@ -39,9 +39,12 @@ use crate::concurrent::CompletableFuture;
 use crate::coordination::{ExecutionAttemptId, JobId};
 use crate::executor_notifier::Executor;
 use crate::jobgraph::OperatorId;
-use crate::state::{ByteStreamStateHandle, CheckpointStorageLocation};
+use crate::state::{
+    ByteStreamStateHandle, CheckpointMetadataOutputStream, CheckpointStorageLocation,
+};
 use koral_connector_api::SourceError;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,6 +79,21 @@ pub struct PendingCheckpoint {
     props: CheckpointProperties,
     on_completion_promise: CompletableFuture<Arc<CompletedCheckpoint>>,
     state: Mutex<PendingCheckpointState>,
+}
+
+/// `std::io::Write` over a metadata output stream: each `write_all` is one stream
+/// `write`.
+struct MetadataStreamWriter<'a>(&'a mut dyn CheckpointMetadataOutputStream);
+
+impl std::io::Write for MetadataStreamWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl PendingCheckpoint {
@@ -292,10 +310,15 @@ impl PendingCheckpoint {
                 operator_states.sort_by_key(OperatorState::operator_id);
                 let metadata = CheckpointMetadata::new(self.checkpoint_id, operator_states)
                     .with_properties(self.props);
-                let mut bytes = Vec::new();
-                store_checkpoint_metadata(&metadata, &mut bytes, output.exclusive_checkpoint_dir())
-                    .map_err(|error| Box::new(error) as SourceError)?;
-                output.write(&bytes)?;
+                // Flink wraps the metadata output stream in a `DataOutputStream` and
+                // writes through it, so the metadata is streamed, not buffered.
+                let exclusive_dir = output.exclusive_checkpoint_dir().map(Path::to_path_buf);
+                store_checkpoint_metadata(
+                    &metadata,
+                    &mut MetadataStreamWriter(&mut *output),
+                    exclusive_dir.as_deref(),
+                )
+                .map_err(|error| Box::new(error) as SourceError)?;
                 let completed_location = output.close_and_get_location()?;
                 Ok(Arc::new(CompletedCheckpoint::new_with_operator_states(
                     self.job_id,

@@ -85,7 +85,7 @@ pub trait Committer: Send {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitRequest {
     committable: Vec<u8>,
-    retries: u32,
+    retries: i32,
     state: CommitState,
 }
 
@@ -105,10 +105,22 @@ impl CommitRequest {
             state: CommitState::Received,
         }
     }
+    /// Flink's `CommitRequestImpl(committable, numRetries, state)`: a request restored
+    /// with the retry count and state it had when it was written. Runtime restore
+    /// path; connectors do not call it.
+    #[doc(hidden)]
+    pub fn restored(committable: Vec<u8>, retries: i32, state: CommitState) -> Self {
+        Self {
+            committable,
+            retries,
+            state,
+        }
+    }
     pub fn committable(&self) -> &[u8] {
         &self.committable
     }
-    pub fn retries(&self) -> u32 {
+    /// Flink's `getNumberOfRetries`, a Java `int`.
+    pub fn retries(&self) -> i32 {
         self.retries
     }
     pub fn state(&self) -> CommitState {
@@ -119,7 +131,7 @@ impl CommitRequest {
     }
     pub fn retry_later(&mut self) {
         self.state = CommitState::Retry;
-        self.retries += 1;
+        self.retries = self.retries.wrapping_add(1);
     }
     pub fn update_and_retry_later(&mut self, committable: Vec<u8>) {
         self.committable = committable;

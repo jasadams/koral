@@ -93,6 +93,14 @@ fn process_tokens(tokens: Vec<Token>) -> Result<Vec<String>, ConfigError> {
 
 fn tokenize(string: &str, delimiter: char) -> Result<Vec<Token>, ConfigError> {
     let chars: Vec<char> = string.chars().collect();
+    // Java reports positions as UTF-16 code-unit indexes: an astral character counts
+    // twice.
+    let mut unit_offsets = Vec::with_capacity(chars.len());
+    let mut units = 0;
+    for character in &chars {
+        unit_offsets.push(units);
+        units += character.len_utf16();
+    }
     let mut tokens = Vec::new();
     let mut cursor = 0;
     while cursor < chars.len() {
@@ -110,20 +118,20 @@ fn tokenize(string: &str, delimiter: char) -> Result<Vec<Token>, ConfigError> {
             tokens.push(Token {
                 token_type,
                 string: builder,
-                position: cursor,
+                position: unit_offsets[cursor],
             });
         } else if current == delimiter {
             tokens.push(Token {
                 token_type: TokenType::Delimiter,
                 string: current.to_string(),
-                position: cursor,
+                position: unit_offsets[cursor],
             });
         } else if !is_java_whitespace(current) {
             next = consume_unquoted(&chars, delimiter, cursor, &mut builder);
             tokens.push(Token {
                 token_type: TokenType::Unquoted,
                 string: java_trim(&builder).to_owned(),
-                position: cursor,
+                position: unit_offsets[cursor],
             });
         }
         cursor = next;
@@ -234,7 +242,19 @@ mod tests {
             (
                 "'😀'x;y",
                 ';',
-                "Could not split string. Illegal quoting at position: 2",
+                "Could not split string. Illegal quoting at position: 3",
+            ),
+            // The position counts UTF-16 units when the token after the quoted one is
+            // itself quoted, and after a delimiter, not only inside one token.
+            (
+                "'😀' 'y';z",
+                ';',
+                "Could not split string. Illegal quoting at position: 4",
+            ),
+            (
+                "😀;'x'y",
+                ';',
+                "Could not split string. Illegal quoting at position: 5",
             ),
             (
                 "'A",

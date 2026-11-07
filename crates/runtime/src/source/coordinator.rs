@@ -1061,10 +1061,7 @@ where
 
     fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) {
         self.run_in_event_loop(
-            move |enumerator, _context| {
-                enumerator.notify_checkpoint_aborted(checkpoint_id);
-                Ok(())
-            },
+            move |enumerator, _context| enumerator.notify_checkpoint_aborted(checkpoint_id),
             "calling notifyCheckpointAborted()".to_owned(),
         );
     }

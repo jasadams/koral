@@ -180,6 +180,22 @@ struct TestPlan {
     reported_has_finished_operators: Mutex<Vec<ExecutionAttemptId>>,
 }
 
+impl koral_runtime::checkpoint::FinishedTaskStateProvider for TestPlan {
+    fn report_task_finished_on_restore(&self, task: Arc<dyn CheckpointTask>) {
+        self.reported_finished_on_restore
+            .lock()
+            .unwrap()
+            .push(task.attempt_id());
+    }
+
+    fn report_task_has_finished_operators(&self, task: Arc<dyn CheckpointTask>) {
+        self.reported_has_finished_operators
+            .lock()
+            .unwrap()
+            .push(task.attempt_id());
+    }
+}
+
 impl CheckpointPlan for TestPlan {
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>> {
         self.tasks
@@ -194,20 +210,6 @@ impl CheckpointPlan for TestPlan {
 
     fn tasks_to_commit(&self) -> Vec<Arc<dyn CheckpointTask>> {
         Vec::new()
-    }
-
-    fn report_task_finished_on_restore(&self, task: Arc<dyn CheckpointTask>) {
-        self.reported_finished_on_restore
-            .lock()
-            .unwrap()
-            .push(task.attempt_id());
-    }
-
-    fn report_task_has_finished_operators(&self, task: Arc<dyn CheckpointTask>) {
-        self.reported_has_finished_operators
-            .lock()
-            .unwrap()
-            .push(task.attempt_id());
     }
 }
 
@@ -746,6 +748,131 @@ impl CheckpointMetadataOutputStream for EmptyMetadataStream {
     ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
         Ok(Box::new(TrackingCompletedLocation))
     }
+}
+
+/// A metadata stream that records the size of every `write` call and can fail on a
+/// chosen call; closing it records that it was closed.
+struct RecordingMetadataStream {
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    fail_on_write: Option<usize>,
+    closed: Arc<AtomicBool>,
+}
+
+impl CheckpointMetadataOutputStream for RecordingMetadataStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut writes = self.writes.lock().unwrap();
+        if self.fail_on_write == Some(writes.len() + 1) {
+            return Err(std::io::Error::other("injected metadata write failure"));
+        }
+        writes.push(bytes.to_vec());
+        Ok(())
+    }
+
+    fn close_and_get_location(
+        self: Box<Self>,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(Box::new(TrackingCompletedLocation))
+    }
+}
+
+struct RecordingMetadataLocation {
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    fail_on_write: Option<usize>,
+    closed: Arc<AtomicBool>,
+}
+
+impl CheckpointStreamFactory for RecordingMetadataLocation {
+    fn create_checkpoint_state_output_stream(
+        &self,
+        _scope: CheckpointedStateScope,
+    ) -> std::io::Result<Box<dyn CheckpointStateOutputStream>> {
+        Err(std::io::Error::other("not used"))
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        _pointer: &str,
+    ) -> std::io::Result<Box<dyn CompletedCheckpointStorageLocation>> {
+        Err(std::io::Error::other("not used"))
+    }
+}
+
+impl CheckpointStorageLocation for RecordingMetadataLocation {
+    fn create_metadata_output_stream(
+        &self,
+    ) -> std::io::Result<Box<dyn CheckpointMetadataOutputStream>> {
+        Ok(Box::new(RecordingMetadataStream {
+            writes: Arc::clone(&self.writes),
+            fail_on_write: self.fail_on_write,
+            closed: Arc::clone(&self.closed),
+        }))
+    }
+
+    fn dispose_on_failure(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn finalize_with_recording_location(
+    fail_on_write: Option<usize>,
+) -> (
+    Result<Arc<CompletedCheckpoint>, koral_connector_api::SourceError>,
+    Arc<Mutex<Vec<Vec<u8>>>>,
+    Arc<AtomicBool>,
+) {
+    let cleaner = CheckpointsCleaner::new();
+    let executor = Arc::new(TestExecutor::new());
+    let (plan, attempt_id) = plan_with_one_task();
+    let (pending, _) = pending(never_retained(), plan, Vec::new());
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let closed = Arc::new(AtomicBool::new(false));
+    pending.set_checkpoint_target_location(Arc::new(RecordingMetadataLocation {
+        writes: Arc::clone(&writes),
+        fail_on_write,
+        closed: Arc::clone(&closed),
+    }));
+    let state = TaskStateSnapshot::new()
+        .with_state(OPERATOR_ID, operator_subtask_state(vec![1, 2, 3, 4, 5]));
+    pending.acknowledge_task(attempt_id, Some(&state));
+    let outcome = pending.finalize_checkpoint(&cleaner, Arc::new(|| {}), executor);
+    (outcome, writes, closed)
+}
+
+/// Flink streams the metadata through a `DataOutputStream` over the metadata output
+/// stream, so it arrives as many writes, not as one buffer.
+#[test]
+fn the_metadata_reaches_the_output_stream_incrementally() {
+    let (outcome, writes, closed) = finalize_with_recording_location(None);
+    outcome.expect("finalize succeeds");
+    assert!(closed.load(Ordering::SeqCst));
+    let writes = writes.lock().unwrap();
+    assert!(writes.len() > 4, "{} writes", writes.len());
+    let joined: Vec<u8> = writes.concat();
+    assert_eq!(&joined[0..4], &[0x49, 0x60, 0x67, 0x2d]);
+    let loaded = koral_runtime::checkpoint::load_checkpoint_metadata(
+        &mut joined.as_slice(),
+        &DeserializationContext::new(Arc::new(StdFileSystem), None),
+    )
+    .expect("the streamed bytes are the whole metadata");
+    assert_eq!(loaded.operator_states().len(), 1);
+}
+
+/// A failing write stops the serialization at that call, as a failing stream stops
+/// Flink's: the later fields are never written and the stream is not closed.
+#[test]
+fn a_failing_metadata_write_stops_the_stream_there() {
+    let (outcome, writes, closed) = finalize_with_recording_location(Some(3));
+    let error = outcome.expect_err("the write fails");
+    assert!(
+        error
+            .to_string()
+            .contains("injected metadata write failure"),
+        "{error}"
+    );
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert!(!closed.load(Ordering::SeqCst));
 }
 
 /// A location that counts `dispose_on_failure` calls.
@@ -1636,14 +1763,12 @@ fn operator_state_size_sums_coordinator_and_subtask_state() {
     assert_eq!(state.state_size(), 10);
 }
 
-/// Flink's `getStateSize` sums with plain Java `long` addition, which
-/// silently wraps on overflow; `_metadata` feeds these sizes from untrusted
-/// declared handle sizes. Koral saturates instead: two subtasks each
-/// declaring `i64::MAX` (via a `FileStateHandle`, whose declared size is
-/// independent of any real file) must not panic, and must report the
-/// saturated maximum rather than a wrapped, nonsensical total.
+/// Flink's `getStateSize` sums with plain Java `long` addition, which wraps on
+/// overflow, and so does this total: two subtasks each declaring `i64::MAX` (via a
+/// `FileStateHandle`, whose declared size is independent of any real file) must not
+/// panic, and report the wrapped sum.
 #[test]
-fn operator_state_size_saturates_instead_of_overflowing() {
+fn operator_state_size_wraps_like_java_long_addition() {
     let huge_handle = |path: &str| {
         operator_subtask_state_with_handle(Arc::new(FileStateHandle::new(
             Arc::new(StdFileSystem),
@@ -1654,16 +1779,21 @@ fn operator_state_size_saturates_instead_of_overflowing() {
     let mut state = OperatorState::new(OPERATOR_ID, PARALLELISM, MAX_PARALLELISM);
     state.put_state(0, huge_handle("a")).unwrap();
     state.put_state(1, huge_handle("b")).unwrap();
-    assert_eq!(state.state_size(), i64::MAX);
+    assert_eq!(state.state_size(), -2);
 
-    // The outer `coordinator.saturating_add(subtasks)` must also saturate:
-    // the subtask total alone is already `i64::MAX`, so adding even a
-    // small, nonzero coordinator size would overflow under a plain or
-    // wrapping add.
+    // The coordinator state size is added to the wrapped subtask total.
     state
         .set_coordinator_state(Some(coordinator_state_handle(vec![1, 2, 3])))
         .unwrap();
-    assert_eq!(state.state_size(), i64::MAX);
+    assert_eq!(state.state_size(), -2 + 3);
+
+    // The coordinator-and-subtasks sum wraps too: i64::MAX plus a 1-byte state.
+    let mut single = OperatorState::new(OPERATOR_ID, PARALLELISM, MAX_PARALLELISM);
+    single.put_state(0, huge_handle("c")).unwrap();
+    single
+        .set_coordinator_state(Some(coordinator_state_handle(vec![1])))
+        .unwrap();
+    assert_eq!(single.state_size(), i64::MIN);
 }
 
 #[test]

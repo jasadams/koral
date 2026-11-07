@@ -47,7 +47,9 @@ use crate::coordination::OperatorCoordinatorCheckpointContext;
 use crate::coordination::{JobId, Timer};
 use crate::executor_notifier::Executor;
 use crate::jobgraph::OperatorId;
-use crate::state::{ByteStreamStateHandle, CheckpointStorage, CheckpointStorageAccess};
+use crate::state::{
+    ByteStreamStateHandle, CheckpointStorage, CheckpointStorageAccess, CheckpointStorageLocation,
+};
 use koral_connector_api::SourceError;
 use koral_connector_api::util::clock::Clock;
 use parking_lot::ReentrantMutex;
@@ -102,6 +104,8 @@ struct CoordinatorInner {
     shutdown: AtomicBool,
     periodic_scheduling: Arc<AtomicBool>,
     is_triggering: AtomicBool,
+    /// Flink's `baseLocationsForCheckpointInitialized`.
+    base_locations_initialized: AtomicBool,
     trigger_delay_millis: AtomicI64,
     last_checkpoint_completion_relative_time: AtomicI64,
 }
@@ -218,7 +222,9 @@ impl CheckpointCoordinator {
     ) -> Result<Self, SourceError> {
         checkpoint_id_counter.start()?;
         let storage_access = checkpoint_storage.create_checkpoint_storage(job)?;
-        if configuration.checkpoint_interval() != DISABLED_CHECKPOINT_INTERVAL {
+        let base_locations_initialized =
+            configuration.checkpoint_interval() != DISABLED_CHECKPOINT_INTERVAL;
+        if base_locations_initialized {
             storage_access.initialize_base_locations_for_checkpoint()?;
         }
         let checkpoint_properties =
@@ -284,6 +290,7 @@ impl CheckpointCoordinator {
             shutdown: AtomicBool::new(false),
             periodic_scheduling,
             is_triggering: AtomicBool::new(false),
+            base_locations_initialized: AtomicBool::new(base_locations_initialized),
             trigger_delay_millis: AtomicI64::new(0),
             last_checkpoint_completion_relative_time: AtomicI64::new(0),
         });
@@ -870,6 +877,22 @@ impl CoordinatorInner {
         }));
     }
 
+    /// Flink's `initializeCheckpointLocation` for a checkpoint: the base locations are
+    /// initialised on first use when the constructor skipped them.
+    fn initialize_checkpoint_location(
+        &self,
+        checkpoint_id: i64,
+    ) -> io::Result<Box<dyn CheckpointStorageLocation>> {
+        if !self.base_locations_initialized.load(Ordering::SeqCst) {
+            self.storage_access
+                .initialize_base_locations_for_checkpoint()?;
+            self.base_locations_initialized
+                .store(true, Ordering::SeqCst);
+        }
+        self.storage_access
+            .initialize_location_for_checkpoint(checkpoint_id)
+    }
+
     fn create_pending_checkpoint(
         self: &Arc<Self>,
         request: Arc<CheckpointTriggerRequest>,
@@ -892,15 +915,6 @@ impl CoordinatorInner {
                                     CheckpointFailureReason::IoException,
                                 )
                             })?;
-                    let storage_location = self
-                        .storage_access
-                        .initialize_location_for_checkpoint(checkpoint_id)
-                        .map_err(|error| {
-                            CheckpointException::new_with_message(
-                                error.to_string(),
-                                CheckpointFailureReason::IoException,
-                            )
-                        })?;
                     let coordinator_ids: Vec<OperatorId> = self
                         .operator_coordinators
                         .iter()
@@ -915,7 +929,6 @@ impl CoordinatorInner {
                         request.properties(),
                         request.completion_future(),
                     ));
-                    pending.set_checkpoint_target_location(storage_location.into());
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let cancelled_for_handle = Arc::clone(&cancelled);
                     let has_canceller = pending.set_canceller_handle(Arc::new(move || {
@@ -950,6 +963,18 @@ impl CoordinatorInner {
                             }),
                         );
                     }
+                    // As in Flink, the location is initialised after the pending
+                    // checkpoint is registered, so its failure aborts a registered
+                    // checkpoint.
+                    let storage_location = self
+                        .initialize_checkpoint_location(checkpoint_id)
+                        .map_err(|error| {
+                            CheckpointException::new_with_message(
+                                error.to_string(),
+                                CheckpointFailureReason::IoException,
+                            )
+                        })?;
+                    pending.set_checkpoint_target_location(storage_location.into());
                 }
                 let pending = registered_for_closure
                     .lock()
@@ -990,9 +1015,32 @@ impl CoordinatorInner {
                 self.complete_coordinator_snapshots(pending, timestamp, snapshots);
             }
             Ok(Err(exception)) => {
-                self.on_trigger_failure(request, exception);
+                let registered_pending = registered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                match registered_pending {
+                    Some(pending) if !pending.is_disposed() => {
+                        // Flink aborts the coordinators' current triggering first, then
+                        // the registered checkpoint, which reports the failure under
+                        // its id.
+                        self.abort_current_coordinator_triggering();
+                        let abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.abort_one(&pending, &exception);
+                        }));
+                        if let Err(payload) = abort {
+                            self.finish_trigger_failure(request, exception, false);
+                            std::panic::resume_unwind(payload);
+                        }
+                        self.finish_trigger_failure(request, exception, false);
+                    }
+                    _ => self.on_trigger_failure(request, exception),
+                }
             }
             Err(payload) => {
+                // As in Flink's `onTriggerFailure`, the coordinators' current triggering
+                // is aborted before the registered checkpoint.
+                self.abort_current_coordinator_triggering();
                 let had_pending = if let Some(pending) = registered
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1009,7 +1057,7 @@ impl CoordinatorInner {
                     self.lock_pending().remove(&pending.checkpoint_id());
                     if let Err(payload) = abort {
                         // Reset the flag and pump before resuming the abort panic.
-                        self.on_trigger_failure_with_report(
+                        self.finish_trigger_failure(
                             request,
                             CheckpointException::new_with_message(
                                 "abort panicked during trigger failure",
@@ -1036,7 +1084,7 @@ impl CoordinatorInner {
                 // id. If the abort itself panicked, nothing was reported (its
                 // reason is uncounted either way), so do not count this failure
                 // again under -1.
-                self.on_trigger_failure_with_report(
+                self.finish_trigger_failure(
                     request,
                     CheckpointException::new_with_message(
                         message,
@@ -1089,6 +1137,13 @@ impl CoordinatorInner {
             let pending_for_finally = Arc::clone(&pending);
             executor.execute(Box::new(move || {
                 let pending_for_body = Arc::clone(&pending);
+                // Whether the body already aborted the coordinators' current triggering,
+                // so the panic handler below does not repeat it.
+                let current_aborted = std::cell::Cell::new(false);
+                let abort_current = || {
+                    current_aborted.set(true);
+                    coordinator.abort_current_coordinator_triggering();
+                };
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     match outcome {
                         Ok(states) => {
@@ -1118,8 +1173,8 @@ impl CoordinatorInner {
                                         ),
                                         CheckpointFailureReason::TriggerCheckpointFailure,
                                     );
+                                    abort_current();
                                     coordinator.abort_one(&pending_for_body, &exception);
-                                    coordinator.abort_current_coordinator_triggering();
                                     coordinator.finish_triggering();
                                     return;
                                 }
@@ -1129,6 +1184,7 @@ impl CoordinatorInner {
                                     coordinator.dispatch_task_triggers(&pending_for_body, timestamp)
                                 }));
                             if dispatched.is_err() {
+                                abort_current();
                                 if !pending_for_body.is_disposed() {
                                     coordinator.abort_one(
                                         &pending_for_body,
@@ -1137,7 +1193,6 @@ impl CoordinatorInner {
                                         ),
                                     );
                                 }
-                                coordinator.abort_current_coordinator_triggering();
                             }
                             coordinator.finish_triggering();
                         }
@@ -1145,13 +1200,13 @@ impl CoordinatorInner {
                             if pending_for_body.is_disposed() {
                                 coordinator.fail_disposed_trigger(&pending_for_body);
                             } else {
+                                abort_current();
                                 coordinator.abort_one(
                                     &pending_for_body,
                                     &CheckpointException::new(
                                         CheckpointFailureReason::TriggerCheckpointFailure,
                                     ),
                                 );
-                                coordinator.abort_current_coordinator_triggering();
                                 coordinator.finish_triggering();
                             }
                         }
@@ -1161,6 +1216,11 @@ impl CoordinatorInner {
                     // Flink's `onTriggerFailure` finally-equivalent: abort any
                     // registered pending checkpoint, open the coordinator
                     // gateways and reset/pump even when the abort itself panics.
+                    if !current_aborted.get() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            coordinator.abort_current_coordinator_triggering()
+                        }));
+                    }
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if !pending_for_finally.is_disposed() {
                             coordinator.abort_one(
@@ -1170,9 +1230,6 @@ impl CoordinatorInner {
                                 ),
                             );
                         }
-                    }));
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        coordinator.abort_current_coordinator_triggering()
                     }));
                     coordinator.finish_triggering();
                     std::panic::resume_unwind(payload);
@@ -1399,15 +1456,14 @@ impl CoordinatorInner {
         }
     }
 
-    /// Flink `scheduleTriggerRequest`: pump the queued requests on the injected
-    /// executor unless the coordinator has shut down. Flink uses `timer.execute`;
-    /// the port reuses the coordinator executor and records that choice.
+    /// Flink `scheduleTriggerRequest`: pump the queued requests on the timer unless
+    /// the coordinator has shut down.
     fn schedule_trigger_request(self: &Arc<Self>) {
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
         let coordinator = Arc::downgrade(self);
-        self.executor.execute(Box::new(move || {
+        self.timer.execute(Box::new(move || {
             if let Some(coordinator) = coordinator.upgrade() {
                 coordinator.execute_queued_request();
             }
@@ -1438,6 +1494,17 @@ impl CoordinatorInner {
         report_to_failure_manager: bool,
     ) {
         self.abort_current_coordinator_triggering();
+        self.finish_trigger_failure(request, exception, report_to_failure_manager);
+    }
+
+    /// The part of Flink's `onTriggerFailure` after the coordinators' current
+    /// triggering was aborted and any registered pending checkpoint was handled.
+    fn finish_trigger_failure(
+        self: &Arc<Self>,
+        request: Arc<CheckpointTriggerRequest>,
+        exception: CheckpointException,
+        report_to_failure_manager: bool,
+    ) {
         request.complete_exceptionally(exception.clone());
         let reported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if report_to_failure_manager {

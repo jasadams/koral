@@ -223,6 +223,8 @@ struct RestartPlan {
     tasks: Vec<Arc<dyn CheckpointTask>>,
 }
 
+impl koral_runtime::checkpoint::FinishedTaskStateProvider for RestartPlan {}
+
 impl CheckpointPlan for RestartPlan {
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>> {
         self.tasks.clone()

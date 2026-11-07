@@ -34,7 +34,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject,PhysicalStateHandleID,OperatorStreamStateHandle,OperatorStateHandle.{Mode,StateMetaInfo}}` and `state.memory.{ByteStreamStateHandle,MemCheckpointStreamFactory.MemoryCheckpointOutputStream}` | In-memory checkpoint storage; readable/identified/named state handles (byte and delegating operator-partition kinds) and bounded streams |
 | `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | `LocalFileSystem`/`FsOutputStream` traits and the one production implementation (`StdFileSystem`), over `std::fs` |
-| `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | A recoverable, commit-on-close local file write: a hidden staging file, a best-effort no-overwrite rename to publish it (stricter than Flink's own, which silently replaces on this platform), and resuming an open write from a persisted `LocalRecoverable` |
+| `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | A recoverable, commit-on-close local file write: a hidden staging file, an atomic no-replace move to publish it (stricter than Flink's own, which silently replaces on this platform), and resuming an open write from a persisted `LocalRecoverable` |
 | `core::metadata_output_stream` | `runtime.state.filesystem.FsCheckpointMetadataOutputStream` | The checkpoint `_metadata` file's output stream: a `LocalRecoverableFsDataOutputStream` published only once `close_and_finalize_checkpoint` succeeds |
 | `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream,FsCompletedCheckpointStorageLocation}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold; pointer-resolved completed-checkpoint locations |
 | `state::filesystem_checkpoint_storage` | `runtime.state.filesystem.{AbstractFsCheckpointStorageAccess,FsCheckpointStorageAccess,FsCheckpointStorageLocation}` and `runtime.state.storage.FileSystemCheckpointStorage` | Durable, directory-based checkpoint storage: `<job-id>/chk-<id>/{shared,taskowned}` and the access/location/top-level-policy types that lay it out |
@@ -49,13 +49,13 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::messages` | `checkpoint.{AcknowledgeCheckpoint,DeclineCheckpoint}` and `taskmanager.CheckpointResponder` | Typed task-to-coordinator acknowledgement/decline messages and the responder seam |
 | `checkpoint::restore` | `checkpoint.{JobManagerTaskRestore,StateAssignmentOperation,TaskStateAssignment}` | Same-parallelism state assignment onto task attempts with Flink's operator-mapping and parallelism checks; a vertex whose operator states are all fully finished skips the parallelism checks and deploys every subtask as finished on restore |
 | `checkpoint::finished_state_checker` | `checkpoint.VertexFinishedStateChecker` | Validates that a checkpoint with partially or fully finished operator states can still be restored onto the current job graph: every operator in a vertex must agree on its finished state, a fully finished vertex needs fully finished predecessors, and a partially finished vertex needs its `AllToAll`-connected predecessors fully finished and its `Pointwise`-connected ones at least partially finished; run by `CheckpointCoordinator::restore_initial_checkpoint_if_present` and `restore_savepoint` |
-| `checkpoint::metadata` | `checkpoint.{Checkpoints,metadata.{CheckpointMetadata,MetadataV2V3SerializerBase,MetadataV3Serializer}}` | The Koral version-1 `_metadata` header and body: checkpoint id, operator states (operator id, parallelism, coordinator state, subtask states with their managed operator state handle), (a Koral addition) checkpoint properties, `resolve_checkpoint_exclusive_dir` pointer resolution, and `load_and_validate_checkpoint`'s operator-to-vertex mapping and validation |
+| `checkpoint::metadata` | `checkpoint.{Checkpoints,metadata.{CheckpointMetadata,MetadataV2V3SerializerBase,MetadataV3Serializer}}` | The `_metadata` header (Flink's magic number, version 3) and body: checkpoint id, operator states (operator id, parallelism, coordinator state, subtask states with their managed operator state handle), (a Koral addition) checkpoint properties, `resolve_checkpoint_exclusive_dir` pointer resolution, and `load_and_validate_checkpoint`'s operator-to-vertex mapping and validation |
 | `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,DefaultOperatorStateBackendSnapshotStrategy,PartitionableListState,OperatorStateRestoreOperation}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and snapshot/restore through a real `CheckpointStreamFactory` and the operator backend serialization proxy |
 | `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
 | `state::task_state_manager` | `taskmanager.TaskStateManager` | Task-side snapshot reporting, decline and completion/abort notification seam |
 | `checkpointing::subtask` | `streaming.runtime.tasks.{SubtaskCheckpointCoordinator,SubtaskCheckpointCoordinatorImpl}` | Task-side checkpoint registry: ordered snapshot/report, aborted-id tracking, chain hooks and async discard |
 | `checkpointing::async_checkpoint` | `streaming.runtime.tasks.AsyncCheckpointRunnable` and the task-side `OperatorSnapshotFutures` | Finalizes per-operator futures, reports the task snapshot, declines failures and discards on abort/close |
-| `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState,FullyFinishedOperatorState,FinishedOperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.{CheckpointPlan,FinishedTaskStateProvider}` | At most one managed-operator-state handle per subtask, a coordinator-state handle per operator, `fully_finished`/`finished`/`is_task_(deployed_as_)finished` flags standing in for Flink's finished-state subclasses, and the narrow execution-graph plan view (folding `FinishedTaskStateProvider` directly into `CheckpointPlan`) used by the pending checkpoint |
+| `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState,FullyFinishedOperatorState,FinishedOperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.{CheckpointPlan,FinishedTaskStateProvider}` | At most one managed-operator-state handle per subtask, a coordinator-state handle per operator, `fully_finished`/`finished`/`is_task_(deployed_as_)finished` flags standing in for Flink's finished-state subclasses, and the narrow execution-graph plan view (`CheckpointPlan` with `FinishedTaskStateProvider` as its supertrait) used by the pending checkpoint |
 | `jobgraph::{JobEdge,DistributionPattern}` | `jobgraph.{JobEdge,DistributionPattern}` | Edge source vertex and distribution pattern, restricted to what the after-tasks-finish plan calculation needs |
 | `options`, `util` | `configuration.{CheckpointingOptions,StateRecoveryOptions,ExternalizedCheckpointRetention}` (options with a consumer here) and `util.TernaryBoolean` | Done; unconsumed options are not ported (see the deviations table) |
 | `checkpoint::checkpoint_config` | `streaming.api.environment.CheckpointConfig` | Interval, timeout, minimum pause, concurrency, tolerable failures, retention and checkpoint directory; `configure` returns errors |
@@ -125,15 +125,16 @@ still calls the committer once with every pending request in checkpoint order
 and keeps the original request order after attempts; retry exhaustion is
 reported once from the attempt helper.
 
-Restoring a request replays `retry_later` for its saved retry count with a
-10,000-step bound, then restores the state through the public `CommitRequest`
-API. Flink restores an arbitrary `int` count; the bound rejects corrupt states
-that would otherwise spin up to 2^31 times, and serialization rejects a request
-whose retry count exceeds the bound so every state this runtime writes is
-restorable. Restored requests are grouped by subtask, so interleaved arrivals
-commit in subtask order after restore. Restore never preallocates from an
-untrusted list count. The collector rejects trailing bytes at every level and
-more requests than a summary announced, both stricter than Flink. SinkV1 (version 1) state, metrics,
+Restoring a request builds it with its saved retry count and state
+(`CommitRequest::restored`, Flink's `CommitRequestImpl(committable, numRetries,
+state)`), whatever the count. Restored requests are grouped by subtask, so
+interleaved arrivals commit in subtask order after restore. Restore never
+preallocates from an untrusted list count. As in Flink's deserializers, bytes
+after a decoded value are ignored at every level, and a subtask that carries
+more requests than its summary announced is restored as written (the commit
+then refuses the incomplete batch). A merge keeps the receiver's subtask count
+for a checkpoint both collectors hold and takes a checkpoint only the other one
+holds whole. SinkV1 (version 1) state, metrics,
 subtask-count rescaling and FLINK-37747 emit synchronization are deferred.
 
 ## Coordinator contracts
@@ -153,7 +154,7 @@ upstream does.
 Watermark-alignment, reported watermark and backlog events belong to deferred
 features and are absent.
 
-Further non-ports: `Context.getJobInfo` (job identity is the caller's), typed
+Further non-ports: `Context.getJobInfo` (reduced to `job_id` and `job_name`), typed
 `Acknowledge` (an event send completes with `()`), typed `Throwable` reasons
 (strings cross the boundary), upstream's deserializing `AddSplitEvent.splits` and
 `ReaderRegistrationEvent.splits` (the events keep raw split bytes; the operator
@@ -339,8 +340,9 @@ writing it (Flink's `PartitionableListState.write`), and returns an
 seeks to each recorded offset to pull out each element's exact byte range
 (adjacent offsets across every state, in header order, bound one element
 from the next); it rejects an unknown proxy version, a header state with no
-matching partition offsets, an out-of-order or out-of-bounds offset, and an
-element shorter than the versioned-serializer header. Registered states are
+matching partition offsets, and an out-of-order or out-of-bounds offset. An
+element shorter than the versioned-serializer header is accepted, and `get`
+panics on it, as Flink's argument check does. Registered states are
 kept, and written, in registration order, not sorted by name, for the same
 reason `OperatorStatePartitions` is (see docs/flink-port.md): Flink's own
 registered-states map is a plain `HashMap` with no order guarantee, and this
@@ -372,7 +374,7 @@ are `!Send` (`Rc`/`RefCell`, matching the caller-task model); the
 `checkpoint::metadata` ports `Checkpoints.storeCheckpointMetadata`/
 `loadCheckpointMetadata` and the header/body layout `MetadataV2V3SerializerBase`
 and `MetadataV3Serializer` write: checkpoint id, master state count (always
-zero; a nonzero count is rejected), operator states (operator id as its
+zero; a nonzero count is rejected, a negative one with Flink's "invalid number of master states"), operator states (operator id as its
 lower/upper 64-bit halves, parallelism, coordinator state, and either a `-1`
 fully-finished marker or every subtask state, each as a signed index -
 negative means finished, matching Flink's own encoding - followed by its
@@ -385,10 +387,12 @@ handle kinds this port has: `ByteStreamStateHandle`, `FileStateHandle` and
 `RelativeFileStateHandle` (kept relative only when its file actually lives
 in the given exclusive directory, otherwise written as an absolute
 `FileStateHandle`, exactly as Flink's `canKeepRelativeEncoding` decides).
-`resolve_checkpoint_exclusive_dir` accepts only `"file:/<absolute path>"`,
-the exact form this port's own pointers always use: a bare path, any other
-scheme, a `file:` with a relative (non-`/`-leading) path, and a `file://`
-or `file:///` authority form are all rejected.
+`resolve_checkpoint_exclusive_dir` resolves the pointer with the same resolver
+as `resolve_checkpoint` (a checkpoint directory, its `_metadata` file, a bare
+path or a `file:` path) and wraps a failure in Flink's "Could not parse
+external pointer as state base path". The header is Flink's magic number and
+version 3; strings are Java's modified UTF-8; a presence flag is read as
+nonzero-means-present.
 Every count, length and offset read from the file is bounded before use: a
 byte blob is read through `Read::take`, bounded by bytes actually
 available rather than preallocated from its declared length, and every
@@ -402,7 +406,7 @@ never a panic), builds an operator-to-vertex map from
 `tasks: &[Arc<dyn CheckpointJobVertex>]` (a later vertex's claim on an
 operator id overwrites an earlier one's, matching `HashMap.put`), and for
 each decoded operator state either keeps it (its vertex's max parallelism
-matches), panics with Flink's exact "Max parallelism mismatch" message
+matches, or the vertex's `can_rescale_max_parallelism` accepts the recorded one), panics with Flink's exact "Max parallelism mismatch" message
 (a mismatch), skips it (`allow_non_restored_state` and no matching
 vertex), or panics with Flink's exact `--allowNonRestoredState` message
 (no matching vertex, `allow_non_restored_state` is `false`, and the state
@@ -474,13 +478,21 @@ offset) that `LocalRecoverableWriter::recover` can later reopen for append
 and truncate back to that offset, even from a different process given the
 same staging file and a deserialized `LocalRecoverable`.
 `close_for_commit` does the same and returns a `LocalCommitter`, whose
-`commit` renames the staging file onto the target through
-`LocalFileSystem::rename`, which refuses (best-effort) to replace an
-existing target -- a deliberately stricter-than-Flink choice (see
-`LocalFileSystem::rename`'s own doc comment and docs/flink-port.md: on
-Linux Flink's own rename there silently replaces an existing target
-instead of refusing it) -- and whose `commit_after_recovery` tolerates a
-commit that already happened, retrying safely after a process restart. A plain
+`commit` moves the staging file onto the target through
+`LocalFileSystem::rename_no_replace`, which never replaces an existing
+target and does so atomically (`StdFileSystem` links the new name, which
+fails with `AlreadyExists` if the target exists, then unlinks the staging
+file; it needs one file system with hard-link support and fails rather than
+falling back to a check and a rename; moving a file onto itself, or between
+two hard links of one file, succeeds and changes nothing, as `rename(2)`
+does) -- a deliberately stricter-than-Flink
+choice (see `LocalFileSystem::rename_no_replace`'s own doc comment and
+docs/flink-port.md: on Linux Flink's own rename there silently replaces an
+existing target instead of refusing it) -- and whose `commit_after_recovery` tolerates a
+commit that already happened, retrying safely after a process restart. When
+an earlier move linked the target but could not remove the staging name, both
+commit paths remove their own staging name (a second link of the target), so
+no leftover file remains beside it. A plain
 `close` (never persisted or committed) releases only the open file handle;
 the staging file itself is left on disk, matching Flink's own
 `requiresCleanupOfRecoverableState`/`cleanupRecoverableState`, both
@@ -493,7 +505,7 @@ byte length and bytes; every length is read bounded by bytes actually
 available and never used to preallocate, and a non-UTF-8 path is rejected
 at `serialize` time rather than written lossily, since this is recoverable
 state that may be corrupt or hostile once persisted and read back.
-`LocalFileSystem` grew `rename`/`file_size`/`truncate`/`open_for_append`
+`LocalFileSystem` grew `rename_no_replace`/`file_size`/`truncate`/`open_for_append`
 for this: every fallible filesystem step a write, persist, commit or
 recovery takes goes through the injected trait, so a test can inject a
 failure at any one of them. The one exception is
@@ -618,8 +630,10 @@ for that job. Its file-state and write-buffer thresholds stay unset until
 accessors return Flink's defaults (a 20 KiB threshold and a 4 KiB write buffer;
 a checkpoint stream buffers the larger of the write buffer and the threshold,
 20 KiB by default).
-`CREATE_CHECKPOINT_SUB_DIR` stays fixed at
-Flink's own default (`true`); savepoints, `CheckpointStorageLocationReference`
+`execution.checkpointing.create-subdir` (Flink's `CREATE_CHECKPOINT_SUB_DIR`,
+default `true`) decides whether the job-id sub-directory is created; the
+storages read it in `configure` and pass it to the access object as
+`createCheckpointSubDirs`. Savepoints, `CheckpointStorageLocationReference`
 and the file-merging/duplication toolset are all deferred with their own
 features, so none of `FsCheckpointStorageAccess`'s Flink methods for
 them (`initializeLocationForSavepoint`, `resolveCheckpointStorageLocation`,
@@ -684,21 +698,15 @@ Rust-forced boundaries:
   of a serialized location reference, and omits file merging, savepoint
   locations, task-owned toolsets and stream sync/flush. `JobManagerCheckpointStorage`'s
   no-path construction (`new`/`with_max_state_size`) keeps the purely
-  in-memory behaviour: its metadata stream produces a `memory://<job>/chk-<id>`
-  pointer and accumulates whatever bytes `finalize_checkpoint` writes into
-  it, same as the file-system stream, and `resolve_checkpoint` echoes the
-  pointer with an empty metadata handle, since there is no durable store
-  behind it to resolve a pointer against. Flink's own `resolveCheckpoint`
-  always goes through the real resolver even for this non-durable case,
-  where it is simply never resolvable (its pinned `testNonPersistentCheckpointLocation`
-  asserts `FileNotFoundException`); Koral's echo is a pre-existing
-  deviation left unchanged here, since switching it to the real resolver
-  is an observable semantics change that needs owner approval. Through
-  `restore_savepoint` that shows up as
-  `Err(UnexpectedEof, "not enough bytes for the magic number")` for every
-  pointer, because the echoed handle carries no metadata bytes; still an
-  `Err`, never a panic, but a different message from Flink's
-  `FileNotFoundException`.
+  in-memory behaviour: its metadata stream produces Flink's constant pointer
+  `<checkpoint-not-externally-addressable>` and accumulates whatever bytes `finalize_checkpoint` writes into
+  it, same as the file-system stream. `resolve_checkpoint` goes through the
+  real resolver, as Flink's does even for this non-durable case, where the
+  pointer is never resolvable (its pinned `testNonPersistentCheckpointLocation`
+  asserts `FileNotFoundException`): the sentinel
+  `<checkpoint-not-externally-addressable>` fails with `NotFound`, and through
+  `restore_savepoint` that is the error, before any metadata is read, and the pointer
+  Koral's own stream returns is that same sentinel.
   `with_checkpoint_path`/`with_checkpoint_path_and_max_state_size` (Flink's
   `JobManagerCheckpointStorage(String)`/`(Path, int)`) instead persist
   `_metadata` durably through the same `FsCheckpointMetadataOutputStream`
@@ -771,7 +779,7 @@ Rust-forced boundaries:
   empty from the one production caller, `finalize_checkpoint`). Master-hook
   state and completed-checkpoint statistics are deferred; the shared-state
   registry is deferred with durable and incremental storage. `state_size` sums
-  the operator states (saturating, not Flink's wrapping `long` addition) and
+  the operator states (wrapping, as Flink's `long` addition does) and
   the state handles, as Flink's `getStateSize` does. Discard marks the
   checkpoint, then releases the metadata handle, the state-handle list, every
   operator state's own handles, and the location, in that order: each operator

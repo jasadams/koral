@@ -284,8 +284,15 @@ impl CommittableCollector {
     /// checkpoints and per-subtask states.
     pub fn merge(&mut self, other: Self) {
         for (checkpoint, incoming) in other.checkpoints {
-            let entry = self.checkpoints.entry(checkpoint).or_default();
-            entry.number_of_subtasks = entry.number_of_subtasks.max(incoming.number_of_subtasks);
+            // A checkpoint the receiver does not have is taken whole; one it has keeps
+            // the receiver's subtask count, as Flink's `merge` does.
+            let entry = match self.checkpoints.entry(checkpoint) {
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    vacant.insert(incoming);
+                    continue;
+                }
+                std::collections::btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            };
             for (subtask, expected) in incoming.expected {
                 let current = entry.expected.entry(subtask).or_insert(0);
                 *current = current.saturating_add(expected);
@@ -295,10 +302,6 @@ impl CommittableCollector {
                 *current = current.saturating_add(received);
             }
             entry.requests.extend(incoming.requests);
-            // Koral takes the maximum of the receiver's, incoming and union
-            // counts; Flink keeps the receiver's count. The max prevents a
-            // re-snapshot from announcing fewer subtasks than it contains.
-            entry.number_of_subtasks = entry.number_of_subtasks.max(entry.expected.len());
         }
     }
 
@@ -388,12 +391,6 @@ const CHECKPOINT_VERSION: i32 = 1;
 const SUBTASK_VERSION: i32 = 2;
 const REQUEST_VERSION: i32 = 0;
 
-/// Restored retry counts above this bound are rejected. Flink stores the retry
-/// count as an `int`; replaying an untrusted `2^31` count through
-/// `CommitRequest::retry_later` would spin on restore, so the runtime-only
-/// reconstruction caps it.
-pub const MAX_RESTORED_REQUEST_RETRIES: u32 = 10_000;
-
 impl Default for CommittableCollectorSerializer {
     fn default() -> Self {
         Self::new()
@@ -454,12 +451,6 @@ impl SimpleVersionedSerializer<CommittableCollector> for CommittableCollectorSer
         let mut body = body;
         let checkpoints: Vec<CheckpointEntry> =
             read_versioned_list(&CheckpointEntrySerializer, &mut body)?;
-        if !body.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "corrupt committable collector: trailing collector bytes",
-            ));
-        }
         let mut collected = BTreeMap::new();
         for entry in checkpoints {
             collected.insert(entry.checkpoint_id, entry.state);
@@ -537,22 +528,10 @@ impl SimpleVersionedSerializer<CheckpointEntry> for CheckpointEntrySerializer {
             )
         })?;
         let subtasks: Vec<SubtaskEntry> = read_versioned_list(&SubtaskEntrySerializer, &mut input)?;
-        if !input.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "corrupt committable collector: trailing checkpoint bytes",
-            ));
-        }
         let mut expected = BTreeMap::new();
         let mut received = BTreeMap::new();
         let mut requests = Vec::new();
         for subtask in subtasks {
-            if subtask.requests.len() > subtask.expected {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "corrupt committable collector: more requests than announced",
-                ));
-            }
             expected.insert(subtask.subtask, subtask.expected);
             if !subtask.requests.is_empty() {
                 received.insert(subtask.subtask, subtask.requests.len());
@@ -647,12 +626,6 @@ impl SimpleVersionedSerializer<SubtaskEntry> for SubtaskEntrySerializer {
                 "corrupt committable collector: negative failed count",
             ));
         }
-        if !input.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "corrupt committable collector: trailing subtask bytes",
-            ));
-        }
         Ok(SubtaskEntry {
             subtask,
             expected,
@@ -669,12 +642,6 @@ impl SimpleVersionedSerializer<CommitRequest> for RequestSerializer {
     }
 
     fn serialize(&self, request: &CommitRequest) -> std::io::Result<Vec<u8>> {
-        if request.retries() > MAX_RESTORED_REQUEST_RETRIES {
-            return Err(std::io::Error::other(format!(
-                "request retry count {} exceeds {MAX_RESTORED_REQUEST_RETRIES}",
-                request.retries()
-            )));
-        }
         let mut out = SimpleVersionedSerialization::write_version_and_serialize(
             &CommittableBytesSerializer,
             &request.committable().to_vec(),
@@ -693,34 +660,10 @@ impl SimpleVersionedSerializer<CommitRequest> for RequestSerializer {
         }
         let mut input = bytes;
         let committable = read_versioned_committable(&mut input, "request committable")?;
-        let retries = read_u32(&mut input, "request retries")?;
-        if retries > MAX_RESTORED_REQUEST_RETRIES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "corrupt committable collector: request retry count {retries} exceeds {MAX_RESTORED_REQUEST_RETRIES}"
-                ),
-            ));
-        }
+        let retries = read_i32(&mut input, "request retries")?;
         let state = read_i32(&mut input, "request state")?;
         let state = commit_state_from_ordinal(state)?;
-        if !input.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "corrupt committable collector: trailing request bytes",
-            ));
-        }
-        let mut request = CommitRequest::new(committable);
-        for _ in 0..retries {
-            request.retry_later();
-        }
-        match state {
-            CommitState::Received => request.select_for_attempt(),
-            CommitState::Retry => {}
-            CommitState::Committed => request.signal_already_committed(),
-            CommitState::Failed => request.signal_failed_with_known_reason(),
-        }
-        Ok(request)
+        Ok(CommitRequest::restored(committable, retries, state))
     }
 }
 
@@ -818,16 +761,6 @@ fn read_i32(input: &mut &[u8], field: &str) -> std::io::Result<i32> {
     let (head, rest) = input.split_at(4);
     *input = rest;
     Ok(i32::from_be_bytes([head[0], head[1], head[2], head[3]]))
-}
-
-fn read_u32(input: &mut &[u8], field: &str) -> std::io::Result<u32> {
-    let value = read_i32(input, field)?;
-    u32::try_from(value).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("corrupt committable collector: negative {field}"),
-        )
-    })
 }
 
 fn read_u64(input: &mut &[u8], field: &str) -> std::io::Result<u64> {

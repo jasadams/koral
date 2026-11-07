@@ -569,10 +569,18 @@ fn restore_accepts_absent_or_empty_state_and_rejects_corrupt_handles() {
             .contains("duplicate operator state name \"dup\""),
         "unexpected error: {error}"
     );
+}
 
-    // One element, 3 bytes: shorter than the versioned-serializer header's
-    // 8-byte minimum.
-    let mut short_element_data = header.clone();
+/// An element shorter than the versioned-serializer header's 8-byte minimum is
+/// accepted at `restore`; as in Flink, the argument check fails when `get` reads it.
+#[test]
+fn a_short_element_is_accepted_at_restore_and_fails_when_read() {
+    let header = write_operator_backend_serialization_proxy(&[(
+        "alpha".to_owned(),
+        OperatorStateDistributionMode::SplitDistribute,
+    )])
+    .unwrap();
+    let mut short_element_data = header;
     let offset = short_element_data.len() as i64;
     short_element_data.extend_from_slice(&[1, 2, 3]);
     let mut short_element_partitions = OperatorStatePartitions::new();
@@ -581,12 +589,25 @@ fn restore_accepts_absent_or_empty_state_and_rejects_corrupt_handles() {
         OperatorStateMetaInfo::new(vec![offset], OperatorStateDistributionMode::SplitDistribute),
     );
     let short_element = subtask_state_from_raw(short_element_data, short_element_partitions);
-    let error = DefaultOperatorStateBackend::restore(Some(&short_element)).unwrap_err();
+    let restored = DefaultOperatorStateBackend::restore(Some(&short_element))
+        .expect("restore accepts the short element");
+    let state = u64_state(&restored, "alpha");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = state.get().next();
+    }));
+    let payload = outcome.expect_err("reading the short element fails");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_default();
     assert!(
-        error
-            .to_string()
-            .contains("shorter than the versioned-serializer header"),
-        "unexpected error: {error}"
+        message.contains("byte array below minimum length (8 bytes)"),
+        "{message}"
     );
 }
 

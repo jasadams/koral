@@ -2159,11 +2159,77 @@ fn additional_sensitive_keys_come_from_the_configuration() {
         without.get(&option).unwrap_err().to_string(),
         "Could not parse value 'bad' for key 'my.key.x'."
     );
+}
 
+/// Flink's `toString` and the failure message of a failing `get` both read
+/// `security.redaction.additional-keys` through `get`, which fails for a malformed
+/// value (Flink's recursion ends in a stack overflow; this port returns the parse
+/// error) instead of redacting with no additional keys. `Debug` has no Flink
+/// counterpart and keeps redacting with the built-in keys.
+#[test]
+fn a_malformed_additional_keys_value_fails_the_display_and_the_failure_message() {
     let mut malformed = Configuration::new();
     malformed.set_string("security.redaction.additional-keys", "'unclosed");
     malformed.set_string("password", "s3cr3t");
-    assert!(!malformed.to_string().contains("s3cr3t"));
+    let expected =
+        "Could not parse value ''unclosed' for key 'security.redaction.additional-keys'.";
+
+    assert_eq!(
+        malformed.to_display_string().unwrap_err().to_string(),
+        expected
+    );
+    assert!(
+        std::panic::catch_unwind(|| malformed.to_string()).is_err(),
+        "Display fails where Flink's toString throws"
+    );
+    assert!(!format!("{malformed:?}").contains("s3cr3t"));
+
+    malformed.set_string("my.key.x", "bad");
+    let option = ConfigOptions::key("my.key.x").int_type().no_default_value();
+    assert_eq!(malformed.get(&option).unwrap_err().to_string(), expected);
+
+    // Flink reads the additional keys only inside the failure handler, so a get that
+    // succeeds is unaffected by a malformed value.
+    malformed.set_string("my.key.y", "5");
+    let good = ConfigOptions::key("my.key.y").int_type().no_default_value();
+    assert_eq!(malformed.get(&good).unwrap(), Some(5));
+    let missing = ConfigOptions::key("my.key.absent")
+        .int_type()
+        .no_default_value();
+    assert_eq!(malformed.get(&missing).unwrap(), None);
+
+    let mut valid = Configuration::new();
+    valid.set_string("password", "s3cr3t");
+    assert!(!valid.to_display_string().unwrap().contains("s3cr3t"));
+}
+
+/// Flink's `Configuration.equals` compares only the receiver's entries against the
+/// other configuration, so a configuration equals any superset of itself; the reverse
+/// is not equal. `==` is symmetric, as Rust's `Eq` requires, and compares both key sets.
+#[test]
+fn equals_compares_only_the_receivers_entries_like_flink() {
+    let mut small = Configuration::new();
+    small.set_string("a", "1");
+    let mut large = small.clone();
+    large.set_string("b", "2");
+
+    assert!(small.equals(&large), "a subset equals its superset");
+    assert!(
+        !large.equals(&small),
+        "a superset does not equal its subset"
+    );
+    assert!(small.equals(&small.clone()));
+    assert!(Configuration::new().equals(&large));
+
+    let mut other_value = Configuration::new();
+    other_value.set_string("a", "9");
+    assert!(!small.equals(&other_value));
+
+    assert_ne!(
+        small, large,
+        "the symmetric operator compares both key sets"
+    );
+    assert_eq!(small, small.clone());
 }
 
 #[test]

@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[derive(Debug)]
 struct TestHandle {
     discarded: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
@@ -417,15 +418,12 @@ fn completed_checkpoint_discard_is_idempotent_and_releases_all_handles() {
 }
 
 /// `CompletedCheckpoint::state_size` sums the operator state sizes and the
-/// retained handle sizes with plain Java `long` addition in Flink, which
-/// silently wraps on overflow; `_metadata` feeds these sizes from untrusted
-/// declared handle sizes, so Koral saturates at `i64::MAX` instead of
-/// panicking (debug) or wrapping to a nonsensical, possibly negative, total
-/// (release). This exercises every saturating fold the type sums through:
-/// the operator states' own subtask-state fold, the retained-handles fold,
-/// and the outer fold between the two.
+/// retained handle sizes with plain Java `long` addition, which wraps on overflow, so
+/// the total wraps the same way. This exercises every fold the type sums through: the
+/// operator states' own subtask-state fold, the retained-handles fold, and the outer
+/// sum between the two.
 #[test]
-fn completed_checkpoint_state_size_saturates_instead_of_overflowing() {
+fn completed_checkpoint_state_size_wraps_like_java_long_addition() {
     let huge_subtask_state = |path: &str| {
         OperatorSubtaskState::new(Some(Arc::new(OperatorStreamStateHandle::new(
             OperatorStatePartitions::new(),
@@ -444,12 +442,8 @@ fn completed_checkpoint_state_size_saturates_instead_of_overflowing() {
     operator_state_two
         .put_state(0, huge_subtask_state("b"))
         .unwrap();
-    // Two operator states, each already saturated to `i64::MAX` on its own
-    // (`OperatorState::state_size`'s own fold), so summing them here is a
-    // second, independent place the sum can overflow: `completed.rs`'s own
-    // fold over `operator_states.values()` must also saturate, not just
-    // rely on each individual `OperatorState::state_size()` already being
-    // saturated.
+    // Two operator states of `i64::MAX` each: summing them is an independent place
+    // the total wraps.
     let mut operator_states = HashMap::new();
     operator_states.insert(OperatorId::new(1), operator_state_one);
     operator_states.insert(OperatorId::new(2), operator_state_two);
@@ -485,7 +479,45 @@ fn completed_checkpoint_state_size_saturates_instead_of_overflowing() {
         vec![huge_handle(i64::MAX), huge_handle(i64::MAX)],
         operator_states,
     );
-    assert_eq!(checkpoint.state_size(), i64::MAX);
+    // (MAX + MAX) for the operator states plus (MAX + MAX) for the retained handles.
+    assert_eq!(
+        checkpoint.state_size(),
+        i64::MAX
+            .wrapping_add(i64::MAX)
+            .wrapping_add(i64::MAX.wrapping_add(i64::MAX))
+    );
+    assert_eq!(checkpoint.state_size(), -4);
+
+    // The operator-state total and the retained-handle total are summed with a third
+    // wrapping add: i64::MAX of each wraps to -2.
+    let mut single_state = OperatorState::new(OperatorId::new(3), 1, 1);
+    single_state.put_state(0, huge_subtask_state("c")).unwrap();
+    let mut single = HashMap::new();
+    single.insert(OperatorId::new(3), single_state);
+    let location = Arc::new(TestLocation {
+        pointer: "memory://job/chk-huge".to_owned(),
+        metadata: Arc::new(TestHandle {
+            discarded: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            size: 0,
+            fail: false,
+        }),
+        disposed: Arc::new(AtomicBool::new(false)),
+        dispose_calls: Arc::new(AtomicUsize::new(0)),
+        fail: Arc::new(AtomicBool::new(false)),
+    });
+    let checkpoint = CompletedCheckpoint::new_with_operator_states(
+        JobId::new(1),
+        2,
+        0,
+        0,
+        never_retain(),
+        None,
+        location,
+        vec![huge_handle(i64::MAX)],
+        single,
+    );
+    assert_eq!(checkpoint.state_size(), -2);
 }
 
 #[test]
@@ -987,6 +1019,7 @@ fn discard_runs_metadata_then_state_then_location_and_keeps_the_first_error() {
     );
 }
 
+#[derive(Debug)]
 struct OrderedHandle {
     order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     label: &'static str,

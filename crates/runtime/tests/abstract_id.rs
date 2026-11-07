@@ -122,3 +122,26 @@ fn execution_state_terminal_states_match_upstream() {
     assert!(ExecutionState::Canceled.is_terminal());
     assert!(ExecutionState::Failed.is_terminal());
 }
+
+/// `AbstractID.toHexString` writes the lower part into the first eight bytes and the
+/// upper part into the last eight, so an `OperatorId` prints its lower part first and
+/// agrees with the `AbstractId` built from the same two parts.
+#[test]
+fn an_operator_id_prints_its_lower_part_first_like_an_abstract_id() {
+    use koral_runtime::jobgraph::OperatorId;
+    let id = OperatorId::from_parts(1, 2);
+    assert_eq!(id.to_string(), "00000000000000010000000000000002");
+    let negative = OperatorId::from_parts(-1, 0);
+    assert_eq!(negative.to_string(), "ffffffffffffffff0000000000000000");
+    let abstract_id = AbstractId::from_parts(1, 2);
+    assert_eq!(abstract_id.to_string(), id.to_string());
+}
+
+/// `JobId` prints like `AbstractID.toHexString` too: lower part first.
+#[test]
+fn a_job_id_prints_its_lower_part_first_like_an_abstract_id() {
+    use koral_runtime::coordination::JobId;
+    let id = JobId::new((2u128 << 64) | 1);
+    assert_eq!(id.to_string(), "00000000000000010000000000000002");
+    assert_eq!(id.to_string(), AbstractId::from_parts(1, 2).to_string());
+}

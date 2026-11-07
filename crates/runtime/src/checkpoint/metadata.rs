@@ -40,9 +40,11 @@
 //! appended after the operator states, in the same position Flink's V4
 //! appends them.
 //!
-//! A string is a big-endian `u16` byte length followed by its UTF-8 bytes,
-//! matching `state::operator_backend_serialization_proxy`'s convention, not
-//! Java's modified-UTF-8 `writeUTF`/`readUTF`.
+//! A string is Java's `DataOutputStream.writeUTF` encoding: a big-endian `u16`
+//! byte length followed by modified UTF-8 (NUL as two bytes, a supplementary
+//! character as a six-byte surrogate pair). A string whose modified encoding
+//! exceeds 65535 bytes, or whose bytes are malformed, is an error, and so is
+//! an unpaired surrogate, which a Rust `String` cannot hold.
 //!
 //! Every count, length and offset read from the input is validated before
 //! use: a byte blob is read bounded by bytes actually available (`Read::take`),
@@ -58,6 +60,7 @@ use crate::checkpoint::value::{CheckpointProperties, CheckpointType};
 use crate::coordination::JobId;
 use crate::core::fs::{LocalFileSystem, StdFileSystem};
 use crate::jobgraph::OperatorId;
+use crate::state::filesystem::resolve_checkpoint_pointer;
 use crate::state::storage::{
     ByteStreamStateHandle, CompletedCheckpointStorageLocation, OperatorStateDistributionMode,
     OperatorStateMetaInfo, OperatorStatePartitions, OperatorStreamStateHandle, StreamStateHandle,
@@ -68,15 +71,12 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Koral's checkpoint metadata header magic number (`"KRLC"`), replacing
-/// Flink's `Checkpoints.HEADER_MAGIC_NUMBER`: this is a deliberately
-/// different value, not a byte-compatible port of Flink's own magic
-/// number.
-pub const HEADER_MAGIC_NUMBER: u32 = 0x4b52_4c43;
+/// Flink's `Checkpoints.HEADER_MAGIC_NUMBER`.
+pub const HEADER_MAGIC_NUMBER: u32 = 0x4960_672d;
 
-/// Koral's checkpoint metadata format version. There is only one format;
-/// a different value is always rejected on read.
-pub const METADATA_FORMAT_VERSION: u32 = 1;
+/// Flink's `MetadataV3Serializer.VERSION`, the only version this port writes and
+/// reads; the other versions Flink registers (1, 2, 4, 5 and 6) are rejected.
+pub const METADATA_FORMAT_VERSION: u32 = 3;
 
 const NULL_HANDLE: u8 = 0;
 const BYTE_STREAM_STATE_HANDLE: u8 = 1;
@@ -361,19 +361,23 @@ pub fn load_checkpoint_metadata<R: Read>(
     if magic_number != HEADER_MAGIC_NUMBER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "unexpected checkpoint metadata magic number {magic_number:#010x}, expected {HEADER_MAGIC_NUMBER:#010x}: \
-                 the file is not Koral checkpoint metadata, or has been corrupted"
-            ),
+            "Unexpected magic number. This can have multiple reasons: \
+             (1) You are trying to load a Flink 1.0 savepoint, which is not supported by this \
+             version of Flink. (2) The file you were pointing to is not a savepoint at all. \
+             (3) The savepoint file has been corrupted.",
         ));
     }
     let version = read_u32(input, "format version")?;
     if version != METADATA_FORMAT_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "unsupported checkpoint metadata format version {version}, expected {METADATA_FORMAT_VERSION}"
-            ),
+            if (1..=6).contains(&version) {
+                format!(
+                    "Checkpoint metadata version {version} is known to Flink but not read by this port; only version {METADATA_FORMAT_VERSION} is supported"
+                )
+            } else {
+                format!("Unrecognized checkpoint version number: {version}")
+            },
         ));
     }
     deserialize_metadata(input, context)
@@ -387,12 +391,18 @@ fn deserialize_metadata<R: Read>(
     if checkpoint_id < 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid checkpoint id: {checkpoint_id}"),
+            format!("invalid checkpoint ID: {checkpoint_id}"),
         ));
     }
 
     let master_state_count = read_i32(input, "master state count")?;
-    if master_state_count != 0 {
+    if master_state_count < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid number of master states: {master_state_count}"),
+        ));
+    }
+    if master_state_count > 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "master states are not supported",
@@ -432,7 +442,7 @@ fn deserialize_operator_state<R: Read>(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "corrupt checkpoint metadata: parallelism {parallelism} exceeds max parallelism {max_parallelism}"
+                "Parallelism {parallelism} is not smaller or equal to max parallelism {max_parallelism}."
             ),
         ));
     }
@@ -552,17 +562,10 @@ fn deserialize_operator_state_handle<R: Read>(
     input: &mut R,
     context: &DeserializationContext,
 ) -> io::Result<Option<Arc<OperatorStreamStateHandle>>> {
+    // Flink's `dis.readInt() != 0`: any nonzero value means the state is present.
     let presence = read_i32(input, "managed operator state presence")?;
     if presence == 0 {
         return Ok(None);
-    }
-    if presence != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "corrupt checkpoint metadata: invalid managed operator state presence {presence}"
-            ),
-        ));
     }
 
     let type_byte = read_u8(input, "operator state handle type")?;
@@ -720,14 +723,6 @@ fn deserialize_properties<R: Read>(input: &mut R) -> io::Result<Option<Checkpoin
     if presence == 0 {
         return Ok(None);
     }
-    if presence != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "corrupt checkpoint metadata: invalid checkpoint properties presence {presence}"
-            ),
-        ));
-    }
     let forced = read_bool(input, "checkpoint properties forced")?;
     let checkpoint_type = match read_u8(input, "checkpoint properties type")? {
         0 => CheckpointType::CHECKPOINT,
@@ -787,38 +782,34 @@ fn relative_path_stays_within_its_directory(relative_path: &str) -> bool {
 //  Pointer resolution
 // ----------------------------------------------------------------------------
 
-/// Flink `AbstractFsCheckpointStorageAccess.resolveCheckpointPointer`,
-/// reduced to the part that needs no filesystem access: Koral always
-/// writes every external pointer as `"file:/<absolute path>"` (a single
-/// slash, no authority), so this strips that exact prefix to give the
-/// checkpoint's exclusive directory. A pointer using any other scheme, a
-/// bare path with none, a `file:` with a relative (non-`/`-leading) path,
-/// or a `file://` with an authority component (`file://host/path`,
-/// `file:///path`) is rejected: this port never produces any of them.
-///
-/// Flink's own `resolveCheckpointPointer` does more than this: it opens
-/// the path on the real filesystem, and if the pointer names a directory
-/// resolves its `_metadata` file, or if the pointer names a file directly
-/// (the `_metadata` file itself) uses that file's parent as the exclusive
-/// directory. Resolving a pointer against the real filesystem that way is
-/// deferred to the loader built on top of this function, not implemented
-/// here. Percent-encoded characters (e.g. `%20`) and embedded NUL bytes in
-/// the path portion are also not decoded or rejected here: the stripped
-/// suffix is used as a literal OS path, not a decoded URI path.
-pub fn resolve_checkpoint_exclusive_dir(pointer: &str) -> io::Result<PathBuf> {
-    let unsupported = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Cannot resolve path from pointer '{pointer}'. Only the 'file:' scheme is supported."
-            ),
-        )
-    };
-    let path = pointer.strip_prefix("file:").ok_or_else(unsupported)?;
-    if !path.starts_with('/') || path.starts_with("//") {
-        return Err(unsupported());
+/// The failure of [`resolve_checkpoint_exclusive_dir`]: Flink's
+/// `IOException("Could not parse external pointer as state base path", e)`.
+#[derive(Debug)]
+struct ExclusiveDirError {
+    cause: io::Error,
+}
+
+impl std::fmt::Display for ExclusiveDirError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Could not parse external pointer as state base path")
     }
-    Ok(PathBuf::from(path))
+}
+
+impl std::error::Error for ExclusiveDirError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Flink `DeserializationContext.createExclusiveDirPath`: the exclusive checkpoint
+/// directory of `pointer`, resolved with
+/// `AbstractFsCheckpointStorageAccess.resolveCheckpointPointer` against the local file
+/// system. A checkpoint directory, its `_metadata` file, a bare path and a `file:` path
+/// are accepted; a failure carries the resolver's error as its cause.
+pub fn resolve_checkpoint_exclusive_dir(pointer: &str) -> io::Result<PathBuf> {
+    resolve_checkpoint_pointer(Arc::new(StdFileSystem), pointer)
+        .map(|location| location.exclusive_checkpoint_dir().to_path_buf())
+        .map_err(|cause| io::Error::new(cause.kind(), ExclusiveDirError { cause }))
 }
 
 // ----------------------------------------------------------------------------
@@ -840,8 +831,9 @@ pub fn resolve_checkpoint_exclusive_dir(pointer: &str) -> io::Result<PathBuf> {
 /// cannot report a max parallelism to compare against; its operator
 /// states are kept unvalidated, the same choice
 /// `restore::check_parallelism_preconditions` makes for an empty vertex.
-/// Rescaling the max parallelism (Flink's `canRescaleMaxParallelism`) is
-/// deferred and always `false`, so a mismatch is unconditionally rejected.
+/// A mismatch is accepted when the vertex's `can_rescale_max_parallelism` allows the
+/// recorded value (Flink's `canRescaleMaxParallelism`); the vertex adopts it later,
+/// when the state is assigned.
 ///
 /// Flink throws `IllegalStateException` for a max-parallelism mismatch and
 /// for non-restored state; its one caller (`CheckpointCoordinator.
@@ -899,6 +891,7 @@ pub fn load_and_validate_checkpoint(
                     .map(|task| task.max_parallelism());
                 if let Some(vertex_max_parallelism) = vertex_max_parallelism
                     && vertex_max_parallelism != operator_state.max_parallelism()
+                    && !vertex.can_rescale_max_parallelism(operator_state.max_parallelism())
                 {
                     panic!(
                         "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator {operator_id} with max parallelism {} to new program with max parallelism {vertex_max_parallelism}. This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint.",
@@ -961,11 +954,76 @@ fn path_to_utf8(path: &Path) -> io::Result<&str> {
     })
 }
 
+/// Java's `DataOutputStream.writeUTF`.
 fn push_string<W: Write>(out: &mut W, value: &str) -> io::Result<()> {
-    let length = u16::try_from(value.len())
-        .map_err(|_| io::Error::other("checkpoint metadata string exceeds the u16 length field"))?;
+    let mut encoded = Vec::with_capacity(value.len());
+    for unit in value.encode_utf16() {
+        match unit {
+            0x0001..=0x007F => encoded.push(unit as u8),
+            0x0800..=0xFFFF => {
+                encoded.push(0xE0 | (unit >> 12) as u8);
+                encoded.push(0x80 | ((unit >> 6) & 0x3F) as u8);
+                encoded.push(0x80 | (unit & 0x3F) as u8);
+            }
+            _ => {
+                encoded.push(0xC0 | ((unit >> 6) & 0x1F) as u8);
+                encoded.push(0x80 | (unit & 0x3F) as u8);
+            }
+        }
+    }
+    let length = u16::try_from(encoded.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("encoded string too long: {} bytes", encoded.len()),
+        )
+    })?;
     out.write_all(&length.to_be_bytes())?;
-    out.write_all(value.as_bytes())
+    out.write_all(&encoded)
+}
+
+/// Java's `DataInputStream.readUTF` decoding of `bytes` (already bounded by the
+/// length prefix), with the `UTFDataFormatException` texts and positions: the position
+/// is the decoder's byte count, advanced past the lead byte of a two- or three-byte
+/// sequence before the check.
+fn decode_modified_utf8(bytes: &[u8]) -> io::Result<String> {
+    let malformed = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let partial = || malformed("malformed input: partial character at end".to_owned());
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let lead = u16::from(bytes[at]);
+        match lead >> 4 {
+            0..=7 => {
+                units.push(lead);
+                at += 1;
+            }
+            12 | 13 => {
+                if at + 2 > bytes.len() {
+                    return Err(partial());
+                }
+                let next = u16::from(bytes[at + 1]);
+                if next & 0xC0 != 0x80 {
+                    return Err(malformed(format!("malformed input around byte {}", at + 2)));
+                }
+                units.push(((lead & 0x1F) << 6) | (next & 0x3F));
+                at += 2;
+            }
+            14 => {
+                if at + 3 > bytes.len() {
+                    return Err(partial());
+                }
+                let (second, third) = (u16::from(bytes[at + 1]), u16::from(bytes[at + 2]));
+                if second & 0xC0 != 0x80 || third & 0xC0 != 0x80 {
+                    return Err(malformed(format!("malformed input around byte {}", at + 2)));
+                }
+                units.push(((lead & 0x0F) << 12) | ((second & 0x3F) << 6) | (third & 0x3F));
+                at += 3;
+            }
+            _ => return Err(malformed(format!("malformed input around byte {at}"))),
+        }
+    }
+    String::from_utf16(&units)
+        .map_err(|_| malformed("an unpaired surrogate cannot be held in a Rust string".to_owned()))
 }
 
 fn read_u8<R: Read>(input: &mut R, field: &str) -> io::Result<u8> {
@@ -1040,8 +1098,7 @@ fn read_string<R: Read>(input: &mut R, field: &str) -> io::Result<String> {
     })?;
     let length = u16::from_be_bytes(length_bytes) as usize;
     let bytes = read_bounded_bytes(input, length, field)?;
-    String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{field} is not UTF-8")))
+    decode_modified_utf8(&bytes)
 }
 
 /// Reads a length-prefixed (`i32`, big-endian) byte blob without

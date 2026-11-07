@@ -14,7 +14,7 @@ Shared Flink-shaped contracts used by `koral-runtime`, `koral-table-factory` and
 
 ## Config utilities
 
-`StructuredOptionsSplitter` keeps Flink's quote-aware splitting and single-quote escaping, including the illegal-quoting position and unclosed-quote errors. It uses Java's `String.trim` and `Character.isWhitespace` rules, so NUL, the U+001C..U+001F separators, non-breaking spaces and Unicode spaces behave as in Flink. Illegal positions count Unicode scalar values rather than Java UTF-16 code units, which only differs before an astral character.
+`StructuredOptionsSplitter` keeps Flink's quote-aware splitting and single-quote escaping, including the illegal-quoting position and unclosed-quote errors. It uses Java's `String.trim` and `Character.isWhitespace` rules, so NUL, the U+001C..U+001F separators, non-breaking spaces and Unicode spaces behave as in Flink. Illegal positions are Java UTF-16 code-unit indexes, so an astral character counts twice.
 
 `TimeUtils` parses the labelled duration units, milliseconds by default, and falls back to the full case-insensitive Java `Duration.parse` grammar: `[-+]?P(?:[-+]?[0-9]+D)?(?:T(?:[-+]?[0-9]+H)?(?:[-+]?[0-9]+M)?(?:[-+]?[0-9]+(?:[.,][0-9]{0,9})?S)?)?` with at least one component. A bare upper-case `T` is rejected, but Java's case-sensitive comparison accepts a lone lower-case `t` after a date component (`P1Dt` is valid; `P1DT` is not). Negative results return Flink's `negative duration is not supported` message. Unit and overflow messages match Flink's text exactly, including the precedence of an invalid unit over numeric overflow.
 

@@ -134,7 +134,7 @@ pub(crate) fn parse_enum<E: ConfigEnum>(text: &str) -> Result<E, ConfigError> {
         .cloned()
         .ok_or_else(|| {
             ConfigError::new(format!(
-                "Could not parse value for enum {}. Expected one of: [{}]",
+                "Could not parse value for enum {}. Expected one of: [[{}]]",
                 E::type_name(),
                 enum_variants_string::<E>()
             ))
@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(
             parse_enum::<Sample>("third").unwrap_err().to_string(),
             format!(
-                "Could not parse value for enum {}. Expected one of: [FIRST, SECOND]",
+                "Could not parse value for enum {}. Expected one of: [[FIRST, SECOND]]",
                 Sample::type_name()
             )
         );

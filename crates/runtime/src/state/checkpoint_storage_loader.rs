@@ -246,7 +246,9 @@ impl<C: ReadableConfig + ?Sized> ReadableConfig for ReadableAdapter<'_, C> {
     fn to_map(&self) -> HashMap<String, String> {
         self.0.to_map()
     }
-    fn additional_sensitive_keys(&self) -> Vec<String> {
+    fn additional_sensitive_keys(
+        &self,
+    ) -> Result<Vec<String>, koral_connector_api::config::ConfigError> {
         self.0.additional_sensitive_keys()
     }
     fn key_prefix(&self) -> &str {

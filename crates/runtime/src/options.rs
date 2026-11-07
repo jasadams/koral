@@ -67,6 +67,10 @@ impl ConfigEnum for ExternalizedCheckpointRetention {
             Self::NoExternalizedCheckpoints => "NO_EXTERNALIZED_CHECKPOINTS",
         }
     }
+
+    fn type_name() -> &'static str {
+        "class org.apache.flink.configuration.ExternalizedCheckpointRetention"
+    }
 }
 
 /// Java `RecoveryClaimMode` names. The deprecated `LEGACY` mode is not ported, so a
@@ -79,6 +83,10 @@ impl ConfigEnum for RecoveryClaimMode {
             Self::Claim => "CLAIM",
             Self::NoClaim => "NO_CLAIM",
         }
+    }
+
+    fn type_name() -> &'static str {
+        "class org.apache.flink.core.execution.RecoveryClaimMode"
     }
 }
 
@@ -97,6 +105,15 @@ pub mod checkpointing_options {
             .string_type()
             .no_default_value()
             .with_deprecated_keys(["state.checkpoint-storage"])
+    });
+
+    /// Flink's `CheckpointingOptions.CREATE_CHECKPOINT_SUB_DIR`: whether the data files and
+    /// metadata of checkpoints go into a sub-directory named by the job id.
+    pub static CREATE_CHECKPOINT_SUB_DIR: LazyLock<ConfigOption<bool>> = LazyLock::new(|| {
+        ConfigOptions::key("execution.checkpointing.create-subdir")
+            .boolean_type()
+            .default_value(true)
+            .with_deprecated_keys(["state.checkpoints.create-subdir"])
     });
 
     pub static MAX_RETAINED_CHECKPOINTS: LazyLock<ConfigOption<i32>> = LazyLock::new(|| {

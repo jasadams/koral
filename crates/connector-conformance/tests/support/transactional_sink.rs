@@ -39,7 +39,7 @@ impl External {
 pub enum Fault {
     None,
     /// `retry_later` until the request has retried this many times.
-    RetryTimes(u32),
+    RetryTimes(i32),
     /// `signal_failed_with_known_reason` on every attempt.
     KnownFailure,
     /// `Err` from the whole commit call (unknown reason).

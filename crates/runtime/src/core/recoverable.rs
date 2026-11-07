@@ -41,10 +41,12 @@
 //! staging file) via [`LocalRecoverableWriter::recover`].
 //! [`LocalRecoverableFsDataOutputStream::close_for_commit`] does the same,
 //! then closes the stream and returns a [`LocalCommitter`], whose `commit`
-//! renames the staging file onto the target, refusing (best-effort) to
-//! replace an existing target: a deliberately stricter-than-Flink choice,
-//! since on Linux Flink's own rename there silently replaces one instead
-//! (see `core::fs::LocalFileSystem::rename`'s doc comment).
+//! moves the staging file onto the target and never replaces an existing
+//! target, atomically: a deliberately stricter-than-Flink choice, since on
+//! Linux Flink's own rename there silently replaces one instead (see
+//! `core::fs::LocalFileSystem::rename_no_replace`'s doc comment). When an
+//! earlier move linked the target but could not remove the staging name, the
+//! committer removes its own staging name on both commit paths.
 //!
 //! A plain [`LocalRecoverableFsDataOutputStream::close`] (never persisted,
 //! never committed) releases the open file handle only: matching Flink's
@@ -453,7 +455,8 @@ pub struct LocalCommitter {
 impl LocalCommitter {
     /// Flink's `commit`: the common, same-process case. Rejects trailing
     /// junk data (a write after this committer was built, without going
-    /// through it) before the atomic rename.
+    /// through it) before the move. An existing target is an error and is never
+    /// replaced.
     pub fn commit(&self) -> io::Result<()> {
         let actual_size = self.fs.file_size(self.recoverable.temp_file())?;
         if actual_size != self.recoverable.offset() {
@@ -462,8 +465,19 @@ impl LocalCommitter {
                 "Cannot clean commit: File has trailing junk data.",
             ));
         }
-        self.fs
-            .rename(self.recoverable.temp_file(), self.recoverable.target_file())
+        self.move_staging_file(self.recoverable.temp_file(), self.recoverable.target_file())
+    }
+
+    /// Moves the staging file onto the target. When both names already name one file
+    /// (an earlier move linked the target and could not remove the staging name),
+    /// the primitive succeeds without doing anything, and the committer removes its
+    /// own staging name so that no leftover file remains next to the target.
+    fn move_staging_file(&self, src: &Path, dest: &Path) -> io::Result<()> {
+        self.fs.rename_no_replace(src, dest)?;
+        if self.fs.is_second_link_of(src, dest) {
+            self.fs.delete(src)?;
+        }
+        Ok(())
     }
 
     /// Flink's `commitAfterRecovery`: tolerates a commit that already
@@ -485,8 +499,10 @@ impl LocalCommitter {
                     format!("Missing data in tmp file: {}", src.display()),
                 ));
             }
-            // The source still exists, so no renaming happened yet.
-            self.fs.rename(src, dest)?;
+            // The source still exists: either nothing moved yet, or a move was
+            // interrupted after the link, which `move_staging_file` completes by
+            // removing the staging name.
+            self.move_staging_file(src, dest)?;
         }
         // If neither exists: Flink leaves this as a no-op (a `TODO` in the
         // pinned source), matching that choice exactly rather than

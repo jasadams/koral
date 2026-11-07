@@ -69,33 +69,47 @@ pub trait LocalFileSystem: Send + Sync {
     /// Flink `FileSystem.exists`.
     fn exists(&self, path: &Path) -> io::Result<bool>;
 
-    /// Renames `from` to `to`, refusing (best-effort) to replace an
-    /// existing `to`.
+    /// Moves the file `from` to `to` and never replaces an existing `to`: the
+    /// destination name is created atomically and fails if it already exists, so a
+    /// target that appears at any moment makes the call fail with an
+    /// `AlreadyExists` error whose text starts `Target file already exists`, and
+    /// leaves both files as they were. Moving a file onto itself (the same path, or
+    /// another spelling of the same directory entry, including a symbolic link that
+    /// resolves to it) and two hard links of one file both succeed and change
+    /// nothing, as `rename(2)` does.
     ///
-    /// This is a deliberately **stricter-than-Flink** behaviour, not a
-    /// port of Flink's observable behaviour. `LocalCommitter.commit` (the
-    /// only caller of this, inlined there via `Files.move(ATOMIC_MOVE)`,
-    /// not through Flink's own `FileSystem.rename` member, which has
-    /// different, replace-permitting semantics and stays unported) is
-    /// written to refuse an existing target: it catches
-    /// `FileAlreadyExistsException`. On Linux, though, the JDK implements
-    /// `ATOMIC_MOVE` as a bare `rename(2)`, which silently **replaces**
-    /// an existing regular-file target; that catch branch is dead for the
-    /// regular-file target `LocalCommitter.commit` always renames onto (a
-    /// directory target can still raise `FileAlreadyExistsException` even
-    /// on Linux, for example when it is non-empty, but that case never
-    /// applies here), so Flink's checkpoint commit actually overwrites a
-    /// pre-existing target file rather than refusing it. Koral chooses to
-    /// refuse instead, since silently clobbering an already-published
-    /// checkpoint file is worse than erroring: do not silently overwrite
-    /// a published checkpoint file.
+    /// This is a deliberately **stricter-than-Flink** behaviour, not a port of
+    /// Flink's observable behaviour. `LocalCommitter.commit` (the only caller of
+    /// this, inlined there via `Files.move(ATOMIC_MOVE)`, not through Flink's own
+    /// `FileSystem.rename` member, which has different, replace-permitting
+    /// semantics and stays unported) is written to refuse an existing target: it
+    /// catches `FileAlreadyExistsException`. On Linux, though, the JDK implements
+    /// `ATOMIC_MOVE` as a bare `rename(2)`, which silently **replaces** an
+    /// existing regular-file target, so Flink's checkpoint commit actually
+    /// overwrites a pre-existing target file rather than refusing it. Koral
+    /// refuses instead, since silently clobbering an already-published checkpoint
+    /// file is worse than erroring.
     ///
-    /// The refusal here is itself only best-effort: the existence check
-    /// and the rename are two separate calls, not one atomic operation
-    /// (`std::fs` has no portable "rename unless the destination
-    /// exists"), so a target created concurrently, between the check and
-    /// the rename, can still be silently replaced.
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// [`StdFileSystem`] uses a hard link: `link(from, to)` fails atomically with
+    /// `EEXIST` when `to` exists (a dangling symbolic link counts), and the new
+    /// name is created before `from` is unlinked, so the target never lacks
+    /// content. It needs `from` and `to` on one file system that supports hard
+    /// links, and `from` must not be a directory; otherwise the call fails with
+    /// the operating system's error and moves nothing, instead of falling back to
+    /// a check followed by a rename. If removing `from` fails after the link was
+    /// made, the target is already published and the error is returned; the
+    /// call finds `to` and `from` naming one file under two entries and, like
+    /// `rename(2)`, succeeds and changes nothing; the caller that owns `from`
+    /// removes it (see [`LocalFileSystem::is_second_link_of`]).
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Whether `from` and `to` are two different directory entries for one existing
+    /// file, which is what an interrupted [`Self::rename_no_replace`] leaves
+    /// behind (the new name linked, the old name not yet removed). Missing paths and
+    /// platforms without file identity answer `false`.
+    fn is_second_link_of(&self, from: &Path, to: &Path) -> bool {
+        !same_entry(from, to) && same_file(from, to)
+    }
 
     /// Flink `File.length()`.
     fn file_size(&self, path: &Path) -> io::Result<i64>;
@@ -138,6 +152,33 @@ pub trait LocalFileSystem: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdFileSystem;
 
+/// Whether both paths resolve to the same directory entry once `.`, `..` and
+/// symbolic links are resolved.
+fn same_entry(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Whether both paths name one existing file (same device and inode).
+#[cfg(unix)]
+fn same_file(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (
+        std::fs::symlink_metadata(left),
+        std::fs::symlink_metadata(right),
+    ) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_left: &Path, _right: &Path) -> bool {
+    false
+}
+
 impl LocalFileSystem for StdFileSystem {
     fn create(&self, path: &Path, mode: WriteMode) -> io::Result<Box<dyn FsOutputStream>> {
         // Flink's `LocalFileSystem.create` always `mkdirs` the parent first;
@@ -172,14 +213,24 @@ impl LocalFileSystem for StdFileSystem {
         Ok(path.exists())
     }
 
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        if self.exists(to)? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("Target file already exists: {}", to.display()),
-            ));
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        match std::fs::hard_link(from, to) {
+            Ok(()) => std::fs::remove_file(from),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // `rename(2)` and Java's `Files.move` succeed and do nothing when
+                // both names resolve to one existing file: the same directory entry
+                // (the same path, `dir/./p`, or a symbolic link that resolves to
+                // the other name) or two entries for one file (hard links).
+                if same_entry(from, to) || same_file(from, to) {
+                    return Ok(());
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Target file already exists: {}", to.display()),
+                ))
+            }
+            Err(error) => Err(error),
         }
-        std::fs::rename(from, to)
     }
 
     fn file_size(&self, path: &Path) -> io::Result<i64> {

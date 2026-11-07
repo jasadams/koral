@@ -164,7 +164,7 @@ use koral_runtime::state::{
 };
 use koral_runtime::test_utils::{TestExecutor, TestProcessingTimeService, TestTimer};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -285,6 +285,8 @@ impl CheckpointPlanCalculator for TestPlanCalculator {
         CompletableFuture::completed(Arc::clone(&self.plan) as Arc<dyn CheckpointPlan>)
     }
 }
+
+impl koral_runtime::checkpoint::FinishedTaskStateProvider for TestPlan {}
 
 impl CheckpointPlan for TestPlan {
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>> {
@@ -1401,6 +1403,8 @@ fn a_trigger_with_a_finished_vertex_never_touches_failing_storage_or_the_id_coun
         .build();
     let sink = Arc::new(OrderSink {
         order: Mutex::new(Vec::new()),
+        base_locations: AtomicUsize::new(0),
+        panic_location: AtomicBool::new(false),
     });
     let coordinator = Arc::new(
         CheckpointCoordinator::new(
@@ -1631,6 +1635,8 @@ struct PanicPlan {
     task: Arc<PanicTask>,
 }
 
+impl koral_runtime::checkpoint::FinishedTaskStateProvider for PanicPlan {}
+
 impl CheckpointPlan for PanicPlan {
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>> {
         vec![Arc::clone(&self.task) as Arc<dyn CheckpointTask>]
@@ -1781,7 +1787,7 @@ fn a_queued_request_runs_after_a_trigger_failure() {
 #[test]
 fn a_queued_request_runs_after_an_abort() {
     let calculator = Arc::new(ControlledPlanCalculator::new(2));
-    let (coordinator, executor, _timer, _counter) = trigger_fixture(
+    let (coordinator, executor, timer, _counter) = trigger_fixture(
         Arc::clone(&calculator) as Arc<dyn CheckpointPlanCalculator>,
         recording_callback(),
     );
@@ -1796,12 +1802,21 @@ fn a_queued_request_runs_after_an_abort() {
     assert_eq!(coordinator.get_number_of_pending_checkpoints(), 1);
     let second = coordinator.trigger_checkpoint(false);
     assert!(!second.is_done());
+    let scheduled_before = timer.scheduled_delays().len();
     coordinator.abort_pending_checkpoints(CheckpointException::new(
         CheckpointFailureReason::CheckpointDeclined,
     ));
     executor.run_all();
+    // As in Flink, the abort post-cleanup pumps the queued manual request on the
+    // timer, with no delay, not on the coordinator executor.
+    assert_eq!(
+        timer.scheduled_delays()[scheduled_before..],
+        [Duration::ZERO]
+    );
+    assert_eq!(executor.pending(), 0);
+    timer.fire_all();
+    executor.run_all();
     assert!(first.get().is_err());
-    // The abort post-cleanup pumps the queued manual request.
     calculator.future(1).complete(Arc::new(TestPlan {
         tasks: vec![Arc::new(TestTask {
             vertex: Arc::new(TestVertex),
@@ -1855,6 +1870,30 @@ fn a_task_trigger_panic_fails_the_request_and_clears_the_pending_checkpoint() {
     let retry = coordinator.trigger_checkpoint(false);
     executor.run_all();
     assert!(retry.get().is_err());
+}
+
+/// The panic path of a trigger failure follows the same order as Flink's
+/// `onTriggerFailure`: the coordinators' current triggering is aborted first, then the
+/// pending checkpoint.
+#[test]
+fn a_task_trigger_panic_aborts_the_current_triggering_before_the_pending_checkpoint() {
+    let context = RecordingCoordinatorContext::new(OperatorId::new(1));
+    let (coordinator, executor, _timer, _counter, _manager) = trigger_fixture_with_cleaner(
+        Arc::new(PanicPlanCalculator {
+            task: Arc::new(PanicTask),
+        }),
+        recording_callback(),
+        CheckpointsCleaner::new(),
+        Arc::new(TestExecutor::new()),
+        vec![Arc::clone(&context) as Arc<dyn OperatorCoordinatorCheckpointContext>],
+    );
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert!(future.get().is_err());
+    assert_eq!(
+        *context.order.lock().unwrap(),
+        vec!["abort_current", "aborted"]
+    );
 }
 
 #[test]
@@ -2152,6 +2191,8 @@ impl CheckpointTask for FailingTriggerTask {
 
 struct FailingTriggerPlan;
 
+impl koral_runtime::checkpoint::FinishedTaskStateProvider for FailingTriggerPlan {}
+
 impl CheckpointPlan for FailingTriggerPlan {
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>> {
         vec![Arc::new(FailingTriggerTask)]
@@ -2192,7 +2233,7 @@ impl CheckpointIdCounter for FailingCounter {
         Ok(())
     }
 
-    fn shutdown(&self) -> CompletableFuture<()> {
+    fn shutdown(&self, _job_status: JobStatus) -> CompletableFuture<()> {
         CompletableFuture::completed(())
     }
 
@@ -2321,6 +2362,8 @@ fn a_manual_trigger_works_with_the_interval_disabled() {
 
 struct OrderSink {
     order: Mutex<Vec<&'static str>>,
+    base_locations: AtomicUsize,
+    panic_location: AtomicBool,
 }
 
 struct OrderCounter {
@@ -2331,7 +2374,7 @@ impl CheckpointIdCounter for OrderCounter {
     fn start(&self) -> Result<(), koral_connector_api::SourceError> {
         Ok(())
     }
-    fn shutdown(&self) -> CompletableFuture<()> {
+    fn shutdown(&self, _job_status: JobStatus) -> CompletableFuture<()> {
         CompletableFuture::completed(())
     }
     fn get_and_increment(&self) -> Result<i64, koral_connector_api::SourceError> {
@@ -2383,6 +2426,7 @@ impl koral_runtime::state::CheckpointStorageAccess for OrderStorageAccess {
         false
     }
     fn initialize_base_locations_for_checkpoint(&self) -> std::io::Result<()> {
+        self.sink.base_locations.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn initialize_location_for_checkpoint(
@@ -2390,6 +2434,9 @@ impl koral_runtime::state::CheckpointStorageAccess for OrderStorageAccess {
         _checkpoint_id: i64,
     ) -> std::io::Result<Box<dyn koral_runtime::state::CheckpointStorageLocation>> {
         self.sink.order.lock().unwrap().push("location");
+        if self.sink.panic_location.load(Ordering::SeqCst) {
+            panic!("location panic");
+        }
         if self.fail_location {
             return Err(std::io::Error::other("location failed"));
         }
@@ -2429,14 +2476,41 @@ fn order_fixture_with_failure(
     Arc<TestExecutor>,
     Arc<OrderSink>,
 ) {
+    order_fixture_with_coordinators(fail_location, failure, Vec::new())
+}
+
+fn order_fixture_with_coordinators(
+    fail_location: bool,
+    failure: Arc<dyn FailJobCallback>,
+    operator_coordinators: Vec<Arc<dyn OperatorCoordinatorCheckpointContext>>,
+) -> (
+    Arc<CheckpointCoordinator>,
+    Arc<TestExecutor>,
+    Arc<OrderSink>,
+) {
+    order_fixture_with_interval(fail_location, failure, operator_coordinators, 10)
+}
+
+fn order_fixture_with_interval(
+    fail_location: bool,
+    failure: Arc<dyn FailJobCallback>,
+    operator_coordinators: Vec<Arc<dyn OperatorCoordinatorCheckpointContext>>,
+    checkpoint_interval: i64,
+) -> (
+    Arc<CheckpointCoordinator>,
+    Arc<TestExecutor>,
+    Arc<OrderSink>,
+) {
     let configuration = CheckpointCoordinatorConfiguration::builder()
-        .set_checkpoint_interval(10)
+        .set_checkpoint_interval(checkpoint_interval)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(1)
         .set_tolerable_checkpoint_failure_number(0)
         .build();
     let sink = Arc::new(OrderSink {
         order: Mutex::new(Vec::new()),
+        base_locations: AtomicUsize::new(0),
+        panic_location: AtomicBool::new(false),
     });
     let executor = Arc::new(TestExecutor::new());
     let plan = Arc::new(TestPlan {
@@ -2463,7 +2537,7 @@ fn order_fixture_with_failure(
             Arc::new(TestPlanCalculator { plan }),
             TestProcessingTimeService::with_current_time(0).get_clock(),
             Arc::new(TestTimer::new()) as Arc<dyn koral_runtime::coordination::Timer>,
-            Vec::new(),
+            operator_coordinators,
         )
         .expect("the coordinator is constructed"),
     );
@@ -2495,6 +2569,87 @@ fn a_storage_failure_maps_to_the_io_exception_reason() {
         )
     );
     assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+}
+
+/// With periodic checkpointing disabled the constructor does not initialise the base
+/// locations; the first checkpoint that is triggered does, once.
+#[test]
+fn base_locations_are_initialised_lazily_by_the_first_trigger() {
+    let (coordinator, executor, sink) = order_fixture_with_interval(
+        false,
+        recording_callback() as Arc<dyn FailJobCallback>,
+        Vec::new(),
+        koral_runtime::checkpoint::value::DISABLED_CHECKPOINT_INTERVAL,
+    );
+    assert_eq!(sink.base_locations.load(Ordering::SeqCst), 0);
+    for _ in 0..2 {
+        let _ = coordinator.trigger_checkpoint(false);
+        executor.run_all();
+    }
+    assert_eq!(sink.base_locations.load(Ordering::SeqCst), 1);
+}
+
+/// With periodic checkpointing enabled the constructor initialises them, and a trigger
+/// does not repeat it.
+#[test]
+fn base_locations_initialised_by_the_constructor_are_not_repeated() {
+    let (coordinator, executor, sink) = order_fixture(false);
+    assert_eq!(sink.base_locations.load(Ordering::SeqCst), 1);
+    let _ = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert_eq!(sink.base_locations.load(Ordering::SeqCst), 1);
+}
+
+/// Flink registers the pending checkpoint before it initialises the storage location,
+/// so a location failure aborts a registered checkpoint: the operator coordinators
+/// are told the checkpoint id was aborted.
+#[test]
+fn a_location_failure_aborts_the_already_registered_pending_checkpoint() {
+    let context = RecordingCoordinatorContext::new(OperatorId::new(1));
+    let callback = recording_callback();
+    let (coordinator, executor, sink) = order_fixture_with_coordinators(
+        true,
+        Arc::clone(&callback) as Arc<dyn FailJobCallback>,
+        vec![Arc::clone(&context) as Arc<dyn OperatorCoordinatorCheckpointContext>],
+    );
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert_eq!(*sink.order.lock().unwrap(), vec!["id", "location"]);
+    let error = future.get().expect_err("the location fails");
+    assert!(error.to_string().contains("IO-problem detected"), "{error}");
+    assert_eq!(*context.aborted.lock().unwrap(), vec![1]);
+    // Flink's `onTriggerFailure` aborts the coordinators' current triggering first,
+    // then the pending checkpoint, once each.
+    assert_eq!(
+        *context.order.lock().unwrap(),
+        vec!["abort_current", "aborted"]
+    );
+    assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+    // The abort reports the failure to the failure manager under the checkpoint id,
+    // and the trigger failure that follows does not report it a second time (with
+    // no tolerated failures, each report fails the job once).
+    assert_eq!(callback.failures.lock().unwrap().len(), 1);
+}
+
+/// A panic while the trigger registers its checkpoint follows Flink's order too: the
+/// coordinators' current triggering is aborted first, then the registered checkpoint.
+#[test]
+fn a_panic_during_the_trigger_aborts_the_current_triggering_before_the_pending_checkpoint() {
+    let context = RecordingCoordinatorContext::new(OperatorId::new(1));
+    let (coordinator, executor, sink) = order_fixture_with_coordinators(
+        false,
+        recording_callback() as Arc<dyn FailJobCallback>,
+        vec![Arc::clone(&context) as Arc<dyn OperatorCoordinatorCheckpointContext>],
+    );
+    sink.panic_location.store(true, Ordering::SeqCst);
+    let future = coordinator.trigger_checkpoint(false);
+    executor.run_all();
+    assert!(future.get().is_err());
+    assert_eq!(*context.aborted.lock().unwrap(), vec![1]);
+    assert_eq!(
+        *context.order.lock().unwrap(),
+        vec!["abort_current", "aborted"]
+    );
 }
 
 #[test]
@@ -2781,6 +2936,8 @@ impl CheckpointTask for AckTask {
 struct DynamicPlan {
     tasks: Vec<Arc<dyn CheckpointTask>>,
 }
+
+impl koral_runtime::checkpoint::FinishedTaskStateProvider for DynamicPlan {}
 
 impl CheckpointPlan for DynamicPlan {
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>> {
@@ -3753,6 +3910,7 @@ fn a_finalize_panic_pumps_a_queued_request() {
     assert_eq!(fixture.coordinator.get_number_of_pending_checkpoints(), 0);
     assert!(first.get().is_err());
 
+    fixture.timer.fire_all();
     fixture.executor.run_all();
     assert_eq!(
         fixture.coordinator.get_number_of_pending_checkpoints(),
@@ -3978,6 +4136,9 @@ fn the_recent_expired_list_keeps_at_most_sixteen_ids() {
         ids.push(checkpoint_id);
         assert!(fixture.timer.fire_next(), "the checkpoint expires");
         assert!(future.get().is_err());
+        // The expiry's cleanup schedules the queue pump on the timer.
+        fixture.executor.run_all();
+        fixture.timer.fire_all();
     }
 
     assert!(
@@ -4014,6 +4175,7 @@ impl koral_runtime::executor_notifier::Executor for InlineExecutor {
 
 #[test]
 fn a_completion_panic_fails_the_request_before_removing_the_entry() {
+    let timer = Arc::new(TestTimer::new());
     let task = Arc::new(AckTask {
         attempt: ExecutionAttemptId::new(0, 0),
         operator_id: OperatorId::new(1),
@@ -4041,7 +4203,7 @@ fn a_completion_panic_fails_the_request_before_removing_the_entry() {
             Arc::new(CheckpointFailureManager::new(0, recording_callback())),
             Arc::new(DynamicPlanCalculator { plan }),
             TestProcessingTimeService::with_current_time(0).get_clock(),
-            Arc::new(TestTimer::new()) as Arc<dyn koral_runtime::coordination::Timer>,
+            Arc::clone(&timer) as Arc<dyn koral_runtime::coordination::Timer>,
             Vec::new(),
         )
         .expect("the coordinator is constructed"),
@@ -4058,8 +4220,8 @@ fn a_completion_panic_fails_the_request_before_removing_the_entry() {
 
     // The completion fails the request future before the pending entry is
     // removed and the queue is pumped. The listener observes whether the
-    // completing checkpoint is still registered at that moment; the inline
-    // executor then runs the pump synchronously.
+    // completing checkpoint is still registered at that moment; the timer then
+    // runs the pump.
     let observed = Arc::new(Mutex::new(None));
     let coordinator_for_listener = Arc::downgrade(&coordinator);
     let observed_for_listener = Arc::clone(&observed);
@@ -4088,6 +4250,9 @@ fn a_completion_panic_fails_the_request_before_removing_the_entry() {
         Some(true),
         "the request future fails before the completing entry is removed"
     );
+    // The first checkpoint's expiry timer, then the queue pump.
+    assert!(timer.fire_next());
+    assert!(timer.fire_next());
     assert_eq!(
         coordinator.get_number_of_pending_checkpoints(),
         1,
@@ -4101,6 +4266,7 @@ struct RestoreTask {
     attempt: ExecutionAttemptId,
     operator_id: OperatorId,
     restored: Arc<Mutex<Option<JobManagerTaskRestore>>>,
+    max_parallelism: Arc<AtomicI32>,
 }
 
 impl CheckpointTask for RestoreTask {
@@ -4113,6 +4279,8 @@ impl CheckpointTask for RestoreTask {
             id: JobVertexId::new_random(),
             operator_ids: vec![self.operator_id],
             tasks: Vec::new(),
+            max_parallelism: Arc::clone(&self.max_parallelism),
+            rescalable: false,
         })
     }
 
@@ -4125,7 +4293,7 @@ impl CheckpointTask for RestoreTask {
     }
 
     fn max_parallelism(&self) -> i32 {
-        128
+        self.max_parallelism.load(Ordering::SeqCst)
     }
 
     fn state(&self) -> ExecutionState {
@@ -4153,6 +4321,8 @@ struct RestoreVertex {
     id: JobVertexId,
     operator_ids: Vec<OperatorId>,
     tasks: Vec<Arc<RestoreTask>>,
+    max_parallelism: Arc<AtomicI32>,
+    rescalable: bool,
 }
 
 impl CheckpointJobVertex for RestoreVertex {
@@ -4178,6 +4348,15 @@ impl CheckpointJobVertex for RestoreVertex {
             .map(|task| Arc::clone(task) as Arc<dyn CheckpointTask>)
             .collect()
     }
+
+    fn can_rescale_max_parallelism(&self, _desired: i32) -> bool {
+        self.rescalable
+    }
+
+    fn set_max_parallelism(&self, max_parallelism: i32) {
+        self.max_parallelism
+            .store(max_parallelism, Ordering::SeqCst);
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -4188,6 +4367,19 @@ fn restore_vertex(
     Arc<RestoreVertex>,
     Vec<Arc<Mutex<Option<JobManagerTaskRestore>>>>,
 ) {
+    restore_vertex_with(operator_ids, task_count, false)
+}
+
+#[allow(clippy::type_complexity)]
+fn restore_vertex_with(
+    operator_ids: Vec<OperatorId>,
+    task_count: usize,
+    rescalable: bool,
+) -> (
+    Arc<RestoreVertex>,
+    Vec<Arc<Mutex<Option<JobManagerTaskRestore>>>>,
+) {
+    let max_parallelism = Arc::new(AtomicI32::new(128));
     let mut restored = Vec::with_capacity(task_count);
     let mut tasks = Vec::with_capacity(task_count);
     for index in 0..task_count {
@@ -4197,6 +4389,7 @@ fn restore_vertex(
             attempt: ExecutionAttemptId::new(index, 0),
             operator_id: operator_ids[0],
             restored: slot,
+            max_parallelism: Arc::clone(&max_parallelism),
         }));
     }
     (
@@ -4204,6 +4397,8 @@ fn restore_vertex(
             id: JobVertexId::new_random(),
             operator_ids,
             tasks,
+            max_parallelism,
+            rescalable,
         }),
         restored,
     )
@@ -4706,6 +4901,46 @@ fn restoring_refuses_a_changed_max_parallelism() {
     assert!(message.contains("current maximum parallelism (128) changed"));
 }
 
+/// Flink adopts the recorded maximum parallelism when the vertex's was not set
+/// explicitly: every chained operator that recorded it is then compared with the
+/// adopted value.
+#[test]
+fn restoring_adopts_the_recorded_max_parallelism_when_the_vertex_can_rescale() {
+    let (first, second) = (OperatorId::new(1), OperatorId::new(2));
+    let states = HashMap::from([
+        (first, restore_operator_state(first, 2, 64, &[&[1], &[2]])),
+        (second, restore_operator_state(second, 2, 64, &[&[3], &[4]])),
+    ]);
+    let coordinator = restore_coordinator(restore_store(restore_checkpoint(1, states)));
+    let (vertex, restored) = restore_vertex_with(vec![first, second], 2, true);
+
+    assert!(
+        coordinator.restore_latest_checkpointed_state_to_all(&[Arc::clone(&vertex) as _], false)
+    );
+    assert_eq!(vertex.max_parallelism.load(Ordering::SeqCst), 64);
+    assert!(restored.iter().all(|slot| slot.lock().unwrap().is_some()));
+}
+
+#[test]
+fn restoring_still_refuses_a_changed_max_parallelism_the_vertex_cannot_rescale() {
+    let operator = OperatorId::new(1);
+    let states = HashMap::from([(
+        operator,
+        restore_operator_state(operator, 2, 64, &[&[1], &[2]]),
+    )]);
+    let coordinator = restore_coordinator(restore_store(restore_checkpoint(1, states)));
+    let (vertex, _restored) = restore_vertex_with(vec![operator], 2, false);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coordinator.restore_latest_checkpointed_state_to_all(&[Arc::clone(&vertex) as _], false)
+    }));
+    assert!(
+        panic_text(outcome.expect_err("refused"))
+            .contains("current maximum parallelism (128) changed")
+    );
+    assert_eq!(vertex.max_parallelism.load(Ordering::SeqCst), 128);
+}
+
 #[test]
 fn restoring_refuses_a_changed_parallelism() {
     let operator = OperatorId::new(1);
@@ -4842,6 +5077,9 @@ struct RecordingCoordinatorContext {
     completed: Mutex<Vec<i64>>,
     aborted: Mutex<Vec<i64>>,
     abort_current: AtomicUsize,
+    /// The order in which the coordinator saw `abort_current_triggering` and
+    /// `notify_checkpoint_aborted`.
+    order: Mutex<Vec<&'static str>>,
     subtask_resets: Mutex<Vec<(usize, Option<i64>)>>,
 }
 
@@ -4883,6 +5121,7 @@ impl OperatorCoordinatorCheckpointContext for RecordingCoordinatorContext {
     }
 
     fn notify_checkpoint_aborted(&self, checkpoint_id: i64) {
+        self.order.lock().unwrap().push("aborted");
         self.aborted.lock().unwrap().push(checkpoint_id);
     }
 
@@ -4899,6 +5138,7 @@ impl OperatorCoordinatorCheckpointContext for RecordingCoordinatorContext {
     }
 
     fn abort_current_triggering(&self) {
+        self.order.lock().unwrap().push("abort_current");
         self.abort_current.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -5245,6 +5485,44 @@ fn restore_savepoint_with_no_claim_mode_marks_the_checkpoint_unclaimed() {
     assert!(!properties.discard_on_job_cancelled());
     assert!(!properties.discard_on_job_failed());
     assert!(!properties.discard_on_job_suspended());
+}
+
+/// A storage without a checkpoint path has nothing to restore from: the restore
+/// fails fast with Flink's not-found error and leaves the store and the counter alone.
+#[test]
+fn restore_savepoint_on_a_storage_without_a_path_fails_as_not_found() {
+    let store = Arc::new(StandaloneCompletedCheckpointStore::new(10));
+    let counter = Arc::new(StandaloneCheckpointIdCounter::new());
+    let coordinator = restore_coordinator_with_storage_and_counter(
+        Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
+        Arc::new(JobManagerCheckpointStorage::new()),
+        Arc::clone(&counter) as Arc<dyn CheckpointIdCounter>,
+    );
+    // The pointer a non-durable checkpoint publishes is the pointer that cannot be
+    // restored from.
+    let published = JobManagerCheckpointStorage::new()
+        .create_checkpoint_storage(JobId::new(1))
+        .unwrap()
+        .initialize_location_for_checkpoint(3)
+        .unwrap()
+        .create_metadata_output_stream()
+        .unwrap()
+        .close_and_get_location()
+        .unwrap()
+        .external_pointer()
+        .to_owned();
+    let sentinel = "<checkpoint-not-externally-addressable>";
+    assert_eq!(published, sentinel);
+    let settings = SavepointRestoreSettings::for_path(published);
+    let error = coordinator.restore_savepoint(&settings, &[]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Cannot find checkpoint or savepoint file/directory '{sentinel}' on file system 'file'."
+        )
+    );
+    assert!(store.get_latest_checkpoint().is_none());
 }
 
 /// `restore_savepoint` passes `allow_non_restored_state` through to

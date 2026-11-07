@@ -19,6 +19,7 @@
 //! Flink's checkpoint id counter and the standalone implementation.
 
 use crate::concurrent::CompletableFuture;
+use crate::jobgraph::JobStatus;
 use koral_connector_api::SourceError;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -30,8 +31,8 @@ pub trait CheckpointIdCounter: Send + Sync {
     /// Starts the counter service. The standalone counter has no work to do.
     fn start(&self) -> Result<(), SourceError>;
 
-    /// Shuts the counter down. The standalone counter completes immediately.
-    fn shutdown(&self) -> CompletableFuture<()>;
+    /// Flink's `shutdown(JobStatus)`. The standalone counter completes immediately.
+    fn shutdown(&self, job_status: JobStatus) -> CompletableFuture<()>;
 
     /// Atomically increments and returns the previous value.
     fn get_and_increment(&self) -> Result<i64, SourceError>;
@@ -75,7 +76,7 @@ impl CheckpointIdCounter for StandaloneCheckpointIdCounter {
         Ok(())
     }
 
-    fn shutdown(&self) -> CompletableFuture<()> {
+    fn shutdown(&self, _job_status: JobStatus) -> CompletableFuture<()> {
         CompletableFuture::completed(())
     }
 

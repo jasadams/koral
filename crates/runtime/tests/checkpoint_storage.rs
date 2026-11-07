@@ -20,13 +20,16 @@
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
 use koral_runtime::coordination::JobId;
-use koral_runtime::core::fs::StdFileSystem;
+use koral_runtime::core::fs::{FsOutputStream, LocalFileSystem, StdFileSystem, WriteMode};
 use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointStorage, CheckpointedStateScope,
-    CompletedCheckpointStorageLocation, JobManagerCheckpointStorage, StreamStateHandle,
+    CompletedCheckpointStorageLocation, JobManagerCheckpointStorage, StateInputStream,
+    StreamStateHandle,
 };
 use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[test]
@@ -92,8 +95,7 @@ fn state_stream_enforces_the_configured_maximum() {
     stream.write(b"abcd").unwrap();
     let error = stream
         .close_and_get_handle()
-        .err()
-        .expect("the bound is checked at close");
+        .expect_err("the bound is checked at close");
     assert!(
         error
             .to_string()
@@ -144,7 +146,7 @@ fn metadata_bytes_are_retained_in_memory() {
 }
 
 #[test]
-fn metadata_stream_produces_the_in_memory_pointer() {
+fn metadata_stream_produces_the_constant_non_addressable_pointer() {
     let storage = JobManagerCheckpointStorage::new();
     let access = storage.create_checkpoint_storage(JobId::new(7)).unwrap();
     let location = access.initialize_location_for_checkpoint(11).unwrap();
@@ -152,19 +154,182 @@ fn metadata_stream_produces_the_in_memory_pointer() {
     let completed = metadata.close_and_get_location().unwrap();
     assert_eq!(
         completed.external_pointer(),
-        "memory://00000000000000000000000000000007/chk-11"
+        "<checkpoint-not-externally-addressable>"
     );
     assert_eq!(completed.metadata_handle().state_size(), 0);
     completed.dispose_storage_location().unwrap();
     location.dispose_on_failure().unwrap();
 }
 
+/// The pointer is one constant: another job and another checkpoint id produce the
+/// same text, and resolving what the location produced fails as not found through
+/// the storage, the access object and the location.
 #[test]
-fn resolve_checkpoint_echoes_the_pointer_with_empty_metadata() {
+fn the_non_addressable_pointer_is_constant_and_never_resolvable() {
     let storage = JobManagerCheckpointStorage::new();
-    let resolved = storage.resolve_checkpoint("memory://job/chk-1").unwrap();
-    assert_eq!(resolved.external_pointer(), "memory://job/chk-1");
-    assert_eq!(resolved.metadata_handle().state_size(), 0);
+    let mut pointers = Vec::new();
+    for (job, id) in [(1, 1), (2, 1), (1, 9)] {
+        let access = storage.create_checkpoint_storage(JobId::new(job)).unwrap();
+        let location = access.initialize_location_for_checkpoint(id).unwrap();
+        let completed = location
+            .create_metadata_output_stream()
+            .unwrap()
+            .close_and_get_location()
+            .unwrap();
+        pointers.push(completed.external_pointer().to_owned());
+        let pointer = completed.external_pointer();
+        for error in [
+            storage.resolve_checkpoint(pointer).err().unwrap(),
+            access.resolve_checkpoint(pointer).err().unwrap(),
+            location.resolve_checkpoint(pointer).err().unwrap(),
+        ] {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Cannot find checkpoint or savepoint file/directory '{pointer}' on file system 'file'."
+                )
+            );
+        }
+    }
+    assert!(
+        pointers
+            .iter()
+            .all(|p| p == "<checkpoint-not-externally-addressable>")
+    );
+}
+
+/// Flink's `testNonPersistentCheckpointLocation`: the non-addressable pointer cannot
+/// be resolved, and the failure is `FileNotFoundException` with the resolver's text.
+#[test]
+fn resolving_without_a_checkpoint_path_fails_as_not_found() {
+    let storage = JobManagerCheckpointStorage::new();
+    let sentinel = "<checkpoint-not-externally-addressable>";
+    let error = storage.resolve_checkpoint(sentinel).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Cannot find checkpoint or savepoint file/directory '{sentinel}' on file system 'file'."
+        )
+    );
+    // The per-job access object and the location resolve the same way.
+    let access = storage.create_checkpoint_storage(JobId::new(1)).unwrap();
+    assert_eq!(
+        access
+            .resolve_checkpoint(sentinel)
+            .err()
+            .unwrap()
+            .to_string(),
+        error.to_string()
+    );
+    access.initialize_base_locations_for_checkpoint().unwrap();
+    let location = access.initialize_location_for_checkpoint(1).unwrap();
+    assert_eq!(
+        location
+            .resolve_checkpoint(sentinel)
+            .err()
+            .unwrap()
+            .to_string(),
+        error.to_string()
+    );
+    // An empty pointer and a pointer with an unsupported scheme are refused by the
+    // real resolver, not echoed.
+    assert!(storage.resolve_checkpoint("").is_err());
+    assert_eq!(
+        storage
+            .resolve_checkpoint("hdfs://job/chk-1")
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+/// A pointer that names a real checkpoint directory resolves through the real
+/// resolver even though the storage has no checkpoint path of its own, as in Flink
+/// where the file system comes from the pointer.
+#[test]
+fn resolving_without_a_checkpoint_path_reads_a_real_checkpoint_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("chk-1");
+    std::fs::create_dir(&checkpoint).unwrap();
+    std::fs::write(checkpoint.join("_metadata"), b"metadata").unwrap();
+    let storage = JobManagerCheckpointStorage::new();
+    let resolved = storage
+        .resolve_checkpoint(&checkpoint.display().to_string())
+        .unwrap();
+    assert_eq!(resolved.metadata_handle().state_size(), 8);
+}
+
+/// Counts the file system calls made through it.
+#[derive(Default)]
+struct CountingFileSystem {
+    calls: AtomicUsize,
+}
+
+impl CountingFileSystem {
+    fn tick(&self) -> StdFileSystem {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        StdFileSystem
+    }
+}
+
+impl LocalFileSystem for CountingFileSystem {
+    fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
+        self.tick().create(path, mode)
+    }
+    fn open(&self, path: &Path) -> std::io::Result<Box<dyn StateInputStream>> {
+        self.tick().open(path)
+    }
+    fn delete(&self, path: &Path) -> std::io::Result<()> {
+        self.tick().delete(path)
+    }
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        self.tick().exists(path)
+    }
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.tick().rename_no_replace(from, to)
+    }
+    fn file_size(&self, path: &Path) -> std::io::Result<i64> {
+        self.tick().file_size(path)
+    }
+    fn truncate(&self, path: &Path, length: i64) -> std::io::Result<()> {
+        self.tick().truncate(path, length)
+    }
+    fn open_for_append(&self, path: &Path) -> std::io::Result<(Box<dyn FsOutputStream>, i64)> {
+        self.tick().open_for_append(path)
+    }
+    fn mkdirs(&self, path: &Path) -> std::io::Result<()> {
+        self.tick().mkdirs(path)
+    }
+    fn is_dir(&self, path: &Path) -> std::io::Result<bool> {
+        self.tick().is_dir(path)
+    }
+    fn delete_directory(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        self.tick().delete_directory(path, recursive)
+    }
+}
+
+/// A storage with a checkpoint path resolves pointers through its own file system.
+#[test]
+fn resolving_with_a_checkpoint_path_uses_the_storages_file_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("chk-1");
+    std::fs::create_dir(&checkpoint).unwrap();
+    std::fs::write(checkpoint.join("_metadata"), b"metadata").unwrap();
+    let fs = Arc::new(CountingFileSystem::default());
+    let storage = JobManagerCheckpointStorage::with_checkpoint_path(
+        Arc::clone(&fs) as Arc<dyn LocalFileSystem>,
+        dir.path().to_path_buf(),
+    );
+    let pointer = checkpoint.display().to_string();
+    storage.resolve_checkpoint(&pointer).unwrap();
+    let after_storage = fs.calls.load(Ordering::SeqCst);
+    assert!(after_storage > 0);
+    let access = storage.create_checkpoint_storage(JobId::new(1)).unwrap();
+    access.resolve_checkpoint(&pointer).unwrap();
+    assert!(fs.calls.load(Ordering::SeqCst) > after_storage);
 }
 
 #[test]
@@ -184,17 +349,37 @@ fn task_owned_stream_is_available_for_wal_state() {
     assert!(
         oversized
             .close_and_get_handle()
-            .err()
-            .expect("the task-owned stream shares the bound")
+            .expect_err("the task-owned stream shares the bound")
             .to_string()
             .contains("maximum permitted memory-backed state")
     );
 }
 
 #[test]
-#[should_panic(expected = "maxStateSize must be greater than 0")]
+#[should_panic(expected = "maxStateSize must be > 0")]
 fn storage_rejects_a_zero_max_state_size() {
     let _ = JobManagerCheckpointStorage::with_max_state_size(0);
+}
+
+/// Flink's constructors build the checkpoint path through
+/// `ExternalizedSnapshotLocation.validatePath`: a path without a scheme and the root
+/// directory are rejected.
+#[test]
+#[should_panic(expected = "The scheme (hdfs://, file://, etc) is null.")]
+fn storage_with_a_relative_path_is_rejected() {
+    let _ = JobManagerCheckpointStorage::with_checkpoint_path(
+        Arc::new(StdFileSystem),
+        std::path::PathBuf::from("relative/checkpoints"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Cannot use the root directory for checkpoints.")]
+fn storage_with_the_root_directory_is_rejected() {
+    let _ = JobManagerCheckpointStorage::with_checkpoint_path(
+        Arc::new(StdFileSystem),
+        std::path::PathBuf::from("/"),
+    );
 }
 
 #[test]
@@ -466,15 +651,15 @@ fn a_byte_handles_input_stream_on_empty_data_reads_nothing() {
 // `testNonPersistentCheckpointLocation` -- its handle-is-a-`ByteStreamStateHandle`
 // assertion is covered by the pre-existing `metadata_bytes_are_retained_in_memory`;
 // its "resolving the non-persistent pointer throws FileNotFoundException"
-// assertion is a justified skip, kept consistent with the no-path echo
-// deviation recorded in docs/flink-port.md --, `testTaskOwnedStateStream`,
+// assertion is `resolving_without_a_checkpoint_path_fails_as_not_found` --,
+// `testTaskOwnedStateStream`,
 // `testStorageLocationMkdirs`; `testLocationReference` has no counterpart --
 // this port has no `CheckpointStorageLocationReference` type at all, already
 // recorded as removed) and the `AbstractFileCheckpointStorageAccessTestBase`
 // cases this constructor newly enables (`testPointerPathResolution`,
 // `testFailingPointerPathResolution`, `testCreateCheckpointSubDirs` --
-// `true` only, `false` is a justified skip since `CREATE_CHECKPOINT_SUB_DIR`
-// stays fixed at Flink's own default --, `testPersistMultipleMetadataOnlyCheckpoints`,
+// the `true` case here, the `false` case through the `execution.checkpointing.create-subdir`
+// option in `checkpoint_storage_loader.rs` --, `testPersistMultipleMetadataOnlyCheckpoints`,
 // `writeToAlreadyExistingCheckpointFails`; the four `testSavepointPathConfigured*`/
 // `testNoSavepointPathConfigured*` cases are a justified skip, real
 // savepoints being out of scope).
@@ -556,8 +741,7 @@ fn durable_storage_enforces_its_own_configured_max_state_size() {
     stream.write(b"abcd").unwrap();
     let error = stream
         .close_and_get_handle()
-        .err()
-        .expect("the configured bound of 3 is enforced, not the 5 MiB default");
+        .expect_err("the configured bound of 3 is enforced, not the 5 MiB default");
     assert!(
         error
             .to_string()
@@ -567,7 +751,7 @@ fn durable_storage_enforces_its_own_configured_max_state_size() {
 }
 
 #[test]
-#[should_panic(expected = "maxStateSize must be greater than 0")]
+#[should_panic(expected = "maxStateSize must be > 0")]
 fn storage_with_a_path_rejects_a_zero_max_state_size() {
     let dir = tempfile::tempdir().unwrap();
     let _ = JobManagerCheckpointStorage::with_checkpoint_path_and_max_state_size(
@@ -625,12 +809,12 @@ fn job_manager_storage_location_mkdirs_only_on_initialize_location() {
     assert!(base.exists());
 }
 
-/// `testCreateCheckpointSubDirs` (the `true` case only; `false` is a
-/// justified skip, `CREATE_CHECKPOINT_SUB_DIR` stays fixed at Flink's
-/// own default): the job-id subdirectory is always created, with the
+/// `testCreateCheckpointSubDirs` (the `true` case, Flink's default; the `false` case
+/// is `the_create_subdir_option_decides_where_the_job_directory_goes` in
+/// `checkpoint_storage_loader.rs`): the job-id subdirectory is created, with the
 /// `chk-<id>` directory nested inside it.
 #[test]
-fn job_manager_storage_always_creates_the_job_id_subdirectory() {
+fn job_manager_storage_creates_the_job_id_subdirectory_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let storage = JobManagerCheckpointStorage::with_checkpoint_path(
         Arc::new(StdFileSystem),

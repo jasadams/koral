@@ -25,11 +25,6 @@
 //!
 //! Rust-forced differences and deferrals:
 //!
-//! - `CREATE_CHECKPOINT_SUB_DIR` stays fixed at Flink's own default,
-//!   `true` (a Koral decision, see docs/flink-port.md): the job-id
-//!   subdirectory is always created, so [`FsCheckpointStorageAccess::new`]
-//!   has no `createCheckpointSubDirs` parameter at all, unlike Flink's
-//!   constructor overload that takes one.
 //! - Real savepoints and the `LEGACY` claim mode are out of scope: there
 //!   is no `initializeLocationForSavepoint`, no default savepoint
 //!   directory, and [`FsCheckpointStorageAccess::has_default_savepoint_location`]
@@ -47,8 +42,7 @@
 //!   trait has no member for either.
 //! - `FileSystemCheckpointStorage::configure`/`create_from_config` take the
 //!   injected file system where Flink takes a class loader. Configured paths
-//!   must use the local `file` scheme. The `CREATE_CHECKPOINT_SUB_DIR` option
-//!   is not read (it stays fixed at `true`).
+//!   must use the local `file` scheme.
 //! - No `equals`/`hashCode`/`toString`/`serialVersionUID`: nothing
 //!   compares or serializes a storage value in this port.
 
@@ -264,6 +258,7 @@ pub struct FsCheckpointStorageAccess {
 }
 
 impl FsCheckpointStorageAccess {
+    /// Flink's constructor without `createCheckpointSubDirs`, which passes `true`.
     pub fn new(
         file_system: Arc<dyn LocalFileSystem>,
         checkpoint_base_directory: PathBuf,
@@ -271,8 +266,32 @@ impl FsCheckpointStorageAccess {
         file_size_threshold: usize,
         write_buffer_size: usize,
     ) -> Self {
-        let checkpoints_directory =
-            checkpoint_directory_for_job(&checkpoint_base_directory, job_id);
+        Self::new_with_checkpoint_sub_dirs(
+            file_system,
+            checkpoint_base_directory,
+            true,
+            job_id,
+            file_size_threshold,
+            write_buffer_size,
+        )
+    }
+
+    /// Flink's constructor with `createCheckpointSubDirs`: without the job-id
+    /// sub-directory the checkpoints, `shared/` and `taskowned/` sit directly under the
+    /// base directory.
+    pub fn new_with_checkpoint_sub_dirs(
+        file_system: Arc<dyn LocalFileSystem>,
+        checkpoint_base_directory: PathBuf,
+        create_checkpoint_sub_dirs: bool,
+        job_id: JobId,
+        file_size_threshold: usize,
+        write_buffer_size: usize,
+    ) -> Self {
+        let checkpoints_directory = if create_checkpoint_sub_dirs {
+            checkpoint_directory_for_job(&checkpoint_base_directory, job_id)
+        } else {
+            checkpoint_base_directory
+        };
         let shared_state_directory = checkpoints_directory.join(CHECKPOINT_SHARED_STATE_DIR);
         let task_owned_state_directory =
             checkpoints_directory.join(CHECKPOINT_TASK_OWNED_STATE_DIR);
@@ -309,7 +328,9 @@ impl FsCheckpointStorageAccess {
         );
         let checkpoint_dir =
             create_checkpoint_directory(&self.checkpoints_directory, checkpoint_id);
-        self.file_system.mkdirs(&checkpoint_dir)?;
+        // Flink ignores the result of this `mkdirs`: a directory that could not be
+        // created fails the first stream opened into it instead.
+        let _ = self.file_system.mkdirs(&checkpoint_dir);
         Ok(FsCheckpointStorageLocation::new(
             Arc::clone(&self.file_system),
             checkpoint_dir,
@@ -407,18 +428,39 @@ pub struct FileSystemCheckpointStorage {
     savepoint_path: Option<SnapshotPath>,
     file_state_threshold: Option<usize>,
     write_buffer_size: Option<usize>,
+    /// Flink's `createCheckpointSubDirs` (`TernaryBoolean`): `None` is undefined, so
+    /// [`Self::configure`] reads the option and the default is `true`.
+    create_checkpoint_sub_dirs: Option<bool>,
+}
+
+/// Flink's constructors build the checkpoint path through
+/// `ExternalizedSnapshotLocation.validatePath`, whose `IllegalArgumentException` is
+/// unchecked: a path without a scheme and the root directory fail the construction.
+pub(crate) fn validated_constructor_path(path: &Path) {
+    let outcome = SnapshotPath::from_local(path).and_then(|snapshot_path| {
+        ExternalizedSnapshotLocation::build(
+            Some(snapshot_path),
+            None,
+            &koral_connector_api::config::Configuration::new(),
+        )
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
 }
 
 impl FileSystemCheckpointStorage {
     /// Flink's `FileSystemCheckpointStorage(Path checkpointDirectory)`: both
     /// thresholds unset, so [`Self::configure`] can fill them from configuration.
     pub fn new(file_system: Arc<dyn LocalFileSystem>, checkpoint_path: PathBuf) -> Self {
+        validated_constructor_path(&checkpoint_path);
         Self {
             file_system,
             checkpoint_path,
             savepoint_path: None,
             file_state_threshold: None,
             write_buffer_size: None,
+            create_checkpoint_sub_dirs: None,
         }
     }
 
@@ -439,12 +481,14 @@ impl FileSystemCheckpointStorage {
             "The threshold for file state size must not be larger than {}",
             crate::state::filesystem::MAX_FILE_STATE_THRESHOLD
         );
+        validated_constructor_path(&checkpoint_path);
         Self {
             file_system,
             checkpoint_path,
             savepoint_path: None,
             file_state_threshold: Some(file_state_threshold),
             write_buffer_size: Some(write_buffer_size.max(file_state_threshold)),
+            create_checkpoint_sub_dirs: None,
         }
     }
 
@@ -487,7 +531,7 @@ impl FileSystemCheckpointStorage {
         config: &(impl ReadableConfig + ?Sized),
     ) -> Result<Self, StorageConfigError> {
         use crate::options::checkpointing_options::{
-            FS_SMALL_FILE_THRESHOLD, FS_WRITE_BUFFER_SIZE,
+            CREATE_CHECKPOINT_SUB_DIR, FS_SMALL_FILE_THRESHOLD, FS_WRITE_BUFFER_SIZE,
         };
         let illegal = |error: koral_connector_api::config::ConfigError| {
             StorageConfigError::IllegalArgument(error.to_string())
@@ -534,6 +578,13 @@ impl FileSystemCheckpointStorage {
             savepoint_path: location.base_savepoint_path().cloned(),
             file_state_threshold: Some(file_state_threshold),
             write_buffer_size: Some(write_buffer_size),
+            create_checkpoint_sub_dirs: Some(match self.create_checkpoint_sub_dirs {
+                Some(configured) => configured,
+                None => config
+                    .get(&CREATE_CHECKPOINT_SUB_DIR)
+                    .map_err(illegal)?
+                    .unwrap_or(true),
+            }),
         })
     }
 
@@ -596,12 +647,15 @@ impl CheckpointStorage for FileSystemCheckpointStorage {
         &self,
         job_id: JobId,
     ) -> io::Result<Arc<dyn CheckpointStorageAccess>> {
-        Ok(Arc::new(FsCheckpointStorageAccess::new(
-            Arc::clone(&self.file_system),
-            self.checkpoint_path.clone(),
-            job_id,
-            self.min_file_size_threshold(),
-            self.stream_buffer_size(),
-        )))
+        Ok(Arc::new(
+            FsCheckpointStorageAccess::new_with_checkpoint_sub_dirs(
+                Arc::clone(&self.file_system),
+                self.checkpoint_path.clone(),
+                self.create_checkpoint_sub_dirs.unwrap_or(true),
+                job_id,
+                self.min_file_size_threshold(),
+                self.stream_buffer_size(),
+            ),
+        ))
     }
 }

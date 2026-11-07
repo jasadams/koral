@@ -64,7 +64,7 @@ pub use operator_state::{
 pub use pending::{PendingCheckpoint, TaskAcknowledgeResult};
 pub use plan::{
     CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointPlanCalculatorContext,
-    CheckpointTask,
+    CheckpointTask, FinishedTaskStateProvider,
 };
 pub use plan_calculator::{DefaultCheckpointPlan, DefaultCheckpointPlanCalculator};
 pub use restore::JobManagerTaskRestore;

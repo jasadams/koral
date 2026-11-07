@@ -409,7 +409,7 @@ impl LocalFileSystem for FakeFileSystem {
         Ok(false)
     }
 
-    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+    fn rename_no_replace(&self, _from: &Path, _to: &Path) -> io::Result<()> {
         unreachable!("not exercised by these tests")
     }
 
@@ -726,8 +726,8 @@ fn a_create_failure_never_calls_delete_and_leaves_the_directory_alone() {
         fn exists(&self, path: &Path) -> io::Result<bool> {
             self.inner.exists(path)
         }
-        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-            self.inner.rename(from, to)
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename_no_replace(from, to)
         }
         fn file_size(&self, path: &Path) -> io::Result<i64> {
             self.inner.file_size(path)
@@ -1017,7 +1017,7 @@ impl LocalFileSystem for RecordingDeleteFs {
         Ok(true)
     }
 
-    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+    fn rename_no_replace(&self, _from: &Path, _to: &Path) -> io::Result<()> {
         unreachable!("not exercised by this fake")
     }
 
@@ -1120,7 +1120,7 @@ impl LocalFileSystem for DeleteAlwaysFailsFs {
         Ok(self.file_still_exists)
     }
 
-    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+    fn rename_no_replace(&self, _from: &Path, _to: &Path) -> io::Result<()> {
         unreachable!("not exercised by this fake")
     }
 

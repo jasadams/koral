@@ -136,6 +136,11 @@ fn any_cause_contains(error: &(dyn Error + 'static), text: &str) -> bool {
         {
             return true;
         }
+        if let Some(config) = error.downcast_ref::<koral_connector_api::config::ConfigError>()
+            && config.message().contains(text)
+        {
+            return true;
+        }
         current = error.source();
     }
     false
@@ -348,7 +353,12 @@ fn watermark_emit_options() {
                 "test_strategy".into(),
             );
         },
-        &["Invalid value for option 'scan.watermark.emit.strategy'."],
+        &[
+            "Invalid value for option 'scan.watermark.emit.strategy'.",
+            // Flink's `ConfigurationUtils.convertToEnum` prints the enum class and the
+            // `toString` of each constant (the aliases for this enum).
+            "Could not parse value for enum class org.apache.flink.table.watermark.WatermarkEmitStrategy. Expected one of: [[on-event, on-periodic]]",
+        ],
     );
 }
 

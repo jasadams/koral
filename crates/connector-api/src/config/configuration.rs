@@ -38,8 +38,12 @@ pub trait ReadableConfig {
     fn contains_key(&self, key: &str) -> bool;
     fn key_set(&self) -> HashSet<String>;
     fn to_map(&self) -> HashMap<String, String>;
-    fn additional_sensitive_keys(&self) -> Vec<String> {
-        Vec::new()
+    /// Flink's `get(SecurityOptions.ADDITIONAL_SENSITIVE_KEYS)`. It fails for a
+    /// malformed `security.redaction.additional-keys` value with the parse error; in
+    /// Flink the same read inside the failure handler recurses until the stack
+    /// overflows, which has no Rust counterpart.
+    fn additional_sensitive_keys(&self) -> Result<Vec<String>, ConfigError> {
+        Ok(Vec::new())
     }
 
     /// Prefix prepended to every option key before lookup; error texts and the
@@ -70,14 +74,27 @@ pub trait ReadableConfigOptions: ReadableConfig {
         };
         let display = raw.display_text();
         let key = format!("{}{}", self.key_prefix(), option.key());
-        let sensitive = GlobalConfiguration::is_sensitive(&key, &self.additional_sensitive_keys());
         match option.parse_value(&raw) {
             Ok(value) => Ok(Some(value)),
-            Err(_) => Err(ConfigError::new(if sensitive {
-                format!("Could not parse value for key '{key}'.")
-            } else {
-                format!("Could not parse value '{display}' for key '{key}'.")
-            })),
+            // Flink reads the additional keys only here, in the failure handler, so a
+            // malformed value replaces the failure being reported (in Flink with a
+            // stack overflow, here with the parse error).
+            Err(cause) => {
+                let sensitive =
+                    GlobalConfiguration::is_sensitive(&key, &self.additional_sensitive_keys()?);
+                if sensitive {
+                    // The cause of a sensitive key is dropped: Flink's keeps it, but its
+                    // text can quote the hidden value.
+                    Err(ConfigError::new(format!(
+                        "Could not parse value for key '{key}'."
+                    )))
+                } else {
+                    Err(ConfigError::with_cause(
+                        format!("Could not parse value '{display}' for key '{key}'."),
+                        cause,
+                    ))
+                }
+            }
         }
     }
 
@@ -197,6 +214,19 @@ impl Configuration {
         self.data.keys().cloned().collect()
     }
 
+    /// Flink's `Configuration.equals`: every entry of `self` is present in `other` with
+    /// an equal value, and `other` may hold more. It is asymmetric (a configuration
+    /// equals any superset of itself), which Rust's `PartialEq`/`Eq` contract does not
+    /// allow, so `==` compares both key sets instead.
+    pub fn equals(&self, other: &Self) -> bool {
+        self.data.iter().all(|(key, value)| {
+            other
+                .data
+                .get(key)
+                .is_some_and(|other_value| other_value.text == value.text)
+        })
+    }
+
     pub fn contains_key(&self, key: &str) -> bool {
         self.data.contains_key(key)
     }
@@ -294,15 +324,40 @@ impl Configuration {
             .collect()
     }
 
-    /// Values of `security.redaction.additional-keys`. A malformed value yields no
-    /// additional keys, so the built-in redaction still applies.
-    pub(crate) fn additional_sensitive_keys(&self) -> Vec<String> {
-        self.raw_value("security.redaction.additional-keys", false)
-            .map(|value| {
-                super::splitter::StructuredOptionsSplitter::split_escaped(&value.text(), ';')
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default()
+    /// Values of `security.redaction.additional-keys`; a malformed value is the parse
+    /// error (Flink's own read of the option recurses until the stack overflows).
+    pub(crate) fn additional_sensitive_keys(&self) -> Result<Vec<String>, ConfigError> {
+        let Some(value) = self.raw_value("security.redaction.additional-keys", false) else {
+            return Ok(Vec::new());
+        };
+        super::splitter::StructuredOptionsSplitter::split_escaped(&value.text(), ';').map_err(
+            |_| {
+                ConfigError::new(format!(
+                    "Could not parse value '{}' for key 'security.redaction.additional-keys'.",
+                    value.display_text()
+                ))
+            },
+        )
+    }
+
+    /// Flink's `toString`: the entries sorted, with sensitive values hidden. It fails
+    /// when `security.redaction.additional-keys` is malformed, as Flink's does.
+    pub fn to_display_string(&self) -> Result<String, ConfigError> {
+        Ok(self.render(self.additional_sensitive_keys()?))
+    }
+
+    fn render(&self, additional_sensitive_keys: Vec<String>) -> String {
+        let hidden = ConfigurationUtils::hide_sensitive_values(
+            self.display_map(),
+            additional_sensitive_keys,
+        );
+        let mut entries: Vec<(String, String)> = hidden.into_iter().collect();
+        entries.sort();
+        let rendered: Vec<String> = entries
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        format!("{{{}}}", rendered.join(", "))
     }
 
     fn display_map(&self) -> HashMap<String, String> {
@@ -354,32 +409,30 @@ impl ReadableConfig for Configuration {
             .collect()
     }
 
-    fn additional_sensitive_keys(&self) -> Vec<String> {
+    fn additional_sensitive_keys(&self) -> Result<Vec<String>, ConfigError> {
         Configuration::additional_sensitive_keys(self)
     }
 }
 
+/// Fails with `fmt::Error` where Flink's `toString` fails (see
+/// [`Configuration::to_display_string`]).
 impl fmt::Display for Configuration {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hidden = ConfigurationUtils::hide_sensitive_values(
-            self.display_map(),
-            self.additional_sensitive_keys(),
-        );
-        let mut entries: Vec<(String, String)> = hidden.into_iter().collect();
-        entries.sort();
-        let rendered: Vec<String> = entries
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect();
-        write!(formatter, "{{{}}}", rendered.join(", "))
+        match self.to_display_string() {
+            Ok(text) => formatter.write_str(&text),
+            Err(_) => Err(fmt::Error),
+        }
     }
 }
 
+/// `Debug` has no Flink counterpart: it redacts with the built-in keys plus any
+/// additional keys that parse, and never fails.
 impl fmt::Debug for Configuration {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.render(self.additional_sensitive_keys().unwrap_or_default());
         formatter
             .debug_struct("Configuration")
-            .field("data", &format_args!("{self}"))
+            .field("data", &format_args!("{text}"))
             .finish()
     }
 }
@@ -389,7 +442,7 @@ impl fmt::Debug for DelegatingConfiguration {
         formatter
             .debug_struct("DelegatingConfiguration")
             .field("prefix", &self.prefix)
-            .field("backing", &format_args!("{}", self.backing))
+            .field("backing", &self.backing)
             .finish()
     }
 }
@@ -572,7 +625,7 @@ impl ReadableConfig for DelegatingConfiguration {
             .collect()
     }
 
-    fn additional_sensitive_keys(&self) -> Vec<String> {
+    fn additional_sensitive_keys(&self) -> Result<Vec<String>, ConfigError> {
         self.backing.additional_sensitive_keys()
     }
 

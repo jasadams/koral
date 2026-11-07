@@ -366,23 +366,17 @@ impl OperatorState {
 
     /// The serialized size of the coordinator and subtask state.
     ///
-    /// Flink's `getStateSize` sums with plain Java `long` addition, which
-    /// silently wraps on overflow; `_metadata` feeds these sizes from
-    /// untrusted declared handle sizes, under which a plain `i64` sum could
-    /// both panic (debug) and produce a nonsensical, possibly negative,
-    /// total (release). Koral saturates at `i64::MAX` instead, since this
-    /// total is informational (stats/reporting), never a value other code
-    /// relies on being exact, and a saturated maximum cannot mislead a
-    /// caller the way a wrapped-negative size could.
+    /// Flink's `getStateSize` sums with plain Java `long` addition, which wraps on
+    /// overflow; so does this sum.
     pub fn state_size(&self) -> i64 {
         self.coordinator_state
             .as_ref()
             .map_or(0, |state| state.state_size())
-            .saturating_add(
+            .wrapping_add(
                 self.subtask_states
                     .values()
                     .map(OperatorSubtaskState::state_size)
-                    .fold(0, i64::saturating_add),
+                    .fold(0, i64::wrapping_add),
             )
     }
 }

@@ -193,10 +193,7 @@ impl CompletedCheckpoint {
     /// Flink's `getStateSize`: the operator state sizes plus the retained state
     /// handles. The metadata handle is not part of this size, matching upstream.
     ///
-    /// Saturating, not wrapping, for the same reason as `OperatorState::state_size`:
-    /// Flink's plain `long` sum silently wraps on overflow, but these sizes
-    /// come from untrusted declared handle sizes once `_metadata` is involved,
-    /// and this total is informational only.
+    /// Sums with wrapping addition, as Flink's plain `long` sum does.
     pub fn state_size(&self) -> i64 {
         let operator_states_size = self
             .operator_states
@@ -204,15 +201,15 @@ impl CompletedCheckpoint {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .map(OperatorState::state_size)
-            .fold(0, i64::saturating_add);
+            .fold(0, i64::wrapping_add);
         let retained_handles_size = self
             .state_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|handle| handle.state_size())
-            .fold(0, i64::saturating_add);
-        operator_states_size.saturating_add(retained_handles_size)
+            .fold(0, i64::wrapping_add);
+        operator_states_size.wrapping_add(retained_handles_size)
     }
 
     /// The operator states carried into in-process restore.

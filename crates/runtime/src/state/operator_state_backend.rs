@@ -188,16 +188,10 @@ impl DefaultOperatorStateBackend {
                             "corrupt operator state: a partition offset is out of order or exceeds the state size",
                         )
                     })?;
-                // `SimpleVersionedSerialization::read_version_and_deserialize`
-                // asserts (panics, not a `Result`) that an element is at
-                // least 8 bytes; reject a too-short element here instead of
-                // letting a corrupt checkpoint panic a later lazy `get()`.
-                if length < 8 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "corrupt operator state: element is shorter than the versioned-serializer header",
-                    ));
-                }
+                // An element shorter than the versioned-serializer header is
+                // accepted here; `SimpleVersionedSerialization::read_version_and_deserialize`
+                // asserts its minimum length when `get` reads the element, as
+                // Flink's `checkArgument` does.
                 input.seek_to(offset)?;
                 // `length` is a partition offset difference declared by the
                 // handle, not a count of bytes actually present in the

@@ -50,9 +50,16 @@ impl JobId {
     }
 }
 
+/// Flink's `AbstractID.toHexString`: the lower 64 bits first, then the upper 64 bits,
+/// each as 16 hex digits.
 impl fmt::Display for JobId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:032x}", self.0)
+        write!(
+            formatter,
+            "{:016x}{:016x}",
+            self.0 as u64,
+            (self.0 >> 64) as u64
+        )
     }
 }
 
@@ -99,6 +106,12 @@ impl<T: Any + Send> OperatorEvent for T {
 /// crate never creates a thread or a timer.
 pub trait Timer: Send + Sync {
     fn schedule_once(&self, delay: Duration, task: Box<dyn FnOnce() + Send + 'static>);
+
+    /// Flink's `ScheduledExecutorService.execute` on the timer: runs `task` on the
+    /// timer as soon as possible. The default schedules it with no delay.
+    fn execute(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.schedule_once(Duration::ZERO, task);
+    }
 }
 
 /// The executor that runs one operator coordinator's event loop.
@@ -141,6 +154,11 @@ pub trait SubtaskGateway: Send + Sync {
 /// store and the checkpoint coordinator) are deferred with those features.
 pub trait Context: Send + Sync {
     fn job_id(&self) -> JobId;
+
+    /// Flink's `getJobInfo().getJobName()`; `None` for a job without a name.
+    fn job_name(&self) -> Option<String> {
+        None
+    }
 
     fn operator_id(&self) -> OperatorId;
 
@@ -349,6 +367,10 @@ impl QuiesceableContext {
 impl Context for QuiesceableContext {
     fn job_id(&self) -> JobId {
         self.context.job_id()
+    }
+
+    fn job_name(&self) -> Option<String> {
+        self.context.job_name()
     }
 
     fn operator_id(&self) -> OperatorId {
