@@ -1,7 +1,8 @@
 {
-  "koral-types": {"role": "types", "allows": [], "external": ["arrow-array", "arrow-schema", "sha2"]},
-  "koral-checkpoint": {"role": "checkpoint", "allows": ["koral-types"]},
-  "koral-operator-api": {"role": "operator-api", "allows": ["koral-types", "koral-checkpoint"]},
-  "koral-connector-api": {"role": "connector-api", "allows": ["koral-types", "koral-checkpoint", "koral-operator-api"], "external": ["arrow-array"]},
-  "koral-connector-conformance": {"role": "conformance", "allows": ["koral-types", "koral-checkpoint", "koral-operator-api", "koral-connector-api"], "external": ["arrow-array", "arrow-schema"]}
+  "koral-types": {"role": "types", "allows": [], "external": ["arrow-array", "arrow-schema"]},
+  "koral-connector-api": {"role": "connector-api", "allows": ["koral-types"]},
+  "koral-connector-base": {"role": "connector-base", "allows": ["koral-connector-api"], "external": ["tokio", "parking_lot"]},
+  "koral-runtime": {"role": "runtime", "allows": ["koral-types", "koral-connector-api"], "external": ["arrow-array", "arrow-schema", "getrandom", "parking_lot", "uuid"], "dev_external": ["tempfile"]},
+  "koral-connector-conformance": {"role": "conformance", "allows": ["koral-types", "koral-connector-api", "koral-runtime", "koral-connector-base"], "external": ["arrow-array", "arrow-schema", "tokio"]},
+  "koral-table-factory": {"role": "table-factory", "allows": ["koral-types", "koral-connector-api"], "dev_external": ["arrow-schema"]}
 }

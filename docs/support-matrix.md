@@ -1,58 +1,84 @@
 # Current implementation support
 
-The repository contains executable shared connector contracts and test-only
-conformance models. **Every runtime capability below is not implemented in Koral.**
-There is a Cargo workspace, architecture checker, CI workflow and runnable contract
-suite, but no engine executable or production connector/backend. The architecture
-and SQL documents, together with `CONTRACTS.md`, define the approved production
-target; model conformance is not production delivery evidence.
+The repository contains Flink connector-infrastructure ports, a sink contract in
+Flink sink2 shape, an in-memory sink conformance model and the SQL value model.
+**End-to-end SQL job execution is not implemented in Koral.** There is a Cargo
+workspace, architecture checker, CI workflow and test suite, but no engine
+executable or production connector/backend. Test models are not production
+delivery evidence.
 
-Each requirement must acquire an owning component, concrete test/fixture IDs and
-source-bound validation before its status changes. Parsing alone is insufficient.
+Each requirement must acquire an owning component, concrete test IDs and
+source-bound validation before its status changes.
 
-## Implemented contract evidence
+Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 
-Run `RUSTC_WRAPPER= scripts/check`; the public-port suite is
-`crates/connector-conformance/tests/contracts.rs`. Each paired `file_*`/`kafka_*`
-test uses independently implemented models with different recovery representations,
-not actual filesystem or broker I/O. Persistent simulated external state survives
-participant/decision reconstruction. No conformance dependency enters a core crate.
-The `authoring_*` cases additionally register an independent immutable snapshot/page
-model and run all three through one public-only discovery/selection/binding and
-execution/restore driver. Snapshot pages preserve caller-supplied typed changes;
-its immediate sink has no committer, no recoverable writer and process-only,
-nontransactional visibility. This is not a third production transport.
+## Implemented
 
-| ID | Implemented surface | Executable evidence |
+| ID | Slice | Executable evidence |
 |---|---|---|
-| CT1 | Immutable typed schemas/coherent changes and row ownership | `exact_arrow_values_and_coherent_multiple_replacements`, `schema_config_and_nested_null_invariants_are_checked`, `row_credit_release_wakes_and_never_splits_complete_changes` |
-| CT2 | Bounded versioned typed recovery envelopes | `envelopes_validate_kind_identity_version_digest_and_preallocation_bounds` |
-| CT3 | Deterministic config/schema/profile binding, frozen registration and discovery | `file_binding_and_restore_rejections`, `kafka_binding_and_restore_rejections` |
-| CT4 | Source accepted cuts, fragmentation/cold restore, bounded End versus unbounded idle | `file_source_contract`, `kafka_source_contract` |
-| CT5 | Zero-credit controls, explicit progress and real wake registration | `file_progress_and_credit_wakers`, `kafka_progress_and_credit_wakers` |
-| CT6 | Writer/committable separation, repeated epochs and cold lost-ack resolution | `file_writer_epochs_and_cold_commit`, `kafka_writer_epochs_and_cold_commit` |
-| CT7 | Ambiguous publication, fencing and exclusive authorization/abandonment | paired `*_ambiguous_publication_and_fencing`, `*_abandonment_excludes_publication`; `durable_decisions_are_scoped_repeatable_and_exclusive_by_preparation`, `mismatched_store_receipt_cannot_issue_authorization`; private-authorization Rustdoc compile-fail test |
-| CT8 | Cancel/drop resource ownership, partial-effect poison and authorized pending commitment | paired `*_cancellation_ownership`, `*_cancelled_authorized_commit`, `*_partial_effect_poison_and_stale_callbacks`, `*_stale_committer_callback_is_not_fresh_completion` |
-| CT9 | Reusable incremental format ports and encoding continuation | `format_fragment_multirecord_restore_bounds_and_encoder_cursor`, `format_preserves_signed_extremes_and_refuses_without_partial_output`, plus both source and writer model suites |
-| CT10 | Classified inward dependencies, selected closures and test-only isolation | `scripts/architecture.py`, offline fixture regressions in `scripts/tests/test_architecture.py` |
-| CT11 | Complete bounded durable manifests, frontier discovery and historical commit recovery | `review01_*`, `review02_*`, `review03_*` in `crates/connector-conformance/tests/support/review_regressions.rs`; fresh instances reconstruct only from persisted manifest bytes |
-| CT12 | Selected-cut reconciliation, atomic prepare fencing and completion/ownership lifecycle | paired `review04_*`, `review05_*`, `review06_*`, `review07_*`, `review08_*` in that same public-port target |
-| CT13 | Visible decimal precision, bounded encoding continuation/refusal and Arrow metadata validity | `review09_*`, paired `review10_*`, `review11_*`, `review12_*`, and `review13_*` in that same target |
-| CT14 | Actor-scoped native completions/close, outstanding tickets and independent failure/close latches | paired `review14_*`, `review15_*`, paired `review16_*` |
-| CT15 | One-time restore bootstrap and current fenced authority before reconciliation | paired `review17_*`, `review17_restore_leases_consult_live_frontier_and_owner` |
-| CT16 | Synchronous decision ambiguity, private token validation, safe codec failure and corruption-safe retention | `review18_*`, paired `review19_*` Commit/Abandon unknown/malformed/artifact matrix, paired `review20_*` restore/live failures with distinct wakers, `review21_*` |
-| CT17 | Actor-local source output wakeup on Resume/capture release, independent notices and exhausted-credit suspension | paired `review22_*` distinct-waker tests assert wake before repoll and reject credit-blocked busy loops |
-| CT18 | Idempotent abandonment after lost completion/cold external-store reconstruction, bounded terminal evidence without eviction | paired `review23_*` lost-notification/cold-restart and 32-entry capacity-refusal/retry tests |
-| CT19 | Bounded public offered profiles, generic selection, explicit prerequisites and sealed configuration policy | `foundation_profiles_are_public_bounded_and_provenance_checked`, `foundation_keyed_profile_byte_boundaries` |
-| CT20 | Exact attempt versus connector-declared durable identity; compatible source/writer restore and historical commit rotation | `foundation_identity_golden_vectors`, `foundation_operational_config_does_not_change_recovery_identity`, paired `foundation_*_compatible_restore`, paired `foundation_*_historical_commit_rotation` |
-| CT21 | Bounded connector-authored safe diagnostics with independent machine classifications and setup context | `foundation_failure_keeps_actionable_context` |
-| CT22 | Independent third connector and public-only generic source/sink binding, execution and opaque recovery | `authoring_public_registry_driver_runs_three_distinct_protocols`, `authoring_public_restore_driver_runs_three_opaque_representations`, `authoring_snapshot_*`, `authoring_review_*`, `authoring_driver_and_third_model_import_only_public_contracts` |
+| V1 | Typed Arrow batches with before/after row images, original clocks, change order, exact decimal precision and the SQL type vocabulary | `crates/types/tests/change_batch.rs` |
+| CI1 | Bounded reader/fetcher data handover (`FutureCompletingBlockingQueue`) | `crates/connector-base/tests/handover.rs` |
+| CI3 | Split fetcher and manager: native wakeup, retained batches, retirement and owned timeout/join | `crates/connector-base/tests/fetcher.rs` |
+| CI4 | Source reader base: per-split state, record emission, finish ordering, availability/End, snapshot, per-split watermarks, rate limiting | `crates/connector-base/tests/reader.rs` |
+| CI5 | Source-coordination contexts (in `koral-connector-api`) and executor notifier | `crates/connector-base/tests/context.rs`, `crates/runtime/tests/executor_notifier.rs` |
+| ET1 | Event-time watermark generators and per-output watermark multiplexing | `crates/connector-api/tests/eventtime.rs`, `crates/connector-base/tests/reader.rs` |
+| ET2 | Absolute and relative clock readings on one process timeline | `crates/connector-api/tests/clock.rs` |
+| ET3 | Source output: record before generated watermark, no-timestamp value, watermark/idleness delegation, periodic emit | `crates/runtime/tests/source_output.rs` |
+| ET4 | Watermark-to-data-output adapter: monotonic watermarks, idle/active status transitions, effective-watermark/idleness listener callbacks | `crates/runtime/tests/watermark_to_data_output.rs` |
+| ET5 | Processing-time service: one-shot, cancelled, fixed-rate and fixed-delay timers, deadline order, quiesce suppression | `crates/runtime/tests/processing_time.rs` |
+| ET6 | Source operator driver: restored splits, registration, add-splits events, snapshots, checkpoint notifications, stop/drain and cached availability | `crates/runtime/tests/source_operator.rs` |
+| ET7 | Progressive/no-op source event time: main and per-split watermarks, periodic emission, idleness and per-partition recovery | `crates/runtime/tests/source_operator_event_time.rs` |
+| ET8 | Cross-crate conformance: `SourceReaderBase` per-split watermarks behind `SourceOperator` | `crates/connector-conformance/tests/source_operator_watermarks.rs` |
+| SA1 | Versioned serialization layout: version+length header, empty datum, lists, underflow rejection | `crates/connector-api/tests/serialization.rs` |
+| CO1 | Split-assignment history: incremental records, checkpoint snapshot/restore, completion pruning and failed-subtask return | `crates/runtime/tests/tracker.rs` |
+| CO2 | Hand-rolled future and injected-executor closing: callbacks, cross-thread wake, panic isolation, timeout, exceptional completion | `crates/runtime/tests/coordination.rs` |
+| CO3 | Standard source events: serializer version, raw split bytes, hostname, marker | `crates/runtime/tests/source_events.rs` |
+| CO4 | Source coordinator and context: reader registration/failure, split assignment and no-more-splits events, checkpoint/restore, subtask reset and split redistribution, job failure on enumerator errors | `crates/runtime/src/source/coordinator_tests.rs` |
+| CO5 | Recreate-on-reset coordinator and provider: deferred calls, quiescing, async close/reset, timeout failure, consecutive resets, provider checkpoint/restore and executor-factory naming | `crates/runtime/src/coordination_recreate_tests.rs`, `crates/runtime/src/source/provider_tests.rs` |
+| CO6 | Future continuations: map, executor dispatch, compose, accept/handle, ordered all-of and first-error propagation | `crates/runtime/tests/concurrent_helpers.rs` |
+| CF1 | Configuration value utilities: duration parsing/formatting with Java `Duration.parse` forms, memory-size parsing/formatting and quote-aware option splitting/escaping | `crates/connector-api/tests/config_values.rs` |
+| CF2 | String-backed configuration model: typed options, defaults/fallback keys, prefix maps, legacy list/map conversions, delegating/readable configuration, sensitive-key redaction | `crates/connector-api/tests/configuration.rs` |
+| TF1 | Table factory interfaces: `ChangelogMode` (every kind set with both key-only-delete flags against the pinned Java), `ObjectIdentifier` escaping and anonymous identifiers, `RowKind` | `crates/table-factory/tests/changelog_mode.rs`, `crates/table-factory/tests/object_identifier.rs`, `crates/connector-api/tests/row_kind.rs` |
+| TF2 | Factory, source, sink and format interfaces whose fixtures record the arguments they receive, `SourceProvider`/`SinkV2Provider` wrapping and their use through the parent provider traits, option handles (fallback keys, prefix maps), exception causes, and the explicit `FactoryRegistry` with type names and duplicates carried on the context | `crates/table-factory/tests/factory_interfaces.rs` |
+| TF3 | `FactoryUtil`: discovery messages and ambiguity, option and unconsumed-key validation, format prefixes, secret-hiding option listing, watermark options, table source and sink creation with wrapping, `TableFactoryHelper` format discovery; 23 of the 40 pinned `FactoryUtilTest` cases (the rest skipped with reasons), and an embedded 810-case sample plus regression rows of a separate, not checked-in, 22,500-input comparison of the pure helpers with the pinned Java | `crates/table-factory/tests/factory_util.rs`, `crates/table-factory/tests/factory_util_corpus.rs` |
+| CF3 | Checkpointing and state-recovery options, `SavepointRestoreSettings` configuration conversions, `CheckpointConfig`, `TernaryBoolean`, the externalized snapshot location and the storage `configure`/`create_from_config` and loader paths | `crates/runtime/tests/checkpoint_options.rs`, `crates/runtime/tests/savepoint_restore_settings.rs`, `crates/runtime/tests/ternary_boolean.rs`, `crates/runtime/tests/checkpoint_config.rs`, `crates/runtime/tests/checkpoint_storage_loader.rs` |
+| CP1 | Checkpoint value types: retention-property table, all failure reason messages/pre-flight flags, exception formatting, configuration defaults/validation/clamping/sentinel | `crates/runtime/tests/checkpoint_values.rs` |
+| CP2 | Checkpoint id counter and failure accounting: atomic serial/concurrent ids, no negative ids, continuous-failure threshold, ignored reasons, success reset, one-count-per-checkpoint, full reason sweep | `crates/runtime/tests/checkpoint_id_counter.rs`, `crates/runtime/tests/checkpoint_failure_manager.rs` |
+| CP3 | In-memory checkpoint storage: HA/savepoint flags, exclusive/shared state streams, close-time bound (Flink text), empty-stream null, metadata byte retention, memory pointer, pointer resolution, task-owned streams and cross-thread handles | `crates/runtime/tests/checkpoint_storage.rs` |
+| CP4 | Completed checkpoint and subsumption: marked/discarded state, ordered release with first-error collection, concurrent single release, retry after failure, async error propagation, retention-property shutdown decisions, identity/job matching, restored properties and debug text, latest/non-savepoint protection, savepoint subsumption and action-failure behaviour | `crates/runtime/tests/checkpoint_completed.rs` |
+| CP5 | Completed-checkpoint store and cleaner: retention bound, subsumption/discard, subsumed-cleanup bounds and still-in-use set, shutdown discard/retain by policy and status, failed-storing cleanup, close waiting/rejection | `crates/runtime/tests/checkpoint_store.rs` |
+| CP6 | Operator list state and checkpoint hooks: named list registration/sharing, update/add/clear, versioned element bytes, deterministic snapshot/restore envelope, corrupt-state rejection, task-restore context, initialize/snapshot hooks and listener notifications | `crates/runtime/tests/operator_state_backend.rs` |
+| CP7 | Subtask checkpointing: ordered snapshot/report, aborted-id expiry and bounding, cancel-marker routing, chain and state-manager notification fallbacks, async discard/report-failure/materialization-failure paths | `crates/runtime/tests/subtask_checkpoint_coordinator.rs` |
+| CP8 | Committer state: version-2 collector round-trip, per-subtask requests, checkpoint ids, empty state, magic/version/truncation rejection, retry and failure states | `crates/runtime/tests/committable_serializer.rs` |
+| CP9 | Operator checkpoint wiring: source splits, sink-writer states and committer collector state round-trip through list state and the operator starts restore at the checkpoint id | `crates/runtime/tests/operator_checkpoint_pipeline.rs`, `crates/runtime/tests/source_operator.rs`, `crates/runtime/tests/sink_operators.rs` |
+| CP10 | Pending checkpoint lifecycle: acknowledgement/finalize/abort/dispose, operator-state capture, completion and duplicate handling | `crates/runtime/tests/checkpoint_pending.rs` |
+| CP11 | Request decider: priority, force/savepoint, pending/clean bounds, minimum pause and queue-full decisions | `crates/runtime/tests/checkpoint_request_decider.rs` |
+| CP12 | Checkpoint plan calculator: all-tasks-running plan, the FLIP-147 after-tasks-finish plan (trigger/wait/commit/finished sets and fully finished job vertices over `ALL_TO_ALL`/`POINTWISE` edges), and typed failures | `crates/runtime/tests/checkpoint_plan_calculator.rs` |
+| CP13 | Checkpoint coordinator: trigger, scheduler, abort, acknowledgement, completion, restoration and notification | `crates/runtime/tests/checkpoint_coordinator.rs` |
+| CP14 | Operator coordinator holder: snapshot/abort/reset hooks, gateways and event valves | `crates/runtime/tests/operator_coordinator_holder.rs` |
+| CP15 | Aligned barrier handler: trigger, alignment, cancellation, subsumption, end-of-partition and gate sequences | `crates/runtime/tests/aligned_barrier_handler.rs`, `crates/runtime/tests/checkpointed_input_gate.rs` |
+| CP16 | Fully/partially finished operator state: `OperatorState::new_fully_finished` rejects `put_state`/`set_coordinator_state`, and `DefaultCheckpointPlan::fulfill_finished_task_status` fills in fully finished, finished-on-restore and partially finished operator states | `crates/runtime/tests/checkpoint_plan_calculator.rs`, `crates/runtime/tests/checkpoint_pending.rs` |
+| CP17 | Pending-checkpoint/coordinator finished-task wiring: a deployed-as-finished or task-finished acknowledgement reports to the plan; finalize fulfils finished operator states before writing metadata and surfaces a fulfil failure (exceptional, undisposed, no metadata stream opened); a real finished-task plan triggers and completes end to end through the coordinator from only the running tasks (exactly the running tasks triggered); a finished-trigger-vertex plan failure (flag off) never touches a failing storage or the id counter | `crates/runtime/tests/checkpoint_pending.rs`, `crates/runtime/tests/checkpoint_coordinator.rs` |
+| CP18 | Restore of finished operators: a fully finished vertex is deployed as finished on restore on every subtask, skipping the parallelism checks; a vertex mixing a fully finished operator with a running or checkpoint-absent one panics with Flink's `checkState` message | `crates/runtime/tests/checkpoint_coordinator.rs` |
+| CP19 | Task-side finished-state plumbing: `checkpoint_state`'s `is_task_finished` argument and the operator chain's `is_task_deployed_as_finished()` both reach the reported snapshot; a deployed-as-finished `AsyncCheckpointRunnable` reports `FINISHED_ON_RESTORE` directly without collecting operator state | `crates/runtime/tests/subtask_checkpoint_coordinator.rs` |
+| CP20 | Barrier handler end-of-partition with `enable_checkpoints_after_tasks_finish` set: a finished channel counts as aligned for a pending checkpoint instead of aborting it (`testTriggerCheckpointsWithEndOfPartition`), is deduplicated against a channel that already aligned by barrier (`testDeduplicateChannelsWithBothBarrierAndEndOfPartition`), shrinks later checkpoints' target channel count when finished before any checkpoint starts (`testTriggerCheckpointsAfterReceivedEndOfPartition`), and is dropped from the handler's own blocked-channel bookkeeping so a later abort does not try to resume it | `crates/runtime/tests/aligned_barrier_handler.rs`, `crates/runtime/tests/checkpointed_input_gate.rs` |
+| ID1 | Abstract ids: bytes/parts/hex round-trips with a known layout vector, signed upper-then-lower ordering and vertex-id parsing | `crates/runtime/tests/abstract_id.rs` |
+| ID2 | Execution-state lifecycle parsing, display, ordering and terminality | `crates/runtime/tests/execution_state.rs` |
+| SA2 | `SourceReader` contract over the reader base: start, object-safe poll, snapshot, add/no-more-splits, events and checkpoint ids, plus a registered availability waiter completing without a lost signal | `crates/connector-base/tests/reader.rs` |
+| SK1 | Sink contract (`Sink`, `SinkWriter`, `Committer`, `CommitRequest`) with an in-memory transactional model: commit publishes exactly the written rows, replay does not duplicate, writer state round-trips, retry, exhausted retries, known and unknown failure | `crates/connector-conformance/tests/contracts.rs` |
+| SK2 | Sink writer and committer operators: flush and prepare at barriers, watermark, end of input, checkpoint-ordered commit with retries, all-subtasks-arrived rule, restore | `crates/runtime/tests/sink_operators.rs` |
+| DP1 | Dependency roles and the resolved dependency graph | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
-The checkpoint implementation here is bounded DTO/decision/storage-port logic,
-not a production coordinator, bootstrap, physical artifact store or durability
-qualification. FILEMODEL's marker is recoverable nontransactional completion;
-KAFKAMODEL's simulated transaction behavior does not qualify any Kafka client.
-Production file modes and Kafka native prepare/resume prerequisites remain unselected.
+Mappings to the pinned Flink files are in the
+[connector-base](../crates/connector-base/README.md) README and the
+[connector-api](../crates/connector-api/src/source.rs) source and
+[`io`](../crates/connector-api/src/io.rs) serializer, and
+[runtime](../crates/runtime/README.md) sources. Fetcher tests use mock readers and
+real native task execution. The supplied Tokio runtime and manager must stay alive
+until tasks are joined.
+
+Not implemented: connector definitions and configuration, record formats,
+row-credit flow control, post-commit topology, and any file or Kafka connector.
 
 ## Kafka client feasibility
 
@@ -75,7 +101,7 @@ Primary API evidence:
 
 This is source/API evidence, not an executed broker/process qualification. The
 pinned Rust pair is a research candidate, not an adopted dependency or solution.
-KAFKAMODEL qualifies no native client. Any client extension or native qualification
+Any client extension or native qualification
 work requires owner approval; the required recovery guarantee is not weakened.
 
 ## SQL runtime requirements
@@ -116,7 +142,7 @@ work requires owner approval; the required recovery guarantee is not weakened.
 ## Additional engine requirements
 
 File/Kafka I/O, TUMBLE/HOP/SESSION lifecycle, bounded backend resources,
-RocksDB capture/restore, checkpoint publication/fencing/retention, actual process
+RocksDB capture/restore, checkpoint coordination/storage, actual process
 and Kafka recovery, and state larger than RAM are also **not implemented or
 validated**. Executable architecture enforcement exists for the populated contract
 workspace only. Feature-level checks do not replace

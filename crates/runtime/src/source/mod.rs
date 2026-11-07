@@ -1,0 +1,26 @@
+//! Flink `flink-runtime` source output, events and coordinator ports.
+
+pub mod coordinator;
+pub mod event;
+pub mod operator;
+pub mod output;
+pub mod provider;
+pub mod timestamps;
+pub mod tracker;
+
+#[cfg(test)]
+mod coordinator_tests;
+
+pub use coordinator::{SourceCoordinator, SourceCoordinatorContext};
+pub use operator::{
+    AvailabilityFuture, DataInputStatus, OperatorEventGateway, SourceOperator, StopMode,
+};
+pub use output::{
+    DataOutput, SharedDataOutput, SharedTimestampAssigner, SharedWatermarkOutput,
+    SourceOutputWithWatermarks, WatermarkToDataOutput,
+};
+pub use provider::{CoordinatorServices, SourceCoordinatorProvider};
+pub use timestamps::{
+    NoOpTimestampsAndWatermarks, NoOpWatermarkUpdateListener, ProgressiveTimestampsAndWatermarks,
+    TimestampsAndWatermarks, WatermarkGeneratorFactory, WatermarkUpdateListener,
+};

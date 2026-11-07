@@ -1,9 +1,0 @@
-[package]
-name = "koral-checkpoint"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-[dependencies]
-koral-types.workspace = true
-[lints]
-workspace = true

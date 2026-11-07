@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tomllib
 
-ROLES = {'types', 'checkpoint', 'operator-api', 'connector-api', 'conformance'}
+ROLES = {'types', 'checkpoint', 'connector-api', 'connector-base', 'runtime', 'conformance', 'table-factory'}
 FORBIDDEN = ('rocksdb', 'rdkafka', 'kafka', 'librocksdb', 'gtk', 'webkit')
 
 
@@ -29,6 +29,17 @@ def audit(root, policy, metadata):
         if not manifest.is_relative_to(root):
             raise ValueError('workspace path escapes repository')
         doc = tomllib.loads(manifest.read_text())
+        features = doc.get('features', {})
+        pending_features = list(features.get('default', []))
+        seen_features = set()
+        while pending_features:
+            feature = pending_features.pop()
+            if feature == 'test-utils' or feature.endswith('/test-utils'):
+                raise ValueError('test support cannot be a default feature')
+            if feature in seen_features:
+                continue
+            seen_features.add(feature)
+            pending_features.extend(features.get(feature, []))
         tables = [doc]
         tables.extend(doc.get('target', {}).values())
         for table in tables:
@@ -36,16 +47,36 @@ def audit(root, policy, metadata):
                 for alias, dep in table.get(kind, {}).items():
                     dep = dep if isinstance(dep, dict) else {'version': dep}
                     if dep.get('workspace'):
-                        dep = tomllib.loads((root/'Cargo.toml').read_text())['workspace']['dependencies'][alias]
-                        dep = dep if isinstance(dep, dict) else {'version': dep}
+                        shared = tomllib.loads((root/'Cargo.toml').read_text())['workspace']['dependencies'][alias]
+                        shared = shared if isinstance(shared, dict) else {'version': shared}
+                        # Cargo unions feature lists and ORs `optional` between the
+                        # workspace entry and the member's activation.
+                        member_features = dep.get('features', [])
+                        member_optional = dep.get('optional', False)
+                        dep = {
+                            **shared,
+                            **{k: v for k, v in dep.items() if k not in ('workspace', 'features', 'optional')},
+                        }
+                        features = list(dict.fromkeys([*shared.get('features', []), *member_features]))
+                        if features:
+                            dep['features'] = features
+                        if shared.get('optional') or member_optional:
+                            dep['optional'] = True
                         base = root
                     else:
                         base = manifest.parent
                     actual = dep.get('package', alias)
+                    if kind != 'dev-dependencies' and 'test-utils' in dep.get('features', []):
+                        raise ValueError('test support feature outside dev-dependencies')
                     if actual in policy:
                         if 'path' not in dep:
                             raise ValueError('local contract must use its classified workspace path')
-                        if alias != actual or actual not in spec['allows']:
+                        if actual == name:
+                            # A crate may enable its own `test-utils` feature for its
+                            # unit and integration tests, never for production.
+                            if kind != 'dev-dependencies' or alias != actual or not dep.get('features'):
+                                raise ValueError('self dependency must be a test-only feature activation')
+                        elif alias != actual or actual not in spec['allows']:
                             raise ValueError('forbidden local alias/direct edge')
                         if spec['role'] == 'conformance' and kind != 'dev-dependencies':
                             raise ValueError('conformance implementation dependencies must be test-only')
@@ -54,7 +85,10 @@ def audit(root, policy, metadata):
                         if actual not in members or target != Path(members[actual]['manifest_path']).resolve():
                             raise ValueError('unclassified/donor path dependency')
                     elif actual not in policy:
-                        if alias != actual or actual not in spec.get('external', []):
+                        allowed = spec.get('external', [])
+                        if kind == 'dev-dependencies':
+                            allowed = [*allowed, *spec.get('dev_external', [])]
+                        if alias != actual or actual not in allowed:
                             raise ValueError('unreviewed direct external dependency')
                         if not dep.get('version', '').startswith('='):
                             raise ValueError('direct external dependency must be exactly pinned')
@@ -67,12 +101,19 @@ def audit(root, policy, metadata):
         for edge in nodes[package['id']]['deps']:
             target = packages[edge['pkg']]
             if target['name'] in members:
-                if target['name'] not in spec['allows'] or edge['name'] != target['name'].replace('-', '_'):
+                if target['name'] == name:
+                    if any(k['kind'] != 'dev' for k in edge['dep_kinds']):
+                        raise ValueError('self dependency must be test-only')
+                elif target['name'] not in spec['allows'] or edge['name'] != target['name'].replace('-', '_'):
                     raise ValueError('forbidden resolved local edge/alias')
                 if spec['role'] == 'conformance' and any(k['kind'] != 'dev' for k in edge['dep_kinds']):
                     raise ValueError('conformance has production dependency')
-            elif target['name'] not in spec.get('external', []):
-                raise ValueError('unreviewed resolved direct external dependency')
+            else:
+                allowed = spec.get('external', [])
+                if edge['dep_kinds'] and all(k['kind'] == 'dev' for k in edge['dep_kinds']):
+                    allowed = [*allowed, *spec.get('dev_external', [])]
+                if target['name'] not in allowed:
+                    raise ValueError('unreviewed resolved direct external dependency')
         # The shipped all-feature graph, including selected build/dev/target edges.
         pending = [package['id']]
         seen = set()
@@ -106,4 +147,4 @@ if __name__ == '__main__':
     except (ValueError, subprocess.CalledProcessError) as error:
         print(f'architecture: FAIL: {error}', file=sys.stderr)
         sys.exit(1)
-    print('architecture: five classified packages; declarations and resolved closures PASS')
+    print('architecture: classified packages; declarations and resolved closures PASS')

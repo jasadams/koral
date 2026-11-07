@@ -1,0 +1,20 @@
+[package]
+name = "koral-table-factory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+
+[features]
+test-utils = []
+
+[dependencies]
+koral-types.workspace = true
+koral-connector-api.workspace = true
+
+[dev-dependencies]
+koral-table-factory = { path = ".", features = ["test-utils"] }
+arrow-schema.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+Koral connector-base
+
+This product includes software adapted from Apache Flink
+(https://flink.apache.org/), revision c48b1f1746dfd8d38858fd35468f5ab90797513d.
+
+Apache Flink
+Copyright 2014-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+The handover, split-reader/fetcher and source-reader/rate-limit implementation,
+together with their upstream-derived tests and a test-only reader-output double
+derived from SourceOutputWithWatermarks, have been modified for
+Rust ownership, asynchronous handover, cancellation, an injected Tokio executor
+whose fetcher tasks remain manager-owned and shared single-threaded split state.
+The flink-core source, event-time, input-status and clock contracts are ported by
+the sibling connector-api crate and are attributed there.
+See README.md for exact source paths and the upstream-to-Rust mapping.

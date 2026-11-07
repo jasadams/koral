@@ -7,9 +7,10 @@ publish = false
 
 [dev-dependencies]
 koral-types.workspace = true
-koral-checkpoint.workspace = true
-koral-operator-api.workspace = true
 koral-connector-api.workspace = true
+koral-connector-base = { path = "../connector-base", features = ["test-utils"] }
+koral-runtime = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 arrow-array.workspace = true
 arrow-schema.workspace = true
 
