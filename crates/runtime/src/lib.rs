@@ -16,12 +16,14 @@ pub mod coordination;
 pub mod core;
 pub mod executor_notifier;
 pub mod jobgraph;
+pub mod options;
 pub mod processing_time;
 pub mod sink_writer;
 pub mod source;
 pub mod state;
 pub mod stream_task;
 pub mod streamrecord;
+pub mod util;
 pub mod watermarkstatus;
 
 /// Reusable test collaborators for this crate and cross-crate conformance tests.

@@ -57,7 +57,10 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpointing::async_checkpoint` | `streaming.runtime.tasks.AsyncCheckpointRunnable` and the task-side `OperatorSnapshotFutures` | Finalizes per-operator futures, reports the task snapshot, declines failures and discards on abort/close |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState,FullyFinishedOperatorState,FinishedOperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.{CheckpointPlan,FinishedTaskStateProvider}` | At most one managed-operator-state handle per subtask, a coordinator-state handle per operator, `fully_finished`/`finished`/`is_task_(deployed_as_)finished` flags standing in for Flink's finished-state subclasses, and the narrow execution-graph plan view (folding `FinishedTaskStateProvider` directly into `CheckpointPlan`) used by the pending checkpoint |
 | `jobgraph::{JobEdge,DistributionPattern}` | `jobgraph.{JobEdge,DistributionPattern}` | Edge source vertex and distribution pattern, restricted to what the after-tasks-finish plan calculation needs |
-| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration`, plus `core.execution.RecoveryClaimMode` and `jobgraph.SavepointRestoreSettings` | Checkpoint value types and the coordinator's in-scope configuration; real savepoint types, unaligned and batch fields are deferred. `RecoveryClaimMode` keeps only `CLAIM`/`NO_CLAIM` (the deprecated `LEGACY` is out of scope), and `SavepointRestoreSettings` requires an explicit path with eager defaults. `CheckpointCoordinatorConfiguration::enable_checkpoints_after_tasks_finish` carries the already-resolved flag; reading the `execution.checkpointing.checkpoints-after-tasks-finish` job configuration option into it is deferred |
+| `options`, `util` | `configuration.{CheckpointingOptions,StateRecoveryOptions,ExternalizedCheckpointRetention}` (options with a consumer here) and `util.TernaryBoolean` | Done; unconsumed options are not ported (see the deviations table) |
+| `checkpoint::checkpoint_config` | `streaming.api.environment.CheckpointConfig` | Interval, timeout, minimum pause, concurrency, tolerable failures, retention and checkpoint directory; `configure` returns errors |
+| `state::externalized_snapshot_location`, `state::checkpoint_storage_loader` | `runtime.state.storage.ExternalizedSnapshotLocation`, `runtime.state.{CheckpointStorageLoader,CheckpointStorageFactory,ConfigurableCheckpointStorage}` | `SnapshotPath` follows `Path(String)` and `java.net.URI` exactly; only the `file` scheme can be opened; factories are registered by name |
+| `checkpoint::value` | `runtime.checkpoint.{CheckpointType,CheckpointProperties,CheckpointRetentionPolicy,CheckpointFailureReason,CheckpointException}` and `jobgraph.tasks.CheckpointCoordinatorConfiguration`, plus `core.execution.RecoveryClaimMode` and `jobgraph.SavepointRestoreSettings` | Checkpoint value types and the coordinator's in-scope configuration; real savepoint types, unaligned and batch fields are deferred. `RecoveryClaimMode` keeps only `CLAIM`/`NO_CLAIM` (the deprecated `LEGACY` is out of scope), and `SavepointRestoreSettings` has `none()` and the configuration conversions. `CheckpointCoordinatorConfiguration::enable_checkpoints_after_tasks_finish` carries the already-resolved flag; the `execution.checkpointing.checkpoints-after-tasks-finish` option is defined in `options`, nothing in this crate reads it, and the composition root supplies its resolved value as the flag |
 
 These are library components: executors and timers are injected, and the
 runtime code creates no threads. The sink drivers and source output run on the
@@ -610,9 +613,11 @@ silent no-op either way, matching Flink's own `delete` returning
 callers ignore.
 `FileSystemCheckpointStorage` is the top-level, user-facing policy:
 `create_checkpoint_storage(job_id)` builds an `FsCheckpointStorageAccess`
-for that job, using Flink's own configured defaults for the file-state
-and write-buffer thresholds directly, since reading and resolving
-configuration is a separate, not-yet-ported layer's job.
+for that job. Its file-state and write-buffer thresholds stay unset until
+`configure`/`create_from_config` fills them from configuration, or the
+accessors return Flink's defaults (a 20 KiB threshold and a 4 KiB write buffer;
+a checkpoint stream buffers the larger of the write buffer and the threshold,
+20 KiB by default).
 `CREATE_CHECKPOINT_SUB_DIR` stays fixed at
 Flink's own default (`true`); savepoints, `CheckpointStorageLocationReference`
 and the file-merging/duplication toolset are all deferred with their own
@@ -842,8 +847,8 @@ not `koral-runtime` dependencies.
   task-finished snapshot to the plan, and `finalize_checkpoint` calls
   `fulfill_finished_task_status` before writing the metadata.
   `CheckpointCoordinatorConfiguration::enable_checkpoints_after_tasks_finish`
-  is the already-resolved flag the plan calculator takes; a composition root
-  still has to build that calculator with the flag and inject it, since the
+  is the already-resolved flag the plan calculator takes; the composition root
+  supplies it, and still has to build that calculator with the flag and inject it, since the
   coordinator and `CheckpointPlanCalculator` are already calculator-agnostic.
   `checkpoint::restore::assign_states` deploys a fully finished vertex as
   finished on restore (`TaskStateSnapshot::finished_on_restore`) and skips its

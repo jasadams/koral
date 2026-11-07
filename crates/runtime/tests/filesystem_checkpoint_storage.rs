@@ -801,12 +801,10 @@ fn a_failing_mkdirs_propagates_from_initialize_location_for_checkpoint() {
     );
 }
 
-/// `FileSystemCheckpointStorage::new`'s defaults match Flink's own
-/// *effective* configured defaults: the raw `FS_SMALL_FILE_THRESHOLD`
-/// (20 KiB) and `FS_WRITE_BUFFER_SIZE` (4 KiB) options, but Flink's own
-/// `configure()` raises the stored write-buffer size to
-/// `Math.max(bufferSize, fileStateThreshold)`, so the real default
-/// write-buffer size is 20 KiB too, not the raw 4 KiB option value.
+/// `FileSystemCheckpointStorage::new` leaves both sizes unset, so the accessors
+/// return Flink's own defaults: the raw `FS_SMALL_FILE_THRESHOLD` (20 KiB) and
+/// `FS_WRITE_BUFFER_SIZE` (4 KiB). The size a checkpoint stream buffers is
+/// `Math.max(writeBufferSize, fileStateThreshold)`, 20 KiB by default.
 #[test]
 fn file_system_checkpoint_storage_uses_flinks_own_defaults() {
     let dir = tempfile::tempdir().unwrap();
@@ -814,7 +812,15 @@ fn file_system_checkpoint_storage_uses_flinks_own_defaults() {
         FileSystemCheckpointStorage::new(Arc::new(StdFileSystem), dir.path().to_path_buf());
     assert_eq!(storage.checkpoint_path(), dir.path());
     assert_eq!(storage.min_file_size_threshold(), 20 * 1024);
-    assert_eq!(storage.write_buffer_size(), 20 * 1024);
+    assert_eq!(storage.write_buffer_size(), 4 * 1024);
+    assert_eq!(storage.stream_buffer_size(), 20 * 1024);
+    let large = FileSystemCheckpointStorage::with_thresholds(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        1024,
+        64 * 1024,
+    );
+    assert_eq!(large.stream_buffer_size(), 64 * 1024);
 }
 
 /// The default storage's thresholds must not panic when used to create

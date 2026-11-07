@@ -496,8 +496,8 @@ fn phase_two(dir: &Path, checkpoint_id: i64, pointer: String) {
     let settings =
         SavepointRestoreSettings::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
             pointer,
-            false,
-            RecoveryClaimMode::Claim,
+            Some(false),
+            Some(RecoveryClaimMode::Claim),
         );
     let restored_something = fresh_coordinator
         .restore_savepoint(&settings, &fresh_vertices)

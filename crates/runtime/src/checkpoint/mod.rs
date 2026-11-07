@@ -21,6 +21,7 @@
 //! absent with those deferred features; the in-scope fields keep Flink's names,
 //! defaults and validation.
 
+pub mod checkpoint_config;
 pub mod cleaner;
 pub mod completed;
 pub mod coordinator;

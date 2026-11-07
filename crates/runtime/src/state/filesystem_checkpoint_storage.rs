@@ -45,18 +45,19 @@
 //!   `FsCheckpointStateToolset`, `PathsCopyingFileSystem`) are deferred
 //!   with the rest of those features; Koral's `CheckpointStorageAccess`
 //!   trait has no member for either.
-//! - `FileSystemCheckpointStorage` has no `configure`/`createFromConfig`/
-//!   `ConfigurableCheckpointStorage`: reading and resolving configuration
-//!   is a separate, not-yet-ported layer's job. Its file-state-size threshold and write-buffer-size default to
-//!   Flink's own configured defaults (20 KiB, 4 KiB) directly, with no
-//!   `-1`-means-"unconfigured" sentinel to resolve against a
-//!   configuration that does not exist yet in this port.
+//! - `FileSystemCheckpointStorage::configure`/`create_from_config` take the
+//!   injected file system where Flink takes a class loader. Configured paths
+//!   must use the local `file` scheme. The `CREATE_CHECKPOINT_SUB_DIR` option
+//!   is not read (it stays fixed at `true`).
 //! - No `equals`/`hashCode`/`toString`/`serialVersionUID`: nothing
 //!   compares or serializes a storage value in this port.
 
 use crate::coordination::JobId;
 use crate::core::fs::LocalFileSystem;
 use crate::core::metadata_output_stream::FsCheckpointMetadataOutputStream;
+use crate::state::externalized_snapshot_location::{
+    ExternalizedSnapshotLocation, SnapshotPath, StorageConfigError,
+};
 use crate::state::filesystem::{
     FsCheckpointStateOutputStream, FsCheckpointStreamFactory, FsCompletedCheckpointStorageLocation,
     METADATA_FILE_NAME, resolve_checkpoint_pointer,
@@ -66,6 +67,7 @@ use crate::state::storage::{
     CheckpointStorageLocation, CheckpointStreamFactory, CheckpointedStateScope,
     CompletedCheckpointStorageLocation,
 };
+use koral_connector_api::config::{ReadableConfig, ReadableConfigOptions};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -114,8 +116,7 @@ pub const CHECKPOINT_TASK_OWNED_STATE_DIR: &str = "taskowned";
 
 /// Flink's own configured defaults for `FileSystemCheckpointStorage`
 /// (`CheckpointingOptions.FS_SMALL_FILE_THRESHOLD`/`FS_WRITE_BUFFER_SIZE`),
-/// hardcoded here rather than resolved from a configuration layer that
-/// does not exist yet in this port (see the module doc comment).
+/// used when a threshold is neither given nor configured.
 pub const DEFAULT_FILE_STATE_THRESHOLD: usize = 20 * 1024;
 pub const DEFAULT_WRITE_BUFFER_SIZE: usize = 4 * 1024;
 
@@ -397,36 +398,36 @@ impl CheckpointStorageAccess for FsCheckpointStorageAccess {
 
 /// Flink `FileSystemCheckpointStorage`: the top-level, user-facing
 /// checkpoint storage policy that creates an [`FsCheckpointStorageAccess`]
-/// per job.
+/// per job. The two thresholds stay unset (Flink's `-1`) until given or
+/// configured; the getters resolve unset values to Flink's defaults.
+#[derive(Clone)]
 pub struct FileSystemCheckpointStorage {
     file_system: Arc<dyn LocalFileSystem>,
     checkpoint_path: PathBuf,
-    file_state_threshold: usize,
-    write_buffer_size: usize,
+    savepoint_path: Option<SnapshotPath>,
+    file_state_threshold: Option<usize>,
+    write_buffer_size: Option<usize>,
 }
 
 impl FileSystemCheckpointStorage {
-    /// Flink's `FileSystemCheckpointStorage(Path checkpointDirectory)`,
-    /// using Flink's own configured defaults for the two thresholds (see
-    /// the module doc comment).
+    /// Flink's `FileSystemCheckpointStorage(Path checkpointDirectory)`: both
+    /// thresholds unset, so [`Self::configure`] can fill them from configuration.
     pub fn new(file_system: Arc<dyn LocalFileSystem>, checkpoint_path: PathBuf) -> Self {
-        Self::with_thresholds(
+        Self {
             file_system,
             checkpoint_path,
-            DEFAULT_FILE_STATE_THRESHOLD,
-            DEFAULT_WRITE_BUFFER_SIZE,
-        )
+            savepoint_path: None,
+            file_state_threshold: None,
+            write_buffer_size: None,
+        }
     }
 
     /// Flink's `FileSystemCheckpointStorage(Path, int, int)`, folding in
-    /// what its own `configure` does to the write-buffer size even
-    /// without a configuration layer: `Math.max(bufferSize,
-    /// fileStateThreshold)`, so a buffer smaller than the threshold
-    /// (which would otherwise make `FsCheckpointStateOutputStream`'s own
-    /// `bufferSize >= localStateThreshold` precondition panic) is raised
-    /// to the threshold instead, exactly as Flink's real, effective
-    /// write-buffer size always ends up at least as large as the
-    /// threshold.
+    /// what its own `configure` does to the write-buffer size:
+    /// `Math.max(bufferSize, fileStateThreshold)`, so a buffer smaller than the
+    /// threshold (which would otherwise make `FsCheckpointStateOutputStream`'s
+    /// own `bufferSize >= localStateThreshold` precondition panic) is raised
+    /// to the threshold.
     pub fn with_thresholds(
         file_system: Arc<dyn LocalFileSystem>,
         checkpoint_path: PathBuf,
@@ -441,8 +442,9 @@ impl FileSystemCheckpointStorage {
         Self {
             file_system,
             checkpoint_path,
-            file_state_threshold,
-            write_buffer_size: write_buffer_size.max(file_state_threshold),
+            savepoint_path: None,
+            file_state_threshold: Some(file_state_threshold),
+            write_buffer_size: Some(write_buffer_size.max(file_state_threshold)),
         }
     }
 
@@ -451,14 +453,131 @@ impl FileSystemCheckpointStorage {
         &self.checkpoint_path
     }
 
+    /// Flink's `getSavepointPath`. Savepoints themselves are not created (see
+    /// docs/flink-port.md); the path is validated and kept.
+    pub fn savepoint_path(&self) -> Option<&SnapshotPath> {
+        self.savepoint_path.as_ref()
+    }
+
     /// Flink's `getMinFileSizeThreshold`.
     pub fn min_file_size_threshold(&self) -> usize {
         self.file_state_threshold
+            .unwrap_or(DEFAULT_FILE_STATE_THRESHOLD)
     }
 
-    /// Flink's `getWriteBufferSize`.
+    /// Flink's `getWriteBufferSize`: the stored size, or 4 KiB when none was given or
+    /// configured. A configured or constructed size is already raised to the
+    /// threshold; the size a checkpoint stream buffers is `max(this, threshold)`.
     pub fn write_buffer_size(&self) -> usize {
-        self.write_buffer_size
+        self.write_buffer_size.unwrap_or(DEFAULT_WRITE_BUFFER_SIZE)
+    }
+
+    /// The size a checkpoint stream buffers: Flink's `Math.max(writeBufferSize,
+    /// fileStateThreshold)` in the stream factory.
+    pub fn stream_buffer_size(&self) -> usize {
+        self.write_buffer_size().max(self.min_file_size_threshold())
+    }
+
+    /// Flink's `configure(ReadableConfig, ClassLoader)`: a copy whose unset
+    /// thresholds and base paths come from `config`. A configured threshold
+    /// outside `0..=1 MiB` is ignored in favour of the default. The class loader
+    /// has no equivalent; the file system is the one given at construction.
+    pub fn configure(
+        &self,
+        config: &(impl ReadableConfig + ?Sized),
+    ) -> Result<Self, StorageConfigError> {
+        use crate::options::checkpointing_options::{
+            FS_SMALL_FILE_THRESHOLD, FS_WRITE_BUFFER_SIZE,
+        };
+        let illegal = |error: koral_connector_api::config::ConfigError| {
+            StorageConfigError::IllegalArgument(error.to_string())
+        };
+        let file_state_threshold = match self.file_state_threshold {
+            Some(threshold) => threshold,
+            None => {
+                let configured = config.get(&FS_SMALL_FILE_THRESHOLD).map_err(illegal)?;
+                configured
+                    .map(|size| size.get_bytes())
+                    .filter(|bytes| {
+                        (0..=crate::state::filesystem::MAX_FILE_STATE_THRESHOLD as i64)
+                            .contains(bytes)
+                    })
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .unwrap_or(DEFAULT_FILE_STATE_THRESHOLD)
+            }
+        };
+        let buffer_size = match self.write_buffer_size {
+            Some(size) => i64::try_from(size).unwrap_or(i64::MAX),
+            None => i64::from(
+                config
+                    .get(&FS_WRITE_BUFFER_SIZE)
+                    .map_err(illegal)?
+                    .unwrap_or(DEFAULT_WRITE_BUFFER_SIZE as i32),
+            ),
+        };
+        let write_buffer_size = usize::try_from(buffer_size)
+            .unwrap_or(0)
+            .max(file_state_threshold);
+        let location = ExternalizedSnapshotLocation::build(
+            Some(SnapshotPath::from_local(&self.checkpoint_path)?),
+            self.savepoint_path.clone(),
+            config,
+        )?;
+        let checkpoint_path = location
+            .base_checkpoint_path()
+            .map(SnapshotPath::to_local_path)
+            .transpose()?
+            .unwrap_or_else(|| self.checkpoint_path.clone());
+        Ok(Self {
+            file_system: Arc::clone(&self.file_system),
+            checkpoint_path,
+            savepoint_path: location.base_savepoint_path().cloned(),
+            file_state_threshold: Some(file_state_threshold),
+            write_buffer_size: Some(write_buffer_size),
+        })
+    }
+
+    /// Flink's `createFromConfig`: the checkpoint directory is required; invalid
+    /// values are reported as an `IllegalConfiguration` error.
+    pub fn create_from_config(
+        config: &(impl ReadableConfig + ?Sized),
+        file_system: Arc<dyn LocalFileSystem>,
+    ) -> Result<Self, StorageConfigError> {
+        use crate::options::checkpointing_options::CHECKPOINTS_DIRECTORY;
+        let checkpoint_dir = config
+            .get(&CHECKPOINTS_DIRECTORY)
+            .map_err(|error| StorageConfigError::IllegalArgument(error.to_string()))?
+            .ok_or_else(|| {
+                StorageConfigError::illegal_configuration(format!(
+                    "Cannot create the file system state backend: The configuration does not specify the checkpoint directory '{}'",
+                    CHECKPOINTS_DIRECTORY.key()
+                ))
+            })?;
+        let wrap = |error: StorageConfigError| match error {
+            StorageConfigError::IllegalArgument(_) => {
+                StorageConfigError::illegal_configuration_caused_by(
+                    "Invalid configuration for the state backend",
+                    &error,
+                )
+            }
+            other => other,
+        };
+        let path = SnapshotPath::parse(&checkpoint_dir).map_err(wrap)?;
+        let validated = ExternalizedSnapshotLocation::build(
+            Some(path),
+            None,
+            &koral_connector_api::config::Configuration::new(),
+        )
+        .map_err(wrap)?;
+        let local = validated
+            .base_checkpoint_path()
+            .map(SnapshotPath::to_local_path)
+            .transpose()
+            .map_err(wrap)?
+            .ok_or_else(|| StorageConfigError::illegal_configuration("missing checkpoint path"))?;
+        Self::new(file_system, local)
+            .configure(config)
+            .map_err(wrap)
     }
 }
 
@@ -481,8 +600,8 @@ impl CheckpointStorage for FileSystemCheckpointStorage {
             Arc::clone(&self.file_system),
             self.checkpoint_path.clone(),
             job_id,
-            self.file_state_threshold,
-            self.write_buffer_size,
+            self.min_file_size_threshold(),
+            self.stream_buffer_size(),
         )))
     }
 }

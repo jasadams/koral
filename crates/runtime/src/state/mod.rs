@@ -21,6 +21,8 @@
 //! manager and the operator checkpoint hooks.
 
 pub mod checkpoint_hooks;
+pub mod checkpoint_storage_loader;
+pub mod externalized_snapshot_location;
 pub mod filesystem;
 pub mod filesystem_checkpoint_storage;
 pub mod operator_backend_serialization_proxy;

@@ -270,30 +270,34 @@ pub enum RecoveryClaimMode {
     NoClaim,
 }
 
-/// Flink `SavepointRestoreSettings`, reduced to what restoring from an
-/// explicit checkpoint path needs. `none()` and the configuration-layer
-/// conversions (`toConfiguration`/`fromConfiguration`) have no port:
-/// Koral's configuration layer is deferred, and `CheckpointCoordinator::restore_savepoint`
-/// always takes an explicit, required path, so there is no "don't restore"
-/// sentinel to represent. Flink resolves a `null` `allowNonRestoredState`/
-/// `recoveryClaimMode` lazily, from configuration, at `allowNonRestoredState()`/
-/// `getRecoveryClaimMode()` call time; with no configuration layer to read,
-/// this port resolves the same default values (`false`, `NO_CLAIM`)
-/// eagerly, at construction.
+/// Flink `SavepointRestoreSettings`. `allowNonRestoredState` and
+/// `recoveryClaimMode` stay unset until given, so that
+/// [`SavepointRestoreSettings::to_configuration`] writes only what was set
+/// explicitly; the getters resolve the unset values to Flink's defaults
+/// (`false`, `NO_CLAIM`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavepointRestoreSettings {
-    restore_path: String,
-    allow_non_restored_state: bool,
-    recovery_claim_mode: RecoveryClaimMode,
+    restore_path: Option<String>,
+    allow_non_restored_state: Option<bool>,
+    recovery_claim_mode: Option<RecoveryClaimMode>,
 }
 
 impl SavepointRestoreSettings {
+    /// Flink's `SavepointRestoreSettings.none()`: no restore.
+    pub const fn none() -> Self {
+        Self {
+            restore_path: None,
+            allow_non_restored_state: None,
+            recovery_claim_mode: None,
+        }
+    }
+
     /// Flink's `SavepointRestoreSettings.forPath(String)`.
     pub fn for_path(restore_path: impl Into<String>) -> Self {
         Self::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
             restore_path,
-            false,
-            RecoveryClaimMode::default(),
+            None,
+            None,
         )
     }
 
@@ -304,37 +308,90 @@ impl SavepointRestoreSettings {
     ) -> Self {
         Self::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
             restore_path,
-            allow_non_restored_state,
-            RecoveryClaimMode::default(),
+            Some(allow_non_restored_state),
+            None,
         )
     }
 
-    /// Flink's `SavepointRestoreSettings.forPath(String, Boolean, RecoveryClaimMode)`.
+    /// Flink's `SavepointRestoreSettings.forPath(String, Boolean, RecoveryClaimMode)`;
+    /// `None` means the user did not set the value.
     pub fn for_path_with_allow_non_restored_state_and_recovery_claim_mode(
         restore_path: impl Into<String>,
-        allow_non_restored_state: bool,
-        recovery_claim_mode: RecoveryClaimMode,
+        allow_non_restored_state: Option<bool>,
+        recovery_claim_mode: Option<RecoveryClaimMode>,
     ) -> Self {
         Self {
-            restore_path: restore_path.into(),
+            restore_path: Some(restore_path.into()),
             allow_non_restored_state,
             recovery_claim_mode,
         }
     }
 
-    /// Flink's `getRestorePath`.
-    pub fn restore_path(&self) -> &str {
-        &self.restore_path
+    /// Flink's `restoreSavepoint`.
+    pub const fn restore_savepoint(&self) -> bool {
+        self.restore_path.is_some()
+    }
+
+    /// Flink's `getRestorePath`: `None` when nothing is restored.
+    pub fn restore_path(&self) -> Option<&str> {
+        self.restore_path.as_deref()
     }
 
     /// Flink's `allowNonRestoredState`.
-    pub const fn allow_non_restored_state(&self) -> bool {
-        self.allow_non_restored_state
+    pub fn allow_non_restored_state(&self) -> bool {
+        self.allow_non_restored_state.unwrap_or(false)
     }
 
     /// Flink's `getRecoveryClaimMode`.
-    pub const fn recovery_claim_mode(&self) -> RecoveryClaimMode {
-        self.recovery_claim_mode
+    pub fn recovery_claim_mode(&self) -> RecoveryClaimMode {
+        self.recovery_claim_mode.unwrap_or_default()
+    }
+
+    /// Flink's `toConfiguration`: writes only explicitly set values and the path.
+    pub fn to_configuration(
+        &self,
+        configuration: &mut koral_connector_api::config::Configuration,
+    ) -> Result<(), koral_connector_api::config::ConfigError> {
+        use crate::options::state_recovery_options as options;
+        if let Some(allow) = self.allow_non_restored_state {
+            configuration.set(&options::SAVEPOINT_IGNORE_UNCLAIMED_STATE, allow)?;
+        }
+        if let Some(mode) = self.recovery_claim_mode {
+            configuration.set(&options::RESTORE_MODE, mode)?;
+        }
+        if let Some(path) = &self.restore_path {
+            configuration.set(&options::SAVEPOINT_PATH, path.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Flink's `fromConfiguration`. A configured value that cannot be parsed is an
+    /// error (Flink propagates the `IllegalArgumentException`).
+    pub fn from_configuration(
+        configuration: &(impl koral_connector_api::config::ReadableConfig + ?Sized),
+    ) -> Result<Self, koral_connector_api::config::ConfigError> {
+        use crate::options::state_recovery_options as options;
+        use koral_connector_api::config::ReadableConfigOptions;
+        let Some(path) = configuration.get(&options::SAVEPOINT_PATH)? else {
+            return Ok(Self::none());
+        };
+        let allow = configuration.get_optional(&options::SAVEPOINT_IGNORE_UNCLAIMED_STATE)?;
+        let mode = configuration.get_optional(&options::RESTORE_MODE)?;
+        Ok(Self::for_path_with_allow_non_restored_state_and_recovery_claim_mode(path, allow, mode))
+    }
+}
+
+impl std::fmt::Display for SavepointRestoreSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.restore_path {
+            Some(path) => write!(
+                formatter,
+                "SavepointRestoreSettings.forPath(restorePath='{path}', allowNonRestoredState={}, recoveryClaimMode={})",
+                self.allow_non_restored_state(),
+                self.recovery_claim_mode()
+            ),
+            None => formatter.write_str("SavepointRestoreSettings.none()"),
+        }
     }
 }
 
@@ -513,9 +570,10 @@ const MAX_MIN_PAUSE: i64 = 365 * 24 * 60 * 60 * 1_000;
 /// Only the in-scope fields are present. Backlog intervals, unaligned
 /// checkpoints, output recovery and directory creation are deferred with
 /// those features. `enable_checkpoints_after_tasks_finish` is the
-/// already-resolved flag the plan calculator takes; reading it from the
-/// `execution.checkpointing.checkpoints-after-tasks-finish` job configuration
-/// option is a different, deferred concern.
+/// already-resolved flag the plan calculator takes. The
+/// `execution.checkpointing.checkpoints-after-tasks-finish` option is defined in
+/// `options`, but nothing in this crate reads it; the composition root supplies its
+/// resolved value as this flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointCoordinatorConfiguration {
     checkpoint_interval: i64,

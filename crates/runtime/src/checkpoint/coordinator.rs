@@ -428,10 +428,12 @@ impl CheckpointCoordinator {
         restore_settings: &SavepointRestoreSettings,
         tasks: &[Arc<dyn CheckpointJobVertex>],
     ) -> io::Result<bool> {
-        let checkpoint_location = self
-            .inner
-            .storage_access
-            .resolve_checkpoint(restore_settings.restore_path())?;
+        // Flink's `checkNotNull(savepointPointer, ...)`: a caller restores only when
+        // `restore_savepoint()` is true, so a missing path is a programming error.
+        let restore_path = restore_settings
+            .restore_path()
+            .expect("The savepoint path cannot be null.");
+        let checkpoint_location = self.inner.storage_access.resolve_checkpoint(restore_path)?;
         let checkpoint_properties = match restore_settings.recovery_claim_mode() {
             RecoveryClaimMode::Claim => self.inner.checkpoint_properties,
             RecoveryClaimMode::NoClaim => CheckpointProperties::for_unclaimed_snapshot(),

@@ -5173,8 +5173,8 @@ fn restore_savepoint_with_claim_mode_assigns_state_and_advances_the_counter() {
     let settings =
         SavepointRestoreSettings::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
             pointer,
-            false,
-            RecoveryClaimMode::Claim,
+            Some(false),
+            Some(RecoveryClaimMode::Claim),
         );
     assert!(coordinator.restore_savepoint(&settings, &[vertex]).unwrap());
 
@@ -5204,6 +5204,21 @@ fn restore_savepoint_with_claim_mode_assigns_state_and_advances_the_counter() {
 /// `CheckpointProperties::for_unclaimed_snapshot` (a `SAVEPOINT`-typed,
 /// unclaimed snapshot with every discard flag `false`), never from
 /// whatever properties happened to be serialized into `_metadata`.
+/// Restoring with settings that name no path is a programming error with Flink's
+/// exact precondition text.
+#[test]
+#[should_panic(expected = "The savepoint path cannot be null.")]
+fn restore_savepoint_without_a_path_panics_with_flink_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, _pointer) = write_real_checkpoint(dir.path(), JOB_ID, 41, Vec::new());
+    let coordinator = restore_coordinator_with_storage_and_counter(
+        Arc::new(StandaloneCompletedCheckpointStore::new(10)) as Arc<dyn CompletedCheckpointStore>,
+        storage,
+        Arc::new(StandaloneCheckpointIdCounter::new()) as Arc<dyn CheckpointIdCounter>,
+    );
+    let _ = coordinator.restore_savepoint(&SavepointRestoreSettings::none(), &[]);
+}
+
 #[test]
 fn restore_savepoint_with_no_claim_mode_marks_the_checkpoint_unclaimed() {
     let dir = tempfile::tempdir().unwrap();

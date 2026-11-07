@@ -54,10 +54,14 @@ use crate::concurrent::CompletableFuture;
 use crate::coordination::JobId;
 use crate::core::fs::LocalFileSystem;
 use crate::core::metadata_output_stream::FsCheckpointMetadataOutputStream;
+use crate::state::externalized_snapshot_location::{
+    ExternalizedSnapshotLocation, SnapshotPath, StorageConfigError,
+};
 use crate::state::filesystem::{METADATA_FILE_NAME, resolve_checkpoint_pointer};
 use crate::state::filesystem_checkpoint_storage::{
     checkpoint_directory_for_job, create_checkpoint_directory,
 };
+use koral_connector_api::config::ReadableConfig;
 use std::any::Any;
 use std::fmt;
 use std::io;
@@ -558,6 +562,7 @@ pub trait CheckpointStorageAccess: Send + Sync {
 pub struct JobManagerCheckpointStorage {
     max_state_size: usize,
     durable_checkpoint: Option<(Arc<dyn LocalFileSystem>, PathBuf)>,
+    savepoint_path: Option<SnapshotPath>,
 }
 
 impl fmt::Debug for JobManagerCheckpointStorage {
@@ -576,6 +581,7 @@ impl JobManagerCheckpointStorage {
         Self {
             max_state_size: DEFAULT_MAX_STATE_SIZE,
             durable_checkpoint: None,
+            savepoint_path: None,
         }
     }
 
@@ -584,6 +590,7 @@ impl JobManagerCheckpointStorage {
         Self {
             max_state_size,
             durable_checkpoint: None,
+            savepoint_path: None,
         }
     }
 
@@ -609,6 +616,7 @@ impl JobManagerCheckpointStorage {
         Self {
             max_state_size,
             durable_checkpoint: Some((file_system, checkpoint_path)),
+            savepoint_path: None,
         }
     }
 
@@ -621,6 +629,66 @@ impl JobManagerCheckpointStorage {
         self.durable_checkpoint
             .as_ref()
             .map(|(_, path)| path.as_path())
+    }
+
+    /// Flink's `getSavepointPath`. Savepoints themselves are not created (see
+    /// docs/flink-port.md); the path is validated and kept.
+    pub fn savepoint_path(&self) -> Option<&SnapshotPath> {
+        self.savepoint_path.as_ref()
+    }
+
+    /// Flink's `configure(ReadableConfig, ClassLoader)`: a copy whose unset base
+    /// paths come from `config`. The class loader becomes the injected local file
+    /// system, which is used when this storage had no durable path before.
+    pub fn configure(
+        &self,
+        config: &(impl ReadableConfig + ?Sized),
+        file_system: Arc<dyn LocalFileSystem>,
+    ) -> Result<Self, StorageConfigError> {
+        let original_checkpoint = self
+            .durable_checkpoint
+            .as_ref()
+            .map(|(_, path)| SnapshotPath::from_local(path))
+            .transpose()?;
+        let location = ExternalizedSnapshotLocation::build(
+            original_checkpoint,
+            self.savepoint_path.clone(),
+            config,
+        )?;
+        let durable_checkpoint = match location.base_checkpoint_path() {
+            Some(path) => {
+                let file_system = match &self.durable_checkpoint {
+                    Some((original, _)) => Arc::clone(original),
+                    None => file_system,
+                };
+                Some((file_system, path.to_local_path()?))
+            }
+            None => None,
+        };
+        Ok(Self {
+            max_state_size: self.max_state_size,
+            durable_checkpoint,
+            savepoint_path: location.base_savepoint_path().cloned(),
+        })
+    }
+
+    /// Flink's `createFromConfig`; an invalid value is reported as an
+    /// `IllegalConfiguration` error.
+    pub fn create_from_config(
+        config: &(impl ReadableConfig + ?Sized),
+        file_system: Arc<dyn LocalFileSystem>,
+    ) -> Result<Self, StorageConfigError> {
+        Self::new()
+            .configure(config, file_system)
+            .map_err(|error| match error {
+                StorageConfigError::IllegalArgument(_) => {
+                    StorageConfigError::illegal_configuration_caused_by(
+                        "Invalid configuration for the state backend",
+                        &error,
+                    )
+                }
+                other => other,
+            })
     }
 }
 

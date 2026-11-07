@@ -44,12 +44,12 @@ fn unclaimed_snapshot_properties_match_the_pinned_fields() {
 #[test]
 fn savepoint_restore_settings_keep_their_arguments_and_default_to_no_claim() {
     let bare = SavepointRestoreSettings::for_path("file:/checkpoints/chk-1");
-    assert_eq!(bare.restore_path(), "file:/checkpoints/chk-1");
+    assert_eq!(bare.restore_path(), Some("file:/checkpoints/chk-1"));
     assert!(!bare.allow_non_restored_state());
     assert_eq!(bare.recovery_claim_mode(), RecoveryClaimMode::NoClaim);
 
     let allow = SavepointRestoreSettings::for_path_with_allow_non_restored_state("file:/x", true);
-    assert_eq!(allow.restore_path(), "file:/x");
+    assert_eq!(allow.restore_path(), Some("file:/x"));
     assert!(allow.allow_non_restored_state());
     assert_eq!(
         allow.recovery_claim_mode(),
@@ -60,10 +60,10 @@ fn savepoint_restore_settings_keep_their_arguments_and_default_to_no_claim() {
     let explicit =
         SavepointRestoreSettings::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
             "file:/y",
-            false,
-            RecoveryClaimMode::Claim,
+            Some(false),
+            Some(RecoveryClaimMode::Claim),
         );
-    assert_eq!(explicit.restore_path(), "file:/y");
+    assert_eq!(explicit.restore_path(), Some("file:/y"));
     assert!(!explicit.allow_non_restored_state());
     assert_eq!(explicit.recovery_claim_mode(), RecoveryClaimMode::Claim);
 }
