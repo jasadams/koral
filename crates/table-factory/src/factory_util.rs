@@ -81,6 +81,10 @@ impl ConfigEnum for WatermarkEmitStrategy {
     fn name(&self) -> &'static str {
         self.alias()
     }
+
+    fn type_name() -> &'static str {
+        "class org.apache.flink.table.watermark.WatermarkEmitStrategy"
+    }
 }
 
 impl std::fmt::Display for WatermarkEmitStrategy {
@@ -654,14 +658,16 @@ fn enrich_no_matching_connector_error(
     let (is_source, is_sink) = match found {
         Ok(roles) => roles,
         Err(cause) => {
+            // Flink reads the additional sensitive keys while building this message,
+            // so a malformed value replaces the error.
+            let sensitive = match context.configuration().additional_sensitive_keys() {
+                Ok(sensitive) => sensitive,
+                Err(error) => return ValidationException::new(error.to_string()),
+            };
             return ValidationException::with_cause(
                 format!(
                     "Cannot discover a connector using option: {}",
-                    stringify_option(
-                        CONNECTOR.key(),
-                        connector,
-                        &context.configuration().additional_sensitive_keys()
-                    )
+                    stringify_option(CONNECTOR.key(), connector, &sensitive)
                 ),
                 cause,
             );
@@ -691,7 +697,10 @@ fn unable_to_create(
     configuration: &dyn ReadableConfig,
     cause: ValidationException,
 ) -> ValidationException {
-    let sensitive = configuration.additional_sensitive_keys();
+    let sensitive = match configuration.additional_sensitive_keys() {
+        Ok(sensitive) => sensitive,
+        Err(error) => return ValidationException::new(error.to_string()),
+    };
     let options = java_sorted(
         catalog_table
             .options()

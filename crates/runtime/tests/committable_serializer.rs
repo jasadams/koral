@@ -277,7 +277,7 @@ fn frame(
     subtask_version: i32,
     request_version: i32,
     subtask_id: i32,
-    retries: u32,
+    retries: i32,
     state: i32,
     expected: i32,
     failed: i32,
@@ -286,7 +286,7 @@ fn frame(
     push_i32(&mut request, request_version);
     push_i32(&mut request, 1);
     request.push(b'x');
-    push_i32(&mut request, retries as i32);
+    push_i32(&mut request, retries);
     push_i32(&mut request, state);
 
     let mut subtask = Vec::new();
@@ -349,10 +349,6 @@ fn corrupt_inner_versions_and_fields_are_rejected() {
         (frame(1, 2, 0, -1, 0, 0, 1, 0), "negative subtask id"),
         (frame(1, 2, 0, 0, 0, 0, -1, 0), "negative committable count"),
         (frame(1, 2, 0, 0, 0, 0, 1, -1), "negative failed count"),
-        (
-            frame(1, 2, 0, 0, 0, 0, 0, 0),
-            "more requests than announced",
-        ),
     ];
     for (bytes, expected_message) in cases {
         let error = frame_error(&bytes);
@@ -371,13 +367,25 @@ fn corrupt_inner_versions_and_fields_are_rejected() {
     );
 }
 
+/// Flink's deserializers read what they need and leave any further bytes unread.
 #[test]
-fn trailing_collector_bytes_are_rejected() {
+fn trailing_collector_bytes_are_ignored() {
     let serializer = CommittableCollectorSerializer::new();
-    let mut bytes = serializer.serialize(&two_checkpoints()).unwrap();
+    let expected = two_checkpoints();
+    let mut bytes = serializer.serialize(&expected).unwrap();
     bytes.push(0);
-    let error = frame_error(&bytes);
-    assert!(error.contains("trailing collector bytes"), "{error}");
+    assert_eq!(serializer.deserialize(2, &bytes).unwrap(), expected);
+}
+
+/// A subtask that carries more requests than its summary announced is restored as it
+/// was written; it is the commit that refuses an incomplete batch.
+#[test]
+fn more_requests_than_announced_are_restored_as_written() {
+    let restored = CommittableCollectorSerializer::new()
+        .deserialize(2, &frame(1, 2, 0, 0, 0, 0, 0, 0))
+        .unwrap();
+    assert_eq!(restored.expected_for_subtask(1, 0), Some(0));
+    assert_eq!(restored.pending_requests_for_subtask(1, 0).len(), 1);
 }
 
 fn frame_with_extra(level: u8) -> Vec<u8> {
@@ -425,14 +433,14 @@ fn frame_with_extra(level: u8) -> Vec<u8> {
 }
 
 #[test]
-fn trailing_bytes_are_rejected_at_each_nested_level() {
-    for (level, message) in [
-        (1, "trailing checkpoint bytes"),
-        (2, "trailing subtask bytes"),
-        (3, "trailing request bytes"),
-    ] {
-        let error = frame_error(&frame_with_extra(level));
-        assert!(error.contains(message), "level {level}: {error}");
+fn trailing_bytes_are_ignored_at_each_nested_level() {
+    let serializer = CommittableCollectorSerializer::new();
+    let plain = serializer.deserialize(2, &frame_with_extra(0)).unwrap();
+    for level in [1, 2, 3] {
+        let restored = serializer
+            .deserialize(2, &frame_with_extra(level))
+            .unwrap_or_else(|error| panic!("level {level}: {error}"));
+        assert_eq!(restored, plain, "level {level}");
     }
 }
 
@@ -538,10 +546,13 @@ fn negative_list_count_and_datum_length_are_rejected() {
 }
 
 #[test]
-fn negative_retries_and_the_restore_bound_boundary_are_handled() {
-    let negative = frame(1, 2, 0, 0, u32::MAX, 0, 1, 0);
-    let error = frame_error(&negative);
-    assert!(error.contains("negative request retries"), "{error}");
+fn negative_and_large_retry_counts_are_restored_as_written() {
+    // Flink reads the retry count as a Java `int`, so a negative one is kept.
+    let negative = frame(1, 2, 0, 0, -1, 0, 1, 0);
+    let restored = CommittableCollectorSerializer::new()
+        .deserialize(2, &negative)
+        .unwrap();
+    assert_eq!(restored.pending_requests_for_subtask(1, 0)[0].retries(), -1);
 
     let boundary = frame(1, 2, 0, 0, 10_000, 0, 1, 0);
     let restored = CommittableCollectorSerializer::new()
@@ -552,9 +563,16 @@ fn negative_retries_and_the_restore_bound_boundary_are_handled() {
         10_000
     );
 
-    let rejected = frame(1, 2, 0, 0, 10_001, 0, 1, 0);
-    let error = frame_error(&rejected);
-    assert!(error.contains("exceeds 10000"), "{error}");
+    // Flink restores any `int` retry count, and so does this port, without replaying it.
+    for retries in [10_001, i32::MAX, i32::MIN] {
+        let restored = CommittableCollectorSerializer::new()
+            .deserialize(2, &frame(1, 2, 0, 0, retries, 0, 1, 0))
+            .unwrap();
+        assert_eq!(
+            restored.pending_requests_for_subtask(1, 0)[0].retries(),
+            retries
+        );
+    }
 }
 
 struct AlwaysRetry;
@@ -569,7 +587,7 @@ impl Committer for AlwaysRetry {
 }
 
 #[test]
-fn the_writer_rejects_retry_counts_above_the_restore_bound() {
+fn large_retry_counts_are_written_and_restored() {
     let mut collector = CommittableCollector::default();
     collector.add_message(summary(0, 1, 1)).unwrap();
     collector.add_message(committable(0, 1, b"x")).unwrap();
@@ -579,13 +597,24 @@ fn the_writer_rejects_retry_counts_above_the_restore_bound() {
             .is_err()
     );
 
-    let error = CommittableCollectorSerializer::new()
-        .serialize(&collector)
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("exceeds 10000"),
-        "unexpected error: {error}"
+    let serializer = CommittableCollectorSerializer::new();
+    let restored = serializer
+        .deserialize(2, &serializer.serialize(&collector).unwrap())
+        .unwrap();
+    assert_eq!(
+        restored.pending_requests_for_subtask(1, 0)[0].retries(),
+        10_002
     );
+}
+
+/// Flink's retry counter is a Java `int` that wraps: a request restored at `i32::MAX`
+/// retries to `i32::MIN` without a panic.
+#[test]
+fn retry_later_wraps_the_retry_count_like_a_java_int() {
+    let mut request = CommitRequest::restored(b"x".to_vec(), i32::MAX, CommitState::Received);
+    request.retry_later();
+    assert_eq!(request.retries(), i32::MIN);
+    assert_eq!(request.state(), CommitState::Retry);
 }
 
 fn collector_with(checkpoints: &[(u64, usize, &[u8])]) -> CommittableCollector {
@@ -616,16 +645,17 @@ fn merge_sums_overlapping_subtasks_and_concatenates_requests() {
 }
 
 #[test]
-fn merge_unions_disjoint_subtasks_and_keeps_the_full_count() {
+fn merge_unions_disjoint_subtasks_and_keeps_the_receivers_count() {
     let mut first = collector_with(&[(1, 0, b"a")]);
     let second = collector_with(&[(1, 1, b"b")]);
     first.merge(second);
 
     assert_eq!(first.pending_requests_for_subtask(1, 0).len(), 1);
     assert_eq!(first.pending_requests_for_subtask(1, 1).len(), 1);
-    assert!(
-        first.number_of_subtasks(1).unwrap() >= 2,
-        "the merged collector announces the union of disjoint subtasks"
+    assert_eq!(
+        first.number_of_subtasks(1),
+        Some(1),
+        "the merged checkpoint keeps the receiver's subtask count, as Flink's merge does"
     );
     let serializer = CommittableCollectorSerializer::new();
     let restored = serializer
@@ -644,6 +674,8 @@ fn merge_keeps_distinct_checkpoints() {
     first.merge(second);
 
     assert_eq!(first.checkpoints_up_to(u64::MAX), vec![1, 2]);
+    // A checkpoint the receiver did not have is taken whole, with its own count.
+    assert_eq!(first.number_of_subtasks(2), Some(1));
     assert_eq!(
         first.pending_requests_for_subtask(1, 0)[0].committable(),
         b"a"
@@ -652,6 +684,21 @@ fn merge_keeps_distinct_checkpoints() {
         first.pending_requests_for_subtask(2, 0)[0].committable(),
         b"b"
     );
+}
+
+/// A receiver with a smaller subtask count keeps it when the incoming collector holds a
+/// larger one, as Flink's merge copies the receiver.
+#[test]
+fn merge_keeps_the_receivers_count_when_the_incoming_one_is_larger() {
+    let serializer = CommittableCollectorSerializer::new();
+    let mut bytes = frame(1, 2, 0, 0, 0, 0, 1, 0);
+    bytes[24..28].copy_from_slice(&5i32.to_be_bytes());
+    let incoming = serializer.deserialize(2, &bytes).unwrap();
+    assert_eq!(incoming.number_of_subtasks(1), Some(5));
+
+    let mut receiver = collector_with(&[(1, 0, b"a")]);
+    receiver.merge(incoming);
+    assert_eq!(receiver.number_of_subtasks(1), Some(1));
 }
 
 #[test]

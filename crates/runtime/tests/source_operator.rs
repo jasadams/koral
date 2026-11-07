@@ -84,6 +84,7 @@ struct ReaderLogs {
     source_event_ids: Rc<RefCell<Vec<usize>>>,
     no_more_splits: Rc<Cell<bool>>,
     close_calls: Rc<Cell<bool>>,
+    fail_abort: Rc<Cell<bool>>,
 }
 
 struct TestReader {
@@ -145,8 +146,12 @@ impl SourceReader<i64, TestSplit> for TestReader {
         Ok(())
     }
 
-    fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) {
+    fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) -> std::io::Result<()> {
         self.logs.aborted.borrow_mut().push(checkpoint_id);
+        if self.logs.fail_abort.get() {
+            return Err(std::io::Error::other("abort notification failed"));
+        }
+        Ok(())
     }
 
     fn close(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
@@ -188,6 +193,7 @@ fn reader() -> TestReader {
             source_event_ids: Rc::new(RefCell::new(Vec::new())),
             no_more_splits: Rc::new(Cell::new(false)),
             close_calls: Rc::new(Cell::new(false)),
+            fail_abort: Rc::new(Cell::new(false)),
         },
         poll_status: None,
     }
@@ -324,6 +330,21 @@ fn snapshot_and_notify_checkpoints_reach_the_reader() {
     assert_eq!(*harness.logs.completed.borrow(), [100]);
     assert_eq!(*harness.logs.aborted.borrow(), [101]);
     assert_eq!(harness.operator.reader_state(), [TestSplit::new("1")]);
+}
+
+/// The reader's `notifyCheckpointAborted` throws in Flink, which fails the task; a
+/// failing notification panics here, as a failing completion notification does.
+#[test]
+fn a_reader_that_rejects_an_abort_notification_fails_the_operator() {
+    let mut harness = harness(reader(), false);
+    harness.operator.initialize_state(Vec::new());
+    harness.operator.open().expect("open succeeds");
+    harness.logs.fail_abort.set(true);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        harness.operator.notify_checkpoint_aborted(5);
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(*harness.logs.aborted.borrow(), [5]);
 }
 
 #[test]

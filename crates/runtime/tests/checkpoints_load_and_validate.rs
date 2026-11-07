@@ -124,9 +124,14 @@ impl CheckpointTask for TestTask {
 struct TestVertex {
     operator_ids: Vec<OperatorId>,
     tasks: Vec<Arc<dyn CheckpointTask>>,
+    rescalable: bool,
 }
 
 impl CheckpointJobVertex for TestVertex {
+    fn can_rescale_max_parallelism(&self, _desired: i32) -> bool {
+        self.rescalable
+    }
+
     fn job_vertex_id(&self) -> koral_runtime::jobgraph::JobVertexId {
         panic!("not expected to be called by load_and_validate_checkpoint")
     }
@@ -155,7 +160,42 @@ fn vertex_with_max_parallelism(
     Arc::new(TestVertex {
         operator_ids: vec![operator_id],
         tasks: vec![Arc::new(TestTask { max_parallelism })],
+        rescalable: false,
     }) as Arc<dyn CheckpointJobVertex>
+}
+
+/// A vertex whose max parallelism was not set explicitly, so it can adopt another.
+fn rescalable_vertex(
+    operator_id: OperatorId,
+    max_parallelism: i32,
+) -> Arc<dyn CheckpointJobVertex> {
+    Arc::new(TestVertex {
+        operator_ids: vec![operator_id],
+        tasks: vec![Arc::new(TestTask { max_parallelism })],
+        rescalable: true,
+    }) as Arc<dyn CheckpointJobVertex>
+}
+
+/// Flink's `loadAndValidateCheckpoint` accepts an operator state whose max
+/// parallelism differs when the vertex can rescale its own.
+#[test]
+fn a_changed_max_parallelism_is_accepted_when_the_vertex_can_rescale() {
+    let operator_id = OperatorId::new(1);
+    let location = location_for(
+        3,
+        operator_state_with_subtask(operator_id, 2, 64),
+        "dummy/pointer",
+    );
+    let tasks = vec![rescalable_vertex(operator_id, 128)];
+    let loaded = load_and_validate_checkpoint(
+        JobId::new(7),
+        &tasks,
+        location,
+        false,
+        savepoint_properties(),
+    )
+    .expect("the load succeeds");
+    assert_eq!(loaded.operator_states().len(), 1);
 }
 
 /// A vertex with two task attempts whose max parallelism differ: pins
@@ -177,6 +217,7 @@ fn vertex_with_two_tasks(
                 max_parallelism: second_max_parallelism,
             }),
         ],
+        rescalable: false,
     }) as Arc<dyn CheckpointJobVertex>
 }
 
@@ -186,6 +227,7 @@ fn vertex_with_no_tasks(operator_id: OperatorId) -> Arc<dyn CheckpointJobVertex>
     Arc::new(TestVertex {
         operator_ids: vec![operator_id],
         tasks: Vec::new(),
+        rescalable: false,
     }) as Arc<dyn CheckpointJobVertex>
 }
 
@@ -299,7 +341,7 @@ fn all_state_is_restored_when_operators_match() {
 
 #[test]
 #[should_panic(
-    expected = "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator 00000000000000000000000000000001 with max parallelism 128 to new program with max parallelism 129."
+    expected = "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator 00000000000000010000000000000000 with max parallelism 128 to new program with max parallelism 129."
 )]
 fn a_max_parallelism_mismatch_panics() {
     let operator_id = OperatorId::new(1);
@@ -330,7 +372,7 @@ fn a_max_parallelism_mismatch_panics() {
 /// but disagrees on max parallelism.
 #[test]
 #[should_panic(
-    expected = "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator 00000000000000000000000000000001 with max parallelism 10 to new program with max parallelism 11. This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint."
+    expected = "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator 00000000000000010000000000000000 with max parallelism 10 to new program with max parallelism 11. This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint."
 )]
 fn a_max_parallelism_mismatch_panics_even_when_non_restored_state_is_allowed() {
     let operator_id = OperatorId::new(1);
@@ -352,7 +394,7 @@ fn a_max_parallelism_mismatch_panics_even_when_non_restored_state_is_allowed() {
 
 #[test]
 #[should_panic(
-    expected = "Failed to rollback to checkpoint/savepoint dummy/pointer. Cannot map checkpoint/savepoint state for operator 00000000000000000000000000000001 to the new program, because the operator is not available in the new program. If you want to allow to skip this, you can set the --allowNonRestoredState option on the CLI."
+    expected = "Failed to rollback to checkpoint/savepoint dummy/pointer. Cannot map checkpoint/savepoint state for operator 00000000000000010000000000000000 to the new program, because the operator is not available in the new program. If you want to allow to skip this, you can set the --allowNonRestoredState option on the CLI."
 )]
 fn non_restored_state_panics_when_disallowed() {
     let operator_id = OperatorId::new(1);
@@ -383,7 +425,7 @@ fn non_restored_state_is_skipped_when_allowed() {
 
 #[test]
 #[should_panic(
-    expected = "Failed to rollback to checkpoint/savepoint dummy/pointer. Cannot map checkpoint/savepoint state for operator 00000000000000000000000000000001 to the new program, because the operator is not available in the new program. If you want to allow to skip this, you can set the --allowNonRestoredState option on the CLI."
+    expected = "Failed to rollback to checkpoint/savepoint dummy/pointer. Cannot map checkpoint/savepoint state for operator 00000000000000010000000000000000 to the new program, because the operator is not available in the new program. If you want to allow to skip this, you can set the --allowNonRestoredState option on the CLI."
 )]
 fn unmatched_coordinator_only_state_panics() {
     let operator_id = OperatorId::new(1);
@@ -487,6 +529,8 @@ fn a_relative_handle_resolves_through_the_pointer_derived_exclusive_dir() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("part");
     std::fs::write(&path, b"relative contents").unwrap();
+    // The pointer is resolved like Flink's, which requires the `_metadata` file.
+    std::fs::write(dir.path().join("_metadata"), b"").unwrap();
 
     let operator_id = OperatorId::new(1);
     let mut state = OperatorState::new(operator_id, 1, 1);
@@ -631,7 +675,7 @@ fn the_first_task_attempts_max_parallelism_is_the_one_compared() {
 
 #[test]
 #[should_panic(
-    expected = "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator 00000000000000000000000000000001 with max parallelism 2147483647 to new program with max parallelism -2147483648. This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint."
+    expected = "Failed to rollback to checkpoint/savepoint Checkpoint Metadata. Max parallelism mismatch between checkpoint/savepoint state and new program. Cannot map operator 00000000000000010000000000000000 with max parallelism 2147483647 to new program with max parallelism -2147483648. This indicates that the program has been changed in a non-compatible way after the checkpoint/savepoint."
 )]
 fn max_parallelism_extremes_panic_cleanly_with_flinks_message() {
     let operator_id = OperatorId::new(1);
@@ -747,6 +791,7 @@ fn a_byte_flip_and_truncation_sweep_never_panics_with_an_unexpected_message() {
     let dir = tempfile::tempdir().unwrap();
     let relative_path = dir.path().join("rel");
     std::fs::write(&relative_path, b"x").unwrap();
+    std::fs::write(dir.path().join("_metadata"), b"").unwrap();
 
     let byte_operator = OperatorId::new(1);
     let relative_operator = OperatorId::new(2);

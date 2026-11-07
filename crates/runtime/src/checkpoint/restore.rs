@@ -120,12 +120,11 @@ pub(crate) fn assign_states(
             continue;
         }
         let parallelism = task_attempts.len();
-        let max_parallelism = task_attempts[0].max_parallelism();
         for operator_id in vertex.operator_ids() {
             let Some(operator_state) = operator_states.get(&operator_id) else {
                 continue;
             };
-            check_parallelism_preconditions(operator_state, vertex, parallelism, max_parallelism);
+            check_parallelism_preconditions(operator_state, vertex, parallelism);
         }
     }
 
@@ -204,7 +203,6 @@ fn check_parallelism_preconditions(
     operator_state: &OperatorState,
     vertex: &Arc<dyn CheckpointJobVertex>,
     parallelism: usize,
-    max_parallelism: i32,
 ) {
     let parallelism_i64 = i64::try_from(parallelism).unwrap_or(i64::MAX);
     if i64::from(operator_state.max_parallelism()) < parallelism_i64 {
@@ -215,13 +213,20 @@ fn check_parallelism_preconditions(
             parallelism
         );
     }
+    // The vertex's current maximum is read again for every operator, since an earlier
+    // operator may have changed it.
+    let max_parallelism = vertex.task_vertices()[0].max_parallelism();
     if operator_state.max_parallelism() != max_parallelism {
-        panic!(
-            "The maximum parallelism ({}) with which the latest checkpoint of the execution job vertex {} has been taken and the current maximum parallelism ({}) changed. This is currently not supported.",
-            operator_state.max_parallelism(),
-            vertex.job_vertex_id(),
-            max_parallelism
-        );
+        if vertex.can_rescale_max_parallelism(operator_state.max_parallelism()) {
+            vertex.set_max_parallelism(operator_state.max_parallelism());
+        } else {
+            panic!(
+                "The maximum parallelism ({}) with which the latest checkpoint of the execution job vertex {} has been taken and the current maximum parallelism ({}) changed. This is currently not supported.",
+                operator_state.max_parallelism(),
+                vertex.job_vertex_id(),
+                max_parallelism
+            );
+        }
     }
     if operator_state.parallelism() != parallelism {
         panic!(

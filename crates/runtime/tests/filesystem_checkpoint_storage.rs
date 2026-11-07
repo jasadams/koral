@@ -23,10 +23,7 @@
 // - testFailingPointerPathResolution -> failing_pointer_path_resolution (the
 //   null-value case is excluded: Rust's `&str` cannot be null).
 // - testCreateCheckpointSubDirs(true) -> initialize_base_locations_creates_the_job_directory;
-//   the `false` case is skipped: `CREATE_CHECKPOINT_SUB_DIR` stays fixed at
-//   Flink's own default (`true`) until a configuration layer exists (a
-//   Koral decision), so `FsCheckpointStorageAccess::new` has no
-//   `createCheckpointSubDirs` parameter to turn it off.
+//   the `false` case is `without_checkpoint_sub_dirs_the_layout_sits_under_the_base_directory`.
 // - testPersistMultipleMetadataOnlyCheckpoints -> two_storages_for_different_jobs_do_not_interfere.
 // - writeToAlreadyExistingCheckpointFails -> writing_to_an_already_finalized_checkpoint_fails.
 // - testSavepointPathConfiguredAndTarget, testSavepointPathConfiguredNoTarget,
@@ -778,8 +775,60 @@ fn a_failing_task_owned_mkdirs_propagates_from_initialize_base_locations() {
     );
 }
 
+/// Flink's `testCreateCheckpointSubDirs`: without the sub-directory the job's
+/// checkpoints, `shared/` and `taskowned/` sit directly under the base directory.
 #[test]
-fn a_failing_mkdirs_propagates_from_initialize_location_for_checkpoint() {
+fn without_checkpoint_sub_dirs_the_layout_sits_under_the_base_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = JobId::new(7);
+    let with = FsCheckpointStorageAccess::new_with_checkpoint_sub_dirs(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        true,
+        job,
+        FILE_SIZE_THRESHOLD,
+        WRITE_BUFFER_SIZE,
+    );
+    assert_eq!(
+        with.checkpoints_directory(),
+        dir.path().join(job.to_string())
+    );
+    let without = FsCheckpointStorageAccess::new_with_checkpoint_sub_dirs(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        false,
+        job,
+        FILE_SIZE_THRESHOLD,
+        WRITE_BUFFER_SIZE,
+    );
+    assert_eq!(without.checkpoints_directory(), dir.path());
+    assert_eq!(without.shared_state_directory(), dir.path().join("shared"));
+    assert_eq!(
+        without.task_owned_state_directory(),
+        dir.path().join("taskowned")
+    );
+    let location = without.initialize_location_for_checkpoint(5).unwrap();
+    assert_eq!(location.checkpoint_directory(), dir.path().join("chk-5"));
+    // `new` keeps Flink's default: the sub-directory is created.
+    let default = FsCheckpointStorageAccess::new(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        job,
+        FILE_SIZE_THRESHOLD,
+        WRITE_BUFFER_SIZE,
+    );
+    assert_eq!(
+        default.checkpoints_directory(),
+        with.checkpoints_directory()
+    );
+}
+
+/// Flink's `initializeLocationForCheckpoint` ignores the result of
+/// `fileSystem.mkdirs(checkpointDir)` (unlike the checked call in
+/// `initializeBaseLocationsForCheckpoint`), so a directory that cannot be created
+/// does not fail this step; a stream opened into it fails later instead.
+#[test]
+fn a_failing_mkdirs_is_ignored_by_initialize_location_for_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let storage = FsCheckpointStorageAccess::new(
         Arc::new(FailingMkdirsFs {
@@ -791,14 +840,31 @@ fn a_failing_mkdirs_propagates_from_initialize_location_for_checkpoint() {
         WRITE_BUFFER_SIZE,
     );
 
-    let error = match storage.initialize_location_for_checkpoint(1) {
-        Ok(_) => panic!("expected the failing mkdirs to surface as an error"),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains("Test mkdirs IOException."),
-        "unexpected error: {error}"
+    storage
+        .initialize_location_for_checkpoint(1)
+        .expect("the mkdirs failure is ignored");
+}
+
+/// The ignored failure surfaces when a stream is opened into the directory: here the
+/// checkpoint directory's path is occupied by a file.
+#[test]
+fn a_checkpoint_directory_that_could_not_be_created_fails_the_metadata_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = FsCheckpointStorageAccess::new(
+        Arc::new(StdFileSystem),
+        dir.path().to_path_buf(),
+        JobId::new(0),
+        FILE_SIZE_THRESHOLD,
+        WRITE_BUFFER_SIZE,
     );
+    let checkpoints = storage.initialize_location_for_checkpoint(1).unwrap();
+    let checkpoint_dir = checkpoints.checkpoint_directory().to_path_buf();
+    std::fs::remove_dir_all(&checkpoint_dir).unwrap();
+    std::fs::write(&checkpoint_dir, b"in the way").unwrap();
+    let again = storage
+        .initialize_location_for_checkpoint(1)
+        .expect("a file in the way does not fail the location");
+    assert!(again.create_metadata_output_stream().is_err());
 }
 
 /// `FileSystemCheckpointStorage::new` leaves both sizes unset, so the accessors

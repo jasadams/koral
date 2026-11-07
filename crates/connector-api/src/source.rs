@@ -525,11 +525,11 @@ pub trait SplitEnumerator<S: SourceSplit, C>: Send {
         Ok(())
     }
 
-    /// Flink `notifyCheckpointAborted`; the default does nothing.
-    ///
-    /// Upstream declares `throws Exception`; this port has no failure channel on
-    /// the abort notification, as on the sink side.
-    fn notify_checkpoint_aborted(&mut self, _checkpoint_id: u64) {}
+    /// Flink `notifyCheckpointAborted`; the default does nothing. A returned error
+    /// is the exception upstream's `throws Exception` allows.
+    fn notify_checkpoint_aborted(&mut self, _checkpoint_id: u64) -> Result<(), SourceError> {
+        Ok(())
+    }
 
     /// Flink `handleSourceEvent`; the default does nothing.
     fn handle_source_event(&mut self, _subtask_id: usize, _source_event: Box<dyn SourceEvent>) {}
@@ -579,11 +579,11 @@ pub trait SourceReader<T, S: SourceSplit> {
         Ok(())
     }
 
-    /// Flink `notifyCheckpointAborted`; the default does nothing.
-    ///
-    /// Upstream declares `throws Exception`; this port has no failure channel on
-    /// the abort notification, as on the sink side.
-    fn notify_checkpoint_aborted(&mut self, _checkpoint_id: u64) {}
+    /// Flink `notifyCheckpointAborted`; the default does nothing. A returned error
+    /// is the exception upstream's `throws Exception` allows.
+    fn notify_checkpoint_aborted(&mut self, _checkpoint_id: u64) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Flink `pauseOrResumeSplits`; the default is unsupported, as upstream.
     fn pause_or_resume_splits(&self, splits_to_pause: &[String], splits_to_resume: &[String]) {

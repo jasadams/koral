@@ -130,7 +130,7 @@ fn retry_then_success_publishes_once() {
 #[test]
 fn retries_exhausted_is_an_error_and_publishes_nothing() {
     let external = new_external();
-    let sink = sink_on(&external, Fault::RetryTimes(u32::MAX));
+    let sink = sink_on(&external, Fault::RetryTimes(i32::MAX));
     let committables = checkpoint(writer_of(&sink, 0, vec![]).as_mut(), &[5], 1);
     assert!(commit_all(committer_of(&sink), committables).is_err());
     let published = external.lock().unwrap();

@@ -44,12 +44,22 @@ pub use value::{ConfigEnum, ConfigValue, ToConfigString, ValueKind};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
     message: String,
+    cause: Option<Box<ConfigError>>,
 }
 
 impl ConfigError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            cause: None,
+        }
+    }
+
+    /// An error with the error that caused it, as Java's exception cause chain.
+    pub fn with_cause(message: impl Into<String>, cause: ConfigError) -> Self {
+        Self {
+            message: message.into(),
+            cause: Some(Box::new(cause)),
         }
     }
 
@@ -64,7 +74,13 @@ impl fmt::Display for ConfigError {
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|cause| cause as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// Java `String.trim`: removes every leading and trailing code point at or
 /// below U+0020. Unlike Rust's `str::trim`, this keeps non-breaking spaces and

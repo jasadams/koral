@@ -386,7 +386,7 @@ fn assert_not_running_rejected(input: bool, state: ExecutionState) {
     let text = error.to_string();
     if state == ExecutionState::Finished {
         assert!(text.contains(
-            "Checkpoint triggering task task (1/2) of job 00000000000000000000000000000001 is not being executed at the moment. Aborting checkpoint."
+            "Checkpoint triggering task task (1/2) of job 00000000000000010000000000000000 is not being executed at the moment. Aborting checkpoint."
         ));
     } else {
         assert!(text.contains(&format!(
@@ -446,7 +446,7 @@ fn assert_not_running_rejected_with_the_after_finish_flag_on(input: bool, state:
     let text = error.to_string();
     if state == ExecutionState::Finished {
         assert!(text.contains(
-            "Checkpoint triggering task task (1/2) of job 00000000000000000000000000000001 is not being executed at the moment. Aborting checkpoint."
+            "Checkpoint triggering task task (1/2) of job 00000000000000010000000000000000 is not being executed at the moment. Aborting checkpoint."
         ));
     } else {
         assert!(text.contains(&format!(
@@ -1283,4 +1283,23 @@ fn an_all_running_plan_reports_no_finished_tasks_or_fully_finished_vertices() {
     assert!(plan.fully_finished_job_vertex().is_empty());
     assert_eq!(plan.tasks_to_wait_for().len(), 9);
     assert_eq!(plan.tasks_to_commit().len(), 9);
+}
+
+/// Flink keeps `FinishedTaskStateProvider` apart from `CheckpointPlan`: a provider can
+/// be implemented alone, and its defaults change no operator state.
+#[test]
+fn a_finished_task_state_provider_stands_alone_with_no_op_defaults() {
+    struct OnlyProvider;
+    impl koral_runtime::checkpoint::FinishedTaskStateProvider for OnlyProvider {}
+
+    let provider = OnlyProvider;
+    let mut states = std::collections::HashMap::new();
+    assert!(
+        koral_runtime::checkpoint::FinishedTaskStateProvider::fulfill_finished_task_status(
+            &provider,
+            &mut states
+        )
+        .is_ok()
+    );
+    assert!(states.is_empty());
 }

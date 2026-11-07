@@ -99,6 +99,37 @@ fn partitions_iterate_in_registration_order() {
     assert!(!partitions.is_empty());
 }
 
+/// Flink `Map.equals`: two partition maps are equal when they hold the same keys with
+/// equal values, whatever order the entries were registered in.
+#[test]
+fn partitions_compare_by_key_regardless_of_registration_order() {
+    let info = |offset: i64| {
+        OperatorStateMetaInfo::new(vec![offset], OperatorStateDistributionMode::SplitDistribute)
+    };
+    let mut forward = OperatorStatePartitions::new();
+    forward.insert("a", info(1));
+    forward.insert("b", info(2));
+    let mut backward = OperatorStatePartitions::new();
+    backward.insert("b", info(2));
+    backward.insert("a", info(1));
+    assert_eq!(forward, backward);
+
+    let mut other_value = OperatorStatePartitions::new();
+    other_value.insert("b", info(2));
+    other_value.insert("a", info(9));
+    assert_ne!(forward, other_value);
+
+    let mut other_key = OperatorStatePartitions::new();
+    other_key.insert("b", info(2));
+    other_key.insert("c", info(1));
+    assert_ne!(forward, other_key);
+
+    let mut shorter = OperatorStatePartitions::new();
+    shorter.insert("a", info(1));
+    assert_ne!(forward, shorter);
+    assert_ne!(shorter, forward);
+}
+
 /// Flink `Map.put`: inserting an already-registered name replaces its value
 /// without moving its position.
 #[test]
@@ -152,9 +183,41 @@ fn a_handles_id_is_stable_across_calls() {
     );
 }
 
+/// Flink's `OperatorStreamStateHandle.toString` embeds the partition map and the
+/// delegate's own `toString`.
+#[test]
+fn an_operator_stream_state_handle_prints_as_flinks_to_string() {
+    let mut partitions = OperatorStatePartitions::new();
+    partitions.insert(
+        "a",
+        OperatorStateMetaInfo::new(vec![1, 5], OperatorStateDistributionMode::SplitDistribute),
+    );
+    partitions.insert(
+        "b",
+        OperatorStateMetaInfo::new(vec![], OperatorStateDistributionMode::Union),
+    );
+    let handle = OperatorStreamStateHandle::new(
+        partitions,
+        Arc::new(ByteStreamStateHandle::new("name", b"abc".to_vec())),
+    );
+    assert_eq!(
+        format!("{handle:?}"),
+        "OperatorStateHandle{stateNameToPartitionOffsets=\
+         {a=StateMetaInfo{offsets=[1, 5], distributionMode=SPLIT_DISTRIBUTE}, \
+         b=StateMetaInfo{offsets=[], distributionMode=UNION}}, \
+         delegateStateHandle=ByteStreamStateHandle{handleName='name', dataBytes=3}}"
+    );
+    assert_eq!(
+        format!("{:?}", OperatorStatePartitions::new()),
+        "{}",
+        "an empty map prints as Java's does"
+    );
+}
+
 /// A delegate that records whether it was discarded. `ByteStreamStateHandle`'s
 /// own `discard_state` is itself a no-op, so a delegate that is not would
 /// otherwise look identical to one `OperatorStreamStateHandle` never calls.
+#[derive(Debug)]
 struct TrackingDelegate {
     discarded: Arc<AtomicBool>,
     discard_calls: Arc<AtomicUsize>,

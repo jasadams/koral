@@ -61,7 +61,7 @@ use crate::state::filesystem::{METADATA_FILE_NAME, resolve_checkpoint_pointer};
 use crate::state::filesystem_checkpoint_storage::{
     checkpoint_directory_for_job, create_checkpoint_directory,
 };
-use koral_connector_api::config::ReadableConfig;
+use koral_connector_api::config::{ReadableConfig, ReadableConfigOptions};
 use std::any::Any;
 use std::fmt;
 use std::io;
@@ -115,7 +115,7 @@ pub trait StateObject: Send + Sync {
 }
 
 /// Flink `StreamStateHandle`.
-pub trait StreamStateHandle: StateObject {
+pub trait StreamStateHandle: StateObject + fmt::Debug {
     /// Returns a stream that can be used to read back the data that was
     /// previously written to the stream.
     fn open_input_stream(&self) -> io::Result<Box<dyn StateInputStream>>;
@@ -258,19 +258,41 @@ impl StateInputStream for ByteStateHandleInputStream {
 /// assigned to tasks during restore. The byte values are fixed because they
 /// are serialized; only `SplitDistribute` is ever produced by this port, per
 /// scope (broadcast and union state are deferred).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OperatorStateDistributionMode {
     SplitDistribute = 0,
     Union = 1,
     Broadcast = 2,
 }
 
+/// Prints Flink's enum constant name, as the enum's `toString` does.
+impl fmt::Debug for OperatorStateDistributionMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::SplitDistribute => "SPLIT_DISTRIBUTE",
+            Self::Union => "UNION",
+            Self::Broadcast => "BROADCAST",
+        })
+    }
+}
+
 /// Flink `OperatorStateHandle.StateMetaInfo`: a named partition's byte
 /// offsets within the delegate stream, and how it is distributed on restore.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OperatorStateMetaInfo {
     offsets: Vec<i64>,
     distribution_mode: OperatorStateDistributionMode,
+}
+
+/// Flink's `StateMetaInfo.toString`.
+impl fmt::Debug for OperatorStateMetaInfo {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "StateMetaInfo{{offsets={:?}, distributionMode={:?}}}",
+            self.offsets, self.distribution_mode
+        )
+    }
 }
 
 impl OperatorStateMetaInfo {
@@ -296,16 +318,41 @@ impl OperatorStateMetaInfo {
 /// order for a handle with more than one named partition; see
 /// docs/flink-port.md for why this is not simply "Flink's order".
 ///
-/// The derived `PartialEq`/`Eq` compares entries in order, unlike Flink's
-/// `Map.equals` (and `OperatorStreamStateHandle.equals`), which compares by
-/// key regardless of order; see docs/flink-port.md.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Equality is Flink's `Map.equals`: the same keys with equal values, whatever
+/// order the entries were registered in.
+#[derive(Clone, Default)]
 pub struct OperatorStatePartitions {
     /// Linear storage: a handle holds only a handful of named partitions
     /// (Flink's own default operator state is one name), so `get`/`insert`
     /// scan the whole list rather than hashing or indexing by name.
     entries: Vec<(String, OperatorStateMetaInfo)>,
 }
+
+/// Java's `Map.toString`: `{name=value, name=value}`.
+impl fmt::Debug for OperatorStatePartitions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("{")?;
+        for (index, (name, meta)) in self.entries.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str(", ")?;
+            }
+            write!(formatter, "{name}={meta:?}")?;
+        }
+        formatter.write_str("}")
+    }
+}
+
+impl PartialEq for OperatorStatePartitions {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .all(|(name, meta)| other.get(name) == Some(meta))
+    }
+}
+
+impl Eq for OperatorStatePartitions {}
 
 impl OperatorStatePartitions {
     pub fn new() -> Self {
@@ -444,9 +491,8 @@ impl fmt::Debug for OperatorStreamStateHandle {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "OperatorStateHandle{{stateNameToPartitionOffsets={:?}, delegateStateHandle={}}}",
-            self.state_name_to_partition_offsets,
-            self.delegate_state_handle.stream_state_handle_id()
+            "OperatorStateHandle{{stateNameToPartitionOffsets={:?}, delegateStateHandle={:?}}}",
+            self.state_name_to_partition_offsets, self.delegate_state_handle
         )
     }
 }
@@ -563,6 +609,8 @@ pub struct JobManagerCheckpointStorage {
     max_state_size: usize,
     durable_checkpoint: Option<(Arc<dyn LocalFileSystem>, PathBuf)>,
     savepoint_path: Option<SnapshotPath>,
+    /// Flink's `createCheckpointSubDirs` (`TernaryBoolean`): `None` is undefined.
+    create_checkpoint_sub_dirs: Option<bool>,
 }
 
 impl fmt::Debug for JobManagerCheckpointStorage {
@@ -582,15 +630,17 @@ impl JobManagerCheckpointStorage {
             max_state_size: DEFAULT_MAX_STATE_SIZE,
             durable_checkpoint: None,
             savepoint_path: None,
+            create_checkpoint_sub_dirs: None,
         }
     }
 
     pub fn with_max_state_size(max_state_size: usize) -> Self {
-        assert!(max_state_size > 0, "maxStateSize must be greater than 0");
+        assert!(max_state_size > 0, "maxStateSize must be > 0");
         Self {
             max_state_size,
             durable_checkpoint: None,
             savepoint_path: None,
+            create_checkpoint_sub_dirs: None,
         }
     }
 
@@ -612,11 +662,13 @@ impl JobManagerCheckpointStorage {
         checkpoint_path: PathBuf,
         max_state_size: usize,
     ) -> Self {
-        assert!(max_state_size > 0, "maxStateSize must be greater than 0");
+        assert!(max_state_size > 0, "maxStateSize must be > 0");
+        crate::state::filesystem_checkpoint_storage::validated_constructor_path(&checkpoint_path);
         Self {
             max_state_size,
             durable_checkpoint: Some((file_system, checkpoint_path)),
             savepoint_path: None,
+            create_checkpoint_sub_dirs: None,
         }
     }
 
@@ -665,10 +717,18 @@ impl JobManagerCheckpointStorage {
             }
             None => None,
         };
+        let create_checkpoint_sub_dirs = match self.create_checkpoint_sub_dirs {
+            Some(configured) => configured,
+            None => config
+                .get(&crate::options::checkpointing_options::CREATE_CHECKPOINT_SUB_DIR)
+                .map_err(|error| StorageConfigError::IllegalArgument(error.to_string()))?
+                .unwrap_or(true),
+        };
         Ok(Self {
             max_state_size: self.max_state_size,
             durable_checkpoint,
             savepoint_path: location.base_savepoint_path().cloned(),
+            create_checkpoint_sub_dirs: Some(create_checkpoint_sub_dirs),
         })
     }
 
@@ -730,15 +790,17 @@ impl CheckpointStorage for JobManagerCheckpointStorage {
     ) -> io::Result<Arc<dyn CheckpointStorageAccess>> {
         Ok(Arc::new(MemoryBackendCheckpointStorageAccess {
             max_state_size: self.max_state_size,
-            // `CREATE_CHECKPOINT_SUB_DIR` stays fixed at Flink's own
-            // default, `true` (a Koral decision, see docs/flink-port.md),
-            // so the job-id subdirectory is always appended here, the
-            // same as `FsCheckpointStorageAccess::new`.
+            // Flink's `createCheckpointSubDirs`: the job-id sub-directory is appended
+            // unless the option turned it off.
             durable_checkpoint: self.durable_checkpoint.as_ref().map(
                 |(file_system, checkpoint_path)| {
                     (
                         Arc::clone(file_system),
-                        checkpoint_directory_for_job(checkpoint_path, job_id),
+                        if self.create_checkpoint_sub_dirs.unwrap_or(true) {
+                            checkpoint_directory_for_job(checkpoint_path, job_id)
+                        } else {
+                            checkpoint_path.clone()
+                        },
                     )
                 },
             ),

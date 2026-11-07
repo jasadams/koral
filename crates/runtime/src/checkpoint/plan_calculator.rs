@@ -26,21 +26,18 @@
 //! task for that vertex.
 //!
 //! Flink tracks running status per job vertex with a `BitSet` and compares
-//! `cardinality() == size()` to detect "every task of the vertex is running".
-//! `BitSet.size()` is the backing array's bit capacity rounded up to a
-//! multiple of 64, not the logical number of tracked subtasks, so that
-//! comparison only matches a parallelism that happens to be a multiple of 64.
-//! This port tracks running status with a plain `Vec<bool>` sized to the
-//! vertex's parallelism and compares against its logical length instead,
-//! which is the behavior the check is evidently meant to have; see
-//! `docs/flink-port.md`.
+//! `cardinality() == size()`. `BitSet.size()` is the backing array's bit capacity
+//! rounded up to a multiple of 64, so that comparison matches only a parallelism
+//! that is a multiple of 64; this port tracks the status in a `Vec<bool>` and
+//! reproduces the capacity with `next_multiple_of(64)`. A false result only makes
+//! the per-task precedent check run, which finds the same triggered set.
 
 use crate::checkpoint::operator_state::{
     FullyFinishedOperatorStateError, OperatorState, OperatorSubtaskState,
 };
 use crate::checkpoint::plan::{
     CheckpointJobVertex, CheckpointPlan, CheckpointPlanCalculator, CheckpointPlanCalculatorContext,
-    CheckpointTask,
+    CheckpointTask, FinishedTaskStateProvider,
 };
 use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason};
 use crate::concurrent::CompletableFuture;
@@ -187,7 +184,9 @@ impl CheckpointPlan for DefaultCheckpointPlan {
     fn may_have_finished_tasks(&self) -> bool {
         self.may_have_finished_tasks
     }
+}
 
+impl FinishedTaskStateProvider for DefaultCheckpointPlan {
     fn report_task_finished_on_restore(&self, task: Arc<dyn CheckpointTask>) {
         let vertex = task.job_vertex();
         // Bind the id before locking: a trait callback must not run while
@@ -488,14 +487,19 @@ fn some_tasks_must_be_triggered(
     true
 }
 
-/// Flink `hasActiveUpstreamVertex`.
+/// Flink `hasActiveUpstreamVertex`. For a pointwise edge Flink compares
+/// `BitSet.cardinality()` with `BitSet.size()`, the capacity of the backing 64-bit
+/// words, so the comparison is reproduced with that capacity.
 fn has_active_upstream_vertex(
     distribution: DistributionPattern,
     upstream_running: &[bool],
 ) -> bool {
+    let cardinality = upstream_running.iter().filter(|&&running| running).count();
     match distribution {
-        DistributionPattern::AllToAll => upstream_running.iter().any(|&running| running),
-        DistributionPattern::Pointwise => upstream_running.iter().all(|&running| running),
+        DistributionPattern::AllToAll => cardinality > 0,
+        DistributionPattern::Pointwise => {
+            cardinality == upstream_running.len().next_multiple_of(64)
+        }
     }
 }
 
@@ -553,4 +557,58 @@ fn task_name_with_subtask_index(task: &Arc<dyn CheckpointTask>) -> String {
         task.parallel_subtask_index(),
         task.total_number_of_parallel_subtasks()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Flink compares `BitSet.cardinality()` with `BitSet.size()`, whose capacity is a
+    /// whole number of 64-bit words, so "every task of a pointwise upstream vertex is
+    /// running" holds only when the parallelism is a multiple of 64.
+    #[test]
+    fn a_pointwise_upstream_counts_as_active_only_at_a_whole_bit_set_word() {
+        for parallelism in [0usize, 64, 128] {
+            assert!(
+                has_active_upstream_vertex(
+                    DistributionPattern::Pointwise,
+                    &vec![true; parallelism]
+                ),
+                "parallelism {parallelism}"
+            );
+        }
+        for parallelism in [1usize, 3, 63, 65, 100] {
+            assert!(
+                !has_active_upstream_vertex(
+                    DistributionPattern::Pointwise,
+                    &vec![true; parallelism]
+                ),
+                "parallelism {parallelism}"
+            );
+        }
+        assert!(!has_active_upstream_vertex(
+            DistributionPattern::Pointwise,
+            &[true; 63]
+                .iter()
+                .chain(&[false])
+                .copied()
+                .collect::<Vec<_>>()
+        ));
+    }
+
+    #[test]
+    fn an_all_to_all_upstream_is_active_when_any_task_runs() {
+        assert!(has_active_upstream_vertex(
+            DistributionPattern::AllToAll,
+            &[false, true, false]
+        ));
+        assert!(!has_active_upstream_vertex(
+            DistributionPattern::AllToAll,
+            &[false; 3]
+        ));
+        assert!(!has_active_upstream_vertex(
+            DistributionPattern::AllToAll,
+            &[]
+        ));
+    }
 }

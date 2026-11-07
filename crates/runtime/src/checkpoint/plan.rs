@@ -23,13 +23,10 @@
 //! AckedCheckpoint path needs. The traits below keep only the members the
 //! pending checkpoint, plan calculator and coordinator call.
 //!
-//! Flink's `CheckpointPlan extends FinishedTaskStateProvider`; this port folds
-//! `FinishedTaskStateProvider`'s members directly into `CheckpointPlan` with
-//! default no-op implementations, since the split exists only for Java's
-//! interface segregation and `DefaultCheckpointPlan` is the sole real
-//! implementation of either. Every other implementor of this trait (test
-//! doubles that do not exercise checkpoints-after-tasks-finish) keeps the
-//! defaults unchanged.
+//! Flink's `CheckpointPlan extends FinishedTaskStateProvider`; the split is kept:
+//! `CheckpointPlan` has `FinishedTaskStateProvider` as a supertrait, and the
+//! provider's members default to no-ops, so an implementor that does not
+//! exercise checkpoints-after-tasks-finish writes an empty `impl`.
 
 use crate::checkpoint::operator_state::{FullyFinishedOperatorStateError, OperatorState};
 use crate::checkpoint::restore::JobManagerTaskRestore;
@@ -62,6 +59,16 @@ pub trait CheckpointJobVertex: Send + Sync {
     fn inputs(&self) -> Vec<JobEdge> {
         Vec::new()
     }
+
+    /// Flink's `canRescaleMaxParallelism`: whether the vertex's maximum parallelism
+    /// may be changed to `desired` (it was not set explicitly). Defaults to `false`.
+    fn can_rescale_max_parallelism(&self, _desired: i32) -> bool {
+        false
+    }
+
+    /// Flink's `setMaxParallelism`, called only after `can_rescale_max_parallelism`
+    /// accepted the value. The tasks then report the new maximum.
+    fn set_max_parallelism(&self, _max_parallelism: i32) {}
 }
 
 /// Flink `Execution`, restricted to the checkpoint-relevant members.
@@ -99,7 +106,7 @@ pub trait CheckpointTask: Send + Sync {
 }
 
 /// Flink `CheckpointPlan` (`extends FinishedTaskStateProvider`).
-pub trait CheckpointPlan: Send + Sync {
+pub trait CheckpointPlan: FinishedTaskStateProvider {
     /// The tasks whose acknowledgement completes the checkpoint.
     fn tasks_to_wait_for(&self) -> Vec<Arc<dyn CheckpointTask>>;
 
@@ -126,14 +133,18 @@ pub trait CheckpointPlan: Send + Sync {
     fn may_have_finished_tasks(&self) -> bool {
         false
     }
+}
 
-    /// Flink `FinishedTaskStateProvider::reportTaskFinishedOnRestore`.
+/// Flink `FinishedTaskStateProvider`: what a checkpoint plan reports about tasks that
+/// finished before or during the checkpoint. Every method has a no-op default.
+pub trait FinishedTaskStateProvider: Send + Sync {
+    /// Flink `reportTaskFinishedOnRestore`.
     fn report_task_finished_on_restore(&self, _task: Arc<dyn CheckpointTask>) {}
 
-    /// Flink `FinishedTaskStateProvider::reportTaskHasFinishedOperators`.
+    /// Flink `reportTaskHasFinishedOperators`.
     fn report_task_has_finished_operators(&self, _task: Arc<dyn CheckpointTask>) {}
 
-    /// Flink `FinishedTaskStateProvider::fulfillFinishedTaskStatus`. Flink
+    /// Flink `fulfillFinishedTaskStatus`. Flink
     /// also throws `PartialFinishingNotSupportedByStateException` for a
     /// partially finished vertex using union list state; that check is
     /// deferred with union list state (see `docs/flink-port.md`), so the

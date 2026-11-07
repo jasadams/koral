@@ -241,8 +241,64 @@ trait Controller {
     ) -> Result<(), CheckpointException>;
 }
 
+/// Flink `AbstractAlignedBarrierHandlerState`: the barrier handling the two aligned
+/// states share. A state supplies its channel state and what it becomes while barriers
+/// are still missing; the provided methods are the shared `barrierReceived`,
+/// `triggerGlobalCheckpoint` and `abort`.
+trait AbstractAlignedBarrierHandlerState {
+    fn channel_state(&mut self) -> &mut ChannelState;
+
+    /// Flink `convertAfterBarrierReceived`.
+    fn convert_after_barrier_received(&self) -> Box<dyn BarrierHandlerState>;
+
+    fn aligned_barrier_received(
+        &mut self,
+        controller: &mut dyn Controller,
+        channel: InputChannelInfo,
+        barrier: CheckpointBarrier,
+        mark_channel_blocked: bool,
+    ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
+        if mark_channel_blocked {
+            self.channel_state().block_channel(channel);
+        }
+        if controller.all_barriers_received() {
+            return self.trigger_global_checkpoint(controller, barrier);
+        }
+        Ok(self.convert_after_barrier_received())
+    }
+
+    fn trigger_global_checkpoint(
+        &mut self,
+        controller: &mut dyn Controller,
+        barrier: CheckpointBarrier,
+    ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
+        controller.trigger_global_checkpoint(barrier)?;
+        let state = self.channel_state();
+        state.unblock_all_channels()?;
+        Ok(Box::new(WaitingForFirstBarrier::new(state.inputs.clone())))
+    }
+
+    fn aligned_abort(&mut self) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
+        let state = self.channel_state();
+        state.unblock_all_channels()?;
+        Ok(Box::new(WaitingForFirstBarrier::new(state.inputs.clone())))
+    }
+}
+
 struct WaitingForFirstBarrier {
     state: ChannelState,
+}
+
+impl AbstractAlignedBarrierHandlerState for WaitingForFirstBarrier {
+    fn channel_state(&mut self) -> &mut ChannelState {
+        &mut self.state
+    }
+
+    fn convert_after_barrier_received(&self) -> Box<dyn BarrierHandlerState> {
+        Box::new(CollectingBarriers {
+            state: self.state.clone_state(),
+        })
+    }
 }
 
 impl WaitingForFirstBarrier {
@@ -261,15 +317,7 @@ impl BarrierHandlerState for WaitingForFirstBarrier {
         barrier: CheckpointBarrier,
         mark_channel_blocked: bool,
     ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
-        if mark_channel_blocked {
-            self.state.block_channel(channel);
-        }
-        if controller.all_barriers_received() {
-            return trigger_global_checkpoint(controller, &mut self.state, barrier);
-        }
-        Ok(Box::new(CollectingBarriers {
-            state: self.state.clone_state(),
-        }))
+        self.aligned_barrier_received(controller, channel, barrier, mark_channel_blocked)
     }
 
     fn end_of_partition_received(
@@ -294,15 +342,24 @@ impl BarrierHandlerState for WaitingForFirstBarrier {
         &mut self,
         _cancelled_id: i64,
     ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
-        self.state.unblock_all_channels()?;
-        Ok(Box::new(WaitingForFirstBarrier {
-            state: self.state.clone_state(),
-        }))
+        self.aligned_abort()
     }
 }
 
 struct CollectingBarriers {
     state: ChannelState,
+}
+
+impl AbstractAlignedBarrierHandlerState for CollectingBarriers {
+    fn channel_state(&mut self) -> &mut ChannelState {
+        &mut self.state
+    }
+
+    fn convert_after_barrier_received(&self) -> Box<dyn BarrierHandlerState> {
+        Box::new(CollectingBarriers {
+            state: self.state.clone_state(),
+        })
+    }
 }
 
 impl BarrierHandlerState for CollectingBarriers {
@@ -313,15 +370,7 @@ impl BarrierHandlerState for CollectingBarriers {
         barrier: CheckpointBarrier,
         mark_channel_blocked: bool,
     ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
-        if mark_channel_blocked {
-            self.state.block_channel(channel);
-        }
-        if controller.all_barriers_received() {
-            return trigger_global_checkpoint(controller, &mut self.state, barrier);
-        }
-        Ok(Box::new(CollectingBarriers {
-            state: self.state.clone_state(),
-        }))
+        self.aligned_barrier_received(controller, channel, barrier, mark_channel_blocked)
     }
 
     fn end_of_partition_received(
@@ -336,32 +385,17 @@ impl BarrierHandlerState for CollectingBarriers {
                 .unwrap_or_else(|| {
                     panic!("At least one barrier received in collecting barrier state.")
                 });
-            return trigger_global_checkpoint(controller, &mut self.state, barrier);
+            return self.trigger_global_checkpoint(controller, barrier);
         }
-        Ok(Box::new(CollectingBarriers {
-            state: self.state.clone_state(),
-        }))
+        Ok(self.convert_after_barrier_received())
     }
 
     fn abort(
         &mut self,
         _cancelled_id: i64,
     ) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
-        self.state.unblock_all_channels()?;
-        Ok(Box::new(WaitingForFirstBarrier {
-            state: self.state.clone_state(),
-        }))
+        self.aligned_abort()
     }
-}
-
-fn trigger_global_checkpoint(
-    controller: &mut dyn Controller,
-    state: &mut ChannelState,
-    barrier: CheckpointBarrier,
-) -> Result<Box<dyn BarrierHandlerState>, CheckpointException> {
-    controller.trigger_global_checkpoint(barrier)?;
-    state.unblock_all_channels()?;
-    Ok(Box::new(WaitingForFirstBarrier::new(state.inputs.clone())))
 }
 
 impl ChannelState {

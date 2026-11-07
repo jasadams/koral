@@ -35,8 +35,8 @@
 //!   Rust `Context` does not expose.
 
 use crate::coordination::{
-    self, Context, CoordinatorExecutorFactory, InnerCoordinatorProvider, OperatorCoordinator,
-    RecreateOnResetOperatorCoordinator, ScheduledExecutorFactory, Timer,
+    self, Context, CoordinatorExecutorFactory, InnerCoordinatorProvider, JobId,
+    OperatorCoordinator, RecreateOnResetOperatorCoordinator, ScheduledExecutorFactory, Timer,
 };
 use crate::executor_notifier::Executor;
 use crate::jobgraph::OperatorId;
@@ -160,6 +160,47 @@ where
     }
 }
 
+/// Flink's `MdcUtils.MAX_JOB_NAME_IN_THREAD_NAME`.
+const MAX_JOB_NAME_IN_THREAD_NAME: usize = 32;
+const TRUNCATED_JOB_NAME_TAIL_LENGTH: usize = 9;
+const TRUNCATION_MARKER: &str = "...";
+const TRUNCATED_JOB_NAME_HEAD_LENGTH: usize =
+    MAX_JOB_NAME_IN_THREAD_NAME - TRUNCATION_MARKER.len() - TRUNCATED_JOB_NAME_TAIL_LENGTH;
+
+/// Java's `Character.isWhitespace`.
+fn is_java_whitespace(character: char) -> bool {
+    match character {
+        '\u{0009}'..='\u{000D}' | '\u{001C}'..='\u{001F}' => true,
+        '\u{0085}' | '\u{00A0}' | '\u{2007}' | '\u{202F}' => false,
+        _ => character.is_whitespace(),
+    }
+}
+
+/// Flink's `MdcUtils.jobThreadNameSuffix`: ` (job: <name> / <id>)`, or ` (job: <id>)`
+/// for a missing or blank name. The name is stripped and, beyond 32 UTF-16 code
+/// units, cut to its first 20, `...` and its last 9; the id is never truncated.
+pub(crate) fn job_thread_name_suffix(job_id: JobId, job_name: Option<&str>) -> String {
+    let name = job_name
+        .map(|name| name.trim_matches(is_java_whitespace))
+        .unwrap_or("");
+    if name.is_empty() {
+        return format!(" (job: {job_id})");
+    }
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let name = if units.len() <= MAX_JOB_NAME_IN_THREAD_NAME {
+        name.to_owned()
+    } else {
+        // A cut inside a surrogate pair cannot be held in a Rust string and becomes
+        // U+FFFD.
+        format!(
+            "{}{TRUNCATION_MARKER}{}",
+            String::from_utf16_lossy(&units[..TRUNCATED_JOB_NAME_HEAD_LENGTH]),
+            String::from_utf16_lossy(&units[units.len() - TRUNCATED_JOB_NAME_TAIL_LENGTH..])
+        )
+    };
+    format!(" (job: {name} / {job_id})")
+}
+
 impl<R, S, C> InnerCoordinatorProvider for SourceCoordinatorProvider<R, S, C>
 where
     S: SourceSplit + PartialEq + Clone + 'static,
@@ -171,11 +212,10 @@ where
         context: Arc<dyn Context>,
     ) -> Result<Box<dyn OperatorCoordinator>, SourceError> {
         // Flink appends the job name and id to disambiguate same-named operators.
-        // `Context` carries only the job id, so that half is appended here.
         let coordinator_thread_name = format!(
-            "SourceCoordinator-{} (job: {})",
+            "SourceCoordinator-{}{}",
             self.inner.operator_name,
-            context.job_id()
+            job_thread_name_suffix(context.job_id(), context.job_name().as_deref())
         );
         let coordinator_executor = self
             .inner

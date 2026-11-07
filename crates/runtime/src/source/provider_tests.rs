@@ -138,13 +138,85 @@ fn provider_creates_a_source_coordinator_wrapped_for_reset() {
     assert_eq!(
         names.as_slice(),
         [format!(
-            "SourceCoordinator-{OPERATOR_NAME} (job: 00000000000000000000000000000001)"
+            "SourceCoordinator-{OPERATOR_NAME} (job: 00000000000000010000000000000000)"
         )]
     );
     assert_eq!(
         harness.worker_factory.names.lock().unwrap().as_slice(),
         [format!(
-            "SourceCoordinator-{OPERATOR_NAME} (job: 00000000000000000000000000000001)-worker"
+            "SourceCoordinator-{OPERATOR_NAME} (job: 00000000000000010000000000000000)-worker"
+        )]
+    );
+}
+
+/// Flink appends the job name and id (`MdcUtils.jobThreadNameSuffix`): the name is
+/// stripped, omitted when blank, and truncated to 32 characters (20 from the head,
+/// `...`, the last 9) while the id is never truncated.
+#[test]
+fn the_thread_name_carries_the_job_name_and_id_like_flink() {
+    let id = crate::coordination::JobId::new(1);
+    let hex = "00000000000000010000000000000000";
+    assert_eq!(job_thread_name_suffix(id, None), format!(" (job: {hex})"));
+    assert_eq!(
+        job_thread_name_suffix(id, Some("  \t ")),
+        format!(" (job: {hex})")
+    );
+    assert_eq!(
+        job_thread_name_suffix(id, Some("  my-job \n")),
+        format!(" (job: my-job / {hex})")
+    );
+    let exactly_32 = "a".repeat(32);
+    assert_eq!(
+        job_thread_name_suffix(id, Some(&exactly_32)),
+        format!(" (job: {exactly_32} / {hex})")
+    );
+    let long = "0123456789abcdefghij-middle-part-of-it-tail12345";
+    assert_eq!(
+        job_thread_name_suffix(id, Some(long)),
+        format!(" (job: 0123456789abcdefghij...tail12345 / {hex})")
+    );
+    assert_eq!(
+        "0123456789abcdefghij...tail12345".encode_utf16().count(),
+        32
+    );
+    // The length is counted in UTF-16 units, not bytes: 20 two-byte characters are 20
+    // units and stay whole.
+    let accents = "é".repeat(20);
+    assert_eq!(
+        job_thread_name_suffix(id, Some(&accents)),
+        format!(" (job: {accents} / {hex})")
+    );
+    // 17 astral characters are 34 units: cut to 20 units (10 characters), the marker and
+    // the last 9 units, whose first unit is half a pair (U+FFFD in a Rust string).
+    let astral = "😀".repeat(17);
+    assert_eq!(
+        job_thread_name_suffix(id, Some(&astral)),
+        format!(
+            " (job: {}...\u{fffd}{} / {hex})",
+            "😀".repeat(10),
+            "😀".repeat(4)
+        )
+    );
+    // Non-breaking spaces are not Java whitespace, so they are kept.
+    assert_eq!(
+        job_thread_name_suffix(id, Some("\u{a0}x\u{a0}")),
+        format!(" (job: \u{a0}x\u{a0} / {hex})")
+    );
+}
+
+#[test]
+fn the_provider_names_its_threads_after_the_job_name_too() {
+    let mut harness = harness();
+    harness.operator_context =
+        Arc::new(TestOperatorContext::new(NUM_SUBTASKS).with_job_name("orders"));
+    harness
+        .provider
+        .create(harness.operator_context.clone())
+        .unwrap();
+    assert_eq!(
+        harness.coordinator_factory.names.lock().unwrap().as_slice(),
+        [format!(
+            "SourceCoordinator-{OPERATOR_NAME} (job: orders / 00000000000000010000000000000000)"
         )]
     );
 }

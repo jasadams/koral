@@ -95,8 +95,7 @@ fn state_stream_enforces_the_configured_maximum() {
     stream.write(b"abcd").unwrap();
     let error = stream
         .close_and_get_handle()
-        .err()
-        .expect("the bound is checked at close");
+        .expect_err("the bound is checked at close");
     assert!(
         error
             .to_string()
@@ -350,17 +349,37 @@ fn task_owned_stream_is_available_for_wal_state() {
     assert!(
         oversized
             .close_and_get_handle()
-            .err()
-            .expect("the task-owned stream shares the bound")
+            .expect_err("the task-owned stream shares the bound")
             .to_string()
             .contains("maximum permitted memory-backed state")
     );
 }
 
 #[test]
-#[should_panic(expected = "maxStateSize must be greater than 0")]
+#[should_panic(expected = "maxStateSize must be > 0")]
 fn storage_rejects_a_zero_max_state_size() {
     let _ = JobManagerCheckpointStorage::with_max_state_size(0);
+}
+
+/// Flink's constructors build the checkpoint path through
+/// `ExternalizedSnapshotLocation.validatePath`: a path without a scheme and the root
+/// directory are rejected.
+#[test]
+#[should_panic(expected = "The scheme (hdfs://, file://, etc) is null.")]
+fn storage_with_a_relative_path_is_rejected() {
+    let _ = JobManagerCheckpointStorage::with_checkpoint_path(
+        Arc::new(StdFileSystem),
+        std::path::PathBuf::from("relative/checkpoints"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Cannot use the root directory for checkpoints.")]
+fn storage_with_the_root_directory_is_rejected() {
+    let _ = JobManagerCheckpointStorage::with_checkpoint_path(
+        Arc::new(StdFileSystem),
+        std::path::PathBuf::from("/"),
+    );
 }
 
 #[test]
@@ -639,8 +658,8 @@ fn a_byte_handles_input_stream_on_empty_data_reads_nothing() {
 // recorded as removed) and the `AbstractFileCheckpointStorageAccessTestBase`
 // cases this constructor newly enables (`testPointerPathResolution`,
 // `testFailingPointerPathResolution`, `testCreateCheckpointSubDirs` --
-// `true` only, `false` is a justified skip since `CREATE_CHECKPOINT_SUB_DIR`
-// stays fixed at Flink's own default --, `testPersistMultipleMetadataOnlyCheckpoints`,
+// the `true` case here, the `false` case through the `execution.checkpointing.create-subdir`
+// option in `checkpoint_storage_loader.rs` --, `testPersistMultipleMetadataOnlyCheckpoints`,
 // `writeToAlreadyExistingCheckpointFails`; the four `testSavepointPathConfigured*`/
 // `testNoSavepointPathConfigured*` cases are a justified skip, real
 // savepoints being out of scope).
@@ -722,8 +741,7 @@ fn durable_storage_enforces_its_own_configured_max_state_size() {
     stream.write(b"abcd").unwrap();
     let error = stream
         .close_and_get_handle()
-        .err()
-        .expect("the configured bound of 3 is enforced, not the 5 MiB default");
+        .expect_err("the configured bound of 3 is enforced, not the 5 MiB default");
     assert!(
         error
             .to_string()
@@ -733,7 +751,7 @@ fn durable_storage_enforces_its_own_configured_max_state_size() {
 }
 
 #[test]
-#[should_panic(expected = "maxStateSize must be greater than 0")]
+#[should_panic(expected = "maxStateSize must be > 0")]
 fn storage_with_a_path_rejects_a_zero_max_state_size() {
     let dir = tempfile::tempdir().unwrap();
     let _ = JobManagerCheckpointStorage::with_checkpoint_path_and_max_state_size(
@@ -791,12 +809,12 @@ fn job_manager_storage_location_mkdirs_only_on_initialize_location() {
     assert!(base.exists());
 }
 
-/// `testCreateCheckpointSubDirs` (the `true` case only; `false` is a
-/// justified skip, `CREATE_CHECKPOINT_SUB_DIR` stays fixed at Flink's
-/// own default): the job-id subdirectory is always created, with the
+/// `testCreateCheckpointSubDirs` (the `true` case, Flink's default; the `false` case
+/// is `the_create_subdir_option_decides_where_the_job_directory_goes` in
+/// `checkpoint_storage_loader.rs`): the job-id subdirectory is created, with the
 /// `chk-<id>` directory nested inside it.
 #[test]
-fn job_manager_storage_always_creates_the_job_id_subdirectory() {
+fn job_manager_storage_creates_the_job_id_subdirectory_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let storage = JobManagerCheckpointStorage::with_checkpoint_path(
         Arc::new(StdFileSystem),

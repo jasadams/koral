@@ -69,6 +69,7 @@ pub(crate) struct TestOperatorContext {
     operator_id: OperatorId,
     parallelism: usize,
     failure: Mutex<Option<String>>,
+    job_name: Option<String>,
 }
 
 impl TestOperatorContext {
@@ -77,7 +78,13 @@ impl TestOperatorContext {
             operator_id: OperatorId::new(0x1234_5678),
             parallelism,
             failure: Mutex::new(None),
+            job_name: None,
         }
+    }
+
+    pub(crate) fn with_job_name(mut self, job_name: &str) -> Self {
+        self.job_name = Some(job_name.to_owned());
+        self
     }
 
     pub(crate) fn failure(&self) -> Option<String> {
@@ -88,6 +95,10 @@ impl TestOperatorContext {
 impl coordination::Context for TestOperatorContext {
     fn job_id(&self) -> coordination::JobId {
         coordination::JobId::new(1)
+    }
+
+    fn job_name(&self) -> Option<String> {
+        self.job_name.clone()
     }
 
     fn operator_id(&self) -> OperatorId {
@@ -364,6 +375,8 @@ pub(crate) struct EnumeratorState {
     panic_on_start: bool,
     panic_on_source_event: bool,
     panic_on_close: bool,
+    fail_on_checkpoint_aborted: bool,
+    aborted_checkpoints: Vec<u64>,
     block_on_source_event: Option<mpsc::Receiver<()>>,
     source_event_started: Option<mpsc::Sender<()>>,
 }
@@ -523,6 +536,15 @@ impl SplitEnumerator<TestSplit, Vec<TestSplit>> for TestingSplitEnumerator {
             .unwrap()
             .successful_checkpoints
             .push(checkpoint_id);
+        Ok(())
+    }
+
+    fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) -> Result<(), SourceError> {
+        let mut state = self.state.lock().unwrap();
+        state.aborted_checkpoints.push(checkpoint_id);
+        if state.fail_on_checkpoint_aborted {
+            return Err(Box::new(io::Error::other("abort notification failed")));
+        }
         Ok(())
     }
 
@@ -1310,6 +1332,31 @@ fn coordinator_failed_subtask_keeps_completed_checkpoint() {
         assert!(!tracker.uncheckpointed_assignments().contains_key(&0));
         assert_eq!(tracker.checkpoint_ids().count(), 0);
     });
+}
+
+/// Flink's `notifyCheckpointAborted` throws; the coordinator runs it in the event loop
+/// as "calling notifyCheckpointAborted()" and fails the job when it does.
+#[test]
+fn coordinator_fails_the_job_when_the_enumerator_rejects_an_abort_notification() {
+    let mut harness = Harness::new();
+    harness
+        .enumerator_state
+        .lock()
+        .unwrap()
+        .fail_on_checkpoint_aborted = true;
+    harness.source_ready();
+    harness.coordinator.notify_checkpoint_aborted(7);
+    harness.drain();
+
+    assert_eq!(
+        harness.enumerator_state.lock().unwrap().aborted_checkpoints,
+        vec![7]
+    );
+    let failure = harness.operator_context.failure().expect("the job failed");
+    assert!(
+        failure.contains("calling notifyCheckpointAborted()"),
+        "{failure}"
+    );
 }
 
 #[test]

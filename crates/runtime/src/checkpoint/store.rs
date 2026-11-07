@@ -171,17 +171,14 @@ impl CompletedCheckpointStore for StandaloneCompletedCheckpointStore {
         // run outside it, matching Flink's unlocked shutdown and avoiding
         // re-entrancy deadlocks with an inline executor.
         let checkpoints = std::mem::take(&mut *self.lock());
-        let mut first_error: Option<SourceError> = None;
         let mut lowest_retained = i64::MAX;
         for checkpoint in &checkpoints {
             if checkpoint.should_be_discarded_on_shutdown(job_status) {
-                if let Err(error) = checkpoint
+                // As in Flink, the first failed discard abandons the rest of the
+                // shutdown; the store is already empty.
+                checkpoint
                     .mark_as_discarded_on_shutdown(job_status)
-                    .discard()
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
-                }
+                    .discard()?;
             } else {
                 lowest_retained = lowest_retained.min(checkpoint.checkpoint_id());
             }
@@ -194,10 +191,7 @@ impl CompletedCheckpointStore for StandaloneCompletedCheckpointStore {
                 Arc::clone(&self.io_executor),
             );
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     fn get_all_checkpoints(&self) -> Vec<Arc<CompletedCheckpoint>> {

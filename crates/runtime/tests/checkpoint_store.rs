@@ -41,6 +41,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[derive(Debug)]
 struct TrackingHandle {
     discarded: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
@@ -362,7 +363,7 @@ fn a_closed_cleaner_rejects_new_cleanups() {
 }
 
 #[test]
-fn shutdown_clears_the_store_and_returns_the_first_discard_error() {
+fn shutdown_stops_at_the_first_discard_error_and_still_clears_the_store() {
     let store = StandaloneCompletedCheckpointStore::new(2);
     let cleaner = CheckpointsCleaner::new();
     let first = checkpoint(1, never_retain());
@@ -383,7 +384,9 @@ fn shutdown_clears_the_store_and_returns_the_first_discard_error() {
     assert!(error.to_string().contains("location dispose failed"));
     assert_eq!(store.get_number_of_retained_checkpoints(), 0);
     assert!(first.discarded.load(Ordering::SeqCst));
-    assert!(second.discarded.load(Ordering::SeqCst));
+    // As in Flink, the loop is abandoned at the first failure: the later checkpoint is
+    // not discarded and the subsumed-state cleanup is skipped.
+    assert!(!second.discarded.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -530,6 +533,7 @@ fn clean_subsumed_retains_a_policy_retained_checkpoint() {
     assert!(post.load(Ordering::SeqCst));
 }
 
+#[derive(Debug)]
 struct PanicHandle;
 
 impl StateObject for PanicHandle {

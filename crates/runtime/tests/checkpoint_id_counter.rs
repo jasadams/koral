@@ -17,6 +17,7 @@
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
 use koral_runtime::checkpoint::{CheckpointIdCounter, StandaloneCheckpointIdCounter};
+use koral_runtime::jobgraph::JobStatus;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ fn counter_is_never_negative_and_starts_at_one() {
     assert!(counter.get() >= 0);
     assert_eq!(counter.get(), 1);
     counter
-        .shutdown()
+        .shutdown(JobStatus::Finished)
         .get_timeout(std::time::Duration::from_secs(1))
         .unwrap();
 }

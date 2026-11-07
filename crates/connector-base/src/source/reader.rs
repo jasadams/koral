@@ -1048,8 +1048,8 @@ where
         SourceReader::notify_checkpoint_complete(&mut self.inner, checkpoint_id)
     }
 
-    fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) {
-        SourceReader::notify_checkpoint_aborted(&mut self.inner, checkpoint_id);
+    fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) -> io::Result<()> {
+        SourceReader::notify_checkpoint_aborted(&mut self.inner, checkpoint_id)
     }
 
     fn pause_or_resume_splits(&self, splits_to_pause: &[String], splits_to_resume: &[String]) {

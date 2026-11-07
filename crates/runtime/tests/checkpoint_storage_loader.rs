@@ -283,6 +283,75 @@ fn configure_job_manager_uses_cluster_config() {
     assert_eq!(storage.savepoint_path(), Some(&path(&cluster_savepoints)));
 }
 
+/// `execution.checkpointing.create-subdir` (deprecated key
+/// `state.checkpoints.create-subdir`) decides whether the job-id sub-directory is
+/// created; the default is `true`.
+#[test]
+fn the_create_subdir_option_decides_where_the_job_directory_goes() {
+    // Whether checkpoint 5 landed directly under the base directory or under the
+    // job's sub-directory.
+    let location_of = |kind: CheckpointStorageKind, base: &std::path::Path| {
+        let access = match kind {
+            CheckpointStorageKind::JobManager(storage) => {
+                storage.create_checkpoint_storage(JobId::new(3)).unwrap()
+            }
+            CheckpointStorageKind::FileSystem(storage) => {
+                storage.create_checkpoint_storage(JobId::new(3)).unwrap()
+            }
+            _ => panic!("unexpected storage"),
+        };
+        access.initialize_base_locations_for_checkpoint().unwrap();
+        access.initialize_location_for_checkpoint(5).unwrap();
+        (
+            base.join("chk-5").exists(),
+            base.join(JobId::new(3).to_string()).join("chk-5").exists(),
+        )
+    };
+    for (entries, expect_sub_dir) in [
+        (vec![], true),
+        (
+            vec![("execution.checkpointing.create-subdir", "true")],
+            true,
+        ),
+        (
+            vec![("execution.checkpointing.create-subdir", "false")],
+            false,
+        ),
+        (vec![("state.checkpoints.create-subdir", "false")], false),
+    ] {
+        for file_system_storage in [false, true] {
+            let (dir, uri) = folder();
+            let mut cluster = config(&entries);
+            cluster.set_string("execution.checkpointing.dir", &uri);
+            let application = if file_system_storage {
+                CheckpointStorageKind::FileSystem(FileSystemCheckpointStorage::new(
+                    Arc::new(StdFileSystem),
+                    dir.path().to_path_buf(),
+                ))
+            } else {
+                CheckpointStorageKind::JobManager(
+                    JobManagerCheckpointStorage::with_checkpoint_path(
+                        Arc::new(StdFileSystem),
+                        dir.path().to_path_buf(),
+                    ),
+                )
+            };
+            let loaded = loader()
+                .load(Some(&application), &Configuration::new(), &cluster)
+                .unwrap();
+            assert_eq!(
+                location_of(loaded, dir.path()),
+                if expect_sub_dir {
+                    (false, true)
+                } else {
+                    (true, false)
+                },
+                "{entries:?} (file system storage: {file_system_storage})"
+            );
+        }
+    }
+}
+
 #[test]
 fn job_manager_checkpoint_directory_becomes_durable() {
     let (dir, uri) = folder();

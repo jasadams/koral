@@ -41,21 +41,13 @@ impl OperatorId {
     /// Flink `AbstractID.getLowerPart`: the low 64 bits of the 128-bit
     /// value. `OperatorId` is a bare `u128`, not built on this crate's own
     /// `AbstractId`, so this is its own packing, not a conversion from that
-    /// type. Flink's `AbstractID.toHexString` writes `lowerPart` into the
-    /// first eight bytes of its hex string, so Flink's hex representation
-    /// shows the lower part first; `OperatorId`'s own `Display` instead
-    /// formats the raw `u128` with `{:032x}`, which shows `upper_part`
-    /// first (the high bits of a `u128` are its most significant, leftmost
-    /// hex digits) and `lower_part` last. The two orderings differ; this
-    /// metadata format writes `lower_part` then `upper_part` as two
-    /// separate fields, so the difference does not affect the wire format,
-    /// only how an id prints.
+    /// type. `Display` prints the lower part first, as Flink's
+    /// `toHexString` does.
     pub const fn lower_part(self) -> i64 {
         self.0 as i64
     }
 
-    /// Flink `AbstractID.getUpperPart`: the high 64 bits. See `lower_part`
-    /// for how this relates to `OperatorId`'s own `Display` order.
+    /// Flink `AbstractID.getUpperPart`: the high 64 bits.
     pub const fn upper_part(self) -> i64 {
         (self.0 >> 64) as i64
     }
@@ -66,9 +58,16 @@ impl OperatorId {
     }
 }
 
+/// Flink's `AbstractID.toHexString`: the lower part first, then the upper part, each
+/// as 16 big-endian hex digits.
 impl fmt::Display for OperatorId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:032x}", self.0)
+        write!(
+            formatter,
+            "{:016x}{:016x}",
+            self.lower_part() as u64,
+            self.upper_part() as u64
+        )
     }
 }
 

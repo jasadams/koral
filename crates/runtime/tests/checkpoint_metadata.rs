@@ -129,7 +129,7 @@ fn handle_bytes(handle: &Arc<dyn StreamStateHandle>) -> Vec<u8> {
 }
 
 #[test]
-fn golden_bytes_pin_format_v1_without_properties() {
+fn golden_bytes_pin_the_format_without_properties() {
     let metadata = CheckpointMetadata::new(5, Vec::new());
     let mut written = Vec::new();
     store_checkpoint_metadata(&metadata, &mut written, None).unwrap();
@@ -142,11 +142,13 @@ fn golden_bytes_pin_format_v1_without_properties() {
     expected.extend_from_slice(&0i32.to_be_bytes()); // operator state count
     expected.push(0); // properties presence
     assert_eq!(written, expected);
-    // Pinned as a byte literal, not just through the `HEADER_MAGIC_NUMBER`
-    // constant both sides share: "KRLC" in ASCII, so a change to the
-    // constant's value is caught here even though every other assertion
-    // in this file goes through the same constant on both sides.
-    assert_eq!(&written[0..4], b"KRLC");
+    // Pinned as byte literals, not just through the constants both sides share:
+    // Flink's `Checkpoints.HEADER_MAGIC_NUMBER` (0x4960672d) and
+    // `MetadataV3Serializer.VERSION` (3), so a change to either constant is caught
+    // here even though every other assertion in this file goes through the same
+    // constants on both sides.
+    assert_eq!(&written[0..4], &[0x49, 0x60, 0x67, 0x2d]);
+    assert_eq!(&written[4..8], &[0, 0, 0, 3]);
 
     let loaded = load_checkpoint_metadata(&mut written.as_slice(), &context(None)).unwrap();
     assert_eq!(loaded.checkpoint_id(), 5);
@@ -155,7 +157,7 @@ fn golden_bytes_pin_format_v1_without_properties() {
 }
 
 #[test]
-fn golden_bytes_pin_format_v1_with_properties() {
+fn golden_bytes_pin_the_format_with_properties() {
     let properties = CheckpointProperties::new(
         true,
         CheckpointType::CHECKPOINT,
@@ -245,6 +247,19 @@ fn an_unknown_checkpoint_type_ordinal_is_rejected() {
     );
 }
 
+/// Flink throws `IOException("invalid number of master states: N")` for a negative
+/// master-state count.
+#[test]
+fn a_negative_master_state_count_is_rejected() {
+    let mut written = Vec::new();
+    store_checkpoint_metadata(&CheckpointMetadata::new(7, Vec::new()), &mut written, None).unwrap();
+    // header (8) + checkpoint id (8), then the master state count.
+    written[16..20].copy_from_slice(&(-3i32).to_be_bytes());
+    let error = load_checkpoint_metadata(&mut written.as_slice(), &context(None)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "invalid number of master states: -3");
+}
+
 #[test]
 fn master_state_count_is_rejected_when_nonzero() {
     let mut bytes = Vec::new();
@@ -267,7 +282,9 @@ fn an_unexpected_magic_number_or_version_is_rejected() {
     wrong_magic.extend_from_slice(&0u32.to_be_bytes());
     let error = load_checkpoint_metadata(&mut wrong_magic.as_slice(), &context(None)).unwrap_err();
     assert!(
-        error.to_string().contains("magic number"),
+        error
+            .to_string()
+            .starts_with("Unexpected magic number. This can have multiple reasons: "),
         "unexpected error: {error}"
     );
 
@@ -276,11 +293,19 @@ fn an_unexpected_magic_number_or_version_is_rejected() {
     wrong_version.extend_from_slice(&2u32.to_be_bytes());
     let error =
         load_checkpoint_metadata(&mut wrong_version.as_slice(), &context(None)).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported checkpoint metadata format version 2"),
-        "unexpected error: {error}"
+    assert_eq!(
+        error.to_string(),
+        "Checkpoint metadata version 2 is known to Flink but not read by this port; only version 3 is supported"
+    );
+
+    let mut unknown_version = Vec::new();
+    unknown_version.extend_from_slice(&HEADER_MAGIC_NUMBER.to_be_bytes());
+    unknown_version.extend_from_slice(&9u32.to_be_bytes());
+    let error =
+        load_checkpoint_metadata(&mut unknown_version.as_slice(), &context(None)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Unrecognized checkpoint version number: 9"
     );
 }
 
@@ -292,7 +317,7 @@ fn a_negative_checkpoint_id_is_rejected() {
     bytes.extend_from_slice(&(-1i64).to_be_bytes());
     let error = load_checkpoint_metadata(&mut bytes.as_slice(), &context(None)).unwrap_err();
     assert!(
-        error.to_string().contains("invalid checkpoint id: -1"),
+        error.to_string().contains("invalid checkpoint ID: -1"),
         "unexpected error: {error}"
     );
 }
@@ -372,6 +397,144 @@ fn round_trips_a_coordinator_state_handle() {
     let restored = &loaded.operator_states()[0];
     let coordinator = restored.coordinator_state().unwrap();
     assert_eq!(coordinator.data(), b"coordinator payload");
+}
+
+/// A coordinator state whose handle carries `name`, as stored by the format.
+fn metadata_with_coordinator_handle_name(name: &str) -> CheckpointMetadata {
+    let mut state = OperatorState::new(OperatorId::new(1), 1, 1);
+    state
+        .set_coordinator_state(Some(Arc::new(ByteStreamStateHandle::new(name, vec![7]))))
+        .unwrap();
+    CheckpointMetadata::new(1, vec![state])
+}
+
+/// Strings are Java's modified UTF-8 (`DataOutputStream.writeUTF`): NUL is two bytes
+/// and a supplementary character is a six-byte surrogate pair.
+#[test]
+fn strings_are_written_as_java_modified_utf8() {
+    let name = "a\u{0}\u{1F600}";
+    let mut written = Vec::new();
+    store_checkpoint_metadata(
+        &metadata_with_coordinator_handle_name(name),
+        &mut written,
+        None,
+    )
+    .unwrap();
+    let encoded: [u8; 11] = [
+        0x00, 0x09, 0x61, 0xC0, 0x80, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80,
+    ];
+    assert!(
+        written
+            .windows(encoded.len())
+            .any(|window| window == encoded),
+        "{written:02x?}"
+    );
+    let loaded = load_checkpoint_metadata(&mut written.as_slice(), &context(None)).unwrap();
+    assert_eq!(
+        loaded.operator_states()[0]
+            .coordinator_state()
+            .unwrap()
+            .handle_name(),
+        name
+    );
+}
+
+/// Four-byte standard UTF-8 sequences are malformed in modified UTF-8, as `readUTF`
+/// reports them.
+#[test]
+fn standard_four_byte_utf8_is_rejected_when_reading_a_string() {
+    let mut written = Vec::new();
+    store_checkpoint_metadata(
+        &metadata_with_coordinator_handle_name("a\u{1F600}"),
+        &mut written,
+        None,
+    )
+    .unwrap();
+    let pair = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
+    let at = written
+        .windows(pair.len())
+        .position(|window| window == pair)
+        .expect("the surrogate pair is present");
+    let mut patched = written[..at - 3].to_vec();
+    patched.extend_from_slice(&5u16.to_be_bytes());
+    patched.push(0x61);
+    patched.extend_from_slice(&[0xF0, 0x9F, 0x98, 0x80]);
+    patched.extend_from_slice(&written[at + pair.len()..]);
+    let error = load_checkpoint_metadata(&mut patched.as_slice(), &context(None)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "malformed input around byte 1");
+}
+
+/// Loads a metadata file whose coordinator-state handle name is the given raw bytes,
+/// and returns the error.
+fn load_error_with_raw_name(raw: &[u8]) -> std::io::Error {
+    let mut written = Vec::new();
+    store_checkpoint_metadata(
+        &metadata_with_coordinator_handle_name("zq"),
+        &mut written,
+        None,
+    )
+    .unwrap();
+    let marker = [0x00, 0x02, b'z', b'q'];
+    let at = written
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("the name is present");
+    let mut patched = written[..at].to_vec();
+    patched.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+    patched.extend_from_slice(raw);
+    patched.extend_from_slice(&written[at + marker.len()..]);
+    load_checkpoint_metadata(&mut patched.as_slice(), &context(None)).unwrap_err()
+}
+
+/// `readUTF` reports malformed input with `UTFDataFormatException` texts: the position
+/// is the decoder's byte count after it consumed the lead byte (and, for a two- or
+/// three-byte sequence, the bytes it examined).
+#[test]
+fn malformed_modified_utf8_is_reported_with_read_utf_texts() {
+    let cases: [(&[u8], &str); 7] = [
+        // A two-byte lead whose continuation byte is not 10xxxxxx: count is 0 + 2.
+        (&[0xC3, 0x28], "malformed input around byte 2"),
+        // The same after one plain byte: count is 1 + 2.
+        (&[b'a', 0xC3, 0x28], "malformed input around byte 3"),
+        // A three-byte lead with a bad third byte: count is 0 + 3, reported as count - 1.
+        (&[0xE2, 0x82, 0x28], "malformed input around byte 2"),
+        // A three-byte lead with a bad second byte.
+        (&[0xE2, 0x28, 0xA1], "malformed input around byte 2"),
+        // A lead byte of 10xxxxxx or 1111xxxx: the position is the lead's own index.
+        (&[b'a', 0x80], "malformed input around byte 1"),
+        (&[0xF0, 0x9F, 0x98, 0x80], "malformed input around byte 0"),
+        // A sequence cut off by the end of the string.
+        (
+            &[b'a', 0xE2, 0x82],
+            "malformed input: partial character at end",
+        ),
+    ];
+    for (raw, message) in cases {
+        let error = load_error_with_raw_name(raw);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{raw:02x?}");
+        assert_eq!(error.to_string(), message, "{raw:02x?}");
+    }
+    let partial_two = load_error_with_raw_name(&[0xC3]);
+    assert_eq!(
+        partial_two.to_string(),
+        "malformed input: partial character at end"
+    );
+}
+
+/// `writeUTF` counts the modified encoding: NUL takes two bytes, so this string is
+/// too long though its standard UTF-8 form fits.
+#[test]
+fn a_string_too_long_in_modified_utf8_is_rejected_when_writing() {
+    let name = "\u{0}".repeat(40_000);
+    let mut written = Vec::new();
+    let error = store_checkpoint_metadata(
+        &metadata_with_coordinator_handle_name(&name),
+        &mut written,
+        None,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("too long"), "{error}");
 }
 
 #[test]
@@ -873,7 +1036,7 @@ fn negative_parallelism_and_parallelism_exceeding_max_are_rejected() {
     assert!(
         error
             .to_string()
-            .contains("parallelism 5 exceeds max parallelism 1"),
+            .contains("Parallelism 5 is not smaller or equal to max parallelism 1."),
         "unexpected error: {error}"
     );
 }
@@ -1112,31 +1275,55 @@ fn a_nonzero_result_subpartition_state_count_is_rejected() {
     );
 }
 
+/// Flink reads `dis.readInt() != 0` as "present": any nonzero presence int means the
+/// managed operator state follows.
 #[test]
-fn a_managed_operator_state_presence_other_than_zero_or_one_is_rejected() {
-    let mut body = empty_subtask_body();
-    body[0..4].copy_from_slice(&2i32.to_be_bytes()); // invalid presence
-    let bytes = metadata_with_one_subtask(&body);
-    let error = load_checkpoint_metadata(&mut bytes.as_slice(), &context(None)).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("invalid managed operator state presence 2"),
-        "unexpected error: {error}"
-    );
+fn any_nonzero_managed_operator_state_presence_means_present() {
+    let state =
+        operator_state_with_byte_handle(OperatorId::new(1), 1, 1, None, &[(0, vec![1, 2, 3])]);
+    let mut written = Vec::new();
+    store_checkpoint_metadata(&CheckpointMetadata::new(1, vec![state]), &mut written, None)
+        .unwrap();
+    // The presence int is followed by the partitionable-handle type byte.
+    let at = written
+        .windows(5)
+        .position(|window| window == [0, 0, 0, 1, 4])
+        .expect("the presence int is present");
+    for presence in [2i32, -7, i32::MAX] {
+        let mut patched = written.clone();
+        patched[at..at + 4].copy_from_slice(&presence.to_be_bytes());
+        let loaded = load_checkpoint_metadata(&mut patched.as_slice(), &context(None))
+            .unwrap_or_else(|error| panic!("presence {presence}: {error}"));
+        let restored = loaded.operator_states()[0].state(0).unwrap();
+        assert!(restored.managed_operator_state().is_some(), "{presence}");
+    }
 }
 
+/// The Koral checkpoint-properties section is flagged the same way: nonzero means
+/// present.
 #[test]
-fn a_checkpoint_properties_presence_other_than_zero_or_one_is_rejected() {
-    let mut bytes = metadata_with_one_subtask(&empty_subtask_body());
-    *bytes.last_mut().unwrap() = 2; // invalid properties presence, overwriting the trailing 0
-    let error = load_checkpoint_metadata(&mut bytes.as_slice(), &context(None)).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("invalid checkpoint properties presence 2"),
-        "unexpected error: {error}"
+fn any_nonzero_checkpoint_properties_presence_means_present() {
+    let properties = CheckpointProperties::new(
+        true,
+        CheckpointType::CHECKPOINT,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
     );
+    let metadata = CheckpointMetadata::new(1, Vec::new()).with_properties(properties);
+    let mut written = Vec::new();
+    store_checkpoint_metadata(&metadata, &mut written, None).unwrap();
+    // header (8) + checkpoint id (8) + master state count (4) + operator state count (4),
+    // then the properties presence byte.
+    let at = 24;
+    assert_eq!(written[at], 1, "the presence byte sits where expected");
+    let mut patched = written.clone();
+    patched[at] = 9;
+    let loaded = load_checkpoint_metadata(&mut patched.as_slice(), &context(None)).unwrap();
+    assert!(loaded.checkpoint_properties().is_some());
 }
 
 /// `exclusive_dir.join(relative_path)` would otherwise let an absolute or
@@ -1773,25 +1960,56 @@ fn trailing_bytes_after_a_complete_document_are_accepted() {
     assert_eq!(loaded.checkpoint_id(), 1);
 }
 
+/// Flink resolves the exclusive directory through `resolveCheckpointPointer`: a
+/// checkpoint directory, its `_metadata` file, a bare path and a `file:` path all name
+/// the same directory.
 #[test]
-fn resolve_checkpoint_exclusive_dir_strips_the_file_scheme_and_rejects_other_schemes() {
-    assert_eq!(
-        resolve_checkpoint_exclusive_dir("file:/base/job/chk-5").unwrap(),
-        std::path::PathBuf::from("/base/job/chk-5")
-    );
-    assert!(resolve_checkpoint_exclusive_dir("memory://job/chk-5").is_err());
-    assert!(resolve_checkpoint_exclusive_dir("/base/job/chk-5").is_err());
-    assert!(resolve_checkpoint_exclusive_dir("file:").is_err());
+fn the_exclusive_dir_is_resolved_like_flinks_checkpoint_pointer() {
+    let base = tempfile::tempdir().unwrap();
+    let checkpoint = base.path().join("job").join("chk-5");
+    std::fs::create_dir_all(&checkpoint).unwrap();
+    let metadata_file = checkpoint.join("_metadata");
+    std::fs::write(&metadata_file, b"x").unwrap();
+    let expected = checkpoint.clone();
+
+    for pointer in [
+        checkpoint.display().to_string(),
+        format!("{}/", checkpoint.display()),
+        format!("file:{}", checkpoint.display()),
+        format!("file://{}", checkpoint.display()),
+        metadata_file.display().to_string(),
+        format!("file:{}", metadata_file.display()),
+    ] {
+        assert_eq!(
+            resolve_checkpoint_exclusive_dir(&pointer).unwrap(),
+            expected,
+            "{pointer}"
+        );
+    }
 }
 
-/// Every pointer shape this port never produces is rejected, not loosely
-/// accepted: a relative path after the scheme, an authority component
-/// (`file://host/...`), and the empty-authority form (`file:///...`) that
-/// `file://` plus an absolute path would otherwise produce.
+/// An unsupported scheme, a missing path and a directory without `_metadata` fail with
+/// Flink's wrapper message and the resolver's own error as the cause.
 #[test]
-fn resolve_checkpoint_exclusive_dir_rejects_every_pointer_shape_this_port_never_writes() {
-    assert!(resolve_checkpoint_exclusive_dir("file:relative/x").is_err());
-    assert!(resolve_checkpoint_exclusive_dir("file://host/path").is_err());
-    assert!(resolve_checkpoint_exclusive_dir("file:///a/b").is_err());
-    assert!(resolve_checkpoint_exclusive_dir("file:/").is_ok());
+fn an_unresolvable_pointer_fails_with_flinks_wrapper_message() {
+    let base = tempfile::tempdir().unwrap();
+    let empty_dir = base.path().join("empty");
+    std::fs::create_dir(&empty_dir).unwrap();
+    for pointer in [
+        "memory://job/chk-5".to_owned(),
+        base.path().join("missing").display().to_string(),
+        empty_dir.display().to_string(),
+        String::new(),
+    ] {
+        let error = resolve_checkpoint_exclusive_dir(&pointer).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Could not parse external pointer as state base path",
+            "{pointer}"
+        );
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "the resolver's error is the cause of {pointer}"
+        );
+    }
 }

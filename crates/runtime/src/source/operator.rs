@@ -373,7 +373,9 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
     }
 
     pub fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) {
-        self.reader.notify_checkpoint_aborted(checkpoint_id);
+        self.reader
+            .notify_checkpoint_aborted(checkpoint_id)
+            .expect("the reader accepts the aborted checkpoint");
     }
 
     /// The last splits returned by [`Self::snapshot_state`].
