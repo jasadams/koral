@@ -30,7 +30,9 @@ pub trait DynamicTableSourceContext: Send + Sync {}
 pub trait ScanContext: DynamicTableSourceContext {}
 
 /// Flink `DynamicTableSource`.
-pub trait DynamicTableSource: Send + Sync {
+/// `Any` is a supertrait so a consumer can downcast to the concrete source, as Java
+/// casts do.
+pub trait DynamicTableSource: Any + Send + Sync {
     /// Flink `copy`.
     fn copy(&self) -> Box<dyn DynamicTableSource>;
 

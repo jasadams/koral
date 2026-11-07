@@ -18,6 +18,7 @@
 
 use crate::changelog::ChangelogMode;
 use koral_connector_api::Sink;
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -29,7 +30,8 @@ pub trait DynamicTableSinkContext: Send + Sync {
 }
 
 /// Flink `DynamicTableSink`.
-pub trait DynamicTableSink: Send + Sync {
+/// `Any` is a supertrait so a consumer can downcast to the concrete sink.
+pub trait DynamicTableSink: Any + Send + Sync {
     /// Flink `getChangelogMode`.
     fn changelog_mode(&self, requested_mode: &ChangelogMode) -> ChangelogMode;
 

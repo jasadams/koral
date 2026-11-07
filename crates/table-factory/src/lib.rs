@@ -26,9 +26,12 @@ pub mod changelog;
 pub mod connector;
 pub mod error;
 pub mod factories;
+pub mod factory_util;
 pub mod identifier;
 pub mod options;
 pub mod registry;
+#[cfg(feature = "test-utils")]
+pub mod test_utils;
 
 pub use catalog::{DataType, ResolvedCatalogTable};
 pub use changelog::{ChangelogMode, ChangelogModeBuilder};

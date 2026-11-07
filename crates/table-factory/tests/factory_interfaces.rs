@@ -532,6 +532,7 @@ impl EncodingFormat<String> for TestFormat {
 
 struct FormatFactoryFixture {
     options: Mutex<Vec<BTreeMap<String, String>>>,
+    encoding_options: Mutex<Vec<BTreeMap<String, String>>>,
 }
 
 impl Factory for FormatFactoryFixture {
@@ -569,8 +570,12 @@ impl EncodingFormatFactory<String> for FormatFactoryFixture {
     fn create_encoding_format(
         &self,
         _context: &dyn DynamicTableFactoryContext,
-        _format_options: &dyn ReadableConfig,
+        format_options: &dyn ReadableConfig,
     ) -> Result<Arc<dyn EncodingFormat<String>>, ValidationException> {
+        self.encoding_options
+            .lock()
+            .unwrap()
+            .push(format_options.to_map().into_iter().collect());
         Err(ValidationException::new("no encoder"))
     }
 }
@@ -579,6 +584,7 @@ impl EncodingFormatFactory<String> for FormatFactoryFixture {
 fn format_factories_pass_the_format_options_and_formats_get_the_row_type() {
     let factory = FormatFactoryFixture {
         options: Mutex::new(Vec::new()),
+        encoding_options: Mutex::new(Vec::new()),
     };
     let ctx = context(table(), FactoryRegistry::new());
     let mut options = Configuration::new();
@@ -594,6 +600,16 @@ fn format_factories_pass_the_format_options_and_formats_get_the_row_type() {
         format.create_runtime_decoder(&Contexts, ctx.catalog_table().schema()),
         "decoder"
     );
+    let recorded: &dyn Any = &*format;
+    assert_eq!(
+        *recorded
+            .downcast_ref::<TestFormat>()
+            .unwrap()
+            .decoded
+            .lock()
+            .unwrap(),
+        [2]
+    );
     assert!(FormatFactory::forward_options(&factory).is_empty());
     assert_eq!(
         factory
@@ -602,6 +618,10 @@ fn format_factories_pass_the_format_options_and_formats_get_the_row_type() {
             .unwrap()
             .to_string(),
         "no encoder"
+    );
+    assert_eq!(
+        *factory.encoding_options.lock().unwrap(),
+        [BTreeMap::from([("delimiter".to_owned(), ";".to_owned())])]
     );
     let encoder = TestFormat {
         mode: ChangelogMode::all(),
@@ -622,6 +642,7 @@ fn the_registry_keeps_registration_order_and_kinds() {
     });
     let format_factory = Arc::new(FormatFactoryFixture {
         options: Mutex::new(Vec::new()),
+        encoding_options: Mutex::new(Vec::new()),
     });
     let mut registry = FactoryRegistry::new();
     assert!(registry.is_empty());

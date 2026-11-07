@@ -43,7 +43,9 @@ struct Entry {
 }
 
 /// A factory found in the registry with the Rust type name it was registered under,
-/// which stands in for the factory class name Flink prints when discovery fails.
+/// which stands in for the factory class name Flink prints when discovery fails. The
+/// name comes from `std::any::type_name`, which is not a stable string: use it in
+/// diagnostics only.
 pub struct Registered<T: ?Sized> {
     type_name: &'static str,
     factory: Arc<T>,

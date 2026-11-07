@@ -23,9 +23,11 @@ use crate::catalog::DataType;
 use crate::changelog::ChangelogMode;
 use crate::connector::sink::DynamicTableSinkContext;
 use crate::connector::source::DynamicTableSourceContext;
+use std::any::Any;
 
 /// Flink `Format`.
-pub trait Format: Send + Sync {
+/// `Any` is a supertrait so a consumer can downcast to the concrete format.
+pub trait Format: Any + Send + Sync {
     /// Flink `getChangelogMode`.
     fn changelog_mode(&self) -> ChangelogMode;
 }

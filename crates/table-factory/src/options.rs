@@ -37,6 +37,11 @@ pub trait OptionHandle: Send + Sync {
     /// Flink `canBePrefixMap`.
     fn can_be_prefix_map(&self) -> bool;
 
+    /// Whether `config.get(option)` yields a value, the configured one or the default:
+    /// the null check of `FactoryUtil.validateFactoryOptions`. A value that cannot be
+    /// parsed is an error.
+    fn is_present(&self, config: &dyn ReadableConfig) -> Result<bool, ConfigError>;
+
     /// Reads and parses the option from `config`, failing as `ReadableConfig.get`
     /// does when the value cannot be parsed. An option that is not set is not an
     /// error: whether a required option is present is a separate check made with
@@ -59,6 +64,10 @@ impl<T: Clone + Send + Sync> OptionHandle for ConfigOption<T> {
 
     fn can_be_prefix_map(&self) -> bool {
         ConfigOption::can_be_prefix_map(self)
+    }
+
+    fn is_present(&self, config: &dyn ReadableConfig) -> Result<bool, ConfigError> {
+        config.get(self).map(|value| value.is_some())
     }
 
     fn validate_value(&self, config: &dyn ReadableConfig) -> Result<(), ConfigError> {
