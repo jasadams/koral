@@ -19,12 +19,25 @@
 
 use std::fmt;
 
+mod configuration;
 mod memory_size;
+mod option;
 mod splitter;
 mod time;
+mod utils;
+mod value;
 
+pub use configuration::{
+    Configuration, DelegatingConfiguration, ReadableConfig, ReadableConfigOptions,
+};
 pub use memory_size::{MemorySize, MemoryUnit};
+pub use option::{
+    ConfigOption, ConfigOptions, FallbackKey, ListConfigOptionBuilder, OptionBuilder,
+    TypedConfigOptionBuilder,
+};
 pub use time::TimeUtils;
+pub use utils::{ConfigurationUtils, GlobalConfiguration};
+pub use value::{ConfigEnum, ConfigValue, ToConfigString, ValueKind};
 
 /// A configuration parsing error. Flink throws checked/unchecked exceptions with
 /// these messages; the Rust boundary carries the same text in one error type.
