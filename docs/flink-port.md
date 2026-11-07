@@ -285,6 +285,12 @@ Only these are SQL-first or Rust-forced. Anything else is a bug or needs approva
 | `ResolvedCatalogTable` holds only the physical schema, primary key, partition keys and options, and does not validate the keys against the schema | The catalog and planner features are deferred; `primary_key_indexes` returns `-1` for an unknown column as `List.indexOf` does |
 | `FactoryUtil` is a module of free functions and helper structs over a `FactoryRegistry`: discovery messages say "factory registry" and name the Koral interface trait, ambiguous classes are the registered Rust type names (diagnostics only), the class loader parameter is the registry, enrichment options and forward-option merging are not ported, a returned error is wrapped but a panic is not caught, and unordered Java sets are iterated in declaration order; `register_*` take the concrete factory type | There are no classes, class loaders or service files. An 810-case stratified sample and further cases are embedded in the tests; a separate 22,500-input comparison of the pure helpers against the pinned Java (not checked in) agreed on every case. `FactoryUtilTest` has 40 tests: 23 ported, 17 skipped, each skip explained in the test header. The 3-parameter `validateFactoryOptions` is `validate_factory_options_with_option_sets`. The connector hint's "does neither implement" branch is unreachable because the registry holds only source and sink factories. An invalid enum option value has Flink's outer message, and its cause names the enum class and lists the `toString` of each constant (`Expected one of: [[on-event, on-periodic]]`), as `convertToEnum` does. The fixture sources, sinks and factories that return null or throw in Flink return fixed values or a `ValidationException` |
 | Not ported from `flink-table-common`: concrete formats, `DeserializationSchema`/`SerializationSchema` and their factory subclasses, `ParallelismProvider`, readable and writable metadata, the abilities interfaces, `TypeInformation`, `DataStructureConverter`, `ProviderContext`, `ObjectPath`/`toObjectPath`, the model-provider, connection, parallelism, SQL-gateway and workflow-scheduler options of `FactoryUtil`, `ProjectableDecodingFormat`, `CatalogTable.fromProperties`/`toProperties`, the catalog, module, model-provider and secret-store factories, `getEnrichmentOptions` | Out of scope for the factory interfaces; see the `table-factory` README |
+| `koral-connector-api::fs` ports the read side of `core.fs` (`Path`, `FileStatus`, `LocatedFileStatus`, `BlockLocation`, `FSDataInputStream`, `FileSystem`, `FileSystemFactory`, the local file system) over a `Uri` type that is the hierarchical subset of `java.net.URI` that `Path` uses. The write side, `FileSystem.initialize` and plugins, the `fs.default-scheme` option, the Hadoop fallback, the safety net, `ByteBufferReadable`, opaque URIs, query and fragment and the Windows branch of the local file system are not ported; `Path`'s constructors return `PathError` | Only the file source reads through it, and checkpoint storage writes through `runtime::core::fs`. 2,218 `Path` inputs agree with the logic of `Path` running on OpenJDK 25's `URI`. `Path::from_parts` fails where Java builds a `Path` from an opaque URI (a scheme containing a colon, or a path reading as `scheme:rest`); Java's `toString`, `toUri`, `hashCode` and `equals` work on it and `getName`, `getParent`, `depth` and `isAbsolute` throw. `PathTest` asserts the constructors' exception. The scheme registry replaces plugin loading; an unknown scheme gets Flink's message for a scheme that is not directly supported |
+| **Deferred unification:** `runtime::core::fs` (write side and recoverable streams) and `connector-api::fs` (read side) are two file system abstractions, where Flink has one `FileSystem` | The runtime trait and the new one share the names `open` and `exists` with different signatures, and eighteen test doubles besides `StdFileSystem` implement the runtime trait, so making one a subtrait of the other is not a small change. Rebuilding `runtime::core::fs` over `connector-api::fs`, including moving the runtime's `SnapshotPath` onto `fs::Path`, is the first next step |
+| `koral-connector-api::data` ports `DataOutputSerializer`, `DataInputDeserializer`, `StringValue` strings and the nullable-string helpers only; reading an unpaired UTF-16 surrogate fails | Nothing reads a stream; a Rust `String` cannot hold an unpaired surrogate. The bytes agree with the JDK's `writeUTF` and Flink's `StringValue.writeString` |
+| `SourceReaderContext::configuration` returns an owned `Configuration`; metrics, the class loader and job info stay absent | Flink's `getConfiguration`; the file source reads the reader options and `StreamFormat.FETCH_IO_SIZE` from it |
+| `koral-connector-base` ports `SourceReaderOptions` and the constructor of `SingleThreadMultiplexSourceReaderBase` that takes a `Configuration` | The file source reader builds itself from the task configuration; the options are Flink's |
+| `koral-connector-files` is the source side of `flink-connector-files`. Not ported: decompression (only the file-name suffixes), `RegexFileFilter` and the path-pattern constructors, the dynamic-filtering enumerators, charsets other than UTF-8, US-ASCII and ISO-8859-1, `TypeInformation`, `DynamicParallelismInference`, logging and metrics. `AbstractFileSource` is not generic in its split type, and the runtime handle for the reader is injected. Value equality and `Clone` on `FileSourceSplit` | Each reason is in the crate README: no decoders, regular-expression engine or charset support in the workspace, and the table layer owns the dynamic filtering data. A file whose name ends in a compression suffix fails to open instead of being read as plain data |
 
 The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 
@@ -295,7 +301,8 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `FutureCompletingBlockingQueue` | `connector-base` `handover` | Done |
 | `SplitFetcher`, `SplitFetcherManager`, fetch tasks | `connector-base` `fetcher` | Done |
 | `SourceReaderBase`, `SingleThreadMultiplexSourceReaderBase`, emitters, rate limiters | `connector-base` `reader` | Done |
-| `SourceReaderContext`, `SplitEnumeratorContext`, `ReaderInfo`, `SplitsAssignment` | `connector-api` `source` | Done |
+| `SourceReaderOptions`, `PipelineOptions.ALLOW_UNALIGNED_SOURCE_SPLITS` | `connector-base` `reader_options` | Done |
+| `SourceReaderContext` (including `getConfiguration`), `SplitEnumeratorContext`, `ReaderInfo`, `SplitsAssignment` | `connector-api` `source` | Done |
 | `InputStatus`, `SourceSplit`, `SourceEvent`, `SourceOutput`, `ReaderOutput` | `connector-api` `io`, `source` | Done |
 | `Watermark`, `WatermarkOutput`, `WatermarkGenerator`, `TimestampAssigner`, `WatermarkOutputMultiplexer` | `connector-api` `eventtime` | Done |
 | `Clock`, `SystemClock` | `connector-api` `util::clock` | Done |
@@ -309,6 +316,10 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `ProcessingTimeService` | `runtime` `processing_time` | Done (contract and deterministic test service; production driver not built) |
 | `Source`, `SplitEnumerator`, `SourceReader`, `Boundedness` | `connector-api` `source` | Done (interfaces) |
 | `SimpleVersionedSerializer`, `SimpleVersionedSerialization` | `connector-api` `io` | Done |
+| `DataOutputSerializer`, `DataInputDeserializer`, `StringValue` strings, nullable strings | `connector-api` `data` | Done (in-memory form) |
+| `Path`, `FileStatus`, `LocatedFileStatus`, `BlockLocation`, `FSDataInputStream`, `FileSystem`, `FileSystemFactory`, `LocalFileSystem` and its status, block location and stream | `connector-api` `fs` | Done for the read side (see the deviations table) |
+| `FileSource`, `AbstractFileSource`, the splits and their serializers, `PendingSplitsCheckpoint`, the assigners, the file enumerators, the static and continuous split enumerators, `FileSourceReader`, `StreamFormatAdapter`, `BulkFormat`, `StreamFormat`, `SimpleStreamFormat`, `TextLineInputFormat` and the `util` classes | `connector-files` | Done for the source side; decompression, regular-expression filters and dynamic filtering are deferred (see the crate README) |
+| File source behind `SourceOperator`, `SourceCoordinator` and the checkpoint coordinator, with a restore in a second OS process | `connector-conformance` | Done |
 | `OperatorCoordinator` (+ `Context`, `SubtaskGateway`, `Provider`), `ComponentClosingUtils` | `runtime` `coordination` | Done (see README for non-ports) |
 | `OperatorID`, `AbstractID`, `JobVertexID`, `ExecutionState` | `runtime` `jobgraph` | Done (see README for non-ports) |
 | Checkpoint value types and `CheckpointCoordinatorConfiguration` | `runtime` `checkpoint::value` | Done (see README for non-ports) |
@@ -339,8 +350,8 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | Checkpoint coordinator and storage, source/sink snapshot wiring | not started | Add when a runtime needs it, following Flink's barrier and notify-complete model |
 | `Factory`, `FormatFactory`, `DynamicTableFactory` and the source, sink and format factory interfaces, `ChangelogMode`, `ObjectIdentifier`, `ValidationException`, the source, sink and format interfaces, `SourceProvider`, `SinkV2Provider` | `table-factory` | Done. `FactoryUtil` and the test fixtures (`test_utils`, behind the `test-utils` feature) are done for table sources, sinks and formats |
 | `RowKind` | `connector-api` `types` | Done |
-| Concrete formats and connectors | not started | Add with the first concrete connector, following Flink's factory and `ConfigOption` style |
-| File and Kafka connectors | not started | Implement Flink's interfaces; guarantees are each connector's own and need real fault tests |
+| Concrete formats and connectors | the line-text format exists in `connector-files` | The rest follows Flink's factory and `ConfigOption` style |
+| File sink, Kafka connectors | not started | Implement Flink's interfaces; guarantees are each connector's own and need real fault tests |
 
 `docs/support-matrix.md` is the status authority and lists the tests. Exact
 upstream paths and the per-unit mapping are in the crate READMEs and the
@@ -367,9 +378,11 @@ of the ones we need.
 
 ## Next steps
 
-1. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
+1. Rebuild `runtime::core::fs` over `connector-api::fs`, including moving the runtime's
+   `SnapshotPath` onto `fs::Path`, so that there is one file system abstraction.
+2. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
    (passed on rerun and 100/100 repeats; cause unknown).
-2. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`
+3. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`
    wiring, in Flink's model. Row-based backpressure (previously `RowCredit`) returns
    when the runtime needs flow control.
-3. Then the file and Kafka connectors.
+4. Then the file sink and the Kafka connectors.

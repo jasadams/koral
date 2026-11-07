@@ -1,0 +1,1209 @@
+0180	ERR	malformed input around byte 1
+03e4a0d78480ee	ERR	malformed input around byte 3
+048026ea	ERR	malformed input around byte 1
+048083	ERR	malformed input around byte 1
+04e4	ERR	malformed input: partial character at end
+06bfe282acdfbf5ae697a5e0a080	ERR	malformed input around byte 1
+07fbe48029	ERR	malformed input around byte 1
+0980e4ecfafa	ERR	malformed input around byte 1
+0b80	ERR	malformed input around byte 1
+0b807ca0fdee28	ERR	malformed input around byte 1
+0c80c0	ERR	malformed input around byte 1
+0dc3f5eda0e4	ERR	malformed input around byte 3
+1096aa80a0e4e4	ERR	malformed input around byte 1
+11c3c3f0ed	ERR	malformed input around byte 3
+12	OK	0012
+12a0e4e414a0	ERR	malformed input around byte 1
+14	OK	0014
+15	OK	0015
+16ecd8ead4	ERR	malformed input around byte 3
+17bf8080e4	ERR	malformed input around byte 1
+19a0	ERR	malformed input around byte 1
+19eaa0e4	ERR	malformed input around byte 3
+19edfa808080e3	ERR	malformed input around byte 3
+1aa08091f9	ERR	malformed input around byte 1
+1ca8809c80ed16	ERR	malformed input around byte 1
+1cedd6a0	ERR	malformed input around byte 3
+1e80c3	ERR	malformed input around byte 1
+1eedc36bd9fa	ERR	malformed input around byte 3
+20a9	ERR	malformed input around byte 1
+20edc355e4c3	ERR	malformed input around byte 3
+22	OK	0022
+22eec3ecf6c5e5	ERR	malformed input around byte 3
+23e8a07dc380	ERR	malformed input around byte 3
+24c348	ERR	malformed input around byte 3
+24f2e4	ERR	malformed input around byte 1
+24f5	ERR	malformed input around byte 1
+28ede42af7	ERR	malformed input around byte 3
+2c	OK	002c
+2ddef9c3	ERR	malformed input around byte 3
+308042c3	ERR	malformed input around byte 1
+32c3ed	ERR	malformed input around byte 3
+33ede4ed	ERR	malformed input around byte 3
+34e4e3d0c3e4	ERR	malformed input around byte 3
+34eee4a0d4	ERR	malformed input around byte 3
+36a4c9c3	ERR	malformed input around byte 1
+36bfbfe0a080c3b1e697a5	ERR	malformed input around byte 1
+37b580	ERR	malformed input around byte 1
+3980eda0	ERR	malformed input around byte 1
+39da	ERR	malformed input: partial character at end
+39edc3	ERR	malformed input: partial character at end
+3ca0f4e4e4ea	ERR	malformed input around byte 1
+3dc316bfeda0	ERR	malformed input around byte 3
+40e6ededa0ed	ERR	malformed input around byte 3
+40e7c3a0c6a9	ERR	malformed input around byte 3
+418061c080	ERR	malformed input around byte 1
+4180c080	ERR	malformed input around byte 1
+4182acc3b1c3b1e282ace697a5	ERR	malformed input around byte 1
+41a080	ERR	malformed input around byte 1
+41a08061e69cac	ERR	malformed input around byte 1
+41a9	ERR	malformed input around byte 1
+42ea	ERR	malformed input: partial character at end
+43	OK	0043
+44d0bb0ec3c380	ERR	malformed input around byte 6
+44f4e5eee4c30f	ERR	malformed input around byte 1
+464a8023	ERR	malformed input around byte 2
+469fa0ed9c	ERR	malformed input around byte 1
+46edccd8	ERR	malformed input around byte 3
+4dc380fdfaed	ERR	malformed input around byte 3
+4e809fbfa5	ERR	malformed input around byte 1
+4fe7	ERR	malformed input: partial character at end
+50e69cac	OK	0050672c
+5250e080bfc3	ERR	malformed input: partial character at end
+52c3a0fde2	ERR	malformed input around byte 3
+57a0ed	ERR	malformed input around byte 1
+57d6c33d98c380	ERR	malformed input around byte 3
+58c3e4	ERR	malformed input around byte 3
+5a	OK	005a
+5a59c280c080	OK	005a005900800000
+5a5aefbfbf5ac3	ERR	malformed input: partial character at end
+5ac280dfbfe6e0a5efbfbfe697a5	ERR	malformed input around byte 7
+5ac3a9c280e697a5	OK	005a00e9008065e5
+5ac3a9c3a9	OK	005a00e900e9
+5ac3a9c3b1e69cace0e080c3b1	ERR	malformed input around byte 10
+5ac3b1c3a9c280c080e697a5	OK	005a00f100e90080000065e5
+5ac3b1df80	OK	005a00f107c0
+5ac3bfdfbfdfbf	OK	005a00ff07ff07ff
+5ac3e0	ERR	malformed input around byte 3
+5adfbf61e697a5e282ac	OK	005a07ff006165e520ac
+5adfbfc080e282ac	OK	005a07ff000020ac
+5adfbfe697a5c080c080efbfbf	OK	005a07ff65e500000000ffff
+5ae0a080	OK	005a0800
+5ae0a080c3a9	OK	005a080000e9
+5ae0a080c3a961	OK	005a080000e90061
+5ae0a080c3b161	OK	005a080000f10061
+5ae0a0e0e697a5	ERR	malformed input around byte 3
+5ae282ac	OK	005a20ac
+5ae282ace697a55abf9cacc280	ERR	malformed input around byte 8
+5ae697a5	OK	005a65e5
+5ae69cacefbfbfc080e6	ERR	malformed input: partial character at end
+5aef	ERR	malformed input: partial character at end
+5aefbfbfe697a5	OK	005affff65e5
+5aefffbfc3b1e69cac	ERR	malformed input around byte 3
+5af0bfc280	ERR	malformed input around byte 1
+5aff	ERR	malformed input around byte 1
+61	OK	0061
+615a	OK	0061005a
+615a5ac2	ERR	malformed input: partial character at end
+616161dfbfc3a9e69cac	OK	00610061006107ff00e9672c
+6180bf	ERR	malformed input around byte 1
+61bfa9	ERR	malformed input around byte 1
+61c08061	OK	006100000061
+61c08062	OK	006100000062
+61c080e697a5c3b1df	ERR	malformed input: partial character at end
+61c2	ERR	malformed input: partial character at end
+61c280	OK	00610080
+61c280e282ac16b161	ERR	malformed input around byte 7
+61c3	ERR	malformed input: partial character at end
+61c3a9dfbfe0a080	OK	006100e907ff0800
+61c3a9dfbfe697a5efbfbf	OK	006100e907ff65e5ffff
+61c3a9e627a55ae0a080	ERR	malformed input around byte 5
+61c3b1e0a080e0a080	OK	006100f108000800
+61c3b1e69cace0	ERR	malformed input: partial character at end
+61dfbfc3a9e697a5	OK	006107ff00e965e5
+61dfbfe0a080e69cace2	ERR	malformed input: partial character at end
+61dfbfe282ac	OK	006107ff20ac
+61e0a080bfa080e697a5	ERR	malformed input around byte 4
+61e0a080efbfbfe0a0805ae69cf0	ERR	malformed input around byte 13
+61e282ace69c41e697a5e697a5	ERR	malformed input around byte 6
+61e60bac61dfbf	ERR	malformed input around byte 3
+61e69741efbfbf	ERR	malformed input around byte 3
+61e697a5c3a9c280c3a9	OK	006165e500e9008000e9
+61e69cac	OK	0061672c
+61e69cac5ac280e282ace282ac	OK	0061672c005a008020ac20ac
+61e69cace282ace0a080	OK	0061672c20ac0800
+62f0b8a0f8	ERR	malformed input around byte 1
+632041a9ada0e4	ERR	malformed input around byte 3
+64f5f8e3e4	ERR	malformed input around byte 1
+66c580	OK	00660140
+69eafe	ERR	malformed input: partial character at end
+69ebed	ERR	malformed input: partial character at end
+6bc280	OK	006b0080
+6c53a0a0	ERR	malformed input around byte 2
+6dcfedc3e2ed	ERR	malformed input around byte 3
+6fefa0d2	ERR	malformed input around byte 3
+72d2ed80daed	ERR	malformed input around byte 3
+73ed309c78	ERR	malformed input around byte 3
+75c3e4	ERR	malformed input around byte 3
+76	OK	0076
+78ede6a0ff	ERR	malformed input around byte 3
+7de485ede432	ERR	malformed input around byte 3
+7f	OK	007f
+80	ERR	malformed input around byte 0
+800ac2	ERR	malformed input around byte 0
+8011c3edf8a0	ERR	malformed input around byte 0
+801bea7fe48070	ERR	malformed input around byte 0
+80211b8080	ERR	malformed input around byte 0
+8027c3	ERR	malformed input around byte 0
+802ca084	ERR	malformed input around byte 0
+8032	ERR	malformed input around byte 0
+8043a0	ERR	malformed input around byte 0
+805ce3fb	ERR	malformed input around byte 0
+806cfc	ERR	malformed input around byte 0
+807a	ERR	malformed input around byte 0
+8080	ERR	malformed input around byte 0
+8080c080	ERR	malformed input around byte 0
+8080c3a95a61	ERR	malformed input around byte 0
+8080c3e5	ERR	malformed input around byte 0
+8080e0a080	ERR	malformed input around byte 0
+8080e63094e4c3	ERR	malformed input around byte 0
+8082ace0a080	ERR	malformed input around byte 0
+8083	ERR	malformed input around byte 0
+809ec380f8c0	ERR	malformed input around byte 0
+80a0	ERR	malformed input around byte 0
+80a016	ERR	malformed input around byte 0
+80a0a0a0f080ed	ERR	malformed input around byte 0
+80a0a69e80c3	ERR	malformed input around byte 0
+80a0b4	ERR	malformed input around byte 0
+80a0c3f0	ERR	malformed input around byte 0
+80a0e4	ERR	malformed input around byte 0
+80a5f63da08d80	ERR	malformed input around byte 0
+80a6da27c3e4	ERR	malformed input around byte 0
+80c3	ERR	malformed input around byte 0
+80c3abf1	ERR	malformed input around byte 0
+80c3c2	ERR	malformed input around byte 0
+80c3e409e4a0	ERR	malformed input around byte 0
+80c71ac6f4a0	ERR	malformed input around byte 0
+80cb	ERR	malformed input around byte 0
+80e4	ERR	malformed input around byte 0
+80e4a0	ERR	malformed input around byte 0
+80e4c3c3ff	ERR	malformed input around byte 0
+80e4fcc3f0fd91	ERR	malformed input around byte 0
+80e6e4ed	ERR	malformed input around byte 0
+80e7a0e6a0a0	ERR	malformed input around byte 0
+80e8f9f2d1	ERR	malformed input around byte 0
+80ed80c3c380e4	ERR	malformed input around byte 0
+80ed80c3e4e4	ERR	malformed input around byte 0
+80eda0ec80	ERR	malformed input around byte 0
+80edc3	ERR	malformed input around byte 0
+80ede2	ERR	malformed input around byte 0
+80edef	ERR	malformed input around byte 0
+80edf3fda1c3	ERR	malformed input around byte 0
+80f2cccf2b80da	ERR	malformed input around byte 0
+80f2eba0	ERR	malformed input around byte 0
+80f3808080	ERR	malformed input around byte 0
+80f4e4f4e3e480	ERR	malformed input around byte 0
+80f680e458a0	ERR	malformed input around byte 0
+80f9c3a0	ERR	malformed input around byte 0
+80fa	ERR	malformed input around byte 0
+80fa80d6	ERR	malformed input around byte 0
+80fd	ERR	malformed input around byte 0
+80fd80	ERR	malformed input around byte 0
+81d6c7a0ef	ERR	malformed input around byte 0
+82	ERR	malformed input around byte 0
+83	ERR	malformed input around byte 0
+8334	ERR	malformed input around byte 0
+83a0ccc3f2f6c3	ERR	malformed input around byte 0
+83e9e4f74ec3af	ERR	malformed input around byte 0
+8580c3	ERR	malformed input around byte 0
+85e4feed83	ERR	malformed input around byte 0
+87	ERR	malformed input around byte 0
+88a085	ERR	malformed input around byte 0
+89edc1c980	ERR	malformed input around byte 0
+8a80cd275006c3	ERR	malformed input around byte 0
+8a80e2	ERR	malformed input around byte 0
+8a8dc40c	ERR	malformed input around byte 0
+8ac3e080e4	ERR	malformed input around byte 0
+8b51e4e5e4e3	ERR	malformed input around byte 0
+8dfe28c3dcf8	ERR	malformed input around byte 0
+8e	ERR	malformed input around byte 0
+8f7f800fa0edbe	ERR	malformed input around byte 0
+90c3f7	ERR	malformed input around byte 0
+91	ERR	malformed input around byte 0
+924ea0dfb8	ERR	malformed input around byte 0
+92cd	ERR	malformed input around byte 0
+93ecd264	ERR	malformed input around byte 0
+97e8	ERR	malformed input around byte 0
+98f780cd9fe4	ERR	malformed input around byte 0
+9aa0	ERR	malformed input around byte 0
+9aa6fce4ef	ERR	malformed input around byte 0
+9ca0	ERR	malformed input around byte 0
+9ce480ec	ERR	malformed input around byte 0
+9cededdef3	ERR	malformed input around byte 0
+9d	ERR	malformed input around byte 0
+9edd80d3a0fd	ERR	malformed input around byte 0
+9efc1e69c3a0b9	ERR	malformed input around byte 0
+9fedf7e687d7	ERR	malformed input around byte 0
+9ffb71e4c6f9	ERR	malformed input around byte 0
+a0	ERR	malformed input around byte 0
+a01658ed9c	ERR	malformed input around byte 0
+a018e2	ERR	malformed input around byte 0
+a032df80	ERR	malformed input around byte 0
+a05ce4ed4fdffd	ERR	malformed input around byte 0
+a064c3c3edf4	ERR	malformed input around byte 0
+a080	ERR	malformed input around byte 0
+a08080eecfe4	ERR	malformed input around byte 0
+a080c1ed	ERR	malformed input around byte 0
+a080d4ed	ERR	malformed input around byte 0
+a080e4a0a08080	ERR	malformed input around byte 0
+a080e9	ERR	malformed input around byte 0
+a082ed1791e761	ERR	malformed input around byte 0
+a08ceda0ede4e8	ERR	malformed input around byte 0
+a08fed75e4	ERR	malformed input around byte 0
+a094	ERR	malformed input around byte 0
+a0a0	ERR	malformed input around byte 0
+a0a08041c7d0	ERR	malformed input around byte 0
+a0a098f8e450a3	ERR	malformed input around byte 0
+a0a0b3	ERR	malformed input around byte 0
+a0a0d0f4	ERR	malformed input around byte 0
+a0a0fb80c3e6e4	ERR	malformed input around byte 0
+a0a3e4	ERR	malformed input around byte 0
+a0a8faa0ecc9e4	ERR	malformed input around byte 0
+a0ae	ERR	malformed input around byte 0
+a0bca7	ERR	malformed input around byte 0
+a0c3a8a1c304	ERR	malformed input around byte 0
+a0c3d8e4c3	ERR	malformed input around byte 0
+a0c3e5	ERR	malformed input around byte 0
+a0c3eda080e4cb	ERR	malformed input around byte 0
+a0c680cd99	ERR	malformed input around byte 0
+a0c82964e4	ERR	malformed input around byte 0
+a0cace	ERR	malformed input around byte 0
+a0d180b6e4	ERR	malformed input around byte 0
+a0d1a0c3eddc	ERR	malformed input around byte 0
+a0d3c5dc80e4c7	ERR	malformed input around byte 0
+a0de	ERR	malformed input around byte 0
+a0e3a7	ERR	malformed input around byte 0
+a0e480cbededf4	ERR	malformed input around byte 0
+a0e4c380e0c3	ERR	malformed input around byte 0
+a0e4da	ERR	malformed input around byte 0
+a0e4e4	ERR	malformed input around byte 0
+a0e4e4fda080	ERR	malformed input around byte 0
+a0e4feede4	ERR	malformed input around byte 0
+a0e8fa	ERR	malformed input around byte 0
+a0ed	ERR	malformed input around byte 0
+a0ed80edc3ed	ERR	malformed input around byte 0
+a0edc269fff6c3	ERR	malformed input around byte 0
+a0ede4e4	ERR	malformed input around byte 0
+a0edede4ed	ERR	malformed input around byte 0
+a0eee6cef2ef80	ERR	malformed input around byte 0
+a0efe4	ERR	malformed input around byte 0
+a0f1edecb0	ERR	malformed input around byte 0
+a0f3f0c29bec	ERR	malformed input around byte 0
+a0f440d3	ERR	malformed input around byte 0
+a0f5fbe4a0	ERR	malformed input around byte 0
+a0f7d0eaaae4	ERR	malformed input around byte 0
+a0fcc3c3e4ed	ERR	malformed input around byte 0
+a14cc2ed	ERR	malformed input around byte 0
+a2c38fecdebde4	ERR	malformed input around byte 0
+a4	ERR	malformed input around byte 0
+a4ededc3e4d6	ERR	malformed input around byte 0
+a580ed9780	ERR	malformed input around byte 0
+a6a080e4	ERR	malformed input around byte 0
+a6a0a057e4ed	ERR	malformed input around byte 0
+a7a01b	ERR	malformed input around byte 0
+a7d0	ERR	malformed input around byte 0
+a8c9cf	ERR	malformed input around byte 0
+a9e4ed80	ERR	malformed input around byte 0
+aa09c3a0	ERR	malformed input around byte 0
+aae4a0f4eded	ERR	malformed input around byte 0
+abc3beed	ERR	malformed input around byte 0
+abc3ed	ERR	malformed input around byte 0
+ac72e7cf	ERR	malformed input around byte 0
+acecf1f075c2	ERR	malformed input around byte 0
+ad	ERR	malformed input around byte 0
+ada0	ERR	malformed input around byte 0
+ae05f8dec3e6a0	ERR	malformed input around byte 0
+af	ERR	malformed input around byte 0
+af15	ERR	malformed input around byte 0
+afe4dde4e4f1a0	ERR	malformed input around byte 0
+b0c2c3	ERR	malformed input around byte 0
+b14f42	ERR	malformed input around byte 0
+b1a08a54c6e4ed	ERR	malformed input around byte 0
+b1a5e4edc3e9	ERR	malformed input around byte 0
+b1c3	ERR	malformed input around byte 0
+b1c36bede4	ERR	malformed input around byte 0
+b2ed	ERR	malformed input around byte 0
+b2ed3090	ERR	malformed input around byte 0
+b3ede4e40f	ERR	malformed input around byte 0
+b4b74c	ERR	malformed input around byte 0
+b5809aede0a0bd	ERR	malformed input around byte 0
+b5d5b7e4a0d1	ERR	malformed input around byte 0
+b632c3a0a0	ERR	malformed input around byte 0
+b8c3ede480c8ed	ERR	malformed input around byte 0
+b8d2fba0e4e7	ERR	malformed input around byte 0
+b8fca0a0f3	ERR	malformed input around byte 0
+b9fb	ERR	malformed input around byte 0
+bac3	ERR	malformed input around byte 0
+bb	ERR	malformed input around byte 0
+bf	ERR	malformed input around byte 0
+bf5ac3b1	ERR	malformed input around byte 0
+bf80	ERR	malformed input around byte 0
+bf8061	ERR	malformed input around byte 0
+bf8061e697a5615a	ERR	malformed input around byte 0
+bf80c3a9e0a0805a	ERR	malformed input around byte 0
+bf82acc280dfbf	ERR	malformed input around byte 0
+bfb1	ERR	malformed input around byte 0
+bfb1dfbf	ERR	malformed input around byte 0
+c0	ERR	malformed input: partial character at end
+c041dfbfc280	ERR	malformed input around byte 2
+c080	OK	0000
+c0805a	OK	0000005a
+c0805ac280	OK	0000005a0080
+c0805ac327c080	ERR	malformed input around byte 5
+c0805ae69cacc2e0	ERR	malformed input around byte 8
+c0805aefbff0	ERR	malformed input around byte 5
+c08061	OK	00000061
+c08061c280c080	OK	0000006100800000
+c08061dfbfe0a080c280	OK	0000006107ff08000080
+c08061e69cacc080	OK	00000061672c0000
+c080c08061	OK	000000000061
+c080c080c08061e69cacdfbf	OK	0000000000000061672c07ff
+c080c080c3b1efbfbf	OK	0000000000f1ffff
+c080c280	OK	00000080
+c080c2ffe697a5	ERR	malformed input around byte 4
+c080c3a96161dfbf	OK	000000e90061006107ff
+c080c3a9e697a5efbfbf	OK	000000e965e5ffff
+c080c3a9efbfbfff82acc280	ERR	malformed input around byte 7
+c080c3b1	OK	000000f1
+c080c3b161ef41bf5a	ERR	malformed input around byte 7
+c080c3b1efc0bf	ERR	malformed input around byte 6
+c080c3c3	ERR	malformed input around byte 4
+c080dfbfc280	OK	000007ff0080
+c080dfbfe0	ERR	malformed input: partial character at end
+c080dfbfefbfbfc3a9c3a9	OK	000007ffffff00e900e9
+c080dfbfefbfbfefbfbfe69cac	OK	000007ffffffffff672c
+c080dfe0efbfbfc3b1e697a5efbfbf	ERR	malformed input around byte 4
+c080e0a0	ERR	malformed input: partial character at end
+c080e0a080dfbfc080e69cacefbfbf	OK	0000080007ff0000672cffff
+c080e0a080e69cacefbfbfc3b1c280	OK	00000800672cffff00f10080
+c080e0a0f0	ERR	malformed input around byte 4
+c080e697a5	OK	000065e5
+c080e697a5c280dfbf	OK	000065e5008007ff
+c080efbfbf5ac280e282	ERR	malformed input: partial character at end
+c080efbfbf5ae69cac61c3a9	OK	0000ffff005a672c006100e9
+c080f0a9	ERR	malformed input around byte 2
+c080f0bfbf	ERR	malformed input around byte 2
+c097a5	ERR	malformed input around byte 2
+c0a080	ERR	malformed input around byte 2
+c0a9c3a9c3b15ac3a9e697a5	OK	002900e900f1005a00e965e5
+c0bfe69cace282ace69cace0a080	OK	003f672c20ac672c0800
+c0c0	ERR	malformed input around byte 2
+c0dfbfc3b15a	ERR	malformed input around byte 2
+c0e492e4	ERR	malformed input around byte 2
+c0ede4b4	ERR	malformed input around byte 2
+c1	ERR	malformed input: partial character at end
+c1808004a0f6	ERR	malformed input around byte 2
+c1aaede42a37f4	ERR	malformed input around byte 4
+c1bd	OK	007d
+c2	ERR	malformed input: partial character at end
+c280	OK	0080
+c2805a	OK	0080005a
+c2805a5ae697a5efbfbfc280	OK	0080005a005a65e5ffff0080
+c28061	OK	00800061
+c28061c280c080c3a9	OK	008000610080000000e9
+c28061f0a961	ERR	malformed input around byte 3
+c280c0b1c28061e282ace697a5	OK	008000310080006120ac65e5
+c280c0dfbfc3b1c280	ERR	malformed input around byte 4
+c280c280	OK	00800080
+c280c280c3b1c080f0a080	ERR	malformed input around byte 8
+c280c3a9c280e282ac	OK	008000e9008020ac
+c280c3a9c3a95a	OK	008000e900e9005a
+c280c3a9c3a9efbfbf	OK	008000e900e9ffff
+c280c3a9c3b1e697a5ffa080	ERR	malformed input around byte 9
+c280c3a9efbfbf	OK	008000e9ffff
+c280c3b1	OK	008000f1
+c280c3b1dfbfe282ace0a0	ERR	malformed input: partial character at end
+c280c3b1ffc080	ERR	malformed input around byte 4
+c280dfbf	OK	008007ff
+c280dfbff080	ERR	malformed input around byte 4
+c280e0a080c3b1c3a9c3a9	OK	0080080000f100e900e9
+c280e282ac61dfbfe69cac	OK	008020ac006107ff672c
+c280e282ac7980	ERR	malformed input around byte 6
+c280e282acdfbfe282acc3a9	OK	008020ac07ff20ac00e9
+c280e282acefbfbf61c080	OK	008020acffff00610000
+c280e282bfe282acc280	OK	008020bf20ac0080
+c280e459c3	ERR	malformed input around byte 4
+c280e697a55a61	OK	008065e5005a0061
+c280e697a561c280	OK	008065e500610080
+c280e697a561dfbfc280e69cac	OK	008065e5006107ff0080672c
+c280e69cac61e69cac5a	OK	0080672c0061672c005a
+c280e69cacbf80	ERR	malformed input around byte 5
+c280efbfbf	OK	0080ffff
+c280efbfbfc280efbfbf	OK	0080ffff0080ffff
+c280efbfbfc3a95a	OK	0080ffff00e9005a
+c280efbfbfe69cac	OK	0080ffff672c
+c2cbe46f	ERR	malformed input around byte 2
+c2e0	ERR	malformed input around byte 2
+c2fb	ERR	malformed input around byte 2
+c3	ERR	malformed input: partial character at end
+c318	ERR	malformed input around byte 2
+c34161	ERR	malformed input around byte 2
+c34ae4	ERR	malformed input around byte 2
+c3513080	ERR	malformed input around byte 2
+c357e8c3f421	ERR	malformed input around byte 2
+c380	OK	00c0
+c38034c780a0f5	ERR	malformed input around byte 5
+c3805ae69cac5a	OK	00c0005a672c005a
+c38080e0	ERR	malformed input around byte 2
+c38080ffed	ERR	malformed input around byte 2
+c3809f	ERR	malformed input around byte 2
+c380a0c9e480e4	ERR	malformed input around byte 2
+c380c3c380	ERR	malformed input around byte 4
+c380c3e4a0	ERR	malformed input around byte 4
+c380dfbfc3a9	OK	00c007ff00e9
+c380eda0e4fce0	ERR	malformed input around byte 4
+c382f3b7c3ed80	ERR	malformed input around byte 2
+c38ae480f4a0	ERR	malformed input around byte 4
+c38f	OK	00cf
+c3a0	OK	00e0
+c3a04ee554c2	ERR	malformed input around byte 5
+c3a080a8e4c3	ERR	malformed input around byte 2
+c3a0a0a0e0	ERR	malformed input around byte 2
+c3a0ed9580	OK	00e0d540
+c3a0fda0a0	ERR	malformed input around byte 2
+c3a7e4a0f4f2	ERR	malformed input around byte 4
+c3a9	OK	00e9
+c3a94180e697a5	ERR	malformed input around byte 3
+c3a941bfbf61	ERR	malformed input around byte 3
+c3a95ac3b1dfbfc080f0a9	ERR	malformed input around byte 9
+c3a95adfbf61e0a080e69cac	OK	00e9005a07ff00610800672c
+c3a95ae69cacc080e282ac	OK	00e9005a672c000020ac
+c3a961	OK	00e90061
+c3a9c080e69cac	OK	00e90000672c
+c3a9c0e0c280c3b161e697a5	ERR	malformed input around byte 4
+c3a9c23cc3b1e69cace282acdfbf	ERR	malformed input around byte 4
+c3a9c280e69cacdfbf	OK	00e90080672c07ff
+c3a9c3	ERR	malformed input: partial character at end
+c3a9c3a9c3a95ae6	ERR	malformed input: partial character at end
+c3a9c3a9e282ac	OK	00e900e920ac
+c3a9c3b1	OK	00e900f1
+c3a9c3b141a961	ERR	malformed input around byte 5
+c3a9c3b1c3b1e0a080e69cac	OK	00e900f100f10800672c
+c3a9c3b1e282ac5a61e0a080	OK	00e900f120ac005a00610800
+c3a9dfbf5adfbfdf	ERR	malformed input: partial character at end
+c3a9dfbfc080	OK	00e907ff0000
+c3a9dfbfefbfbfe697a5e697a5	OK	00e907ffffff65e565e5
+c3a9dff0c080e282acdfbfc280	ERR	malformed input around byte 4
+c3a9e0a080c3a9dfbfefbfbfe282ac	OK	00e9080000e907ffffff20ac
+c3a9e0a080c3a9e0a080efbfbfe697a5	OK	00e9080000e90800ffff65e5
+c3a9e0a080dfbfe0a080c341c080	ERR	malformed input around byte 12
+c3a9e0a080e680acc3b1dfbf	OK	00e90800602c00f107ff
+c3a9e2	ERR	malformed input: partial character at end
+c3a9e282ac	OK	00e920ac
+c3a9e282acc3a9c3a9c3a9c080	OK	00e920ac00e900e900e90000
+c3a9e697	ERR	malformed input: partial character at end
+c3a9e697a561e061dfbf	ERR	malformed input around byte 8
+c3a9e697a5c080c3b1	OK	00e965e5000000f1
+c3a9e697a5c28061	OK	00e965e500800061
+c3a9e697a5efbfbfc3a9c08061	OK	00e965e5ffff00e900000061
+c3a9e69cac	OK	00e9672c
+c3a9e69cacc080	OK	00e9672c0000
+c3a9e69cacc3b161e0a080	OK	00e9672c00f100610800
+c3a9e69cf0	ERR	malformed input around byte 4
+c3a9efbfbfc3a9c3b1c3b1c2c0	ERR	malformed input around byte 13
+c3a9efbfbfdfbfefbfbfe69c38e697a5	ERR	malformed input around byte 12
+c3a9eff0bfdfbfc280	ERR	malformed input around byte 4
+c3b1	OK	00f1
+c3b141b1	ERR	malformed input around byte 3
+c3b15a	OK	00f1005a
+c3b15aefbfbfc2805a	OK	00f1005affff0080005a
+c3b161	OK	00f10061
+c3b16161c28080a080	ERR	malformed input around byte 6
+c3b1c080	OK	00f10000
+c3b1c0806161c280c280	OK	00f100000061006100800080
+c3b1c080efbfbfc2	ERR	malformed input: partial character at end
+c3b1c28041b1	ERR	malformed input around byte 5
+c3b1c280dfbfe0a0	ERR	malformed input: partial character at end
+c3b1c3	ERR	malformed input: partial character at end
+c3b1c3a9c3b1	OK	00f100e900f1
+c3b1c3a9dfbf4182ac	ERR	malformed input around byte 7
+c3b1c3a9e0a080efbfbfc080e69cac	OK	00f100e90800ffff0000672c
+c3b1c3b1	OK	00f100f1
+c3b1c3b161c3a9c3b1c3b1	OK	00f100f1006100e900f100f1
+c3b1c3b1a2e0a080	ERR	malformed input around byte 4
+c3b1c3b1c3a95ac3b1	OK	00f100f100e9005a00f1
+c3b1dfbf	OK	00f107ff
+c3b1dfbfdfbf61e0a080	OK	00f107ff07ff00610800
+c3b1e0a080c280e697ff	ERR	malformed input around byte 9
+c3b1e0a080e0a080dfbf5ae0a080	OK	00f10800080007ff005a0800
+c3b1e0a080efc0bfe0a080	ERR	malformed input around byte 7
+c3b1e282acc080e0a9	ERR	malformed input: partial character at end
+c3b1e680acc280	OK	00f1602c0080
+c3b1e697a55aefbfbfc3b1e69cac	OK	00f165e5005affff00f1672c
+c3b1e697a561e0a080c280e282ac	OK	00f165e500610800008020ac
+c3b1e697a5e69cacefbf49	ERR	malformed input around byte 10
+c3b1e69cacc0805a61	OK	00f1672c0000005a0061
+c3b1e69cacc3a9c28061f080	ERR	malformed input around byte 10
+c3b1e69cace0a080	OK	00f1672c0800
+c3b1e6f0ac	ERR	malformed input around byte 4
+c3b1efbfbf8082ac	ERR	malformed input around byte 5
+c3b1efbfbfe6	ERR	malformed input: partial character at end
+c3be7080c3	ERR	malformed input around byte 3
+c3bf	OK	00ff
+c3bfc3a9c3a9e282ac61	OK	00ff00e900e920ac0061
+c3bfe0a080c280e697a561	OK	00ff0800008065e50061
+c3c061e282ac	ERR	malformed input around byte 2
+c3c3	ERR	malformed input around byte 2
+c3c3c3a280c3	ERR	malformed input around byte 2
+c3c3c3d9	ERR	malformed input around byte 2
+c3c3e4	ERR	malformed input around byte 2
+c3c3ed	ERR	malformed input around byte 2
+c3c3eda0c7	ERR	malformed input around byte 2
+c3c3edfa80	ERR	malformed input around byte 2
+c3c3f1ed	ERR	malformed input around byte 2
+c3c3fe	ERR	malformed input around byte 2
+c3cef4	ERR	malformed input around byte 2
+c3dbe43fe4a0f4	ERR	malformed input around byte 2
+c3dd	ERR	malformed input around byte 2
+c3e0	ERR	malformed input around byte 2
+c3e2e5c3d6ed	ERR	malformed input around byte 2
+c3e4	ERR	malformed input around byte 2
+c3e480	ERR	malformed input around byte 2
+c3e4c397f5	ERR	malformed input around byte 2
+c3e4c3ed	ERR	malformed input around byte 2
+c3e4d674	ERR	malformed input around byte 2
+c3e4f4c378e0	ERR	malformed input around byte 2
+c3e4f7f2ed	ERR	malformed input around byte 2
+c3e5e480e4ed	ERR	malformed input around byte 2
+c3e8f2f5	ERR	malformed input around byte 2
+c3ebaa95	ERR	malformed input around byte 2
+c3ece4a0e4	ERR	malformed input around byte 2
+c3ed8f	ERR	malformed input around byte 2
+c3edc37fef	ERR	malformed input around byte 2
+c3edc9e4	ERR	malformed input around byte 2
+c3ee25e4a0ed	ERR	malformed input around byte 2
+c3f0	ERR	malformed input around byte 2
+c3f0e180	ERR	malformed input around byte 2
+c3f3e41ee848	ERR	malformed input around byte 2
+c3f56cc3e4	ERR	malformed input around byte 2
+c3fcf6d3e4a095	ERR	malformed input around byte 2
+c3fee3e4c3e4be	ERR	malformed input around byte 2
+c3feec	ERR	malformed input around byte 2
+c3ff5a	ERR	malformed input around byte 2
+c3ff80	ERR	malformed input around byte 2
+c4805780d1c7a3	ERR	malformed input around byte 3
+c4c3e4872ea044	ERR	malformed input around byte 2
+c4ff80ecc3a0	ERR	malformed input around byte 2
+c5a0b3d3c30b	ERR	malformed input around byte 2
+c7caa0	ERR	malformed input around byte 2
+c7eca0a0fc80ed	ERR	malformed input around byte 2
+c880e480e4d0	ERR	malformed input around byte 4
+c8a03becedbc	ERR	malformed input around byte 5
+c8e8ed80	ERR	malformed input around byte 2
+c8f5	ERR	malformed input around byte 2
+c9	ERR	malformed input: partial character at end
+c9a0edc3	ERR	malformed input: partial character at end
+ca	ERR	malformed input: partial character at end
+ca8a	OK	028a
+cafd80f3a0	ERR	malformed input around byte 2
+cb24	ERR	malformed input around byte 2
+cbb44a2989	ERR	malformed input around byte 4
+cbe580a0c51e	ERR	malformed input around byte 2
+cc	ERR	malformed input: partial character at end
+ccede880	ERR	malformed input around byte 2
+ccf7c363ab	ERR	malformed input around byte 2
+cdbb42e9a0	ERR	malformed input: partial character at end
+cdc3	ERR	malformed input around byte 2
+cdc380	ERR	malformed input around byte 2
+cdd6	ERR	malformed input around byte 2
+ce	ERR	malformed input: partial character at end
+cee4a080ebc3	ERR	malformed input around byte 2
+ceeda5e4	ERR	malformed input around byte 2
+ceede4	ERR	malformed input around byte 2
+cfa0c3c134b7	ERR	malformed input around byte 4
+cfe0a0a0	ERR	malformed input around byte 2
+cff232e480	ERR	malformed input around byte 2
+d084	OK	0404
+d0a0a9be7085	ERR	malformed input around byte 2
+d1	ERR	malformed input: partial character at end
+d1c1f7efd0c3c6	ERR	malformed input around byte 2
+d2c380fa8080ca	ERR	malformed input around byte 2
+d2d3fe80a0ed	ERR	malformed input around byte 2
+d3f75bc3ed	ERR	malformed input around byte 2
+d4	ERR	malformed input: partial character at end
+d44fde	ERR	malformed input around byte 2
+d48cf6	ERR	malformed input around byte 2
+d5	ERR	malformed input: partial character at end
+d5ac4aa0748080	ERR	malformed input around byte 3
+d5fe47	ERR	malformed input around byte 2
+d648cf4580	ERR	malformed input around byte 2
+d697eaafa5b60f	ERR	malformed input around byte 5
+d6a0c380	OK	05a000c0
+d7803cc3da	ERR	malformed input around byte 5
+d7e8ed14	ERR	malformed input around byte 2
+d7ec	ERR	malformed input around byte 2
+d7f080d1	ERR	malformed input around byte 2
+d8e4e482ede480	ERR	malformed input around byte 2
+d8f280c4c3	ERR	malformed input around byte 2
+d9edfded8079	ERR	malformed input around byte 2
+daa0	OK	06a0
+daa08aed	ERR	malformed input around byte 2
+dc1394e4ddef	ERR	malformed input around byte 2
+dde4d3edf2765b	ERR	malformed input around byte 2
+ddfaf8c3	ERR	malformed input around byte 2
+dea0a0cb5637e4	ERR	malformed input around byte 2
+df	ERR	malformed input: partial character at end
+df80df80b4afe4	ERR	malformed input around byte 4
+df81a0c380dc94	ERR	malformed input around byte 2
+dfbf	OK	07ff
+dfbf5abf80c3b1	ERR	malformed input around byte 3
+dfbf61dfbf	OK	07ff006107ff
+dfbfc0	ERR	malformed input: partial character at end
+dfbfc080e282acdfbf	OK	07ff000020ac07ff
+dfbfc080e282ace697a5efbfbfc080	OK	07ff000020ac65e5ffff0000
+dfbfc280c080e69cac	OK	07ff00800000672c
+dfbfc280c080e69cacdfbfe282ac	OK	07ff00800000672c07ff20ac
+dfbfc280c080f080e0a080	ERR	malformed input around byte 6
+dfbfc3	ERR	malformed input: partial character at end
+dfbfc3a9e0a080e69cace0a080	OK	07ff00e90800672c0800
+dfbfc3a9e282acc280c3a9	OK	07ff00e920ac008000e9
+dfbfc3a9e697a5c080e697a5e282ac	OK	07ff00e965e5000065e520ac
+dfbfc3a9e69cac	OK	07ff00e9672c
+dfbfc3a9efbfbfe282ace282ac	OK	07ff00e9ffff20ac20ac
+dfbfc3b16161	OK	07ff00f100610061
+dfbfc3b1c080dfbf61efbfbf	OK	07ff00f1000007ff0061ffff
+dfbfc3b1c080e0a080	OK	07ff00f100000800
+dfbfc3b1e0a080e282acdfbf	OK	07ff00f1080020ac07ff
+dfbfdfbf5a8080	ERR	malformed input around byte 5
+dfbfdfbfc080e697a5c080c280	OK	07ff07ff000065e500000080
+dfbfdfbfc3b1e69cacc3a9e69cac	OK	07ff07ff00f1672c00e9672c
+dfbfe097a5c3a9	OK	07ff05e500e9
+dfbfe0a080e282c0	ERR	malformed input around byte 7
+dfbfe0a080e697a5c341	ERR	malformed input around byte 10
+dfbfe28241	ERR	malformed input around byte 4
+dfbfe282ac	OK	07ff20ac
+dfbfe282ac4197a561	ERR	malformed input around byte 6
+dfbfe282acbfa080e0a080	ERR	malformed input around byte 5
+dfbfe282acc3a9f097a5	ERR	malformed input around byte 7
+dfbfe282ace282	ERR	malformed input: partial character at end
+dfbfe697a5	OK	07ff65e5
+dfbfe697a55ac3b1	OK	07ff65e5005a00f1
+dfbfe69cac	OK	07ff672c
+dfbfe69cacc280	OK	07ff672c0080
+dfbfe69cacc3b1	OK	07ff672c00f1
+dfbfefbfbfc3b1e697a5c280dfbf	OK	07ffffff00f165e5008007ff
+dfbfefbfbfefbfbfbfa080	ERR	malformed input around byte 8
+dfc3c3d1	ERR	malformed input around byte 2
+dff0c3a9c3b1	ERR	malformed input around byte 2
+e0	ERR	malformed input: partial character at end
+e02afeb6c380	ERR	malformed input around byte 2
+e05a	ERR	malformed input: partial character at end
+e07b80	ERR	malformed input around byte 2
+e080	ERR	malformed input: partial character at end
+e08080c3a9efbfbfc080e282ace282ac	OK	000000e9ffff000020ac20ac
+e080e282ac	ERR	malformed input around byte 2
+e080efbfbfe69cac	ERR	malformed input around byte 2
+e082ace282ac	OK	00ac20ac
+e0a0	ERR	malformed input: partial character at end
+e0a04ce0a080dfbf	ERR	malformed input around byte 2
+e0a080	OK	0800
+e0a08061	OK	08000061
+e0a08061e0a080a8a080	ERR	malformed input around byte 7
+e0a08061e282ace0a080	OK	0800006120ac0800
+e0a080bfa080e69cace282ac	ERR	malformed input around byte 3
+e0a080bfa9dfbfe0a080c280e697a5	ERR	malformed input around byte 3
+e0a080bfe69cac	ERR	malformed input around byte 3
+e0a080c080e0a080c0d7e282acc280	ERR	malformed input around byte 10
+e0a080c080e282acc280dfbf	OK	0800000020ac008007ff
+e0a080c241efbfbf	ERR	malformed input around byte 5
+e0a080c280e282acc0ffc280	ERR	malformed input around byte 10
+e0a080c2e0dfbf61efbfbf	ERR	malformed input around byte 5
+e0a080c3	ERR	malformed input: partial character at end
+e0a080c3a9e2	ERR	malformed input: partial character at end
+e0a080c3a9e697a5e69cacc3b1dfbf	OK	080000e965e5672c00f107ff
+e0a080c3b16161e2ffac	ERR	malformed input around byte 9
+e0a080c3ff	ERR	malformed input around byte 5
+e0a080dfbf5ac080	OK	080007ff005a0000
+e0a080dfbfc080c280	OK	080007ff00000080
+e0a080dfbfe0a080c280	OK	080007ff08000080
+e0a080e0a0805ac3a9c280efbfbf	OK	08000800005a00e90080ffff
+e0a080e0a080efbfbf	OK	08000800ffff
+e0a080e282ac	OK	080020ac
+e0a080e282ac6141	OK	080020ac00610041
+e0a080e282ace697a5e69cacc3b1e282ac	OK	080020ac65e5672c00f120ac
+e0a080e282ace69cace697a5e0a080	OK	080020ac672c65e50800
+e0a080e697a5e0a080e697a5c3e0e697a5	ERR	malformed input around byte 14
+e0a080e69cac	OK	0800672c
+e0a080e69cacc0e061	ERR	malformed input around byte 8
+e0a080e69cace0a0ffe0a080	ERR	malformed input around byte 8
+e0a080e69cace69cac	OK	0800672c672c
+e0a080e6c0ace0a0805a	ERR	malformed input around byte 5
+e0a080eb	ERR	malformed input: partial character at end
+e0a080efbf	ERR	malformed input: partial character at end
+e0a080eff0bfe69cacc280	ERR	malformed input around byte 5
+e0a080ffa080	ERR	malformed input around byte 3
+e0a0e0	ERR	malformed input around byte 2
+e0a0ffe282ac	ERR	malformed input around byte 2
+e0a0ffefbfbf61c28061	ERR	malformed input around byte 2
+e0a961	ERR	malformed input around byte 2
+e0b1	ERR	malformed input: partial character at end
+e0b1e0a080	ERR	malformed input around byte 2
+e0bf80e282acc3b1e69cacc3a9	OK	0fc020ac00f1672c00e9
+e0dae4	ERR	malformed input around byte 2
+e0dfa080e5	ERR	malformed input around byte 2
+e0ecfb	ERR	malformed input around byte 2
+e0ed	ERR	malformed input: partial character at end
+e0f080	ERR	malformed input around byte 2
+e0f08061e69cacdfbfe0a080	ERR	malformed input around byte 2
+e103c8f1	ERR	malformed input around byte 2
+e2	ERR	malformed input: partial character at end
+e282	ERR	malformed input: partial character at end
+e282ac	OK	20ac
+e282ac41	OK	20ac0041
+e282ac5ac080	OK	20ac005a0000
+e282ac61	OK	20ac0061
+e282ac614180	ERR	malformed input around byte 5
+e282ac615ae69cacc3a9	OK	20ac0061005a672c00e9
+e282ac61efbfbfc080c280	OK	20ac0061ffff00000080
+e282acc241c280c3a9c080	ERR	malformed input around byte 5
+e282acc28061c3a9	OK	20ac0080006100e9
+e282acc280e697a5c280	OK	20ac008065e50080
+e282acc2bfe697a5dfbf5a	OK	20ac00bf65e507ff005a
+e282acc3	ERR	malformed input: partial character at end
+e282acc3a9	OK	20ac00e9
+e282acc3a9c3b1efbfbf61	OK	20ac00e900f1ffff0061
+e282acc3a9dfbfe0a080	OK	20ac00e907ff0800
+e282acc3b1c080	OK	20ac00f10000
+e282acc3b1c080e6c0ac61efbfbf	ERR	malformed input around byte 9
+e282acc3b1c3a9	OK	20ac00f100e9
+e282acc3b1c3b1c280e697a5	OK	20ac00f100f1008065e5
+e282acc3b1dfbf	OK	20ac00f107ff
+e282acc3b1e0a080e0a080	OK	20ac00f108000800
+e282acdfbfc080	OK	20ac07ff0000
+e282ace0a08061e0a080c3a9c080	OK	20ac08000061080000e90000
+e282ace0a080e0a080e282ac	OK	20ac0800080020ac
+e282ace282ac	OK	20ac20ac
+e282ace282acc3b1e69cacc3b1	OK	20ac20ac00f1672c00f1
+e282ace6	ERR	malformed input: partial character at end
+e282ace697a5c2805ac080e69cac	OK	20ac65e50080005a0000672c
+e282ace697a5dfbf61e6f0a5	ERR	malformed input around byte 11
+e282ace697a5e0a080c3a96161	OK	20ac65e5080000e900610061
+e282acef41bfc3a9	ERR	malformed input around byte 5
+e282acefbf	ERR	malformed input: partial character at end
+e282acefbfbfc3b1dfbfe282ac	OK	20acffff00f107ff20ac
+e282e0	ERR	malformed input around byte 2
+e282f061	ERR	malformed input around byte 2
+e2bfacc3b15ac0805ac3a9	OK	2fec00f1005a0000005a00e9
+e2c0acdfbfdfbfe697a55a	ERR	malformed input around byte 2
+e2e0acc080efbfbfe0a080	ERR	malformed input around byte 2
+e2ede480fba0e2	ERR	malformed input around byte 2
+e2f0ac	ERR	malformed input around byte 2
+e349e4a0d2df	ERR	malformed input around byte 2
+e4	ERR	malformed input: partial character at end
+e404d4	ERR	malformed input around byte 2
+e40fa0c5aa	ERR	malformed input around byte 2
+e41e8080e4edd1	ERR	malformed input around byte 2
+e422d2edd880	ERR	malformed input around byte 2
+e423e4a0	ERR	malformed input around byte 2
+e436	ERR	malformed input: partial character at end
+e44d38e4e2	ERR	malformed input around byte 2
+e454a0eae8edab	ERR	malformed input around byte 2
+e45ee2	ERR	malformed input around byte 2
+e46da0edf9f1	ERR	malformed input around byte 2
+e470	ERR	malformed input: partial character at end
+e472e4deeded	ERR	malformed input around byte 2
+e48080ede4	ERR	malformed input: partial character at end
+e480a0ed	ERR	malformed input: partial character at end
+e480c6	ERR	malformed input around byte 2
+e480e4a585	ERR	malformed input around byte 2
+e480ed1c03	ERR	malformed input around byte 2
+e481b5d7ea	ERR	malformed input around byte 5
+e48c80c3ed	ERR	malformed input around byte 5
+e492	ERR	malformed input: partial character at end
+e492e4cd44a0	ERR	malformed input around byte 2
+e497fcedc4	ERR	malformed input around byte 2
+e499e1	ERR	malformed input around byte 2
+e4a043	ERR	malformed input around byte 2
+e4a0803fc366ea	ERR	malformed input around byte 6
+e4a0a0a0	ERR	malformed input around byte 3
+e4a0e4ea	ERR	malformed input around byte 2
+e4a0ed80e3	ERR	malformed input around byte 2
+e4a0fec3	ERR	malformed input around byte 2
+e4a3448023a0c4	ERR	malformed input around byte 2
+e4ab31f0e4c3ed	ERR	malformed input around byte 2
+e4b0c3f0e4	ERR	malformed input around byte 2
+e4b1c324	ERR	malformed input around byte 2
+e4b2f1c3b9eda0	ERR	malformed input around byte 2
+e4c343a005	ERR	malformed input around byte 2
+e4c34585c01d	ERR	malformed input around byte 2
+e4c3a0e8a0	ERR	malformed input around byte 2
+e4c3aee4a0a0fb	ERR	malformed input around byte 2
+e4c3e4	ERR	malformed input around byte 2
+e4c3edf3c84ef4	ERR	malformed input around byte 2
+e4c3fab4	ERR	malformed input around byte 2
+e4c4	ERR	malformed input: partial character at end
+e4c44944e3a0	ERR	malformed input around byte 2
+e4cf15e4	ERR	malformed input around byte 2
+e4dbc3d2801fe4	ERR	malformed input around byte 2
+e4e1c341e0a0	ERR	malformed input around byte 2
+e4e1e4	ERR	malformed input around byte 2
+e4e3ac	ERR	malformed input around byte 2
+e4e4	ERR	malformed input: partial character at end
+e4e45f	ERR	malformed input around byte 2
+e4e4c380	ERR	malformed input around byte 2
+e4e4c58080aea0	ERR	malformed input around byte 2
+e4e4e480ed	ERR	malformed input around byte 2
+e4e4e4a76b5580	ERR	malformed input around byte 2
+e4e4e4c362	ERR	malformed input around byte 2
+e4e4f3	ERR	malformed input around byte 2
+e4e4f3ed80fd	ERR	malformed input around byte 2
+e4e8	ERR	malformed input: partial character at end
+e4e8ede419fedd	ERR	malformed input around byte 2
+e4eaf7	ERR	malformed input around byte 2
+e4ed0cede9	ERR	malformed input around byte 2
+e4ed93e41aa0	ERR	malformed input around byte 2
+e4edc3	ERR	malformed input around byte 2
+e4edce	ERR	malformed input around byte 2
+e4eded	ERR	malformed input around byte 2
+e4edf5a047	ERR	malformed input around byte 2
+e4efa050e4	ERR	malformed input around byte 2
+e4efc2efc3	ERR	malformed input around byte 2
+e4f280dfc380	ERR	malformed input around byte 2
+e4f3f259c3	ERR	malformed input around byte 2
+e4f41ca0	ERR	malformed input around byte 2
+e4f7a0e7	ERR	malformed input around byte 2
+e4f8ebb3	ERR	malformed input around byte 2
+e4fd80c351e5	ERR	malformed input around byte 2
+e58080e7	ERR	malformed input: partial character at end
+e5a004c380cf	ERR	malformed input around byte 2
+e5d1082e	ERR	malformed input around byte 2
+e5fb0b	ERR	malformed input around byte 2
+e6	ERR	malformed input: partial character at end
+e641a5dfbfefbfbf	ERR	malformed input around byte 2
+e641a5efbfbfc280dfbfe282ace69cac	ERR	malformed input around byte 2
+e680e6c3c7e4fb	ERR	malformed input around byte 2
+e697	ERR	malformed input: partial character at end
+e69741efbfbf5ae697a5e282acc3a9	ERR	malformed input around byte 2
+e697a5	OK	65e5
+e697a539c080efbfbf	OK	65e500390000ffff
+e697a55adfbf61e282ace697a5	OK	65e5005a07ff006120ac65e5
+e697a561	OK	65e50061
+e697a561e282ac	OK	65e5006120ac
+e697a561e282ac80bf	ERR	malformed input around byte 7
+e697a5c080c080	OK	65e500000000
+e697a5c080dfbfe697a5e282ac	OK	65e5000007ff65e520ac
+e697a5c080efbfbfc3a9	OK	65e50000ffff00e9
+e697a5c3a9dfbfefbfbf	OK	65e500e907ffffff
+e697a5c3a9e282ace282ac	OK	65e500e920ac20ac
+e697a5c3a9efbfbfe697a561e0a080	OK	65e500e9ffff65e500610800
+e697a5c3b1c0805aefbfbf	OK	65e500f10000005affff
+e697a5c3b1dfbf61	OK	65e500f107ff0061
+e697a5c3c0	ERR	malformed input around byte 5
+e697a5dfbfc080dfbfc080	OK	65e507ff000007ff0000
+e697a5dfbfc080e0a080dfbfc3a9	OK	65e507ff0000080007ff00e9
+e697a5dfbfc3a9c280	OK	65e507ff00e90080
+e697a5e282ac	OK	65e520ac
+e697a5e282acc2805adfbf	OK	65e520ac0080005a07ff
+e697a5e282ace697a5	OK	65e520ac65e5
+e697a5e697a5	OK	65e565e5
+e697a5e697a5e04180e282acc080	ERR	malformed input around byte 8
+e697a5e69cac	OK	65e5672c
+e697a5e69cacc080e697a5	OK	65e5672c000065e5
+e697a5e69cacc080e697a5c280e69cac	OK	65e5672c000065e50080672c
+e697a5e69cace697a5	OK	65e5672c65e5
+e697a5efbfbfc280	OK	65e5ffff0080
+e697a5efbfbfc341dfbfe282acc3b1	ERR	malformed input around byte 8
+e697a5efbfbfc3a9e69cacc080efbfbf	OK	65e5ffff00e9672c0000ffff
+e697a5ffa080	ERR	malformed input around byte 3
+e697e0dfbfefbfbf	ERR	malformed input around byte 2
+e697f7	ERR	malformed input around byte 2
+e69c	ERR	malformed input: partial character at end
+e69c41	ERR	malformed input around byte 2
+e69c41e0a080	ERR	malformed input around byte 2
+e69c41e282ac	ERR	malformed input around byte 2
+e69c74c080e282ac	ERR	malformed input around byte 2
+e69cac	OK	672c
+e69cac5ac280e0a08041805a	ERR	malformed input around byte 10
+e69cac61	OK	672c0061
+e69cac615ac3a9e69cacefbfbf	OK	672c0061005a00e9672cffff
+e69cac6161e69cacc09cac	ERR	malformed input around byte 10
+e69cac61e0a080c3a9c3b1	OK	672c0061080000e900f1
+e69cac61e6e0a5dfbf61c080	ERR	malformed input around byte 6
+e69cac80bfc3a9c3b1dfbf61	ERR	malformed input around byte 3
+e69cacc080c080	OK	672c00000000
+e69cacc080e69cac	OK	672c0000672c
+e69cacc2	ERR	malformed input: partial character at end
+e69cacc280c2806161e697a5	OK	672c008000800061006165e5
+e69cacc280c280e0a080	OK	672c008000800800
+e69cacc280c3b1c3a9e0a0	ERR	malformed input: partial character at end
+e69cacc280e282ace69cac5a	OK	672c008020ac672c005a
+e69cacc341e282ac	ERR	malformed input around byte 5
+e69cacc3a95a	OK	672c00e9005a
+e69cacc3b161	OK	672c00f10061
+e69cacc3b1c080c3a95ac2	ERR	malformed input: partial character at end
+e69cacc3f0	ERR	malformed input around byte 5
+e69cacdfbf	OK	672c07ff
+e69cacdfbfe697a5	OK	672c07ff65e5
+e69cacdfbfefbfbfe69cacefbfbf	OK	672c07ffffff672cffff
+e69cace0a080c3a9	OK	672c080000e9
+e69cace0a080c3b1	OK	672c080000f1
+e69cace282ace6f0acc3b1e0a080	ERR	malformed input around byte 8
+e69cace697a5e697a5	OK	672c65e565e5
+e69cace697a5e69cac61c280	OK	672c65e5672c00610080
+e69cace69cac	OK	672c672c
+e69cace69cacc3b1c3	ERR	malformed input: partial character at end
+e69cace69cacdfbf61	OK	672c672c07ff0061
+e69cacefbfbfc3b1c3b1c3a9	OK	672cffff00f100f100e9
+e69cacf097a5	ERR	malformed input around byte 3
+e69cbfe69cace282ac	OK	673f672c20ac
+e69ce0e282acc280c280	ERR	malformed input around byte 2
+e6c0ac	ERR	malformed input around byte 2
+e6e6c2ff	ERR	malformed input around byte 2
+e6ed68	ERR	malformed input around byte 2
+e6edb6e4e7d1	ERR	malformed input around byte 2
+e6edc9884fede8	ERR	malformed input around byte 2
+e6f185	ERR	malformed input around byte 2
+e6ffa5e69cace282ace69cac	ERR	malformed input around byte 2
+e6ffa5efbfbfe69cac	ERR	malformed input around byte 2
+e79d80e9	ERR	malformed input: partial character at end
+e7f7	ERR	malformed input: partial character at end
+e89bddf0e080	ERR	malformed input around byte 2
+e8e4f8	ERR	malformed input around byte 2
+e8eda4	ERR	malformed input around byte 2
+e8ededff	ERR	malformed input around byte 2
+e9	ERR	malformed input: partial character at end
+e9cee4	ERR	malformed input around byte 2
+e9e49ea0	ERR	malformed input around byte 2
+ea	ERR	malformed input: partial character at end
+ea80dec9e4	ERR	malformed input around byte 2
+eaa080fb	ERR	malformed input around byte 3
+eaa0ed318087c4	ERR	malformed input around byte 2
+eac6	ERR	malformed input: partial character at end
+eac6c3edd7f4	ERR	malformed input around byte 2
+eae5e4ed92	ERR	malformed input around byte 2
+ebebcda0ed	ERR	malformed input around byte 2
+ebeddf803e	ERR	malformed input around byte 2
+ec26c380ed	ERR	malformed input around byte 2
+ec80ed80e480c6	ERR	malformed input around byte 2
+ec85a0	OK	c160
+ecc3a4	ERR	malformed input around byte 2
+ecc3f8ed	ERR	malformed input around byte 2
+ecf20380	ERR	malformed input around byte 2
+ed	ERR	malformed input: partial character at end
+ed08f9	ERR	malformed input around byte 2
+ed1f83e4a7e480	ERR	malformed input around byte 2
+ed30e4db	ERR	malformed input around byte 2
+ed52c380eead	ERR	malformed input around byte 2
+ed58fdc2	ERR	malformed input around byte 2
+ed80	ERR	malformed input: partial character at end
+ed807cededa0	ERR	malformed input around byte 2
+ed80a0ed80	ERR	malformed input: partial character at end
+ed80c3eda0	ERR	malformed input around byte 2
+ed80e4	ERR	malformed input around byte 2
+ed80f1a0	ERR	malformed input around byte 2
+ed80f4faed	ERR	malformed input around byte 2
+ed80f8a08afb	ERR	malformed input around byte 2
+ed85	ERR	malformed input: partial character at end
+ed8b	ERR	malformed input: partial character at end
+ed9bedf3e4	ERR	malformed input around byte 2
+eda080c3f5	ERR	malformed input around byte 5
+eda080ee95	ERR	malformed input: partial character at end
+eda09a	SURROGATE
+eda0a0	SURROGATE
+eda0ad808069	ERR	malformed input around byte 3
+eda0d680e4c3f0	ERR	malformed input around byte 2
+eda0d8a0	ERR	malformed input around byte 2
+eda0e4	ERR	malformed input around byte 2
+eda0ed4f	ERR	malformed input around byte 2
+eda4f966c2da	ERR	malformed input around byte 2
+eda8	ERR	malformed input: partial character at end
+edbba08b	ERR	malformed input around byte 3
+edc3	ERR	malformed input: partial character at end
+edc369	ERR	malformed input around byte 2
+edc380c389	ERR	malformed input around byte 2
+edc380e4c3c0fa	ERR	malformed input around byte 2
+edc3a080	ERR	malformed input around byte 2
+edc3c3f2ec	ERR	malformed input around byte 2
+edc3e1ed90e9	ERR	malformed input around byte 2
+edc3e2a080	ERR	malformed input around byte 2
+edc3e4e4f6f0	ERR	malformed input around byte 2
+edc3f980	ERR	malformed input around byte 2
+edc4	ERR	malformed input: partial character at end
+edc5ed4be4	ERR	malformed input around byte 2
+edc9a0ea50ed	ERR	malformed input around byte 2
+edcfe4c780ed80	ERR	malformed input around byte 2
+edd0a0a0a0c3	ERR	malformed input around byte 2
+ede05bc370	ERR	malformed input around byte 2
+ede4	ERR	malformed input: partial character at end
+ede4296ac380	ERR	malformed input around byte 2
+ede44be4fc	ERR	malformed input around byte 2
+ede48000f5ed	ERR	malformed input around byte 2
+ede48029e22b	ERR	malformed input around byte 2
+ede480a0d1e4	ERR	malformed input around byte 2
+ede480ed	ERR	malformed input around byte 2
+ede4dee4	ERR	malformed input around byte 2
+ede4eb8cc9	ERR	malformed input around byte 2
+ede4edd0d8e0	ERR	malformed input around byte 2
+ede6de7cf564	ERR	malformed input around byte 2
+ede780	ERR	malformed input around byte 2
+ede98095	ERR	malformed input around byte 2
+edebf632	ERR	malformed input around byte 2
+eded	ERR	malformed input: partial character at end
+ededbc80f930ca	ERR	malformed input around byte 2
+edede5c3	ERR	malformed input around byte 2
+ededed	ERR	malformed input around byte 2
+edefe4	ERR	malformed input around byte 2
+edf4eddeeb	ERR	malformed input around byte 2
+edf53b209aedb6	ERR	malformed input around byte 2
+edfaf4c0	ERR	malformed input around byte 2
+edfcb8	ERR	malformed input around byte 2
+edfde4e9ed	ERR	malformed input around byte 2
+edfea05c35ed	ERR	malformed input around byte 2
+edffa080c3e4e4	ERR	malformed input around byte 2
+ee	ERR	malformed input: partial character at end
+eea0ede8ede4ec	ERR	malformed input around byte 2
+eea1d7dde0	ERR	malformed input around byte 2
+eecea580	ERR	malformed input around byte 2
+eed2da	ERR	malformed input around byte 2
+eee4	ERR	malformed input: partial character at end
+ef	ERR	malformed input: partial character at end
+ef80	ERR	malformed input: partial character at end
+ef80bf	OK	f03f
+ef80e480	ERR	malformed input around byte 2
+efa0a0	OK	f820
+efafc3baa0	ERR	malformed input around byte 2
+efbf	ERR	malformed input: partial character at end
+efbfbf	OK	ffff
+efbfbf5ac3b15ae282ac	OK	ffff005a00f1005a20ac
+efbfbf5ae697a5dfbf	OK	ffff005a65e507ff
+efbfbf61dfbfefbfbfefbfbf	OK	ffff006107ffffffffff
+efbfbf8080	ERR	malformed input around byte 3
+efbfbf8097a5	ERR	malformed input around byte 3
+efbfbfc0	ERR	malformed input: partial character at end
+efbfbfc080	OK	ffff0000
+efbfbfc08061c3b1	OK	ffff0000006100f1
+efbfbfc080e04180c280	ERR	malformed input around byte 7
+efbfbfc0f0e282ac	ERR	malformed input around byte 5
+efbfbfc280e241ac61	ERR	malformed input around byte 7
+efbfbfc3a9	OK	ffff00e9
+efbfbfc3b1c3b1	OK	ffff00f100f1
+efbfbfc3b1dfbfc080	OK	ffff00f107ff0000
+efbfbfc3b1e282acdfbf	OK	ffff00f120ac07ff
+efbfbfdfbf5a	OK	ffff07ff005a
+efbfbfdfbfc280	OK	ffff07ff0080
+efbfbfdfbfc280efbfbf61	OK	ffff07ff0080ffff0061
+efbfbfdfbfc3b161efe0bfefbfbf	ERR	malformed input around byte 10
+efbfbfdfbfdfbfc080e097a561	OK	ffff07ff07ff000005e50061
+efbfbfdfbfe0a080e69cc0	ERR	malformed input around byte 10
+efbfbfdfbfe697a5efbfbf	OK	ffff07ff65e5ffff
+efbfbfdfbfefbff0c280e0a080	ERR	malformed input around byte 7
+efbfbfe0a080	OK	ffff0800
+efbfbfe0a080c080e69cace0a080	OK	ffff08000000672c0800
+efbfbfe282ace0a080c280e282ac	OK	ffff20ac0800008020ac
+efbfbfe697a5	OK	ffff65e5
+efbfbfe697a5c0bf	OK	ffff65e5003f
+efbfbfe697a5c280	OK	ffff65e50080
+efbfd8	ERR	malformed input around byte 2
+efbff0e0a080e697a5	ERR	malformed input around byte 2
+efc0bfc3b161	ERR	malformed input around byte 2
+efc0cd96e4f2	ERR	malformed input around byte 2
+efc1a0	ERR	malformed input around byte 2
+efe0bf	ERR	malformed input around byte 2
+efed	ERR	malformed input: partial character at end
+eff587c3c0ebc3	ERR	malformed input around byte 2
+effaf7f0e4a0	ERR	malformed input around byte 2
+efffbf	ERR	malformed input around byte 2
+efffbfe697a5e69cac	ERR	malformed input around byte 2
+f0	ERR	malformed input around byte 0
+f097a5e69cacc3a9	ERR	malformed input around byte 0
+f0a0	ERR	malformed input around byte 0
+f0bfdfbf61	ERR	malformed input around byte 0
+f0c3dfc4a0a1	ERR	malformed input around byte 0
+f0dee495e0a0c3	ERR	malformed input around byte 0
+f0eaa0	ERR	malformed input around byte 0
+f0f4f580	ERR	malformed input around byte 0
+f1	ERR	malformed input around byte 0
+f1ab95	ERR	malformed input around byte 0
+f1e1e6d2	ERR	malformed input around byte 0
+f28080c8a0e4	ERR	malformed input around byte 0
+f2e3e4cc	ERR	malformed input around byte 0
+f2e4dd	ERR	malformed input around byte 0
+f2e4fdeda0a0	ERR	malformed input around byte 0
+f2eaa051a4	ERR	malformed input around byte 0
+f2edea	ERR	malformed input around byte 0
+f3a080e480af	ERR	malformed input around byte 0
+f3a0c380ed	ERR	malformed input around byte 0
+f3a0ed	ERR	malformed input around byte 0
+f3e0bc80	ERR	malformed input around byte 0
+f3e4ed9e	ERR	malformed input around byte 0
+f3ed80d6c380	ERR	malformed input around byte 0
+f3f45ca0de	ERR	malformed input around byte 0
+f4	ERR	malformed input around byte 0
+f480	ERR	malformed input around byte 0
+f4e5ed80c3e1	ERR	malformed input around byte 0
+f4edabc3eca0	ERR	malformed input around byte 0
+f586c3eba0	ERR	malformed input around byte 0
+f5d1a0f6	ERR	malformed input around byte 0
+f5ede8d8	ERR	malformed input around byte 0
+f6a0c3e2bce4e9	ERR	malformed input around byte 0
+f6a42cdd	ERR	malformed input around byte 0
+f6c3ed88c3fd	ERR	malformed input around byte 0
+f6d322c5e9a0e4	ERR	malformed input around byte 0
+f6e9c9a0c3faa0	ERR	malformed input around byte 0
+f6eda0	ERR	malformed input around byte 0
+f7	ERR	malformed input around byte 0
+f7a018f2c354f5	ERR	malformed input around byte 0
+f7d780eda0dfc3	ERR	malformed input around byte 0
+f7ededa0c3ed	ERR	malformed input around byte 0
+f7edf7e4a0	ERR	malformed input around byte 0
+f8	ERR	malformed input around byte 0
+f880e480a0c3	ERR	malformed input around byte 0
+f8c3ed	ERR	malformed input around byte 0
+f9	ERR	malformed input around byte 0
+f9a092e4e491ed	ERR	malformed input around byte 0
+f9aae5	ERR	malformed input around byte 0
+f9ebe4f93bed	ERR	malformed input around byte 0
+f9ede4e4e4	ERR	malformed input around byte 0
+fa	ERR	malformed input around byte 0
+fa77db808080	ERR	malformed input around byte 0
+fa80a0ee	ERR	malformed input around byte 0
+faa0c6	ERR	malformed input around byte 0
+fab480a0c3	ERR	malformed input around byte 0
+fae4f4	ERR	malformed input around byte 0
+faf117c390f4d3	ERR	malformed input around byte 0
+faf6c3dd	ERR	malformed input around byte 0
+fafbc3	ERR	malformed input around byte 0
+fb	ERR	malformed input around byte 0
+fb4ff2	ERR	malformed input around byte 0
+fba0ee	ERR	malformed input around byte 0
+fbcc80e2a047	ERR	malformed input around byte 0
+fbe4a0fb	ERR	malformed input around byte 0
+fbe4edc3a0e580	ERR	malformed input around byte 0
+fbedebd8a0ede8	ERR	malformed input around byte 0
+fc	ERR	malformed input around byte 0
+fc80d3e4edc3a0	ERR	malformed input around byte 0
+fc80ede4	ERR	malformed input around byte 0
+fc80f0cb80	ERR	malformed input around byte 0
+fca0	ERR	malformed input around byte 0
+fce4ed82edc7	ERR	malformed input around byte 0
+fced	ERR	malformed input around byte 0
+fd	ERR	malformed input around byte 0
+fd80a0	ERR	malformed input around byte 0
+fda0	ERR	malformed input around byte 0
+fdbde4e44b	ERR	malformed input around byte 0
+fde336cb	ERR	malformed input around byte 0
+fe	ERR	malformed input around byte 0
+fe92ed5580c3be	ERR	malformed input around byte 0
+fec6a0a0e4	ERR	malformed input around byte 0
+fee480c371	ERR	malformed input around byte 0
+fee9a0d4c3	ERR	malformed input around byte 0
+ff	ERR	malformed input around byte 0
+ff46ee0ced80	ERR	malformed input around byte 0
+ff61c3b1	ERR	malformed input around byte 0
+ff80a0ede9edc3	ERR	malformed input around byte 0
+ff80e1	ERR	malformed input around byte 0
+ff82ace282acc080	ERR	malformed input around byte 0
+ffa0e4	ERR	malformed input around byte 0
+ffc3	ERR	malformed input around byte 0
+ffe4f9dda0f3	ERR	malformed input around byte 0
+ffefbfbfc0805a	ERR	malformed input around byte 0

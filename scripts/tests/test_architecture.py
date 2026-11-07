@@ -129,6 +129,21 @@ class ArchitectureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'test support'):
             ARCH.check(root, policy)
 
+    def test_connector_is_classified_and_cannot_import_test_support(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='connector')
+        ARCH.check(root, policy)
+        policy['koral-types']['role'] = 'conformance'
+        with self.assertRaisesRegex(ValueError, 'test support'):
+            ARCH.check(root, policy)
+
+    def test_connector_dev_dependency_edges_follow_the_allow_list(self):
+        edge = '[dev-dependencies]\nkoral-types={path="../types"}\n'
+        root, policy = self.fixture(edge, role='connector')
+        ARCH.check(root, policy)
+        root, policy = self.fixture(edge, role='connector', policy_edge=False)
+        with self.assertRaisesRegex(ValueError, 'direct edge'):
+            ARCH.check(root, policy)
+
     def test_core_cannot_import_test_support(self):
         root, policy = self.fixture('[dev-dependencies]\nkoral-types={path="../types"}\n')
         policy['koral-types']['role'] = 'conformance'

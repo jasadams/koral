@@ -246,6 +246,10 @@ impl SourceReaderContext for RecordingReaderContext {
         self.log.borrow_mut().source_events.push(payload);
     }
 
+    fn configuration(&self) -> koral_connector_api::config::Configuration {
+        koral_connector_api::config::Configuration::new()
+    }
+
     fn current_parallelism(&self) -> usize {
         self.parallelism
     }
