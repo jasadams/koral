@@ -6,8 +6,8 @@ Read [architecture](ARCHITECTURE.md), [interface contracts](CONTRACTS.md), [SQL]
 [support matrix](docs/support-matrix.md). The workspace contains shared connector
 contracts, independent test-only models and initial connector-infrastructure
 slices. There is a SQL front end that plans one linear job (`koral-sql`) and a composition
-root with a thin CLI (`koral`) that runs it against registered connectors; no concrete connector
-is registered yet, and there is no native connector or state adapter; the runtime crate contains the
+root with a thin CLI (`koral`) that runs it against registered connectors; the root links the
+Kafka connector with the CSV format (and so a native client), and there is no state adapter; the runtime crate contains the
 Flink-shaped sink writer and committer drivers, the source-coordinator executor notifier and the reader-side source output.
 
 Do not create dozens of empty crates. Land real capabilities in independently

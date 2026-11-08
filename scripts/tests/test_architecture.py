@@ -309,6 +309,20 @@ class NativeAllowanceTests(FixtureCase):
         policy['koral-checkpoint']['native'] = ['rdkafka', 'rdkafka-sys']
         ARCH.audit(root, policy, graph)
 
+    def test_the_composition_root_may_waive_the_chain_it_links(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture())
+        policy['koral-checkpoint']['role'] = 'composition'
+        policy['koral-checkpoint']['external'] = ['rdkafka']
+        policy['koral-checkpoint']['native'] = ['rdkafka', 'rdkafka-sys']
+        ARCH.audit(root, policy, graph)
+
+    def test_the_composition_root_without_the_waiver_fails(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture())
+        policy['koral-checkpoint']['role'] = 'composition'
+        policy['koral-checkpoint']['external'] = ['rdkafka']
+        with self.assertRaisesRegex(ValueError, 'native/connector/UI'):
+            ARCH.audit(root, policy, graph)
+
     def test_another_package_taking_the_native_crate_still_fails(self):
         root, policy, graph = self.graph_with_native_chain(self.fixture())
         policy['koral-checkpoint']['role'] = 'connector'
@@ -332,7 +346,7 @@ class NativeAllowanceTests(FixtureCase):
         with self.assertRaisesRegex(ValueError, 'native/connector/UI'):
             ARCH.audit(root, policy, graph)
 
-    def test_only_a_connector_or_its_conformance_tests_may_waive(self):
+    def test_only_a_connector_its_conformance_tests_or_the_composition_root_may_waive(self):
         root, policy, graph = self.graph_with_native_chain(self.fixture())
         policy['koral-checkpoint']['role'] = 'runtime'
         policy['koral-checkpoint']['external'] = ['rdkafka']
@@ -347,10 +361,11 @@ class NativeAllowanceTests(FixtureCase):
         with self.assertRaisesRegex(ValueError, 'exact package names'):
             ARCH.audit(root, policy, graph)
 
-    def test_the_repository_policy_waives_exactly_two_packages_for_exactly_three_names(self):
+    def test_the_repository_policy_waives_exactly_three_packages_for_exactly_three_names(self):
         policy = json.loads((Path(__file__).parents[1]/'architecture-policy.json').read_text())
         waivers = {name: spec['native'] for name, spec in policy.items() if spec.get('native')}
-        self.assertEqual(set(waivers), {'koral-connector-kafka', 'koral-connector-conformance'})
+        # the connector, its conformance tests and the composition root that links it
+        self.assertEqual(set(waivers), {'koral-connector-kafka', 'koral-connector-conformance', 'koral'})
         for names in waivers.values():
             self.assertEqual(sorted(names), self.NATIVE)
 
@@ -428,15 +443,16 @@ class NativeAllowanceTests(FixtureCase):
         with self.assertRaisesRegex(ValueError, 'direct edge'):
             ARCH.check(root, policy)
 
-    def test_the_composition_root_links_the_core_but_no_concrete_connector_or_test_support(self):
+    def test_the_composition_root_links_the_core_and_exactly_the_kafka_and_csv_implementations(self):
         policy = json.loads((Path(__file__).parents[1]/'architecture-policy.json').read_text())
         root_spec = policy['koral']
         self.assertEqual(root_spec['role'], 'composition')
         self.assertEqual(
             sorted(root_spec['allows']),
-            ['koral-connector-api', 'koral-plan', 'koral-runtime', 'koral-sql', 'koral-table-factory', 'koral-types'],
+            ['koral-connector-api', 'koral-connector-kafka', 'koral-format-csv', 'koral-plan', 'koral-runtime', 'koral-sql', 'koral-table-factory', 'koral-types'],
         )
-        self.assertEqual(root_spec['external'], ['arrow-array', 'signal-hook'])
-        self.assertNotIn('native', root_spec)
-        for forbidden in ('koral-connector-files', 'koral-connector-kafka', 'koral-format-csv', 'koral-connector-base', 'koral-connector-conformance'):
+        self.assertEqual(root_spec['external'], ['arrow-array', 'signal-hook', 'tokio'])
+        self.assertEqual(sorted(root_spec['native']), self.NATIVE)
+        # No other implementation, no connector-side machinery and no test support.
+        for forbidden in ('koral-connector-files', 'koral-connector-base', 'koral-connector-conformance'):
             self.assertNotIn(forbidden, root_spec['allows'])

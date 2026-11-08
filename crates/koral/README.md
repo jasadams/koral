@@ -15,6 +15,47 @@ Only this crate knows which connectors exist; the runner has no connector-specif
 | `task`, `time`, `block` | The one-task checkpoint participant, and the loop-driven executors, timer and processing-time service the runtime expects to be injected |
 | `adapt` | The projection edge: selected columns presented under the sink schema |
 | `cli` | Argument parsing and exit codes for `koral run` |
+| `builtin_engine` (`lib.rs`) | The connectors this build links: Kafka with the CSV format |
+
+## The built-in engine
+
+`builtin_engine()` registers the Kafka table factory as a source and a sink, the CSV row format as a
+decoder and an encoder of rows (the connector finds it through the registry and names no format),
+the source runtime for `KafkaSource<ChangeBatch>`, and one definition: connector `kafka`, insert-only
+on both sides, because the only format linked is CSV, which carries no row kinds (the plan refuses a
+table whose actual change mode differs from the declared one, so a format that carried updates would
+register its own definition). The Kafka readers need a Tokio runtime: the engine builds one
+(two worker threads, timers on), gives its handle to the table factory, keeps it for its lifetime
+(`EngineBuilder::runtime`) and **enters it for the duration of a job**, because the job loop polls
+a source's availability future on its own thread and that future's timers need a runtime context.
+Dropping an engine drops the runtime after the jobs it ran; a job that panics while its Kafka source
+is open can take up to the source's 30 s close bound to unwind.
+
+```text
+CREATE TEMPORARY TABLE source (id BIGINT NOT NULL, attr_1 STRING, attr_2 STRING, attr_3 STRING)
+  WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'csv',
+        'properties.bootstrap.servers' = '127.0.0.1:9092', 'properties.group.id' = 'g',
+        'scan.startup.mode' = 'earliest-offset');          -- add 'scan.bounded.mode' = 'latest-offset' to end
+CREATE TEMPORARY TABLE sink (attr_1 STRING, attr_2 STRING)
+  WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'csv',
+        'properties.bootstrap.servers' = '127.0.0.1:9092',
+        'sink.delivery-guarantee' = 'exactly-once', 'sink.transactional-id-prefix' = 'job-1');
+INSERT INTO sink SELECT attr_1, attr_2 FROM source;
+```
+
+What the first real query guarantees, and how it is proved (`tests/kafka_passthrough.rs`, against an
+Apache Kafka 4.0.0 broker in podman): the sink topic holds the projected columns of every source
+record exactly once; records written between two checkpoints sit in an open transaction and a
+read-committed consumer sees them only after the checkpoint that contains them completes; a
+process killed with SIGKILL in that window and restarted with `--restore latest` resumes from the
+restored offsets, aborts the dead attempt's transaction and commits the same records once. Keep
+the `sink.transactional-id-prefix` the same across restarts of one job and different between jobs.
+The value of a sink record is one CSV row **without** a line terminator (Flink's CSV serialization
+schema); the record has no key unless `key.format` and `key.fields` define one.
+
+**RowKind.** Insert-only: every source record is an `INSERT` and every sink record an `INSERT`; a
+`-U`/`-D` never reaches a CSV sink. The connector's own round-trip rule for changelog formats
+(`-U` written as `-D`, `+U` as `+I`) is in its README and is not reachable through this engine yet.
 
 ## Registering a connector
 
@@ -29,8 +70,8 @@ let engine = builder.freeze()?;
 
 `source_runtime::<S>` is the seam for a real connector. `ErasedSource` hides the source's split
 and enumerator checkpoint types, so the composition root recovers the concrete `S: Source<Record =
-ChangeBatch> + Clone` with `ErasedSource::as_any` (the use the table factory README describes) and
-the generic `TypedSourceStage<S>` drives it. A created source that is not an `S`, a connector with
+ChangeBatch> + Send + Sync` through the provider's `typed_source` (the shared allocation, so `S`
+need not be `Clone`) and the generic `TypedSourceStage<S>` drives it. A created source that is not an `S`, a connector with
 no registered runtime and a sink without a `SinkV2Provider` each fail the job with
 `RunError::Binding` before it reads or writes anything. Sinks need no registration: the created
 `Sink` is already the object the writer and committer operators drive.
@@ -117,8 +158,6 @@ fenced by each connector's own protocol.
 
 - The sink context given to a sink factory reports whether the plan's source is bounded (the
   source's scan provider says so).
-- `source_runtime::<S>` needs `S: Clone`, because `ErasedSource` yields only `&S`; the typed
-  provider accessor removes that bound once the table factory offers it.
 - A checkpoint step waits at most 30 s for the coordinator's future; the steps are synchronous on
   this thread, so an incomplete future fails the job instead of hanging it.
 - A failed run returns only its error. `JobDirectory::latest_checkpoint` finds the newest
@@ -145,13 +184,61 @@ fenced by each connector's own protocol.
   conformance end-to-end tests hand-build; conformance may not depend on `koral`, so the two
   stay separate while those tests hand-build the same wiring.
 
+## Benchmark
+
+`tests/kafka_benchmark.rs` runs the passthrough job above, Kafka to Kafka with the exactly-once sink,
+on a fresh broker container (log flush left to the operating system) and prints two measurements.
+Every run ends with a check that the sink holds exactly what was produced, once and in order, so a
+fast run that lost or duplicated records fails instead of reporting a number. Needs podman and the
+`apache/kafka:4.0.0` image; the containers are labelled `koral-connector-kafka-tests=1` and removed
+when the test ends.
+
+```text
+scripts/check test --release -p koral --test kafka_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KORAL_BENCH_RECORDS` | 200000 | throughput: records read by the bounded job (one source partition, 85-byte CSV values) |
+| `KORAL_BENCH_LATENCY_RECORDS` | 3000 | latency: records produced into the running job |
+| `KORAL_BENCH_LATENCY_RATE` | 500 | latency: records produced per second |
+| `KORAL_BENCH_CHECKPOINT_MS` | 1000 | latency: the job's checkpoint interval |
+
+* **Throughput** produces the records first, then times `Engine::run_script` of the bounded job
+  (job startup, source and sink creation, every record, the final checkpoint and its commit); the
+  job takes one checkpoint (default interval 10 s), so this is the engine without periodic
+  checkpoint cost. It reports records per second and megabytes of source payload per second.
+* **Latency** produces records at a fixed rate into a running job and reports, from the wall-clock
+  time the record was handed to the producer to the time a consumer received it from the sink topic:
+  the `read_uncommitted` consumer (the pipeline before the commit) and the `read_committed` consumer
+  (what an exactly-once reader sees, which includes waiting for the checkpoint that commits the
+  record). mean/p50/p90/p99/max over all records.
+
+Baseline on the development machine (Intel Core i5-8259U, 4 cores/8 threads, 31 GB, Fedora, podman
+5.8.2, Kafka 4.0.0 broker in a host-network container on the same machine as the job and the
+producer, release build, rustc 1.96.0), four runs of the defaults, other work on the machine:
+
+| Measurement | Result |
+|---|---|
+| Throughput, 200 000 records (17.1 MB payload) | 30 700 to 33 800 records/s (5.9 to 6.5 s), 2.6 to 2.9 MB/s |
+| Latency, read-uncommitted, 500 records/s | p50 80 to 310 ms, p90 1.3 to 2.2 s, p99 1.8 to 2.7 s |
+| Latency, read-committed, checkpoint every 1 s | p50 1.5 to 1.8 s, p90 2.8 to 3.8 s, p99 3.3 to 4.3 s, max 3.4 to 4.4 s |
+
+Reading the numbers: the engine passes one record per batch (a Kafka record is one `ChangeBatch`),
+so throughput is per-record, not per-batch, cost on one thread. The commit-visible latency is the
+checkpoint interval plus the time a checkpoint takes with this sink (a new transactional producer
+and `init_transactions` per checkpoint, and a statistics report every 100 ms: the connector README
+lists these costs); a checkpoint round was seen to take about 1.7 s with a 1 s interval, so the
+checkpoint cadence, not the interval setting, bounds the commit latency here. The numbers vary
+between runs; compare changes against several runs, not one.
+
 ## Not covered
 
-- **Concrete connectors.** No file or Kafka table factory exists yet, so the CLI's built-in engine
-  links no connector and every script fails binding. Kafka table factories, a bytes to
-  `ChangeBatch` value format and the typed provider accessor are not implemented; the registrations
-  above are where they plug in. The runner is proved against test-only connector models in
-  `tests/support`, which say nothing about any real connector's delivery guarantee.
+- **Other connectors.** Only Kafka with CSV is linked. The file connector has no table factory
+  registered here, and no format that carries updates or deletes is linked, so a Kafka table is
+  insert-only. The runner is proved against test-only connector models in `tests/support` and, for
+  Kafka with CSV on one query, against a real broker (`tests/kafka_passthrough.rs`). The
+  exactly-once claim is the Kafka connector's, qualified for plaintext clusters (its README).
 - **Retention and readiness.** Retention across generations and readiness reporting are not
   implemented.
 - **Parallelism, state backends, operators.** Parallelism one; no RocksDB state; the only

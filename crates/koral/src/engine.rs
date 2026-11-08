@@ -35,6 +35,7 @@ pub struct EngineBuilder {
     factories: FactoryRegistry,
     definitions: BindingRegistryBuilder,
     sources: BTreeMap<String, SourceBuilder>,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Default for EngineBuilder {
@@ -49,7 +50,17 @@ impl EngineBuilder {
             factories: FactoryRegistry::new(),
             definitions: BindingRegistryBuilder::new(),
             sources: BTreeMap::new(),
+            runtime: None,
         }
+    }
+
+    /// Hands the engine the Tokio runtime its connectors' sources run on. The engine keeps it
+    /// for as long as it exists and enters it while a job runs, because a source's availability
+    /// future is polled by the job loop (which is not a Tokio worker) and the timers in it need
+    /// a runtime context. It is dropped with the engine, after any job the engine ran.
+    pub fn runtime(&mut self, runtime: tokio::runtime::Runtime) -> &mut Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     /// The table factories, to which a connector registers its source and sink factories.
@@ -65,11 +76,11 @@ impl EngineBuilder {
 
     /// Declares that the table source created for `identifier` is a `S`, and how a job reads
     /// it. The source is recovered by downcasting the created table source's provider
-    /// ([`koral_table_factory::connector::source::ErasedSource::as_any`]); a source of another
-    /// type fails the job's binding.
+    /// ([`koral_table_factory::connector::source::SourceProvider::typed_source`]); a source
+    /// of another type fails the job's binding.
     pub fn source_runtime<S>(&mut self, identifier: &str) -> &mut Self
     where
-        S: Source<Record = ChangeBatch> + Clone + 'static,
+        S: Source<Record = ChangeBatch> + Send + Sync + 'static,
         S::Split: SourceSplit + Clone + PartialEq,
     {
         let name = identifier.to_owned();
@@ -88,15 +99,10 @@ impl EngineBuilder {
                 let provider = provider
                     .as_source_provider()
                     .ok_or_else(|| binding("the source has no source provider"))?;
-                let created = provider.create_source();
-                let source = created
-                    .as_any()
-                    .downcast_ref::<S>()
+                let source = provider
+                    .typed_source::<S>()
                     .ok_or_else(|| binding("the created source is not the registered type"))?;
-                Ok(
-                    Box::new(TypedSourceStage::new(Arc::new(source.clone()), context)?)
-                        as Box<dyn SourceStage>,
-                )
+                Ok(Box::new(TypedSourceStage::new(source, context)?) as Box<dyn SourceStage>)
             }),
         );
         self
@@ -111,21 +117,31 @@ impl EngineBuilder {
         Ok(Engine {
             registry: Arc::new(registry),
             sources: self.sources,
+            runtime: self.runtime,
         })
     }
 }
 
 /// A frozen set of connectors. It holds no job state: every run builds a new session, new
 /// operators and a new attempt.
+///
+/// An engine that owns a runtime must be dropped outside an asynchronous context (Tokio refuses
+/// to drop a runtime inside one); the registry and sources go first, the runtime last.
 pub struct Engine {
     registry: Arc<BindingRegistry>,
     sources: BTreeMap<String, SourceBuilder>,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Engine {
     /// Parses and binds a one-job script.
     pub fn plan(&self, script: &str) -> Result<LinearPlan, RunError> {
         Ok(Session::new(Arc::clone(&self.registry)).plan_job(script)?)
+    }
+
+    /// Enters the engine's runtime, if it has one, for the life of the guard.
+    pub(crate) fn enter_runtime(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        self.runtime.as_ref().map(tokio::runtime::Runtime::enter)
     }
 
     pub(crate) fn source_builder(&self, identifier: &str) -> Option<&SourceBuilder> {

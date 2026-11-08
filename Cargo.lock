@@ -401,6 +401,8 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "koral-connector-api",
+ "koral-connector-kafka",
+ "koral-format-csv",
  "koral-plan",
  "koral-runtime",
  "koral-sql",
@@ -408,6 +410,7 @@ dependencies = [
  "koral-types",
  "signal-hook",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
