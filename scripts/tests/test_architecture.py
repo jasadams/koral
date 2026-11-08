@@ -415,3 +415,28 @@ class NativeAllowanceTests(FixtureCase):
             ARCH.check(root, policy)
         root, policy = self.fixture(edge='[dev-dependencies]\nkoral-types={path="../types"}\n', role='conformance')
         ARCH.check(root, policy)
+
+    def test_composition_is_classified_and_cannot_import_test_support(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='composition')
+        ARCH.check(root, policy)
+        policy['koral-types']['role'] = 'conformance'
+        with self.assertRaisesRegex(ValueError, 'test support'):
+            ARCH.check(root, policy)
+
+    def test_composition_edges_follow_the_allow_list(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='composition', policy_edge=False)
+        with self.assertRaisesRegex(ValueError, 'direct edge'):
+            ARCH.check(root, policy)
+
+    def test_the_composition_root_links_the_core_but_no_concrete_connector_or_test_support(self):
+        policy = json.loads((Path(__file__).parents[1]/'architecture-policy.json').read_text())
+        root_spec = policy['koral']
+        self.assertEqual(root_spec['role'], 'composition')
+        self.assertEqual(
+            sorted(root_spec['allows']),
+            ['koral-connector-api', 'koral-plan', 'koral-runtime', 'koral-sql', 'koral-table-factory', 'koral-types'],
+        )
+        self.assertEqual(root_spec['external'], ['arrow-array', 'signal-hook'])
+        self.assertNotIn('native', root_spec)
+        for forbidden in ('koral-connector-files', 'koral-connector-kafka', 'koral-format-csv', 'koral-connector-base', 'koral-connector-conformance'):
+            self.assertNotIn(forbidden, root_spec['allows'])

@@ -9,5 +9,6 @@
   "koral-table-factory": {"role": "table-factory", "allows": ["koral-types", "koral-connector-api"], "external": ["arrow-schema"]},
   "koral-plan": {"role": "plan", "allows": ["koral-types", "koral-connector-api", "koral-table-factory"], "external": ["arrow-schema"]},
   "koral-sql": {"role": "sql", "allows": ["koral-types", "koral-connector-api", "koral-table-factory", "koral-plan"], "external": ["arrow-schema", "sqlparser"]},
-  "koral-format-csv": {"role": "connector", "allows": ["koral-types", "koral-connector-api", "koral-connector-files", "koral-table-factory"], "dev_external": ["arrow-schema", "tempfile"]}
+  "koral-format-csv": {"role": "connector", "allows": ["koral-types", "koral-connector-api", "koral-connector-files", "koral-table-factory"], "dev_external": ["arrow-schema", "tempfile"]},
+  "koral": {"role": "composition", "allows": ["koral-types", "koral-connector-api", "koral-table-factory", "koral-plan", "koral-sql", "koral-runtime"], "external": ["arrow-array", "signal-hook"], "dev_external": ["arrow-schema", "tempfile"]}
 }
