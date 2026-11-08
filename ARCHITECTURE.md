@@ -130,14 +130,14 @@ deferred; the reasons are in [Runtime decisions](#runtime-decisions).
 | Operator chain and data path | `OperatorChain`, `RegularOperatorChain`, `ChainingOutput`, `CopyingChainingOutput` (`flink-runtime`, `streaming/runtime/tasks`) | `koral-runtime` (chain, planned) | None |
 | Stream task and mailbox | `StreamTask`, `SourceOperatorStreamTask`, `OneInputStreamTask`, `MailboxProcessor`, `MailboxDefaultAction`, `TaskMailboxImpl` (`flink-runtime`), `MailboxExecutor` (`flink-core`) | `koral-runtime` (stream task, mailbox, planned) | None. One task per job at parallelism one |
 | Input processing and barrier alignment | `StreamOneInputProcessor`, `StreamTaskNetworkInput`, `CheckpointBarrierHandler`, `SingleCheckpointBarrierHandler`, `CheckpointedInputGate` (`flink-runtime`, `streaming/runtime/io`) | `koral-runtime` (barrier handler; stream input planned) | None. Unaligned checkpoints are deferred, not excluded |
-| Stream elements, watermarks, watermark status | `StreamRecord`, `Watermark` (`flink-core`), `WatermarkStatus`, `StatusWatermarkValve` (`flink-runtime`) | `koral-types` (control vocabulary); `koral-runtime` (stream records, watermark status) | Type specialisation (Arrow `ChangeBatch`); reason in Runtime decisions |
+| Stream elements, watermarks, watermark status | `StreamRecord`, `Watermark` (`flink-core`), `WatermarkStatus`, `StatusWatermarkValve` (`flink-runtime`) | `koral-types` (control vocabulary); `koral-runtime` (stream records, watermark status) | Type specialisation (typed value); the element is one change (Runtime decisions) |
 | Timers and processing time | `InternalTimerService`, `InternalTimerServiceImpl`, `ProcessingTimeService`, `ProcessingTimeServiceImpl` (`flink-runtime`) | `koral-runtime` (processing-time contract exists; the timer service and the production driver are planned, the driver now in `koral`) | None |
 | State SPI and operator state | `StateBackend`, `KeyedStateBackend`, `OperatorStateBackend`, `DefaultOperatorStateBackend`, `StreamOperatorStateHandler`, `StreamTaskStateInitializerImpl`, `KeyGroupRangeAssignment` (`flink-runtime`, `runtime/state`) | `koral-runtime` (`state`; keyed state planned) | Type and serialisation specialisation (versioned codecs); none otherwise |
 | State backend implementations | `HeapKeyedStateBackend`, `RocksDBKeyedStateBackend`, `RocksDBKeyedStateBackendBuilder`, `RocksDBSharedResources` (`flink-state-backends`) | State backend adapter crates (planned: RocksDB and a reference adapter) | Only the RocksDB adapter imports RocksDB; one shared backend resource owner, as Flink's `RocksDBSharedResources`; no database per aggregate |
 | Checkpoint coordinator and plan | `CheckpointCoordinator`, `CheckpointFailureManager`, `CompletedCheckpointStore`, `DefaultCheckpointPlanCalculator`, `OperatorCoordinatorHolder` (`flink-runtime`) | `koral-runtime` (`checkpoint`) | No RPC: one process; typed in-process messages (`docs/flink-port.md`) |
 | Subtask checkpointing and storage | `SubtaskCheckpointCoordinatorImpl`, `AsyncCheckpointRunnable`, `TaskStateManagerImpl`, `CheckpointResponder`, `RpcCheckpointResponder`, `FsCheckpointStorageAccess`, `FileSystemCheckpointStorage`, `JobManagerCheckpointStorage` | `koral-runtime` (`checkpointing`, `state::task_state_manager`, `checkpoint::messages`, `state::storage`) | No RPC: the responder is in-process |
 | Job graph and operator identity | `Transformation` (`flink-core`, `api/dag`), `StreamGraph`, `StreamGraphGenerator`, `StreamGraphHasherV2`, `StreamConfig`, `StreamNode`, `JobGraph`, `JobVertex`, `OperatorID`, `OperatorIDPair`, `SavepointRestoreSettings` (`flink-runtime`) | `koral-runtime` (executable graph, operator identity, restore settings; planned); `koral-sql` translates into it (planned) | The typed `koral-plan` is a separate layer that the translation reads; it is not the graph. The planner-to-runtime edge is added with the translation |
-| Plan-time connector identity | `ObjectIdentifier` and the factory validation in `FactoryUtil` (`flink-table-common`) | `koral-plan` (versions, `ConfigurationFingerprint`, `SchemaFingerprint`) | Koral-only; the one open owner question (Runtime decisions) |
+| Plan-time connector identity | `ObjectIdentifier` and the factory validation in `FactoryUtil` (`flink-table-common`) | `koral-plan` (versions, `ConfigurationFingerprint`, `SchemaFingerprint`) | Koral-only early-failure check, owner-approved (Runtime decisions) |
 | Job lifecycle (one local attempt) | None at parallelism one | `koral` runner: durable job identity, exclusive ownership, one attempt | Single process at parallelism one, from the product boundary above. Restore-point selection follows Flink with the durable store deferred (see [runtime decisions](#runtime-decisions)) |
 | Configuration options | `CheckpointingOptions` (`flink-core`), `CheckpointConfig` (`flink-runtime`, `streaming/api/environment`), `ConfigOption` (`flink-core`) | `koral-connector-api` (configuration), `koral-runtime` (options) | String-backed configuration (`docs/flink-port.md`) |
 | SQL operators | `GroupAggFunction`, `WindowOperator`, `StreamingJoinOperator` (`flink-table-runtime`); the Calc operator is generated code run by `ProcessOperator` | Operator families implementing the runtime operator contract (planned); `koral-aggregate-api`, `koral-aggregate-execution` | Native kernels and retained-input bounds (SQL specialisation). The operator contract is Flink's |
@@ -146,7 +146,7 @@ deferred; the reasons are in [Runtime decisions](#runtime-decisions).
 ### Runtime decisions
 
 Each decision states the target and the Flink behaviour it copies. A difference from Flink is kept only where Rust forces it or the feature is deferred, and the
-reason is stated. The open owner questions are plan-time connector identity, the element type, and the two SQL state requirements.
+reason is stated. Deviations are limited to the typed value, the SQL state requirements and the plan-time identity check.
 
 - **Operator and task contracts (target).** Flink: the `StreamOperator` family,
   `ChainingOutput` inside `OperatorChain`, and a `StreamTask` driven by `MailboxProcessor`.
@@ -172,27 +172,21 @@ reason is stated. The open owner questions are plan-time connector identity, the
   has one version today, and are added with the first second version. An added operator does
   not invalidate other operators' state. The current restore compares a whole-plan fingerprint
   (`crates/koral/src/job_dir.rs`, see the support matrix); this rule replaces it.
-- **Plan-time connector identity (open owner question).** Koral: `koral-plan` records each connector binding's
+- **Plan-time connector identity (approved).** Koral: `koral-plan` records each connector binding's
   versions, a configuration fingerprint without secrets, and a schema and mapping fingerprint, and
-  checks them before any job runs. Flink: the table planner resolves connectors through catalog identifiers
-  and factory validation (`FactoryUtil`); Flink keeps no plan-level fingerprint, and state
-  compatibility is checked per operator. Question for the owner: keep this Koral-only check, or
-  drop it and follow Flink. The restore check of the current code is separate and is decided by
-  the operator identity rule above.
-- **Restore-point selection (target).** Flink: the `CheckpointCoordinator` restores from its
-  completed-checkpoint store (`restoreInitialCheckpointIfPresent`, `DefaultCompletedCheckpointStore`
-  over HA services), or from an explicit pointer (`restoreSavepoint`, `SavepointRestoreSettings`).
-  Koral target: the same. Today only the explicit pointer is used, because the durable
-  completed-checkpoint store is deferred (the ported store, `StandaloneCompletedCheckpointStore`, is in
-  memory); the CLI resolves `latest` to a pointer and the runner calls `restore_savepoint`. The coordinator
-  alone publishes.
-- **Event-time carrier (open owner question).** Flink: each element is one record with its own
-  timestamp (`StreamRecord`); `RowKind` has `UPDATE_BEFORE` and `UPDATE_AFTER`; a `TimestampAssigner`
-  stamps each record and the watermark generator emits in-band watermarks. Koral: the element is a
-  `ChangeBatch` and each change keeps its accepted clock (`AcceptedChange`); the batch has no event
-  time of its own. This is not Rust-forced and not deferred: the source and sink contracts already
-  ported carry `ChangeBatch`, and a per-row `StreamRecord` would change them. Question for the owner:
-  keep the batch element, or move to one record per change as Flink does.
+  checks them before any job runs, so a stale or mismatched binding fails early. Flink resolves
+  connectors through catalog identifiers and factory validation (`FactoryUtil`) and keeps no plan-level
+  fingerprint. It is an early-failure check only; restore uses the operator identity rule above.
+- **Stream element and event time (target).** Flink: each element is one record with its own
+  timestamp (`StreamRecord`); a `TimestampAssigner` stamps each record and the watermark generator emits
+  in-band watermarks. Koral: the same. Source, sink, committer and every operator exchange one change
+  per element, and event time is that change's accepted clock. The typed value (before and after row
+  images, accepted clock, logical order, exact decimals) replaces `RowData` with `RowKind`; that
+  specialisation is justified for the type only: `RowKind` tags one image, so a before and after pair
+  cannot be one `RowData` value, and decimal and nullability checks must be SQL-exact
+  (`docs/flink-port.md`). The batch is not a stream element. Today the connectors and runtime still
+  exchange `ChangeBatch`; moving them is planned work (see the port guide, "Planned: one change per
+  element").
 - **Changelog-mode inference (target).** Flink: `ScanTableSource.getChangelogMode()` comes from
   the format; `FlinkChangelogModeInferenceProgram` propagates modes through the plan; the sink is
   asked `getChangelogMode(requestedMode)`. Koral: the same, in `koral-sql`. The composition root
@@ -202,10 +196,9 @@ reason is stated. The open owner questions are plan-time connector identity, the
   `InternalTimerService` live in the runtime, and the RocksDB backend depends on them. Koral: the
   same; the state SPI lives in `koral-runtime`, with no separate state-API crate. An exception in an
   operator fails the task, which recovers from the last checkpoint, as in Flink. Two requirements
-  already in the SQL contract are kept and are not Flink behaviour: state scans in SQL value order
+  of the SQL contract are recorded as such, not as Flink deviations: state scans in SQL value order
   (RocksDB map state orders by serialized key bytes), and an atomic write scope for related
-  accepted writes (`SQL.md`, state owner). Their reason is the SQL contract, not Rust or deferral; they
-  are stated here so the owner can rule on them.
+  accepted writes (`SQL.md`, state owner). The owner approved them as SQL contract requirements.
 - **Backpressure (target).** Flink: bounded buffers per edge (memory segments of a fixed size) and
   availability futures. A producer that cannot emit suspends the mailbox default action and resumes
   on availability (`StreamTask`). Koral: the same, bounded by buffer memory.

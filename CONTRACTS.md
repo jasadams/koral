@@ -196,7 +196,7 @@ it inside that connector.
 
 ## 6. Operators and state backends
 
-The state SPI in `koral-runtime` follows Flink's keyed and operator state contract: state per key group and namespace, operator list state, timers, and snapshot and restore participation. An operator exception fails the task, which recovers from the last checkpoint, as in Flink. The SQL contract adds scans in SQL value order, snapshot visibility and an atomic write scope across related namespaces; these are not Flink behaviour (ARCHITECTURE.md, runtime decisions).
+The state SPI in `koral-runtime` follows Flink's keyed and operator state contract: state per key group and namespace, operator list state, timers, and snapshot and restore participation. An operator exception fails the task, which recovers from the last checkpoint, as in Flink. The SQL contract adds scans in SQL value order, snapshot visibility and an atomic write scope across related namespaces; these are SQL contract requirements, not Flink behaviour (ARCHITECTURE.md, runtime decisions).
 Operators own keys, namespaces, overlays, indexes and accepted logical mutations.
 Backends own physical layout/access, native request costs, admission/refusal and
 resource leases. The same operator implementation runs against each adapter.

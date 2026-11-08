@@ -55,13 +55,12 @@ Only these are Rust-forced, Java-only or specific to the SQL specialisation. Any
 
 | Deviation | Reason |
 |---|---|
-| `koral-types`: typed Arrow `ChangeBatch` with before/after row images, original event clocks, logical change order, exact decimal and nullability checks | SQL semantics must be exact (AGENTS.md). Flink sinks take `RowData` with a `RowKind`, which cannot carry this |
+| `koral-types`: typed Arrow `ChangeBatch` with before/after row images, original event clocks, logical change order, exact decimal and nullability checks | SQL semantics must be exact (AGENTS.md). `RowKind` tags one image, so a before and after pair cannot be one `RowData` value, and decimal and nullability checks must be SQL-exact |
 | Planner: Calcite and code generation are replaced by the binder in `koral-sql` and native operators | Planner specialisation. Flink's planner generates Java operators; Koral binds and plans natively |
-| Stream element is a `ChangeBatch`, and event time is per row (the row's accepted clock), not per element | Neither Rust-forced nor deferred; the ported source and sink contracts carry `ChangeBatch`. Open owner question (ARCHITECTURE.md, runtime decisions) |
 | State and committable serialization uses versioned Koral codecs in place of `TypeSerializer` and `TypeSerializerSnapshot`; Koral-owned codecs accept compatible-as-is and refuse incompatible | Type and serialisation specialisation. Migration and reconfiguration are deferred for the operator list state, committable collector and checkpoint metadata codecs, which have one version each; the source-coordinator serde already reads versions 0 and 1 |
 | Java-only machinery is excluded: classloading and `ServiceLoader`, UDF plumbing, Java serialization of user types, the DataStream API | Java-only; the explicit `FactoryRegistry` and typed scalar functions replace them |
-| Plan-time connector identity: `ConfigurationFingerprint` and `SchemaFingerprint` (versions, no secrets) | Koral's own check of connector bindings before any job runs; Flink validates through catalog identifiers and factory validation. Open owner question (ARCHITECTURE.md, runtime decisions) |
-| State scans in SQL value order and an atomic write scope across related namespaces | Existing SQL contract (`SQL.md`); not Flink behaviour; for the owner's ruling (ARCHITECTURE.md, runtime decisions) |
+| Plan-time connector identity: `ConfigurationFingerprint` and `SchemaFingerprint` (versions, no secrets) | Koral's own check of connector bindings before any job runs; Flink validates through catalog identifiers and factory validation. Owner-approved early-failure check (ARCHITECTURE.md, runtime decisions) |
+| State scans in SQL value order and an atomic write scope across related namespaces | SQL contract requirements (`SQL.md`, CONTRACTS.md section 6), owner-approved; not Flink behaviour |
 | Sink `write` takes a borrowed `&ChangeBatch` | Our value type; the runtime owns row ownership and flow control |
 | Committables and writer states are `Vec<u8>` | Flink serializes them at the checkpoint boundary anyway; avoids generics plus a serializer parameter on `dyn` traits |
 | Synchronous sink traits, `Result<_, SinkError>` | Flink runs sinks on the task mailbox and throws; the Rust equivalents |
@@ -457,6 +456,16 @@ operator families.
    implementations. `scripts/architecture-policy.json` enforces this.
 5. Record non-ports in the crate README, update `docs/support-matrix.md`, run
    `scripts/check`, get an independent review, then commit locally.
+
+## Planned: one change per element
+
+The stream element is one change, as in Flink. The connector text and code that still use a whole
+`ChangeBatch` as the element change when this is implemented; this document and `CONTRACTS.md` are not
+changed for it yet: `CONTRACTS.md` sections 4 and 5 and the reference list (the sink takes borrowed
+`ChangeBatch`es; the record bridge; the source and sink surface), and the rows of this guide on the
+sink `write` taking a borrowed batch, `SourceProvider`/`SinkV2Provider` over `ChangeBatch`, `SinkWriter::write`
+and `process_element(batch, timestamp)`, the file sink `FileSink<ChangeBatch>`, `KafkaSink<ChangeBatch>`
+("an element is a whole batch"), and the Kafka table rows on the ChangeBatch record bridge and its identity mapping.
 
 ## Next steps
 
