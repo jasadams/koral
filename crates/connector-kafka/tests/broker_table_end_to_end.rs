@@ -545,6 +545,7 @@ fn a_restored_table_sink_commits_the_completed_checkpoint_once_and_aborts_the_re
     broker.create_topic(&output, 1);
     let schema = schema(&[("id", arrow_schema::DataType::Int64, false)]);
     let codec = RowCodec::new(&schema).unwrap();
+    let prefix = unique("restore-tx");
     let sink_table = create_sink(
         schema,
         options(&[
@@ -552,7 +553,7 @@ fn a_restored_table_sink_commits_the_completed_checkpoint_once_and_aborts_the_re
             ("topic", &output),
             ("properties.bootstrap.servers", &broker.bootstrap_servers()),
             ("sink.delivery-guarantee", "exactly-once"),
-            ("sink.transactional-id-prefix", &unique("restore-tx")),
+            ("sink.transactional-id-prefix", &prefix),
             ("format", "csv"),
         ]),
         &[],
@@ -585,6 +586,10 @@ fn a_restored_table_sink_commits_the_completed_checkpoint_once_and_aborts_the_re
     first.flush(false).unwrap();
     drop(first);
     assert!(values(&broker).is_empty(), "nothing is committed yet");
+    // The transaction of checkpoint 2 holds the two records and is open on the broker.
+    let lingering = koral_connector_kafka::sink::build_transactional_id(&prefix, 0, 2);
+    let before = broker.transaction_state(&lingering);
+    assert_eq!(before.as_deref(), Some("Ongoing"), "{before:?}");
 
     // The restored writer takes over: the lingering transaction is aborted, the committable of
     // checkpoint 1 is committed (twice: a retry changes nothing).
@@ -614,6 +619,9 @@ fn a_restored_table_sink_commits_the_completed_checkpoint_once_and_aborts_the_re
         committer.commit(&mut requests).unwrap();
     }
     assert_eq!(values(&broker), ["0", "1", "2"]);
+    // The two records of the open transaction are gone: the coordinator no longer has it ongoing.
+    let after = broker.transaction_state(&lingering);
+    assert_ne!(after.as_deref(), Some("Ongoing"), "{after:?}");
 
     // And it continues: its own checkpoint adds exactly its record.
     for batch in csv_batches(&codec, 10, 1) {

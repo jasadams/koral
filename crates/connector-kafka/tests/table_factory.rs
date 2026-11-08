@@ -732,6 +732,35 @@ mod insert_only_guard {
         assert!(error.contains("does not contain DELETE"), "{error}");
     }
 
+    /// POOLING is inert without transactions: a writer is really created (not only accepted by the
+    /// table options) for the guarantees that have no transactions.
+    #[test]
+    fn a_pooling_writer_is_creatable_without_transactions() {
+        for guarantee in ["at-least-once", "none"] {
+            let sink = create_sink(
+                strings(&["k", "v"]),
+                base_options(&[
+                    ("sink.delivery-guarantee", guarantee),
+                    ("sink.transaction-naming-strategy", "POOLING"),
+                ]),
+                &[],
+            )
+            .unwrap();
+            let provider = sink.sink_runtime_provider(&NoSinkContext);
+            let sink = provider.as_sink_v2_provider().unwrap().create_sink();
+            let writer = sink.create_writer(
+                WriterInit {
+                    subtask: 0,
+                    parallelism: 1,
+                    restored_checkpoint: None,
+                    restored: vec![],
+                },
+                Rc::new(Clock),
+            );
+            assert!(writer.is_ok(), "{guarantee}");
+        }
+    }
+
     /// A write that fails after the batch was accepted poisons the writer: nothing after it, a
     /// barrier included, may publish a cut that holds part of a batch.
     #[test]

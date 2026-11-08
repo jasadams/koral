@@ -208,6 +208,7 @@ fn the_codec_refuses_a_column_it_cannot_convert_and_names_it() {
         (DataType::LargeUtf8, "big"),
         (DataType::Decimal256(40, 2), "wide"),
         (DataType::Decimal128(10, -2), "negscale"),
+        (DataType::Decimal128(10, -1), "negscale1"),
     ] {
         let data_type = schema(&[("ok", DataType::Int32, true), (name, data_type, true)]);
         let error = RowCodec::new(&data_type).unwrap_err().to_string();
