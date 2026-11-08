@@ -15,19 +15,24 @@
 
 //! The table factory and format interfaces of Flink's `flink-table-common`: the
 //! factory contracts, the source and sink declarations a factory produces, the
-//! format interfaces, the table identifier and the validation error.
+//! format interfaces, the table identifier and the validation error, and the row
+//! data types (`data`), logical types (`logical_type`) and `BigDecimal` parsing
+//! (`big_decimal`) the record formats read and write.
 //!
 //! Factories are discovered through an explicit [`FactoryRegistry`] carried on the
 //! factory context; there is no global registry and no class loading.
 #![forbid(unsafe_code)]
 
+pub mod big_decimal;
 pub mod catalog;
 pub mod changelog;
 pub mod connector;
+pub mod data;
 pub mod error;
 pub mod factories;
 pub mod factory_util;
 pub mod identifier;
+pub mod logical_type;
 pub mod options;
 pub mod registry;
 #[cfg(feature = "test-utils")]

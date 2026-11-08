@@ -39,6 +39,7 @@ mod util;
 pub use assigners::{
     FileSplitAssigner, FileSplitAssignerProvider, LocalityAwareSplitAssigner, SimpleSplitAssigner,
 };
+pub use charset::decode_utf8_like_java;
 pub use compression::{get_common_suffixes, get_decompressor_suffix_for_file_name};
 pub use enumerate::{
     BlockSplittingRecursiveAllDirEnumerator, BlockSplittingRecursiveEnumerator, DefaultFileFilter,

@@ -77,7 +77,7 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | FF2 | Split assigners: locality-aware and simple assignment, host normalization, remaining splits | `crates/connector-files/tests/assigners.rs` |
 | FF3 | File enumerators: nested and hidden paths, blocks and hosts, non-splittable suffixes, split ids, filters, all-directories variants | `crates/connector-files/tests/enumerate.rs`, `crates/connector-files/tests/enumerate_all_dir.rs` |
 | FF4 | Static and continuous split enumerators: requests from registered and unregistered readers, discovery, processed paths, taken-back splits, failed discovery | `crates/connector-files/tests/enumerators.rs` |
-| FF5 | Formats and reader: stream-format adapter batching and recovery, stream closing on failure, line-text format, file records, file source reader requests, checkpoint and restore | `crates/connector-files/tests/stream_format_adapter.rs`, `crates/connector-files/tests/text_line.rs`, `crates/connector-files/tests/reader.rs` |
+| FF5 | Formats and reader: stream-format adapter batching and recovery, stream closing on failure, line-text format, file records, file source reader requests, checkpoint and restore | `crates/connector-files/tests/stream_format_adapter.rs`, `crates/connector-files/tests/text_line.rs`, `crates/connector-files/tests/reader.rs`, `crates/connector-files/tests/utf8_string.rs` (18,722 byte sequences against `new String(bytes, UTF_8)`) |
 | FF6 | File source and builder: boundedness, default enumerator and assigner, enumerator creation and restore, serializers, parallelism inference | `crates/connector-files/tests/file_source.rs`, `crates/connector-files/tests/util.rs` |
 | FF7 | File source end to end behind `SourceOperator`, `SourceCoordinator` and the checkpoint coordinator: every line exactly once across a checkpoint and a restore, in one process and across a real second OS process after the first is killed; a continuous source rereads nothing it processed | `crates/connector-conformance/tests/file_source_end_to_end.rs` |
 | FF8 | Sink building blocks against the Flink classes on OpenJDK 25: `SimpleVersionedStringSerializer`, `DefaultRollingPolicy`, `SimpleStringEncoder` | `crates/connector-files/tests/sink_common.rs` |
@@ -86,6 +86,10 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | FF11 | File sink serializers and committer: committable and bucket state serializers byte for byte against the Flink classes, Flink-written snapshots of old versions, `FileCommitter` | `crates/connector-files/tests/sink_serializers.rs`, `crates/connector-files/tests/sink_serializers_differential.rs`, `crates/connector-files/tests/sink_migration.rs` |
 | FF12 | File sink builders and formats on real files: timer registration, row format with state restore, bulk format flush and finish, unpausable bulk writer | `crates/connector-files/tests/file_sink.rs` |
 | FF13 | File sink end to end behind `SinkWriterOperator` and `CommitterOperator`, killed by `abort` between the write and the commit, between the commit and the notification and in the middle of a commit (the restored committer commits both committables once each): every row is published exactly once in order and no staging file is left; the commit's cleanup of an earlier checkpoint's in-progress file | `crates/connector-conformance/tests/file_sink_end_to_end.rs` |
+| TF4 | Row data types and logical types: `GenericRowData`, `GenericArrayData`, `StringData` order, Java equality and hashing of rows and decimals, `TimestampData` against 4,360 inputs of `LocalDateTime.of` and Flink `TimestampData.fromLocalDateTime`, `DecimalData` against 5,762 inputs of Java `BigDecimal(String)` and Flink `DecimalData.fromBigDecimal`, and the Arrow-to-logical-type mapping | `crates/table-factory/tests/row_data.rs` |
+| CSV1 | CSV tokenizer, parser and iterator: 9,066 cases compared with `jackson-dataformat-csv` 2.22.2 (rows, errors with kind, line, column and message; byte-array and stream sources; chunked reads; malformed UTF-8; UTF-16/32) | `crates/format-csv/src/jackson/tests.rs` |
+| CSV2 | `CsvRowDataDeserializationSchema` and the row converters: about 14,000 cases compared with the real Flink class, whole exception chains included; Commons Text `unescapeJava` on 4,032 inputs | `crates/format-csv/tests/deserialization_schema.rs`, `crates/format-csv/tests/unescape.rs` |
+| CSV3 | Ported Flink tests of the CSV read side: type, option and error cases of `CsvRowDataSerDeSchemaTest`, `CsvFormatFactoryTest` (decoding), `CsvReaderFormatTest`, `DataStreamCsvITCase` and `CsvFormatStatisticsReportTest`; bulk format with `ignore-first-line` | `crates/format-csv/tests/flink_ported.rs` |
 | DP1 | Dependency roles and the resolved dependency graph | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
@@ -96,9 +100,10 @@ Mappings to the pinned Flink files are in the
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 
-Not implemented: connector definitions and configuration, record formats other than
-the line-text format, row-credit flow control, post-commit topology, the compaction of
-the file sink, decompression of compressed files and any Kafka connector.
+Not implemented: connector definitions and configuration, the CSV writer, record formats
+other than the line-text format and CSV (JSON, Avro, Parquet, ORC), row-credit flow control,
+post-commit topology, the compaction of the file sink, decompression of compressed files and
+any Kafka connector.
 
 ## Kafka client feasibility
 

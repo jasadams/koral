@@ -63,7 +63,7 @@ after its checkpoint read again.
 | `reader.BulkFormat` (+ `Reader`, `RecordIterator`) | `BulkFormat`, `BulkFormatReader`, `RecordIterator` | Done |
 | `reader.StreamFormat` (+ `Reader`, `FETCH_IO_SIZE`) | `StreamFormat`, `StreamFormatReader`, `FETCH_IO_SIZE` | Done |
 | `reader.SimpleStreamFormat` | `SimpleStreamFormat`, with a blanket `StreamFormat` implementation | Done |
-| `reader.TextLineInputFormat` (+ `Reader`) | `TextLineInputFormat`, `TextLineReader` | Done for UTF-8, US-ASCII and ISO-8859-1 |
+| `reader.TextLineInputFormat` (+ `Reader`) | `TextLineInputFormat`, `TextLineReader`; `decode_utf8_like_java` for `new String(bytes, UTF_8)` | Done for UTF-8, US-ASCII and ISO-8859-1 |
 | `util.CheckpointedPosition` | `CheckpointedPosition` | Done |
 | `util.RecordAndPosition`, `MutableRecordAndPosition` | same names | Done |
 | `util.ArrayResultIterator`, `IteratorResultIterator`, `SingletonResultIterator` | same names; `RecyclableIterator` is folded into them | Done |

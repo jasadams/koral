@@ -130,6 +130,15 @@ fn is_not_continuation(byte: u8) -> bool {
 
 /// The UTF-8 decoder of OpenJDK (`sun.nio.cs.UTF_8`), with its rules for how many bytes one
 /// malformed sequence spans.
+/// `new String(bytes, StandardCharsets.UTF_8)`: the text of a whole byte array, malformed input
+/// replaced by U+FFFD with the JDK decoder's rules (a CESU-8 surrogate is one replacement, not
+/// three).
+pub fn decode_utf8_like_java(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    decode_utf8(bytes, true, &mut out);
+    out
+}
+
 fn decode_utf8(bytes: &[u8], end_of_input: bool, out: &mut String) -> usize {
     let mut position = 0;
     while position < bytes.len() {

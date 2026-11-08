@@ -1,0 +1,19 @@
+[package]
+name = "koral-format-csv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+koral-connector-api.workspace = true
+koral-connector-files = { path = "../connector-files" }
+koral-table-factory.workspace = true
+
+[dev-dependencies]
+koral-types.workspace = true
+arrow-schema.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
