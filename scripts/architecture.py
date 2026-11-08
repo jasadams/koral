@@ -27,8 +27,8 @@ def audit(root, policy, metadata):
         native = spec.get('native', [])
         if not isinstance(native, list) or any(not isinstance(item, str) for item in native):
             raise ValueError('native waiver must list exact package names')
-        if native and spec['role'] not in ('connector', 'conformance'):
-            raise ValueError('only a connector or its conformance tests may waive native packages')
+        if native and spec['role'] not in ('connector', 'conformance', 'composition'):
+            raise ValueError('only a connector, its conformance tests or the composition root may waive native packages')
         package = members[name]
         manifest = Path(package['manifest_path']).resolve()
         if not manifest.is_relative_to(root):

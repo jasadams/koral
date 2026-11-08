@@ -152,6 +152,8 @@ pub fn run(
     config: &JobConfig,
     stop: &StopHandle,
 ) -> Result<JobReport, RunError> {
+    // Declared first, so it is left last: everything below runs inside the runtime's context.
+    let _runtime = engine.enter_runtime();
     if config.job_directory.as_os_str().is_empty() {
         return Err(RunError::Config("the job directory is empty"));
     }

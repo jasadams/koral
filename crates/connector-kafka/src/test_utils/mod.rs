@@ -127,8 +127,19 @@ pub struct Broker {
 }
 
 impl Broker {
-    /// Starts a broker and waits until it serves metadata.
+    /// Starts a broker and waits until it serves metadata. The broker flushes its log after
+    /// every message, as the fault tests want a record on disk before the test kills anything.
     pub fn start() -> Self {
+        Self::start_with(true)
+    }
+
+    /// Starts a broker whose log flush is the broker's default (the operating system decides),
+    /// which is what a throughput measurement means by a broker.
+    pub fn start_for_throughput() -> Self {
+        Self::start_with(false)
+    }
+
+    fn start_with(flush_every_message: bool) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let port = free_port();
         let controller_port = free_port();
@@ -186,12 +197,14 @@ impl Broker {
             // broker started, deletes such records as expired, and a slow test then finds its
             // partitions empty.
             ("KAFKA_LOG_RETENTION_MS", "-1".to_owned()),
-            ("KAFKA_LOG_FLUSH_INTERVAL_MESSAGES", "1".to_owned()),
             // the Kafka sink's default transaction timeout is one hour, above the broker's
             // default maximum of 15 minutes
             ("KAFKA_TRANSACTION_MAX_TIMEOUT_MS", "7200000".to_owned()),
         ] {
             args.extend(env(key, value));
+        }
+        if flush_every_message {
+            args.extend(env("KAFKA_LOG_FLUSH_INTERVAL_MESSAGES", "1".to_owned()));
         }
         args.push(IMAGE.to_owned());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -396,6 +409,12 @@ impl Broker {
         self.send_with_retry(producer, record);
     }
 
+    /// Serves the delivery reports of `producer` without waiting for them, so that a producer
+    /// that sends at its own pace does not wait for each acknowledgement.
+    pub fn poll(&self, producer: &BaseProducer) {
+        producer.poll(Duration::ZERO);
+    }
+
     pub fn flush(&self, producer: &BaseProducer) {
         producer
             .flush(Duration::from_secs(30))
@@ -515,6 +534,44 @@ impl Broker {
         records
     }
 
+    /// A consumer that follows `topic` from the beginning of every partition and reports each
+    /// record with the instant it arrived. Under `read_committed` a record of an open
+    /// transaction is not delivered until its transaction commits.
+    pub fn tail(&self, topic: &str, read_committed: bool) -> Tail {
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", self.bootstrap_servers())
+            .set("group.id", "tail")
+            .set("enable.auto.commit", "false")
+            .set("fetch.wait.max.ms", "5")
+            .set(
+                "isolation.level",
+                if read_committed {
+                    "read_committed"
+                } else {
+                    "read_uncommitted"
+                },
+            )
+            .create()
+            .expect("create the tailing consumer");
+        let metadata = consumer
+            .fetch_metadata(Some(topic), Duration::from_secs(30))
+            .expect("fetch the topic metadata");
+        let mut assignment = rdkafka::topic_partition_list::TopicPartitionList::new();
+        for t in metadata.topics().iter().filter(|t| t.name() == topic) {
+            for partition in t.partitions() {
+                assignment
+                    .add_partition_offset(
+                        topic,
+                        partition.id(),
+                        rdkafka::topic_partition_list::Offset::Beginning,
+                    )
+                    .expect("assign a partition");
+            }
+        }
+        consumer.assign(&assignment).expect("assign the partitions");
+        Tail { consumer }
+    }
+
     /// The offsets of the end of every partition, through the broker's own tool: the
     /// `OffsetSpec.latest()` of a `kafka-clients` admin client.
     pub fn get_offsets_tool(&self, topic: &str, time: &str) -> String {
@@ -535,6 +592,39 @@ impl Broker {
 
 // The broker image declares anonymous volumes; `rm -v` removes them with the container, as
 // otherwise every broker leaves volumes behind until podman runs out of volume locks.
+/// A consumer following a topic; see [`Broker::tail`].
+pub struct Tail {
+    consumer: BaseConsumer,
+}
+
+impl Tail {
+    /// The next record and the instant it was received, waiting up to `timeout`.
+    pub fn next(&self, timeout: Duration) -> Option<(DrainedRecord, Instant)> {
+        use rdkafka::Message;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.consumer.poll(remaining.min(Duration::from_millis(50))) {
+                Some(Ok(message)) => {
+                    return Some((
+                        DrainedRecord {
+                            partition: message.partition(),
+                            offset: message.offset(),
+                            key: message.key().map(<[u8]>::to_vec),
+                            value: message.payload().map(<[u8]>::to_vec),
+                            timestamp: message.timestamp().to_millis(),
+                        },
+                        Instant::now(),
+                    ));
+                }
+                Some(Err(error)) => panic!("tailing failed: {error}"),
+                None if Instant::now() >= deadline => return None,
+                None => {}
+            }
+        }
+    }
+}
+
 impl Drop for Broker {
     fn drop(&mut self) {
         let _ = podman(&["rm", "-f", "-v", "-t", "0", &self.name]);

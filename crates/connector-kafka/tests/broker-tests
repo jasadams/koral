@@ -18,3 +18,4 @@ remove_containers() {
 trap remove_containers EXIT
 RUSTC_WRAPPER= scripts/check test -p koral-connector-kafka --locked -- --ignored "$@"
 RUSTC_WRAPPER= scripts/check test -p koral-connector-conformance --locked --test kafka_source_end_to_end --test kafka_sink_end_to_end -- --ignored
+RUSTC_WRAPPER= scripts/check test -p koral --locked --test kafka_passthrough -- --ignored --test-threads=1

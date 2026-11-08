@@ -272,8 +272,9 @@ and nonzero declared contract tests. Standalone feature/core tests must not gain
 RocksDB/Kafka/UI dependencies through their production graph. The one exception is
 `koral-connector-kafka`: its policy entry names `rdkafka` and `rdkafka-sys` (and itself)
 as the native packages it may have in its closure, and `koral-connector-conformance`
-may take it as a dev-dependency only, with the same three names; no other package may,
-and the connector may not import the runtime. The connector takes `koral-table-factory`
+may take it as a dev-dependency only, with the same three names; the composition root (`koral`)
+links it, and the CSV format, as ordinary dependencies and carries the same three names, because it
+selects the implementations; no other package may, and the connector may not import the runtime. The connector takes `koral-table-factory`
 (its table factory and the connector-neutral row schemas) and `arrow-array`/`arrow-schema`
 (the ChangeBatch bridge) as ordinary dependencies, and a record format (`koral-format-csv`) only as a
 dev-dependency, through the policy's `dev_allows` key; production code finds formats through the

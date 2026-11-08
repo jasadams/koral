@@ -19,10 +19,14 @@ koral-table-factory.workspace = true
 koral-plan.workspace = true
 koral-sql.workspace = true
 koral-runtime.workspace = true
+koral-connector-kafka = { path = "../connector-kafka" }
+koral-format-csv = { path = "../format-csv" }
 arrow-array.workspace = true
 signal-hook.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
+koral-connector-kafka = { path = "../connector-kafka", features = ["test-utils"] }
 arrow-schema.workspace = true
 tempfile.workspace = true
 
