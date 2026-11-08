@@ -20,6 +20,7 @@ arrow-schema = { version = "=55.2.0", default-features = false }
 tokio = { version = "=1.48.0", default-features = false }
 uuid = { version = "=1.29.0", default-features = false }
 tempfile = { version = "=3.27.0" }
+signal-hook = { version = "=0.3.18", default-features = false }
 jiff = { version = "=0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 
 [workspace.lints.rust]

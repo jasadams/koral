@@ -88,6 +88,8 @@ struct WorldState {
     /// At each commit: how many `_metadata` files existed, and how many commits had run.
     commit_probes: Vec<(usize, usize)>,
     sink_columns: Vec<Vec<String>>,
+    /// Every committed value is also appended here, so another process can observe it.
+    publish_file: Option<std::path::PathBuf>,
 }
 
 impl World {
@@ -130,6 +132,10 @@ impl World {
 
     pub fn set_on_read(&self, hook: impl Fn(usize) + Send + Sync + 'static) {
         self.state.lock().unwrap().on_read = Some(Arc::new(hook));
+    }
+
+    pub fn set_publish_file(&self, path: &std::path::Path) {
+        self.state.lock().unwrap().publish_file = Some(path.to_owned());
     }
 
     pub fn set_checkpoint_root(&self, root: &std::path::Path) {
@@ -530,8 +536,22 @@ impl Committer for ModelCommitter {
             let present = state.checkpoint_root.as_deref().map_or(0, metadata_files);
             state.commit_probes.push((present, commits_so_far));
             // Committing is idempotent: a committable published once stays published once.
-            if state.published.insert(token, values).is_none() {
+            if state.published.insert(token, values.clone()).is_none() {
                 state.events.push(Event::Commit(token));
+                if let Some(path) = state.publish_file.clone() {
+                    use std::io::Write;
+                    let mut file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .map_err(|error| -> SinkError { Box::new(error) })?;
+                    for value in values {
+                        writeln!(file, "{value}")
+                            .map_err(|error| -> SinkError { Box::new(error) })?;
+                    }
+                    file.sync_all()
+                        .map_err(|error| -> SinkError { Box::new(error) })?;
+                }
             }
         }
         Ok(())

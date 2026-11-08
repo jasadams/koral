@@ -395,7 +395,7 @@ class NativeAllowanceTests(FixtureCase):
             sorted(root_spec['allows']),
             ['koral-connector-api', 'koral-plan', 'koral-runtime', 'koral-sql', 'koral-table-factory', 'koral-types'],
         )
-        self.assertEqual(root_spec['external'], ['arrow-array'])
+        self.assertEqual(root_spec['external'], ['arrow-array', 'signal-hook'])
         self.assertNotIn('native', root_spec)
         for forbidden in ('koral-connector-files', 'koral-connector-kafka', 'koral-format-csv', 'koral-connector-base', 'koral-connector-conformance'):
             self.assertNotIn(forbidden, root_spec['allows'])

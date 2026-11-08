@@ -76,6 +76,16 @@ impl StopHandle {
         Self::default()
     }
 
+    /// A handle over a flag something else sets, such as a signal handler.
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+
+    /// The shared flag, for registering with a signal handler.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+
     pub fn request_stop(&self) {
         self.0.store(true, Ordering::SeqCst);
     }

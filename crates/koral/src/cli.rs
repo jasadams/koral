@@ -68,6 +68,44 @@ pub fn parse(args: &[String]) -> Result<RunCommand, String> {
 /// finished or was stopped with its final checkpoint committed, 1 when it failed, 2 for a
 /// usage error.
 pub fn run(args: &[String], engine: &Engine, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    run_with_stop(args, engine, &StopHandle::new(), out, err)
+}
+
+/// Makes SIGINT and SIGTERM request a stop on `stop`.
+///
+/// The handlers only set a flag, so they are async-signal-safe and a second signal changes
+/// nothing: the loop observes the flag between steps, takes the final checkpoint, commits it
+/// once it is durable and returns. The default termination action is replaced for the life of
+/// the process.
+pub fn stop_on_signals(stop: &StopHandle) -> std::io::Result<()> {
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register(signal, stop.flag())?;
+    }
+    Ok(())
+}
+
+/// [`run`], with SIGINT and SIGTERM stopping the job gracefully. This is what the binary calls.
+pub fn run_until_signalled(
+    args: &[String],
+    engine: &Engine,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let stop = StopHandle::new();
+    if let Err(error) = stop_on_signals(&stop) {
+        let _ = writeln!(err, "koral: cannot install signal handlers: {error}");
+        return 1;
+    }
+    run_with_stop(args, engine, &stop, out, err)
+}
+
+fn run_with_stop(
+    args: &[String],
+    engine: &Engine,
+    stop: &StopHandle,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let command = match parse(args) {
         Ok(command) => command,
         Err(message) => {
@@ -82,7 +120,7 @@ pub fn run(args: &[String], engine: &Engine, out: &mut dyn Write, err: &mut dyn 
             return 1;
         }
     };
-    match engine.run_script(&script, &command.config, &StopHandle::new()) {
+    match engine.run_script(&script, &command.config, stop) {
         Ok(report) => {
             let outcome = match report.outcome {
                 Outcome::Finished => "finished",

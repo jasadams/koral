@@ -69,6 +69,17 @@ runner refuses to continue if the id the writer assigned is not the id the coord
 **Stop.** `StopHandle::request_stop` takes a final checkpoint, commits it and returns
 `Outcome::Stopped` without draining the input. Restoring from it continues the input.
 
+**Signals.** The binary calls `cli::run_until_signalled`, which registers SIGINT and SIGTERM with
+`signal-hook` (`=0.3.18`, owner-approved; only its `flag` module is used, so the handlers merely
+set the stop flag and our code stays free of `unsafe`). The loop sees the flag between steps and
+stops acquiring input, then takes the final checkpoint and commits it only once the coordinator
+reports it durable, exactly as on the end-of-input path, closes the operators, releases the job
+lock and exits 0 with a `stopped:` line. A second signal only sets the same flag, so it cannot
+interrupt the final checkpoint or the commit; the default terminating action is replaced for the
+life of the process, so only a failure (exit 1) or SIGKILL ends it earlier. A stop that arrives
+while a step blocks (for example a source that never yields) is seen at the next idle wait, at
+most 20 ms later. Restore semantics are unchanged: the next run restores that checkpoint.
+
 **No hidden state between runs.** An `Engine` holds registrations only. Every run builds a new
 session, operators, executors, coordinator and checkpoint counter. A run without `restore_from`
 reads nothing an earlier run wrote: its checkpoints go to its own generation directory.
@@ -123,10 +134,6 @@ fenced by each connector's own protocol.
   `ChangeBatch` value format and the typed provider accessor are separate work; the registrations
   above are where they plug in. The runner is proved against test-only connector models in
   `tests/support`, which say nothing about any real connector's delivery guarantee.
-- **Signals.** The library stops through `StopHandle`. The CLI installs no signal handler: std has
-  no safe way to, and a handler needs a dependency (such as `signal-hook`) that needs owner
-  approval. SIGINT therefore terminates the process abruptly; the next run's restore resolves what
-  was prepared.
 - **Selecting the recovery frontier.** `restore_from` is an explicit checkpoint path. Resolving
   "the latest published frontier" of a generation, retention across generations and readiness
   reporting are not implemented.
