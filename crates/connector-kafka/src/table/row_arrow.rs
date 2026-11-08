@@ -88,6 +88,9 @@ fn column_of(data_type: &DataType) -> Result<Column, String> {
         DataType::Float64 => Column::Double,
         DataType::Utf8 => Column::Utf8,
         DataType::Binary => Column::Binary,
+        DataType::Decimal128(_, scale) if *scale < 0 => {
+            return Err(format!("{data_type} (a negative scale)"));
+        }
         DataType::Decimal128(precision, scale) => Column::Decimal {
             precision: *precision,
             scale: *scale,

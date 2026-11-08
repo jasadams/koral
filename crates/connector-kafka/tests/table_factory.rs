@@ -550,9 +550,8 @@ fn sink_options_map_to_the_kafka_sink() {
             expected
         );
     }
-    assert!(
-        sink_error(&[("sink.partitioner", "round-robin")]).contains("no round-robin partitioner")
-    );
+    // As in Flink, round-robin installs no connector partitioner: it is the default.
+    assert!(!kafka_sink(&[("sink.partitioner", "round-robin")]).uses_fixed_partitioner());
     assert!(!kafka_sink(&[("sink.partitioner", "default")]).uses_fixed_partitioner());
 }
 
@@ -582,6 +581,23 @@ fn sink_options_are_validated_with_flinks_messages() {
             ("sink.transaction-naming-strategy", "POOLING"),
         ])
         .contains("POOLING")
+    );
+    // The strategy is inert without transactions, so Flink accepts it there.
+    for guarantee in ["at-least-once", "none"] {
+        let sink = kafka_sink(&[
+            ("sink.delivery-guarantee", guarantee),
+            ("sink.transaction-naming-strategy", "POOLING"),
+        ]);
+        assert_eq!(
+            sink.transaction_naming_strategy(),
+            TransactionNamingStrategy::Pooling
+        );
+    }
+    // DEFAULT is a static alias in Flink, not an enum constant: both reject it.
+    let error = sink_error(&[("sink.transaction-naming-strategy", "DEFAULT")]);
+    assert!(
+        error.contains("sink.transaction-naming-strategy"),
+        "{error}"
     );
 }
 

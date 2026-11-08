@@ -130,6 +130,15 @@ fn the_codec_round_trips_every_supported_type_and_null() {
 }
 
 #[test]
+fn an_empty_batch_has_the_table_schema_and_no_rows() {
+    let data_type = every_type();
+    let codec = RowCodec::new(&data_type).unwrap();
+    let batch = codec.rows_to_batch(&[]).unwrap();
+    assert_eq!(batch.num_rows(), 0);
+    assert_eq!(batch.schema(), *data_type.arrow());
+}
+
+#[test]
 fn the_codec_keeps_exact_values_in_arrow() {
     let data_type = every_type();
     let codec = RowCodec::new(&data_type).unwrap();
@@ -198,6 +207,7 @@ fn the_codec_refuses_a_column_it_cannot_convert_and_names_it() {
         (DataType::Time64(TimeUnit::Microsecond), "t64"),
         (DataType::LargeUtf8, "big"),
         (DataType::Decimal256(40, 2), "wide"),
+        (DataType::Decimal128(10, -2), "negscale"),
     ] {
         let data_type = schema(&[("ok", DataType::Int32, true), (name, data_type, true)]);
         let error = RowCodec::new(&data_type).unwrap_err().to_string();

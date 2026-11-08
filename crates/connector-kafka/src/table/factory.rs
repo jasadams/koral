@@ -342,26 +342,27 @@ impl DynamicTableSinkFactory for KafkaDynamicTableFactory {
             .as_str()
         {
             "fixed" => true,
-            "default" => false,
-            "round-robin" => {
-                return Err(ValidationException::new(
-                    "Sink partitioner 'round-robin' is not supported: librdkafka has no round-robin partitioner; use 'default' or 'fixed'.",
-                ));
-            }
+            // As in Flink, 'round-robin' installs no connector partitioner: it is the default.
+            "default" | "round-robin" => false,
             other => {
                 return Err(ValidationException::new(format!(
-                    "Sink partitioner '{other}' is not supported; use 'default' or 'fixed'."
+                    "Sink partitioner '{other}' is not supported; use 'default', 'fixed' or 'round-robin'."
                 )));
             }
         };
         let transaction_naming_strategy = match get(&table_options, &TRANSACTION_NAMING_STRATEGY)? {
-            TransactionNamingStrategyOption::Default
-            | TransactionNamingStrategyOption::Incrementing => {
+            TransactionNamingStrategyOption::Incrementing => {
                 TransactionNamingStrategy::Incrementing
+            }
+            // The naming strategy is inert for a writer without transactions.
+            TransactionNamingStrategyOption::Pooling
+                if delivery_guarantee != crate::sink::DeliveryGuarantee::ExactlyOnce =>
+            {
+                TransactionNamingStrategy::Pooling
             }
             TransactionNamingStrategyOption::Pooling => {
                 return Err(ValidationException::new(
-                    "The POOLING transaction naming strategy needs to list the open transactions of the target topics, which this Kafka client cannot; use INCREMENTING.",
+                    "The POOLING transaction naming strategy needs to list the open transactions of the target topics, which this Kafka client cannot; use INCREMENTING (POOLING is accepted only without exactly-once).",
                 ));
             }
         };

@@ -521,3 +521,109 @@ fn a_keyed_changelog_is_written_with_its_kinds_and_read_back_with_its_images() {
     let orders: Vec<_> = batches.iter().map(|b| b.changes()[0].order).collect();
     assert!(orders.windows(2).all(|w| w[0] < w[1]));
 }
+
+fn csv_batches(codec: &RowCodec, from: i64, count: i64) -> Vec<ChangeBatch> {
+    use koral_table_factory::data::{GenericRowData, Value};
+    (from..from + count)
+        .map(|n| {
+            let mut row = GenericRowData::of_kind(RowKind::Insert, 1);
+            row.set_field(0, Some(Value::BigInt(n)));
+            let id = OffsetIdentity.identify("restore", 0, n).unwrap();
+            koral_connector_kafka::table::change_batch_of_row(codec, &row, id).unwrap()
+        })
+        .collect()
+}
+
+/// A writer dies after a checkpoint; a new writer restored from that checkpoint's state commits the
+/// checkpoint's committable, and the records of the transaction no checkpoint completed are aborted:
+/// every record of the completed checkpoint is on the topic once, the others not at all.
+#[test]
+#[ignore = "needs podman and the apache/kafka image"]
+fn a_restored_table_sink_commits_the_completed_checkpoint_once_and_aborts_the_rest() {
+    let broker: Arc<Broker> = BROKER.acquire();
+    let output = unique("restore-out");
+    broker.create_topic(&output, 1);
+    let schema = schema(&[("id", arrow_schema::DataType::Int64, false)]);
+    let codec = RowCodec::new(&schema).unwrap();
+    let sink_table = create_sink(
+        schema,
+        options(&[
+            ("connector", "kafka"),
+            ("topic", &output),
+            ("properties.bootstrap.servers", &broker.bootstrap_servers()),
+            ("sink.delivery-guarantee", "exactly-once"),
+            ("sink.transactional-id-prefix", &unique("restore-tx")),
+            ("format", "csv"),
+        ]),
+        &[],
+    )
+    .unwrap();
+    let provider = sink_table.sink_runtime_provider(&NoSinkContext);
+    let sink = provider.as_sink_v2_provider().unwrap().create_sink();
+    let values = |broker: &Broker| -> Vec<String> {
+        broker
+            .drain_topic(&output, true)
+            .iter()
+            .map(|r| String::from_utf8(r.value.clone().unwrap()).unwrap())
+            .collect()
+    };
+
+    // Checkpoint 1 completes its barrier (committable and state taken); then two more records are
+    // written into the next transaction and the writer dies with no checkpoint for them.
+    let mut first = sink
+        .create_writer(sink_writer_init(), Rc::new(NoClock))
+        .unwrap();
+    for batch in csv_batches(&codec, 0, 3) {
+        first.write(&batch, &Context).unwrap();
+    }
+    first.flush(false).unwrap();
+    let committables = first.prepare_commit().unwrap();
+    let states = first.snapshot_state(1).unwrap();
+    for batch in csv_batches(&codec, 3, 2) {
+        first.write(&batch, &Context).unwrap();
+    }
+    first.flush(false).unwrap();
+    drop(first);
+    assert!(values(&broker).is_empty(), "nothing is committed yet");
+
+    // The restored writer takes over: the lingering transaction is aborted, the committable of
+    // checkpoint 1 is committed (twice: a retry changes nothing).
+    let mut second = sink
+        .create_writer(
+            WriterInit {
+                subtask: 0,
+                parallelism: 1,
+                restored_checkpoint: Some(1),
+                restored: states,
+            },
+            Rc::new(NoClock),
+        )
+        .unwrap();
+    let mut committer = sink
+        .create_committer(CommitterInit {
+            restored_checkpoint: Some(1),
+        })
+        .unwrap()
+        .unwrap();
+    for _ in 0..2 {
+        let mut requests: Vec<CommitRequest> = committables
+            .iter()
+            .cloned()
+            .map(CommitRequest::new)
+            .collect();
+        committer.commit(&mut requests).unwrap();
+    }
+    assert_eq!(values(&broker), ["0", "1", "2"]);
+
+    // And it continues: its own checkpoint adds exactly its record.
+    for batch in csv_batches(&codec, 10, 1) {
+        second.write(&batch, &Context).unwrap();
+    }
+    second.flush(false).unwrap();
+    let next = second.prepare_commit().unwrap();
+    second.snapshot_state(2).unwrap();
+    let mut requests: Vec<CommitRequest> = next.into_iter().map(CommitRequest::new).collect();
+    committer.commit(&mut requests).unwrap();
+    assert_eq!(values(&broker), ["0", "1", "2", "10"]);
+    second.close().unwrap();
+}

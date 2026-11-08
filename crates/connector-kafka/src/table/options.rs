@@ -113,11 +113,10 @@ config_enum!(
 );
 
 config_enum!(
-    /// `TransactionNamingStrategy`: `DEFAULT` is the `INCREMENTING` strategy.
+    /// `TransactionNamingStrategy`: `DEFAULT` is a static alias in Flink, not a constant, so it is not a value.
     TransactionNamingStrategyOption,
     "class org.apache.flink.connector.kafka.sink.TransactionNamingStrategy",
     {
-        Default => "DEFAULT",
         Incrementing => "INCREMENTING",
         Pooling => "POOLING",
     }
@@ -270,7 +269,7 @@ pub static TRANSACTION_NAMING_STRATEGY: LazyLock<ConfigOption<TransactionNamingS
     LazyLock::new(|| {
         ConfigOptions::key("sink.transaction-naming-strategy")
             .enum_type::<TransactionNamingStrategyOption>()
-            .default_value(TransactionNamingStrategyOption::Default)
+            .default_value(TransactionNamingStrategyOption::Incrementing)
     });
 
 fn config_error(error: koral_connector_api::config::ConfigError) -> ValidationException {
