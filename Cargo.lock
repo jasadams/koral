@@ -461,9 +461,13 @@ dependencies = [
 name = "koral-connector-kafka"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "koral-connector-api",
  "koral-connector-base",
  "koral-connector-kafka",
+ "koral-format-csv",
+ "koral-table-factory",
  "koral-types",
  "rdkafka",
  "tokio",

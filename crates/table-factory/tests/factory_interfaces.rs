@@ -465,6 +465,40 @@ fn source_provider_wraps_the_source_and_reports_boundedness() {
     }
 }
 
+#[test]
+fn typed_source_accessor_recovers_the_shared_concrete_source() {
+    let provider = <dyn SourceProvider>::of(BatchSource {
+        boundedness: Boundedness::Bounded,
+        name: "typed",
+    });
+    let erased = provider.create_source();
+    let typed: Arc<BatchSource> = <dyn ErasedSource>::downcast::<BatchSource>(Arc::clone(&erased))
+        .expect("the concrete source");
+    assert_eq!(typed.name, "typed");
+    // The same allocation as the provider's source, not a copy.
+    assert!(std::ptr::eq(
+        Arc::as_ptr(&typed) as *const u8,
+        Arc::as_ptr(&provider.create_source()) as *const u8
+    ));
+    // The typed handle is one more owner of the source.
+    assert_eq!(Arc::strong_count(&typed), 3);
+    // A different type is refused and leaves the caller's handle untouched.
+    assert!(<dyn ErasedSource>::downcast::<u8>(Arc::clone(&erased)).is_none());
+    assert_eq!(erased.boundedness(), Boundedness::Bounded);
+    // The provider's own convenience accessor.
+    let via_provider = provider.typed_source::<BatchSource>().unwrap();
+    assert!(Arc::ptr_eq(&via_provider, &typed));
+    assert!(provider.typed_source::<u8>().is_none());
+    // The borrowed view a scan runtime provider hands out has the accessor too.
+    let scan: Box<dyn ScanRuntimeProvider> = Box::new(Arc::clone(&provider));
+    let view = scan.as_source_provider().unwrap();
+    assert!(Arc::ptr_eq(
+        &view.typed_source::<BatchSource>().unwrap(),
+        &typed
+    ));
+    assert!(view.typed_source::<u8>().is_none());
+}
+
 // ---- SinkV2Provider ----
 
 struct NoopSink;

@@ -30,6 +30,7 @@ mod serde_utils;
 pub mod sink;
 pub mod source;
 pub mod split;
+pub mod table;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 pub mod types;

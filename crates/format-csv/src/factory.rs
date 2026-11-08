@@ -34,7 +34,10 @@ use koral_connector_files::sink::filesystem::BulkWriterFactory;
 use koral_connector_files::{BulkFormat, FileSourceSplit, StreamFormatAdapter};
 use koral_table_factory::catalog::DataType;
 use koral_table_factory::changelog::ChangelogMode;
-use koral_table_factory::connector::format::{DecodingFormat, EncodingFormat, Format};
+use koral_table_factory::connector::format::{
+    DecodingFormat, EncodingFormat, Format, RowDataDeserializationSchema,
+    RowDataSerializationSchema, RowDeserializer, RowSerializer, SchemaError,
+};
 use koral_table_factory::connector::sink::DynamicTableSinkContext;
 use koral_table_factory::connector::source::DynamicTableSourceContext;
 use koral_table_factory::data::{GenericRowData, Value};
@@ -223,6 +226,118 @@ impl DecodingFormatFactory<CsvRowDataDeserializationSchema> for CsvFormatFactory
         Ok(Arc::new(CsvDecodingFormat {
             options: RowDataOptions::read(format_options)?,
         }))
+    }
+}
+
+impl RowDataDeserializationSchema for CsvRowDataDeserializationSchema {
+    fn deserialize(&self, message: Option<&[u8]>) -> Result<Option<GenericRowData>, SchemaError> {
+        CsvRowDataDeserializationSchema::deserialize(self, message).map_err(|e| Box::new(e) as _)
+    }
+}
+
+impl RowDataSerializationSchema for CsvRowDataSerializationSchema {
+    fn serialize(&self, row: &GenericRowData) -> Result<Vec<u8>, SchemaError> {
+        CsvRowDataSerializationSchema::serialize(self, row).map_err(|e| Box::new(e) as _)
+    }
+}
+
+/// `CsvDecodingFormat` seen through the connector-neutral decoder type: Flink's
+/// `DecodingFormat<DeserializationSchema<RowData>>`, which a connector discovers without
+/// naming this crate.
+struct CsvRowDecodingFormat(Arc<dyn DecodingFormat<CsvRowDataDeserializationSchema>>);
+
+impl Format for CsvRowDecodingFormat {
+    fn changelog_mode(&self) -> ChangelogMode {
+        self.0.changelog_mode()
+    }
+}
+
+impl DecodingFormat<RowDeserializer> for CsvRowDecodingFormat {
+    fn create_runtime_decoder(
+        &self,
+        context: &dyn DynamicTableSourceContext,
+        physical_data_type: &DataType,
+    ) -> RowDeserializer {
+        Arc::new(self.0.create_runtime_decoder(context, physical_data_type))
+    }
+}
+
+/// The CSV format factory under the connector-neutral decoder and encoder types
+/// ([`RowDeserializer`], [`RowSerializer`]), which a connector that names no concrete format
+/// discovers it by (a Kafka table, for one). It is a separate type from [`CsvFormatFactory`], so
+/// the typed registrations of that factory stay unambiguous, and delegates to it: the identifier,
+/// the options, their validation and the formats are `CsvFormatFactory`'s.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CsvRowFormatFactory;
+
+impl Factory for CsvRowFormatFactory {
+    fn factory_identifier(&self) -> &str {
+        CsvFormatFactory.factory_identifier()
+    }
+
+    fn required_options(&self) -> Vec<OptionRef> {
+        CsvFormatFactory.required_options()
+    }
+
+    fn optional_options(&self) -> Vec<OptionRef> {
+        CsvFormatFactory.optional_options()
+    }
+}
+
+impl FormatFactory for CsvRowFormatFactory {
+    fn forward_options(&self) -> Vec<OptionRef> {
+        FormatFactory::forward_options(&CsvFormatFactory)
+    }
+}
+
+impl DecodingFormatFactory<RowDeserializer> for CsvRowFormatFactory {
+    fn create_decoding_format(
+        &self,
+        context: &dyn DynamicTableFactoryContext,
+        format_options: &dyn ReadableConfig,
+    ) -> Result<Arc<dyn DecodingFormat<RowDeserializer>>, ValidationException> {
+        let format =
+            DecodingFormatFactory::<CsvRowDataDeserializationSchema>::create_decoding_format(
+                &CsvFormatFactory,
+                context,
+                format_options,
+            )?;
+        Ok(Arc::new(CsvRowDecodingFormat(format)))
+    }
+}
+
+/// `CsvEncodingFormat` seen through the connector-neutral encoder type.
+struct CsvRowEncodingFormat(Arc<dyn EncodingFormat<CsvRowDataSerializationSchema>>);
+
+impl Format for CsvRowEncodingFormat {
+    fn changelog_mode(&self) -> ChangelogMode {
+        self.0.changelog_mode()
+    }
+}
+
+impl EncodingFormat<RowSerializer> for CsvRowEncodingFormat {
+    fn create_runtime_encoder(
+        &self,
+        context: &dyn DynamicTableSinkContext,
+        physical_data_type: &DataType,
+    ) -> RowSerializer {
+        Arc::new(self.0.create_runtime_encoder(context, physical_data_type))
+    }
+}
+
+impl EncodingFormatFactory<RowSerializer> for CsvRowFormatFactory {
+    fn create_encoding_format(
+        &self,
+        context: &dyn DynamicTableFactoryContext,
+        format_options: &dyn ReadableConfig,
+    ) -> Result<Arc<dyn EncodingFormat<RowSerializer>>, ValidationException> {
+        let format =
+            EncodingFormatFactory::<CsvRowDataSerializationSchema>::create_encoding_format(
+                &CsvFormatFactory,
+                context,
+                format_options,
+            )?;
+        Ok(Arc::new(CsvRowEncodingFormat(format)))
     }
 }
 

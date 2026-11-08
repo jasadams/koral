@@ -22,7 +22,7 @@ def audit(root, policy, metadata):
     if any(p['name'] in members and p['id'] != members[p['name']]['id'] for p in packages.values()):
         raise ValueError('duplicate registry/local contract identity')
     for name, spec in policy.items():
-        if spec['role'] not in ROLES or any(n not in policy for n in spec['allows']):
+        if spec['role'] not in ROLES or any(n not in policy for n in [*spec['allows'], *spec.get('dev_allows', [])]):
             raise ValueError('unknown role or allowed package')
         native = spec.get('native', [])
         if not isinstance(native, list) or any(not isinstance(item, str) for item in native):
@@ -81,7 +81,7 @@ def audit(root, policy, metadata):
                             # unit and integration tests, never for production.
                             if kind != 'dev-dependencies' or alias != actual or not dep.get('features'):
                                 raise ValueError('self dependency must be a test-only feature activation')
-                        elif alias != actual or actual not in spec['allows']:
+                        elif alias != actual or (actual not in spec['allows'] and not (kind == 'dev-dependencies' and actual in spec.get('dev_allows', []))):
                             raise ValueError('forbidden local alias/direct edge')
                         if spec['role'] == 'conformance' and kind != 'dev-dependencies':
                             raise ValueError('conformance implementation dependencies must be test-only')
@@ -110,8 +110,13 @@ def audit(root, policy, metadata):
                 if target['name'] == name:
                     if any(k['kind'] != 'dev' for k in edge['dep_kinds']):
                         raise ValueError('self dependency must be test-only')
-                elif target['name'] not in spec['allows'] or edge['name'] != target['name'].replace('-', '_'):
-                    raise ValueError('forbidden resolved local edge/alias')
+                else:
+                    allowed_local = spec['allows']
+                    # `dev_allows` names local crates a package may use only from its tests.
+                    if edge['dep_kinds'] and all(k['kind'] == 'dev' for k in edge['dep_kinds']):
+                        allowed_local = [*allowed_local, *spec.get('dev_allows', [])]
+                    if target['name'] not in allowed_local or edge['name'] != target['name'].replace('-', '_'):
+                        raise ValueError('forbidden resolved local edge/alias')
                 if spec['role'] == 'conformance' and any(k['kind'] != 'dev' for k in edge['dep_kinds']):
                     raise ValueError('conformance has production dependency')
             else:

@@ -173,9 +173,28 @@ current feasibility limit under
 
 ## 5. Record formats and connector transport
 
-Format codecs are not defined yet. Add them with the first connector that needs one.
-A codec is separate from transport, and one external message is not assumed to be
-one SQL row.
+Format codecs are separate from transport, and one external message is not assumed to be
+one SQL row. The row-level codec contract is in `koral-table-factory` (Flink's
+`DeserializationSchema<RowData>` and `SerializationSchema<RowData>`, byte level):
+`RowDataDeserializationSchema` reads one message (`None` for a message with no payload) as at
+most one `GenericRowData`, and `RowDataSerializationSchema` writes one row as one message.
+A connector registers and discovers format factories for the decoder type `RowDeserializer` and the
+encoder type `RowSerializer` (`Arc<dyn …>`), so it names no concrete format. The schemas do not look at
+a row's `RowKind`: the connector reads the format's `ChangelogMode`, and the sink's planned change
+mode is checked against the source's as in section 4, before any job runs. A format that needs several
+rows per message or per-row identity needs a reviewed extension of this contract.
+
+The typed provider accessor (`<dyn ErasedSource>::downcast` and `<dyn SourceProvider>::typed_source`) is
+the way a runtime that must drive a source recovers the concrete source behind `SourceProvider`;
+`SinkV2Provider` needs none, because `Sink` is not generic. Both additions are additive and leave existing
+registrations unchanged.
+
+**ChangeBatch record bridge.** A connector that maps external records to typed changes owns the
+mapping from the external position to the change's identity: a `LogicalRowId`, `LogicalChangeId` and
+`LogicalOrder` that are pure functions of the record's position (so a replay after recovery gives a record the
+identity it had), different for different records, without an invented event clock. The Kafka
+connector's mapping is documented in its README and `docs/flink-port.md`; a key-based identity would replace
+it inside that connector.
 
 ## 6. Operators and state backends
 
@@ -342,6 +361,9 @@ The Rust reference is the public code and Rustdoc in:
 - `crates/runtime`: ports of Flink's sink writer operator, committer operator,
   committable collector, reader-side source output and executor notifier. See its
   README for what is not ported.
+- `crates/table-factory`: the table factory, source/sink declaration and format interfaces, the connector-neutral
+  row schemas (`connector/format.rs`) and the typed source accessor (`connector/source.rs`).
+- `crates/connector-kafka` `table`: the Kafka table factory and the ChangeBatch record bridge.
 - `crates/connector-conformance`: an in-memory transactional sink exercised through
   the public sink traits. It qualifies the interface, not production delivery.
 

@@ -6,8 +6,8 @@ initializers and subscribers, the splits and their serializers, the split reader
 its offset commits, and the deserialization interface) and the sink side (`sink`: `KafkaSink` and its
 builder, the writers for the three delivery guarantees, the committer, the transaction naming, abort and
 ownership strategies, the writer state and the committable with their serializers, and the record
-serialization interface). The table integration, the dynamic source (`dynamic/**`) and the lineage and
-metrics classes are not part of this crate.
+serialization interface). The table integration is the `table` module (see "Table connector"); the dynamic
+Kafka source (`dynamic/**`) and the lineage and metrics classes are not part of this crate.
 
 The Kafka client is `rdkafka` (the `librdkafka` binding), pinned exactly; it is the only native dependency
 the architecture policy lets this crate (and, as a dev-dependency, the conformance crate) have.
@@ -102,7 +102,7 @@ The sink is `sink` in this crate; its Flink package is `org.apache.flink.connect
 | `KafkaSerializerWrapper`, `setKafkaKeySerializer`, `setKafkaValueSerializer` | not ported | Deferred: they instantiate a `kafka-clients` `Serializer` class by name, which Rust cannot do |
 | `SerializationSchema`, `SimpleStringSchema` (`flink-core`) | `sink::{SerializationSchema, SimpleStringSchema}` | Defined here, as `Collector` and `DeserializationSchema` are on the source side |
 | Metrics (`KafkaWriter`'s gauges and counters, `KafkaMetricMutableWrapper`) and lineage (`KafkaDatasetFacetProvider` and the facets) | not ported | Deferred: Koral has no metric groups and no lineage API. The writer keeps the counters of records it wrote and of records acknowledged |
-| `dynamic.table.*` (the table sink factory) | not ported | Outside the scope of the sink port |
+| `streaming.connectors.kafka.table.*` (the table sink factory) | `table` | See "Table connector" |
 
 ### Committing a transaction another producer opened
 
@@ -191,6 +191,99 @@ Tests of this port that Flink does not have:
 | Exactly-once under crashes of real processes, against a real broker: death between the pre-commit and the commit, death in the commit before the request and after the broker applied it, a restore from an earlier checkpoint than the last, a second commit of a committed transaction, a committable of a transaction that was taken over, a broker restart between the pre-commit and the commit, a commit while the broker is down | `tests/broker_sink_fault.rs` |
 | The same behind the runtime: `SinkWriterOperator`, `CommitterOperator`, the checkpoint coordinator and a `FileSystemCheckpointStorage` directory, with a real second process restoring from the pointer on disk, a committer that dies at the commit, and a broker restart | `crates/connector-conformance/tests/kafka_sink_end_to_end.rs` |
 
+## Table connector
+
+The table integration of `flink-connector-kafka` (`org.apache.flink.streaming.connectors.kafka.table`) is the
+`table` module: DDL options to a Kafka source and sink, and the **ChangeBatch record bridge** the engine needs,
+because the engine's source and sink records are typed `ChangeBatch`es and Kafka's are bytes.
+
+| Flink class | Rust | State |
+|---|---|---|
+| `KafkaDynamicTableFactory` | `table::KafkaDynamicTableFactory` | Done: identifier `kafka`, a source and a sink factory. It discovers the key and value formats through the registry as decoders of `RowDeserializer` and encoders of `RowSerializer` (the connector-neutral row schemas of `koral-table-factory`), so the crate names no concrete format. `forwardOptions` is declared, not applied (the registry helper does not apply it) |
+| `KafkaConnectorOptions` | `table::options` | Done for `topic`, `properties.*`, `format`/`key.format`/`value.format`, `key.fields`, `key.fields-prefix`, `value.fields-include`, `scan.startup.mode` (all five), `scan.startup.specific-offsets`, `scan.startup.timestamp-millis`, `scan.bounded.mode` (all five) with its offsets and timestamp, `scan.topic-partition-discovery.interval`, `sink.partitioner` (`default`, `fixed`, `round-robin`, which as in Flink installs no connector partitioner and so is the default), `sink.delivery-guarantee`, `sink.transactional-id-prefix`, `sink.transaction-naming-strategy`, `scan.parallelism` and `sink.parallelism` (only 1: the engine runs one subtask). `topic-pattern` is declared and refused with a message (no regular-expression engine); `sink.buffer-flush.*` and the deprecated `sink.semantic` are not declared |
+| `KafkaConnectorOptionsUtil` | `table::options` | Done: the validations with Flink's messages, `getStartupOptions`, `getBoundedOptions`, `getKafkaProperties`, `parseSpecificOffsets`, the key and value projections. Not ported: custom partitioner classes (refused), `getTopicPattern`, the schema-registry subject completion |
+| `KafkaDynamicSource` | `table::KafkaDynamicSource` (a `ScanTableSource`) | Done to the builder mapping of `createKafkaSource` (startup mode to starting offsets, bounded mode to stopping offsets, `properties.*` to the client, the discovery interval). Its provider is a `SourceProvider` of `KafkaSource<ChangeBatch>`, which a runtime recovers with `typed_source`. Not ported: metadata columns, watermark and projection push-down, `DataStreamScanProvider`, the parallelism |
+| `KafkaDynamicSink` | `table::KafkaDynamicSink` (a `DynamicTableSink`) and `table::KafkaTableSink` (its `Sink`) | Done: the sink builder mapping of `getSinkRuntimeProvider`; `getChangelogMode` is the value format's. `KafkaTableSink` turns each change batch into rows (below) and writes them through `KafkaSink<GenericRowData>`. Not ported: writable metadata, the buffered upsert sink, `DataStreamSinkProvider`, a topic list or pattern (a sink writes one topic) |
+| `DynamicKafkaDeserializationSchema` | `table::DynamicKafkaDeserializationSchema`, `table::ChangeBatchDeserializationSchema` | Done: key and value rows put together by the projections, tombstones as `DELETE` in upsert mode. The upsert mode is in the class and tested against Flink, but the factory creates no upsert source or sink (`upsert-kafka` is not ported) |
+| `DynamicKafkaRecordSerializationSchema` | `table::DynamicKafkaRecordSerializationSchema` | Done: the key projection, `INSERT`-only key rows, upsert tombstones and the forced `INSERT` kind, the partitioner |
+| `FlinkFixedPartitioner` | `table::FlinkFixedPartitioner` | Done. `round-robin` is the default, as in Flink's wiring |
+| `UpsertKafkaDynamicTableFactory`, `ReducingUpsertSink`, `ReducingUpsertWriter`, `SinkBufferFlushMode`, the dynamic Kafka source (`DynamicKafkaTableSource`, `DynamicKafkaConnectorOptions`), `TableDataTypeUtils` beyond the prefix strip | not ported | Outside this slice |
+
+### The record bridge
+
+- **Source.** One consumed record is at most one row (a format reads one message as one row, see `RowDataDeserializationSchema`) and
+  becomes one `ChangeBatch` of one change with one transition. By `RowKind`: `INSERT` and `UPDATE_AFTER` have an after image only (the
+  row is the new state), `DELETE` and `UPDATE_BEFORE` a before image only (the row is retracted); an upsert tombstone is a `DELETE`.
+  A format that returns no row for a message (a CSV parse error under `ignore-parse-errors`, a record with no value) emits nothing, as in
+  Flink.
+- **Sink.** Each transition of each change becomes rows in change order: an after image alone is `INSERT`, a before image alone is
+  `DELETE`, both are `UPDATE_BEFORE` then `UPDATE_AFTER` (only `UPDATE_AFTER` for an upsert changelog, which has no `UPDATE_BEFORE`).
+  The rows are serialized as Flink's `DynamicKafkaRecordSerializationSchema` does. The sink's changelog mode is the value format's, so a
+  plan that sends updates or deletes to an insert-only format (CSV) is refused by the sink acceptance check of `koral-plan`, before any
+  job runs.
+- **Round trip: row kinds that change.** Reading a changelog from Kafka and writing it back to Kafka changes exactly two kinds:
+  `UPDATE_BEFORE` (`-U`) is written as `DELETE` (`-D`), and `UPDATE_AFTER` (`+U`) is written as `INSERT` (`+I`). `INSERT` and `DELETE`
+  survive unchanged. The cause: the engine's transition carries no marker that a pair was an update beyond having both images, and a
+  record is one change with one image. Row values are exact. A consumer of the written topic that reads the kinds literally sees a
+  delete followed by an insert where the source topic had an update; an insert-only format (CSV) carries no kinds at all and is
+  unaffected.
+- **Key handling.** Exactly Flink's: a key is defined only by `key.format` and `key.fields` (a `PRIMARY KEY` alone defines none, and a
+  primary key on an insert-only format is refused). The key columns are projected, encoded as an `INSERT` row by the key format and
+  written as the record key; on the source the key columns are filled from the decoded key. `value.fields-include` and
+  `key.fields-prefix` decide the value columns.
+- **Identity** (a connector-owned mapping). A `ChangeBatch` needs a `LogicalRowId`, a `LogicalChangeId` and a `LogicalOrder`, and a Kafka
+  record has only its position. All three are the position packed into 128 bits (`OffsetIdentity`):
+
+  ```text
+  bits 127..96  FNV-1a 32 of the topic name's UTF-8 bytes
+  bits  95..64  partition (a non-negative 32-bit number)
+  bits  63..0   offset (a non-negative 64-bit number)
+  ```
+
+  It is a pure function of the position, so a replay after recovery gives a record the identity it had; it is injective within a topic;
+  two topics of one table whose names hash alike are refused when the table is created; the order within one partition is its offset
+  order. The order between partitions and topics is a stable but arbitrary rule and carries no meaning, an `EventClock` is never set and
+  the trigger context is `None`: Kafka gives the engine no event-time lineage. Uniqueness is per table, not per job: two tables on topics whose hashes collide, or one topic read by two tables, yield equal ids in
+  different sources; that is safe while a plan reads one source per change stream, and a plan that merges sources would need an
+  identity that includes the source. A key-based identity (the primary key of an upsert table,
+  so that an update of a key is the same logical row over time) would replace `OffsetIdentity` behind `RecordIdentityMapper` and nowhere
+  else. The first scope is the insert-only CSV format: with it a row is never updated, so a position is the right identity of the row it
+  created.
+- **Types.** `Boolean`, `Int8`..`Int64`, `Float32`, `Float64`, `Utf8`, `Binary`, `Decimal128`, `Date32`, `Time32(Millisecond)` and
+  `Timestamp` of any unit, with or without a time zone. Any other column makes the table refused when it is created, naming the column.
+  A timestamp finer than the Arrow unit of its column, or out of its range, is an error rather than a rounding.
+- **Errors.** The codec's and the bridge's errors name the column or the option and never contain a row value. A format's own error is
+  passed on as the format wrote it, and Flink's CSV format quotes the failing record in `Failed to deserialize CSV row '...'`.
+
+### Table connector tests
+
+| Test | Rust |
+|---|---|
+| `parseSpecificOffsets`, the source, sink and delivery-guarantee validations, the key and value projections, `DynamicKafkaRecordSerializationSchema` and `DynamicKafkaDeserializationSchema` against the unmodified Flink classes running on JDK 25 (657 + 863 + 802 + 743 + 1,319 recorded cases). The cases the port answers differently on purpose are counted in the test: `topic-pattern` alone (178), a message that holds several rows (the format interface reads one) and a format that collects a null row (a null message is no row) | `tests/flink_table_differential.rs`, `tests/fixtures/flink_table_cases.txt`; `tests/fixtures/TableDiffGen.java` generates the fixture |
+| The factory: options to source and sink, every startup and bounded mode, the key and value split, Flink's messages, the primary key rule, parallelism, unsupported columns, colliding topic hashes, the typed source recovered from the provider, the stub and the CSV format discovered through the registry | `tests/table_factory.rs`, `tests/table_support/mod.rs` |
+| The codec and the bridge: every column type and null, exact values, refusals that do not echo values, the packing and uniqueness of the identity, kinds to transitions and back, the fixed partitioner | `tests/table_bridge.rs`, `src/table/serialization.rs`, `src/table/deserialization.rs` |
+| Against a real broker: CSV rows from one topic to another through a projection with the exactly-once sink (nothing visible before the commit, a repeated commit changes nothing, identities stable across reads); a keyed changelog written as `+I`/`-U`/`+U`/`-D` and read back as images; a restored table sink that commits the completed checkpoint once (a retry changes nothing) while the open transaction that no checkpoint completed is aborted, then continues. Needs podman | `tests/broker_table_end_to_end.rs` |
+
+To regenerate `flink_table_cases.txt`: check out `apache/flink-connector-kafka` `v5.0.0` outside the repository, download the
+Flink 2.1.0 jars `flink-core`, `flink-core-api`, `flink-annotations`, `flink-metrics-core`, `flink-table-common`,
+`flink-connector-base` (and, to compile the connector's table classes, `flink-streaming-java`, `flink-runtime`, `flink-rpc-core`,
+`flink-table-api-java`, `flink-table-api-java-bridge` and `flink-table-api-bridge-base`), `kafka-clients` 4.2.0, `flink-shaded-guava`
+33.4.0-jre-20.0, `flink-shaded-jackson` 2.18.2-20.0, `flink-shaded-asm-9` 9.6-20.0, `snakeyaml-engine` 2.6, `kryo` 5.6.2, `minlog` 1.3.1,
+`objenesis` 3.4, `commons-lang3` 3.12.0, `commons-text` 1.10.0, `commons-collections` 3.2.2, `commons-compress` 1.26.0, `slf4j-api` 1.7.36
+and `jsr305` 1.3.9, each into a directory of its own, then (`$S` is the checkout's `flink-connector-kafka/src/main/java`, `$T` its
+`org/apache/flink/streaming/connectors/kafka/table`):
+
+```sh
+CP=$(ls /path/to/jars/*/*.jar | tr '\n' ':')
+javac -nowarn -proc:none -d classes -cp "$CP" -sourcepath $S \
+  $T/KafkaConnectorOptionsUtil.java $T/DynamicKafkaRecordSerializationSchema.java $T/DynamicKafkaDeserializationSchema.java
+javac -nowarn -proc:none -d driver -cp "classes:$CP" tests/fixtures/TableDiffGen.java
+java -cp "driver:classes:$CP" org.apache.flink.streaming.connectors.kafka.table.TableDiffGen > tests/fixtures/flink_table_cases.txt
+```
+
+The driver is deterministic (fixed seed), so a second run reproduces the file byte for byte. Its families are `P` (`parseSpecificOffsets`),
+`V` (option validation), `K` (projections), `S` (record serialization) and `D`/`D2` (record deserialization).
+
 ## What happens when an offset commit fails
 
 Flink commits the offsets of a completed checkpoint back to Kafka for external monitoring, and does not wait
@@ -257,3 +350,12 @@ Every difference from Flink, with the reason. Each is also in the deviations tab
 | The sink's metrics (`KafkaWriter` gauges and counters, `currentSendTime`, `numBytesOut`), `LineageVertexProvider`, the table sink factory and `addPostCommitTopology`'s co-location of writer and committer are not ported; `KafkaSinkITCase`'s scaling cases, `KafkaTransactionLogITCase`, `FlinkKafkaInternalProducerITCase` and `KafkaSinkTest` are not ported | Koral has no metric groups, lineage API or job graph to co-locate in; the table integration is outside the scope of the sink port. The runtime restores one parallelism (see the restore rows), and the others test `resumeTransaction`, the transaction log reader and lineage |
 | `KafkaSink<ChangeBatch>` is the Koral `Sink`: an element is a whole batch, and the record serialization schema turns it into at most one record; the transaction timeout of 1 h needs a broker whose `transaction.max.timeout.ms` allows it | Format codecs are not defined yet (`CONTRACTS.md`), and the file sink treats a batch as one element as well. The test brokers set `transaction.max.timeout.ms` to two hours, as Flink's test brokers do |
 | The coordinator client's connections use fixed 30 s socket timeouts and resolve host names outside the `max.block.ms` budget, accept IPv6 literals in brackets only, and no test kills a committer between sending `EndTxn` and reading its answer (the kill tests die before the request or after the whole exchange) | The commit is bounded by about `max.block.ms` (a request in progress may take up to 30 s longer); the retry of a commit after a lost answer is the same request with the same producer id and epoch, which the double-commit test shows is accepted |
+| The table factory builds one source (or sink) when the table is created, and returns an invalid configuration (a committed-offset start without `group.id`, a column type no conversion exists for) as a `ValidationException`; the builders panic as Flink's throw, and the runtime provider builds its own source from the same inputs | Flink fails when the planner asks for the runtime provider, an unchecked exception no later step catches. Here the table is refused where it is declared, and `ScanTableSource::scan_runtime_provider` cannot return an error |
+| A format reads one message as one row (`RowDataDeserializationSchema`) and a consumed record is one `ChangeBatch` of one change; Flink's `Collector` may take any number of rows per message, and a format may collect a null row | The identity of a change is the position of one record, so one record cannot be several changes, and no ported format emits several rows. A message with no row emits nothing; the "Invalid null value received in non-upsert mode" error of the collector is kept and tested at `emit_row`, but no format can reach it |
+| The table sink refuses (fails the write) a row whose kind its format's changelog mode lacks, and a sink writer that failed in the middle of a batch refuses every later call; the creation-time probe of the factory builds with a stand-in context and the default panic hook still prints a refused builder's message | Flink relies on the planner alone, and CSV would write a delete as an ordinary row if a runtime bypassed the plan. A batch is converted to all its rows before the first is sent, but a serializer failure on a later row leaves earlier rows sent, which for `none` and `at-least-once` is delivered: the writer is poisoned so the attempt fails. The contexts are empty markers today; a format that read one would need the probe changed |
+| The upsert paths (`upsert_mode` of the record schemas, the `upsert` argument of `rows_of_change_batch`) are reached only by direct construction (compared with Flink and unit tested); no DDL creates an upsert table | `upsert-kafka` is not ported |
+| Enum option values are matched case-insensitively against Flink's `toString` text (`earliest-offset`, `exactly-once`, `ALL`/`EXCEPT_KEY`), as Flink's configuration does (probed against the pinned classes) | -- |
+| `topic-pattern`, custom partitioner classes, the `POOLING` naming strategy with exactly-once (refused; it is accepted without transactions, where it is inert), `sink.semantic`, `sink.buffer-flush.*`, metadata columns, watermark and projection push-down, a topic list on a sink, `scan.parallelism` and `sink.parallelism` other than 1, and `upsert-kafka` are refused or not ported | A pattern needs a regular-expression engine (an owner decision); a class cannot be instantiated by name; `POOLING` needs the listing of open transactions the client cannot make; the engine has no metadata columns, push-down or parallelism yet; the upsert table is outside this slice (the row classes already implement its serialization and deserialization, tested against Flink) |
+| `DynamicKafkaRecordSerializationSchema` asks for the partitions of the topic only when a partitioner is set | Flink evaluates `getPartitionsForTopic` for every record and ignores it without a partitioner; the answer is cached by `DefaultKafkaSinkContext`, so the difference is a missing call that cannot change a record |
+| `KafkaSink::create_batch_writer` is the shared body of the Koral `Sink`: `KafkaSink<ChangeBatch>` converts a batch to the element it clones, the table sink to rows. The writer clones the `ChangeBatch` handle of the first | Both need the same versioned bytes for states and committables; the clone is a few `Arc` counts and a vector of changes |
+| The identity of a change, the insert-only first scope and the `-U`/`+U` to `-D`/`+I` round trip are connector-owned mappings, see "The record bridge" | A Kafka record has no row identity or event clock |
