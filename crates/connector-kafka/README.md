@@ -125,7 +125,9 @@ the open transaction. This crate therefore does the one thing the client cannot,
   offers both. It repeats a request that finds the coordinator busy or not loaded
   (`CONCURRENT_TRANSACTIONS`, `COORDINATOR_LOAD_IN_PROGRESS`, `COORDINATOR_NOT_AVAILABLE`,
   `NOT_COORDINATOR`, `REQUEST_TIMED_OUT`) for about `max.block.ms` (60 s by default; a request in progress may take up to 30 s
-  longer), like `KafkaProducer.commitTransaction`, and then fails retriably. Committing a transaction that is committed
+  longer) and then fails retriably. `KafkaProducer.commitTransaction` is bounded by its own
+  deadline, also `max.block.ms`, but the budgets are not the same quantity: the Java client
+  counts its own retries and backoff, this one counts attempts of 100 ms apart. Committing a transaction that is committed
   with the same epoch succeeds, which is what a recovery that commits a committable again needs.
 - **Flink's error classes.** `KafkaCommitter` keeps `KafkaCommitter`'s decisions: a retriable error retries the
   request later; a fenced producer (`INVALID_PRODUCER_EPOCH`, `PRODUCER_FENCED`), an invalid transaction state
@@ -254,3 +256,4 @@ Every difference from Flink, with the reason. Each is also in the deviations tab
 | There is no `InterruptedException`: `KafkaCommitter`'s interrupt case, and the sink's mailbox executor (the "Update error metric" mail of the delivery callback) are not ported | A Rust thread cannot be interrupted, and the mail only updates a metric |
 | The sink's metrics (`KafkaWriter` gauges and counters, `currentSendTime`, `numBytesOut`), `LineageVertexProvider`, the table sink factory and `addPostCommitTopology`'s co-location of writer and committer are not ported; `KafkaSinkITCase`'s scaling cases, `KafkaTransactionLogITCase`, `FlinkKafkaInternalProducerITCase` and `KafkaSinkTest` are not ported | Koral has no metric groups, lineage API or job graph to co-locate in; the table integration is outside the scope of the sink port. The runtime restores one parallelism (see the restore rows), and the others test `resumeTransaction`, the transaction log reader and lineage |
 | `KafkaSink<ChangeBatch>` is the Koral `Sink`: an element is a whole batch, and the record serialization schema turns it into at most one record; the transaction timeout of 1 h needs a broker whose `transaction.max.timeout.ms` allows it | Format codecs are not defined yet (`CONTRACTS.md`), and the file sink treats a batch as one element as well. The test brokers set `transaction.max.timeout.ms` to two hours, as Flink's test brokers do |
+| The coordinator client's connections use fixed 30 s socket timeouts and resolve host names outside the `max.block.ms` budget, accept IPv6 literals in brackets only, and no test kills a committer between sending `EndTxn` and reading its answer (the kill tests die before the request or after the whole exchange) | The commit is bounded by about `max.block.ms` (a request in progress may take up to 30 s longer); the retry of a commit after a lost answer is the same request with the same producer id and epoch, which the double-commit test shows is accepted |

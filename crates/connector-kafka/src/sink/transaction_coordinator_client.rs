@@ -214,6 +214,13 @@ impl TransactionCoordinatorClient {
         producer_id: i64,
         epoch: i16,
     ) -> Result<(), EndTransactionError> {
+        // `resumeTransaction`: `checkState(producerId >= 0 && epoch >= 0, "Incorrect values for
+        // producerId %s and epoch %s")`
+        if producer_id < 0 || epoch < 0 {
+            return Err(EndTransactionError::other(format!(
+                "Incorrect values for producerId {producer_id} and epoch {epoch}"
+            )));
+        }
         if transactional_id.len() > usize::try_from(i16::MAX).unwrap_or(0) {
             return Err(EndTransactionError::other(format!(
                 "The transactional id is {} bytes long; Kafka strings are at most {} bytes",
@@ -542,6 +549,7 @@ mod tests {
         port: u16,
         end_txn_requests: EndTxnRequests,
         find_requests: Arc<AtomicUsize>,
+        find_key_types: Arc<Mutex<Vec<(String, i8)>>>,
     }
 
     struct Script {
@@ -568,6 +576,8 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let end_txn_requests = Arc::new(Mutex::new(Vec::new()));
         let find_requests = Arc::new(AtomicUsize::new(0));
+        let find_key_types = Arc::new(Mutex::new(Vec::new()));
+        let find_log = find_key_types.clone();
         let end_log = end_txn_requests.clone();
         let find_count = find_requests.clone();
         let end_count = Arc::new(AtomicUsize::new(0));
@@ -576,6 +586,7 @@ mod tests {
                 let Ok(mut stream) = stream else { return };
                 let end_log = end_log.clone();
                 let find_count = find_count.clone();
+                let find_log = find_log.clone();
                 let end_count = end_count.clone();
                 let end_errors = script.end_txn_errors.clone();
                 let find_errors = script.find_errors.clone();
@@ -612,6 +623,10 @@ mod tests {
                                 }
                             }
                             API_KEY_FIND_COORDINATOR => {
+                                let mut r = Reader::new(body);
+                                let key = r.string().unwrap();
+                                let key_type = r.take(1).unwrap()[0] as i8;
+                                find_log.lock().unwrap().push((key, key_type));
                                 let n = find_count.fetch_add(1, Ordering::SeqCst);
                                 let code = find_errors[n.min(find_errors.len() - 1)];
                                 response.extend(0i32.to_be_bytes());
@@ -649,6 +664,7 @@ mod tests {
             port,
             end_txn_requests,
             find_requests,
+            find_key_types,
         }
     }
 
@@ -675,6 +691,36 @@ mod tests {
             broker.end_txn_requests.lock().unwrap().clone(),
             vec![("prefix-3-9".to_owned(), 4_000_000_000, 7, true)]
         );
+    }
+
+    #[test]
+    fn the_coordinator_is_looked_up_by_the_transactional_id_as_a_transaction_coordinator() {
+        let broker = start(Script::new(vec![0]));
+        client(&broker, 5000)
+            .commit_transaction("prefix-3-9", 1, 0)
+            .unwrap();
+        // key type 1 is the transaction coordinator (0 would be a group coordinator)
+        assert_eq!(
+            broker.find_key_types.lock().unwrap().clone(),
+            vec![("prefix-3-9".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn a_negative_producer_id_or_epoch_is_refused_before_anything_is_sent() {
+        let broker = start(Script::new(vec![0]));
+        for (producer_id, epoch) in [(-1, 0), (0, -1), (i64::MIN, 5)] {
+            let error = client(&broker, 5000)
+                .commit_transaction("t", producer_id, epoch)
+                .unwrap_err();
+            assert!(matches!(error, EndTransactionError::Other(_)), "{error}");
+            assert_eq!(
+                error.to_string(),
+                format!("Incorrect values for producerId {producer_id} and epoch {epoch}")
+            );
+        }
+        assert!(broker.end_txn_requests.lock().unwrap().is_empty());
+        assert_eq!(broker.find_requests.load(Ordering::SeqCst), 0);
     }
 
     #[test]
