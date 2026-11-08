@@ -24,11 +24,11 @@ the names below are planned responsibilities, not instructions to scaffold crate
 | Sink traits (Flink sink2) | `koral-connector-api` | Connectors implement; `koral-runtime` drives |
 | Source, split-enumerator, reader and event-time contracts (Flink flink-core) | `koral-connector-api` | Connectors implement; `koral-runtime` drives; `koral-connector-base` supplies reader machinery |
 | Source reader/fetcher mechanics (Flink source base) | `koral-connector-base` | Connectors implement; runtime drives |
-| Operators and working-state backend | `koral-state-api` | Operators own logical mutations; backend owns physical access |
+| Operators and state backend (keyed and operator state, timers) | `koral-runtime` (state SPI) | Operators own logical mutations; state backends own physical access |
 | Aggregate definitions and kernels | `koral-aggregate-api` | Aggregate implementations; shared aggregate execution |
 | Planner/runtime and feature binding | `koral-plan`, with definition ports in the relevant APIs | SQL binds; composition supplies implementations; runtime executes |
 | Native expressions and finite local queries | Expression/rowset binding and reconstruction ports in `koral-plan` | Expression features and `koral-local-query` |
-| Checkpoint coordinator and storage | `koral-runtime` (Flink's coordinator and file-system storage) | Runtime drives; the composition root supplies the job's task |
+| Checkpoint coordinator and storage | `koral-runtime` (Flink's coordinator and file-system storage) | Runtime drives; the composition root supplies the job's components and storage configuration |
 | Application/CLI and engine | Public `koral` job/bootstrap API over shared contracts | Application supplies policy; composition selects components |
 
 Only composition imports selected concrete implementations. Runtime must not
@@ -83,8 +83,8 @@ or idle unbounded source is not end-of-input. Watermark progress is not raw even
 time; silence does not manufacture progress. Scheduling ticks and wall clocks
 must not replace the SQL event/progress bindings.
 
-Runtime owns scheduling, row-based backpressure, barrier alignment and attempt
-supervision. Operators own SQL lifecycle and mutation semantics. Narrow execution
+Runtime owns scheduling, mailbox execution, buffer-bounded backpressure and barrier alignment (target);
+the runner supervises attempts. Operators own SQL lifecycle and mutation semantics. Narrow execution
 contexts expose only the needed state, output, clock/control, resource and metric
 ports, not concrete workers, connectors or a universal service locator.
 
@@ -98,11 +98,9 @@ Replay resumes through the recovery protocol, not a catch-and-continue loop.
 
 ### Binding and capabilities
 
-Connector configuration, schema mapping and capability binding are defined in
+Connector bindings, schema mapping and capability binding are defined in
 `koral-plan` ([README](crates/plan/README.md)), following Flink's factory and
-`ConfigOption` model and reusing `koral-table-factory`. The composition root declares
-each connector (factory identifier, component/capability/layout versions and the change
-mode it produces or accepts) and freezes the declarations against the factory registry;
+`ConfigOption` model; options are in `koral-connector-api` and factories in `koral-table-factory`. The composition root (`koral`) declares each connector's factory identifier and its component, capability and layout versions, and freezes the declarations against the factory registry. Change modes are not declared there: the planner infers them (target; ARCHITECTURE.md, runtime decisions).
 a table then resolves once to a source or sink node carrying its binding identity.
 A missing, ambiguous or duplicate declaration fails when the registry is frozen. A
 connector whose created source or sink disagrees with its declaration, or whose recorded
@@ -198,8 +196,7 @@ it inside that connector.
 
 ## 6. Operators and state backends
 
-`koral-state-api` defines bounded point/batch access, atomic write scopes,
-ordered scans/cursors, snapshot visibility and capture/restore participation.
+The state SPI in `koral-runtime` follows Flink's keyed and operator state contract: state per key group and namespace, operator list state, timers, and snapshot and restore participation. An operator exception fails the task, which recovers from the last checkpoint, as in Flink. The SQL contract adds scans in SQL value order, snapshot visibility and an atomic write scope across related namespaces; these are SQL contract requirements, not Flink behaviour (ARCHITECTURE.md, runtime decisions).
 Operators own keys, namespaces, overlays, indexes and accepted logical mutations.
 Backends own physical layout/access, native request costs, admission/refusal and
 resource leases. The same operator implementation runs against each adapter.
@@ -252,9 +249,7 @@ and capability rejection. Feature definitions are supplied through the relevant
 contract ports. The planner must not import concrete aggregate, connector or
 expression implementations to perform those tasks.
 
-`koral-plan` owns the typed logical/physical boundary: schemas, graph and operator
-bindings, change modes, relevant clock/order provenance and reconstruction codecs.
-Bindings identify component, configuration, capability and state-layout versions.
+`koral-plan` owns the typed logical/physical plan: schemas, operator bindings, change modes, relevant clock/order provenance and reconstruction codecs. `koral-sql` translates the plan into the executable job graph owned by `koral-runtime` (planned). Bindings identify connector and operator components with their configuration, capability and serializer versions. Restore identity (target): operator state is matched by operator identity (a generated hash, or the user `uid` when set) and by state name and mode. State with no matching operator fails the restore unless `allowNonRestoredState` is set for the job, and a state's serializer version must equal the recorded version; Koral does not migrate state (ARCHITECTURE.md, runtime decisions).
 Construction and restore resolve them once against the frozen registry. Runtime
 must not reparse SQL, depend on parser AST internals, perform per-row name lookup
 or recover a physical plan by importing compiler-private implementation objects.
@@ -272,14 +267,7 @@ permission to reinterpret state under the current implementation.
 
 ## 9. Checkpoint coordinator
 
-`koral-runtime` holds the checkpoint coordinator and the file-system checkpoint storage, ported
-from Flink: barriers align the graph, each task snapshots its state, the checkpoint is stored, and
-completion is then notified to the task, whose sink commits that checkpoint's committables. The
-sink port has Flink's hooks (`snapshot_state`, `prepare_commit`) and the commit operator has
-`notify_checkpoint_complete`. The composition root (`koral`) runs a linear job as one task (the
-chain source, writer, committer) over this coordinator: the commit happens only on the
-coordinator's completion notification, and a restore commits the restored checkpoint before the
-writer or reader exist. There is no worker-leader protocol beyond this single local task.
+`koral-runtime` holds the checkpoint coordinator, the subtask checkpoint coordinator and the file-system checkpoint storage, ported from Flink. Target: the coordinator triggers the sources; barriers flow in-band through the operator chain; each operator snapshots at its barrier; the storage publishes the completed checkpoint; and completion is notified to the operators. The committer commits a checkpoint's committables only on `notify_checkpoint_complete`, and a restore commits the restored checkpoint before the writer or reader exists. A linear job at parallelism one will be one stream task (source, operators, writer, committer) inside `koral-runtime`, driven by its mailbox. Today the composition root runs that chain as one task over this coordinator (`crates/koral/src/runner.rs`); moving the task into `koral-runtime` is the target. The coordinator restores from its completed-checkpoint store or from an explicit checkpoint pointer, as Flink does; the durable store is deferred, so today the runner resolves the pointer and the coordinator alone publishes checkpoints. State is discarded only when the publication outcome is known to have failed. There is no worker-leader protocol.
 
 Tasks cannot advance the recovery frontier independently. Source position,
 operator state and sink committables must represent the same cut. Bounded-input

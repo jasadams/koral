@@ -1,6 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -148,6 +149,28 @@ class ArchitectureTests(FixtureCase):
         self.assertEqual(policy['koral-plan']['role'], 'plan')
         self.assertEqual(sorted(policy['koral-plan']['allows']), ['koral-connector-api', 'koral-table-factory', 'koral-types'])
         self.assertEqual(policy['koral-plan']['external'], ['arrow-schema'])
+
+    def test_runtime_depends_on_contracts_only_and_never_on_the_planner(self):
+        policy = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
+        self.assertEqual(policy['koral-runtime']['role'], 'runtime')
+        self.assertEqual(sorted(policy['koral-runtime']['allows']), ['koral-connector-api', 'koral-types'])
+        # The typed plan stays below the executable graph: the runtime never sees the plan.
+        self.assertNotIn('koral-runtime', policy['koral-plan']['allows'])
+
+    def test_runtime_uses_arrow_only_from_its_tests(self):
+        policy = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
+        spec = policy['koral-runtime']
+        self.assertNotIn('arrow-array', spec['external'])
+        self.assertNotIn('arrow-schema', spec['external'])
+        self.assertEqual(sorted(spec['dev_external']), ['arrow-array', 'arrow-schema', 'tempfile'])
+
+    def test_format_has_its_own_role_and_no_native_waiver(self):
+        policy = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
+        spec = policy['koral-format-csv']
+        self.assertEqual(spec['role'], 'format')
+        self.assertIn('format', ARCH.ROLES)
+        self.assertEqual(sorted(spec['allows']), ['koral-connector-api', 'koral-connector-files', 'koral-table-factory', 'koral-types'])
+        self.assertNotIn('native', spec)
 
     def test_sql_is_classified_and_cannot_import_test_support(self):
         root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='sql')
@@ -354,6 +377,14 @@ class NativeAllowanceTests(FixtureCase):
         with self.assertRaisesRegex(ValueError, 'may waive'):
             ARCH.audit(root, policy, graph)
 
+    def test_a_format_role_cannot_waive_native_packages(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture())
+        policy['koral-checkpoint']['role'] = 'format'
+        policy['koral-checkpoint']['external'] = ['rdkafka']
+        policy['koral-checkpoint']['native'] = ['rdkafka', 'rdkafka-sys']
+        with self.assertRaisesRegex(ValueError, 'may waive'):
+            ARCH.audit(root, policy, graph)
+
     def test_the_waiver_must_list_exact_names(self):
         root, policy, graph = self.graph_with_native_chain(self.fixture())
         policy['koral-checkpoint']['role'] = 'connector'
@@ -456,3 +487,60 @@ class NativeAllowanceTests(FixtureCase):
         # No other implementation, no connector-side machinery and no test support.
         for forbidden in ('koral-connector-files', 'koral-connector-base', 'koral-connector-conformance'):
             self.assertNotIn(forbidden, root_spec['allows'])
+
+
+class DocumentationPolicyTests(unittest.TestCase):
+    """ARCHITECTURE.md's module table and the policy must name the same allowed edges."""
+
+    ROOT = Path(__file__).resolve().parents[2]
+    POLICY = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
+    # Documented but not yet in the tree; the policy lists only packages that exist.
+    PLANNED = {'koral-aggregate-api', 'koral-aggregate-execution', 'koral-local-query'}
+    # Lists selected implementations, not a closed edge set.
+    COMPOSITION = {'koral'}
+    # Dev-only support: its row names the role, and it is not compared as a production edge set.
+    TEST_SUPPORT = {'koral-connector-conformance'}
+
+    def rows(self):
+        text = (self.ROOT / 'ARCHITECTURE.md').read_text()
+        section = text.split('## Responsibilities and dependency policy', 1)[1].split('\n## ', 1)[0]
+        rows = {}
+        for line in section.splitlines():
+            if not line.startswith('|') or set(line) <= set('|- '):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
+            if len(cells) != 3:
+                continue
+            names = re.findall(r'`(koral[-a-z]*)`', cells[0])
+            if names:
+                if names[0] in rows:
+                    raise AssertionError(f'duplicate module row for {names[0]}')
+                rows[names[0]] = cells[2]
+        return rows
+
+    @staticmethod
+    def edges(cell):
+        allowed = re.sub(r'\([^)]*\)', '', cell).split(';')[0].replace(' and ', ', ')
+        tokens = [token.strip() for token in allowed.split(',') if token.strip() and token.strip().lower() != 'none']
+        return {'koral-' + token for token in tokens}
+
+    def test_every_package_has_a_row_and_every_row_names_a_package(self):
+        rows = self.rows()
+        self.assertEqual(set(self.POLICY) - self.COMPOSITION - set(rows), set())
+        self.assertEqual(set(rows) - set(self.POLICY) - self.PLANNED, set())
+
+    def test_a_planned_crate_is_retired_when_its_policy_entry_lands(self):
+        self.assertEqual(self.PLANNED & set(self.POLICY), set())
+
+    def test_module_table_names_the_policy_edges(self):
+        rows = self.rows()
+        for name in sorted(set(self.POLICY) - self.COMPOSITION - self.TEST_SUPPORT):
+            documented = self.edges(rows[name])
+            # A misspelt or unknown edge fails here instead of being dropped.
+            self.assertEqual(documented - set(self.POLICY) - self.PLANNED, set(), name)
+            self.assertEqual(documented & set(self.POLICY), set(self.POLICY[name]['allows']), name)
+
+    def test_the_module_table_does_not_name_a_state_api_crate(self):
+        for document in ('ARCHITECTURE.md', 'CONTRACTS.md'):
+            self.assertFalse('koral-state-api' in (self.ROOT / document).read_text(), document)
+        self.assertFalse('koral-state-api' in self.POLICY)
