@@ -354,13 +354,54 @@ class NativeAllowanceTests(FixtureCase):
         for names in waivers.values():
             self.assertEqual(sorted(names), self.NATIVE)
 
-    def test_the_kafka_connector_cannot_import_the_runtime_or_anything_but_the_connector_contracts_and_the_types(self):
+    def test_the_kafka_connector_cannot_import_the_runtime_or_anything_but_the_connector_contracts_the_types_and_the_table_factory(self):
         policy = json.loads((Path(__file__).parents[1]/'architecture-policy.json').read_text())
         kafka = policy['koral-connector-kafka']
         self.assertEqual(kafka['role'], 'connector')
-        self.assertEqual(sorted(kafka['allows']), ['koral-connector-api', 'koral-connector-base', 'koral-types'])
-        self.assertEqual(sorted(kafka['external']), ['rdkafka', 'tokio'])
+        self.assertEqual(sorted(kafka['allows']), ['koral-connector-api', 'koral-connector-base', 'koral-table-factory', 'koral-types'])
+        self.assertEqual(sorted(kafka['external']), ['arrow-array', 'arrow-schema', 'rdkafka', 'tokio'])
         self.assertNotIn('koral-runtime', kafka['allows'])
+
+    def test_the_kafka_connector_takes_the_csv_format_only_as_a_dev_dependency(self):
+        policy = json.loads((Path(__file__).parents[1]/'architecture-policy.json').read_text())
+        kafka = policy['koral-connector-kafka']
+        self.assertEqual(kafka['dev_allows'], ['koral-format-csv'])
+        self.assertNotIn('koral-format-csv', kafka['allows'])
+
+    def test_dev_allows_admits_a_local_dev_dependency_only(self):
+        edge = '[dev-dependencies]\nkoral-types={path="../types"}\n'
+        root, policy = self.fixture(edge, role='connector', policy_edge=False)
+        policy['koral-checkpoint']['dev_allows'] = ['koral-types']
+        ARCH.check(root, policy)
+
+    def test_dev_allows_does_not_cover_a_normal_dependency(self):
+        edge = '[dependencies]\nkoral-types={path="../types"}\n'
+        root, policy = self.fixture(edge, role='connector', policy_edge=False)
+        policy['koral-checkpoint']['dev_allows'] = ['koral-types']
+        with self.assertRaisesRegex(ValueError, 'direct edge'):
+            ARCH.check(root, policy)
+
+    def test_dev_allows_does_not_cover_a_resolved_normal_edge(self):
+        # Declared as a dev-dependency (the declared layer admits it through dev_allows),
+        # but the resolved edge is forced to look like a normal one; only the resolved
+        # layer can catch this.
+        edge = '[dev-dependencies]\nkoral-types={path="../types"}\n'
+        root, policy = self.fixture(edge, role='connector', policy_edge=False)
+        policy['koral-checkpoint']['dev_allows'] = ['koral-types']
+        result = subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--format-version', '1', '--all-features'], cwd=root, check=True, capture_output=True, text=True)
+        graph = json.loads(result.stdout)
+        checkpoint = next(p['id'] for p in graph['packages'] if p['name'] == 'koral-checkpoint')
+        node = next(n for n in graph['resolve']['nodes'] if n['id'] == checkpoint)
+        next(e for e in node['deps'] if e['name'] == 'koral_types')['dep_kinds'] = [{'kind': None, 'target': None}]
+        with self.assertRaisesRegex(ValueError, 'forbidden resolved local edge/alias'):
+            ARCH.audit(root, policy, graph)
+
+    def test_dev_allows_must_name_a_classified_package(self):
+        edge = '[dev-dependencies]\nkoral-types={path="../types"}\n'
+        root, policy = self.fixture(edge, role='connector', policy_edge=False)
+        policy['koral-checkpoint']['dev_allows'] = ['koral-types', 'koral-missing']
+        with self.assertRaisesRegex(ValueError, 'unknown role or allowed package'):
+            ARCH.check(root, policy)
 
     def test_a_connector_importing_the_runtime_fails_the_edge_check(self):
         root, policy = self.fixture(edge='[dependencies]\nkoral-types={path="../types"}\n', role='connector', policy_edge=False)

@@ -273,7 +273,11 @@ RocksDB/Kafka/UI dependencies through their production graph. The one exception 
 `koral-connector-kafka`: its policy entry names `rdkafka` and `rdkafka-sys` (and itself)
 as the native packages it may have in its closure, and `koral-connector-conformance`
 may take it as a dev-dependency only, with the same three names; no other package may,
-and the connector may not import the runtime. Native and actual
+and the connector may not import the runtime. The connector takes `koral-table-factory`
+(its table factory and the connector-neutral row schemas) and `arrow-array`/`arrow-schema`
+(the ChangeBatch bridge) as ordinary dependencies, and a record format (`koral-format-csv`) only as a
+dev-dependency, through the policy's `dev_allows` key; production code finds formats through the
+factory registry. Native and actual
 broker/resource/recovery checks remain separate required gates where applicable.
 
 Prove extensibility with independent test components using only the public

@@ -51,7 +51,7 @@ impl Checkpoint {
 }
 
 pub struct Job<T: 'static> {
-    pub source: KafkaSource<T>,
+    pub source: Arc<KafkaSource<T>>,
     runtime: Option<TestRuntime>,
     context: Arc<MockSplitEnumeratorContext<KafkaPartitionSplit>>,
     enumerator: Box<dyn SplitEnumerator<KafkaPartitionSplit, KafkaSourceEnumState>>,
@@ -64,10 +64,11 @@ pub struct Job<T: 'static> {
 impl<T: Clone + Send + 'static> Job<T> {
     /// Starts a job, from a checkpoint when given.
     pub fn start(
-        source: KafkaSource<T>,
+        source: impl Into<Arc<KafkaSource<T>>>,
         runtime: TestRuntime,
         restore: Option<&Checkpoint>,
     ) -> Self {
+        let source: Arc<KafkaSource<T>> = source.into();
         let context = Arc::new(MockSplitEnumeratorContext::<KafkaPartitionSplit>::new(1));
         let state_serializer = source.enumerator_checkpoint_serializer();
         let split_serializer = source.split_serializer();

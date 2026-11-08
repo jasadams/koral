@@ -86,6 +86,11 @@ pub trait ErasedSource: Send + Sync {
 
     /// The concrete source, for downcasting.
     fn as_any(&self) -> &dyn Any;
+
+    /// The shared handle as `Arc<dyn Any>`, for [`<dyn ErasedSource>::downcast`]. Callers use
+    /// that function.
+    #[doc(hidden)]
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
 
 impl<S> ErasedSource for S
@@ -98,6 +103,20 @@ where
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+impl dyn ErasedSource {
+    /// The typed accessor: the provider's shared source as `Arc<S>`, so a runtime that
+    /// drives the source with its own split and enumerator checkpoint types holds the same
+    /// allocation the provider holds. `None` when the source is not an `S`; the argument is
+    /// consumed either way, so callers keep their own handle by passing a clone.
+    pub fn downcast<S: Any + Send + Sync>(source: Arc<dyn ErasedSource>) -> Option<Arc<S>> {
+        source.into_any_arc().downcast::<S>().ok()
     }
 }
 
@@ -125,6 +144,14 @@ impl ScanRuntimeProvider for WrappedSourceProvider {
 impl SourceProvider for WrappedSourceProvider {
     fn create_source(&self) -> Arc<dyn ErasedSource> {
         Arc::clone(&self.source)
+    }
+}
+
+impl<'a> dyn SourceProvider + 'a {
+    /// The provider's source as its concrete type; see [`<dyn ErasedSource>::downcast`].
+    /// It is callable on the borrowed view `ScanRuntimeProvider::as_source_provider` returns.
+    pub fn typed_source<S: Any + Send + Sync>(&self) -> Option<Arc<S>> {
+        <dyn ErasedSource>::downcast::<S>(self.create_source())
     }
 }
 

@@ -103,7 +103,11 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | CSV4 | `CsvRowDataSerializationSchema` and the bulk writer: 19,009 cases compared with the real Flink classes (bytes, stream position after every step, exception chains, buffer boundaries); `Double.toString`, `Float.toString`, ISO date and time, SQL timestamps and base64 on about 34,000 inputs; `BigDecimal` string forms on 6,188 | `crates/format-csv/tests/serialization_schema.rs`, `crates/format-csv/src/java_format.rs`, `crates/table-factory/tests/row_data.rs` |
 | PL1 | Typed plan: column projection (order, field ids, ambiguity, duplicates), schema mapping to external fields, connector definitions frozen against the factory registry (duplicate, missing, ambiguous and role-wrong factories), source and sink resolution through the table factory model with binding identity (component, capability, layout versions, a stable configuration fingerprint that leaves out sensitive options, and a schema/mapping fingerprint), declared-versus-created capability and change-mode checks, restore identity checks, and the linear source-projection-sink graph (schema and nullability across each edge, sink acceptance of the source's change mode). | `crates/plan/tests/projection_and_mapping.rs`, `crates/plan/tests/binding.rs`, `crates/plan/tests/linear_plan.rs` |
 | SQ1 | SQL front end for one linear job: statement splitting, `CREATE TEMPORARY TABLE` with typed columns (exact Arrow types, `NOT NULL`) and a `WITH` map of string options, exactly one `INSERT INTO ... SELECT` of column references with aliases, quoted identifiers and one aliased source table, a session-local catalog (atomic per script), and binding to the `koral-plan` graph with connector, schema, nullability and change-mode checks. Everything else (expressions, `*`, `WHERE`, joins, set operations, constraints, watermarks, other statements) fails with a named planning error. Parsing is `sqlparser` 0.62.0. No SQL is executed | `crates/sql/tests/script.rs`, `crates/sql/tests/session.rs` |
-| DP1 | Dependency roles and the resolved dependency graph, including the native allowance of the Kafka connector (two packages, three names) | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
+| KF11 | Kafka table connector against the unmodified Flink v5.0.0 classes on JDK 25 (4,384 recorded cases: `parseSpecificOffsets`, the source, sink and delivery validations, the key and value projections, `DynamicKafkaRecordSerializationSchema`, `DynamicKafkaDeserializationSchema`), the factory from DDL options through the registry (all startup and bounded modes, key/value split, messages, primary-key rule, parallelism, unsupported columns, the typed source), the row/Arrow codec for every supported type, and the ChangeBatch bridge (identity packing, uniqueness, replay stability, kinds to transitions and back) | `crates/connector-kafka/tests/flink_table_differential.rs`, `crates/connector-kafka/tests/table_factory.rs`, `crates/connector-kafka/tests/table_bridge.rs`, `crates/connector-kafka/tests/fixtures/flink_table_cases.txt` |
+| KF12 | Kafka table source and sink against a real broker, created from DDL options: CSV rows read, projected and written with the exactly-once sink (invisible before the commit, a repeated commit changes nothing, stable identities across reads) and a keyed changelog written and read back. Needs podman. The engine runtime is not a dependency of the crate: the source is driven by the source test job and the sink by the public `Sink` traits in barrier order | `crates/connector-kafka/tests/broker_table_end_to_end.rs` |
+| TF5 | Connector-neutral row schemas and discovery of a format by them; the typed source accessor (shared allocation, wrong type, borrowed view) | `crates/table-factory/tests/row_schemas.rs`, `crates/table-factory/tests/factory_interfaces.rs` |
+| CSV5 | The CSV format under the connector-neutral types equals the typed format message for message and byte for byte | `crates/format-csv/tests/row_schemas.rs` |
+| DP1 | Dependency roles and the resolved dependency graph, including the native allowance of the Kafka connector (two packages, three names) and the `dev_allows` key (a local crate allowed to a package from its tests only, in the declared and the resolved layer) | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
 [connector-base](../crates/connector-base/README.md) README and the
@@ -113,14 +117,14 @@ Mappings to the pinned Flink files are in the
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 
-The Kafka tests that need a broker (KF2 to KF6 and KF8 to KF10) start an Apache Kafka container with
+The Kafka tests that need a broker (KF2 to KF6, KF8 to KF10 and KF12) start an Apache Kafka container with
 podman and are `#[ignore]`d, because `scripts/check` is Rust-only; run them with
 `crates/connector-kafka/tests/broker-tests`. They are not part of the Rust-only gate.
 
 Not implemented: connector definitions and configuration, record formats
 other than the line-text format and CSV (JSON, Avro, Parquet, ORC), row-credit flow control,
 post-commit topology, the compaction of the file sink, decompression of compressed files,
-the Kafka sink's `POOLING` naming strategy, table factory, metrics and lineage, and the Kafka source's topic-pattern subscriber, metrics and lineage.
+the Kafka sink's `POOLING` naming strategy, metrics and lineage, and the Kafka source's topic-pattern subscriber, metrics and lineage, `topic-pattern` tables, `upsert-kafka`, Kafka metadata columns and ChangeBatch bridging of nested column types.
 
 ## Kafka client feasibility
 

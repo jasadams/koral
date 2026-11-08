@@ -36,7 +36,8 @@ pub use deserialization_schema::{
 };
 pub use factory::{
     CsvBulkDecodingFormat, CsvBulkEncodingFormat, CsvDecodingFormat, CsvEncodingFormat,
-    CsvFileFormatFactory, CsvFormatFactory, RowBulkFormat, get_table_statistics,
+    CsvFileFormatFactory, CsvFormatFactory, CsvRowFormatFactory, RowBulkFormat,
+    get_table_statistics,
 };
 pub use jackson::error::{CsvError, Location};
 pub use jackson::parser::{CsvParserFeatures, Node as JsonNode};

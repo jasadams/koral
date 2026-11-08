@@ -3,7 +3,7 @@
   "koral-connector-api": {"role": "connector-api", "allows": ["koral-types"], "external": ["getrandom", "uuid"], "dev_external": ["tempfile"]},
   "koral-connector-base": {"role": "connector-base", "allows": ["koral-connector-api"], "external": ["tokio", "parking_lot"]},
   "koral-connector-files": {"role": "connector", "allows": ["koral-types", "koral-connector-api", "koral-connector-base"], "external": ["jiff", "tokio"], "dev_external": ["tempfile"]},
-  "koral-connector-kafka": {"role": "connector", "allows": ["koral-types", "koral-connector-api", "koral-connector-base"], "external": ["rdkafka", "tokio"], "native": ["koral-connector-kafka", "rdkafka", "rdkafka-sys"]},
+  "koral-connector-kafka": {"role": "connector", "allows": ["koral-types", "koral-connector-api", "koral-connector-base", "koral-table-factory"], "dev_allows": ["koral-format-csv"], "external": ["arrow-array", "arrow-schema", "rdkafka", "tokio"], "native": ["koral-connector-kafka", "rdkafka", "rdkafka-sys"]},
   "koral-runtime": {"role": "runtime", "allows": ["koral-types", "koral-connector-api"], "external": ["arrow-array", "arrow-schema", "getrandom", "parking_lot", "uuid"], "dev_external": ["tempfile"]},
   "koral-connector-conformance": {"role": "conformance", "allows": ["koral-types", "koral-connector-api", "koral-runtime", "koral-connector-base", "koral-connector-files", "koral-connector-kafka"], "external": ["arrow-array", "arrow-schema", "tokio"], "native": ["koral-connector-kafka", "rdkafka", "rdkafka-sys"]},
   "koral-table-factory": {"role": "table-factory", "allows": ["koral-types", "koral-connector-api"], "external": ["arrow-schema"]},

@@ -188,13 +188,17 @@ impl<IN: 'static> KafkaSink<IN> {
     }
 }
 
-/// The Koral sink contract for a Kafka sink of change batches: an element is a batch, which the
-/// record serialization schema turns into at most one record.
-impl Sink for KafkaSink<ChangeBatch> {
-    fn create_writer(
+/// How a change batch becomes the elements a writer takes.
+pub type BatchConverter<IN> = Arc<dyn Fn(&ChangeBatch) -> Result<Vec<IN>, SinkError> + Send + Sync>;
+
+impl<IN: 'static> KafkaSink<IN> {
+    /// The Koral [`SinkWriter`] of this sink: `convert` turns each change batch into the elements
+    /// the Kafka writer takes, and writer states and committables are written as bytes with
+    /// their serializer's version.
+    pub fn create_batch_writer(
         &self,
         init: WriterInit,
-        _processing_time_service: Rc<dyn ProcessingTimeService>,
+        convert: BatchConverter<IN>,
     ) -> Result<Box<dyn SinkWriter>, SinkError> {
         let state_serializer = self.get_writer_state_serializer();
         let mut recovered = Vec::with_capacity(init.restored.len());
@@ -211,11 +215,25 @@ impl Sink for KafkaSink<ChangeBatch> {
             restored_checkpoint,
             recovered,
         )?;
-        Ok(Box::new(ChangeBatchKafkaWriter {
+        Ok(Box::new(BatchKafkaWriter {
             writer,
+            convert,
             state_serializer,
             committable_serializer: self.get_committable_serializer(),
+            poisoned: false,
         }))
+    }
+}
+
+/// The Koral sink contract for a Kafka sink of change batches: an element is a batch, which the
+/// record serialization schema turns into at most one record.
+impl Sink for KafkaSink<ChangeBatch> {
+    fn create_writer(
+        &self,
+        init: WriterInit,
+        _processing_time_service: Rc<dyn ProcessingTimeService>,
+    ) -> Result<Box<dyn SinkWriter>, SinkError> {
+        self.create_batch_writer(init, Arc::new(|batch| Ok(vec![batch.clone()])))
     }
 
     fn create_committer(
@@ -226,28 +244,51 @@ impl Sink for KafkaSink<ChangeBatch> {
     }
 }
 
-/// The [`SinkWriter`] of a Kafka writer of change batches: states and committables are written as
-/// bytes with their serializer's version.
-struct ChangeBatchKafkaWriter {
-    writer: Box<dyn PrecommittingStatefulSinkWriter<ChangeBatch>>,
+/// The [`SinkWriter`] of a Kafka writer fed from change batches: states and committables are
+/// written as bytes with their serializer's version.
+struct BatchKafkaWriter<IN> {
+    writer: Box<dyn PrecommittingStatefulSinkWriter<IN>>,
+    convert: BatchConverter<IN>,
     state_serializer: KafkaWriterStateSerializer,
     committable_serializer: KafkaCommittableSerializer,
+    /// Set when a write failed after earlier elements of its batch may have been sent: the batch
+    /// is then partly written, so the writer refuses everything after it (the attempt fails).
+    poisoned: bool,
 }
 
-impl SinkWriter for ChangeBatchKafkaWriter {
+impl<IN> BatchKafkaWriter<IN> {
+    fn check_not_poisoned(&self) -> Result<(), SinkError> {
+        if self.poisoned {
+            return Err("The writer failed in the middle of a batch.".into());
+        }
+        Ok(())
+    }
+}
+
+impl<IN: 'static> SinkWriter for BatchKafkaWriter<IN> {
     fn write(
         &mut self,
         batch: &ChangeBatch,
         context: &dyn SinkWriterContext,
     ) -> Result<(), SinkError> {
-        self.writer.write(batch, context)
+        self.check_not_poisoned()?;
+        let elements = (self.convert)(batch)?;
+        for element in elements {
+            if let Err(error) = self.writer.write(&element, context) {
+                self.poisoned = true;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn flush(&mut self, end_of_input: bool) -> Result<(), SinkError> {
+        self.check_not_poisoned()?;
         self.writer.flush(end_of_input)
     }
 
     fn snapshot_state(&mut self, checkpoint: u64) -> Result<Vec<Vec<u8>>, SinkError> {
+        self.check_not_poisoned()?;
         let states = self.writer.snapshot_state(i64::try_from(checkpoint)?)?;
         let mut serialized = Vec::with_capacity(states.len());
         for state in &states {
@@ -260,6 +301,7 @@ impl SinkWriter for ChangeBatchKafkaWriter {
     }
 
     fn prepare_commit(&mut self) -> Result<Vec<Vec<u8>>, SinkError> {
+        self.check_not_poisoned()?;
         let committables = self.writer.prepare_commit()?;
         let mut serialized = Vec::with_capacity(committables.len());
         for committable in &committables {
