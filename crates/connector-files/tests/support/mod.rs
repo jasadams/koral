@@ -357,6 +357,30 @@ impl FileSystem for TestingFileSystem {
         }
     }
 
+    fn delete(
+        &self,
+        _f: &koral_connector_api::fs::Path,
+        _recursive: bool,
+    ) -> std::io::Result<bool> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn mkdirs(&self, _f: &koral_connector_api::fs::Path) -> std::io::Result<bool> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn create(
+        &self,
+        _f: &koral_connector_api::fs::Path,
+        _mode: koral_connector_api::fs::WriteMode,
+    ) -> std::io::Result<Box<dyn koral_connector_api::fs::FsOutputStream>> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn rename(
+        &self,
+        _src: &koral_connector_api::fs::Path,
+        _dst: &koral_connector_api::fs::Path,
+    ) -> std::io::Result<bool> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
     fn is_distributed_fs(&self) -> bool {
         false
     }

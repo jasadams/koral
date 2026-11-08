@@ -11,10 +11,10 @@ test-utils = []
 [dependencies]
 koral-types.workspace = true
 koral-connector-api.workspace = true
+arrow-schema.workspace = true
 
 [dev-dependencies]
 koral-table-factory = { path = ".", features = ["test-utils"] }
-arrow-schema.workspace = true
 
 [lints]
 workspace = true

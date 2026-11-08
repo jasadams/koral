@@ -71,11 +71,13 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | FS2 | Local file system and registry: status, listing, block locations, seekable streams, `FileSystem.get` resolution, factory registration and caching by scheme and authority | `crates/connector-api/tests/fs_local.rs` |
 | FS3 | In-memory data serializers: big-endian primitives, `writeUTF` and `StringValue` strings against the bytes of the JDK and Flink, nullable strings, end of data and malformed input | `crates/connector-api/tests/data.rs` |
 | FS4 | Source reader options and the reader constructor that takes a configuration | `crates/connector-base/tests/reader_options.rs` |
+| FS5 | Write side of the file system: `create`, `delete`, `mkdirs`, `rename`, the recoverable writer through `FileSystem` (Flink's `AbstractRecoverableWriterTest` and `LocalFileSystemTest` write cases) | `crates/connector-api/tests/fs_write.rs` |
+| FS6 | Local file operations and the local recoverable writer with fault injection: staging file, persist, resume, no-replace commit, commit after recovery | `crates/connector-api/tests/file_operations.rs`, `crates/connector-api/tests/local_recoverable_writer.rs` |
 | FF1 | File source splits: serializers (byte layout against Flink's), split state, pending-splits checkpoint serializer and its cache | `crates/connector-files/tests/split.rs` |
 | FF2 | Split assigners: locality-aware and simple assignment, host normalization, remaining splits | `crates/connector-files/tests/assigners.rs` |
 | FF3 | File enumerators: nested and hidden paths, blocks and hosts, non-splittable suffixes, split ids, filters, all-directories variants | `crates/connector-files/tests/enumerate.rs`, `crates/connector-files/tests/enumerate_all_dir.rs` |
 | FF4 | Static and continuous split enumerators: requests from registered and unregistered readers, discovery, processed paths, taken-back splits, failed discovery | `crates/connector-files/tests/enumerators.rs` |
-| FF5 | Formats and reader: stream-format adapter batching and recovery, stream closing on failure, line-text format, file records, file source reader requests, checkpoint and restore | `crates/connector-files/tests/stream_format_adapter.rs`, `crates/connector-files/tests/text_line.rs`, `crates/connector-files/tests/reader.rs` |
+| FF5 | Formats and reader: stream-format adapter batching and recovery, stream closing on failure, line-text format, file records, file source reader requests, checkpoint and restore | `crates/connector-files/tests/stream_format_adapter.rs`, `crates/connector-files/tests/text_line.rs`, `crates/connector-files/tests/reader.rs`, `crates/connector-files/tests/utf8_string.rs` (18,722 byte sequences against `new String(bytes, UTF_8)`) |
 | FF6 | File source and builder: boundedness, default enumerator and assigner, enumerator creation and restore, serializers, parallelism inference | `crates/connector-files/tests/file_source.rs`, `crates/connector-files/tests/util.rs` |
 | FF7 | File source end to end behind `SourceOperator`, `SourceCoordinator` and the checkpoint coordinator: every line exactly once across a checkpoint and a restore, in one process and across a real second OS process after the first is killed; a continuous source rereads nothing it processed | `crates/connector-conformance/tests/file_source_end_to_end.rs` |
 | KF1 | Kafka source splits, enumerator state (versions 0 to 3), offsets initializers, split owner and partition change against the unmodified Flink classes on JDK 25 (1,379 recorded cases), plus the ported serializer and builder tests | `crates/connector-kafka/tests/flink_differential.rs`, `crates/connector-kafka/tests/builder.rs`, `crates/connector-kafka/src/enumerator/state_serializer_tests.rs` |
@@ -84,6 +86,16 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | KF4 | Kafka source end to end against a real broker: timestamps, value-only deserialization, empty topics and partitions, committed and aborted transactions under both isolation levels | `crates/connector-kafka/tests/broker_source_itcase.rs` |
 | KF5 | Kafka source fault tests against a real broker: restore without loss or duplicates in one process and across a second operating-system process killed by `abort`, a broker restart while reading and between checkpoint and restore, offsets committed after a checkpoint | `crates/connector-kafka/tests/broker_fault.rs` |
 | KF6 | Kafka source behind `SourceOperator`, `SourceCoordinator` and the checkpoint coordinator with a checkpoint directory on disk: every record exactly once across a restore, a real second process and a broker restart. Needs podman | `crates/connector-conformance/tests/kafka_source_end_to_end.rs` |
+| FF8 | Sink building blocks against the Flink classes on OpenJDK 25: `SimpleVersionedStringSerializer`, `DefaultRollingPolicy`, `SimpleStringEncoder` | `crates/connector-files/tests/sink_common.rs` |
+| FF9 | `DateTimeBucketAssigner`, `ZoneId.of` and the `DateTimeFormatter` pattern letters that need no locale against the Flink class and OpenJDK 25, with the differences of the bundled time zone database pinned | `crates/connector-files/tests/date_time_bucket_assigner.rs` |
+| FF10 | File sink writer and buckets: `FileWriterBucket`, `FileWriter` (rolling, restore, merge for rescaling, processing time, context) | `crates/connector-files/tests/sink_writer.rs` |
+| FF11 | File sink serializers and committer: committable and bucket state serializers byte for byte against the Flink classes, Flink-written snapshots of old versions, `FileCommitter` | `crates/connector-files/tests/sink_serializers.rs`, `crates/connector-files/tests/sink_serializers_differential.rs`, `crates/connector-files/tests/sink_migration.rs` |
+| FF12 | File sink builders and formats on real files: timer registration, row format with state restore, bulk format flush and finish, unpausable bulk writer | `crates/connector-files/tests/file_sink.rs` |
+| FF13 | File sink end to end behind `SinkWriterOperator` and `CommitterOperator`, killed by `abort` between the write and the commit, between the commit and the notification and in the middle of a commit (the restored committer commits both committables once each): every row is published exactly once in order and no staging file is left; the commit's cleanup of an earlier checkpoint's in-progress file | `crates/connector-conformance/tests/file_sink_end_to_end.rs` |
+| TF4 | Row data types and logical types: `GenericRowData`, `GenericArrayData`, `StringData` order, Java equality and hashing of rows and decimals, `TimestampData` against 4,360 inputs of `LocalDateTime.of` and Flink `TimestampData.fromLocalDateTime`, `DecimalData` against 5,762 inputs of Java `BigDecimal(String)` and Flink `DecimalData.fromBigDecimal`, and the Arrow-to-logical-type mapping | `crates/table-factory/tests/row_data.rs` |
+| CSV1 | CSV tokenizer, parser and iterator: 9,066 cases compared with `jackson-dataformat-csv` 2.22.2 (rows, errors with kind, line, column and message; byte-array and stream sources; chunked reads; malformed UTF-8; UTF-16/32) | `crates/format-csv/src/jackson/tests.rs` |
+| CSV2 | `CsvRowDataDeserializationSchema` and the row converters: about 14,000 cases compared with the real Flink class, whole exception chains included; Commons Text `unescapeJava` on 4,032 inputs | `crates/format-csv/tests/deserialization_schema.rs`, `crates/format-csv/tests/unescape.rs` |
+| CSV3 | Ported Flink tests of the CSV read side: type, option and error cases of `CsvRowDataSerDeSchemaTest`, `CsvFormatFactoryTest` (decoding), `CsvReaderFormatTest`, `DataStreamCsvITCase` and `CsvFormatStatisticsReportTest`; bulk format with `ignore-first-line` | `crates/format-csv/tests/flink_ported.rs` |
 | DP1 | Dependency roles and the resolved dependency graph, including the native allowance of the Kafka connector (two packages, three names) | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
@@ -98,10 +110,10 @@ The Kafka source tests that need a broker (KF2 to KF6) start an Apache Kafka con
 podman and are `#[ignore]`d, because `scripts/check` is Rust-only; run them with
 `crates/connector-kafka/tests/broker-tests`. They are not part of the Rust-only gate.
 
-Not implemented: connector definitions and configuration, record formats other than
-the line-text format, row-credit flow control, post-commit topology, the file
-sink, decompression of compressed files, the Kafka sink and the Kafka source's
-topic-pattern subscriber, metrics and lineage.
+Not implemented: connector definitions and configuration, the CSV writer, record formats
+other than the line-text format and CSV (JSON, Avro, Parquet, ORC), row-credit flow control,
+post-commit topology, the compaction of the file sink, decompression of compressed files, the
+Kafka sink and the Kafka source's topic-pattern subscriber, metrics and lineage.
 
 ## Kafka client feasibility
 

@@ -15,20 +15,22 @@
 // Modified for Koral from flink-connector-files FileSource.java at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! The source side of Flink's `flink-connector-files`: [`FileSource`] reads files, bounded
-//! or continuously monitored, as splits that checkpoint and restore with their reader
-//! positions.
+//! Flink's `flink-connector-files`: [`FileSource`] reads files, bounded or continuously
+//! monitored, as splits that checkpoint and restore with their reader positions, and
+//! [`sink::FileSink`] writes rows and bulk formats to files that are published exactly once.
 //!
 //! See the crate README for the mapping of every Flink class, the ported tests and the
 //! differences from Flink.
 #![forbid(unsafe_code)]
 
 mod assigners;
+mod charset;
 mod compression;
 mod enumerate;
 mod impl_;
 mod pending_splits_checkpoint;
 mod reader;
+pub mod sink;
 mod source;
 mod split;
 mod split_serializer;
@@ -37,6 +39,7 @@ mod util;
 pub use assigners::{
     FileSplitAssigner, FileSplitAssignerProvider, LocalityAwareSplitAssigner, SimpleSplitAssigner,
 };
+pub use charset::decode_utf8_like_java;
 pub use compression::{get_common_suffixes, get_decompressor_suffix_for_file_name};
 pub use enumerate::{
     BlockSplittingRecursiveAllDirEnumerator, BlockSplittingRecursiveEnumerator, DefaultFileFilter,

@@ -24,9 +24,9 @@ use koral_connector_api::InputStatus;
 use koral_connector_api::eventtime::{
     TimestampAssigner, Watermark, WatermarkGenerator, WatermarkOutput,
 };
+use koral_connector_api::processing_time::ProcessingTimeService;
 use koral_connector_api::source::{ReaderOutput, SourceReader};
 use koral_runtime::coordination::OperatorEvent;
-use koral_runtime::processing_time::ProcessingTimeService;
 use koral_runtime::source::event::AddSplitEvent;
 use koral_runtime::source::operator::{DataInputStatus, OperatorEventGateway, SourceOperator};
 use koral_runtime::source::timestamps::{

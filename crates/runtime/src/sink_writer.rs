@@ -4,7 +4,10 @@
 use crate::committable::CommittableMessage;
 use crate::state::{SimpleVersionedListState, StateInitializationContext};
 use koral_connector_api::io::SimpleVersionedSerializer;
-use koral_connector_api::{Sink, SinkError, SinkWriter, Watermark, WriterInit};
+use koral_connector_api::{
+    NO_TIMESTAMP, ProcessingTimeService, Sink, SinkError, SinkWriter, SinkWriterContext, Watermark,
+    WriterInit,
+};
 use koral_types::ChangeBatch;
 use std::rc::Rc;
 
@@ -16,6 +19,26 @@ pub struct SinkWriterOperator {
     last_known_checkpoint: u64,
     end_of_input: bool,
     writer_state: Option<SimpleVersionedListState<Vec<u8>>>,
+    /// Flink's `currentWatermark`: `Long.MIN_VALUE` until the first watermark.
+    current_watermark: i64,
+}
+
+/// Flink's `SinkWriterOperator.SinkWriterContext`.
+struct ElementContext {
+    current_watermark: i64,
+    timestamp: Option<i64>,
+}
+
+impl SinkWriterContext for ElementContext {
+    fn current_watermark(&self) -> i64 {
+        self.current_watermark
+    }
+
+    /// A timestamp equal to `NO_TIMESTAMP` is no timestamp, as in Flink.
+    fn timestamp(&self) -> Option<i64> {
+        self.timestamp
+            .filter(|&timestamp| timestamp != NO_TIMESTAMP)
+    }
 }
 
 impl SinkWriterOperator {
@@ -24,10 +47,11 @@ impl SinkWriterOperator {
         sink: &dyn Sink,
         init: WriterInit,
         emit_committables: bool,
+        processing_time_service: Rc<dyn ProcessingTimeService>,
     ) -> Result<Self, SinkError> {
         let subtask = init.subtask;
         let last_known_checkpoint = init.restored_checkpoint.unwrap_or(0);
-        let writer = sink.create_writer(init)?;
+        let writer = sink.create_writer(init, processing_time_service)?;
         Ok(Self {
             writer,
             subtask,
@@ -35,6 +59,7 @@ impl SinkWriterOperator {
             last_known_checkpoint,
             end_of_input: false,
             writer_state: None,
+            current_watermark: i64::MIN,
         })
     }
 
@@ -44,6 +69,7 @@ impl SinkWriterOperator {
         sink: &dyn Sink,
         mut init: WriterInit,
         emit_committables: bool,
+        processing_time_service: Rc<dyn ProcessingTimeService>,
         context: &StateInitializationContext,
     ) -> Result<Self, SinkError> {
         let state = context
@@ -56,7 +82,7 @@ impl SinkWriterOperator {
             .get()
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| -> SinkError { Box::new(error) })?;
-        let mut operator = Self::open(sink, init, emit_committables)?;
+        let mut operator = Self::open(sink, init, emit_committables, processing_time_service)?;
         operator.writer_state = Some(state);
         Ok(operator)
     }
@@ -76,15 +102,26 @@ impl SinkWriterOperator {
     }
 
     /// Flink `processElement`.
-    pub fn process_element(&mut self, batch: &ChangeBatch) -> Result<(), SinkError> {
+    ///
+    /// `timestamp` is the timestamp of the element's record, if it has one.
+    pub fn process_element(
+        &mut self,
+        batch: &ChangeBatch,
+        timestamp: Option<i64>,
+    ) -> Result<(), SinkError> {
         if self.end_of_input {
             return Err("received an element after end of input".into());
         }
-        self.writer.write(batch)
+        let context = ElementContext {
+            current_watermark: self.current_watermark,
+            timestamp,
+        };
+        self.writer.write(batch, &context)
     }
 
     /// Flink `processWatermark`.
     pub fn process_watermark(&mut self, watermark: Watermark) -> Result<(), SinkError> {
+        self.current_watermark = watermark.timestamp();
         self.writer.write_watermark(watermark)
     }
 

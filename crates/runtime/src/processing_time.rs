@@ -28,51 +28,23 @@ use crate::concurrent::CompletableFuture;
 use koral_connector_api::util::clock::Clock;
 use std::sync::Arc;
 
-/// A callback registered with [`ProcessingTimeService`].
-///
-/// Flink's callback declares checked exceptions. No ported caller handles them;
-/// a failing callback therefore fails the task instead of returning a typed
-/// error, matching the unchecked path through the source mailbox.
-pub trait ProcessingTimeCallback: 'static {
-    /// Invoked with the time the callback was registered for.
-    fn on_processing_time(&mut self, timestamp: i64);
-}
-
-/// A handle to a registered timer.
-///
-/// Flink returns `ScheduledFuture`; this port keeps only the cancellation and
-/// state queries the source operator uses.
-pub trait TimerHandle {
-    /// Cancels the timer. Returns whether a pending timer was cancelled.
-    fn cancel(&self) -> bool;
-
-    /// Whether the timer was cancelled.
-    fn is_cancelled(&self) -> bool;
-}
+pub use koral_connector_api::processing_time::{ProcessingTimeCallback, TimerHandle};
 
 /// Defines the current processing time and schedules callbacks.
-pub trait ProcessingTimeService {
+///
+/// Flink's `streaming.runtime.tasks.ProcessingTimeService` extends
+/// `org.apache.flink.api.common.operators.ProcessingTimeService`, which has
+/// `getCurrentProcessingTime` and `registerTimer`; those two are the
+/// `koral_connector_api` supertrait, and this trait adds the rest.
+///
+/// Flink's `getCurrentProcessingTime` has a default here that reads the clock. A Rust trait
+/// cannot give a default to a supertrait's method, so every implementation provides it;
+/// [`clock_processing_time`] is the default's body.
+pub trait ProcessingTimeService:
+    koral_connector_api::processing_time::ProcessingTimeService
+{
     /// The clock associated with this service.
-    ///
-    /// Upstream `ProcessingTimeService extends
-    /// org.apache.flink.api.common.operators.ProcessingTimeService` and adds
-    /// `getClock()`; both are flattened here.
     fn get_clock(&self) -> Arc<dyn Clock>;
-
-    /// The current processing time in milliseconds.
-    ///
-    /// Upstream's default reads the clock's absolute time; an implementation may
-    /// override it.
-    fn get_current_processing_time(&self) -> i64 {
-        self.get_clock().absolute_time_millis()
-    }
-
-    /// Registers a one-shot callback for `timestamp`.
-    fn register_timer(
-        &self,
-        timestamp: i64,
-        target: Box<dyn ProcessingTimeCallback>,
-    ) -> Box<dyn TimerHandle>;
 
     /// Registers a callback repeatedly at a fixed rate.
     fn schedule_at_fixed_rate(
@@ -96,4 +68,9 @@ pub trait ProcessingTimeService {
     /// Timers already running are allowed to finish; the returned future is
     /// completed when quiescing is done.
     fn quiesce(&self) -> CompletableFuture<()>;
+}
+
+/// The body of Flink's default `getCurrentProcessingTime`: the clock's absolute time.
+pub fn clock_processing_time(service: &dyn ProcessingTimeService) -> i64 {
+    service.get_clock().absolute_time_millis()
 }

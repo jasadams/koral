@@ -23,6 +23,7 @@ pub mod data;
 pub mod eventtime;
 pub mod fs;
 pub mod io;
+pub mod processing_time;
 pub mod sink;
 pub mod source;
 pub mod types;
@@ -35,8 +36,10 @@ pub use eventtime::{
     WatermarkOutputMultiplexer, WatermarkUpdateListener,
 };
 pub use io::{InputStatus, SimpleVersionedSerialization, SimpleVersionedSerializer};
+pub use processing_time::{ProcessingTimeCallback, ProcessingTimeService, TimerHandle};
 pub use sink::{
-    CommitRequest, CommitState, Committer, CommitterInit, Sink, SinkError, SinkWriter, WriterInit,
+    CommitRequest, CommitState, Committer, CommitterInit, Sink, SinkError, SinkWriter,
+    SinkWriterContext, WriterInit,
 };
 pub use source::{
     Boundedness, BoxedCallable, BoxedHandler, BoxedPeriodicCallable, DatastreamWatermark,

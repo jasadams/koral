@@ -92,6 +92,8 @@ struct WriterProbe {
     writes: usize,
     flushes: Vec<bool>,
     watermarks: Vec<i64>,
+    /// `(timestamp, current watermark)` that `write` was given.
+    contexts: Vec<(Option<i64>, i64)>,
     prepares: usize,
     pending: Vec<Vec<u8>>,
     states: Vec<Vec<u8>>,
@@ -100,8 +102,16 @@ struct WriterProbe {
 struct FakeWriter(Arc<Mutex<WriterProbe>>);
 
 impl SinkWriter for FakeWriter {
-    fn write(&mut self, _batch: &ChangeBatch) -> Result<(), SinkError> {
-        self.0.lock().unwrap().writes += 1;
+    fn write(
+        &mut self,
+        _batch: &ChangeBatch,
+        context: &dyn koral_connector_api::SinkWriterContext,
+    ) -> Result<(), SinkError> {
+        let mut probe = self.0.lock().unwrap();
+        probe.writes += 1;
+        probe
+            .contexts
+            .push((context.timestamp(), context.current_watermark()));
         Ok(())
     }
     fn flush(&mut self, end_of_input: bool) -> Result<(), SinkError> {
@@ -132,7 +142,11 @@ struct FakeSink {
 }
 
 impl Sink for FakeSink {
-    fn create_writer(&self, init: WriterInit) -> Result<Box<dyn SinkWriter>, SinkError> {
+    fn create_writer(
+        &self,
+        init: WriterInit,
+        _processing_time_service: std::rc::Rc<dyn koral_connector_api::ProcessingTimeService>,
+    ) -> Result<Box<dyn SinkWriter>, SinkError> {
         self.probe.lock().unwrap().inits.push(init);
         Ok(Box::new(FakeWriter(self.probe.clone())))
     }
@@ -168,7 +182,13 @@ fn open_writer(
         probe: probe.clone(),
         committer,
     };
-    SinkWriterOperator::open(&sink, init, committer).unwrap()
+    SinkWriterOperator::open(
+        &sink,
+        init,
+        committer,
+        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -191,7 +211,7 @@ fn writer_without_committer_emits_nothing_but_still_prepares() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().pending = vec![b"discarded".to_vec()];
     let mut writer = open_writer(&probe, false, writer_init(0, None, vec![]));
-    writer.process_element(&batch(&[1])).unwrap();
+    writer.process_element(&batch(&[1]), None).unwrap();
     let messages = writer.prepare_snapshot_pre_barrier(1).unwrap();
     assert!(messages.is_empty());
     assert_eq!(probe.lock().unwrap().prepares, 1);
@@ -202,7 +222,7 @@ fn barrier_flushes_then_emits_summary_and_committables() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().pending = vec![b"a".to_vec(), b"b".to_vec()];
     let mut writer = open_writer(&probe, true, writer_init(2, None, vec![]));
-    writer.process_element(&batch(&[1, 2])).unwrap();
+    writer.process_element(&batch(&[1, 2]), None).unwrap();
     let messages = writer.prepare_snapshot_pre_barrier(3).unwrap();
     assert_eq!(
         messages,
@@ -236,12 +256,39 @@ fn watermark_is_propagated_to_the_writer() {
     assert_eq!(probe.lock().unwrap().watermarks, vec![7, 9]);
 }
 
+/// Flink `SinkWriterOperator`'s context: the element's timestamp, `null` for a record with none
+/// or with `NO_TIMESTAMP`, and the watermark last seen, `Long.MIN_VALUE` before the first.
+#[test]
+fn the_write_context_carries_the_timestamp_and_the_current_watermark() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let mut writer = open_writer(&probe, false, writer_init(0, None, vec![]));
+    writer.process_element(&batch(&[1]), Some(5)).unwrap();
+    writer.process_element(&batch(&[2]), None).unwrap();
+    writer
+        .process_element(&batch(&[3]), Some(NO_TIMESTAMP))
+        .unwrap();
+    writer.process_watermark(Watermark::new(7)).unwrap();
+    writer.process_element(&batch(&[4]), Some(8)).unwrap();
+    writer.process_watermark(Watermark::new(9)).unwrap();
+    writer.process_element(&batch(&[5]), Some(0)).unwrap();
+    assert_eq!(
+        probe.lock().unwrap().contexts,
+        vec![
+            (Some(5), i64::MIN),
+            (None, i64::MIN),
+            (None, i64::MIN),
+            (Some(8), 7),
+            (Some(0), 9),
+        ]
+    );
+}
+
 #[test]
 fn end_of_input_emits_at_last_checkpoint_plus_one_in_batch_mode() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().pending = vec![b"tail".to_vec()];
     let mut writer = open_writer(&probe, true, writer_init(0, Some(4), vec![]));
-    writer.process_element(&batch(&[1])).unwrap();
+    writer.process_element(&batch(&[1]), None).unwrap();
     let messages = writer.end_input().unwrap();
     assert_eq!(
         messages.first(),
@@ -306,7 +353,7 @@ fn element_after_end_of_input_is_refused() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
     writer.end_input().unwrap();
-    assert!(writer.process_element(&batch(&[1])).is_err());
+    assert!(writer.process_element(&batch(&[1]), None).is_err());
     assert_eq!(probe.lock().unwrap().writes, 0);
 }
 
@@ -655,6 +702,7 @@ fn sink_writer_context_state_restores_writer_states() {
         &sink,
         writer_init(0, Some(5), vec![]),
         true,
+        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
         &context,
     )
     .unwrap();
@@ -676,6 +724,7 @@ fn sink_writer_context_state_restores_writer_states() {
         &restored_sink,
         writer_init(0, Some(5), vec![]),
         true,
+        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
         &restored_context,
     )
     .unwrap();
@@ -758,6 +807,7 @@ fn writer_context_checkpoint_overrides_the_caller_init() {
         &sink,
         writer_init(0, Some(9), vec![]),
         true,
+        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
         &context,
     )
     .unwrap();
@@ -870,6 +920,7 @@ fn writer_context_without_restore_clears_the_caller_checkpoint_and_state() {
         &sink,
         writer_init(0, Some(9), vec![b"caller".to_vec()]),
         true,
+        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
         &context,
     )
     .unwrap();
