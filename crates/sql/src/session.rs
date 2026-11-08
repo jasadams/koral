@@ -30,15 +30,20 @@ impl Session {
     /// its statement onwards. A script that fails changes nothing in the session.
     pub fn plan_job(&mut self, script: &str) -> Result<LinearPlan, SqlError> {
         let statements = parse_script(script)?;
+        // A script is one job: say so before any statement is bound.
+        let inserts = statements
+            .iter()
+            .filter(|statement| matches!(statement, Statement::InsertSelect(_)))
+            .count();
+        if inserts > 1 {
+            return Err(SqlError::MultipleInserts);
+        }
         let mut catalog = self.catalog.clone();
         let mut plan = None;
         for statement in statements {
             match statement {
                 Statement::CreateTemporaryTable(table) => catalog.create(table)?,
                 Statement::InsertSelect(insert) => {
-                    if plan.is_some() {
-                        return Err(SqlError::MultipleInserts);
-                    }
                     plan = Some(self.bind(&catalog, &insert)?);
                 }
             }

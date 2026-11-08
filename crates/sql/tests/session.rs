@@ -455,7 +455,7 @@ fn a_script_that_fails_leaves_the_catalog_as_it_was() {
     assert_eq!(before, after);
     // So `extra` is still free to be created by a script that succeeds.
     session
-        .plan_job(&format!("{extra} CREATE TEMPORARY TABLE out (x INT) WITH ('connector'='c','path'='/y'); INSERT INTO out SELECT x FROM extra;"))
+        .plan_job(&format!("{extra} CREATE TEMPORARY TABLE sink2 (x INT) WITH ('connector'='c','path'='/y'); INSERT INTO sink2 SELECT x FROM extra;"))
         .unwrap();
 }
 
@@ -605,4 +605,14 @@ fn the_change_modes_come_from_the_connector_definition() {
             .changelog_mode()
             .contains(RowKind::UpdateBefore)
     );
+}
+
+#[test]
+fn multiple_inserts_are_reported_before_any_insert_is_bound() {
+    // The first INSERT is invalid on its own; the script is still refused for having two.
+    let error = plan(&format!(
+        "{SRC}{SINK} INSERT INTO nowhere SELECT x FROM nothing; INSERT INTO snk SELECT id, name FROM src;"
+    ))
+    .unwrap_err();
+    assert!(matches!(error, SqlError::MultipleInserts), "{error:?}");
 }

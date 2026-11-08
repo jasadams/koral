@@ -515,3 +515,118 @@ fn a_syntax_error_names_the_position_not_the_text() {
     assert!(matches!(error, SqlError::Syntax { .. }), "{error:?}");
     assert!(!format!("{error} {error:?}").contains("hunter2"));
 }
+
+// ---- identifiers -----------------------------------------------------------------
+
+#[test]
+fn empty_delimited_identifiers_are_refused_everywhere() {
+    for sql in [
+        "CREATE TEMPORARY TABLE \"\" (x INT)",
+        "CREATE TEMPORARY TABLE `` (x INT)",
+        "CREATE TEMPORARY TABLE t (`` INT)",
+        "CREATE TEMPORARY TABLE t (\"\" INT)",
+        "INSERT INTO `` SELECT a FROM s",
+        "INSERT INTO k SELECT \"\" FROM s",
+        "INSERT INTO k SELECT a AS `` FROM s",
+        "INSERT INTO k SELECT a FROM ``",
+        "INSERT INTO k SELECT a FROM s AS \"\"",
+        "INSERT INTO k SELECT \"\".a FROM s",
+    ] {
+        let what = unsupported(sql);
+        assert!(what.contains("empty identifier"), "{sql}: {what}");
+    }
+    // A delimited name of one space is a name.
+    assert_eq!(create("CREATE TEMPORARY TABLE ` ` (x INT)").name, " ");
+}
+
+#[test]
+fn single_quotes_never_delimit_a_name() {
+    for sql in [
+        "CREATE TEMPORARY TABLE 'a' (x INT)",
+        "CREATE TEMPORARY TABLE t ('x' INT)",
+        "INSERT INTO 'k' SELECT a FROM s",
+        "INSERT INTO k SELECT 'a'.b FROM s",
+        "INSERT INTO k SELECT a AS 'b' FROM s",
+        "INSERT INTO k SELECT a FROM 's'",
+        "INSERT INTO k SELECT a FROM s AS 'x'",
+    ] {
+        match parse_script(sql) {
+            Err(SqlError::Unsupported(_)) | Err(SqlError::Syntax { .. }) => {}
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    for sql in [
+        "CREATE TEMPORARY TABLE 'a' (x INT)",
+        "INSERT INTO k SELECT a AS 'b' FROM s",
+        "INSERT INTO 'k' SELECT a FROM s",
+    ] {
+        let what = unsupported(sql);
+        assert!(what.contains("quoted with '"), "{sql}: {what}");
+    }
+}
+
+#[test]
+fn reserved_words_need_quotes_to_be_names() {
+    for word in [
+        "select",
+        "FROM",
+        "Table",
+        "value",
+        "user",
+        "date",
+        "count",
+        "out",
+        "straight_join",
+        "sql_calc_found_rows",
+        "distinctrow",
+    ] {
+        let what = unsupported(&format!("CREATE TEMPORARY TABLE {word} (x INT)"));
+        assert!(what.contains("reserved"), "{word}: {what}");
+        let what = unsupported(&format!("CREATE TEMPORARY TABLE t ({word} INT)"));
+        assert!(what.contains("reserved"), "{word}: {what}");
+        let what = unsupported(&format!("INSERT INTO k SELECT a AS {word} FROM s"));
+        assert!(what.contains("reserved"), "{word}: {what}");
+        // Quoted, the same word is a name.
+        let table = create(&format!("CREATE TEMPORARY TABLE `{word}` (\"{word}\" INT)"));
+        assert_eq!(table.name, word);
+        assert_eq!(table.columns[0].name, word);
+    }
+    // Words that are not reserved stay names.
+    create("CREATE TEMPORARY TABLE name (label INT, path INT, id INT, amount INT, title INT)");
+}
+
+#[test]
+fn dialect_select_modifiers_are_not_columns() {
+    for sql in [
+        "INSERT INTO k SELECT STRAIGHT_JOIN a FROM s",
+        "INSERT INTO k SELECT SQL_NO_CACHE a FROM s",
+        "INSERT INTO k SELECT HIGH_PRIORITY a FROM s",
+    ] {
+        let what = unsupported(sql);
+        assert!(what.contains("reserved"), "{sql}: {what}");
+    }
+}
+
+#[test]
+fn a_large_table_is_checked_in_linear_time() {
+    let columns: Vec<String> = (0..40_000).map(|i| format!("c{i} INT")).collect();
+    let started = std::time::Instant::now();
+    let table = create(&format!(
+        "CREATE TEMPORARY TABLE t ({})",
+        columns.join(", ")
+    ));
+    assert_eq!(table.columns.len(), 40_000);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    let mut repeated = columns;
+    repeated.push("c39999 INT".into());
+    let error = parse_script(&format!(
+        "CREATE TEMPORARY TABLE t ({})",
+        repeated.join(", ")
+    ))
+    .unwrap_err();
+    assert!(matches!(error, SqlError::DuplicateColumn { ref column, .. } if column == "c39999"));
+}

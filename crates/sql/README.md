@@ -28,11 +28,13 @@ Dependencies: `koral-types`, `koral-plan`, `koral-table-factory` (`ObjectIdentif
   the plan's sink binding is positional; duplicate output names are not an error.
 - `WITH` keys and values are both string literals, as in Flink; a bare or backtick key is refused.
 - Identifiers keep their case. Backticks (Flink) and double quotes (ANSI, the SQL.md baseline) delimit
-  names, via `sqlparser`'s generic dialect; single quotes never do.
+  names, via `sqlparser`'s generic dialect; single quotes never do. A delimited name is not empty, and an
+  undelimited name is not a reserved word (SQL:2016's list, plus the select modifiers of other
+  dialects such as `STRAIGHT_JOIN`); quote it to use it as a name.
 
 ## Decisions
 
-- **One job.** Exactly one `INSERT`; a second is refused, none is `NoInsert`. A table exists
+- **One job.** Exactly one `INSERT`; more than one is refused before any is bound, none is `NoInsert`. A table exists
   from its statement onwards. A script that fails changes nothing in the session, including a
   script of only `CREATE` statements (it has no job); one that plans keeps all its tables, used
   or not, and they are never dropped, so replanning the same script needs a new `Session`.
