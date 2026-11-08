@@ -73,6 +73,8 @@ future implementations. Never present prepared/ignored/unrun cases as passes.
 Run `scripts/check` for formatting, workspace compilation/Clippy, the architecture
 audit/negative fixtures and all contract/Rustdoc tests. For focused iteration use
 `scripts/check test -p koral-connector-conformance --test contracts --locked`.
+The Kafka connector's broker tests need podman and are not part of this gate; run
+`crates/connector-kafka/tests/broker-tests` for them.
 Rust 1.96.0 (minimal profile, rustfmt and Clippy) and Python 3.11+ are the host tools;
 the committed lockfile pins the resolved dependency graph. No containers or native
 backend archives are involved in these Rust-only checks.

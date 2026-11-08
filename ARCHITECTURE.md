@@ -269,7 +269,11 @@ factories are validated before processing.
 
 Required CI executes formatting, affected compilation/Clippy, architecture checks
 and nonzero declared contract tests. Standalone feature/core tests must not gain
-RocksDB/Kafka/UI dependencies through their production graph. Native and actual
+RocksDB/Kafka/UI dependencies through their production graph. The one exception is
+`koral-connector-kafka`: its policy entry names `rdkafka` and `rdkafka-sys` (and itself)
+as the native packages it may have in its closure, and `koral-connector-conformance`
+may take it as a dev-dependency only, with the same three names; no other package may,
+and the connector may not import the runtime. Native and actual
 broker/resource/recovery checks remain separate required gates where applicable.
 
 Prove extensibility with independent test components using only the public
