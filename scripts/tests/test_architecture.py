@@ -10,7 +10,7 @@ ARCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ARCH)
 
 
-class ArchitectureTests(unittest.TestCase):
+class FixtureCase(unittest.TestCase):
     def fixture(self, edge='', role='checkpoint', policy_edge=True, types_edge='', workspace_deps=''):
         directory = tempfile.TemporaryDirectory(prefix='koral-architecture-')
         self.addCleanup(directory.cleanup)
@@ -29,6 +29,8 @@ class ArchitectureTests(unittest.TestCase):
         policy = {'koral-types': {'role': 'types', 'allows': []}, 'koral-checkpoint': {'role': role, 'allows': ['koral-types'] if policy_edge else []}}
         return root, policy
 
+
+class ArchitectureTests(FixtureCase):
     def test_valid_offline_workspace(self):
         root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n')
         ARCH.check(root, policy)
@@ -237,3 +239,100 @@ class ArchitectureTests(unittest.TestCase):
         graph['resolve']['nodes'].extend([{'id': 'sha2', 'deps': [edge('rdkafka-sys')]}, {'id': 'rdkafka-sys', 'deps': []}])
         with self.assertRaisesRegex(ValueError, 'native/connector/UI'):
             ARCH.audit(root, policy, graph)
+
+
+class NativeAllowanceTests(FixtureCase):
+    """The Kafka connector's native allowance: two packages, three exact package names."""
+
+    NATIVE = ['koral-connector-kafka', 'rdkafka', 'rdkafka-sys']
+
+    def graph_with_native_chain(self, fixture, chain=('rdkafka', 'rdkafka-sys'), extra_native=()):
+        root, policy = fixture
+        result = subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--format-version', '1', '--all-features'], cwd=root, check=True, capture_output=True, text=True)
+        graph = json.loads(result.stdout)
+        owner = next(p['id'] for p in graph['packages'] if p['name'] == 'koral-checkpoint')
+        edge = lambda name: {'name': name.replace('-', '_'), 'pkg': name, 'dep_kinds': [{'kind': None, 'target': None}]}
+        previous = owner
+        for name in (*chain, *extra_native):
+            graph['packages'].append({'id': name, 'name': name, 'version': '1.0.0', 'source': 'registry+fixture'})
+            node = next((n for n in graph['resolve']['nodes'] if n['id'] == previous), None)
+            if node is None:
+                node = {'id': previous, 'deps': []}
+                graph['resolve']['nodes'].append(node)
+            node['deps'].append(edge(name))
+            previous = name
+        graph['resolve']['nodes'].append({'id': previous, 'deps': []})
+        return root, policy, graph
+
+    def test_the_named_native_chain_passes_for_the_package_that_waives_it(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture())
+        policy['koral-checkpoint']['role'] = 'connector'
+        policy['koral-checkpoint']['external'] = ['rdkafka']
+        policy['koral-checkpoint']['native'] = ['rdkafka', 'rdkafka-sys']
+        ARCH.audit(root, policy, graph)
+
+    def test_another_package_taking_the_native_crate_still_fails(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture())
+        policy['koral-checkpoint']['role'] = 'connector'
+        policy['koral-checkpoint']['external'] = ['rdkafka']
+        with self.assertRaisesRegex(ValueError, 'native/connector/UI'):
+            ARCH.audit(root, policy, graph)
+
+    def test_the_waiver_covers_only_the_names_it_lists(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture(), extra_native=('librocksdb-sys',))
+        policy['koral-checkpoint']['role'] = 'connector'
+        policy['koral-checkpoint']['external'] = ['rdkafka']
+        policy['koral-checkpoint']['native'] = ['rdkafka', 'rdkafka-sys']
+        with self.assertRaisesRegex(ValueError, 'native/connector/UI'):
+            ARCH.audit(root, policy, graph)
+
+    def test_a_similarly_named_package_is_not_covered(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture(), chain=('rdkafka', 'rdkafka-sys2'))
+        policy['koral-checkpoint']['role'] = 'connector'
+        policy['koral-checkpoint']['external'] = ['rdkafka']
+        policy['koral-checkpoint']['native'] = ['rdkafka', 'rdkafka-sys']
+        with self.assertRaisesRegex(ValueError, 'native/connector/UI'):
+            ARCH.audit(root, policy, graph)
+
+    def test_only_a_connector_or_its_conformance_tests_may_waive(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture())
+        policy['koral-checkpoint']['role'] = 'runtime'
+        policy['koral-checkpoint']['external'] = ['rdkafka']
+        policy['koral-checkpoint']['native'] = ['rdkafka', 'rdkafka-sys']
+        with self.assertRaisesRegex(ValueError, 'may waive'):
+            ARCH.audit(root, policy, graph)
+
+    def test_the_waiver_must_list_exact_names(self):
+        root, policy, graph = self.graph_with_native_chain(self.fixture())
+        policy['koral-checkpoint']['role'] = 'connector'
+        policy['koral-checkpoint']['native'] = 'rdkafka'
+        with self.assertRaisesRegex(ValueError, 'exact package names'):
+            ARCH.audit(root, policy, graph)
+
+    def test_the_repository_policy_waives_exactly_two_packages_for_exactly_three_names(self):
+        policy = json.loads((Path(__file__).parents[1]/'architecture-policy.json').read_text())
+        waivers = {name: spec['native'] for name, spec in policy.items() if spec.get('native')}
+        self.assertEqual(set(waivers), {'koral-connector-kafka', 'koral-connector-conformance'})
+        for names in waivers.values():
+            self.assertEqual(sorted(names), self.NATIVE)
+
+    def test_the_kafka_connector_cannot_import_the_runtime_or_anything_but_the_connector_contracts(self):
+        policy = json.loads((Path(__file__).parents[1]/'architecture-policy.json').read_text())
+        kafka = policy['koral-connector-kafka']
+        self.assertEqual(kafka['role'], 'connector')
+        self.assertEqual(sorted(kafka['allows']), ['koral-connector-api', 'koral-connector-base'])
+        self.assertEqual(sorted(kafka['external']), ['rdkafka', 'tokio'])
+        self.assertNotIn('koral-runtime', kafka['allows'])
+
+    def test_a_connector_importing_the_runtime_fails_the_edge_check(self):
+        root, policy = self.fixture(edge='[dependencies]\nkoral-types={path="../types"}\n', role='connector', policy_edge=False)
+        policy['koral-types']['role'] = 'runtime'
+        with self.assertRaisesRegex(ValueError, 'direct edge'):
+            ARCH.check(root, policy)
+
+    def test_conformance_may_take_the_kafka_connector_only_as_a_dev_dependency(self):
+        root, policy = self.fixture(edge='[dependencies]\nkoral-types={path="../types"}\n', role='conformance')
+        with self.assertRaisesRegex(ValueError, 'test-only'):
+            ARCH.check(root, policy)
+        root, policy = self.fixture(edge='[dev-dependencies]\nkoral-types={path="../types"}\n', role='conformance')
+        ARCH.check(root, policy)
