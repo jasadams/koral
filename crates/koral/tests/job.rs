@@ -851,3 +851,22 @@ fn a_checkpoint_that_fails_midway_leaves_no_partial_checkpoint_behind() {
     assert!(found.is_empty(), "{found:?}");
     assert_eq!(world.published(), Vec::<i64>::new());
 }
+
+#[test]
+fn the_plan_fingerprint_is_pinned_so_a_layout_or_operator_change_is_deliberate() {
+    // The value covers the binding identities, the projection, the engine's state-layout
+    // version and its operator ids. Changing any of them must change this number on purpose:
+    // it is what makes an older checkpoint refuse to restore.
+    let world = World::new(vec![1], true);
+    let engine = engine(model("m", &world), true);
+    let plan = engine.plan(&script("m")).unwrap();
+    assert_eq!(koral::plan_fingerprint(&plan), PINNED_FINGERPRINT);
+
+    // A different projection, binding option or schema is a different plan.
+    let other = engine
+        .plan(&script("m").replace("'/out'", "'/elsewhere'"))
+        .unwrap();
+    assert_ne!(koral::plan_fingerprint(&other), PINNED_FINGERPRINT);
+}
+
+const PINNED_FINGERPRINT: u64 = 6_345_438_331_160_649_941;

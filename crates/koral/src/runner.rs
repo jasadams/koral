@@ -163,7 +163,7 @@ pub fn run(
     }
     let directory = JobDirectory::acquire(
         &config.job_directory,
-        fingerprint(plan),
+        plan_fingerprint(plan),
         config.restore_from.as_deref(),
     )?;
     let mut run = Run::start(engine, plan, config, &directory)?;
@@ -181,7 +181,7 @@ pub fn run(
 
 /// FNV-1a over explicit, length-prefixed fields of both binding identities and the
 /// projection: what a restore must find unchanged. It does not depend on any `Debug` text.
-fn fingerprint(plan: &LinearPlan) -> u64 {
+pub fn plan_fingerprint(plan: &LinearPlan) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut feed = |bytes: &[u8]| {
         for byte in (bytes.len() as u64).to_be_bytes().iter().chain(bytes) {

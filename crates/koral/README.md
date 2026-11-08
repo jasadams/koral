@@ -70,7 +70,7 @@ runner refuses to continue if the id the writer assigned is not the id the coord
 `Outcome::Stopped` without draining the input. Restoring from it continues the input.
 
 **Signals.** The binary calls `cli::run_until_signalled`, which registers SIGINT and SIGTERM with
-`signal-hook` (`=0.3.18`; only its `flag` module is used, so the handlers merely
+`signal-hook` (`=0.3.18`; only its `flag` module and signal constants are used, so the handlers merely
 set the stop flag and our code stays free of `unsafe`). The loop sees the flag between steps and
 stops acquiring input, then takes the final checkpoint and commits it only once the coordinator
 reports it durable, exactly as on the end-of-input path, closes the operators, releases the job

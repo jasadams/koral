@@ -22,7 +22,7 @@ mod time;
 pub use engine::{Engine, EngineBuilder, SourceBuilder};
 pub use error::{OwnershipError, RunError};
 pub use job_dir::{JobDirectory, JobIdentity};
-pub use runner::{JobConfig, JobReport, Outcome, StopHandle, run};
+pub use runner::{JobConfig, JobReport, Outcome, StopHandle, plan_fingerprint, run};
 pub use source_stage::{SourceStage, SourceStep, StageContext, TypedSourceStage};
 pub use time::{LoopExecutor, LoopProcessingTime, LoopTimer};
 

@@ -259,3 +259,63 @@ fn a_failed_run_names_the_last_checkpoint_it_completed() {
     let err = String::from_utf8(err).unwrap();
     assert!(err.contains("last completed checkpoint:"), "{err}");
 }
+
+#[test]
+fn an_empty_job_directory_exits_nonzero_with_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("s.sql"), script("m")).unwrap();
+    let world = World::new(vec![1], true);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = cli::run(
+        &args(&[
+            "run",
+            "--job-dir",
+            "",
+            dir.path().join("s.sql").to_str().unwrap(),
+        ]),
+        &engine(model("m", &world), true),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 1);
+    assert!(String::from_utf8(err).unwrap().contains("configuration:"));
+    assert!(world.events().is_empty());
+}
+
+#[test]
+fn a_relative_job_directory_runs_instead_of_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("s.sql"), script("m")).unwrap();
+    let world = World::new(vec![1, 2], true);
+    let relative = format!("koral-cli-relative-{}", std::process::id());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = cli::run(
+        &args(&[
+            "run",
+            "--job-dir",
+            &relative,
+            dir.path().join("s.sql").to_str().unwrap(),
+        ]),
+        &engine(model("m", &world), true),
+        &mut out,
+        &mut err,
+    );
+    let _ = std::fs::remove_dir_all(&relative);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(world.published(), [1, 2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_argument_is_a_usage_error_not_a_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_koral"))
+        .arg("run")
+        .arg("--job-dir")
+        .arg(std::ffi::OsStr::from_bytes(b"/tmp/\xff\xfe"))
+        .arg("s.sql")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
+}

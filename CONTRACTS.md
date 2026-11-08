@@ -28,7 +28,7 @@ the names below are planned responsibilities, not instructions to scaffold crate
 | Aggregate definitions and kernels | `koral-aggregate-api` | Aggregate implementations; shared aggregate execution |
 | Planner/runtime and feature binding | `koral-plan`, with definition ports in the relevant APIs | SQL binds; composition supplies implementations; runtime executes |
 | Native expressions and finite local queries | Expression/rowset binding and reconstruction ports in `koral-plan` | Expression features and `koral-local-query` |
-| Checkpoint coordinator and storage | Not yet defined; follow Flink when added | Added when a connector needs it |
+| Checkpoint coordinator and storage | `koral-runtime` (Flink's coordinator and file-system storage) | Runtime drives; the composition root supplies the job's task |
 | Application/CLI and engine | Public `koral` job/bootstrap API over shared contracts | Application supplies policy; composition selects components |
 
 Only composition imports selected concrete implementations. Runtime must not
