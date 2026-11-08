@@ -2,12 +2,13 @@
 //! It owns no SQL execution and no recovery protocol.
 
 use crate::engine::Engine;
+use crate::job_dir::JobDirectory;
 use crate::runner::{JobConfig, Outcome, StopHandle};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-const USAGE: &str = "usage: koral run --job-dir <dir> [--restore <checkpoint>] \
+const USAGE: &str = "usage: koral run --job-dir <dir> [--restore <checkpoint>|latest] \
 [--checkpoint-interval-ms <n>] <script.sql>";
 
 /// A parsed command line.
@@ -113,6 +114,23 @@ fn run_with_stop(
             return 2;
         }
     };
+    let mut command = command;
+    if command.config.restore_from.as_deref() == Some(std::path::Path::new("latest")) {
+        match JobDirectory::latest_checkpoint(&command.config.job_directory) {
+            Ok(Some(path)) => command.config.restore_from = Some(path),
+            Ok(None) => {
+                let _ = writeln!(
+                    err,
+                    "koral: the job directory holds no completed checkpoint"
+                );
+                return 1;
+            }
+            Err(error) => {
+                let _ = writeln!(err, "koral: cannot look for a checkpoint: {error}");
+                return 1;
+            }
+        }
+    }
     let script = match std::fs::read_to_string(&command.script) {
         Ok(script) => script,
         Err(error) => {
@@ -141,6 +159,10 @@ fn run_with_stop(
         }
         Err(error) => {
             let _ = writeln!(err, "koral: {error}");
+            // Whatever the failed run completed is the frontier a restart resumes from.
+            if let Ok(Some(path)) = JobDirectory::latest_checkpoint(&command.config.job_directory) {
+                let _ = writeln!(err, "koral: last completed checkpoint: {}", path.display());
+            }
             1
         }
     }

@@ -50,16 +50,20 @@ impl SinkStage {
         committer_operator: OperatorId,
         processing_time: Rc<dyn ProcessingTimeService>,
     ) -> Result<Self, RunError> {
-        let committer_state = context(restore, committer_operator)?;
-        let restored_checkpoint = committer_state
-            .restored_checkpoint_id()
-            .and_then(|checkpoint| u64::try_from(checkpoint).ok());
+        let restored_checkpoint =
+            restore.and_then(|restore| u64::try_from(restore.checkpoint_id()).ok());
         let committer = sink
             .create_committer(CommitterInit {
                 restored_checkpoint,
             })
             .map_err(|error| RunError::Sink(error.to_string()))?;
         let has_committer = committer.is_some();
+        // A sink without a committer has no committer operator state to restore or write.
+        let committer_state = if has_committer {
+            context(restore, committer_operator)?
+        } else {
+            context(None, committer_operator)?
+        };
         let committer = match committer {
             Some(committer) => Some(open_committer(committer, &committer_state)?),
             None => None,
@@ -135,7 +139,7 @@ impl SinkStage {
         &mut self,
         checkpoint_id: i64,
         factory: &dyn CheckpointStreamFactory,
-    ) -> Result<(OperatorSubtaskState, OperatorSubtaskState), RunError> {
+    ) -> Result<(OperatorSubtaskState, Option<OperatorSubtaskState>), RunError> {
         let checkpoint = u64::try_from(checkpoint_id)
             .map_err(|_| RunError::Internal("a negative checkpoint id"))?;
         let writer = self
@@ -172,12 +176,17 @@ impl SinkStage {
             .snapshot(factory)
             .map_err(write_error("writer state write"))?
             .ok_or(RunError::Internal("the writer produced no state"))?;
-        let committer_state = self
-            .committer_state
-            .operator_state_store()
-            .snapshot(factory)
-            .map_err(write_error("committer state write"))?
-            .ok_or(RunError::Internal("the committer produced no state"))?;
+        // Without a committer there is no committer state; with one, state is required.
+        let committer_state = match self.committer {
+            None => None,
+            Some(_) => Some(
+                self.committer_state
+                    .operator_state_store()
+                    .snapshot(factory)
+                    .map_err(write_error("committer state write"))?
+                    .ok_or(RunError::Internal("the committer produced no state"))?,
+            ),
+        };
         Ok((writer_state, committer_state))
     }
 

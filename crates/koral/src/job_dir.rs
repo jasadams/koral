@@ -30,6 +30,7 @@
 //! external effects belongs to each connector's own protocol.
 
 use crate::error::OwnershipError;
+use koral_runtime::coordination::JobId;
 use koral_runtime::jobgraph::AbstractId;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -97,6 +98,8 @@ impl JobDirectory {
     /// `plan`: a restore is refused rather than reinterpreted under a different plan.
     pub fn acquire(root: &Path, plan: u64, restore: Option<&Path>) -> Result<Self, OwnershipError> {
         fs::create_dir_all(root).map_err(io_error("create"))?;
+        // Every later path, and the checkpoint storage, needs an absolute directory.
+        let root = &root.canonicalize().map_err(io_error("resolve"))?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -128,7 +131,7 @@ impl JobDirectory {
             Err(error) => return Err(io_error("read identity")(error)),
         };
         if let Some(restore) = restore
-            && generation_plan(root, restore)? != plan
+            && generation_plan(root, restore, previous.map(|previous| previous.job_id))? != plan
         {
             return Err(OwnershipError::PlanChanged);
         }
@@ -195,8 +198,15 @@ impl JobDirectory {
 }
 
 /// The plan fingerprint recorded for the generation whose checkpoints contain `restore`.
-/// A checkpoint outside `<root>/checkpoints/gen-<n>/` has no recorded plan and is refused.
-fn generation_plan(root: &Path, restore: &Path) -> Result<u64, OwnershipError> {
+///
+/// `restore` must be (or contain) a published checkpoint at
+/// `<root>/checkpoints/gen-<n>/<job-id>/chk-<m>`, where `<job-id>` is this directory's job:
+/// a checkpoint of another job copied under it is refused.
+fn generation_plan(
+    root: &Path,
+    restore: &Path,
+    job_id: Option<u128>,
+) -> Result<u64, OwnershipError> {
     let foreign = || OwnershipError::ForeignCheckpoint(restore.to_owned());
     let text = restore.to_string_lossy();
     let path = PathBuf::from(text.strip_prefix("file:").unwrap_or(&text));
@@ -206,10 +216,68 @@ fn generation_plan(root: &Path, restore: &Path) -> Result<u64, OwnershipError> {
         .canonicalize()
         .map_err(|_| foreign())?;
     let relative = path.strip_prefix(&checkpoints).map_err(|_| foreign())?;
-    let generation = relative.components().next().ok_or_else(foreign)?;
+    let mut components = relative.components();
+    let generation = components.next().ok_or_else(foreign)?;
+    let job = components.next().ok_or_else(foreign)?;
+    let expected = job_id.map(|id| JobId::new(id).to_string());
+    if expected.as_deref() != job.as_os_str().to_str() {
+        return Err(foreign());
+    }
+    let published = path.join("_metadata").is_file()
+        || (path.file_name().is_some_and(|name| name == "_metadata") && path.is_file());
+    if !published {
+        return Err(OwnershipError::NoCheckpoint(restore.to_owned()));
+    }
     let record = checkpoints.join(generation).join("plan");
-    let text = fs::read_to_string(&record).map_err(|_| foreign())?;
-    u64::from_str_radix(text.trim(), 16).map_err(|_| OwnershipError::CorruptIdentity(record))
+    let text = fs::read_to_string(&record)
+        .map_err(|_| OwnershipError::MissingPlanRecord(record.clone()))?;
+    u64::from_str_radix(text.trim(), 16).map_err(|_| OwnershipError::MissingPlanRecord(record))
+}
+
+impl JobDirectory {
+    /// The newest published checkpoint under `root`: the highest checkpoint id of the highest
+    /// generation that has one. A checkpoint counts once its `_metadata` is published, so a
+    /// checkpoint a failed run left half-written is skipped. This is the frontier a restore
+    /// without an explicit path resumes from.
+    pub fn latest_checkpoint(root: &Path) -> io::Result<Option<PathBuf>> {
+        let mut best: Option<((u64, u64), PathBuf)> = None;
+        let checkpoints = root.join("checkpoints");
+        let generations = match fs::read_dir(&checkpoints) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        for generation in generations.flatten() {
+            let Some(number) = numbered(&generation.path(), "gen-") else {
+                continue;
+            };
+            for job in fs::read_dir(generation.path())?.flatten() {
+                if !job.path().is_dir() {
+                    continue;
+                }
+                for checkpoint in fs::read_dir(job.path())?.flatten() {
+                    let path = checkpoint.path();
+                    let Some(id) = numbered(&path, "chk-") else {
+                        continue;
+                    };
+                    if path.join("_metadata").is_file()
+                        && best.as_ref().is_none_or(|(key, _)| (number, id) > *key)
+                    {
+                        best = Some(((number, id), path));
+                    }
+                }
+            }
+        }
+        Ok(best.map(|(_, path)| path))
+    }
+}
+
+fn numbered(path: &Path, prefix: &str) -> Option<u64> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix(prefix)?
+        .parse()
+        .ok()
 }
 
 fn new_job_id() -> u128 {

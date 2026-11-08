@@ -87,22 +87,27 @@ fn a_crashed_writers_temporary_file_is_never_read_as_the_identity() {
     assert!(!dir.path().join("identity.tmp").exists());
 }
 
-/// A checkpoint of generation `generation` of the directory, as the runner would point at it.
-fn checkpoint_of(dir: &std::path::Path, generation: u64) -> std::path::PathBuf {
+/// A published checkpoint of generation `generation` of the job `job_id`, laid out as the
+/// checkpoint storage lays it out.
+fn checkpoint_of(dir: &std::path::Path, generation: u64, job_id: u128) -> std::path::PathBuf {
     let path = dir
         .join("checkpoints")
         .join(format!("gen-{generation}"))
-        .join("job")
+        .join(koral_runtime::coordination::JobId::new(job_id).to_string())
         .join("chk-1");
     fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("_metadata"), b"m").unwrap();
     path
 }
 
 #[test]
 fn a_restore_is_judged_against_the_plan_of_the_checkpoint_it_names() {
     let dir = tempfile::tempdir().unwrap();
-    drop(JobDirectory::acquire(dir.path(), 7, None).unwrap());
-    let old = checkpoint_of(dir.path(), 1);
+    let job = JobDirectory::acquire(dir.path(), 7, None)
+        .unwrap()
+        .identity()
+        .job_id;
+    let old = checkpoint_of(dir.path(), 1, job);
     // A later run under another plan does not make the older checkpoint restorable by it.
     drop(JobDirectory::acquire(dir.path(), 8, None).unwrap());
 
@@ -123,11 +128,18 @@ fn a_restore_is_judged_against_the_plan_of_the_checkpoint_it_names() {
 fn a_checkpoint_outside_the_job_directory_cannot_be_judged_and_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    drop(JobDirectory::acquire(dir.path(), 7, None).unwrap());
+    let job = JobDirectory::acquire(dir.path(), 7, None)
+        .unwrap()
+        .identity()
+        .job_id;
+    // A checkpoint of another job, copied under this job's generation, is refused too.
+    let other = checkpoint_of(dir.path(), 1, job ^ 1);
 
     for path in [
         elsewhere.path().to_owned(),
         dir.path().join("checkpoints").join("missing"),
+        dir.path().join("checkpoints").join("gen-1"),
+        other,
     ] {
         let refused = JobDirectory::acquire(dir.path(), 7, Some(&path)).unwrap_err();
         assert!(
@@ -176,4 +188,100 @@ fn each_generation_has_its_own_checkpoint_directory() {
         .checkpoint_directory();
     assert_ne!(first, second);
     assert!(first.starts_with(dir.path()) && second.starts_with(dir.path()));
+}
+
+#[test]
+fn a_checkpoint_without_published_metadata_or_a_plan_record_is_told_apart_from_a_foreign_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = JobDirectory::acquire(dir.path(), 7, None)
+        .unwrap()
+        .identity()
+        .job_id;
+
+    let unpublished = checkpoint_of(dir.path(), 1, job);
+    fs::remove_file(unpublished.join("_metadata")).unwrap();
+    let refused = JobDirectory::acquire(dir.path(), 7, Some(&unpublished)).unwrap_err();
+    assert!(
+        matches!(refused, OwnershipError::NoCheckpoint(_)),
+        "{refused}"
+    );
+
+    let published = checkpoint_of(dir.path(), 1, job);
+    fs::remove_file(dir.path().join("checkpoints").join("gen-1").join("plan")).unwrap();
+    let refused = JobDirectory::acquire(dir.path(), 7, Some(&published)).unwrap_err();
+    assert!(
+        matches!(refused, OwnershipError::MissingPlanRecord(_)),
+        "{refused}"
+    );
+}
+
+#[test]
+fn the_latest_checkpoint_is_the_highest_published_id_of_the_highest_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(JobDirectory::latest_checkpoint(dir.path()).unwrap(), None);
+    let make = |generation: u64, id: u64, published: bool| {
+        let path = dir
+            .path()
+            .join("checkpoints")
+            .join(format!("gen-{generation}"))
+            .join("job")
+            .join(format!("chk-{id}"));
+        fs::create_dir_all(&path).unwrap();
+        if published {
+            fs::write(path.join("_metadata"), b"m").unwrap();
+        }
+        path
+    };
+    make(1, 9, true);
+    let expected = make(2, 3, true);
+    make(2, 4, false);
+    assert_eq!(
+        JobDirectory::latest_checkpoint(dir.path()).unwrap(),
+        Some(expected)
+    );
+}
+
+const LOCK_CHILD: &str = "KORAL_LOCK_CHILD_DIR";
+
+/// Holds the directory in a separate process until its stdin closes.
+#[test]
+fn child_holds_the_directory() {
+    use std::io::{Read, Write};
+    let Some(dir) = std::env::var_os(LOCK_CHILD) else {
+        return;
+    };
+    let _owner = JobDirectory::acquire(std::path::Path::new(&dir), 7, None).unwrap();
+    let mut out = std::io::stdout();
+    writeln!(out, "owned").unwrap();
+    out.flush().unwrap();
+    let mut sink = Vec::new();
+    std::io::stdin().read_to_end(&mut sink).unwrap();
+}
+
+#[test]
+fn another_process_cannot_take_a_directory_while_a_process_owns_it() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_holds_the_directory",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(LOCK_CHILD, dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while !lines.next().unwrap().unwrap().ends_with("owned") {}
+
+    let refused = JobDirectory::acquire(dir.path(), 7, None).unwrap_err();
+    assert!(matches!(refused, OwnershipError::Owned(_)), "{refused}");
+
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert!(JobDirectory::acquire(dir.path(), 7, None).is_ok());
 }

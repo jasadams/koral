@@ -8,7 +8,7 @@
 //! coordinator's completion notification commits the checkpoint's committables.
 
 use crate::adapt::EdgeAdapter;
-use crate::engine::Engine;
+use crate::engine::{Engine, RunnerScanContext};
 use crate::error::RunError;
 use crate::job_dir::{JobDirectory, JobIdentity};
 use crate::sink_stage::SinkStage;
@@ -111,21 +111,30 @@ pub struct JobReport {
     pub outcome: Outcome,
     /// The checkpoint this run restored, if any.
     pub restored_checkpoint: Option<i64>,
-    /// Checkpoints that completed and were committed, in order.
+    /// The most recent completed and committed checkpoints (at most 1024), in order.
     pub checkpoints: Vec<i64>,
+    /// How many checkpoints completed and were committed in this run.
+    pub checkpoint_count: u64,
     /// Batches the source emitted in this run.
     pub batches: u64,
     /// The pointer of the last completed checkpoint, to pass as `restore_from`.
     pub last_checkpoint: Option<PathBuf>,
 }
 
-struct RunnerSinkContext;
+/// What the sink factory is told about the job: whether its source is bounded.
+struct RunnerSinkContext {
+    bounded: bool,
+}
 impl DynamicTableSinkContext for RunnerSinkContext {
     fn is_bounded(&self) -> bool {
-        false
+        self.bounded
     }
 }
 
+/// How many checkpoint ids a report keeps.
+const REPORTED_CHECKPOINTS: usize = 1024;
+/// Raise when the operators, their ids or the layout of their state change.
+const STATE_LAYOUT_VERSION: u32 = 1;
 /// The shortest checkpoint interval the checkpoint coordinator accepts.
 pub const MINIMUM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(10);
 /// A checkpoint step is synchronous on this thread, so a coordinator future that has not
@@ -143,6 +152,12 @@ pub fn run(
     config: &JobConfig,
     stop: &StopHandle,
 ) -> Result<JobReport, RunError> {
+    if config.job_directory.as_os_str().is_empty() {
+        return Err(RunError::Config("the job directory is empty"));
+    }
+    if config.retained_checkpoints == 0 {
+        return Err(RunError::Config("retained_checkpoints is zero"));
+    }
     if config.checkpoint_interval < MINIMUM_CHECKPOINT_INTERVAL {
         return Err(RunError::Config("the checkpoint interval is below 10 ms"));
     }
@@ -185,6 +200,11 @@ fn fingerprint(plan: &LinearPlan) -> u64 {
         feed(&identity.configuration.0.to_be_bytes());
         feed(&identity.schema.0.to_be_bytes());
     }
+    // The engine's own state layout: the operator chain a checkpoint was written for.
+    feed(&STATE_LAYOUT_VERSION.to_be_bytes());
+    for operator in [SOURCE_OPERATOR, WRITER_OPERATOR, COMMITTER_OPERATOR] {
+        feed(&operator.value().to_be_bytes());
+    }
     for index in plan.projection().indices() {
         feed(&(*index as u64).to_be_bytes());
     }
@@ -206,7 +226,8 @@ struct Run {
     sink: SinkStage,
     adapter: EdgeAdapter,
     restored_checkpoint: Option<i64>,
-    checkpoints: Vec<i64>,
+    checkpoints: std::collections::VecDeque<i64>,
+    checkpoint_count: u64,
     last_pointer: Option<PathBuf>,
     batches: u64,
     closed: bool,
@@ -253,10 +274,15 @@ impl Run {
             },
         )?;
         let sink_identifier = plan.sink().binding().component.clone();
+        let bounded = plan
+            .source()
+            .source()
+            .as_scan_table_source()
+            .is_some_and(|scan| scan.scan_runtime_provider(&RunnerScanContext).is_bounded());
         let sink: Arc<dyn Sink> = plan
             .sink()
             .sink()
-            .sink_runtime_provider(&RunnerSinkContext)
+            .sink_runtime_provider(&RunnerSinkContext { bounded })
             .as_sink_v2_provider()
             .map(|provider| provider.create_sink())
             .ok_or(RunError::Binding {
@@ -313,11 +339,20 @@ impl Run {
                     Some(RecoveryClaimMode::NoClaim),
                 );
                 // The restore resets the source coordinator, which must happen on its thread.
-                let restored = coordinator_executor
-                    .run_inline(|| {
+                // The runtime panics (as Flink throws) on operator state that does not map to
+                // the chain or on a parallelism mismatch; a checkpoint is input, so that is a
+                // failed restore, not a crashed process.
+                let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    coordinator_executor.run_inline(|| {
                         checkpoint_coordinator.restore_savepoint(&settings, &[task.vertex()])
                     })
-                    .map_err(|error| RunError::Restore(error.to_string()))?;
+                }))
+                .map_err(|_| {
+                    RunError::Restore(
+                        "the checkpoint does not match this engine's operators".into(),
+                    )
+                })?
+                .map_err(|error| RunError::Restore(error.to_string()))?;
                 if !restored {
                     return Err(RunError::Restore("the checkpoint holds no state".into()));
                 }
@@ -366,7 +401,8 @@ impl Run {
             sink,
             adapter: EdgeAdapter::new(plan),
             restored_checkpoint,
-            checkpoints: Vec::new(),
+            checkpoints: std::collections::VecDeque::new(),
+            checkpoint_count: 0,
             last_pointer: None,
             batches: 0,
             closed: false,
@@ -439,6 +475,9 @@ impl Run {
     /// Takes one checkpoint through the checkpoint coordinator and commits it once the
     /// coordinator reports it complete. Returns its id.
     fn checkpoint(&mut self) -> Result<i64, RunError> {
+        // Events the reader sent during its last poll belong to this cut: deliver them to the
+        // source coordinator before it snapshots its state.
+        self.source.drain_events()?;
         let future = self.checkpoint_coordinator.trigger_checkpoint(false);
         self.checkpoint_executor.run_all();
         self.coordinator_executor.run_all();
@@ -455,7 +494,7 @@ impl Run {
                 },
                 Ok(_) => RunError::Internal("a checkpoint completed before its barrier"),
             })?;
-        if self.events.lock().expect("task events").triggered.last() != Some(&id) {
+        if self.events.lock().expect("task events").last_triggered != Some(id) {
             return Err(RunError::Internal("the barrier did not reach the task"));
         }
 
@@ -469,30 +508,45 @@ impl Run {
         let location = access
             .initialize_location_for_checkpoint(id)
             .map_err(checkpoint_error("location"))?;
-        let factory: &dyn CheckpointStreamFactory = &*location;
-        let source_state = self.source.snapshot(id, factory)?;
-        let (writer_state, committer_state) = self.sink.snapshot(id, factory)?;
-        self.checkpoint_coordinator
-            .receive_acknowledge_message(AcknowledgeCheckpoint::new_with_subtask_state(
-                self.job,
-                id,
-                koral_runtime::coordination::ExecutionAttemptId::new(0, 0),
-                TaskStateSnapshot::new()
-                    .with_state(SOURCE_OPERATOR, source_state)
-                    .with_state(WRITER_OPERATOR, writer_state)
-                    .with_state(COMMITTER_OPERATOR, committer_state),
-            ))
-            .map_err(|error| RunError::Checkpoint {
-                operation: "complete",
-                cause: error.to_string(),
-            })?;
-        let completed =
+        // Until the coordinator completes it, the checkpoint's files are not a checkpoint: a
+        // failure takes them away instead of leaving a half-written directory.
+        let written = (|| {
+            let factory: &dyn CheckpointStreamFactory = &*location;
+            let source_state = self.source.snapshot(id, factory)?;
+            let (writer_state, committer_state) = self.sink.snapshot(id, factory)?;
+            self.checkpoint_coordinator
+                .receive_acknowledge_message(AcknowledgeCheckpoint::new_with_subtask_state(
+                    self.job,
+                    id,
+                    koral_runtime::coordination::ExecutionAttemptId::new(0, 0),
+                    {
+                        let snapshot = TaskStateSnapshot::new()
+                            .with_state(SOURCE_OPERATOR, source_state)
+                            .with_state(WRITER_OPERATOR, writer_state);
+                        match committer_state {
+                            Some(state) => snapshot.with_state(COMMITTER_OPERATOR, state),
+                            None => snapshot,
+                        }
+                    },
+                ))
+                .map_err(|error| RunError::Checkpoint {
+                    operation: "complete",
+                    cause: error.to_string(),
+                })?;
             future
                 .get_timeout(WAIT_FOR_COMPLETION)
                 .map_err(|error| RunError::Checkpoint {
                     operation: "complete",
                     cause: error.to_string(),
-                })?;
+                })
+        })();
+        let completed = match written {
+            Ok(completed) => completed,
+            Err(error) => {
+                let _ = location.dispose_on_failure();
+                return Err(error);
+            }
+        };
         if let Some(cause) = self.failures.0.lock().expect("failures").first() {
             return Err(RunError::Checkpoint {
                 operation: "failure",
@@ -501,7 +555,11 @@ impl Run {
         }
         self.last_pointer = Some(PathBuf::from(completed.external_pointer()));
         self.notify_completed(id)?;
-        self.checkpoints.push(id);
+        self.checkpoint_count += 1;
+        if self.checkpoints.len() == REPORTED_CHECKPOINTS {
+            self.checkpoints.pop_front();
+        }
+        self.checkpoints.push_back(id);
         Ok(id)
     }
 
@@ -526,6 +584,8 @@ impl Run {
             return Ok(());
         }
         self.closed = true;
+        // Pending checkpoints are aborted and their partial files disposed.
+        self.checkpoint_coordinator.shutdown();
         self.source.close();
         self.sink.close()
     }
@@ -535,7 +595,8 @@ impl Run {
             identity,
             outcome,
             restored_checkpoint: self.restored_checkpoint,
-            checkpoints: self.checkpoints.clone(),
+            checkpoints: self.checkpoints.iter().copied().collect(),
+            checkpoint_count: self.checkpoint_count,
             batches: self.batches,
             last_checkpoint: self.last_pointer.clone(),
         }

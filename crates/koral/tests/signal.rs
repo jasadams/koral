@@ -56,8 +56,10 @@ fn child_signalled_job() {
         "run",
         "--job-dir",
         dir.join("job").to_str().unwrap(),
+        // Periodic checkpointing never fires within the test: the stop's checkpoint is the
+        // only one that can commit anything.
         "--checkpoint-interval-ms",
-        "50",
+        "3600000",
         dir.join("job.sql").to_str().unwrap(),
     ]
     .iter()
@@ -78,9 +80,23 @@ fn child_signalled_job() {
     std::process::exit(code);
 }
 
-fn wait_for(path: &Path) {
+/// Kills the child on drop, so a failing test never leaves a process behind.
+struct Guard(std::process::Child);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for(path: &Path, child: &mut Guard) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !path.exists() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "the child exited before it was ready"
+        );
         assert!(Instant::now() < deadline, "the child never became ready");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -96,33 +112,54 @@ fn signal(pid: u32, name: &str) {
 
 fn run_child_and_signal(signals: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "child_signalled_job",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_ENV, dir.path())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    wait_for(&dir.path().join("ready"));
+    let mut child = Guard(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "child_signalled_job",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    wait_for(&dir.path().join("ready"), &mut child);
     for name in signals {
         signal(pid, name);
     }
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The job must stop by itself, within a bound.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child did not stop after the signal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let read = |pipe: Option<&mut dyn std::io::Read>| {
+        let mut text = String::new();
+        if let Some(pipe) = pipe {
+            let _ = pipe.read_to_string(&mut text);
+        }
+        text
+    };
+    let stdout = read(child.0.stdout.as_mut().map(|p| p as &mut dyn std::io::Read));
+    let stderr = read(child.0.stderr.as_mut().map(|p| p as &mut dyn std::io::Read));
 
     // Exited by itself with the success status, not killed by the signal.
-    assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert_eq!(status.code(), Some(0), "{stdout}\n{stderr}");
     assert!(stdout.contains("stopped: job "), "{stdout}");
+    // One checkpoint completed in the run: the final one.
+    assert!(stdout.contains(", 1 checkpoints, last "), "{stdout}");
 
-    // Everything committed is a gapless prefix of the input, each value once, and the
-    // final checkpoint is durable.
+    // Everything committed is a gapless prefix of the input, each value once.
     let published: Vec<i64> = std::fs::read_to_string(dir.path().join("published"))
         .unwrap_or_default()
         .lines()
@@ -137,21 +174,31 @@ fn run_child_and_signal(signals: &[&str]) {
         (1..=published.len() as i64).collect::<Vec<i64>>()
     );
     // The final checkpoint covered every row read before the stop was observed: the stop did
-    // not leave a tail uncommitted.
+    // not leave a tail uncommitted. With no periodic checkpoint, only it can have committed.
     let reads: usize = std::fs::read_to_string(dir.path().join("reads"))
         .unwrap()
         .parse()
         .unwrap();
     assert_eq!(published.len(), reads);
+
+    // Exactly one checkpoint exists, it is the final one (chk-1), and it is published.
     let job = dir.path().join("job");
-    let metadata = std::fs::read_dir(job.join("checkpoints").join("gen-1"))
+    let checkpoints: Vec<PathBuf> = std::fs::read_dir(job.join("checkpoints").join("gen-1"))
         .unwrap()
         .flatten()
         .filter(|entry| entry.path().is_dir())
         .flat_map(|job_id| std::fs::read_dir(job_id.path()).unwrap().flatten())
-        .filter(|chk| chk.path().join("_metadata").exists())
-        .count();
-    assert!(metadata >= 1);
+        .map(|chk| chk.path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("chk-")
+        })
+        .collect();
+    assert_eq!(checkpoints.len(), 1, "{checkpoints:?}");
+    assert_eq!(checkpoints[0].file_name().unwrap(), "chk-1");
+    assert!(checkpoints[0].join("_metadata").exists());
 
     // The lock is released: another owner takes the directory.
     assert!(JobDirectory::acquire(&job, 0, None).is_ok());

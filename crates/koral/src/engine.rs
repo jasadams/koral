@@ -26,7 +26,7 @@ use std::sync::Arc;
 pub type SourceBuilder =
     Box<dyn Fn(&SourceNode, &StageContext) -> Result<Box<dyn SourceStage>, RunError> + Send + Sync>;
 
-struct RunnerScanContext;
+pub(crate) struct RunnerScanContext;
 impl DynamicTableSourceContext for RunnerScanContext {}
 impl ScanContext for RunnerScanContext {}
 

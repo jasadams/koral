@@ -3,7 +3,7 @@
 
 mod support;
 
-use koral::{JobConfig, Outcome, RunError, StopHandle};
+use koral::{JobConfig, JobDirectory, Outcome, RunError, StopHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use support::{Event, Fault, World, engine, model, script};
@@ -431,6 +431,14 @@ fn a_checkpoint_storage_that_cannot_be_written_fails_the_job() {
 #[test]
 fn a_checkpoint_write_that_fails_mid_run_fails_the_job_and_commits_nothing_of_it() {
     use std::os::unix::fs::PermissionsExt;
+    // A read-only directory stops nobody who may bypass permissions.
+    let probe = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let bypassed = std::fs::write(probe.path().join("f"), b"x").is_ok();
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if bypassed {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let world = World::new((1..=6).collect(), true);
     let mut connector = model("m", &world);
@@ -506,19 +514,23 @@ fn two_jobs_in_one_directory_cannot_run_at_once() {
     let engine = std::sync::Arc::new(engine(model("m", &world), true));
     let cfg = config(dir.path());
     let stop = StopHandle::new();
+    watchdog(&stop, 30);
     let (started, running) = std::sync::mpsc::channel();
-    let hook_started = std::sync::Mutex::new(Some(started));
-    let wait_stop = stop.clone();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hook = std::sync::Mutex::new((Some(started), Some(released)));
+    let hook_stop = stop.clone();
     world.set_on_read(move |reads| {
-        if reads == 1
-            && let Some(started) = hook_started.lock().unwrap().take()
-        {
-            started.send(()).unwrap();
-        }
         if reads == 3 {
-            // Stay alive until the test has tried to take the directory.
-            std::thread::sleep(Duration::from_millis(300));
-            wait_stop.request_stop();
+            let (started, released) = {
+                let mut hook = hook.lock().unwrap();
+                (hook.0.take(), hook.1.take())
+            };
+            if let (Some(started), Some(released)) = (started, released) {
+                // Hold the directory until the test has tried to take it.
+                started.send(()).unwrap();
+                released.recv().unwrap();
+                hook_stop.request_stop();
+            }
         }
     });
     let runner = {
@@ -536,10 +548,306 @@ fn two_jobs_in_one_directory_cannot_run_at_once() {
     let error = engine
         .run_script(&script("m"), &cfg, &second_stop)
         .unwrap_err();
+    release.send(()).unwrap();
 
     assert!(
         matches!(error, RunError::Ownership(koral::OwnershipError::Owned(_))),
         "{error}"
     );
     runner.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_relative_job_directory_is_resolved_instead_of_panicking() {
+    let world = World::new(vec![1, 2], true);
+    let engine = engine(model("m", &world), true);
+    let relative = PathBuf::from(format!("koral-relative-job-{}", std::process::id()));
+    let mut cfg = JobConfig::new(&relative);
+    cfg.checkpoint_interval = Duration::from_secs(3600);
+
+    let result = engine.run_script(&script("m"), &cfg, &StopHandle::new());
+    let _ = std::fs::remove_dir_all(&relative);
+
+    assert_eq!(result.unwrap().outcome, Outcome::Finished);
+    assert_eq!(world.published(), [1, 2]);
+}
+
+#[test]
+fn an_empty_job_directory_or_zero_retention_is_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1], true);
+    let engine = engine(model("m", &world), true);
+    let mut empty = config(dir.path());
+    empty.job_directory = PathBuf::new();
+    let mut none = config(dir.path());
+    none.retained_checkpoints = 0;
+
+    for cfg in [empty, none] {
+        let error = engine
+            .run_script(&script("m"), &cfg, &StopHandle::new())
+            .unwrap_err();
+        assert!(matches!(error, RunError::Config(_)), "{error}");
+    }
+}
+
+#[test]
+fn the_sink_is_told_whether_its_source_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let bounded = World::new(vec![1], true);
+    engine(model("m", &bounded), true)
+        .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
+        .unwrap();
+    assert_eq!(bounded.sink_bounded(), [true]);
+
+    let unbounded = World::new(vec![1], false);
+    let stop = StopHandle::new();
+    stop.request_stop();
+    engine(model("m", &unbounded), true)
+        .run_script(&script("m"), &config(&dir.path().join("other")), &stop)
+        .unwrap();
+    assert_eq!(unbounded.sink_bounded(), [false]);
+}
+
+#[test]
+fn a_checkpoint_is_committed_before_the_source_is_told_it_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 2, 3], true);
+    engine(model("m", &world), true)
+        .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
+        .unwrap();
+
+    let events = world.events();
+    let commit = position(&events, |e| matches!(e, Event::Commit(_))).expect("a commit");
+    let notified = position(&events, |e| matches!(e, Event::SourceNotified(_)))
+        .expect("the source was notified");
+    assert!(commit < notified, "{events:?}");
+}
+
+#[test]
+fn watermarks_and_record_timestamps_do_not_cross_the_seam_to_the_sink() {
+    // A linear job has no event-time operator. The source's timestamps and watermarks are
+    // dropped at the source output and the sink writer sees none; this records that.
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 2], true);
+    world.set_event_time(true);
+    engine(model("m", &world), true)
+        .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
+        .unwrap();
+
+    assert_eq!(world.published(), [1, 2]);
+    assert_eq!(world.sink_contexts(), [(None, i64::MIN), (None, i64::MIN)]);
+}
+
+#[test]
+fn a_corrupt_checkpoint_fails_the_restore_instead_of_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 2, 3], true);
+    let engine = engine(model("m", &world), true);
+    let first = engine
+        .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
+        .unwrap();
+    let pointer = first.last_checkpoint.unwrap();
+    let text = pointer.to_string_lossy().into_owned();
+    let checkpoint = PathBuf::from(text.strip_prefix("file:").unwrap_or(&text));
+    std::fs::write(checkpoint.join("_metadata"), b"not a checkpoint").unwrap();
+    let mut cfg = config(dir.path());
+    cfg.restore_from = Some(checkpoint);
+
+    let error = engine
+        .run_script(&script("m"), &cfg, &StopHandle::new())
+        .unwrap_err();
+
+    assert!(matches!(error, RunError::Restore(_)), "{error}");
+}
+
+#[test]
+fn the_frontier_of_a_failed_run_is_its_last_published_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new((1..=10).collect(), true);
+    let mut connector = model("m", &world);
+    connector.pace = Duration::from_millis(5);
+    let engine = engine(connector, true);
+    let mut cfg = config(dir.path());
+    cfg.checkpoint_interval = Duration::from_millis(10);
+    world.set_fail_commit(true);
+
+    let error = engine
+        .run_script(&script("m"), &cfg, &StopHandle::new())
+        .unwrap_err();
+    assert!(matches!(error, RunError::Commit(_)), "{error}");
+
+    let latest = JobDirectory::latest_checkpoint(&cfg.job_directory)
+        .unwrap()
+        .expect("the failed run published a checkpoint");
+    assert_eq!(latest, latest_checkpoint(&cfg.job_directory).unwrap());
+    // And it is a usable restore point.
+    world.set_fail_commit(false);
+    let mut next = config(dir.path());
+    next.restore_from = Some(latest);
+    engine
+        .run_script(&script("m"), &next, &StopHandle::new())
+        .unwrap();
+    assert_eq!(world.published(), (1..=10).collect::<Vec<i64>>());
+}
+
+#[test]
+fn a_report_keeps_a_count_of_every_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 2, 3], true);
+    let report = engine(model("m", &world), true)
+        .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
+        .unwrap();
+    assert_eq!(report.checkpoint_count, report.checkpoints.len() as u64);
+    assert_eq!(report.checkpoint_count, 1);
+}
+
+#[test]
+fn a_sink_without_a_committer_checkpoints_and_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 2, 3], true);
+    let mut connector = model("m", &world);
+    connector.fault = Fault::NoCommitter;
+    let engine = engine(connector, true);
+
+    let report = engine
+        .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
+        .unwrap();
+
+    assert_eq!(report.outcome, Outcome::Finished);
+    assert_eq!(report.checkpoint_count, 1);
+    assert_eq!(world.published(), [1, 2, 3]);
+    // The checkpoint is restorable: there is simply no committer state in it.
+    let mut next = config(dir.path());
+    next.restore_from = report.last_checkpoint.clone();
+    engine
+        .run_script(&script("m"), &next, &StopHandle::new())
+        .unwrap();
+}
+
+#[test]
+fn the_events_a_reader_sent_in_its_last_poll_are_in_the_checkpoint_it_is_cut_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new((1..=10).collect(), false);
+    world.set_send_events(true);
+    let stop = StopHandle::new();
+    watchdog(&stop, 20);
+    let hook_stop = stop.clone();
+    world.set_on_read(move |reads| {
+        if reads == 6 {
+            hook_stop.request_stop();
+        }
+    });
+    let engine = engine(model("m", &world), true);
+
+    // One checkpoint, the stop's, taken right after the sixth row and its event.
+    let first = engine
+        .run_script(&script("m"), &config(dir.path()), &stop)
+        .unwrap();
+    assert_eq!(first.checkpoint_count, 1);
+    assert_eq!(
+        world.enum_snapshots().last(),
+        Some(&6),
+        "{:?}",
+        world.enum_snapshots()
+    );
+
+    // The restored enumerator is handed that count: the event is not lost or replayed.
+    let stop = StopHandle::new();
+    watchdog(&stop, 20);
+    let hook_stop = stop.clone();
+    world.set_on_read(move |reads| {
+        if reads == 10 {
+            hook_stop.request_stop();
+        }
+    });
+    let mut second = config(dir.path());
+    second.restore_from = first.last_checkpoint.clone();
+    engine.run_script(&script("m"), &second, &stop).unwrap();
+    assert_eq!(world.enum_restored(), [6]);
+    assert_eq!(world.enum_snapshots().last(), Some(&10));
+}
+
+#[test]
+fn a_stop_alone_takes_the_final_checkpoint_that_commits_the_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new((1..=10).collect(), false);
+    let stop = StopHandle::new();
+    watchdog(&stop, 20);
+    let hook_stop = stop.clone();
+    world.set_on_read(move |reads| {
+        if reads == 5 {
+            hook_stop.request_stop();
+        }
+    });
+    let engine = engine(model("m", &world), true);
+
+    // The interval is an hour: the only checkpoint is the stop's.
+    let report = engine
+        .run_script(&script("m"), &config(dir.path()), &stop)
+        .unwrap();
+
+    assert_eq!(report.outcome, Outcome::Stopped);
+    assert_eq!(report.checkpoints, [1]);
+    assert_eq!(world.published(), [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn no_flipped_byte_of_a_checkpoints_metadata_panics_the_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 2, 3], true);
+    let engine = engine(model("m", &world), true);
+    let first = engine
+        .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
+        .unwrap();
+    let pointer = first.last_checkpoint.unwrap();
+    let text = pointer.to_string_lossy().into_owned();
+    let checkpoint = PathBuf::from(text.strip_prefix("file:").unwrap_or(&text));
+    let metadata = checkpoint.join("_metadata");
+    let original = std::fs::read(&metadata).unwrap();
+
+    for offset in 0..original.len() {
+        let mut flipped = original.clone();
+        flipped[offset] ^= 0xff;
+        std::fs::write(&metadata, &flipped).unwrap();
+        let mut cfg = config(dir.path());
+        cfg.restore_from = Some(checkpoint.clone());
+        // Whatever the result, it is a result: a panic fails this test.
+        let _ = engine.run_script(&script("m"), &cfg, &StopHandle::new());
+    }
+    std::fs::write(&metadata, &original).unwrap();
+}
+
+#[test]
+fn a_checkpoint_that_fails_midway_leaves_no_partial_checkpoint_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 2, 3], true);
+    world.set_fail_snapshot(true);
+    let engine = engine(model("m", &world), true);
+    let cfg = config(dir.path());
+
+    let error = engine
+        .run_script(&script("m"), &cfg, &StopHandle::new())
+        .unwrap_err();
+
+    assert!(matches!(error, RunError::Sink(_)), "{error}");
+    // The checkpoint's directory was created before the failure; closing the job aborts the
+    // pending checkpoint and disposes it.
+    fn chk_dirs(path: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("chk-"))
+                {
+                    found.push(path.clone());
+                }
+                chk_dirs(&path, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    chk_dirs(&cfg.job_directory, &mut found);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(world.published(), Vec::<i64>::new());
 }

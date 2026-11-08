@@ -20,8 +20,8 @@ pub const COMMITTER_OPERATOR: OperatorId = OperatorId::new(3);
 /// What the checkpoint coordinator told the task.
 #[derive(Default)]
 pub struct TaskEvents {
-    /// Barriers the coordinator triggered.
-    pub triggered: Vec<i64>,
+    /// The last barrier the coordinator triggered.
+    pub last_triggered: Option<i64>,
     /// Checkpoints the coordinator reported complete (durably stored), in order.
     pub completed: Vec<i64>,
     /// The state to restore, if the coordinator restored one.
@@ -112,11 +112,7 @@ impl CheckpointTask for ChainTask {
     }
 
     fn trigger_checkpoint(&self, checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
-        self.events
-            .lock()
-            .expect("task events")
-            .triggered
-            .push(checkpoint_id);
+        self.events.lock().expect("task events").last_triggered = Some(checkpoint_id);
         CompletableFuture::completed(())
     }
 

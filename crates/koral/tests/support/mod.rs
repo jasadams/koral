@@ -7,6 +7,7 @@ use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use koral::{Engine, EngineBuilder};
 use koral_connector_api::config::{ConfigOption, ConfigOptions};
+use koral_connector_api::eventtime::Watermark;
 use koral_connector_api::io::InputStatus;
 use koral_connector_api::sink::{
     CommitRequest, Committer, CommitterInit, Sink, SinkWriter, SinkWriterContext, WriterInit,
@@ -54,6 +55,8 @@ static PATH: LazyLock<ConfigOption<String>> =
 pub enum Event {
     /// A source reader produced this row's id.
     Read(i64),
+    /// The source reader was told this checkpoint is complete.
+    SourceNotified(u64),
     /// The sink writer was created.
     WriterCreated,
     /// The writer received this value.
@@ -90,6 +93,16 @@ struct WorldState {
     sink_columns: Vec<Vec<String>>,
     /// Every committed value is also appended here, so another process can observe it.
     publish_file: Option<std::path::PathBuf>,
+    /// What each sink factory call was told about boundedness.
+    sink_bounded: Vec<bool>,
+    /// The source emits a timestamp and a watermark with its records.
+    event_time: bool,
+    send_events: bool,
+    fail_snapshot: bool,
+    enum_snapshots: Vec<u32>,
+    enum_restored: Vec<u32>,
+    /// (timestamp, current watermark) the writer saw with each batch.
+    sink_contexts: Vec<(Option<i64>, i64)>,
 }
 
 impl World {
@@ -132,6 +145,38 @@ impl World {
 
     pub fn set_on_read(&self, hook: impl Fn(usize) + Send + Sync + 'static) {
         self.state.lock().unwrap().on_read = Some(Arc::new(hook));
+    }
+
+    pub fn sink_bounded(&self) -> Vec<bool> {
+        self.state.lock().unwrap().sink_bounded.clone()
+    }
+
+    /// The reader sends a source event to its enumerator after every row.
+    /// The writer fails when its state is snapshotted, after the checkpoint's directory exists.
+    pub fn set_fail_snapshot(&self, fail: bool) {
+        self.state.lock().unwrap().fail_snapshot = fail;
+    }
+
+    pub fn set_send_events(&self, on: bool) {
+        self.state.lock().unwrap().send_events = on;
+    }
+
+    /// The events handled, as each enumerator snapshot recorded them.
+    pub fn enum_snapshots(&self) -> Vec<u32> {
+        self.state.lock().unwrap().enum_snapshots.clone()
+    }
+
+    /// The events handled, as each restored enumerator was handed them.
+    pub fn enum_restored(&self) -> Vec<u32> {
+        self.state.lock().unwrap().enum_restored.clone()
+    }
+
+    pub fn set_event_time(&self, on: bool) {
+        self.state.lock().unwrap().event_time = on;
+    }
+
+    pub fn sink_contexts(&self) -> Vec<(Option<i64>, i64)> {
+        self.state.lock().unwrap().sink_contexts.clone()
     }
 
     pub fn set_publish_file(&self, path: &std::path::Path) {
@@ -208,26 +253,58 @@ impl SimpleVersionedSerializer<ListSplit> for SplitSerializer {
     }
 }
 
+/// The enumerator's checkpoint: whether the split was assigned, and how many reader events
+/// it has handled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnumState {
+    assigned: bool,
+    events: u32,
+}
+
 struct AssignedSerializer;
-impl SimpleVersionedSerializer<bool> for AssignedSerializer {
+impl SimpleVersionedSerializer<EnumState> for AssignedSerializer {
     fn version(&self) -> i32 {
         1
     }
-    fn serialize(&self, value: &bool) -> io::Result<Vec<u8>> {
-        Ok(vec![u8::from(*value)])
+    fn serialize(&self, value: &EnumState) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![u8::from(value.assigned)];
+        bytes.extend(value.events.to_be_bytes());
+        Ok(bytes)
     }
-    fn deserialize(&self, _version: i32, bytes: &[u8]) -> io::Result<bool> {
-        Ok(bytes.first() == Some(&1))
+    fn deserialize(&self, _version: i32, bytes: &[u8]) -> io::Result<EnumState> {
+        let events: [u8; 4] = bytes
+            .get(1..5)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "enumerator state"))?;
+        Ok(EnumState {
+            assigned: bytes[0] == 1,
+            events: u32::from_be_bytes(events),
+        })
     }
 }
+
+/// A source event the reader sends to its enumerator.
+struct Ping;
 
 struct ListEnumerator {
     context: Arc<dyn SplitEnumeratorContext<ListSplit>>,
     assigned: bool,
+    events: u32,
     bounded: bool,
+    world: Arc<World>,
 }
 
-impl SplitEnumerator<ListSplit, bool> for ListEnumerator {
+impl SplitEnumerator<ListSplit, EnumState> for ListEnumerator {
+    fn handle_source_event(
+        &mut self,
+        _subtask_id: usize,
+        event: Box<dyn koral_connector_api::SourceEvent>,
+    ) {
+        if event.as_ref().as_any().is::<Ping>() {
+            self.events += 1;
+        }
+    }
+
     fn handle_split_request(&mut self, _subtask_id: usize, _hostname: Option<&str>) {}
 
     fn add_splits_back(&mut self, _splits: Vec<ListSplit>, _subtask_id: usize) {
@@ -244,8 +321,17 @@ impl SplitEnumerator<ListSplit, bool> for ListEnumerator {
         }
     }
 
-    fn snapshot_state(&mut self, _checkpoint_id: u64) -> Result<bool, SourceError> {
-        Ok(self.assigned)
+    fn snapshot_state(&mut self, _checkpoint_id: u64) -> Result<EnumState, SourceError> {
+        self.world
+            .state
+            .lock()
+            .unwrap()
+            .enum_snapshots
+            .push(self.events);
+        Ok(EnumState {
+            assigned: self.assigned,
+            events: self.events,
+        })
     }
 
     fn close(&mut self) -> io::Result<()> {
@@ -254,6 +340,7 @@ impl SplitEnumerator<ListSplit, bool> for ListEnumerator {
 }
 
 struct ListReader {
+    context: Rc<dyn SourceReaderContext>,
     world: Arc<World>,
     split: Option<ListSplit>,
     no_more_splits: bool,
@@ -291,7 +378,17 @@ impl SourceReader<ChangeBatch, ListSplit> for ListReader {
         let row = self.world.rows[split.next];
         split.next += 1;
         self.world.log(Event::Read(row));
-        output.collect(source_batch(row, split.next as u128))?;
+        let event_time = self.world.state.lock().unwrap().event_time;
+        if event_time {
+            output.collect_with_timestamp(source_batch(row, split.next as u128), 42)?;
+            output.emit_watermark(Watermark::new(41));
+        } else {
+            output.collect(source_batch(row, split.next as u128))?;
+        }
+        if self.world.state.lock().unwrap().send_events {
+            self.context
+                .send_source_event_to_coordinator(Box::new(Ping));
+        }
         let (hook, reads) = {
             let mut state = self.world.state.lock().unwrap();
             state.reads += 1;
@@ -301,6 +398,11 @@ impl SourceReader<ChangeBatch, ListSplit> for ListReader {
             hook(reads);
         }
         Ok(InputStatus::MoreAvailable)
+    }
+
+    fn notify_checkpoint_complete(&mut self, checkpoint_id: u64) -> io::Result<()> {
+        self.world.log(Event::SourceNotified(checkpoint_id));
+        Ok(())
     }
 
     fn snapshot_state(&mut self, _checkpoint_id: u64) -> Vec<ListSplit> {
@@ -342,7 +444,7 @@ pub struct ListSource {
 impl Source for ListSource {
     type Record = ChangeBatch;
     type Split = ListSplit;
-    type EnumCheckpoint = bool;
+    type EnumCheckpoint = EnumState;
 
     fn boundedness(&self) -> Boundedness {
         if self.world.bounded {
@@ -355,27 +457,38 @@ impl Source for ListSource {
     fn create_enumerator(
         &self,
         context: Arc<dyn SplitEnumeratorContext<ListSplit>>,
-    ) -> Result<Box<dyn SplitEnumerator<ListSplit, bool>>, SourceError> {
-        self.restore_enumerator(context, false)
+    ) -> Result<Box<dyn SplitEnumerator<ListSplit, EnumState>>, SourceError> {
+        self.restore_enumerator(context, EnumState::default())
     }
 
     fn restore_enumerator(
         &self,
         context: Arc<dyn SplitEnumeratorContext<ListSplit>>,
-        assigned: bool,
-    ) -> Result<Box<dyn SplitEnumerator<ListSplit, bool>>, SourceError> {
+        state: EnumState,
+    ) -> Result<Box<dyn SplitEnumerator<ListSplit, EnumState>>, SourceError> {
+        if state != EnumState::default() {
+            self.world
+                .state
+                .lock()
+                .unwrap()
+                .enum_restored
+                .push(state.events);
+        }
         Ok(Box::new(ListEnumerator {
             context,
-            assigned,
+            assigned: state.assigned,
+            events: state.events,
             bounded: self.world.bounded,
+            world: Arc::clone(&self.world),
         }))
     }
 
     fn create_reader(
         &self,
-        _context: Rc<dyn SourceReaderContext>,
+        context: Rc<dyn SourceReaderContext>,
     ) -> Result<Box<dyn SourceReader<ChangeBatch, ListSplit>>, SourceError> {
         Ok(Box::new(ListReader {
+            context,
             world: Arc::clone(&self.world),
             split: None,
             no_more_splits: false,
@@ -389,7 +502,7 @@ impl Source for ListSource {
 
     fn enumerator_checkpoint_serializer(
         &self,
-    ) -> Arc<dyn SimpleVersionedSerializer<bool> + Send + Sync> {
+    ) -> Arc<dyn SimpleVersionedSerializer<EnumState> + Send + Sync> {
         Arc::new(AssignedSerializer)
     }
 }
@@ -457,19 +570,27 @@ fn source_batch(row: i64, ordinal: u128) -> ChangeBatch {
 
 struct ModelSink {
     world: Arc<World>,
+    no_committer: bool,
 }
 
 struct ModelWriter {
     world: Arc<World>,
     pending: Vec<i64>,
+    no_committer: bool,
 }
 
 impl SinkWriter for ModelWriter {
     fn write(
         &mut self,
         batch: &ChangeBatch,
-        _context: &dyn SinkWriterContext,
+        context: &dyn SinkWriterContext,
     ) -> Result<(), SinkError> {
+        self.world
+            .state
+            .lock()
+            .unwrap()
+            .sink_contexts
+            .push((context.timestamp(), context.current_watermark()));
         self.world.state.lock().unwrap().sink_columns.push(
             batch
                 .schema()
@@ -498,7 +619,24 @@ impl SinkWriter for ModelWriter {
     }
 
     fn flush(&mut self, _end_of_input: bool) -> Result<(), SinkError> {
+        if self.no_committer && !self.pending.is_empty() {
+            let token = self.world.next_token.fetch_add(1, Ordering::SeqCst);
+            let values = std::mem::take(&mut self.pending);
+            self.world
+                .state
+                .lock()
+                .unwrap()
+                .published
+                .insert(token, values);
+        }
         Ok(())
+    }
+
+    fn snapshot_state(&mut self, _checkpoint: u64) -> Result<Vec<Vec<u8>>, SinkError> {
+        if self.world.state.lock().unwrap().fail_snapshot {
+            return Err("injected snapshot failure".into());
+        }
+        Ok(Vec::new())
     }
 
     fn prepare_commit(&mut self) -> Result<Vec<Vec<u8>>, SinkError> {
@@ -568,6 +706,7 @@ impl Sink for ModelSink {
         Ok(Box::new(ModelWriter {
             world: Arc::clone(&self.world),
             pending: Vec::new(),
+            no_committer: self.no_committer,
         }))
     }
 
@@ -575,6 +714,9 @@ impl Sink for ModelSink {
         &self,
         _init: CommitterInit,
     ) -> Result<Option<Box<dyn Committer>>, SinkError> {
+        if self.no_committer {
+            return Ok(None);
+        }
         Ok(Some(Box::new(ModelCommitter {
             world: Arc::clone(&self.world),
         })))
@@ -593,6 +735,8 @@ pub enum Fault {
     NoSourceProvider,
     /// The created sink provider is not a sink provider.
     NoSinkProvider,
+    /// The sink has no committer: its writer publishes at flush.
+    NoCommitter,
 }
 
 pub struct ModelConnector {
@@ -655,13 +799,21 @@ impl DynamicTableSink for ModelTableSink {
     }
     fn sink_runtime_provider(
         &self,
-        _: &dyn DynamicTableSinkContext,
+        context: &dyn DynamicTableSinkContext,
     ) -> Box<dyn SinkRuntimeProvider> {
+        self.connector
+            .world
+            .state
+            .lock()
+            .unwrap()
+            .sink_bounded
+            .push(context.is_bounded());
         if self.connector.fault == Fault::NoSinkProvider {
             return Box::new(NoSinkProvider);
         }
         Box::new(<dyn SinkV2Provider>::of(Arc::new(ModelSink {
             world: Arc::clone(&self.connector.world),
+            no_committer: self.connector.fault == Fault::NoCommitter,
         })))
     }
     fn copy(&self) -> Box<dyn DynamicTableSink> {

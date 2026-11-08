@@ -253,11 +253,14 @@ permission to reinterpret state under the current implementation.
 
 ## 9. Checkpoint coordinator
 
-No checkpoint coordinator, storage port or participant envelope exists yet. Flink's
-model applies when one is added: barriers align the graph, each task snapshots its
-state, the checkpoint is stored, and completion is then notified to sinks, which
-commit that checkpoint's committables. The sink port already has Flink's hooks (`snapshot_state`, `prepare_commit`);
-the runtime commit operator has `notify_checkpoint_complete`.
+`koral-runtime` holds the checkpoint coordinator and the file-system checkpoint storage, ported
+from Flink: barriers align the graph, each task snapshots its state, the checkpoint is stored, and
+completion is then notified to the task, whose sink commits that checkpoint's committables. The
+sink port has Flink's hooks (`snapshot_state`, `prepare_commit`) and the commit operator has
+`notify_checkpoint_complete`. The composition root (`koral`) runs a linear job as one task (the
+chain source, writer, committer) over this coordinator: the commit happens only on the
+coordinator's completion notification, and a restore commits the restored checkpoint before the
+writer or reader exist. There is no worker-leader protocol beyond this single local task.
 
 Tasks cannot advance the recovery frontier independently. Source position,
 operator state and sink committables must represent the same cut. Bounded-input

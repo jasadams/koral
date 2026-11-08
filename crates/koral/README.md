@@ -70,15 +70,18 @@ runner refuses to continue if the id the writer assigned is not the id the coord
 `Outcome::Stopped` without draining the input. Restoring from it continues the input.
 
 **Signals.** The binary calls `cli::run_until_signalled`, which registers SIGINT and SIGTERM with
-`signal-hook` (`=0.3.18`, owner-approved; only its `flag` module is used, so the handlers merely
+`signal-hook` (`=0.3.18`; only its `flag` module is used, so the handlers merely
 set the stop flag and our code stays free of `unsafe`). The loop sees the flag between steps and
 stops acquiring input, then takes the final checkpoint and commits it only once the coordinator
 reports it durable, exactly as on the end-of-input path, closes the operators, releases the job
 lock and exits 0 with a `stopped:` line. A second signal only sets the same flag, so it cannot
 interrupt the final checkpoint or the commit; the default terminating action is replaced for the
-life of the process, so only a failure (exit 1) or SIGKILL ends it earlier. A stop that arrives
-while a step blocks (for example a source that never yields) is seen at the next idle wait, at
-most 20 ms later. Restore semantics are unchanged: the next run restores that checkpoint.
+life of the process. How soon the stop is seen: the loop checks the flag between steps and an idle
+source wait is capped at 20 ms, but a source step or sink write that blocks delays it for as long
+as it blocks, and the final checkpoint itself waits at most 30 s for the coordinator. Exit codes:
+0 for finished or stopped, 1 for a failed job, 2 for a usage error; a panic exits 101 and
+SIGKILL or any other fatal signal ends the process without a final checkpoint (the next restore
+resolves what was prepared). Restore semantics are unchanged: the next run restores that checkpoint.
 
 **No hidden state between runs.** An `Engine` holds registrations only. Every run builds a new
 session, operators, executors, coordinator and checkpoint counter. A run without `restore_from`
@@ -112,31 +115,45 @@ fenced by each connector's own protocol.
 
 ## Notes
 
-- The sink context given to a sink factory reports `is_bounded() == false`: boundedness is only
-  known once the source exists. A sink that must branch on it needs the source's boundedness
-  passed in (not done).
+- The sink context given to a sink factory reports whether the plan's source is bounded (the
+  source's scan provider says so).
 - `source_runtime::<S>` needs `S: Clone`, because `ErasedSource` yields only `&S`; the typed
-  provider accessor (separate work) removes that bound.
+  provider accessor removes that bound once the table factory offers it.
 - A checkpoint step waits at most 30 s for the coordinator's future; the steps are synchronous on
   this thread, so an incomplete future fails the job instead of hanging it.
-- A failed run returns only its error; the checkpoints it completed are under
-  `<job-dir>/checkpoints/gen-<n>/`.
+- A failed run returns only its error. `JobDirectory::latest_checkpoint` finds the newest
+  published checkpoint (highest generation, then id; a checkpoint counts once its `_metadata` is
+  published), the CLI prints it on failure, and `--restore latest` resumes from it.
+- Event time: a linear job has no event-time operator. The source output drops watermarks and
+  watermark status, the reader's record timestamps are not forwarded, and the sink writer sees no
+  timestamp and `i64::MIN` as the current watermark (`tests/job.rs`, the seam test records this).
+- The checkpoint coordinator is shut down when the job closes, which aborts a pending checkpoint
+  and disposes its partial files. Generation directories and their retained checkpoints are
+  never reclaimed across runs.
+- A restore never panics on a bad checkpoint: the runtime's panics on unmapped operator state,
+  parallelism mismatches and undecodable coordinator state are turned into `RunError::Restore`,
+  and the plan record also covers the engine's operator ids and a state-layout version.
+- A sink without a committer is valid: it has no committer state in a checkpoint.
+- Reader-to-coordinator events are delivered before each checkpoint, so the coordinator's
+  snapshot and the reader's snapshot are one cut.
+- The job directory must be given as valid UTF-8 and is resolved to an absolute path; an empty
+  path is a configuration error. `retained_checkpoints` must be at least 1. Reports keep at most
+  the last 1024 checkpoint ids and a total count.
 - `koral-connector-base` is not linked: it is connector-side reader machinery; the runtime
   drives the reader through `SourceOperator`.
 - The `time`, `task` and `source_stage` wiring is the production counterpart of what the
   conformance end-to-end tests hand-build; conformance may not depend on `koral`, so the two
-  stay separate until those tests can move onto the engine.
+  stay separate while those tests hand-build the same wiring.
 
 ## Not covered
 
 - **Concrete connectors.** No file or Kafka table factory exists yet, so the CLI's built-in engine
   links no connector and every script fails binding. Kafka table factories, a bytes to
-  `ChangeBatch` value format and the typed provider accessor are separate work; the registrations
+  `ChangeBatch` value format and the typed provider accessor are not implemented; the registrations
   above are where they plug in. The runner is proved against test-only connector models in
   `tests/support`, which say nothing about any real connector's delivery guarantee.
-- **Selecting the recovery frontier.** `restore_from` is an explicit checkpoint path. Resolving
-  "the latest published frontier" of a generation, retention across generations and readiness
-  reporting are not implemented.
+- **Retention and readiness.** Retention across generations and readiness reporting are not
+  implemented.
 - **Parallelism, state backends, operators.** Parallelism one; no RocksDB state; the only
   operators are source, projection and sink.
 - **Periodic discovery** by a source's enumerator runs from the loop, not on a timer thread.

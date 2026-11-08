@@ -64,6 +64,10 @@ pub trait SourceStage {
     /// Starts the coordinator, registers the reader and opens the operator.
     fn start(&mut self) -> Result<(), RunError>;
 
+    /// Delivers every event the reader has sent to the coordinator, and the coordinator's
+    /// replies, so a checkpoint cuts the coordinator after them.
+    fn drain_events(&mut self) -> Result<(), RunError>;
+
     /// Moves events between the reader and its coordinator, then pulls once.
     fn step(&mut self, output: &mut Vec<ChangeBatch>) -> Result<SourceStep, RunError>;
 
@@ -424,6 +428,10 @@ where
         self.operator
             .open()
             .map_err(|error| RunError::Source(error.to_string()))?;
+        self.pump()
+    }
+
+    fn drain_events(&mut self) -> Result<(), RunError> {
         self.pump()
     }
 

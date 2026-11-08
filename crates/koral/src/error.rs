@@ -18,6 +18,10 @@ pub enum OwnershipError {
     /// The checkpoint to restore is not under this job directory's checkpoints, so the plan
     /// it was written under cannot be established.
     ForeignCheckpoint(PathBuf),
+    /// The named checkpoint is under this job directory but holds no published metadata.
+    NoCheckpoint(PathBuf),
+    /// The generation holding the named checkpoint has no readable plan record.
+    MissingPlanRecord(PathBuf),
     /// The generation counter would overflow.
     GenerationExhausted,
     Io {
@@ -43,6 +47,10 @@ impl fmt::Display for OwnershipError {
                 "checkpoint {} is not under this job directory",
                 path.display()
             ),
+            Self::NoCheckpoint(path) => write!(f, "no completed checkpoint at {}", path.display()),
+            Self::MissingPlanRecord(path) => {
+                write!(f, "plan record {} is missing or unreadable", path.display())
+            }
             Self::GenerationExhausted => f.write_str("the job generation is exhausted"),
             Self::Io { operation, source } => {
                 write!(f, "job directory {operation} failed: {source}")
