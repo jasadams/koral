@@ -12,31 +12,41 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Ported from flink-csv CsvRowDataSerDeSchemaTest.java (the deserialization half),
-// CsvFormatFactoryTest.java (the decoding half), CsvReaderFormatTest.java,
-// DataStreamCsvITCase.java and CsvFormatStatisticsReportTest.java at
+// Ported from flink-csv CsvRowDataSerDeSchemaTest.java, CsvFormatFactoryTest.java,
+// CsvBulkWriterITCase.java, CsvReaderFormatTest.java, DataStreamCsvITCase.java and
+// CsvFormatStatisticsReportTest.java at
 // c48b1f1746dfd8d38858fd35468f5ab90797513d. See the crate README for what is not ported.
 
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+use common::{open_dyn_part, open_part, open_recorded_part};
 use koral_connector_api::config::Configuration;
 use koral_connector_api::fs::{FileSystem, Path};
+use koral_connector_api::fs::{LocalRecoverableWriter, RecoverableWriter, StdFileSystem};
+use koral_connector_files::sink::filesystem::{
+    BucketWriter, BulkBucketWriter, BulkWriter, BulkWriterFactory,
+};
 use koral_connector_files::{BulkFormat, FileSourceSplit, StreamFormat};
 use koral_format_csv::{
     Column, ColumnType, CsvFileFormatFactory, CsvFormatFactory, CsvParserFeatures, CsvReaderFormat,
-    CsvRowDataDeserializationSchema, CsvRowDataDeserializationSchemaBuilder, CsvSchemaBuilder,
+    CsvRowDataDeserializationSchema, CsvRowDataDeserializationSchemaBuilder,
+    CsvRowDataSerializationSchema, CsvRowDataSerializationSchemaBuilder, CsvSchemaBuilder,
     JavaError, get_table_statistics,
 };
 use koral_table_factory::catalog::DataType as TableDataType;
+use koral_table_factory::connector::sink::DynamicTableSinkContext;
 use koral_table_factory::data::{
     DecimalData, GenericArrayData, GenericRowData, StringData, TimestampData, Value,
     days_from_civil,
 };
-use koral_table_factory::factories::DecodingFormatFactory;
+use koral_table_factory::factories::{DecodingFormatFactory, EncodingFormatFactory};
 use koral_table_factory::logical_type::{LogicalType, RowField};
 use koral_types::{BoundSchema, FieldId};
 use std::sync::Arc;
 
+mod common;
+
 type Builder = CsvRowDataDeserializationSchemaBuilder;
+type SerBuilder = CsvRowDataSerializationSchemaBuilder;
 
 fn field(name: &str, ty: LogicalType) -> RowField {
     RowField {
@@ -99,8 +109,43 @@ fn field_deser(
     );
 }
 
+fn serialize(builder: SerBuilder, row: &GenericRowData) -> Result<Vec<u8>, JavaError> {
+    builder.build()?.serialize(row)
+}
+
+/// `testField`: the row read from `BEGIN<delimiter>csv<delimiter>END` is written again as the
+/// same text.
+fn field_roundtrip(
+    ty: LogicalType,
+    csv_value: &str,
+    deser: impl FnOnce(Builder) -> Builder,
+    ser: impl FnOnce(SerBuilder) -> SerBuilder,
+    delimiter: &str,
+) {
+    let row_type = row3(ty);
+    let expected_csv = format!("BEGIN{delimiter}{csv_value}{delimiter}END");
+    let row = deserialize(deser(Builder::new(&row_type).unwrap()), Some(&expected_csv))
+        .unwrap()
+        .unwrap();
+    let bytes = serialize(ser(SerBuilder::new(&row_type).unwrap()), &row).unwrap();
+    assert_eq!(String::from_utf8(bytes).unwrap(), expected_csv);
+}
+
 fn nullable_field(ty: LogicalType, csv_value: &str, expected: Option<Value>) {
-    field_deser(ty, csv_value, expected, |b| b.set_null_literal("null"), ",");
+    field_deser(
+        ty.clone(),
+        csv_value,
+        expected,
+        |b| b.set_null_literal("null"),
+        ",",
+    );
+    field_roundtrip(
+        ty,
+        csv_value,
+        |b| b.set_null_literal("null"),
+        |b| b.set_null_literal("null"),
+        ",",
+    );
 }
 
 fn epoch_day(y: i64, m: u32, d: u32) -> i32 {
@@ -258,8 +303,17 @@ fn deserialize_customized_properties() {
             .set_array_element_delimiter(":")
             .set_field_delimiter(u16::from(b';'))
     };
+    let ser = |b: SerBuilder| {
+        b.set_escape_character(u16::from(b'*'))
+            .set_quote_character(u16::from(b'\''))
+            .set_array_element_delimiter(":")
+            .set_field_delimiter(u16::from(b';'))
+    };
+    let pair = LogicalType::row(vec![field("f0", string()), field("f1", string())], true);
     field_deser(string(), "123*'4**", s("123'4*"), configure, ";");
+    field_roundtrip(string(), "'123''4**'", configure, ser, ";");
     field_deser(string(), "'a;b*'c'", s("a;b'c"), configure, ";");
+    field_roundtrip(string(), "'a;b''c'", configure, ser, ";");
     field_deser(
         int(),
         "       12          ",
@@ -267,13 +321,18 @@ fn deserialize_customized_properties() {
         configure,
         ";",
     );
+    field_roundtrip(int(), "12", configure, ser, ";");
     field_deser(
-        LogicalType::row(vec![field("f0", string()), field("f1", string())], true),
+        pair.clone(),
         "1:hello",
         Some(Value::Row(row_of(vec![s("1"), s("hello")]))),
         configure,
         ";",
     );
+    field_roundtrip(pair.clone(), "'1:hello'", configure, ser, ";");
+    field_roundtrip(pair, "'1:hello world'", configure, ser, ";");
+    // A string, because the null literal has not been set.
+    field_roundtrip(string(), "null", configure, ser, ";");
     let time = |p: u8, text: &str, millis: i32| {
         field_deser(
             LogicalType::time(p, true),
@@ -452,6 +511,111 @@ fn deserialization_with_types_mismatch() {
         &error,
         "Fail to deserialize at field: f2."
     ));
+}
+
+fn text_row(first: &str, number: i32, last: &str) -> GenericRowData {
+    row_of(vec![s(first), Some(Value::Int(number)), s(last)])
+}
+
+#[test]
+fn serialization_properties() {
+    let row_type = row3(int());
+    let builder = || SerBuilder::new(&row_type).unwrap();
+    assert_eq!(
+        serialize(builder(), &text_row("Test", 12, "Hello")).unwrap(),
+        b"Test,12,Hello"
+    );
+    let row = text_row("Test", 12, "2019-12-26 12:12:12");
+    assert_eq!(
+        serialize(builder().set_quote_character(u16::from(b'#')), &row).unwrap(),
+        b"Test,12,#2019-12-26 12:12:12#"
+    );
+    assert_eq!(
+        serialize(builder().disable_quote_character(), &row).unwrap(),
+        b"Test,12,2019-12-26 12:12:12"
+    );
+}
+
+#[test]
+fn serialization_with_types_mismatch() {
+    let row_type = LogicalType::row(
+        vec![
+            field("f0", string()),
+            field("f1", int()),
+            field("f2", int()),
+        ],
+        false,
+    );
+    let error = serialize(
+        SerBuilder::new(&row_type).unwrap(),
+        &text_row("Test", 1, "Test"),
+    )
+    .unwrap_err();
+    assert!(any_cause_has_message(
+        &error,
+        "Fail to serialize at field: f2."
+    ));
+}
+
+#[test]
+fn serialize_deserialize_nested_types() {
+    let nested = |a: &str, b: &str, c: &str, d: &str| {
+        LogicalType::row(
+            vec![
+                field(a, string()),
+                field(b, int()),
+                field(c, string()),
+                field(d, LogicalType::timestamp(6, true)),
+                field("f0c4", LogicalType::timestamp_ltz(6, true)),
+            ],
+            true,
+        )
+    };
+    let row_type = LogicalType::row(
+        vec![
+            field("f0", nested("f0c0", "f0c1", "f0c2", "f0c3")),
+            field("f1", nested("f1c0", "f1c1", "f1c2", "f0c3")),
+        ],
+        false,
+    );
+    let nested_row =
+        |first: &str, number: i32, third: &str, local: (u32, u32, u32), instant: i64| {
+            Some(Value::Row(row_of(vec![
+                s(first),
+                Some(Value::Int(number)),
+                s(third),
+                Some(Value::Timestamp(
+                    TimestampData::from_local_date_time(1970, 1, 1, local.0, local.1, local.2, 0)
+                        .unwrap(),
+                )),
+                Some(Value::Timestamp(
+                    TimestampData::from_epoch_millis(instant, 0).unwrap(),
+                )),
+            ])))
+        };
+    for original in [
+        row_of(vec![
+            nested_row("hello", 1, "This is 1st top column", (1, 2, 3), 1000),
+            nested_row("world", 2, "This is 2nd top column", (1, 2, 4), 2000),
+        ]),
+        row_of(vec![
+            None,
+            nested_row(
+                "world",
+                2,
+                "This is 2nd top column after null",
+                (1, 2, 5),
+                3000,
+            ),
+        ]),
+    ] {
+        let bytes = serialize(SerBuilder::new(&row_type).unwrap(), &original).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let read = deserialize(Builder::new(&row_type).unwrap(), Some(&text))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, original, "{text}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -776,6 +940,408 @@ fn deserialization_schema_equality_with_features() {
     };
     assert_eq!(build(true, Some(true)), build(true, Some(true)));
     assert_ne!(build(true, Some(true)), build(false, None));
+}
+
+// ---------------------------------------------------------------------------------------------
+// CsvFormatFactoryTest (encoding half)
+// ---------------------------------------------------------------------------------------------
+
+/// `createRuntimeEncoder(null, ..)`: the context is not used.
+struct NoSinkContext;
+
+impl DynamicTableSinkContext for NoSinkContext {
+    fn is_bounded(&self) -> bool {
+        false
+    }
+}
+
+fn ser_schema_for(
+    options: &Configuration,
+    data_type: &TableDataType,
+) -> CsvRowDataSerializationSchema {
+    let format = CsvFormatFactory
+        .create_encoding_format(&context(), options)
+        .unwrap();
+    format.create_runtime_encoder(&NoSinkContext, data_type)
+}
+
+fn ser_schema(options: &Configuration) -> CsvRowDataSerializationSchema {
+    ser_schema_for(options, &physical())
+}
+
+fn expected_ser_builder() -> SerBuilder {
+    SerBuilder::new(&physical_type())
+        .unwrap()
+        .set_field_delimiter(u16::from(b';'))
+        .set_quote_character(u16::from(b'\''))
+        .set_array_element_delimiter("|")
+        .set_escape_character(u16::from(b'\\'))
+        .set_null_literal("n/a")
+}
+
+#[test]
+fn factory_builds_the_configured_serialization_schema() {
+    let options = modified(|o| {
+        o.set_string("trim-spaces", "true");
+        o.set_string("empty-string-as-null", "true");
+    });
+    assert_eq!(
+        ser_schema(&options),
+        expected_ser_builder().build().unwrap()
+    );
+}
+
+#[test]
+fn serialization_schema_equality() {
+    let base = || expected_ser_builder();
+    let schema = base().build().unwrap();
+    assert_eq!(schema, base().build().unwrap());
+    // The notation is not part of `equals`.
+    assert_eq!(
+        schema,
+        base()
+            .set_write_big_decimal_in_scientific_notation(true)
+            .build()
+            .unwrap()
+    );
+    let other = [
+        base().set_field_delimiter(u16::from(b'#')),
+        base().set_quote_character(u16::from(b'"')),
+        base().disable_quote_character(),
+        base().set_escape_character(u16::from(b'/')),
+        base().set_array_element_delimiter(":"),
+        base().set_null_literal("none"),
+    ];
+    for builder in other {
+        assert_ne!(schema, builder.build().unwrap());
+    }
+    let narrower = SerBuilder::new(&LogicalType::row(vec![field("a", string())], false))
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_ne!(schema, narrower);
+}
+
+#[test]
+fn factory_disable_quote_character_for_serialization() {
+    let options = modified(|o| {
+        o.set_string("disable-quote-character", "true");
+        o.remove_key("quote-character");
+    });
+    let expected = SerBuilder::new(&physical_type())
+        .unwrap()
+        .set_field_delimiter(u16::from(b';'))
+        .set_array_element_delimiter("|")
+        .set_escape_character(u16::from(b'\\'))
+        .set_null_literal("n/a")
+        .disable_quote_character()
+        .build()
+        .unwrap();
+    assert_eq!(ser_schema(&options), expected);
+}
+
+#[test]
+fn encoding_format_rejects_a_quote_character_and_disabled_quotes() {
+    let options = modified(|o| o.set_string("disable-quote-character", "true"));
+    let error = CsvFormatFactory
+        .create_encoding_format(&context(), &options)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Format cannot define a quote character and disabled quote character at the same time."
+    );
+}
+
+#[test]
+fn encoding_format_rejects_a_multi_character_option() {
+    let options = modified(|o| o.set_string("quote-character", "abc"));
+    let error = CsvFormatFactory
+        .create_encoding_format(&context(), &options)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Option 'csv.quote-character' must be a string with single character, but was: abc"
+    );
+}
+
+#[test]
+fn encoding_format_rejects_an_invalid_ignore_parse_errors_value() {
+    let options = modified(|o| o.set_string("ignore-parse-errors", "abc"));
+    let error = CsvFormatFactory
+        .create_encoding_format(&context(), &options)
+        .err()
+        .unwrap();
+    let mut root: &dyn std::error::Error = &error;
+    while let Some(cause) = root.source() {
+        root = cause;
+    }
+    assert_eq!(
+        root.to_string(),
+        "Unrecognized option for boolean: abc. Expected either true or false(case insensitive)"
+    );
+}
+
+#[test]
+fn factory_escaped_field_delimiter_for_serialization() {
+    let expected = SerBuilder::new(&physical_type())
+        .unwrap()
+        .set_field_delimiter(u16::from(b'\t'))
+        .set_quote_character(u16::from(b'\''))
+        .set_array_element_delimiter("|")
+        .set_escape_character(u16::from(b'\\'))
+        .set_null_literal("n/a")
+        .build()
+        .unwrap();
+    for delimiter in ["\t", "\\t"] {
+        let schema = ser_schema(&modified(|o| o.set_string("field-delimiter", delimiter)));
+        assert_eq!(schema, expected);
+        let row = row_of(vec![
+            s("abc"),
+            Some(Value::Int(123)),
+            Some(Value::Boolean(false)),
+        ]);
+        assert_eq!(schema.serialize(&row).unwrap(), b"abc\t123\tfalse");
+    }
+}
+
+fn decimal_physical() -> TableDataType {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Utf8, true),
+        Field::new("b", DataType::Decimal128(10, 3), true),
+        Field::new("c", DataType::Boolean, true),
+    ]);
+    Arc::new(BoundSchema::new(Arc::new(schema), vec![FieldId(1), FieldId(2), FieldId(3)]).unwrap())
+}
+
+fn serialize_decimal(options: &Configuration) -> String {
+    let schema = ser_schema_for(options, &decimal_physical());
+    let row = row_of(vec![
+        s("abc"),
+        Some(Value::Decimal(
+            DecimalData::from_unscaled(100_000_000, 10, 3).unwrap(),
+        )),
+        Some(Value::Boolean(false)),
+    ]);
+    String::from_utf8(schema.serialize(&row).unwrap()).unwrap()
+}
+
+#[test]
+fn serialization_with_write_big_decimal_in_scientific_notation() {
+    let options = modified(|o| o.set_string("write-bigdecimal-in-scientific-notation", "true"));
+    assert_eq!(serialize_decimal(&options), "abc;1E+5;false");
+}
+
+#[test]
+fn serialization_with_not_write_big_decimal_in_scientific_notation() {
+    let options = modified(|o| o.set_string("write-bigdecimal-in-scientific-notation", "false"));
+    assert_eq!(serialize_decimal(&options), "abc;100000.000;false");
+}
+
+/// The option has a default of `true`, but `configureSerializationSchema` reads it with
+/// `getOptional`, which does not apply the default: unset, the builder's own default applies.
+#[test]
+fn serialization_without_the_notation_option_writes_a_plain_decimal() {
+    assert_eq!(serialize_decimal(&all_options()), "abc;100000.000;false");
+}
+
+// ---------------------------------------------------------------------------------------------
+// CsvBulkWriterITCase and CsvFileFormatFactory (encoding half)
+// ---------------------------------------------------------------------------------------------
+
+fn bulk_writer_factory(
+    options: &Configuration,
+    data_type: &TableDataType,
+) -> Arc<dyn BulkWriterFactory<GenericRowData>> {
+    CsvFileFormatFactory
+        .create_encoding_format(&context(), options)
+        .unwrap()
+        .create_runtime_encoder(&NoSinkContext, data_type)
+}
+
+fn int_row(n: i32) -> GenericRowData {
+    row_of(vec![Some(Value::Int(n))])
+}
+
+fn int_table() -> TableDataType {
+    let schema = Schema::new(vec![Field::new("v", DataType::Int32, true)]);
+    Arc::new(BoundSchema::new(Arc::new(schema), vec![FieldId(1)]).unwrap())
+}
+
+/// Flink's `CsvBulkWriterITCase.testNoDataIsWrittenBeforeFlinkFlush` (upstream issue FLINK-35240,
+/// the Jackson writer flushing per record): the writer waits for the flush of its caller, and
+/// `finish` does not close the stream.
+#[test]
+fn no_data_is_written_before_the_flush() {
+    let mut open = open_dyn_part(bulk_writer_factory(&Configuration::new(), &int_table()));
+    for n in 1..=2 {
+        open.writer.add_element(&int_row(n)).unwrap();
+        assert_eq!(open.bytes(), b"");
+    }
+    open.writer.flush().unwrap();
+    assert_eq!(open.bytes(), b"1\n2\n");
+    open.writer.add_element(&int_row(3)).unwrap();
+    assert_eq!(open.bytes(), b"1\n2\n");
+    open.writer.flush().unwrap();
+    open.writer.finish().unwrap();
+    assert_eq!(open.bytes(), b"1\n2\n3\n");
+    // The stream is still open.
+    assert_eq!(open.stream.pos().unwrap(), 6);
+    open.part.dispose();
+}
+
+/// `flush` passes the written bytes to the stream and flushes it; `finish` does the same and then
+/// syncs the stream; `addElement` alone reaches the stream with nothing.
+#[test]
+fn flush_and_finish_reach_the_stream() {
+    let (mut open, calls) =
+        open_recorded_part(bulk_writer_factory(&Configuration::new(), &int_table()));
+    let calls = || calls.lock().unwrap().clone();
+    open.writer.add_element(&int_row(1)).unwrap();
+    assert!(calls().is_empty());
+    open.writer.flush().unwrap();
+    assert_eq!(calls(), ["write:2", "flush"]);
+    open.writer.add_element(&int_row(2)).unwrap();
+    open.writer.finish().unwrap();
+    assert_eq!(calls(), ["write:2", "flush", "write:2", "flush", "sync"]);
+    open.part.dispose();
+}
+
+fn array_table() -> TableDataType {
+    let schema = Schema::new(vec![Field::new(
+        "v",
+        DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+        true,
+    )]);
+    Arc::new(BoundSchema::new(Arc::new(schema), vec![FieldId(1)]).unwrap())
+}
+
+fn array_row() -> GenericRowData {
+    row_of(vec![Some(Value::Array(GenericArrayData::new(vec![Some(
+        Value::Int(1),
+    )])))])
+}
+
+/// Jackson's generator exceptions are `IOException`s: `addElement` returns them, it does not
+/// throw an unchecked exception.
+#[test]
+fn an_array_without_an_element_separator_is_an_io_error() {
+    let mut options = Configuration::new();
+    options.set_string("array-element-delimiter", "");
+    let mut open = open_dyn_part(bulk_writer_factory(&options, &array_table()));
+    let error = open.writer.add_element(&array_row()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "org.apache.flink.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerationException: CSV generator does not support Array values for properties without setting 'arrayElementSeparator' in schema"
+    );
+    open.part.dispose();
+}
+
+#[test]
+fn a_null_literal_longer_than_the_encoder_buffer_is_an_io_error() {
+    let mut options = Configuration::new();
+    options.set_string("null-literal", "x".repeat(4001));
+    let mut open = open_dyn_part(bulk_writer_factory(&options, &int_table()));
+    let error = open.writer.add_element(&row_of(vec![None])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.JsonMappingException: arraycopy: last destination index 4001 out of bounds for char[4000]"
+    );
+    open.part.dispose();
+}
+
+/// The `IOException` keeps its cause chain: `getCause()` is the `source()`.
+#[test]
+fn the_io_error_exposes_the_java_cause_through_source() {
+    let mut options = Configuration::new();
+    options.set_string("null-literal", "x".repeat(4001));
+    let mut open = open_dyn_part(bulk_writer_factory(&options, &int_table()));
+    let error = open.writer.add_element(&row_of(vec![None])).unwrap_err();
+    let cause = std::error::Error::source(&error).expect("the arraycopy failure is the cause");
+    assert_eq!(
+        cause.to_string(),
+        "java.lang.ArrayIndexOutOfBoundsException: arraycopy: last destination index 4001 out of bounds for char[4000]"
+    );
+    assert!(cause.source().is_none());
+    let java = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<JavaError>())
+        .expect("the error wraps the Java exception");
+    assert_eq!(
+        java.class,
+        "org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.JsonMappingException"
+    );
+    open.part.dispose();
+}
+
+/// An unchecked exception of the row converters is not an `IOException`: `addElement` does not
+/// return it, it is thrown, here as a panic.
+#[test]
+#[should_panic(expected = "Fail to serialize at field: v.")]
+fn a_value_of_the_wrong_class_is_a_panic_not_an_io_error() {
+    let mut open = open_dyn_part(bulk_writer_factory(&Configuration::new(), &int_table()));
+    let _ = open.writer.add_element(&row_of(vec![s("not a number")]));
+}
+
+/// A schema whose columns are not those of the row type, through the public constructors:
+/// `CsvWriteException`, an `IOException`.
+#[test]
+fn a_row_for_columns_the_schema_lacks_is_an_io_error() {
+    let row_type = LogicalType::row(vec![field("v", int())], false);
+    let schema = CsvSchemaBuilder::new().add_column_named("other").build();
+    let factory = koral_format_csv::CsvBulkWriterFactory::new(schema, &row_type).unwrap();
+    let mut open = open_part(factory);
+    let error = open.writer.add_element(&int_row(1)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "org.apache.flink.shaded.jackson2.com.fasterxml.jackson.dataformat.csv.CsvWriteException: Unrecognized column 'v': known columns: [\"other\"]"
+    );
+    open.part.dispose();
+}
+
+#[test]
+fn the_bulk_writer_factory_applies_the_format_options() {
+    let mut options = Configuration::new();
+    options.set_string("field-delimiter", ";");
+    options.set_string("quote-character", "'");
+    options.set_string("null-literal", "n/a");
+    let mut open = open_dyn_part(bulk_writer_factory(&options, &physical()));
+    open.writer
+        .add_element(&row_of(vec![s("a;b"), Some(Value::Int(1)), None]))
+        .unwrap();
+    open.writer
+        .add_element(&row_of(vec![None, None, Some(Value::Boolean(true))]))
+        .unwrap();
+    open.writer.finish().unwrap();
+    assert_eq!(open.bytes(), b"'a;b';1;n/a\nn/a;n/a;true\n");
+    open.part.dispose();
+}
+
+#[test]
+fn the_part_file_writer_flushes_and_finishes_when_closed_for_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Path::from_local_file(&dir.path().join("part")).unwrap();
+    let recoverable: Arc<dyn RecoverableWriter> =
+        Arc::new(LocalRecoverableWriter::new(Arc::new(StdFileSystem)));
+    let bucket_writer: BulkBucketWriter<GenericRowData, String> = BulkBucketWriter::new(
+        recoverable,
+        bulk_writer_factory(&Configuration::new(), &int_table()),
+    );
+    let mut part = bucket_writer
+        .open_new_in_progress_file(&"b".to_owned(), &path, 0)
+        .unwrap();
+    part.write(&int_row(1), 0).unwrap();
+    part.write(&int_row(2), 1).unwrap();
+    let bytes = |dir: &std::path::Path| -> Vec<u8> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flat_map(|e| std::fs::read(e.unwrap().path()).unwrap())
+            .collect()
+    };
+    assert_eq!(bytes(dir.path()), b"");
+    part.close_for_commit().unwrap();
+    assert_eq!(bytes(dir.path()), b"1\n2\n");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -16,26 +16,34 @@
 //! The CSV format: a port of Flink's `flink-csv` at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 #![forbid(unsafe_code)]
 
+mod bulk_writer;
 mod converters;
 mod deserialization_schema;
 mod factory;
 mod jackson;
+mod java_format;
 mod java_text;
 pub mod options;
 mod reader_format;
+mod row_converters;
+mod serialization_schema;
 mod unescape;
 
+pub use bulk_writer::{BulkWriteError, CsvBulkWriter, CsvBulkWriterFactory};
 pub use converters::{CsvToRowDataConverters, NodeConverter, convert_row_type};
 pub use deserialization_schema::{
     CsvRowDataDeserializationSchema, CsvRowDataDeserializationSchemaBuilder,
 };
 pub use factory::{
-    CsvBulkDecodingFormat, CsvDecodingFormat, CsvFileFormatFactory, CsvFormatFactory,
-    RowBulkFormat, get_table_statistics,
+    CsvBulkDecodingFormat, CsvBulkEncodingFormat, CsvDecodingFormat, CsvEncodingFormat,
+    CsvFileFormatFactory, CsvFormatFactory, RowBulkFormat, get_table_statistics,
 };
 pub use jackson::error::{CsvError, Location};
 pub use jackson::parser::{CsvParserFeatures, Node as JsonNode};
 pub use jackson::schema::{Column, ColumnType, CsvSchema, CsvSchemaBuilder};
 pub use java_text::JavaError;
 pub use reader_format::{CsvReaderFormat, RecordConverter};
+pub use serialization_schema::{
+    CsvRowDataSerializationSchema, CsvRowDataSerializationSchemaBuilder,
+};
 pub use unescape::unescape_java;

@@ -18,6 +18,7 @@
 pub(crate) mod bootstrap;
 pub(crate) mod decoder;
 pub(crate) mod error;
+pub(crate) mod generator;
 pub(crate) mod parser;
 pub(crate) mod schema;
 pub(crate) mod utf8_reader;

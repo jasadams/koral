@@ -290,3 +290,53 @@ fn logical_type_details() {
     );
     assert!(LogicalType::from_arrow(&DataType::Map(Arc::new(entry), false), true).is_err());
 }
+
+#[test]
+fn big_decimal_string_forms_match_java() {
+    let mut total = 0;
+    for line in include_str!("fixtures/decimal_strings.txt").lines() {
+        total += 1;
+        let mut parts = line.splitn(5, '|');
+        let hex = parts.next().unwrap();
+        let bytes: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let text = String::from_utf8(bytes).unwrap();
+        let value = BigDecimal::parse(&text).unwrap();
+        let stripped = value.strip_trailing_zeros().unwrap();
+        let actual = [
+            value.to_java_string(),
+            value.to_plain_string(),
+            stripped.to_java_string(),
+            stripped.to_plain_string(),
+        ];
+        let expected: Vec<&str> = parts.collect();
+        assert_eq!(actual.to_vec(), expected, "{text:?}");
+    }
+    assert!(total > 6000);
+}
+
+/// `stripTrailingZeros` throws `ArithmeticException: Overflow` when the stripped scale would be
+/// below `Integer.MIN_VALUE` (results of the real class, `new BigDecimal(text)`).
+#[test]
+fn strip_trailing_zeros_overflows_like_java() {
+    let strip = |text: &str| BigDecimal::parse(text).unwrap().strip_trailing_zeros();
+    assert_eq!(
+        strip("100E-2147483647").unwrap().to_java_string(),
+        "1E-2147483645"
+    );
+    assert_eq!(
+        strip("10E2147483647").unwrap().to_java_string(),
+        "1E+2147483648"
+    );
+    assert_eq!(strip("100E2147483647").unwrap_err().0, "Overflow");
+    let at_minimum = BigDecimal::from_i128(10, i32::MIN);
+    assert_eq!(at_minimum.strip_trailing_zeros().unwrap_err().0, "Overflow");
+    assert_eq!(
+        BigDecimal::from_i128(0, i32::MIN)
+            .strip_trailing_zeros()
+            .unwrap()
+            .to_java_string(),
+        "0"
+    );
+}
