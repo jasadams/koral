@@ -243,6 +243,84 @@ impl BigDecimal {
         )
     }
 
+    /// `toString()`: scientific notation when the scale is negative or the adjusted exponent is
+    /// below -6.
+    pub fn to_java_string(&self) -> String {
+        let sign = if self.negative { "-" } else { "" };
+        if self.scale == 0 {
+            return format!("{sign}{}", self.digits);
+        }
+        let adjusted = -i64::from(self.scale) + (self.digits.len() as i64 - 1);
+        if self.scale > 0 && adjusted >= -6 {
+            let point = self.digits.len() as i64 - i64::from(self.scale);
+            if point > 0 {
+                let (int, frac) = self.digits.split_at(point as usize);
+                return format!("{sign}{int}.{frac}");
+            }
+            return format!("{sign}0.{}{}", "0".repeat((-point) as usize), self.digits);
+        }
+        let mut out = String::from(sign);
+        out.push_str(&self.digits[..1]);
+        if self.digits.len() > 1 {
+            out.push('.');
+            out.push_str(&self.digits[1..]);
+        }
+        if adjusted != 0 {
+            out.push('E');
+            if adjusted > 0 {
+                out.push('+');
+            }
+            out.push_str(&adjusted.to_string());
+        }
+        out
+    }
+
+    /// `toPlainString()`.
+    pub fn to_plain_string(&self) -> String {
+        let sign = if self.negative { "-" } else { "" };
+        if self.scale == 0 {
+            return format!("{sign}{}", self.digits);
+        }
+        if self.scale < 0 {
+            if self.digits == "0" {
+                return "0".to_owned();
+            }
+            return format!(
+                "{sign}{}{}",
+                self.digits,
+                "0".repeat((-i64::from(self.scale)) as usize)
+            );
+        }
+        let point = self.digits.len() as i64 - i64::from(self.scale);
+        if point > 0 {
+            let (int, frac) = self.digits.split_at(point as usize);
+            format!("{sign}{int}.{frac}")
+        } else {
+            format!("{sign}0.{}{}", "0".repeat((-point) as usize), self.digits)
+        }
+    }
+
+    /// `stripTrailingZeros()`: zero is `BigDecimal.ZERO`. `ArithmeticException: Overflow` when the
+    /// stripped scale would be below `Integer.MIN_VALUE`.
+    pub fn strip_trailing_zeros(&self) -> Result<Self, ArithmeticError> {
+        if self.digits == "0" {
+            return Ok(Self {
+                negative: false,
+                digits: "0".to_owned(),
+                scale: 0,
+            });
+        }
+        let trimmed = self.digits.trim_end_matches('0');
+        let removed = (self.digits.len() - trimmed.len()) as i64;
+        let scale = i32::try_from(i64::from(self.scale) - removed)
+            .map_err(|_| ArithmeticError("Overflow".to_owned()))?;
+        Ok(Self {
+            negative: self.negative,
+            digits: trimmed.to_owned(),
+            scale,
+        })
+    }
+
     /// `precision()`: the number of digits of the unscaled value (1 for zero).
     pub fn precision(&self) -> u32 {
         self.digits.len() as u32

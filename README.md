@@ -27,12 +27,12 @@ notifier](crates/runtime/README.md) and the
 lines and a file sink of rows and bulk formats without compaction, with checkpoint and restore
 tested across two operating-system processes, killed between the write and the commit and
 between the commit and the notification) and the
-[read side of the CSV format](crates/format-csv/README.md) and the
+[CSV format](crates/format-csv/README.md) (reading and writing) and the
 [source side of the Kafka connector](crates/connector-kafka/README.md) (over `rdkafka`, with
 checkpoint, restore and a broker restart tested against a real broker).
 There is no engine executable, SQL runtime, Kafka sink or RocksDB adapter, and no
-encoder or bulk writer for a record format such as CSV or Parquet for the file sink
-(`SimpleStringEncoder` and the `Encoder` and `BulkWriter` traits exist). Model tests do not qualify production I/O.
+bulk writer for a record format such as Parquet for the file sink
+(`SimpleStringEncoder`, the `Encoder` and `BulkWriter` traits and the CSV bulk writer exist). Model tests do not qualify production I/O.
 No UI or management platform is planned.
 
 ## Check the contracts

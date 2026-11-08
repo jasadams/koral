@@ -67,7 +67,14 @@ impl std::fmt::Display for JavaError {
     }
 }
 
-impl std::error::Error for JavaError {}
+impl std::error::Error for JavaError {
+    /// `getCause()`.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|c| c as &(dyn std::error::Error + 'static))
+    }
+}
 
 fn for_input_string(s: &str) -> JavaError {
     JavaError::nfe(format!("For input string: \"{s}\""))

@@ -95,7 +95,8 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | TF4 | Row data types and logical types: `GenericRowData`, `GenericArrayData`, `StringData` order, Java equality and hashing of rows and decimals, `TimestampData` against 4,360 inputs of `LocalDateTime.of` and Flink `TimestampData.fromLocalDateTime`, `DecimalData` against 5,762 inputs of Java `BigDecimal(String)` and Flink `DecimalData.fromBigDecimal`, and the Arrow-to-logical-type mapping | `crates/table-factory/tests/row_data.rs` |
 | CSV1 | CSV tokenizer, parser and iterator: 9,066 cases compared with `jackson-dataformat-csv` 2.22.2 (rows, errors with kind, line, column and message; byte-array and stream sources; chunked reads; malformed UTF-8; UTF-16/32) | `crates/format-csv/src/jackson/tests.rs` |
 | CSV2 | `CsvRowDataDeserializationSchema` and the row converters: about 14,000 cases compared with the real Flink class, whole exception chains included; Commons Text `unescapeJava` on 4,032 inputs | `crates/format-csv/tests/deserialization_schema.rs`, `crates/format-csv/tests/unescape.rs` |
-| CSV3 | Ported Flink tests of the CSV read side: type, option and error cases of `CsvRowDataSerDeSchemaTest`, `CsvFormatFactoryTest` (decoding), `CsvReaderFormatTest`, `DataStreamCsvITCase` and `CsvFormatStatisticsReportTest`; bulk format with `ignore-first-line` | `crates/format-csv/tests/flink_ported.rs` |
+| CSV3 | Ported Flink tests of the CSV format: type, option and error cases of `CsvRowDataSerDeSchemaTest`, `CsvFormatFactoryTest` (both sides), `CsvBulkWriterITCase`, `CsvReaderFormatTest`, `DataStreamCsvITCase` and `CsvFormatStatisticsReportTest`; bulk format with `ignore-first-line` | `crates/format-csv/tests/flink_ported.rs` |
+| CSV4 | `CsvRowDataSerializationSchema` and the bulk writer: 19,009 cases compared with the real Flink classes (bytes, stream position after every step, exception chains, buffer boundaries); `Double.toString`, `Float.toString`, ISO date and time, SQL timestamps and base64 on about 34,000 inputs; `BigDecimal` string forms on 6,188 | `crates/format-csv/tests/serialization_schema.rs`, `crates/format-csv/src/java_format.rs`, `crates/table-factory/tests/row_data.rs` |
 | DP1 | Dependency roles and the resolved dependency graph, including the native allowance of the Kafka connector (two packages, three names) | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
@@ -110,7 +111,7 @@ The Kafka source tests that need a broker (KF2 to KF6) start an Apache Kafka con
 podman and are `#[ignore]`d, because `scripts/check` is Rust-only; run them with
 `crates/connector-kafka/tests/broker-tests`. They are not part of the Rust-only gate.
 
-Not implemented: connector definitions and configuration, the CSV writer, record formats
+Not implemented: connector definitions and configuration, record formats
 other than the line-text format and CSV (JSON, Avro, Parquet, ORC), row-credit flow control,
 post-commit topology, the compaction of the file sink, decompression of compressed files, the
 Kafka sink and the Kafka source's topic-pattern subscriber, metrics and lineage.

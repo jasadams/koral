@@ -17,6 +17,7 @@
 //! The CSV format factories: the record-at-a-time decoding format (`CsvFormatFactory`) and the
 //! file-source bulk decoding format (`CsvFileFormatFactory`), and the statistics sampler.
 
+use crate::bulk_writer::CsvBulkWriterFactory;
 use crate::converters::{CsvToRowDataConverters, convert_row_type};
 use crate::deserialization_schema::{
     CsvRowDataDeserializationSchema, CsvRowDataDeserializationSchemaBuilder,
@@ -25,15 +26,21 @@ use crate::jackson::parser::CsvParserFeatures;
 use crate::jackson::schema::CsvSchema;
 use crate::options::{self, first_unit, first_unit_unescaped, get, get_optional};
 use crate::reader_format::CsvReaderFormat;
+use crate::serialization_schema::{
+    CsvRowDataSerializationSchema, CsvRowDataSerializationSchemaBuilder,
+};
 use koral_connector_api::config::ReadableConfig;
+use koral_connector_files::sink::filesystem::BulkWriterFactory;
 use koral_connector_files::{BulkFormat, FileSourceSplit, StreamFormatAdapter};
 use koral_table_factory::catalog::DataType;
 use koral_table_factory::changelog::ChangelogMode;
-use koral_table_factory::connector::format::{DecodingFormat, Format};
+use koral_table_factory::connector::format::{DecodingFormat, EncodingFormat, Format};
+use koral_table_factory::connector::sink::DynamicTableSinkContext;
 use koral_table_factory::connector::source::DynamicTableSourceContext;
 use koral_table_factory::data::{GenericRowData, Value};
 use koral_table_factory::factories::{
-    DecodingFormatFactory, DynamicTableFactoryContext, Factory, FormatFactory,
+    DecodingFormatFactory, DynamicTableFactoryContext, EncodingFormatFactory, Factory,
+    FormatFactory,
 };
 use koral_table_factory::factory_util::validate_factory_options;
 use koral_table_factory::logical_type::LogicalType;
@@ -219,6 +226,108 @@ impl DecodingFormatFactory<CsvRowDataDeserializationSchema> for CsvFormatFactory
     }
 }
 
+/// The options `CsvFormatFactory` reads when it builds a serializer; `None` when unset.
+#[derive(Clone, Debug)]
+struct SerializationOptions {
+    field_delimiter: Option<String>,
+    disable_quote: bool,
+    quote: Option<String>,
+    array_element_delimiter: Option<String>,
+    escape: Option<String>,
+    null_literal: Option<String>,
+    write_bigdecimal_in_scientific_notation: Option<bool>,
+}
+
+impl SerializationOptions {
+    fn read(o: &dyn ReadableConfig) -> Result<Self, ValidationException> {
+        Ok(Self {
+            field_delimiter: get_optional(o, &options::FIELD_DELIMITER)?,
+            disable_quote: get(o, &options::DISABLE_QUOTE_CHARACTER)?,
+            quote: get_optional(o, &options::QUOTE_CHARACTER)?,
+            array_element_delimiter: get_optional(o, &options::ARRAY_ELEMENT_DELIMITER)?,
+            escape: get_optional(o, &options::ESCAPE_CHARACTER)?,
+            null_literal: get_optional(o, &options::NULL_LITERAL)?,
+            write_bigdecimal_in_scientific_notation: get_optional(
+                o,
+                &options::WRITE_BIGDECIMAL_IN_SCIENTIFIC_NOTATION,
+            )?,
+        })
+    }
+
+    /// `configureSerializationSchema`.
+    fn configure(
+        &self,
+        mut b: CsvRowDataSerializationSchemaBuilder,
+    ) -> Result<CsvRowDataSerializationSchemaBuilder, ValidationException> {
+        if let Some(d) = &self.field_delimiter {
+            let unit = first_unit_unescaped(d)
+                .map_err(|e| ValidationException::new(e.message.unwrap_or_default()))?;
+            b = b.set_field_delimiter(unit);
+        }
+        if self.disable_quote {
+            b = b.disable_quote_character();
+        } else if let Some(q) = &self.quote {
+            b = b.set_quote_character(first_unit(q));
+        }
+        if let Some(v) = &self.array_element_delimiter {
+            b = b.set_array_element_delimiter(v);
+        }
+        if let Some(e) = &self.escape {
+            b = b.set_escape_character(first_unit(e));
+        }
+        if let Some(v) = &self.null_literal {
+            b = b.set_null_literal(v);
+        }
+        if let Some(v) = self.write_bigdecimal_in_scientific_notation {
+            b = b.set_write_big_decimal_in_scientific_notation(v);
+        }
+        Ok(b)
+    }
+}
+
+/// The encoding format `CsvFormatFactory` creates: an `EncodingFormat` of
+/// `SerializationSchema<RowData>`.
+pub struct CsvEncodingFormat {
+    options: SerializationOptions,
+}
+
+impl Format for CsvEncodingFormat {
+    fn changelog_mode(&self) -> ChangelogMode {
+        ChangelogMode::insert_only()
+    }
+}
+
+impl EncodingFormat<CsvRowDataSerializationSchema> for CsvEncodingFormat {
+    /// A failure is a panic, as it is an uncaught exception in Flink.
+    fn create_runtime_encoder(
+        &self,
+        _context: &dyn DynamicTableSinkContext,
+        physical_data_type: &DataType,
+    ) -> CsvRowDataSerializationSchema {
+        let row_type = row_type_of(physical_data_type);
+        let builder = unwrap_java(CsvRowDataSerializationSchemaBuilder::new(&row_type));
+        let builder = self
+            .options
+            .configure(builder)
+            .unwrap_or_else(|e| panic!("{e}"));
+        unwrap_java(builder.build())
+    }
+}
+
+impl EncodingFormatFactory<CsvRowDataSerializationSchema> for CsvFormatFactory {
+    fn create_encoding_format(
+        &self,
+        _context: &dyn DynamicTableFactoryContext,
+        format_options: &dyn ReadableConfig,
+    ) -> Result<Arc<dyn EncodingFormat<CsvRowDataSerializationSchema>>, ValidationException> {
+        validate_factory_options(self, format_options)?;
+        options::validate_format_options(format_options)?;
+        Ok(Arc::new(CsvEncodingFormat {
+            options: SerializationOptions::read(format_options)?,
+        }))
+    }
+}
+
 /// `CsvFileFormatFactory`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CsvFileFormatFactory;
@@ -382,6 +491,46 @@ impl DecodingFormatFactory<RowBulkFormat> for CsvFileFormatFactory {
         format_options: &dyn ReadableConfig,
     ) -> Result<Arc<dyn DecodingFormat<RowBulkFormat>>, ValidationException> {
         Ok(Arc::new(CsvBulkDecodingFormat {
+            schema_options: FileOptions::read(format_options)?,
+        }))
+    }
+}
+
+/// The encoding format `CsvFileFormatFactory` creates: an `EncodingFormat` of
+/// `BulkWriter.Factory<RowData>`.
+pub struct CsvBulkEncodingFormat {
+    schema_options: FileOptions,
+}
+
+impl Format for CsvBulkEncodingFormat {
+    fn changelog_mode(&self) -> ChangelogMode {
+        ChangelogMode::insert_only()
+    }
+}
+
+impl EncodingFormat<Arc<dyn BulkWriterFactory<GenericRowData>>> for CsvBulkEncodingFormat {
+    /// A failure is a panic, as it is an uncaught exception in Flink.
+    fn create_runtime_encoder(
+        &self,
+        _context: &dyn DynamicTableSinkContext,
+        physical_data_type: &DataType,
+    ) -> Arc<dyn BulkWriterFactory<GenericRowData>> {
+        let row_type = row_type_of(physical_data_type);
+        let schema = unwrap_java(self.schema_options.build_csv_schema(&row_type));
+        Arc::new(unwrap_java(CsvBulkWriterFactory::new(schema, &row_type)))
+    }
+}
+
+impl EncodingFormatFactory<Arc<dyn BulkWriterFactory<GenericRowData>>> for CsvFileFormatFactory {
+    fn create_encoding_format(
+        &self,
+        _context: &dyn DynamicTableFactoryContext,
+        format_options: &dyn ReadableConfig,
+    ) -> Result<
+        Arc<dyn EncodingFormat<Arc<dyn BulkWriterFactory<GenericRowData>>>>,
+        ValidationException,
+    > {
+        Ok(Arc::new(CsvBulkEncodingFormat {
             schema_options: FileOptions::read(format_options)?,
         }))
     }
