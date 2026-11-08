@@ -1,8 +1,8 @@
 {
   "koral-types": {"role": "types", "allows": [], "external": ["arrow-array", "arrow-schema"]},
-  "koral-connector-api": {"role": "connector-api", "allows": ["koral-types"]},
+  "koral-connector-api": {"role": "connector-api", "allows": ["koral-types"], "external": ["getrandom", "uuid"], "dev_external": ["tempfile"]},
   "koral-connector-base": {"role": "connector-base", "allows": ["koral-connector-api"], "external": ["tokio", "parking_lot"]},
-  "koral-connector-files": {"role": "connector", "allows": ["koral-connector-api", "koral-connector-base"], "external": ["tokio"]},
+  "koral-connector-files": {"role": "connector", "allows": ["koral-types", "koral-connector-api", "koral-connector-base"], "external": ["jiff", "tokio"], "dev_external": ["tempfile"]},
   "koral-runtime": {"role": "runtime", "allows": ["koral-types", "koral-connector-api"], "external": ["arrow-array", "arrow-schema", "getrandom", "parking_lot", "uuid"], "dev_external": ["tempfile"]},
   "koral-connector-conformance": {"role": "conformance", "allows": ["koral-types", "koral-connector-api", "koral-runtime", "koral-connector-base", "koral-connector-files"], "external": ["arrow-array", "arrow-schema", "tokio"]},
   "koral-table-factory": {"role": "table-factory", "allows": ["koral-types", "koral-connector-api"], "external": ["arrow-schema"]},

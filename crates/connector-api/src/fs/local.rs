@@ -18,7 +18,8 @@
 
 use super::{
     BlockLocation, FileStatus, FileSystem, FileSystemFactory, FileSystemKind, FsDataInputStream,
-    LocatedFileStatus, Path, Uri,
+    FsOutputStream, LocalFileOperations, LocalRecoverableWriter, LocatedFileStatus, Path,
+    RecoverableWriter, StdFileSystem, Uri, WriteMode,
 };
 use std::any::Any;
 use std::fs::File;
@@ -229,7 +230,10 @@ impl LocalFileSystem {
         if local_path.is_empty() {
             std::path::PathBuf::from(".")
         } else {
-            std::path::PathBuf::from(local_path)
+            // `new File(String)` drops the trailing slashes, so a link named with one is
+            // the link and not the directory it points to.
+            let trimmed = local_path.trim_end_matches('/');
+            std::path::PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed })
         }
     }
 }
@@ -330,6 +334,84 @@ impl FileSystem for LocalFileSystem {
         Ok(Some(results))
     }
 
+    fn create_recoverable_writer(&self) -> io::Result<Arc<dyn RecoverableWriter>> {
+        Ok(Arc::new(LocalRecoverableWriter::new(Arc::new(
+            StdFileSystem,
+        ))))
+    }
+
+    fn delete(&self, f: &Path, recursive: bool) -> io::Result<bool> {
+        let file = self.path_to_file(f);
+        if file.is_file() {
+            return Ok(std::fs::remove_file(&file).is_ok());
+        } else if !recursive && file.is_dir() {
+            let Ok(contained) = std::fs::read_dir(&file) else {
+                return Err(io::Error::other(format!(
+                    "Directory {} does not exist or an I/O error occurred",
+                    display_like_java_file(&file)
+                )));
+            };
+            if contained.count() != 0 {
+                return Err(io::Error::other(format!(
+                    "Directory {} is not empty",
+                    display_like_java_file(&file)
+                )));
+            }
+        }
+        Ok(delete_file_or_directory(&file))
+    }
+
+    fn mkdirs(&self, f: &Path) -> io::Result<bool> {
+        mkdirs_internal(&self.path_to_file(f))
+    }
+
+    fn create(&self, f: &Path, overwrite_mode: WriteMode) -> io::Result<Box<dyn FsOutputStream>> {
+        if self.exists(f)? && overwrite_mode == WriteMode::NoOverwrite {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("File already exists: {f}"),
+            ));
+        }
+        if let Some(parent) = f.get_parent()?
+            && !self.mkdirs(&parent)?
+        {
+            return Err(io::Error::other(format!(
+                "Mkdirs failed to create {parent}"
+            )));
+        }
+        StdFileSystem.create(&self.path_to_file(f), WriteMode::Overwrite)
+    }
+
+    fn rename(&self, src: &Path, dst: &Path) -> io::Result<bool> {
+        let src_file = self.path_to_file(src);
+        let dst_file = self.path_to_file(dst);
+        if let Some(parent) = dst_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // `Files.move` with `REPLACE_EXISTING`: moving a file onto itself does nothing, an
+        // existing target is deleted first (a directory only when it is empty).
+        if let (Ok(source), Ok(target)) = (
+            std::fs::symlink_metadata(&src_file),
+            std::fs::symlink_metadata(&dst_file),
+        ) {
+            if same_file(&source, &target) {
+                return Ok(true);
+            }
+            let removed = if target.is_dir() {
+                std::fs::remove_dir(&dst_file)
+            } else {
+                std::fs::remove_file(&dst_file)
+            };
+            if let Err(error) = removed {
+                return regular_move_failure(error);
+            }
+        }
+        match std::fs::rename(&src_file, &dst_file) {
+            Ok(()) => Ok(true),
+            Err(error) => regular_move_failure(error),
+        }
+    }
+
     fn is_distributed_fs(&self) -> bool {
         false
     }
@@ -350,5 +432,73 @@ impl FileSystemFactory for LocalFileSystemFactory {
 
     fn create(&self, _fs_uri: &Uri) -> io::Result<Arc<dyn FileSystem>> {
         Ok(LocalFileSystem::get_shared_instance())
+    }
+}
+
+/// The failures of `Files.move` that Java's `LocalFileSystem.rename` turns into `false`
+/// (`NoSuchFileException`, `AccessDeniedException`, `DirectoryNotEmptyException`).
+fn regular_move_failure(error: io::Error) -> io::Result<bool> {
+    match error.kind() {
+        io::ErrorKind::NotFound
+        | io::ErrorKind::PermissionDenied
+        | io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        _ => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// `LocalFileSystem.delete(File)`: a directory's contents first, then the directory; `false`
+/// at the first thing that cannot be removed. A symbolic link to a directory is entered, as
+/// `File.isDirectory` follows it, and then removed itself, as `File.delete` removes the link.
+fn delete_file_or_directory(file: &std::path::Path) -> bool {
+    if file.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(file) {
+            for entry in entries.flatten() {
+                if !delete_file_or_directory(&entry.path()) {
+                    return false;
+                }
+            }
+        }
+        if std::fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_symlink()) {
+            std::fs::remove_file(file).is_ok()
+        } else {
+            std::fs::remove_dir(file).is_ok()
+        }
+    } else {
+        std::fs::remove_file(file).is_ok()
+    }
+}
+
+/// `LocalFileSystem.mkdirsInternal`.
+fn mkdirs_internal(file: &std::path::Path) -> io::Result<bool> {
+    if file.is_dir() {
+        Ok(true)
+    } else if file.exists() && !file.is_dir() {
+        // The directory check comes again after `exists`: another thread may have made the
+        // directory since the first check, which is not an error.
+        let absolute = std::path::absolute(file)?;
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            absolute.to_string_lossy().into_owned(),
+        ))
+    } else {
+        let parent = file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let parent_made = match parent {
+            Some(parent) => mkdirs_internal(parent)?,
+            None => true,
+        };
+        Ok(parent_made && (std::fs::create_dir(file).is_ok() || file.is_dir()))
     }
 }

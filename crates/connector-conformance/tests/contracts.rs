@@ -40,17 +40,33 @@ fn sink_on(external: &Arc<Mutex<External>>, fault: Fault) -> TransactionalSink {
     TransactionalSink::with_fault(external.clone(), fault)
 }
 
+/// The context of an element with no timestamp before any watermark.
+struct NoContext;
+
+impl koral_connector_api::SinkWriterContext for NoContext {
+    fn current_watermark(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn timestamp(&self) -> Option<i64> {
+        None
+    }
+}
+
 fn writer_of(
     sink: &TransactionalSink,
     subtask: usize,
     restored: Vec<Vec<u8>>,
 ) -> Box<dyn SinkWriter> {
-    sink.create_writer(WriterInit {
-        subtask,
-        parallelism: 2,
-        restored_checkpoint: (!restored.is_empty()).then_some(1),
-        restored,
-    })
+    sink.create_writer(
+        WriterInit {
+            subtask,
+            parallelism: 2,
+            restored_checkpoint: (!restored.is_empty()).then_some(1),
+            restored,
+        },
+        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
+    )
     .unwrap()
 }
 
@@ -64,7 +80,7 @@ fn committer_of(sink: &TransactionalSink) -> Box<dyn Committer> {
 
 /// One checkpoint interval: write, flush(false), prepare_commit, as the barrier does.
 fn checkpoint(writer: &mut dyn SinkWriter, rows: &[i64], ordinal: u128) -> Vec<Vec<u8>> {
-    writer.write(&batch(rows, ordinal)).unwrap();
+    writer.write(&batch(rows, ordinal), &NoContext).unwrap();
     writer.flush(false).unwrap();
     writer.prepare_commit().unwrap()
 }
@@ -74,8 +90,8 @@ fn write_prepare_commit_publishes_exactly_the_written_rows() {
     let external = new_external();
     let sink = TransactionalSink::new(external.clone());
     let mut writer = writer_of(&sink, 0, vec![]);
-    writer.write(&batch(&[1, 2], 1)).unwrap();
-    writer.write(&batch(&[3], 3)).unwrap();
+    writer.write(&batch(&[1, 2], 1), &NoContext).unwrap();
+    writer.write(&batch(&[3], 3), &NoContext).unwrap();
     writer.flush(false).unwrap();
     let committables = writer.prepare_commit().unwrap();
     assert_eq!(committables.len(), 1);
@@ -102,7 +118,7 @@ fn restored_writer_state_round_trips_buffered_rows_and_batch_identity() {
     let sink = TransactionalSink::new(external.clone());
     let mut first = writer_of(&sink, 0, vec![]);
     let mut committed = checkpoint(first.as_mut(), &[7], 1);
-    first.write(&batch(&[7], 2)).unwrap();
+    first.write(&batch(&[7], 2), &NoContext).unwrap();
     let states = first.snapshot_state(1).unwrap();
     drop(first);
     let mut second = writer_of(&sink, 0, states);

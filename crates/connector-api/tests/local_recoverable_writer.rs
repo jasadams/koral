@@ -46,8 +46,8 @@
 // onward) are this port's own, covering the wire format directly the way
 // `checkpoint::metadata`'s own tests cover `_metadata`.
 
-use koral_runtime::core::fs::{FsOutputStream, LocalFileSystem, StdFileSystem, WriteMode};
-use koral_runtime::core::recoverable::{LocalRecoverable, LocalRecoverableWriter};
+use koral_connector_api::fs::{FsOutputStream, LocalFileOperations, StdFileSystem, WriteMode};
+use koral_connector_api::fs::{LocalRecoverable, LocalRecoverableWriter};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -267,7 +267,7 @@ fn commit_after_recovery_is_idempotent_on_a_retry() {
 /// `commit_after_recovery` when both the staging file and the target
 /// already exist: this is the case where Flink's own rename (a bare
 /// Linux `rename(2)` under `Files.move(ATOMIC_MOVE)`) would silently
-/// replace the target, but Koral's stricter `LocalFileSystem::rename_no_replace`
+/// replace the target, but Koral's stricter `LocalFileOperations::rename_no_replace`
 /// refuses instead (see its own doc comment and docs/flink-port.md).
 #[test]
 fn commit_after_recovery_refuses_to_replace_an_existing_target() {
@@ -371,14 +371,14 @@ fn committing_a_recoverable_whose_staging_file_is_its_target_keeps_the_file() {
 /// A file system whose move fails: the commit reports it, and nothing moved.
 struct FailingMoveFs;
 
-impl LocalFileSystem for FailingMoveFs {
+impl LocalFileOperations for FailingMoveFs {
     fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
         StdFileSystem.create(path, mode)
     }
     fn open(
         &self,
         path: &Path,
-    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+    ) -> std::io::Result<Box<dyn koral_connector_api::fs::StateInputStream>> {
         StdFileSystem.open(path)
     }
     fn delete(&self, path: &Path) -> std::io::Result<()> {
@@ -503,14 +503,14 @@ fn commit_removes_its_own_staging_name_when_the_target_is_already_linked() {
 /// still there.
 struct FailingDeleteFs;
 
-impl LocalFileSystem for FailingDeleteFs {
+impl LocalFileOperations for FailingDeleteFs {
     fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
         StdFileSystem.create(path, mode)
     }
     fn open(
         &self,
         path: &Path,
-    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+    ) -> std::io::Result<Box<dyn koral_connector_api::fs::StateInputStream>> {
         StdFileSystem.open(path)
     }
     fn delete(&self, _path: &Path) -> std::io::Result<()> {
@@ -582,14 +582,14 @@ impl ExistsGuardFs {
     }
 }
 
-impl LocalFileSystem for ExistsGuardFs {
+impl LocalFileOperations for ExistsGuardFs {
     fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
         StdFileSystem.create(path, mode)
     }
     fn open(
         &self,
         path: &Path,
-    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+    ) -> std::io::Result<Box<dyn koral_connector_api::fs::StateInputStream>> {
         StdFileSystem.open(path)
     }
     fn delete(&self, path: &Path) -> std::io::Result<()> {
@@ -872,7 +872,7 @@ fn commit_after_recovery_is_a_no_op_when_neither_file_exists() {
     assert!(!temp_file.exists());
 }
 
-/// A `LocalFileSystem` whose `exists` always reports `false`, regardless
+/// A `LocalFileOperations` whose `exists` always reports `false`, regardless
 /// of real disk state: `generate_staging_temp_file_path`'s retry loop
 /// then always returns on its first iteration, so a test using this fake
 /// cannot hang in that loop no matter what name it is given -- unlike
@@ -882,14 +882,14 @@ struct NeverExistsFs {
     inner: StdFileSystem,
 }
 
-impl LocalFileSystem for NeverExistsFs {
+impl LocalFileOperations for NeverExistsFs {
     fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
         self.inner.create(path, mode)
     }
     fn open(
         &self,
         path: &Path,
-    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+    ) -> std::io::Result<Box<dyn koral_connector_api::fs::StateInputStream>> {
         self.inner.open(path)
     }
     fn delete(&self, path: &Path) -> std::io::Result<()> {
@@ -986,7 +986,7 @@ fn supports_resume_is_true() {
     assert!(writer().supports_resume());
 }
 
-/// A `LocalFileSystem` whose `exists` reports a staging-name collision a
+/// A `LocalFileOperations` whose `exists` reports a staging-name collision a
 /// fixed number of times before answering truthfully, to exercise
 /// `generate_staging_temp_file_path`'s retry loop.
 struct CollisionFs {
@@ -996,7 +996,7 @@ struct CollisionFs {
     created: std::sync::Mutex<Vec<std::path::PathBuf>>,
 }
 
-impl LocalFileSystem for CollisionFs {
+impl LocalFileOperations for CollisionFs {
     fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
         self.created.lock().unwrap().push(path.to_path_buf());
         self.inner.create(path, mode)
@@ -1004,7 +1004,7 @@ impl LocalFileSystem for CollisionFs {
     fn open(
         &self,
         path: &Path,
-    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+    ) -> std::io::Result<Box<dyn koral_connector_api::fs::StateInputStream>> {
         self.inner.open(path)
     }
     fn delete(&self, path: &Path) -> std::io::Result<()> {
@@ -1058,7 +1058,7 @@ fn the_staging_name_collision_loop_retries_with_a_fresh_candidate() {
         exists_calls: std::sync::atomic::AtomicUsize::new(0),
         created: std::sync::Mutex::new(Vec::new()),
     });
-    let writer = LocalRecoverableWriter::new(Arc::clone(&fs) as Arc<dyn LocalFileSystem>);
+    let writer = LocalRecoverableWriter::new(Arc::clone(&fs) as Arc<dyn LocalFileOperations>);
 
     let stream = writer.open(&path).unwrap();
     drop(stream);
@@ -1222,7 +1222,7 @@ fn close_for_commit_flushes_then_syncs_then_closes_in_order() {
     struct RecordingFs {
         events: Arc<std::sync::Mutex<Vec<Event>>>,
     }
-    impl LocalFileSystem for RecordingFs {
+    impl LocalFileOperations for RecordingFs {
         fn create(
             &self,
             path: &Path,
@@ -1244,7 +1244,7 @@ fn close_for_commit_flushes_then_syncs_then_closes_in_order() {
         fn open(
             &self,
             path: &Path,
-        ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+        ) -> std::io::Result<Box<dyn koral_connector_api::fs::StateInputStream>> {
             StdFileSystem.open(path)
         }
         fn delete(&self, path: &Path) -> std::io::Result<()> {
@@ -1297,7 +1297,7 @@ fn close_for_commit_flushes_then_syncs_then_closes_in_order() {
     assert_eq!(std::fs::read(&path).unwrap(), b"some data");
 }
 
-/// A `LocalFileSystem` that delegates to the real filesystem but records
+/// A `LocalFileOperations` that delegates to the real filesystem but records
 /// the exact arguments every call receives, so a test can assert on them
 /// directly rather than only on the resulting file contents.
 struct RecordingArgsFs {
@@ -1314,7 +1314,7 @@ impl RecordingArgsFs {
     }
 }
 
-impl LocalFileSystem for RecordingArgsFs {
+impl LocalFileOperations for RecordingArgsFs {
     fn create(&self, path: &Path, mode: WriteMode) -> std::io::Result<Box<dyn FsOutputStream>> {
         self.created
             .lock()
@@ -1325,7 +1325,7 @@ impl LocalFileSystem for RecordingArgsFs {
     fn open(
         &self,
         path: &Path,
-    ) -> std::io::Result<Box<dyn koral_runtime::state::StateInputStream>> {
+    ) -> std::io::Result<Box<dyn koral_connector_api::fs::StateInputStream>> {
         StdFileSystem.open(path)
     }
     fn delete(&self, path: &Path) -> std::io::Result<()> {
@@ -1371,7 +1371,7 @@ fn open_and_commit_pass_the_exact_expected_paths_and_mode() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("part-0");
     let fs = Arc::new(RecordingArgsFs::new());
-    let writer = LocalRecoverableWriter::new(Arc::clone(&fs) as Arc<dyn LocalFileSystem>);
+    let writer = LocalRecoverableWriter::new(Arc::clone(&fs) as Arc<dyn LocalFileOperations>);
 
     let mut stream = writer.open(&path).unwrap();
     stream.write_all(b"x").unwrap();

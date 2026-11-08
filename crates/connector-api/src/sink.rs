@@ -18,7 +18,9 @@
 //! Flink sink2 port: `Sink`, `SinkWriter`, `Committer` and `CommitRequest`.
 
 use crate::eventtime::Watermark;
+use crate::processing_time::ProcessingTimeService;
 use koral_types::ChangeBatch;
+use std::rc::Rc;
 
 /// Any sink failure fails the attempt that called the sink (Flink throws).
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
@@ -26,7 +28,15 @@ pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
 /// Flink `Sink<InputT>` with `SupportsWriterState` and `SupportsCommitter`.
 pub trait Sink: Send + Sync {
     /// Flink `createWriter`/`restoreWriter`; `restored` is empty for a fresh writer.
-    fn create_writer(&self, init: WriterInit) -> Result<Box<dyn SinkWriter>, SinkError>;
+    ///
+    /// `processing_time_service` is Flink's `WriterInitContext.getProcessingTimeService`. It
+    /// is an argument and not a field of [`WriterInit`] because the service is single-threaded
+    /// and the init is plain data that a `Send` sink may keep.
+    fn create_writer(
+        &self,
+        init: WriterInit,
+        processing_time_service: Rc<dyn ProcessingTimeService>,
+    ) -> Result<Box<dyn SinkWriter>, SinkError>;
     /// Flink `createCommitter`. `None` means the sink has no committer.
     fn create_committer(
         &self,
@@ -48,12 +58,29 @@ pub struct CommitterInit {
     pub restored_checkpoint: Option<u64>,
 }
 
+/// Flink `SinkWriter.Context`: what the writer may know about the element it is given.
+pub trait SinkWriterContext {
+    /// `currentWatermark`: the watermark of the writer's input, `i64::MIN` before the first.
+    fn current_watermark(&self) -> i64;
+
+    /// `timestamp`: the timestamp of the element, if it has one.
+    fn timestamp(&self) -> Option<i64>;
+}
+
 /// Flink `SinkWriter<InputT>` with `StatefulSinkWriter` and `CommittingSinkWriter`.
 /// Calls are synchronous on the sink's task. Committables and writer states are
 /// connector-owned bytes, serialized at the checkpoint boundary as Flink does.
-pub trait SinkWriter: Send {
+///
+/// A writer is not `Send`: it lives on its task's mailbox with the single-threaded
+/// [`ProcessingTimeService`] it registers timers with.
+pub trait SinkWriter {
     /// The batch is borrowed; the runtime releases its row lease after this returns.
-    fn write(&mut self, batch: &ChangeBatch) -> Result<(), SinkError>;
+    /// `context` is Flink's `SinkWriter.Context`, valid for this call only.
+    fn write(
+        &mut self,
+        batch: &ChangeBatch,
+        context: &dyn SinkWriterContext,
+    ) -> Result<(), SinkError>;
     fn flush(&mut self, end_of_input: bool) -> Result<(), SinkError>;
     fn write_watermark(&mut self, _watermark: Watermark) -> Result<(), SinkError> {
         Ok(())

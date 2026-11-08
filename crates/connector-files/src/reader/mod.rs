@@ -27,4 +27,4 @@ mod text_line_input_format;
 pub use bulk_format::{BulkFormat, BulkFormatReader, RecordIterator};
 pub use simple_stream_format::SimpleStreamFormat;
 pub use stream_format::{FETCH_IO_SIZE, StreamFormat, StreamFormatReader};
-pub use text_line_input_format::{TextLineInputFormat, TextLineReader, decode_utf8_like_java};
+pub use text_line_input_format::{TextLineInputFormat, TextLineReader};

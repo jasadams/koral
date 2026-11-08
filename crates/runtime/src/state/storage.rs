@@ -90,14 +90,7 @@ impl fmt::Display for PhysicalStateHandleId {
     }
 }
 
-/// Flink `FSDataInputStream`: a seekable readable stream over state bytes.
-pub trait StateInputStream: io::Read + Send {
-    /// Flink `FSDataInputStream.seek`: seeks to an absolute byte position.
-    fn seek_to(&mut self, desired: i64) -> io::Result<()>;
-
-    /// Flink `FSDataInputStream.getPos`.
-    fn pos(&self) -> i64;
-}
+pub use koral_connector_api::fs::StateInputStream;
 
 /// Flink's default in-memory state size (5 MiB).
 pub const DEFAULT_MAX_STATE_SIZE: usize = 5 * 1024 * 1024;
@@ -139,15 +132,9 @@ pub trait StreamStateHandle: StateObject + fmt::Debug {
 /// Flink's `UUID.randomUUID().toString()`, used by
 /// `MemoryCheckpointOutputStream.closeAndGetHandle` and
 /// `NonPersistentMetadataCheckpointStorageLocation`'s metadata stream to name
-/// each closed handle. Built from `getrandom`, the same random source
-/// `AbstractId::new_random` uses, instead of pulling in `uuid`'s own `v4`/`rng`
-/// feature and its separate `getrandom` major version (see docs/flink-port.md).
+/// each closed handle.
 pub(crate) fn random_handle_name() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the operating-system random source is available");
-    uuid::Builder::from_random_bytes(bytes)
-        .into_uuid()
-        .to_string()
+    koral_connector_api::util::random_uuid_string()
 }
 
 /// Flink `ByteStreamStateHandle`: an in-memory state handle. Like a filename,
