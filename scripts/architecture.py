@@ -24,6 +24,11 @@ def audit(root, policy, metadata):
     for name, spec in policy.items():
         if spec['role'] not in ROLES or any(n not in policy for n in spec['allows']):
             raise ValueError('unknown role or allowed package')
+        native = spec.get('native', [])
+        if not isinstance(native, list) or any(not isinstance(item, str) for item in native):
+            raise ValueError('native waiver must list exact package names')
+        if native and spec['role'] not in ('connector', 'conformance'):
+            raise ValueError('only a connector or its conformance tests may waive native packages')
         package = members[name]
         manifest = Path(package['manifest_path']).resolve()
         if not manifest.is_relative_to(root):
@@ -98,6 +103,7 @@ def audit(root, policy, metadata):
     nodes = {n['id']: n for n in metadata['resolve']['nodes']}
     for name, package in members.items():
         spec = policy[name]
+        native = spec.get('native', [])
         for edge in nodes[package['id']]['deps']:
             target = packages[edge['pkg']]
             if target['name'] in members:
@@ -123,7 +129,9 @@ def audit(root, policy, metadata):
                 continue
             seen.add(ident)
             target = packages[ident]
-            if any(part in target['name'].lower() for part in FORBIDDEN):
+            # `native` names exact packages a connector (or the conformance tests of it) may have
+            # in its closure; every other forbidden package is still rejected.
+            if any(part in target['name'].lower() for part in FORBIDDEN) and target['name'] not in native:
                 raise ValueError('native/connector/UI dependency in contract closure')
             if target['source'] is None and target['name'] not in members:
                 raise ValueError('external path package in dependency closure')

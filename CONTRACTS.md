@@ -303,7 +303,8 @@ resolved dependency graph across workspace features and targets, including nativ
 and test-only leakage. Do not recursively audit hypothetical unused external
 feature combinations as a substitute for checking the build being shipped.
 Reaudit when dependency/feature selection changes. Standalone contract/kernel tests
-must not acquire RocksDB/Kafka/UI through their production closure.
+must not acquire RocksDB/Kafka/UI through their production closure, except for the
+named Kafka connector allowance in `scripts/architecture-policy.json`.
 
 No production boundary is accepted merely because the first connector or backend
 works. Its documented obligations and substitution evidence must exist before

@@ -24,8 +24,10 @@ the [source](crates/connector-api/src/source.rs) and
 notifier](crates/runtime/README.md) and the
 [table factory and format interfaces](crates/table-factory/README.md) are implemented, as is the
 [source side of the file connector](crates/connector-files/README.md) (a source reading text
-lines, with checkpoint and restore tested across two operating-system processes).
-There is no engine executable, SQL runtime, file sink, Kafka connector or RocksDB adapter. Model tests do not qualify production I/O.
+lines, with checkpoint and restore tested across two operating-system processes) and the
+[source side of the Kafka connector](crates/connector-kafka/README.md) (over `rdkafka`, with
+checkpoint, restore and a broker restart tested against a real broker).
+There is no engine executable, SQL runtime, file sink, Kafka sink or RocksDB adapter. Model tests do not qualify production I/O.
 No UI or management platform is planned.
 
 ## Check the contracts

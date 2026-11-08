@@ -78,7 +78,13 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | FF5 | Formats and reader: stream-format adapter batching and recovery, stream closing on failure, line-text format, file records, file source reader requests, checkpoint and restore | `crates/connector-files/tests/stream_format_adapter.rs`, `crates/connector-files/tests/text_line.rs`, `crates/connector-files/tests/reader.rs` |
 | FF6 | File source and builder: boundedness, default enumerator and assigner, enumerator creation and restore, serializers, parallelism inference | `crates/connector-files/tests/file_source.rs`, `crates/connector-files/tests/util.rs` |
 | FF7 | File source end to end behind `SourceOperator`, `SourceCoordinator` and the checkpoint coordinator: every line exactly once across a checkpoint and a restore, in one process and across a real second OS process after the first is killed; a continuous source rereads nothing it processed | `crates/connector-conformance/tests/file_source_end_to_end.rs` |
-| DP1 | Dependency roles and the resolved dependency graph | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
+| KF1 | Kafka source splits, enumerator state (versions 0 to 3), offsets initializers, split owner and partition change against the unmodified Flink classes on JDK 25 (1,379 recorded cases), plus the ported serializer and builder tests | `crates/connector-kafka/tests/flink_differential.rs`, `crates/connector-kafka/tests/builder.rs`, `crates/connector-kafka/src/enumerator/state_serializer_tests.rs` |
+| KF2 | Kafka initializers, subscribers and enumerator against a real broker: discovery, assignment, add-back, snapshot, migration, bounded signalling after a restore (FLINK-31006), failed discovery; earliest and latest offsets (with an open and an aborted transaction) and timestamp lookups compared with the JDK admin client. Needs podman | `crates/connector-kafka/tests/broker_initializers_subscribers.rs`, `crates/connector-kafka/tests/broker_enumerator.rs` |
+| KF3 | Kafka split reader and source reader against a real broker: fetch to a stopping offset, empty splits, wakeup, committed-offset starts, pause and resume, offset commit at checkpoint completion and not at the snapshot, a failed commit; retired fetchers close their consumers (no broker needed) | `crates/connector-kafka/tests/broker_split_reader.rs`, `crates/connector-kafka/tests/broker_source_reader.rs`, `crates/connector-kafka/tests/fetcher_close.rs` |
+| KF4 | Kafka source end to end against a real broker: timestamps, value-only deserialization, empty topics and partitions, committed and aborted transactions under both isolation levels | `crates/connector-kafka/tests/broker_source_itcase.rs` |
+| KF5 | Kafka source fault tests against a real broker: restore without loss or duplicates in one process and across a second operating-system process killed by `abort`, a broker restart while reading and between checkpoint and restore, offsets committed after a checkpoint | `crates/connector-kafka/tests/broker_fault.rs` |
+| KF6 | Kafka source behind `SourceOperator`, `SourceCoordinator` and the checkpoint coordinator with a checkpoint directory on disk: every record exactly once across a restore, a real second process and a broker restart. Needs podman | `crates/connector-conformance/tests/kafka_source_end_to_end.rs` |
+| DP1 | Dependency roles and the resolved dependency graph, including the native allowance of the Kafka connector (two packages, three names) | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
 [connector-base](../crates/connector-base/README.md) README and the
@@ -88,9 +94,14 @@ Mappings to the pinned Flink files are in the
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 
+The Kafka source tests that need a broker (KF2 to KF6) start an Apache Kafka container with
+podman and are `#[ignore]`d, because `scripts/check` is Rust-only; run them with
+`crates/connector-kafka/tests/broker-tests`. They are not part of the Rust-only gate.
+
 Not implemented: connector definitions and configuration, record formats other than
 the line-text format, row-credit flow control, post-commit topology, the file
-sink, decompression of compressed files and any Kafka connector.
+sink, decompression of compressed files, the Kafka sink and the Kafka source's
+topic-pattern subscriber, metrics and lineage.
 
 ## Kafka client feasibility
 
@@ -111,10 +122,11 @@ Primary API evidence:
 - [Flink's private Java-client recovery technique](https://github.com/apache/flink-connector-kafka/blob/2960af0eb26dfac3e224f5edf1db6f867888c62f/flink-connector-kafka/src/main/java/org/apache/flink/connector/kafka/sink/internal/FlinkKafkaInternalProducer.java#L249-L339)
   is not a supported public Rust recovery API.
 
-This is source/API evidence, not an executed broker/process qualification. The
-pinned Rust pair is a research candidate, not an adopted dependency or solution.
-Any client extension or native qualification
-work requires owner approval; the required recovery guarantee is not weakened.
+This is source/API evidence for the sink. The pinned Rust pair is adopted for the Kafka
+source (owner decision; the source reads, commits offsets and recovers from its
+checkpoint, which needs no transaction), qualified by the tests above; it is still not a
+solution for the sink. Any client extension or native qualification
+work for the sink requires owner approval; the required recovery guarantee is not weakened.
 
 ## SQL runtime requirements
 
@@ -153,7 +165,7 @@ work requires owner approval; the required recovery guarantee is not weakened.
 
 ## Additional engine requirements
 
-File/Kafka I/O, TUMBLE/HOP/SESSION lifecycle, bounded backend resources,
+The file sink, the Kafka sink, TUMBLE/HOP/SESSION lifecycle, bounded backend resources,
 RocksDB capture/restore, checkpoint coordination/storage, actual process
 and Kafka recovery, and state larger than RAM are also **not implemented or
 validated**. Executable architecture enforcement exists for the populated contract
