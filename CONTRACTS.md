@@ -98,10 +98,17 @@ Replay resumes through the recovery protocol, not a catch-and-continue loop.
 
 ### Binding and capabilities
 
-Connector configuration, schema mapping and capability binding are not defined yet.
-Add them when the first concrete connector needs them, following Flink's factory and
-`ConfigOption` model. A sink accepts typed `ChangeBatch`es; whether it accepts
-updates and retractions is declared when the planner needs it.
+Connector configuration, schema mapping and capability binding are defined in
+`koral-plan` ([README](crates/plan/README.md)), following Flink's factory and
+`ConfigOption` model and reusing `koral-table-factory`. The composition root declares
+each connector (factory identifier, component/capability/layout versions and the change
+mode it produces or accepts) and freezes the declarations against the factory registry;
+a table then resolves once to a source or sink node carrying its binding identity.
+A missing, ambiguous or duplicate declaration fails when the registry is frozen. A
+connector whose created source or sink disagrees with its declaration, or whose recorded
+identity is stale, fails when the table is resolved, before any job runs.
+A sink accepts typed `ChangeBatch`es and the planned change mode is checked against the
+source's before any job runs.
 
 There is no universal `exactly_once` flag. Source replay, consistent operator state
 and sink commit are separate obligations, and each connector documents its own

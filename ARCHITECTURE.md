@@ -69,7 +69,7 @@ validation. No production dependency closure may include test support.
 | Package or role | Responsibility | Allowed internal dependencies |
 |---|---|---|
 | `koral-types` | IDs, schemas, batch/change/time/control vocabulary | None |
-| `koral-plan` | Typed graph, bindings, native expression/rowset registration ports, shared physical codecs/readers | types |
+| `koral-plan` | Typed graph, bindings, native expression/rowset registration ports, shared physical codecs/readers | types, connector-api, table-factory |
 | `koral-state-api` | Owned bounded state access, snapshots, write scopes, resource/capture contracts | types |
 | `koral-connector-api` | Connector contracts: Flink sink2 traits, source API, event time and clock | types |
 | `koral-table-factory` | Flink table factory, source/sink declaration and format interfaces, with an explicit factory registry | types, connector-api |
