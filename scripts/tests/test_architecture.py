@@ -334,11 +334,11 @@ class NativeAllowanceTests(FixtureCase):
         for names in waivers.values():
             self.assertEqual(sorted(names), self.NATIVE)
 
-    def test_the_kafka_connector_cannot_import_the_runtime_or_anything_but_the_connector_contracts(self):
+    def test_the_kafka_connector_cannot_import_the_runtime_or_anything_but_the_connector_contracts_and_the_types(self):
         policy = json.loads((Path(__file__).parents[1]/'architecture-policy.json').read_text())
         kafka = policy['koral-connector-kafka']
         self.assertEqual(kafka['role'], 'connector')
-        self.assertEqual(sorted(kafka['allows']), ['koral-connector-api', 'koral-connector-base'])
+        self.assertEqual(sorted(kafka['allows']), ['koral-connector-api', 'koral-connector-base', 'koral-types'])
         self.assertEqual(sorted(kafka['external']), ['rdkafka', 'tokio'])
         self.assertNotIn('koral-runtime', kafka['allows'])
 

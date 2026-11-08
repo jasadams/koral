@@ -2,4 +2,6 @@
 //! end-to-end tests use the same one.
 #![allow(unused_imports)]
 
-pub use koral_connector_kafka::test_utils::{Broker, CONTAINER_LABEL, CONTAINER_PREFIX, IMAGE};
+pub use koral_connector_kafka::test_utils::{
+    Broker, CONTAINER_LABEL, CONTAINER_PREFIX, DrainedRecord, IMAGE,
+};

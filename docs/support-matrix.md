@@ -86,6 +86,10 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | KF4 | Kafka source end to end against a real broker: timestamps, value-only deserialization, empty topics and partitions, committed and aborted transactions under both isolation levels | `crates/connector-kafka/tests/broker_source_itcase.rs` |
 | KF5 | Kafka source fault tests against a real broker: restore without loss or duplicates in one process and across a second operating-system process killed by `abort`, a broker restart while reading and between checkpoint and restore, offsets committed after a checkpoint | `crates/connector-kafka/tests/broker_fault.rs` |
 | KF6 | Kafka source behind `SourceOperator`, `SourceCoordinator` and the checkpoint coordinator with a checkpoint directory on disk: every record exactly once across a restore, a real second process and a broker restart. Needs podman | `crates/connector-conformance/tests/kafka_source_end_to_end.rs` |
+| KF7 | Kafka sink building blocks against the unmodified Flink classes on JDK 25 (4,002 recorded cases: committable and writer-state serializers byte for byte, transactional ids and their errors, ownership, `PROBING` and `LISTING`, naming, record serialization schema, builder messages), the ported unit tests of the sink, and the plaintext coordinator client against a scripted broker | `crates/connector-kafka/tests/flink_sink_differential.rs`, `crates/connector-kafka/src/sink/`, `crates/connector-kafka/tests/fixtures/flink_sink_cases.txt` |
+| KF8 | Kafka writers against a real broker: at-least-once and none flushing and failing like Flink's writer, the exactly-once writer's lingering transactions, async error propagation and close, abort on close, the broker going away, and the partition a key is written to against `kafka-clients`. Needs podman | `crates/connector-kafka/tests/broker_sink_writer.rs` |
+| KF9 | Kafka sink exactly-once fault tests against a real broker and real processes: death between pre-commit and commit, in the commit before the request and after the broker applied it, a restore from an earlier checkpoint, a second commit, a taken-over transaction, a broker restart and a broker that is down at the commit; no record lost or duplicated and only the lingering transactions aborted. Needs podman | `crates/connector-kafka/tests/broker_sink_fault.rs` |
+| KF10 | Kafka sink behind `SinkWriterOperator`, `CommitterOperator` and the checkpoint coordinator with a checkpoint directory on disk: every record of a completed checkpoint exactly once, a real second process restoring from the pointer on disk, a committer that dies at the commit, a bounded job, a broker restart. Needs podman | `crates/connector-conformance/tests/kafka_sink_end_to_end.rs` |
 | FF8 | Sink building blocks against the Flink classes on OpenJDK 25: `SimpleVersionedStringSerializer`, `DefaultRollingPolicy`, `SimpleStringEncoder` | `crates/connector-files/tests/sink_common.rs` |
 | FF9 | `DateTimeBucketAssigner`, `ZoneId.of` and the `DateTimeFormatter` pattern letters that need no locale against the Flink class and OpenJDK 25, with the differences of the bundled time zone database pinned | `crates/connector-files/tests/date_time_bucket_assigner.rs` |
 | FF10 | File sink writer and buckets: `FileWriterBucket`, `FileWriter` (rolling, restore, merge for rescaling, processing time, context) | `crates/connector-files/tests/sink_writer.rs` |
@@ -108,25 +112,24 @@ Mappings to the pinned Flink files are in the
 real native task execution. The supplied Tokio runtime and manager must stay alive
 until tasks are joined.
 
-The Kafka source tests that need a broker (KF2 to KF6) start an Apache Kafka container with
+The Kafka tests that need a broker (KF2 to KF6 and KF8 to KF10) start an Apache Kafka container with
 podman and are `#[ignore]`d, because `scripts/check` is Rust-only; run them with
 `crates/connector-kafka/tests/broker-tests`. They are not part of the Rust-only gate.
 
 Not implemented: connector definitions and configuration, record formats
 other than the line-text format and CSV (JSON, Avro, Parquet, ORC), row-credit flow control,
-post-commit topology, the compaction of the file sink, decompression of compressed files, the
-Kafka sink and the Kafka source's topic-pattern subscriber, metrics and lineage.
+post-commit topology, the compaction of the file sink, decompression of compressed files,
+the Kafka sink's `POOLING` naming strategy, table factory, metrics and lineage, and the Kafka source's topic-pattern subscriber, metrics and lineage.
 
 ## Kafka client feasibility
 
-Recoverable Kafka sink commitment is **unsupported through the inspected public
-APIs and remains unqualified**. The inspected baseline is rust-rdkafka 0.39.0 /
-rdkafka-sys 4.10.0+2.12.1 / bundled librdkafka 2.12.1; librdkafka 2.16.0 was also
-inspected. These APIs expose ordinary transactions, but no supported public
-export/import/resume lifecycle for fresh-process commitment of an authorized
-pending transaction without row replay. Ordinary initialization aborts a previous
-in-progress transaction; it can await completion if commit had already begun,
-which does not close the publication-before-first-commit crash window.
+The inspected baseline is rust-rdkafka 0.39.0 / rdkafka-sys 4.10.0+2.12.1 / bundled
+librdkafka 2.12.1; librdkafka 2.16.0 was also inspected. These APIs expose ordinary
+transactions, but no supported public export/import/resume lifecycle for fresh-process
+commitment of an authorized pending transaction without row replay. Ordinary
+initialization aborts a previous in-progress transaction; it can await completion if
+commit had already begun, which does not close the publication-before-first-commit
+crash window.
 
 Primary API evidence:
 
@@ -136,11 +139,36 @@ Primary API evidence:
 - [Flink's private Java-client recovery technique](https://github.com/apache/flink-connector-kafka/blob/2960af0eb26dfac3e224f5edf1db6f867888c62f/flink-connector-kafka/src/main/java/org/apache/flink/connector/kafka/sink/internal/FlinkKafkaInternalProducer.java#L249-L339)
   is not a supported public Rust recovery API.
 
-This is source/API evidence for the sink. The pinned Rust pair is adopted for the Kafka
-source (owner decision; the source reads, commits offsets and recovers from its
-checkpoint, which needs no transaction), qualified by the tests above; it is still not a
-solution for the sink. Any client extension or native qualification
-work for the sink requires owner approval; the required recovery guarantee is not weakened.
+The pinned Rust pair is adopted for the Kafka source (owner decision; the source reads,
+commits offsets and recovers from its checkpoint, which needs no transaction) and for the
+writing side of the Kafka sink. The owner approved one extension for the sink, which closes
+the gap above without weakening the recovery guarantee and without a new dependency:
+
+- **What it is.** `koral-connector-kafka` sends the one request the client cannot: `EndTxn`
+  (after `FindCoordinator` for the transaction coordinator and `ApiVersions`), with the
+  transactional id, producer id and epoch **recorded in the committable by the writer at
+  pre-commit**, over a plain TCP connection. The writer uses one `librdkafka` transactional
+  producer per transaction and closes it at pre-commit; the producer id and epoch come from
+  `librdkafka`'s statistics report, which is the only place it exposes them.
+  A committable can then be committed by any process, and a committed transaction can be
+  committed again. Flink's error classes are kept: retriable errors retry the request later,
+  fenced, invalid-state and unknown-producer errors fail the request, anything else fails the
+  attempt.
+- **What it qualifies.** Exactly-once delivery of the Kafka sink is qualified for **plaintext
+  clusters** (no TLS, no SASL: the pinned `librdkafka` is built without them and the coordinator
+  client does not speak them; a `security.protocol` other than `PLAINTEXT` is refused), with
+  the `INCREMENTING` naming strategy and the `PROBING` abort strategy, on brokers that offer
+  `FindCoordinator` v1 and `EndTxn` v1 (tested on `apache/kafka:4.0.0`). The `POOLING` naming
+  strategy needs the listing of open transactions, which the approval does not cover.
+- **What it costs.** A producer per transaction (no producer pool), up to 100 ms added to a
+  pre-commit and to each probe of the abort strategy while the statistics report arrives, and a
+  connection per commit.
+- **How it is tested.** KF7 to KF10: the scripted broker, real-broker crash tests with real
+  processes between pre-commit and commit and in the commit, restores from earlier
+  checkpoints, a broker restart, and the runtime end to end with a checkpoint directory on disk.
+
+Recorded in the [deviations table](flink-port.md) and the
+[crate README](../crates/connector-kafka/README.md).
 
 ## SQL runtime requirements
 
@@ -179,9 +207,9 @@ work for the sink requires owner approval; the required recovery guarantee is no
 
 ## Additional engine requirements
 
-The file sink, the Kafka sink, TUMBLE/HOP/SESSION lifecycle, bounded backend resources,
+The file sink at the engine level, TUMBLE/HOP/SESSION lifecycle, bounded backend resources,
 RocksDB capture/restore, checkpoint coordination/storage, actual process
-and Kafka recovery, and state larger than RAM are also **not implemented or
+recovery of a composed job, and state larger than RAM are also **not implemented or
 validated**. Executable architecture enforcement exists for the populated contract
 workspace only. Feature-level checks do not replace
 composed-query or actual-executable qualification. Application-specific acceptance
