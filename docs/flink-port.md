@@ -4,17 +4,20 @@ Read this before touching connectors, sinks, sources or `koral-runtime`.
 
 ## The strategy in one paragraph
 
-Koral is a SQL-first streaming engine that does not exist yet. Everything at its
-**edges** — connectors and the operator drivers that run them — is a faithful port of
-Apache Flink, because Flink has run that design in production for a decade. The
-**engine** in the middle (SQL, values, operators, state) is Koral's own, not a port.
-Today only the edges exist. Flink is the source of truth for the edges; the engine
-adapts to it, not the reverse, except where SQL semantics force a difference.
+Koral is Apache Flink's architecture specialised as a native SQL engine. Every layer
+defaults to Flink: connectors, operators, stream tasks, state, timers, checkpointing and the
+job graph. The specialisation changes only the planner (Calcite and code generation become the
+binder and native operators), types and serialisation (`TypeSerializer` becomes SQL-typed rows
+and versioned codecs), and the Java-only machinery (classloading, UDFs, the DataStream API).
+Flink is the source of truth; a deviation outside those three needs a Rust-forced or Java-only
+reason and the owner's approval. The layer map is in
+[ARCHITECTURE.md](../ARCHITECTURE.md#flink-layer-map). The status of each unit is in
+"What exists" below and in the support matrix.
 
 Pinned reference: `apache/flink` commit `c48b1f1746dfd8d38858fd35468f5ab90797513d`.
 Clone it outside the repository (for example `git clone https://github.com/apache/flink
 /tmp/flink && git -C /tmp/flink checkout c48b1f17…`). Read the Java and its tests; do
-not work from memory or from Koral's older designs.
+not work from memory or from anything other than the pinned source.
 
 Pinned Kafka connector reference: `apache/flink-connector-kafka` tag `v5.0.0`, commit
 `2960af0eb26dfac3e224f5edf1db6f867888c62f` (built against Flink 2.1.0 and `kafka-clients`
@@ -29,9 +32,8 @@ Pinned Kafka connector reference: `apache/flink-connector-kafka` tag `v5.0.0`, c
 2. **Nothing Flink lacks, unless a concrete problem demands it.** Flink has run
    without it for ten years. Do not add checks, states, protocols or abstractions
    "in case". Add one after a real failure, with the failure recorded in the change.
-   An earlier, much heavier Koral design (prepare/release/epoch/authorization
-   handshakes, ticketed `Participant` ports, fingerprinted bindings, a checkpoint
-   authority crate) was deleted for exactly this reason. Do not rebuild it.
+   A Koral-only protocol needs a concrete failure that Flink's design does not handle,
+   recorded with the change that adds it.
 3. **Deviations need the owner.** Differences caused by Rust, by Koral's SQL values or
    by our interfaces are allowed, but the owner approves them. Do not decide silently.
    Bring the question as a short discussion with a recommendation, not a menu.
@@ -49,11 +51,18 @@ Pinned Kafka connector reference: `apache/flink-connector-kafka` tag `v5.0.0`, c
 
 ## What deviates from Flink, and why
 
-Only these are SQL-first or Rust-forced. Anything else is a bug or needs approval.
+Only these are Rust-forced, Java-only or specific to the SQL specialisation. Anything else is a bug or needs the owner's approval. The deviations of the layer map in ARCHITECTURE.md are repeated here where the code shows them.
 
 | Deviation | Reason |
 |---|---|
 | `koral-types`: typed Arrow `ChangeBatch` with before/after row images, original event clocks, logical change order, exact decimal and nullability checks | SQL semantics must be exact (AGENTS.md). Flink sinks take `RowData` with a `RowKind`, which cannot carry this |
+| Planner: Calcite and code generation are replaced by the binder in `koral-sql` and native operators | Planner specialisation. Flink's planner generates Java operators; Koral binds and plans natively |
+| Stream element is a `ChangeBatch`, and event time is per row (the row's accepted clock), not per element | Type specialisation: the value type is the Arrow `ChangeBatch`; Flink's element is one record. Owner decision (ARCHITECTURE.md, runtime decisions) |
+| Backpressure bounds count rows, not buffers | Typed Arrow batches have no fixed buffer size. Owner decision |
+| State and committable serialization uses versioned Koral codecs in place of `TypeSerializer` and `TypeSerializerSnapshot` | Type and serialisation specialisation; restore checks codec versions |
+| Atomic writes across related state namespaces of one SQL mutation | SQL semantics: a refused mutation leaves no partial change (CONTRACTS.md section 3). Owner decision |
+| Java-only machinery is excluded: classloading and `ServiceLoader`, UDF plumbing, Java serialization of user types, the DataStream API | Java-only; the explicit `FactoryRegistry` and typed scalar functions replace them |
+| Plan-time connector identity: `ConfigurationFingerprint` and `SchemaFingerprint` (versions, no secrets) | Koral's own check of connector bindings before any job runs; Flink validates through catalog identifiers and factory validation. Owner decision (ARCHITECTURE.md, runtime decisions) |
 | Sink `write` takes a borrowed `&ChangeBatch` | Our value type; the runtime owns row ownership and flow control |
 | Committables and writer states are `Vec<u8>` | Flink serializes them at the checkpoint boundary anyway; avoids generics plus a serializer parameter on `dyn` traits |
 | Synchronous sink traits, `Result<_, SinkError>` | Flink runs sinks on the task mailbox and throws; the Rust equivalents |
@@ -366,7 +375,7 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `ProgressiveTimestampsAndWatermarks`, `NoOpTimestampsAndWatermarks` | `runtime` `source::timestamps` | Done (metrics/alignment/input-activity clocks deferred) |
 | `SourceOperator` | `runtime` `source::operator` | Done (no metrics, alignment, backlog or latency; `SourceReaderState` list wiring is present) |
 | `SourceReaderBase` per-split watermarks behind `SourceOperator` | `connector-conformance` | Done (cross-crate conformance) |
-| `ProcessingTimeService` | `runtime` `processing_time` | Done (contract and deterministic test service; production driver not built) |
+| `ProcessingTimeService` | `runtime` `processing_time` | Done (contract and deterministic test service). The production driver is in `crates/koral/src/time.rs` and moves into the stream task |
 | `Source`, `SplitEnumerator`, `SourceReader`, `Boundedness` | `connector-api` `source` | Done (interfaces) |
 | `SimpleVersionedSerializer`, `SimpleVersionedSerialization` | `connector-api` `io` | Done |
 | `DataOutputSerializer`, `DataInputDeserializer`, `StringValue` strings, nullable strings | `connector-api` `data` | Done (in-memory form) |
@@ -384,7 +393,7 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `CheckpointsCleaner` | `runtime` `checkpoint::cleaner` | Done; cleanup runs on the injected executor |
 | `SavepointRestoreSettings`, `RecoveryClaimMode`, `CheckpointProperties.forUnclaimedSnapshot` | `runtime` `checkpoint::value` | Done, including `none()` and the configuration conversions. The deprecated `LEGACY` mode is not ported (see the deviations table) |
 | `CheckpointCoordinator.restoreSavepoint` | `runtime` `checkpoint::coordinator` | Done as restore-from-an-explicit-checkpoint-path: resolve the pointer, load and validate the `_metadata`, add the checkpoint to the store, advance the id counter past it, then run the same internal restore as the initial-checkpoint entry point (including the finished-state checker). Statistics, master hooks, shared-state registration and savepoints are deferred; the return type is `io::Result<bool>` (see the deviations table) |
-| `koral-runtime` dependencies are `koral-types`, `koral-connector-api`, `getrandom` =0.3.4, `parking_lot` =0.12.5 and `uuid` =1.29.0; dev-dependencies are the workspace's `arrow-array` and `arrow-schema`; it takes no other external crate | The branch lockfile also changes outside this crate (`tokio` through `koral-connector-base`, and `parking_lot` transitives); those are not `koral-runtime` dependencies |
+| `koral-runtime` dependencies are `koral-types`, `koral-connector-api`, `getrandom` =0.3.4, `parking_lot` =0.12.5 and `uuid` =1.29.0; dev-dependencies are the workspace's `arrow-array`, `arrow-schema` and `tempfile`; it takes no other external crate | The branch lockfile also changes outside this crate (`tokio` through `koral-connector-base`, and `parking_lot` transitives); those are not `koral-runtime` dependencies |
 | `uuid` is used with `default-features = false` and no `v4`/`rng` feature; `ByteStreamStateHandle`'s random handle names are built by filling 16 bytes with the already-pinned `getrandom` (the same call `AbstractId::new_random` uses) and passing them to `uuid::Builder::from_random_bytes`, which is an unconditional `const fn` that sets the version-4/RFC4122 bits itself | The approved dependency is `uuid` (v4), but `uuid`'s own `v4`/`rng` feature pulls a second, incompatible major version of `getrandom` (and `r-efi` with it) alongside the one already pinned for `AbstractId`; building the id from the existing random source keeps a single `getrandom` in the dependency graph. `getrandom::fill`'s failure is treated as a panic, consistent with `AbstractId::new_random`, because Flink's `UUID.randomUUID()` has no catchable failure mode to preserve |
 | Checkpoint storage interfaces and `JobManagerCheckpointStorage` | `runtime` `state::storage` | In-memory storage done, including the durable-metadata-with-inline-state variant (`with_checkpoint_path`/`with_checkpoint_path_and_max_state_size`); savepoint locations deferred |
 | `DefaultOperatorStateBackend` (list part), `PartitionableListState`, `SimpleVersionedListState` | `runtime` `state::operator_state_backend` | Done (split-distributed list only; keyed/broadcast/union state, migration and async/file-merging snapshots deferred) |
@@ -400,7 +409,7 @@ The `connector-base` and `runtime` READMEs list the remaining per-unit mappings.
 | `CommitterOperator`, `CommittableCollector`, committable managers, `CommittableCollectorSerializer` | `runtime` `committer`, `committable` | Done for checkpoint-ordered commits, version-2 state, collector merge and `streaming_committer_raw_states` list wiring; SinkV1 state, metrics, subtask-count rescaling and FLINK-37747 emit synchronization are deferred |
 | `SourceCoordinator`, `SourceCoordinatorContext` | `runtime` `source::coordinator` | Done (see README for non-ports) |
 | `SourceCoordinatorProvider`, `RecreateOnResetOperatorCoordinator` | `runtime` `source::provider`, `coordination` | Done (see README for non-ports) |
-| Checkpoint coordinator and storage, source/sink snapshot wiring | not started | Add when a runtime needs it, following Flink's barrier and notify-complete model |
+| Checkpoint coordinator, checkpoint storage, subtask checkpoint coordinator, barrier handler | `runtime` `checkpoint`, `checkpointing`, `state`, `stream_task` | Done as ported units, exercised by tests. The production snapshot path is the composition root's single-task driver (`crates/koral/src/runner.rs`) and moves into the stream task |
 | `Factory`, `FormatFactory`, `DynamicTableFactory` and the source, sink and format factory interfaces, `ChangelogMode`, `ObjectIdentifier`, `ValidationException`, the source, sink and format interfaces, `SourceProvider`, `SinkV2Provider` | `table-factory` | Done. `FactoryUtil` and the test fixtures (`test_utils`, behind the `test-utils` feature) are done for table sources, sinks and formats |
 | `RowKind` | `connector-api` `types` | Done |
 | `GenericRowData`, `GenericArrayData`, `StringData`, `DecimalData`, `TimestampData`, `LogicalType`/`LogicalTypeRoot`/`RowType` over an Arrow schema, `java.math.BigDecimal` parsing | `table-factory` `data`, `logical_type`, `big_decimal` | Done for what a record format reads and writes (see the deviations table and the README) |
@@ -419,10 +428,24 @@ upstream paths and the per-unit mapping are in the crate READMEs and the
 
 ## Not ported, on purpose
 
-Flink's planner, general operators, keyed, broadcast and union state backends,
-execution-graph scheduler, RPC and deployment, rescaling, metrics, post-commit
-topology, SinkV1 legacy and global committer. The engine will have its own versions
-of the ones we need.
+Java-only surface: classloading and `ServiceLoader` discovery, Java serialization of user
+types, UDF plumbing, the DataStream API and `TypeInformation`.
+
+Planner: Calcite parsing, optimisation and code generation. The binder and native operators
+replace them (SQL specialisation).
+
+Distributed runtime: `JobMaster`, the scheduler and execution-graph failover, RPC and
+deployment, rescaling and slot management. Koral runs one process at parallelism one.
+
+Legacy: SinkV1, the global committer, the savepoint `LEGACY` claim mode and compatibility
+with Flink's older state formats.
+
+Deferred, not excluded: metrics, the post-commit topology, unaligned checkpoints, keyed,
+broadcast and union state (keyed state is needed for aggregates), and file merging.
+
+The SQL operators (Calc, group aggregate, window, join) are not excluded. They are
+table-runtime operators on the stream operator contract, and Koral ports them as its own
+operator families.
 
 ## How to port a unit
 
@@ -438,12 +461,28 @@ of the ones we need.
 
 ## Next steps
 
-1. Rebuild the checkpoint storage of `koral-runtime` over `connector-api::fs::FileSystem`,
+1. Stream task and operator contracts: port `StreamOperator`, `OneInputStreamOperator`, `Input`,
+   `Output`, `ChainingOutput` and the `OperatorChain` data path. The source, sink writer and
+   committer operators implement them, and the writer emits committables through `Output`
+   instead of returning vectors.
+2. Stream task and mailbox: move the task loop, mailbox, barrier handling and processing-time
+   driver from `crates/koral` into `koral-runtime`. Wire the ported subtask checkpoint
+   coordinator, async runnable, task state manager and checkpoint responder, then delete the
+   composition root's single-task driver. Keep RN1, KP2 and SG1 green as the regression net.
+3. Rebuild the checkpoint storage of `koral-runtime` over `connector-api::fs::FileSystem`,
    including moving the runtime's `SnapshotPath` onto `fs::Path`, so that the checkpoint code
    no longer calls the file operations with `std::path` paths.
-2. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117`
-   (passed on rerun and 100/100 repeats; cause unknown).
-3. When a runtime exists: checkpoint barriers, snapshots and `notifyCheckpointComplete`
-   wiring, in Flink's model. Row-based backpressure (previously `RowCredit`) returns
-   when the runtime needs flow control.
-4. Then the compaction of the file sink, and the `POOLING` naming strategy of the Kafka sink if the listing of open transactions is approved.
+4. Executable job graph: replace `LinearPlan` with an operator graph that `koral-sql`
+   translates into `koral-runtime`'s job graph, with generated operator identities and `uid`s.
+   Make the source and sink factories generic so that connectors need no registration in the
+   composition root.
+5. Calc operator: replace the edge adapter with a Calc operator on the operator contract, and
+   add `WHERE` on top of it. Then watermarks end to end, with `WatermarkStrategy` from DDL.
+6. State SPI, timers and keyed state; changelog-mode inference in the planner; then aggregates
+   and windows.
+7. Investigate the one-off failure of `crates/connector-base/tests/fetcher.rs:117` (passed on
+   rerun and 100/100 repeats; cause unknown).
+8. Then the compaction of the file sink, and the `POOLING` naming strategy of the Kafka sink if
+   the listing of open transactions is approved.
+9. Independently: Kafka `EndTxn` hardening (TLS/SASL and later Kafka versions) and the typed
+   runtime error model.

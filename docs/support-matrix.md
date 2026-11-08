@@ -132,8 +132,8 @@ The Kafka tests that need a broker (KF2 to KF6, KF8 to KF10, KF12 and KP2) start
 podman and are `#[ignore]`d, because `scripts/check` is Rust-only; run them with
 `crates/connector-kafka/tests/broker-tests`, which also runs KP2. They are not part of the Rust-only gate.
 
-Not implemented: connector definitions and configuration for any connector but Kafka with CSV (the composition root registers that pair and test models), a file table factory, a record format that carries updates or deletes to a Kafka table (the built-in engine is insert-only), retention across job generations, record formats
-other than the line-text format and CSV (JSON, Avro, Parquet, ORC), row-credit flow control,
+Not implemented: connector definitions and configuration for any connector but Kafka with CSV (the composition root registers that pair and test models), a file table factory, a record format that carries updates or deletes to a Kafka table (the built-in engine is insert-only), retention across job generations, the stream task and operator chain (barriers through operators), operator-identity restore, changelog-mode inference in the planner (the composition root still declares each connector's change mode statically in `crates/koral/src/lib.rs`), record formats
+other than the line-text format and CSV (JSON, Avro, Parquet, ORC), backpressure through bounded row queues and the mailbox,
 post-commit topology, the compaction of the file sink, decompression of compressed files,
 the Kafka sink's `POOLING` naming strategy, metrics and lineage, and the Kafka source's topic-pattern subscriber, metrics and lineage, `topic-pattern` tables, `upsert-kafka`, Kafka metadata columns and ChangeBatch bridging of nested column types.
 
@@ -212,7 +212,7 @@ Recorded in the [deviations table](flink-port.md) and the
 | TM5 | Watermark-driven quiet-key updates | Calendar/aggregate lifecycle | Not implemented |
 | TM6 | Indefinite retention | Retention/state owner | Not implemented |
 | RL1 | Views, CTEs and declared aliases | SQL | Not implemented |
-| RL2 | Typed state tables and primary keys | State-table operator/state API | Not implemented |
+| RL2 | Typed state tables and primary keys | State-table operator on the runtime state SPI | Not implemented |
 | RL3 | Keyed lookups, MERGE and captured changes | Serial state owner | Not implemented |
 | RL4 | Bounded expressions/local queries inside state updates | Serial state owner/local-query | Not implemented |
 | RL5 | Coherent accepted-event result application | Shared change contracts/state owner | Not implemented |
@@ -223,10 +223,6 @@ Recorded in the [deviations table](flink-port.md) and the
 
 ## Additional engine requirements
 
-The file sink at the engine level, TUMBLE/HOP/SESSION lifecycle, bounded backend resources,
-RocksDB capture/restore, checkpoint coordination/storage, actual process
-recovery of a composed job, and state larger than RAM are also **not implemented or
-validated**. Executable architecture enforcement exists for the populated contract
-workspace only. Feature-level checks do not replace
+The file sink at the engine level, TUMBLE/HOP/SESSION lifecycle, bounded backend resources, RocksDB capture/restore, state larger than RAM, operator-identity restore, changelog-mode inference in the planner, watermark strategies from DDL, and the runtime-owned job loop and stream task are also **not implemented or validated**. Checkpoint coordination and storage are implemented as ported units and driven by the composition root for one linear job (CP1 to CP20, RN1). Actual process recovery of that composed job is validated only by KP2, an ignored podman test run outside `scripts/check`. Barriers do not yet pass through operators, and the restore check compares the whole-plan fingerprint (JD1). The runner discards checkpoint state after any acknowledge or await error (`crates/koral/src/runner.rs`); the target rule is in CONTRACTS.md section 9. Executable architecture enforcement exists for the populated contract workspace only. Feature-level checks do not replace
 composed-query or actual-executable qualification. Application-specific acceptance
 remains external and does not define engine business rules.

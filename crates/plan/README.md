@@ -1,6 +1,6 @@
 # Plan
 
-Types only: the typed boundary between the planner and the runtime for a linear job,
+Types only: the typed boundary between the SQL binder and the executable graph for a linear job,
 `source -> column projection -> sink`. The crate parses no SQL and links no concrete
 connector. It depends on `koral-types`, `koral-connector-api` (configuration) and
 `koral-table-factory` (the Flink factory and `ConfigOption` model, the factory registry
