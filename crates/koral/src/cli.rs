@@ -1,0 +1,109 @@
+//! The thin command line: arguments in, the same [`Engine`] API called, exit code out.
+//! It owns no SQL execution and no recovery protocol.
+
+use crate::engine::Engine;
+use crate::runner::{JobConfig, Outcome, StopHandle};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const USAGE: &str = "usage: koral run --job-dir <dir> [--restore <checkpoint>] \
+[--checkpoint-interval-ms <n>] <script.sql>";
+
+/// A parsed command line.
+#[derive(Debug)]
+pub struct RunCommand {
+    pub script: PathBuf,
+    pub config: JobConfig,
+}
+
+/// Parses `args` (without the program name).
+pub fn parse(args: &[String]) -> Result<RunCommand, String> {
+    let mut args = args.iter();
+    match args.next().map(String::as_str) {
+        Some("run") => {}
+        Some(other) => return Err(format!("unknown command '{other}'")),
+        None => return Err("missing command".into()),
+    }
+    let mut job_dir = None;
+    let mut restore = None;
+    let mut interval = None;
+    let mut script = None;
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match arg.as_str() {
+            "--job-dir" => job_dir = Some(PathBuf::from(value("--job-dir")?)),
+            "--restore" => restore = Some(PathBuf::from(value("--restore")?)),
+            "--checkpoint-interval-ms" => {
+                let text = value("--checkpoint-interval-ms")?;
+                let millis = text
+                    .parse::<u64>()
+                    .map_err(|_| "--checkpoint-interval-ms is not a number".to_owned())?;
+                interval = Some(Duration::from_millis(millis));
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown option '{flag}'")),
+            path => {
+                if script.replace(PathBuf::from(path)).is_some() {
+                    return Err("more than one script".into());
+                }
+            }
+        }
+    }
+    let mut config = JobConfig::new(job_dir.ok_or("--job-dir is required")?);
+    config.restore_from = restore;
+    if let Some(interval) = interval {
+        config.checkpoint_interval = interval;
+    }
+    Ok(RunCommand {
+        script: script.ok_or("a script is required")?,
+        config,
+    })
+}
+
+/// Runs the command line against `engine`. Returns the process exit code: 0 when the job
+/// finished or was stopped with its final checkpoint committed, 1 when it failed, 2 for a
+/// usage error.
+pub fn run(args: &[String], engine: &Engine, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let command = match parse(args) {
+        Ok(command) => command,
+        Err(message) => {
+            let _ = writeln!(err, "koral: {message}\n{USAGE}");
+            return 2;
+        }
+    };
+    let script = match std::fs::read_to_string(&command.script) {
+        Ok(script) => script,
+        Err(error) => {
+            let _ = writeln!(err, "koral: cannot read the script: {error}");
+            return 1;
+        }
+    };
+    match engine.run_script(&script, &command.config, &StopHandle::new()) {
+        Ok(report) => {
+            let outcome = match report.outcome {
+                Outcome::Finished => "finished",
+                Outcome::Stopped => "stopped",
+            };
+            let _ = writeln!(
+                out,
+                "{outcome}: job {:032x} generation {}, {} checkpoints, last {}",
+                report.identity.job_id,
+                report.identity.generation,
+                report.checkpoints.len(),
+                report
+                    .last_checkpoint
+                    .as_deref()
+                    .map_or("none".into(), |path| path.display().to_string()),
+            );
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(err, "koral: {error}");
+            1
+        }
+    }
+}

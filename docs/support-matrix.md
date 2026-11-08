@@ -1,11 +1,13 @@
 # Current implementation support
 
 The repository contains Flink connector-infrastructure ports, a sink contract in
-Flink sink2 shape, an in-memory sink conformance model and the SQL value model.
-**End-to-end SQL job execution is not implemented in Koral** (the SQL front end only plans a linear job). There is a Cargo
-workspace, architecture checker, CI workflow and test suite, but no engine
-executable or production connector/backend. Test models are not production
-delivery evidence.
+Flink sink2 shape, an in-memory sink conformance model, the SQL value model, a SQL front end that
+plans one linear job, and a composition root (`koral`, library and thin CLI) that runs that job
+at parallelism one in one process. **End-to-end SQL job execution is proved only against
+test-only connector models**: no file or Kafka table factory is registered, so the CLI's
+built-in engine links no connector and every script fails binding. There is a Cargo workspace,
+architecture checker, CI workflow and test suite, but no production connector or state backend
+behind a SQL job. Test models are not production delivery evidence.
 
 Each requirement must acquire an owning component, concrete test IDs and
 source-bound validation before its status changes.
@@ -103,6 +105,9 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | CSV4 | `CsvRowDataSerializationSchema` and the bulk writer: 19,009 cases compared with the real Flink classes (bytes, stream position after every step, exception chains, buffer boundaries); `Double.toString`, `Float.toString`, ISO date and time, SQL timestamps and base64 on about 34,000 inputs; `BigDecimal` string forms on 6,188 | `crates/format-csv/tests/serialization_schema.rs`, `crates/format-csv/src/java_format.rs`, `crates/table-factory/tests/row_data.rs` |
 | PL1 | Typed plan: column projection (order, field ids, ambiguity, duplicates), schema mapping to external fields, connector definitions frozen against the factory registry (duplicate, missing, ambiguous and role-wrong factories), source and sink resolution through the table factory model with binding identity (component, capability, layout versions, a stable configuration fingerprint that leaves out sensitive options, and a schema/mapping fingerprint), declared-versus-created capability and change-mode checks, restore identity checks, and the linear source-projection-sink graph (schema and nullability across each edge, sink acceptance of the source's change mode). | `crates/plan/tests/projection_and_mapping.rs`, `crates/plan/tests/binding.rs`, `crates/plan/tests/linear_plan.rs` |
 | SQ1 | SQL front end for one linear job: statement splitting, `CREATE TEMPORARY TABLE` with typed columns (exact Arrow types, `NOT NULL`) and a `WITH` map of string options, exactly one `INSERT INTO ... SELECT` of column references with aliases, quoted identifiers and one aliased source table, a session-local catalog (atomic per script), and binding to the `koral-plan` graph with connector, schema, nullability and change-mode checks. Everything else (expressions, `*`, `WHERE`, joins, set operations, constraints, watermarks, other statements) fails with a named planning error. Parsing is `sqlparser` 0.62.0. No SQL is executed | `crates/sql/tests/script.rs`, `crates/sql/tests/session.rs` |
+| RN1 | Composition root and runner for one linear job (`koral`): script bound through the frozen connector registrations; source built from the created table source's provider (downcast, a missing runtime or a mismatched type fails the job before it runs); sink built from its provider; checkpoint coordinator over file-system checkpoint storage with the chain `source -> writer -> committer` as one task; commit only on the coordinator's completion notification; a checkpoint-storage, write or commit failure fails the job; restore through the coordinator with the committer committing the restored checkpoint before the writer or reader exist; bounded input ends through a final checkpoint; a stop requests a final checkpoint and commits it; no state carried between runs. Proved against test-only source and sink models, not a real connector | `crates/koral/tests/job.rs`, `crates/koral/tests/support/mod.rs` |
+| JD1 | Durable job identity and exclusive local ownership: advisory lock, generation advanced durably (temporary file, sync, rename, directory sync) before the attempt runs, corrupt identity refused, leftover temporary ignored, restore refused when the named checkpoint's recorded plan fingerprint differs (or the checkpoint is outside the job directory), one checkpoint directory per generation. A local lock is not a distributed lease | `crates/koral/tests/job_dir.rs`, `crates/koral/tests/job.rs` |
+| CL1 | `koral run` argument parsing and exit codes over the same engine API; no signal handler (a dependency, needs owner approval) | `crates/koral/tests/cli.rs` |
 | DP1 | Dependency roles and the resolved dependency graph, including the native allowance of the Kafka connector (two packages, three names) | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the
@@ -117,7 +122,7 @@ The Kafka tests that need a broker (KF2 to KF6 and KF8 to KF10) start an Apache 
 podman and are `#[ignore]`d, because `scripts/check` is Rust-only; run them with
 `crates/connector-kafka/tests/broker-tests`. They are not part of the Rust-only gate.
 
-Not implemented: connector definitions and configuration, record formats
+Not implemented: connector definitions and configuration for any concrete connector (the composition root only registers test models), Kafka and file table factories, a bytes to `ChangeBatch` value format, signal handling in the CLI, selection of the latest published checkpoint, record formats
 other than the line-text format and CSV (JSON, Avro, Parquet, ORC), row-credit flow control,
 post-commit topology, the compaction of the file sink, decompression of compressed files,
 the Kafka sink's `POOLING` naming strategy, table factory, metrics and lineage, and the Kafka source's topic-pattern subscriber, metrics and lineage.

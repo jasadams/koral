@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/types", "crates/connector-api", "crates/connector-conformance", "crates/connector-base", "crates/connector-files", "crates/connector-kafka", "crates/format-csv", "crates/runtime", "crates/table-factory", "crates/plan", "crates/sql"]
+members = ["crates/types", "crates/connector-api", "crates/connector-conformance", "crates/connector-base", "crates/connector-files", "crates/connector-kafka", "crates/format-csv", "crates/runtime", "crates/table-factory", "crates/plan", "crates/sql", "crates/koral"]
 resolver = "2"
 
 [workspace.package]
@@ -13,6 +13,7 @@ koral-connector-api = { path = "crates/connector-api" }
 koral-runtime = { path = "crates/runtime" }
 koral-table-factory = { path = "crates/table-factory" }
 koral-plan = { path = "crates/plan" }
+koral-sql = { path = "crates/sql" }
 sqlparser = { version = "=0.62.0", default-features = false, features = ["std"] }
 arrow-array = { version = "=55.2.0", default-features = false }
 arrow-schema = { version = "=55.2.0", default-features = false }

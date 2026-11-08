@@ -1,0 +1,29 @@
+[package]
+name = "koral"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+
+[lib]
+name = "koral"
+
+[[bin]]
+name = "koral"
+path = "src/main.rs"
+
+[dependencies]
+koral-types.workspace = true
+koral-connector-api.workspace = true
+koral-table-factory.workspace = true
+koral-plan.workspace = true
+koral-sql.workspace = true
+koral-runtime.workspace = true
+arrow-array.workspace = true
+
+[dev-dependencies]
+arrow-schema.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

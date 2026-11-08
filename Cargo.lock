@@ -395,6 +395,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "koral"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "koral-connector-api",
+ "koral-plan",
+ "koral-runtime",
+ "koral-sql",
+ "koral-table-factory",
+ "koral-types",
+ "tempfile",
+]
+
+[[package]]
 name = "koral-connector-api"
 version = "0.1.0"
 dependencies = [
