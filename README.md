@@ -23,9 +23,13 @@ the [source](crates/connector-api/src/source.rs) and
 [serialized committer driver, reader-side source output and executor
 notifier](crates/runtime/README.md) and the
 [table factory and format interfaces](crates/table-factory/README.md) are implemented, as is the
-[source side of the file connector](crates/connector-files/README.md) (a source reading text
-lines, with checkpoint and restore tested across two operating-system processes).
-There is no engine executable, SQL runtime, file sink, Kafka connector or RocksDB adapter. Model tests do not qualify production I/O.
+[file connector](crates/connector-files/README.md) (a source reading text
+lines and a file sink of rows and bulk formats without compaction, with checkpoint and restore
+tested across two operating-system processes, killed between the write and the commit and
+between the commit and the notification).
+There is no engine executable, SQL runtime, Kafka connector or RocksDB adapter, and no
+encoder or bulk writer for a record format such as CSV or Parquet for the file sink
+(`SimpleStringEncoder` and the `Encoder` and `BulkWriter` traits exist). Model tests do not qualify production I/O.
 No UI or management platform is planned.
 
 ## Check the contracts

@@ -15,33 +15,19 @@
 // Modified for Koral from flink-core core/fs/{FileSystem,FSDataOutputStream}
 // at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 //
-// `LocalFileSystem` is Koral's own small trait, trimmed to four members
-// (`create`/`open`/`delete`/`exists`), not a direct Flink class, so there is
-// no single pinned test class for it. The closest pinned class is
-// `local.LocalFileSystemTest`:
-// - testLocalFilesystem exercises exactly those four members (among others
-//   this trait does not have: mkdirs, listStatus, getFileStatus,
-//   getFileBlockLocations), partly mapped by
-//   create_no_overwrite_then_read_back_round_trips and
-//   exists_and_delete_agree_with_the_real_file_state.
-// - testRenamePath/testRenameNonExistingFile/testRenameFileWithNoAccess/
-//   testRenameToNonEmptyTargetDir: skipped; there is no general `rename`
-//   (`rename_no_replace` has its own tests below).
-// - testConcurrentMkdirs: skipped; `mkdirs` is an internal step of
-//   `create`, not a member of this trait, and this port has no concurrent
-//   writers to the same directory in scope.
-// - testCreatingFileInCurrentDirectoryWithRelativePath: skipped; Koral uses
-//   `std::path::PathBuf` directly, with no relative-path resolution against
-//   a working directory.
-// - testFlushMethodFailsOnClosedOutputStream and its three siblings
-//   (write/int, write/bytes, write/sub-array, getPos): skipped; `FsOutputStream`
-//   has no separate `close()` to call before these, matching
-//   `FsCheckpointStateOutputStream`'s own lack of one.
-// None of its other cases map;
-// these tests instead cover the members the file checkpoint stream factory
-// calls.
+// `LocalFileOperations` is Koral's own injectable trait over the `java.io.File` and `java.nio`
+// calls under Flink's `LocalFileSystem`, not a direct Flink class, so there is no single
+// pinned test class for it: `create`, `open`, `delete`, `exists`, `rename_no_replace`,
+// `is_second_link_of`, `file_size`, `truncate`, `open_for_append`, `mkdirs`, `is_dir` and
+// `delete_directory`. The closest pinned class is `local.LocalFileSystemTest`, whose
+// cases of `FileSystem` itself (rename, concurrent `mkdirs`, a relative path, listing and
+// status) run in `fs_write.rs` against `LocalFileSystem`. The cases of the output stream
+// (`testFlushMethodFailsOnClosedOutputStream` and its siblings) are skipped: `FsOutputStream`
+// closes by value, so a call after `close` does not compile.
+// These tests cover the members the file checkpoint stream factory and the local recoverable
+// writer call.
 
-use koral_runtime::core::fs::{LocalFileSystem, StdFileSystem, WriteMode};
+use koral_connector_api::fs::{LocalFileOperations, StdFileSystem, WriteMode};
 use std::io::{Read, Write};
 
 #[test]
@@ -522,7 +508,7 @@ fn the_input_streams_position_tracks_seeks_and_reads() {
     assert!(input.seek_to(-1).is_err());
 }
 
-/// Flink's `LocalFileSystem.create` always `mkdirs` the parent first.
+/// Flink's `LocalFileOperations.create` always `mkdirs` the parent first.
 #[test]
 fn create_makes_missing_parent_directories() {
     let dir = tempfile::tempdir().unwrap();
@@ -546,7 +532,7 @@ fn opening_a_missing_file_fails() {
     assert!(fs.open(&dir.path().join("missing")).is_err());
 }
 
-/// Flink's `LocalFileSystem.mkdirs`: creates missing parents too, and is
+/// Flink's `LocalFileOperations.mkdirs`: creates missing parents too, and is
 /// a no-op (not an error) if the directory already exists.
 #[test]
 fn mkdirs_creates_missing_parents_and_is_idempotent() {
@@ -572,7 +558,7 @@ fn is_dir_distinguishes_a_file_from_a_directory() {
     assert!(fs.is_dir(&dir.path().join("missing")).is_err());
 }
 
-/// Flink's `LocalFileSystem.delete(path, recursive)` on a directory:
+/// Flink's `LocalFileOperations.delete(path, recursive)` on a directory:
 /// `recursive = true` removes everything in it; `recursive = false`
 /// fails if it is not empty, and succeeds (removing it) if it is.
 #[test]

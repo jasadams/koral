@@ -20,8 +20,11 @@
 //! Behaviour of the injected processing-time service, exercised through the
 //! deterministic test implementation.
 
+use koral_connector_api::processing_time::ProcessingTimeService as _;
 use koral_connector_api::util::clock::Clock;
-use koral_runtime::processing_time::{ProcessingTimeCallback, ProcessingTimeService, TimerHandle};
+use koral_runtime::processing_time::{
+    ProcessingTimeCallback, ProcessingTimeService, TimerHandle, clock_processing_time,
+};
 use koral_runtime::test_utils::TestProcessingTimeService;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -175,9 +178,9 @@ impl Clock for FixedClock {
 
 struct DefaultMethodService;
 
-impl ProcessingTimeService for DefaultMethodService {
-    fn get_clock(&self) -> Arc<dyn Clock> {
-        Arc::new(FixedClock)
+impl koral_connector_api::processing_time::ProcessingTimeService for DefaultMethodService {
+    fn get_current_processing_time(&self) -> i64 {
+        clock_processing_time(self)
     }
 
     fn register_timer(
@@ -186,6 +189,12 @@ impl ProcessingTimeService for DefaultMethodService {
         _target: Box<dyn ProcessingTimeCallback>,
     ) -> Box<dyn TimerHandle> {
         panic!("not used")
+    }
+}
+
+impl ProcessingTimeService for DefaultMethodService {
+    fn get_clock(&self) -> Arc<dyn Clock> {
+        Arc::new(FixedClock)
     }
 
     fn schedule_at_fixed_rate(

@@ -78,3 +78,15 @@ pub mod clock {
         }
     }
 }
+
+/// Flink's `UUID.randomUUID().toString()`, built from the operating system's random source.
+///
+/// Built from `getrandom`, with `uuid` only formatting the bytes, so that `uuid`'s own
+/// random-number features and their separate `getrandom` major version are not pulled in.
+pub fn random_uuid_string() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating-system random source is available");
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}

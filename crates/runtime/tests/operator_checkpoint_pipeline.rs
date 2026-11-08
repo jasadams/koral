@@ -99,7 +99,11 @@ struct TestSink {
 struct TestWriter;
 
 impl SinkWriter for TestWriter {
-    fn write(&mut self, _batch: &ChangeBatch) -> Result<(), SinkError> {
+    fn write(
+        &mut self,
+        _batch: &ChangeBatch,
+        _context: &dyn koral_connector_api::SinkWriterContext,
+    ) -> Result<(), SinkError> {
         Ok(())
     }
 
@@ -125,7 +129,11 @@ impl SinkWriter for TestWriter {
 }
 
 impl Sink for TestSink {
-    fn create_writer(&self, init: WriterInit) -> Result<Box<dyn SinkWriter>, SinkError> {
+    fn create_writer(
+        &self,
+        init: WriterInit,
+        _processing_time_service: std::rc::Rc<dyn koral_connector_api::ProcessingTimeService>,
+    ) -> Result<Box<dyn SinkWriter>, SinkError> {
         self.inits.lock().unwrap().push(init);
         Ok(Box::new(TestWriter))
     }
@@ -235,6 +243,7 @@ fn source_writer_and_committer_state_round_trip_through_the_backend() {
             restored: Vec::new(),
         },
         true,
+        Rc::new(TestProcessingTimeService::new()),
         &writer_context,
     )
     .unwrap();
@@ -262,6 +271,7 @@ fn source_writer_and_committer_state_round_trip_through_the_backend() {
             restored: Vec::new(),
         },
         true,
+        Rc::new(TestProcessingTimeService::new()),
         &restored_writer_context,
     )
     .unwrap();

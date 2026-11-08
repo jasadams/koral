@@ -63,7 +63,11 @@ impl TransactionalSink {
 }
 
 impl Sink for TransactionalSink {
-    fn create_writer(&self, init: WriterInit) -> Result<Box<dyn SinkWriter>, SinkError> {
+    fn create_writer(
+        &self,
+        init: WriterInit,
+        _processing_time_service: std::rc::Rc<dyn koral_connector_api::ProcessingTimeService>,
+    ) -> Result<Box<dyn SinkWriter>, SinkError> {
         let mut writer = Writer {
             subtask: init.subtask,
             next_batch: 0,
@@ -96,7 +100,11 @@ struct Writer {
 }
 
 impl SinkWriter for Writer {
-    fn write(&mut self, batch: &ChangeBatch) -> Result<(), SinkError> {
+    fn write(
+        &mut self,
+        batch: &ChangeBatch,
+        _context: &dyn koral_connector_api::SinkWriterContext,
+    ) -> Result<(), SinkError> {
         self.rows.extend(values(batch));
         Ok(())
     }

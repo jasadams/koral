@@ -7,9 +7,10 @@ Shared Flink-shaped contracts used by `koral-runtime`, `koral-table-factory` and
 | `config` | `flink-core` `configuration.{StructuredOptionsSplitter,ConfigOption,ConfigOptions,FallbackKey,Configuration,DelegatingConfiguration,ReadableConfig,ConfigurationUtils,GlobalConfiguration}` and `util.TimeUtils`; `flink-core-api` `configuration.MemorySize` | Done for the string-backed configuration model and the listed helpers; YAML/config-file loading, binary `IOReadableWritable` serialization, `byte[]` storage, `Properties`, file-writable/YAML output, rich-text descriptions and fallback logging are deferred |
 | `io` | `core.io.{InputStatus,SimpleVersionedSerializer,SimpleVersionedSerialization}` | Done |
 | `data` | `core.memory.{DataOutputSerializer,DataInputDeserializer}`, `types.StringValue` (`writeString`, `readString`), `util.StringUtils` (`writeNullableString`, `readNullableString`) | Done for the in-memory serializers and the `DataOutput` layout |
-| `fs` | `core.fs.{Path,FileStatus,LocatedFileStatus,BlockLocation,FSDataInputStream,FileSystem,FileSystemFactory,FileSystemKind}`, `core.fs.local.*`, and the part of `java.net.URI` that `Path` uses | Done for the read side; see below |
+| `fs` | `core.fs.{Path,FileStatus,LocatedFileStatus,BlockLocation,FSDataInputStream,FSDataOutputStream,FileSystem,FileSystemFactory,FileSystemKind,RecoverableWriter,RecoverableFsDataOutputStream}`, `core.fs.local.*`, and the part of `java.net.URI` that `Path` uses | Done for the read side and the write side of the local file system: `create`, `delete`, `mkdirs`, `rename` and the recoverable writer; see below |
 | `eventtime` | `api.common.eventtime.*` | Done |
-| `sink` | `api.connector.sink2.*` | Done |
+| `sink` | `api.connector.sink2.*` | Done, with `SinkWriter.Context` and the processing time service of `WriterInitContext`; see below |
+| `processing_time` | `api.common.operators.ProcessingTimeService` | Done; the runtime's `ProcessingTimeService` extends it |
 | `source` | `api.connector.source.*` | Done |
 | `types` | `types.RowKind` | Done |
 | `util::clock` | `util.clock.{Clock,SystemClock}` | Done |
@@ -82,21 +83,64 @@ status, block location and input stream follow the Java classes; a local file is
 offset zero without hosts, opening a directory fails with `NotFound` and `(Is a directory)` as
 `FileInputStream` does, and a modification time before 1970 is negative.
 
-Not ported from `core.fs`: the write side (`create`, `delete`, `mkdirs`, `rename`, recoverable
-writers, `FSDataOutputStream`), `FileSystem.initialize` and the plugin manager, the
+The write side of `FileSystem` is `create`, `delete`, `mkdirs`, `rename` and
+`create_recoverable_writer`, which `LocalFileSystem` implements as Flink's does: `create` refuses
+an existing file for `WriteMode::NoOverwrite` (`ErrorKind::AlreadyExists`) and makes the missing
+parent directories, `delete` removes a directory only when it is empty or `recursive` is true and
+reports `false` where a file or directory could not be removed, `mkdirs` fails with
+`AlreadyExists` where a path component is a file, and `rename` replaces an existing target as
+`Files.move(REPLACE_EXISTING)` does, making the destination's parents, and returns `false`
+where the move fails for a missing source, no permission or a non-empty target directory. The
+default `create_recoverable_writer` fails with `ErrorKind::Unsupported` and Flink's message,
+`This file system does not support recoverable writers.`.
+
+`RecoverableWriter`, `RecoverableFsDataOutputStream` and its committer (`RecoverableCommitter`:
+the name `Committer` is the sink contract's) are Flink's interfaces with `ResumeRecoverable`,
+`CommitRecoverable` and their serializers. A recoverable is an `Arc<dyn …>` that a writer
+recognises with `as_any` (Java's `instanceof` and cast) and compares with `equals`; a recoverable
+of another writer panics where Java throws `IllegalArgumentException`. `close` and
+`close_for_commit` take the stream by value, so a write after either does not compile where Java
+throws an `IOException` (`testExceptionWritingAfterCloseForCommit` is not ported for that
+reason). `LocalRecoverableWriter` is the local implementation, over the injectable
+`LocalFileOperations` (the `java.io.File` and `java.nio` calls under `LocalFileSystem`, with
+`StdFileSystem` over `std::fs`); a test replaces the trait to fail one operation. The writer and
+its serializer (`LocalRecoverableSerializer`, Flink's layout) keep their own `std::path` methods,
+which `koral-runtime` calls for the checkpoint metadata file, and implement the traits on top of
+them, converting the `Path`. `tests/fs_write.rs` is Flink's `AbstractRecoverableWriterTest`
+(through `LocalFileSystemRecoverableWriterTest`) and the write cases of `LocalFileSystemTest`;
+`tests/local_recoverable_writer.rs` and `tests/file_operations.rs` are the tests of the local
+writer and its operations, with their fault-injection doubles.
+
+`LocalFileOperations::rename_no_replace` never replaces an existing destination (a hard link,
+then the removal of the source), where Flink's `LocalCommitter` calls `Files.move(ATOMIC_MOVE)`,
+which on Linux replaces an existing target: the local committer refuses an existing target
+instead of overwriting a published file.
+
+Not ported from `core.fs`: `FileSystem.initialize` and the plugin manager, the
 `fs.default-scheme` option, the Hadoop fallback and the loading of those plugins, `FileSystemSafetyNet`, the
 limited-connections wrapper, entropy injection, `ByteBufferReadable` (`read(ByteBuffer)` and the
 positional read), `InputStream.available` and `skip`, the deprecated `IOReadableWritable` form
-of `Path`, and the Windows branch of `LocalFileSystem` (the `Path` logic for drives is ported).
-`FSDataInputStream` is `Read` plus `seek` and `get_pos`; a read of zero bytes is Java's `-1`. The
+of `Path`, the Windows branch of `LocalFileSystem` (the `Path` logic for drives is ported),
+`createRecoverableWriter(Map)` and the `initOutPath` methods. `FSDataInputStream` is `Read` plus
+`seek` and `get_pos`; a read of zero bytes is Java's `-1`. The
 user name in the `FileNotFoundException` text comes from `USER` or `LOGNAME`.
 
-`koral-runtime`'s `core::fs` is a second, separate file system abstraction: it serves checkpoint
-storage and carries the write side with recoverable streams. Flink has one `FileSystem`.
-Rebuilding `runtime::core::fs` over this module (and its `SnapshotPath` on `Path`) is deferred;
-the two traits share the method names `open` and `exists` with different signatures and
-eighteen test doubles besides `StdFileSystem` implement the runtime trait. It is the first named next step in
-`docs/flink-port.md`.
+`koral-runtime`'s checkpoint storage still calls `LocalFileOperations` with `std::path` paths
+(it re-exports it as `core::fs::LocalFileSystem`), not `FileSystem` with `Path`, and the
+runtime's `SnapshotPath` is not on `Path`. The two layers are Flink's `FileSystem` and the
+operations under `LocalFileSystem`; rebuilding the checkpoint storage over `FileSystem` is the
+first named next step in `docs/flink-port.md`.
+
+## Sink writer context and processing time
+
+`SinkWriter::write` takes Flink's `SinkWriter.Context` (`SinkWriterContext`: `current_watermark`,
+`timestamp`), and `Sink::create_writer` takes the `ProcessingTimeService` of
+`WriterInitContext.getProcessingTimeService`. The service (`current processing time`, one-shot
+`register_timer`, `ProcessingTimeCallback`, `TimerHandle`) is the `flink-core` interface;
+`koral-runtime`'s service extends it with the clock, the periodic schedules and `quiesce`, as in
+Flink. It is single-threaded, like the mailbox it belongs to: it is shared with `Rc`, so it is
+an argument of `create_writer` and not a field of `WriterInit`, and a `SinkWriter` is no longer
+`Send`.
 
 ## Config utilities
 
