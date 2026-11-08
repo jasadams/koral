@@ -72,15 +72,15 @@
     "semantic_hash": ""
   },
   "ARCHITECTURE.md": {
-    "mtime": 1794175305.698008,
-    "seen": 1794175488.1624248,
-    "ast_hash": "2e9693582d944e309110673d57d0efb4",
+    "mtime": 1794180416.9665272,
+    "seen": 1794180447.6913571,
+    "ast_hash": "d32d5e40000fb714c24db63cc9f90d0b",
     "semantic_hash": ""
   },
   "CONTRACTS.md": {
-    "mtime": 1794175205.2708697,
-    "seen": 1794175246.9385495,
-    "ast_hash": "7f70dc3709ee057831848519dfcf1f54",
+    "mtime": 1794180258.581432,
+    "seen": 1794180293.4606428,
+    "ast_hash": "f4b8ea644d977cb0382c48621c5eae87",
     "semantic_hash": ""
   },
   "CONTRIBUTING.md": {
@@ -462,9 +462,9 @@
     "semantic_hash": ""
   },
   "docs/flink-port.md": {
-    "mtime": 1794175456.0871904,
-    "seen": 1794175488.162502,
-    "ast_hash": "7debd1eae37ea2e498b51172ea214f97",
+    "mtime": 1794180416.9680164,
+    "seen": 1794180447.6914282,
+    "ast_hash": "7486d3df02316837df73aba8e8ca26ff",
     "semantic_hash": ""
   },
   "crates/connector-conformance/tests/source_operator_watermarks.rs": {

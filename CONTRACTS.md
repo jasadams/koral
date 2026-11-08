@@ -83,7 +83,7 @@ or idle unbounded source is not end-of-input. Watermark progress is not raw even
 time; silence does not manufacture progress. Scheduling ticks and wall clocks
 must not replace the SQL event/progress bindings.
 
-Runtime owns scheduling, mailbox execution, row-counted backpressure and barrier alignment (target);
+Runtime owns scheduling, mailbox execution, buffer-bounded backpressure and barrier alignment (target);
 the runner supervises attempts. Operators own SQL lifecycle and mutation semantics. Narrow execution
 contexts expose only the needed state, output, clock/control, resource and metric
 ports, not concrete workers, connectors or a universal service locator.
@@ -196,7 +196,7 @@ it inside that connector.
 
 ## 6. Operators and state backends
 
-The state SPI in `koral-runtime` follows Flink's keyed and operator state contract: state per key group and namespace, operator list state, timers, and snapshot and restore participation. Koral adds ordered scans, cursors and snapshot visibility that every adapter provides, and atomicity across related namespaces of one SQL mutation, which is a deviation (ARCHITECTURE.md, runtime decisions).
+The state SPI in `koral-runtime` follows Flink's keyed and operator state contract: state per key group and namespace, operator list state, timers, and snapshot and restore participation. An operator exception fails the task, which recovers from the last checkpoint, as in Flink. The SQL contract adds scans in SQL value order, snapshot visibility and an atomic write scope across related namespaces; these are not Flink behaviour (ARCHITECTURE.md, runtime decisions).
 Operators own keys, namespaces, overlays, indexes and accepted logical mutations.
 Backends own physical layout/access, native request costs, admission/refusal and
 resource leases. The same operator implementation runs against each adapter.
@@ -267,7 +267,7 @@ permission to reinterpret state under the current implementation.
 
 ## 9. Checkpoint coordinator
 
-`koral-runtime` holds the checkpoint coordinator, the subtask checkpoint coordinator and the file-system checkpoint storage, ported from Flink. Target: the coordinator triggers the sources; barriers flow in-band through the operator chain; each operator snapshots at its barrier; the storage publishes the completed checkpoint; and completion is notified to the operators. The committer commits a checkpoint's committables only on `notify_checkpoint_complete`, and a restore commits the restored checkpoint before the writer or reader exists. A linear job at parallelism one will be one stream task (source, operators, writer, committer) inside `koral-runtime`, driven by its mailbox. Today the composition root runs that chain as one task over this coordinator (`crates/koral/src/runner.rs`); moving the task into `koral-runtime` is the target. The runner selects the restore point from the durable job directory, and the coordinator alone publishes checkpoints (owner decision, ARCHITECTURE.md, runtime decisions). State is discarded only when the publication outcome is known to have failed. There is no worker-leader protocol.
+`koral-runtime` holds the checkpoint coordinator, the subtask checkpoint coordinator and the file-system checkpoint storage, ported from Flink. Target: the coordinator triggers the sources; barriers flow in-band through the operator chain; each operator snapshots at its barrier; the storage publishes the completed checkpoint; and completion is notified to the operators. The committer commits a checkpoint's committables only on `notify_checkpoint_complete`, and a restore commits the restored checkpoint before the writer or reader exists. A linear job at parallelism one will be one stream task (source, operators, writer, committer) inside `koral-runtime`, driven by its mailbox. Today the composition root runs that chain as one task over this coordinator (`crates/koral/src/runner.rs`); moving the task into `koral-runtime` is the target. The coordinator restores from its completed-checkpoint store or from an explicit checkpoint pointer, as Flink does; the durable store is deferred, so today the runner resolves the pointer and the coordinator alone publishes checkpoints. State is discarded only when the publication outcome is known to have failed. There is no worker-leader protocol.
 
 Tasks cannot advance the recovery frontier independently. Source position,
 operator state and sink committables must represent the same cut. Bounded-input

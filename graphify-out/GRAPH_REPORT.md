@@ -1,7 +1,7 @@
 # Graph Report - flink-layer-map  (2026-11-09)
 
 ## Corpus Check
-- 485 files · ~967,244 words
+- 485 files · ~967,453 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 49 file(s) not represented in the graph (top: (none) 20, .a88d5993-77bc-44ce-880b-9f2a43b59ab4 1, .7c0f2bd7-3078-48e8-9af2-d8773fb949c5 1)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `f69f0af2`
+- Built from commit: `a5c5c098`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
