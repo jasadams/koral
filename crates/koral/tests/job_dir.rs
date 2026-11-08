@@ -2,9 +2,23 @@
 
 use koral::{JobDirectory, OwnershipError};
 use std::fs;
+use std::sync::{Mutex, MutexGuard};
+
+/// A test that spawns a process forks this one, and until the child execs it holds a copy of
+/// every descriptor open at that moment, including another test's directory lock: that lock
+/// would then appear held after its owner dropped it. Tests of this file therefore run one at
+/// a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[test]
 fn the_first_owner_creates_an_identity_and_later_owners_keep_it_and_advance_the_generation() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let first = JobDirectory::acquire(dir.path(), 7, None)
         .unwrap()
@@ -21,6 +35,7 @@ fn the_first_owner_creates_an_identity_and_later_owners_keep_it_and_advance_the_
 
 #[test]
 fn the_generation_is_durable_before_the_owner_does_anything_else() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let owner = JobDirectory::acquire(dir.path(), 7, None).unwrap();
     let text = fs::read_to_string(dir.path().join("identity")).unwrap();
@@ -33,6 +48,7 @@ fn the_generation_is_durable_before_the_owner_does_anything_else() {
 
 #[test]
 fn a_directory_has_one_owner_at_a_time_and_dropping_releases_it() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let owner = JobDirectory::acquire(dir.path(), 7, None).unwrap();
 
@@ -57,6 +73,7 @@ fn a_directory_has_one_owner_at_a_time_and_dropping_releases_it() {
 
 #[test]
 fn an_identity_that_does_not_parse_is_refused_and_left_alone() {
+    let _serial = serial();
     for garbage in [
         "".to_owned(),
         "koral-job 2\nid=00000000000000000000000000000001\ngeneration=1\nplan=0000000000000007\n".to_owned(),
@@ -75,6 +92,7 @@ fn an_identity_that_does_not_parse_is_refused_and_left_alone() {
 
 #[test]
 fn a_crashed_writers_temporary_file_is_never_read_as_the_identity() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     JobDirectory::acquire(dir.path(), 7, None).unwrap();
     fs::write(dir.path().join("identity.tmp"), "torn").unwrap();
@@ -102,6 +120,7 @@ fn checkpoint_of(dir: &std::path::Path, generation: u64, job_id: u128) -> std::p
 
 #[test]
 fn a_restore_is_judged_against_the_plan_of_the_checkpoint_it_names() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let job = JobDirectory::acquire(dir.path(), 7, None)
         .unwrap()
@@ -126,6 +145,7 @@ fn a_restore_is_judged_against_the_plan_of_the_checkpoint_it_names() {
 
 #[test]
 fn a_checkpoint_outside_the_job_directory_cannot_be_judged_and_is_refused() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let job = JobDirectory::acquire(dir.path(), 7, None)
@@ -151,6 +171,7 @@ fn a_checkpoint_outside_the_job_directory_cannot_be_judged_and_is_refused() {
 
 #[test]
 fn each_generation_records_its_plan_beside_its_checkpoints() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let owner = JobDirectory::acquire(dir.path(), 0xabc, None).unwrap();
     assert_eq!(
@@ -161,6 +182,7 @@ fn each_generation_records_its_plan_beside_its_checkpoints() {
 
 #[test]
 fn an_exhausted_generation_counter_is_refused() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("identity"),
@@ -179,6 +201,7 @@ fn an_exhausted_generation_counter_is_refused() {
 
 #[test]
 fn each_generation_has_its_own_checkpoint_directory() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let first = JobDirectory::acquire(dir.path(), 7, None)
         .unwrap()
@@ -187,11 +210,14 @@ fn each_generation_has_its_own_checkpoint_directory() {
         .unwrap()
         .checkpoint_directory();
     assert_ne!(first, second);
-    assert!(first.starts_with(dir.path()) && second.starts_with(dir.path()));
+    // The directory is resolved, so a symlinked temporary directory is compared resolved.
+    let root = dir.path().canonicalize().unwrap();
+    assert!(first.starts_with(&root) && second.starts_with(&root));
 }
 
 #[test]
 fn a_checkpoint_without_published_metadata_or_a_plan_record_is_told_apart_from_a_foreign_one() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let job = JobDirectory::acquire(dir.path(), 7, None)
         .unwrap()
@@ -217,6 +243,7 @@ fn a_checkpoint_without_published_metadata_or_a_plan_record_is_told_apart_from_a
 
 #[test]
 fn the_latest_checkpoint_is_the_highest_published_id_of_the_highest_generation() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(JobDirectory::latest_checkpoint(dir.path()).unwrap(), None);
     let make = |generation: u64, id: u64, published: bool| {
@@ -260,6 +287,7 @@ fn child_holds_the_directory() {
 
 #[test]
 fn another_process_cannot_take_a_directory_while_a_process_owns_it() {
+    let _serial = serial();
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     let dir = tempfile::tempdir().unwrap();
