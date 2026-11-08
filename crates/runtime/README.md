@@ -5,7 +5,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 
 | Module | Flink unit | Role |
 |---|---|---|
-| `sink_writer::SinkWriterOperator` | `streaming.runtime.operators.sink.SinkWriterOperator` | Drives one writer on its task: write, flush and prepare at barriers, watermark, end of input; `open_with_context`/`snapshot_state_to_context` use the `writer_raw_states` list |
+| `sink_writer::SinkWriterOperator` | `streaming.runtime.operators.sink.SinkWriterOperator` | Drives one writer on its task: write (with the element's timestamp and the current watermark as `SinkWriter.Context`), flush and prepare at barriers, watermark, end of input; `open` and `open_with_context` give the writer the task's processing time service; `open_with_context`/`snapshot_state_to_context` use the `writer_raw_states` list |
 | `committable` | `sink.committables.CommittableCollector`, `CheckpointCommittableManagerImpl`, `SubtaskCommittableManager`, `CommittableMessage` | Groups committables by checkpoint and subtask; commits a checkpoint only when every subtask has reported |
 | `committable::CommittableCollectorSerializer` | `sink.committables.CommittableCollectorSerializer` | Version-2 committer state: magic number, checkpoint/subtask/request lists, retry counts and request states |
 | `committer::CommitterOperator` | `sink.CommitterOperator` | Commits checkpoints as they complete, with retries; `open_with_context`/`snapshot_state_to_context` use the `streaming_committer_raw_states` list and restore at the checkpoint id |
@@ -17,7 +17,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `source::operator::SourceOperator` | `streaming.api.operators.SourceOperator` | Drives one reader: restored splits, registration, operator-event dispatch, snapshots, checkpoint notifications, stop/drain and cached availability; `initialize_state_from_context`/`snapshot_state_to_context` use the `SourceReaderState` list |
 | `streamrecord::StreamRecord` | `streaming.runtime.streamrecord.StreamRecord` | One value with an optional event-time timestamp |
 | `watermarkstatus::WatermarkStatus` | `streaming.runtime.watermarkstatus.WatermarkStatus` | Idle/active status emitted by a source |
-| `processing_time::ProcessingTimeService` | `streaming.runtime.tasks.ProcessingTimeService` | Processing-time service contract: clock, one-shot and periodic timers |
+| `processing_time::ProcessingTimeService` | `streaming.runtime.tasks.ProcessingTimeService` | Processing-time service contract: the clock, the periodic schedules and `quiesce`, on top of `koral_connector_api::processing_time::ProcessingTimeService` (current time, one-shot timers), as in Flink |
 | `coordination` | `operators.coordination.{OperatorCoordinator,ComponentClosingUtils}` | Coordinator/provider/gateway contracts and injected-executor closing |
 | `jobgraph::OperatorId` | `jobgraph.OperatorID` | A `u128` newtype |
 | `source::event` | `source.event.*` | Add-splits, no-more-splits, reader-registration, request-split and wrapped connector events |
@@ -33,8 +33,8 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `checkpoint::subsume` | `checkpoint.CheckpointSubsumeHelper` | Bounded retention with latest/non-savepoint protection |
 | `checkpoint::id_counter` | `checkpoint.{CheckpointIDCounter,StandaloneCheckpointIDCounter}` | Atomic checkpoint id counter starting at 1 |
 | `state::storage` | `runtime.state.{CheckpointStorage,CheckpointStorageAccess,CheckpointStorageLocation,CheckpointStreamFactory,CheckpointStateOutputStream,CompletedCheckpointStorageLocation,StreamStateHandle,StateObject,PhysicalStateHandleID,OperatorStreamStateHandle,OperatorStateHandle.{Mode,StateMetaInfo}}` and `state.memory.{ByteStreamStateHandle,MemCheckpointStreamFactory.MemoryCheckpointOutputStream}` | In-memory checkpoint storage; readable/identified/named state handles (byte and delegating operator-partition kinds) and bounded streams |
-| `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | `LocalFileSystem`/`FsOutputStream` traits and the one production implementation (`StdFileSystem`), over `std::fs` |
-| `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | A recoverable, commit-on-close local file write: a hidden staging file, an atomic no-replace move to publish it (stricter than Flink's own, which silently replaces on this platform), and resuming an open write from a persisted `LocalRecoverable` |
+| `core::fs` | `core.fs.{FileSystem,FSDataOutputStream}`, trimmed to the local file system | Re-exports `koral_connector_api::fs::{LocalFileOperations as LocalFileSystem, FsOutputStream, StdFileSystem, WriteMode}`: the injectable local file operations and the one production implementation over `std::fs`, which now live in `koral-connector-api` with the recoverable writer |
+| `core::recoverable` | `core.fs.local.{LocalRecoverable,LocalRecoverableWriter,LocalRecoverableFsDataOutputStream,LocalRecoverableSerializer}` | Re-exports the local recoverable writer of `koral_connector_api::fs`, where it lives with Flink's `RecoverableWriter` interfaces; the checkpoint metadata stream uses it directly |
 | `core::metadata_output_stream` | `runtime.state.filesystem.FsCheckpointMetadataOutputStream` | The checkpoint `_metadata` file's output stream: a `LocalRecoverableFsDataOutputStream` published only once `close_and_finalize_checkpoint` succeeds |
 | `state::filesystem` | `runtime.state.filesystem.{FileStateHandle,RelativeFileStateHandle,FsCheckpointStreamFactory,FsCheckpointStreamFactory.FsCheckpointStateOutputStream,FsCompletedCheckpointStorageLocation}` | File-backed state handles and the file checkpoint stream factory, inlining state below a configurable threshold; pointer-resolved completed-checkpoint locations |
 | `state::filesystem_checkpoint_storage` | `runtime.state.filesystem.{AbstractFsCheckpointStorageAccess,FsCheckpointStorageAccess,FsCheckpointStorageLocation}` and `runtime.state.storage.FileSystemCheckpointStorage` | Durable, directory-based checkpoint storage: `<job-id>/chk-<id>/{shared,taskowned}` and the access/location/top-level-policy types that lay it out |
@@ -467,6 +467,11 @@ synchronously rather than on the async pool; close only cancels futures, so the
 observable state is the same.
 
 ## Local recoverable writes
+
+This section describes the local recoverable writer, which lives in `koral-connector-api`'s
+`fs` module (with `RecoverableWriter`, `RecoverableFsDataOutputStream` and the file operations
+trait) and is re-exported by `core::recoverable` and `core::fs`; its tests moved to
+`koral-connector-api`. The runtime's checkpoint code calls it with `std::path` paths.
 
 `core::recoverable` ports `LocalRecoverableWriter`, `LocalRecoverableFsDataOutputStream`
 and `LocalRecoverableSerializer`. `LocalRecoverableWriter::open` creates a hidden
@@ -904,10 +909,11 @@ not `koral-runtime` dependencies.
 - Legacy SinkV1 committables and the global committer.
 - `hasGloballyReceivedAll` (the summary carries no subtask count; the committer path does not use it).
 - Metrics and the `UserCodeClassLoader` contexts.
-- A production processing-time service. The contract and the deterministic test
-  service are ported; `ProcessingTimeCallback` and `TimerHandle` carry no `Send`
-  bound, so a future driver must run on the caller's task loop rather than on an
-  injected executor thread.
+- A production processing-time service. The contract (`koral_connector_api`'s core service
+  and this crate's extension of it) and the deterministic test service are ported;
+  `ProcessingTimeCallback` and `TimerHandle` carry no `Send` bound, so a future driver must
+  run on the caller's task loop rather than on an injected executor thread. A sink writer
+  that registers timers is therefore not `Send` either.
 - `SourceOperator` metrics, watermark alignment and reported watermarks,
   back-pressure input-activity clocks, latency markers, backlog attributes and
   concurrent execution attempts.

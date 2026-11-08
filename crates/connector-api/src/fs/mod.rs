@@ -16,16 +16,33 @@
 // FSDataInputStream,FileSystemFactory,Path,UnsupportedFileSystemSchemeException}.java
 // and core/fs/local/*.java at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! Flink's `org.apache.flink.core.fs`, read side: [`Path`], [`FileStatus`],
+//! Flink's `org.apache.flink.core.fs`: [`Path`], [`FileStatus`],
 //! [`BlockLocation`], [`FsDataInputStream`], the [`FileSystem`] contract with its
 //! scheme registry, and the local file system over `std::fs`.
 //!
-//! The write side (`create`, `delete`, `mkdirs`, `rename`, recoverable writers) is
-//! not ported here; `koral-runtime`'s `core::fs` serves checkpoint storage.
+//! The write side is [`FsOutputStream`], `create`, `delete`, `mkdirs`, `rename` and
+//! `create_recoverable_writer`, with the [`RecoverableWriter`] contract and its local
+//! implementation over the injectable [`LocalFileOperations`].
 
+mod file_io;
 mod local;
+mod local_recoverable;
 mod path;
+mod recoverable;
 mod uri;
+
+pub use file_io::{
+    FsOutputStream, LocalFileOperations, StateInputStream, StdFileSystem, WriteMode,
+};
+pub use local_recoverable::{
+    LocalCommitter, LocalRecoverable, LocalRecoverableFsDataOutputStream,
+    LocalRecoverableSerializer, LocalRecoverableWriter,
+};
+pub use recoverable::{
+    CommitRecoverable, CommitRecoverableSerializer, RecoverableCommitter,
+    RecoverableFsDataOutputStream, RecoverableWriter, ResumeRecoverable,
+    ResumeRecoverableSerializer,
+};
 
 pub use local::{
     LocalBlockLocation, LocalDataInputStream, LocalFileStatus, LocalFileSystem,
@@ -106,7 +123,7 @@ pub enum FileSystemKind {
     ObjectStore,
 }
 
-/// Flink `FileSystem`, read side.
+/// Flink `FileSystem`.
 pub trait FileSystem: Send + Sync {
     /// `getWorkingDirectory`.
     fn get_working_directory(&self) -> Path;
@@ -152,6 +169,30 @@ pub trait FileSystem: Send + Sync {
             Err(error) => Err(error),
         }
     }
+
+    /// `createRecoverableWriter`. Java's default throws `UnsupportedOperationException`; the
+    /// default here is the `ErrorKind::Unsupported` error with its message.
+    fn create_recoverable_writer(&self) -> io::Result<Arc<dyn RecoverableWriter>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This file system does not support recoverable writers.",
+        ))
+    }
+
+    /// `delete`: removes a file or a directory; `false` when something could not be removed.
+    /// A non-empty directory with `recursive` false is an error.
+    fn delete(&self, f: &Path, recursive: bool) -> io::Result<bool>;
+
+    /// `mkdirs`: creates a directory with its missing parents; `false` when it could not.
+    fn mkdirs(&self, f: &Path) -> io::Result<bool>;
+
+    /// `create`: a stream writing a new file, creating the missing parent directories. Java's
+    /// `FileAlreadyExistsException` for [`WriteMode::NoOverwrite`] is `ErrorKind::AlreadyExists`.
+    fn create(&self, f: &Path, overwrite_mode: WriteMode) -> io::Result<Box<dyn FsOutputStream>>;
+
+    /// `rename`: `false` when the move failed in a way Java's `Files.move` reports as a regular
+    /// failure (a missing source, no permission, a non-empty target directory).
+    fn rename(&self, src: &Path, dst: &Path) -> io::Result<bool>;
 
     /// `isDistributedFS`.
     fn is_distributed_fs(&self) -> bool;

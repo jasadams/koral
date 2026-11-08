@@ -472,6 +472,7 @@ impl Sink for NoopSink {
     fn create_writer(
         &self,
         _init: koral_connector_api::WriterInit,
+        _processing_time_service: std::rc::Rc<dyn koral_connector_api::ProcessingTimeService>,
     ) -> Result<Box<dyn koral_connector_api::SinkWriter>, koral_connector_api::SinkError> {
         Err(io::Error::other("no writer").into())
     }

@@ -23,6 +23,7 @@ use crate::source::{DataOutput, SharedDataOutput};
 use crate::streamrecord::StreamRecord;
 use crate::watermarkstatus::WatermarkStatus;
 use koral_connector_api::eventtime::{Watermark, WatermarkOutput};
+use koral_connector_api::processing_time::ProcessingTimeService as _;
 use koral_connector_api::util::clock::Clock;
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -545,11 +546,7 @@ impl Default for TestProcessingTimeService {
     }
 }
 
-impl ProcessingTimeService for TestProcessingTimeService {
-    fn get_clock(&self) -> Arc<dyn Clock> {
-        Arc::new(self.inner.clock.clone())
-    }
-
+impl koral_connector_api::processing_time::ProcessingTimeService for TestProcessingTimeService {
     fn get_current_processing_time(&self) -> i64 {
         self.inner.clock.get()
     }
@@ -566,6 +563,12 @@ impl ProcessingTimeService for TestProcessingTimeService {
             return Self::mock_handle();
         }
         self.enqueue(timestamp, target, None)
+    }
+}
+
+impl ProcessingTimeService for TestProcessingTimeService {
+    fn get_clock(&self) -> Arc<dyn Clock> {
+        Arc::new(self.inner.clock.clone())
     }
 
     fn schedule_at_fixed_rate(

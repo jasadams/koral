@@ -1,17 +1,25 @@
-# File connector, source side
+# File connector
 
-A port of the source side of Flink's `flink-connector-files`
-(`org.apache.flink.connector.file.src`, pinned at
-`apache/flink` `c48b1f1746dfd8d38858fd35468f5ab90797513d`): `FileSource` and its builder,
+A port of Flink's `flink-connector-files` and `flink-file-sink-common`
+(pinned at `apache/flink` `c48b1f1746dfd8d38858fd35468f5ab90797513d`).
+
+The **source** side (`org.apache.flink.connector.file.src`): `FileSource` and its builder,
 the splits and their serializers, the bounded and continuous split enumerators, the split
 assigners, the file enumerators, the stream and bulk formats, `StreamFormatAdapter`, the
-file source reader, and the line-text format. The sink (`sink/**`) and the table integration
-(`table/**`) of the Flink module are not part of this crate: Koral has no file sink and no table runtime
-(`koral-table-factory` holds only the factory interfaces), and the table classes need
-`RowData`, the catalog and the planner.
+file source reader, and the line-text format.
 
-The crate depends on `koral-connector-api` and `koral-connector-base` and on Tokio, whose
-runtime handle the reader's fetcher tasks run on. It does not depend on `koral-runtime`.
+The **sink** side (`sink::`, `org.apache.flink.connector.file.sink` and
+`org.apache.flink.streaming.api.functions.sink.filesystem`): `FileSink` with its row format
+(`Encoder`) and bulk format (`BulkWriter`) builders, the bucket assigners, the rolling policies,
+the part file naming, the in-progress and pending file writers over the recoverable writer of
+`koral-connector-api`, `FileWriter` with its buckets and their state, and `FileCommitter`
+with `FileSinkCommittable`. Compaction is deferred (see below). The table integration
+(`table/**`) of the Flink module is not part of this crate: the table classes need `RowData`,
+the catalog and the planner (`koral-table-factory` holds only the factory interfaces).
+
+The crate depends on `koral-connector-api`, `koral-connector-base` and `koral-types`, on Tokio,
+whose runtime handle the reader's fetcher tasks run on, and on `jiff` for the time zones of
+`DateTimeBucketAssigner` (see below). It does not depend on `koral-runtime`.
 The file system it reads through is the read side of Flink's `core.fs` that
 `koral-connector-api::fs` ports, with `Path`, `FileStatus`, `BlockLocation`,
 `FSDataInputStream` and the local file system.
@@ -66,6 +74,29 @@ after its checkpoint read again.
 The Rust methods keep Flink's names in snake case. Getters Flink calls `getX` are `get_x`;
 Flink's accessors without a prefix (`path()`, `offset()`, `length()`) keep it.
 
+## Sink classes
+
+| Flink class | Rust | State |
+|---|---|---|
+| `FileSink`, `RowFormatBuilder`, `DefaultRowFormatBuilder`, `BulkFormatBuilder`, `DefaultBulkFormatBuilder` | `FileSink<IN>`, `DefaultRowFormatBuilder`, `DefaultBulkFormatBuilder` (aliased `RowFormatBuilder`, `BulkFormatBuilder`) | Done without compaction. `FileSink<ChangeBatch>` implements the Koral `Sink` contract |
+| `FileSinkCommittable`, `FileSinkCommittableSerializer` | same names | Done, with the compacted-file field; versions 1 and 2 are read, version 2 is written |
+| `committer.FileCommitter` | `FileCommitter<IN>` | Done |
+| `writer.FileWriter` | `FileWriter<IN>` | Done without metrics |
+| `writer.FileWriterBucket`, `FileWriterBucketFactory`, `DefaultFileWriterBucketFactory` | same names | Done |
+| `writer.FileWriterBucketState`, `FileWriterBucketStateSerializer` | same names | Done; versions 1, 2 and 3 are read, version 3 is written |
+| `compactor.**`, `SupportsPreCommitTopology` | not ported | Deferred (see below) |
+| `BucketAssigner` (+ `Context`) | `BucketAssigner`, `BucketAssignerContext` | Done |
+| `BasePathBucketAssigner`, `DateTimeBucketAssigner` | same names | Done; the pattern letters whose output depends on the locale are deferred |
+| `SimpleVersionedStringSerializer` | `SimpleVersionedStringSerializer` | Done |
+| `RollingPolicy`, `CheckpointRollingPolicy`, `DefaultRollingPolicy`, `OnCheckpointRollingPolicy` | same names; `CheckpointRollingPolicy` is a trait and `RollOnEveryCheckpoint` makes a `RollingPolicy` of it | Done |
+| `OutputFileConfig` (+ builder), `PartFileInfo` | same names | Done |
+| `InProgressFileWriter` (+ `InProgressFileRecoverable`, `PendingFileRecoverable`), `BucketWriter` (+ `PendingFile`), `WriterProperties` | same names | Done |
+| `AbstractPartFileWriter`, `OutputStreamBasedPartFileWriter` (+ the two recoverables, the two recoverable serializers, `OutputStreamBasedBucketWriter`, `OutputStreamBasedPendingFile`) | `OutputStreamBasedPartFileWriter`, `OutputStreamBasedPendingFileRecoverable`, `OutputStreamBasedInProgressFileRecoverable`, their serializers, `OutputStreamBasedBucketWriter` and the trait `PartWriterFactory` for its two abstract methods | Done without the compaction methods |
+| `RowWisePartWriter`, `RowWiseBucketWriter` | same names | Done |
+| `BulkPartWriter`, `BulkBucketWriter`, `BulkWriter` (+ `Factory`) | `BulkPartWriter`, `BulkBucketWriter`, `BulkWriter`, `BulkWriterFactory` | Done |
+| `Encoder`, `SimpleStringEncoder` | same names | Done for UTF-8, US-ASCII and ISO-8859-1 |
+| `CompactingFileWriter`, `OutputStreamBasedCompactingFileWriter`, `RecordWiseCompactingFileWriter` | not ported | Deferred with compaction |
+
 ## Tests
 
 The Flink tests are ported into `tests/`; every file starts with the Flink files it ports.
@@ -84,6 +115,15 @@ The Flink tests are ported into `tests/`; every file starts with the Flink files
 | `FileSourceTextLinesITCase` (reading lines) | `tests/text_line.rs`; the mini-cluster job is replaced by `file_source_end_to_end.rs` |
 | `DynamicFileSplitEnumeratorTest` | not ported with the class |
 | `FileSourceHeavyThroughputTest` | not ported: a JVM throughput benchmark |
+| `DateTimeBucketAssignerTest` | `tests/date_time_bucket_assigner.rs`, with 10,432 generated cases (the pattern letters `F` and `g` included) compared with the Flink class and OpenJDK 25 (`ZoneId.of`, offsets and every locale-free pattern letter) |
+| `FileWriterBucketTest`, `FileWriterTest` | `tests/sink_writer.rs` (`testTableRollingOnProcessingTime` tests the table sink's policy and is run with `DefaultRollingPolicy`'s intervals; `testNumberRecordsOutCounter` needs the metrics that are deferred) |
+| `FileCommittableSerializerTest`, `FileWriterBucketStateSerializerTest`, `FileCommitterTest` | `tests/sink_serializers.rs` |
+| `FileWriterBucketStateSerializerMigrationTest`, `FileSinkCommittableSerializerMigrationTest`, `OutputStreamBasedPartFileRecoverableMigrationTest` | `tests/sink_migration.rs`, on the snapshots that Flink wrote (`tests/fixtures/flink-sink-resources`) |
+| (the serializers of the sink) | `tests/sink_serializers_differential.rs`: 738 generated recoverables, bucket states and committables of two seeds, serialized and read back, byte for byte against the pinned Flink sink classes on OpenJDK 25 (with `flink-core` 1.20.1 for `Path`, `DataOutputSerializer` and the local recoverable, since the pinned `flink-core` needs guava 33 to compile) |
+| `FileSinkTest` | `tests/file_sink.rs`, which also runs the row and bulk formats on real files |
+| (`SimpleVersionedStringSerializer`, `DefaultRollingPolicy`, `SimpleStringEncoder`) | `tests/sink_common.rs`, 2,567 generated cases against the Flink classes |
+| `StreamingExecutionFileSinkITCase`, `BatchExecutionFileSinkITCase` | `crates/connector-conformance/tests/file_sink_end_to_end.rs`: the sink behind `SinkWriterOperator` and `CommitterOperator`, killed by `abort` between the write and the commit, between the commit and the notification and in the middle of a commit, and restored in a second process; every row is published once, in order, and no staging file is left; and the cleanup of an earlier checkpoint's in-progress file by the commit |
+| `FileSinkMigrationITCase`, the compactor tests and ITCases, `FileSinkSpeculativeITCase` | not ported: savepoint migration between Flink versions, compaction (deferred) and speculative execution |
 
 Flink's `testFileWithMultipleBlocks` for the block-splitting enumerators compares its expected
 splits with themselves, so that it passes whatever the enumerator returns; the ports compare the
@@ -121,6 +161,27 @@ Every difference from Flink, with the reason.
 | `PendingSplitsCheckpointSerializer` rejects negative counts and lengths with `InvalidData` | Java fails with `NegativeArraySizeException` or `IllegalArgumentException` |
 | `FileSourceSplit::with_reader_position`, `CheckpointedPosition::new` and the other constructors panic on Java's `checkArgument` failures | The failures are programming errors in Flink too |
 | `Path`'s constructors return `Result<_, PathError>` instead of panicking | They parse user-supplied strings; Flink's pinned `PathTest` asserts the exception |
+
+### Sink
+
+| Difference | Reason |
+|---|---|
+| `with_bucket_factory` takes the factory by value, and `withNewBucketAssigner` refuses every factory whose type is not exactly `DefaultFileWriterBucketFactory` (`TypeId`), as Java compares the class; a factory held as `Arc<dyn FileWriterBucketFactory>` cannot be passed | The type must be known to be compared, and no other type can pass for the default |
+| Compaction is not ported: `enableCompact`, `disableCompact`, `addPreCommitTopology`, the `compactor` package, `CompactingFileWriter` and its two subclasses, `asOutputStream`, `ensureWriteType`, `openNewCompactingFile`. `FileSinkCommittable` keeps its compacted-file field and the committer deletes that file | Deferred: compaction needs a pre-commit topology of the runtime that does not exist. The committable and its serializer stay compatible with the version Flink writes |
+| `FileWriter` has no metric group and no `numRecordsOut` counter; `HDFS` options (`disableLocalWriting`) and `createRecoverableWriter(Map)` are absent | Deferred: there are no metric groups, and only the local file system is supported |
+| `FileSink<IN>` is generic as in Flink, but only `FileSink<ChangeBatch>` implements the Koral `Sink`: its writer states and its committables are bytes, written with their serializer's version (`SimpleVersionedSerialization`). An `Encoder<ChangeBatch>` or a `BulkWriter` for a format is not part of this crate | The Koral sink contract carries bytes and `ChangeBatch` rows; the formats belong to the format crates |
+| `FileWriter` is not `Send` and registers its bucket inspection timer with the shared, single-threaded processing time service. The timer holds the writer weakly; an `IOException` in the callback panics | Flink runs the writer on its task's mailbox. Rust cannot hand the writer to a callback that is stored in the service otherwise, and the callback has no way to return an error that Flink's service would handle |
+| Exceptions: Flink's `IOException` is `io::Error`; a failed `checkArgument` or `checkState` (a bucket check interval that is not positive, a merge of two buckets with different paths, a recoverable of another writer, `persist` of a bulk part writer, `withNewBucketAssigner` after a customized bucket factory) panics with Java's message where Java has one (`checkState` has none: the merge of two buckets with different paths panics with the exception's name); a null that `checkNotNull` would refuse cannot occur | No ported caller catches them |
+| `BulkWriter.Factory.create` receives a `PartOutputStream`, a shared handle to the part file's stream; the part writer and the bulk writer both use it | Java shares the stream object. After `closeForCommit` or `dispose` a write through it fails with an `io::Error` (`Stream closed.`) where Java's closed stream fails |
+| The pending files that old bucket states keep per checkpoint are in an ordered map; the files of a restored bucket are therefore committed in checkpoint order | Java keeps them in a `HashMap`, whose iteration order is unspecified |
+| `RecoverableFsDataOutputStream.closeForCommit` and `close` take the stream by value; `dispose` closes quietly and a part writer's write after `closeForCommit` fails | A write after either does not compile for the stream itself; the part writer holds the stream in an option |
+| `NoOpRecoverableFsDataOutputStream.persist` and `NoOpCommitter.getRecoverable` of the sink tests return a `NoOpRecoverable` | Java returns `null`, which Rust cannot hold |
+| A recoverable's `equals` is a method on `CommitRecoverable` and `PendingFileRecoverable`, and a recoverable's `hashCode` is not ported | Java compares recoverables with `Objects.equals`; nothing hashes them |
+| `SimpleStringEncoder` encodes UTF-8, US-ASCII and ISO-8859-1 under every name OpenJDK 25 gives them; another character set (UTF-16 and UTF-32, windows-125x, ISO-8859-2 to -16, the CJK sets) fails at the first element with the `UnsupportedCharsetException` text | Deferred: the other encoders are tables or algorithms of their own. `IllegalCharsetNameException` is reproduced for names Java refuses as illegal |
+| `DateTimeBucketAssigner` formats with `DateTimeFormatter.ofPattern(...).withZone(...)` as OpenJDK 25: every pattern letter whose output does not depend on the locale (`u y D M L Q q d F g H h K k m s S n N A V Z X x p`, quoting, optional sections, reserved characters and the `IllegalArgumentException` texts) is reproduced. The letters that print text or use a week definition (`G E a e c Y w W B z v O`, `Z`/`O` with four letters, and `M L Q q` with three or more letters) fail with a `PatternError::Unsupported` at the first element | Deferred: Java takes their text or week rules from the default locale and the CLDR data, which the workspace does not have |
+| Time zones are those of `jiff` with its bundled database: `ZoneId::of` reads offsets, `Z`, `UTC`/`GMT`/`UT` with an offset and region ids as Java does, and rejects the ids of `jiff`'s database that Java's lacks (`EST`, `MST`, `HST`, `ROC`, `Factory`; `GMT+0` and `GMT-0` are read as offsets). `ZoneId::system_default` is the zone `jiff` finds for the host (`TZ`, `/etc/localtime`), `GMT` when it has no name. An instant after year 9999 takes the offset of the same moment 400 years earlier, a multiple of the calendar's cycle, as the rules after the last transition repeat in both libraries; one before year -9999 takes the first offset | A time zone database is needed and `jiff` is the one approved for the workspace. Its database is not the JDK's: see the next two rows |
+| The 13 `SystemV/*` region ids that OpenJDK 25 knows (`SystemV/AST4`, `SystemV/AST4ADT`, `SystemV/CST6`, `SystemV/CST6CDT`, `SystemV/EST5`, `SystemV/EST5EDT`, `SystemV/HST10`, `SystemV/MST7`, `SystemV/MST7MDT`, `SystemV/PST8`, `SystemV/PST8PDT`, `SystemV/YST9`, `SystemV/YST9YDT`) fail with the unknown time-zone text | `jiff`'s database has no such ids and no rules for them are written here |
+| The rules of `jiff-tzdb` 0.1.9 (tzdata 2026e) differ from OpenJDK 25.0.3's (tzdata 2026a) in 15 zones. The list of differences holds 43 distinct zone and instant pairs (54 case rows, since a pair is checked with more than one pattern; the inputs check many more instants of the same zones): `Africa/Casablanca` at 17 instants, the first on 2026-11-18 and 2026-12-23, then from 2028 (Java's offset is one hour later), and `Africa/El_Aaiun` at one instant in the year-9999 cycle; `America/Edmonton`, `America/Vancouver` and `America/Winnipeg` at 5 instants each from 2026-11-18 to the year-9999 cycle, and `America/Rainy_River`, `America/Inuvik`, `America/Yellowknife`, `Canada/Central`, `Canada/Mountain` and `Canada/Pacific` at the one instant of the year-9999 cycle: `jiff` keeps their summer offset in winter; `CST6CDT`, `EST5EDT`, `MST7MDT` and `PST8PDT` before their first transition (checked in 1874: Java gives the mean time of the city they link to). `America/Toronto` and `Europe/Paris` agree at the same instants | A bundled database is a snapshot of tzdata, and the snapshots differ. The list in `tests/fixtures/date_time_bucket_assigner_differences.txt` is the differences of the checked inputs, and no more than that: other instants of the same zones differ too, and no other zone differed in the checks made. The test compares the list with the differences it finds, so that a database update that fixes one fails it until the list is updated |
 
 The differences in the file system and serialization modules the crate relies on are in the
 `koral-connector-api` README.

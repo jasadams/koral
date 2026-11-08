@@ -73,6 +73,31 @@ impl SimpleVersionedSerialization {
         Ok(out)
     }
 
+    /// `writeVersionAndSerialize(serializer, datum, out)`: appends the version, the length and the
+    /// serialized datum to `out`.
+    pub fn write_version_and_serialize_to<E>(
+        serializer: &dyn SimpleVersionedSerializer<E>,
+        datum: &E,
+        out: &mut crate::data::DataOutputSerializer,
+    ) -> io::Result<()> {
+        out.write(&Self::write_version_and_serialize(serializer, datum)?);
+        Ok(())
+    }
+
+    /// `readVersionAndDeSerialize(serializer, in)`: reads the version, the length and the datum
+    /// from the current position of `input`.
+    pub fn read_version_and_deserialize_from<E>(
+        serializer: &dyn SimpleVersionedSerializer<E>,
+        input: &mut crate::data::DataInputDeserializer<'_>,
+    ) -> io::Result<E> {
+        let version = input.read_int()?;
+        let length = input.read_int()?;
+        let length = usize::try_from(length)
+            .map_err(|_| io::Error::other("corrupt data, negative length field"))?;
+        let data = input.read_fully(length)?;
+        serializer.deserialize(version, &data)
+    }
+
     /// Serializes the version and a list of data into a new byte array.
     pub fn write_version_and_serialize_list<E>(
         serializer: &dyn SimpleVersionedSerializer<E>,

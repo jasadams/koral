@@ -19,6 +19,7 @@
 // Savepoint cases are deferred with savepoints; the priority rules they exercise
 // are covered with checkpoints (forced before non-forced, user before periodic).
 
+use koral_connector_api::processing_time::ProcessingTimeService as _;
 use koral_runtime::checkpoint::{
     CheckpointException, CheckpointFailureReason, CheckpointProperties, CheckpointRequestDecider,
     CheckpointRetentionPolicy, CheckpointTriggerRequest, CheckpointType,
