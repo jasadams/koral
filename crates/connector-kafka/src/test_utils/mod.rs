@@ -77,6 +77,49 @@ fn podman_ok(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// A broker that the tests of a file share: it starts with the first test that asks for it and
+/// stops when the last one is done with it.
+pub struct SharedBroker {
+    slot: std::sync::Mutex<std::sync::Weak<Broker>>,
+}
+
+impl SharedBroker {
+    pub const fn new() -> Self {
+        Self {
+            slot: std::sync::Mutex::new(std::sync::Weak::new()),
+        }
+    }
+
+    pub fn acquire(&self) -> std::sync::Arc<Broker> {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(broker) = slot.upgrade() {
+            return broker;
+        }
+        let broker = std::sync::Arc::new(Broker::start());
+        *slot = std::sync::Arc::downgrade(&broker);
+        broker
+    }
+}
+
+impl Default for SharedBroker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A record read back from a topic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrainedRecord {
+    pub partition: i32,
+    pub offset: i64,
+    pub key: Option<Vec<u8>>,
+    pub value: Option<Vec<u8>>,
+    pub timestamp: Option<i64>,
+}
+
 /// A running broker.
 pub struct Broker {
     name: String,
@@ -144,6 +187,9 @@ impl Broker {
             // partitions empty.
             ("KAFKA_LOG_RETENTION_MS", "-1".to_owned()),
             ("KAFKA_LOG_FLUSH_INTERVAL_MESSAGES", "1".to_owned()),
+            // the Kafka sink's default transaction timeout is one hour, above the broker's
+            // default maximum of 15 minutes
+            ("KAFKA_TRANSACTION_MAX_TIMEOUT_MS", "7200000".to_owned()),
         ] {
             args.extend(env(key, value));
         }
@@ -375,6 +421,98 @@ impl Broker {
                 }
             }
         }
+    }
+
+    /// The state the broker's transaction coordinator holds for a transactional id, such as
+    /// `Ongoing`, `CompleteCommit` or `CompleteAbort`; `None` if the id is unknown to it.
+    pub fn transaction_state(&self, transactional_id: &str) -> Option<String> {
+        let bootstrap = self.bootstrap_servers();
+        let output = podman(&[
+            "exec",
+            &self.name,
+            "/opt/kafka/bin/kafka-transactions.sh",
+            "--bootstrap-server",
+            &bootstrap,
+            "list",
+        ]);
+        if !output.status.success() {
+            return None;
+        }
+        // a header line, then one line per transaction:
+        // TransactionalId, Coordinator, ProducerId, TransactionState
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let columns: Vec<&str> = line.split_whitespace().collect();
+                (columns.len() == 4 && columns[0] == transactional_id)
+                    .then(|| columns[3].to_owned())
+            })
+            .next()
+    }
+
+    /// Every record of the topic that a consumer reads from the beginning, partition by
+    /// partition, with the given isolation level: `read_committed` reads up to the last stable
+    /// offset.
+    pub fn drain_topic(&self, topic: &str, read_committed: bool) -> Vec<DrainedRecord> {
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", self.bootstrap_servers())
+            .set("group.id", "drain")
+            .set("enable.auto.commit", "false")
+            .set("enable.partition.eof", "true")
+            .set(
+                "isolation.level",
+                if read_committed {
+                    "read_committed"
+                } else {
+                    "read_uncommitted"
+                },
+            )
+            .create()
+            .expect("create the draining consumer");
+        let metadata = consumer
+            .fetch_metadata(Some(topic), Duration::from_secs(30))
+            .expect("fetch the topic metadata");
+        let partitions: Vec<i32> = metadata
+            .topics()
+            .iter()
+            .filter(|t| t.name() == topic)
+            .flat_map(|t| t.partitions().iter().map(|p| p.id()))
+            .collect();
+        let mut assignment = rdkafka::topic_partition_list::TopicPartitionList::new();
+        for partition in &partitions {
+            assignment
+                .add_partition_offset(
+                    topic,
+                    *partition,
+                    rdkafka::topic_partition_list::Offset::Beginning,
+                )
+                .expect("assign a partition");
+        }
+        consumer.assign(&assignment).expect("assign the partitions");
+        let mut records = Vec::new();
+        let mut at_end = std::collections::HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while at_end.len() < partitions.len() {
+            assert!(Instant::now() < deadline, "draining {topic} timed out");
+            match consumer.poll(Duration::from_millis(200)) {
+                None => {}
+                Some(Ok(message)) => {
+                    use rdkafka::Message;
+                    records.push(DrainedRecord {
+                        partition: message.partition(),
+                        offset: message.offset(),
+                        key: message.key().map(<[u8]>::to_vec),
+                        value: message.payload().map(<[u8]>::to_vec),
+                        timestamp: message.timestamp().to_millis(),
+                    });
+                }
+                Some(Err(rdkafka::error::KafkaError::PartitionEOF(partition))) => {
+                    at_end.insert(partition);
+                }
+                Some(Err(error)) => panic!("draining {topic} failed: {error}"),
+            }
+        }
+        records
     }
 
     /// The offsets of the end of every partition, through the broker's own tool: the

@@ -27,6 +27,7 @@ pub mod enumerator;
 pub mod reader;
 mod retry;
 mod serde_utils;
+pub mod sink;
 pub mod source;
 pub mod split;
 #[cfg(any(test, feature = "test-utils"))]
