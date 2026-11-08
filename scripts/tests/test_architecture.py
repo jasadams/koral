@@ -131,6 +131,24 @@ class ArchitectureTests(FixtureCase):
         with self.assertRaisesRegex(ValueError, 'test support'):
             ARCH.check(root, policy)
 
+    def test_plan_is_classified_and_cannot_import_test_support(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='plan')
+        ARCH.check(root, policy)
+        policy['koral-types']['role'] = 'conformance'
+        with self.assertRaisesRegex(ValueError, 'test support'):
+            ARCH.check(root, policy)
+
+    def test_plan_edges_follow_the_allow_list(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='plan', policy_edge=False)
+        with self.assertRaisesRegex(ValueError, 'direct edge'):
+            ARCH.check(root, policy)
+
+    def test_plan_policy_allows_only_contracts(self):
+        policy = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
+        self.assertEqual(policy['koral-plan']['role'], 'plan')
+        self.assertEqual(sorted(policy['koral-plan']['allows']), ['koral-connector-api', 'koral-table-factory', 'koral-types'])
+        self.assertEqual(policy['koral-plan']['external'], ['arrow-schema'])
+
     def test_connector_is_classified_and_cannot_import_test_support(self):
         root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='connector')
         ARCH.check(root, policy)

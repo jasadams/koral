@@ -1,0 +1,81 @@
+# Plan
+
+Types only: the typed boundary between the planner and the runtime for a linear job,
+`source -> column projection -> sink`. The crate parses no SQL and links no concrete
+connector. It depends on `koral-types`, `koral-connector-api` (configuration) and
+`koral-table-factory` (the Flink factory and `ConfigOption` model, the factory registry
+and `ChangelogMode`).
+
+| Module | Contents |
+|---|---|
+| `schema` | `ColumnProjection` (ordered selection keeping each column's `FieldId`), `SchemaMapping` (column to external field name, every column once) |
+| `binding` | `ConnectorDefinition`, `BindingRegistryBuilder` and `BindingRegistry`, `TableDeclaration`, `BindingIdentity`, `SourceNode`, `SinkNode` |
+| `graph` | `LinearPlan`, `PlanNode`, `sink_accepts` |
+| `error` | `PlanError`, a typed error; no variant carries an option value |
+
+## Flow
+
+1. The composition root builds a `FactoryRegistry` and, for each connector, a
+   `ConnectorDefinition`: the factory identifier, `ConnectorVersions` (component,
+   capability, layout) and the `ChangelogMode` the connector produces as a source or
+   accepts as a sink.
+2. `BindingRegistryBuilder::define` refuses duplicates; `freeze` checks that every
+   declared role has exactly one factory of that identifier.
+3. `resolve_source` / `resolve_sink` take a `TableDeclaration` (schema, options, mapping),
+   find the definition by the `connector` option, create the source or sink with the
+   table factory (`create_dynamic_table_source`/`sink`, which validates the options), and
+   compare what was created with what was declared.
+4. `LinearPlan::new` joins the nodes and checks each edge. After this nothing is looked up
+   by name.
+
+## Decisions
+
+- **Binding identity.** `BindingIdentity` = factory identifier, role, the three versions,
+  a `ConfigurationFingerprint` and a `SchemaFingerprint`. The fingerprint is FNV-1a 64 over length-prefixed
+  option keys and values in key order, leaving out values whose key is sensitive. It
+  detects a changed configuration; it is not a security hash. Rotating a password does
+  not change the identity.
+- **Restore.** A declaration built with `expecting(identity)` must resolve to the same
+  identity, otherwise `VersionMismatch` (naming the kind) or `IdentityMismatch`.
+- **Capabilities.** A definition declares the change mode; the created source (via
+  `ScanTableSource::changelog_mode`) or sink (asked for its own declared mode) must
+  agree, otherwise `CapabilityMismatch`.
+- **Sink acceptance.** The sink is asked `changelog_mode(source_mode)`, as Flink's planner
+  does. Every kind the source produces must be in the answer, and a source with key-only
+  deletes needs a sink that accepts key-only deletes.
+- **Sink columns.** Positional, same Arrow type; a nullable column cannot feed a NOT NULL
+  column. Names do not need to match.
+- **Projection.** A column can be selected once, since a selected column keeps its
+  `FieldId`.
+
+## Not here
+
+SQL parsing and binding, expressions, aggregates and operators, state and checkpoint
+codecs, and any use of the created `DynamicTableSource` / `DynamicTableSink` at run time.
+Persisting a plan is not defined yet; `BindingIdentity` is the part a persisted plan will
+carry.
+
+## Phases and trust
+
+- **Freeze** (composition): every declared role has exactly one factory of that
+  identifier; the configuration's additional sensitive keys are read. A definition whose
+  declared mode disagrees with the factory it names is found at the first `resolve_*` for
+  a table of that connector, because a mode is a property of a created source or sink.
+  Both happen before any job runs.
+- **Versions are declared, not discovered.** The composition root states component,
+  capability and layout versions. The registry compares them with a recorded identity;
+  it cannot tell that a different factory registered under the same identifier and
+  versions behaves differently. Raise a version when behaviour or persisted state
+  changes.
+- **Identity.** Besides the versions it holds a `ConfigurationFingerprint` and a
+  `SchemaFingerprint` (field ids, names, nullability, Arrow types and the external field
+  of each column). A changed option, column or mapping fails a restore with a
+  `VersionMismatch` naming the kind. The configuration fingerprint omits sensitive keys
+  by Flink's substring list plus the configuration's additional keys, and applies no
+  defaults; both digests are 64-bit and detect accidents only.
+- **Nodes are declarations.** `SourceNode` and `SinkNode` clone cheaply and share the
+  created `DynamicTableSource` / `DynamicTableSink`; a runtime creates its own execution
+  state from them. The mapping travels on the node; the table factory sees only the
+  schema and options.
+- A connector needing both roles is one `ConnectorDefinition` with `with_source` /
+  `with_sink`; defining the identifier twice is refused.

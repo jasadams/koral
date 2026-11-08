@@ -31,6 +31,8 @@ between the commit and the notification) and the
 [Kafka connector](crates/connector-kafka/README.md), source and sink (over `rdkafka`, with
 checkpoint, restore, a broker restart and, for the sink, crashes of real processes tested against a real
 broker; exactly-once is qualified for plaintext clusters).
+The [typed plan graph and connector binding](crates/plan/README.md) for a linear
+source-to-sink job exist as types only.
 There is no engine executable, SQL runtime or RocksDB adapter, and no
 bulk writer for a record format such as Parquet for the file sink
 (`SimpleStringEncoder`, the `Encoder` and `BulkWriter` traits and the CSV bulk writer exist). Model tests do not qualify production I/O.
