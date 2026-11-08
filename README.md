@@ -33,6 +33,8 @@ checkpoint, restore, a broker restart and, for the sink, crashes of real process
 broker; exactly-once is qualified for plaintext clusters).
 The [typed plan graph and connector binding](crates/plan/README.md) for a linear
 source-to-sink job exist as types only.
+The [SQL front end](crates/sql/README.md) parses a one-job script and binds it to that
+graph; nothing is executed.
 There is no engine executable, SQL runtime or RocksDB adapter, and no
 bulk writer for a record format such as Parquet for the file sink
 (`SimpleStringEncoder`, the `Encoder` and `BulkWriter` traits and the CSV bulk writer exist). Model tests do not qualify production I/O.

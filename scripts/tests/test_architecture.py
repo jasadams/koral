@@ -149,6 +149,26 @@ class ArchitectureTests(FixtureCase):
         self.assertEqual(sorted(policy['koral-plan']['allows']), ['koral-connector-api', 'koral-table-factory', 'koral-types'])
         self.assertEqual(policy['koral-plan']['external'], ['arrow-schema'])
 
+    def test_sql_is_classified_and_cannot_import_test_support(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='sql')
+        ARCH.check(root, policy)
+        policy['koral-types']['role'] = 'conformance'
+        with self.assertRaisesRegex(ValueError, 'test support'):
+            ARCH.check(root, policy)
+
+    def test_sql_edges_follow_the_allow_list(self):
+        root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='sql', policy_edge=False)
+        with self.assertRaisesRegex(ValueError, 'direct edge'):
+            ARCH.check(root, policy)
+
+    def test_sql_policy_links_no_implementation_and_pins_one_parser(self):
+        policy = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
+        self.assertEqual(policy['koral-sql']['role'], 'sql')
+        self.assertEqual(sorted(policy['koral-sql']['allows']), ['koral-connector-api', 'koral-plan', 'koral-table-factory', 'koral-types'])
+        self.assertEqual(sorted(policy['koral-sql']['external']), ['arrow-schema', 'sqlparser'])
+        for forbidden in ('koral-runtime', 'koral-connector-files', 'koral-connector-kafka', 'koral-format-csv', 'koral-connector-base'):
+            self.assertNotIn(forbidden, policy['koral-sql']['allows'])
+
     def test_connector_is_classified_and_cannot_import_test_support(self):
         root, policy = self.fixture('[dependencies]\nkoral-types={path="../types"}\n', role='connector')
         ARCH.check(root, policy)

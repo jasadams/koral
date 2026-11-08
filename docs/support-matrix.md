@@ -2,7 +2,7 @@
 
 The repository contains Flink connector-infrastructure ports, a sink contract in
 Flink sink2 shape, an in-memory sink conformance model and the SQL value model.
-**End-to-end SQL job execution is not implemented in Koral.** There is a Cargo
+**End-to-end SQL job execution is not implemented in Koral** (the SQL front end only plans a linear job). There is a Cargo
 workspace, architecture checker, CI workflow and test suite, but no engine
 executable or production connector/backend. Test models are not production
 delivery evidence.
@@ -102,6 +102,7 @@ Run `RUSTC_WRAPPER= scripts/check` for the full gate.
 | CSV3 | Ported Flink tests of the CSV format: type, option and error cases of `CsvRowDataSerDeSchemaTest`, `CsvFormatFactoryTest` (both sides), `CsvBulkWriterITCase`, `CsvReaderFormatTest`, `DataStreamCsvITCase` and `CsvFormatStatisticsReportTest`; bulk format with `ignore-first-line` | `crates/format-csv/tests/flink_ported.rs` |
 | CSV4 | `CsvRowDataSerializationSchema` and the bulk writer: 19,009 cases compared with the real Flink classes (bytes, stream position after every step, exception chains, buffer boundaries); `Double.toString`, `Float.toString`, ISO date and time, SQL timestamps and base64 on about 34,000 inputs; `BigDecimal` string forms on 6,188 | `crates/format-csv/tests/serialization_schema.rs`, `crates/format-csv/src/java_format.rs`, `crates/table-factory/tests/row_data.rs` |
 | PL1 | Typed plan: column projection (order, field ids, ambiguity, duplicates), schema mapping to external fields, connector definitions frozen against the factory registry (duplicate, missing, ambiguous and role-wrong factories), source and sink resolution through the table factory model with binding identity (component, capability, layout versions, a stable configuration fingerprint that leaves out sensitive options, and a schema/mapping fingerprint), declared-versus-created capability and change-mode checks, restore identity checks, and the linear source-projection-sink graph (schema and nullability across each edge, sink acceptance of the source's change mode). | `crates/plan/tests/projection_and_mapping.rs`, `crates/plan/tests/binding.rs`, `crates/plan/tests/linear_plan.rs` |
+| SQ1 | SQL front end for one linear job: statement splitting, `CREATE TEMPORARY TABLE` with typed columns (exact Arrow types, `NOT NULL`) and a `WITH` map of string options, exactly one `INSERT INTO ... SELECT` of column references with aliases, quoted identifiers and one aliased source table, a session-local catalog (atomic per script), and binding to the `koral-plan` graph with connector, schema, nullability and change-mode checks. Everything else (expressions, `*`, `WHERE`, joins, set operations, constraints, watermarks, other statements) fails with a named planning error. Parsing is `sqlparser` 0.62.0. No SQL is executed | `crates/sql/tests/script.rs`, `crates/sql/tests/session.rs` |
 | DP1 | Dependency roles and the resolved dependency graph, including the native allowance of the Kafka connector (two packages, three names) | `scripts/architecture.py`, `scripts/tests/test_architecture.py` |
 
 Mappings to the pinned Flink files are in the

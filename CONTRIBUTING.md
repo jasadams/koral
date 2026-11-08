@@ -5,9 +5,9 @@
 Read [architecture](ARCHITECTURE.md), [interface contracts](CONTRACTS.md), [SQL](SQL.md) and the
 [support matrix](docs/support-matrix.md). The workspace contains shared connector
 contracts, independent test-only models and initial connector-infrastructure
-slices. There is no compiler, job executor, CLI, native connector or state adapter
-yet; the runtime crate contains the Flink-shaped sink writer and committer drivers,
-the source-coordinator executor notifier and the reader-side source output.
+slices. There is a SQL front end that plans one linear job (`koral-sql`), but no job
+executor, CLI, native connector or state adapter yet; the runtime crate contains the
+Flink-shaped sink writer and committer drivers, the source-coordinator executor notifier and the reader-side source output.
 
 Do not create dozens of empty crates. Land real capabilities in independently
 reviewed, tested increments. Establish the dependency checker and supported build

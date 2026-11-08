@@ -47,6 +47,22 @@ the aggregate's own argument and NULL rules apply after filtering. `COUNT(*)`
 counts qualifying rows; `COUNT(x)` excludes NULL arguments. `SUM`, `MIN`, `MAX`
 and ordered selectors retain their own specified NULL and empty-input behavior.
 
+## Session tables and the job statement
+
+A script declares sources and sinks with Flink-compatible DDL and runs as one job:
+
+```sql
+CREATE TEMPORARY TABLE events (id BIGINT NOT NULL, name STRING)
+  WITH ('connector' = '...', 'path' = '...');
+INSERT INTO sink_table SELECT id, name FROM events;
+```
+
+Columns have exact types and `NOT NULL`; `WITH` options are string key/value pairs
+interpreted only by the named connector. A script holds exactly one `INSERT INTO ...
+SELECT` whose select list names columns (aliases and quoted identifiers allowed) of one
+table; the sink is bound by position and type. Expressions, wildcards and every other
+clause fail with a clear error until their sections of this contract are implemented.
+
 ## Relations, changes and native aggregation
 
 `SELECT`, views, nonrecursive `WITH`, declared aliases and qualified field
