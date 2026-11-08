@@ -50,7 +50,7 @@ pub use impl_::{
 pub use pending_splits_checkpoint::{PendingSplitsCheckpoint, PendingSplitsCheckpointSerializer};
 pub use reader::{
     BulkFormat, BulkFormatReader, FETCH_IO_SIZE, RecordIterator, SimpleStreamFormat, StreamFormat,
-    StreamFormatReader, TextLineInputFormat, TextLineReader,
+    StreamFormatReader, TextLineInputFormat, TextLineReader, decode_utf8_like_java,
 };
 pub use source::{
     AbstractFileSource, ContinuousEnumerationSettings, FileSource, FileSourceBuilder,

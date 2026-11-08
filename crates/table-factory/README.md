@@ -1,8 +1,8 @@
 # Table factory interfaces
 
 Ports the factory and format interfaces of Flink's `flink-table-common`
-(`c48b1f1746dfd8d38858fd35468f5ab90797513d`). Dependencies are `koral-types` and
-`koral-connector-api`; `arrow-schema` is a dev-dependency used to build test schemas.
+(`c48b1f1746dfd8d38858fd35468f5ab90797513d`). Dependencies are `koral-types`, `koral-connector-api` and `arrow-schema`
+(a normal dependency since the logical types are derived from Arrow schemas).
 
 | Module | Flink unit | State |
 |---|---|---|
@@ -15,6 +15,9 @@ Ports the factory and format interfaces of Flink's `flink-table-common`
 | `connector::source` | `table.connector.source.{DynamicTableSource,ScanTableSource,SourceProvider}` | Done, `SourceProvider` wraps a `Source` of `ChangeBatch` |
 | `connector::sink` | `table.connector.sink.{DynamicTableSink,SinkV2Provider}` | Done, `SinkV2Provider` wraps a `Sink` |
 | `connector::format` | `table.connector.format.{Format,DecodingFormat,EncodingFormat}` | Interfaces only |
+| `data` | `table.data.{RowData,GenericRowData,ArrayData,GenericArrayData,StringData,DecimalData,TimestampData}` | `GenericRowData` (with `RowKind`), `GenericArrayData`, `StringData` (ordered by UTF-16 code units), `DecimalData` (an `i128` unscaled value, numeric equality and order), `TimestampData` (`from_local_date_time` validates the fields like `LocalDateTime.of`) and the `Value` enum for a field. Row and array equality follow Java's boxed equality (`NaN` equals `NaN`, `+0.0` differs from `-0.0`); `Hash` agrees with it. Not covered, deferred until a format needs them: `BinaryRowData` and the binary data layouts, `MapData`, `RawValueData`, the `RowData`/`ArrayData` interfaces with typed getters |
+| `logical_type` | `table.types.logical.{LogicalType,LogicalTypeRoot,RowType,ArrayType,DecimalType,TimeType,TimestampType,LocalZonedTimestampType}` | The type roots and parameters a record format reads, derived from an Arrow `DataType`/`Schema`; `summary_string` for messages. Not covered: the type-system operations, `MULTISET`, `RAW`, `STRUCTURED`, `DISTINCT`, `SYMBOL`, `VARIANT`, `TIMESTAMP WITH TIME ZONE` |
+| `big_decimal` | `java.math.BigDecimal(String)`, `setScale(.., HALF_UP)`, `precision`; `Character.digit` | What `DecimalData.fromBigDecimal` needs, with Java's messages |
 | `factory_util` | `table.factories.FactoryUtil` (`createDynamicTableSource`/`Sink`, `discoverFactory`, `validateFactoryOptions`, `validateUnconsumedKeys`, `getFormatPrefix`, `stringifyOption`, `FactoryHelper`, `TableFactoryHelper`, `DefaultDynamicTableContext`, watermark options) and `table.watermark.WatermarkEmitStrategy` | Done for table sources, sinks and formats |
 | `test_utils` (feature `test-utils`) | the `flink-table-common` test fixtures `FactoryMocks`, `TestDynamicTableFactory`, `TestFormatFactory` and the factories registered with them | Done, with a decoder and encoder type of their own |
 | `registry` | `FactoryUtil` service-loader discovery | `FactoryRegistry`, an explicit registry; no global state. Entries keep the registered type name, for the factory class names Flink prints, and duplicates |

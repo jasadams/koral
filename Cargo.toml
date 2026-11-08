@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/types", "crates/connector-api", "crates/connector-conformance", "crates/connector-base", "crates/connector-files", "crates/runtime", "crates/table-factory"]
+members = ["crates/types", "crates/connector-api", "crates/connector-conformance", "crates/connector-base", "crates/connector-files", "crates/format-csv", "crates/runtime", "crates/table-factory"]
 resolver = "2"
 
 [workspace.package]

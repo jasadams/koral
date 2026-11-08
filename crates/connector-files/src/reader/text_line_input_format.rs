@@ -235,6 +235,15 @@ fn decode_utf8(bytes: &[u8], end_of_input: bool, out: &mut String) -> usize {
     position
 }
 
+/// `new String(bytes, StandardCharsets.UTF_8)`: the text of a whole byte array, malformed input
+/// replaced by U+FFFD with the JDK decoder's rules (a CESU-8 surrogate is one replacement, not
+/// three).
+pub fn decode_utf8_like_java(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    decode_utf8(bytes, true, &mut out);
+    out
+}
+
 /// Flink `TextLineInputFormat`: reads the lines of a text file as strings.
 ///
 /// Lines end with `\n`, `\r` or `\r\n`, as Java's `BufferedReader.readLine`. The reader
