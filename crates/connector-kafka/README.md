@@ -221,8 +221,12 @@ because the engine's source and sink records are typed `ChangeBatch`es and Kafka
   The rows are serialized as Flink's `DynamicKafkaRecordSerializationSchema` does. The sink's changelog mode is the value format's, so a
   plan that sends updates or deletes to an insert-only format (CSV) is refused by the sink acceptance check of `koral-plan`, before any
   job runs.
-- **Round trip.** A changelog read from Kafka and written back turns `-U`/`+U` into `-D`/`+I` (a retraction and a new state), because the
-  engine's transition carries no marker that a pair was an update beyond having both images. The values are exact.
+- **Round trip: row kinds that change.** Reading a changelog from Kafka and writing it back to Kafka changes exactly two kinds:
+  `UPDATE_BEFORE` (`-U`) is written as `DELETE` (`-D`), and `UPDATE_AFTER` (`+U`) is written as `INSERT` (`+I`). `INSERT` and `DELETE`
+  survive unchanged. The cause: the engine's transition carries no marker that a pair was an update beyond having both images, and a
+  record is one change with one image. Row values are exact. A consumer of the written topic that reads the kinds literally sees a
+  delete followed by an insert where the source topic had an update; an insert-only format (CSV) carries no kinds at all and is
+  unaffected.
 - **Key handling.** Exactly Flink's: a key is defined only by `key.format` and `key.fields` (a `PRIMARY KEY` alone defines none, and a
   primary key on an insert-only format is refused). The key columns are projected, encoded as an `INSERT` row by the key format and
   written as the record key; on the source the key columns are filled from the decoded key. `value.fields-include` and
