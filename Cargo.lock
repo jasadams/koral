@@ -448,6 +448,7 @@ dependencies = [
  "koral-connector-api",
  "koral-connector-base",
  "koral-connector-kafka",
+ "koral-types",
  "rdkafka",
  "tokio",
 ]
