@@ -490,6 +490,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "koral-sql"
+version = "0.1.0"
+dependencies = [
+ "arrow-schema",
+ "koral-connector-api",
+ "koral-plan",
+ "koral-table-factory",
+ "koral-types",
+ "sqlparser",
+]
+
+[[package]]
 name = "koral-table-factory"
 version = "0.1.0"
 dependencies = [
@@ -865,6 +877,15 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+
+[[package]]
+name = "sqlparser"
+version = "0.62.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c6d1b651dc4edf07eead2a0c6c78016ce971bc2c10da5266861b13f25e7cec"
+dependencies = [
+ "log",
+]
 
 [[package]]
 name = "syn"
