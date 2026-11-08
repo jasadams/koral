@@ -28,7 +28,8 @@ register its own definition). The Kafka readers need a Tokio runtime: the engine
 (two worker threads, timers on), gives its handle to the table factory, keeps it for its lifetime
 (`EngineBuilder::runtime`) and **enters it for the duration of a job**, because the job loop polls
 a source's availability future on its own thread and that future's timers need a runtime context.
-Dropping an engine drops the runtime after the jobs it ran.
+Dropping an engine drops the runtime after the jobs it ran; a job that panics while its Kafka source
+is open can take up to the source's 30 s close bound to unwind.
 
 ```text
 CREATE TEMPORARY TABLE source (id BIGINT NOT NULL, attr_1 STRING, attr_2 STRING, attr_3 STRING)
@@ -215,11 +216,11 @@ scripts/check test --release -p koral --test kafka_benchmark -- --ignored --noca
 
 Baseline on the development machine (Intel Core i5-8259U, 4 cores/8 threads, 31 GB, Fedora, podman
 5.8.2, Kafka 4.0.0 broker in a host-network container on the same machine as the job and the
-producer, release build, rustc 1.96.0), three runs of the defaults, other work on the machine:
+producer, release build, rustc 1.96.0), four runs of the defaults, other work on the machine:
 
 | Measurement | Result |
 |---|---|
-| Throughput, 200 000 records (17.1 MB payload) | 31 700 to 33 800 records/s (5.9 to 6.3 s), 2.7 to 2.9 MB/s |
+| Throughput, 200 000 records (17.1 MB payload) | 30 700 to 33 800 records/s (5.9 to 6.5 s), 2.6 to 2.9 MB/s |
 | Latency, read-uncommitted, 500 records/s | p50 80 to 310 ms, p90 1.3 to 2.2 s, p99 1.8 to 2.7 s |
 | Latency, read-committed, checkpoint every 1 s | p50 1.5 to 1.8 s, p90 2.8 to 3.8 s, p99 3.3 to 4.3 s, max 3.4 to 4.4 s |
 

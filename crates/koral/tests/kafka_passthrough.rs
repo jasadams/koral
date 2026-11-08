@@ -7,6 +7,8 @@
 //! its run. Every broker container is labelled `koral-connector-kafka-tests=1` and is removed
 //! when the test that started it ends.
 
+mod kafka_support;
+
 use koral::{JobConfig, Outcome, StopHandle, builtin_engine};
 use koral_connector_kafka::test_utils::{Broker, DrainedRecord, SharedBroker};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -97,24 +99,12 @@ fn produce(broker: &Broker, topic: &str, rows: &[Row]) {
 }
 
 fn script(broker: &Broker, topics: &Topics, bounded: bool) -> String {
-    let bound = if bounded {
-        ", 'scan.bounded.mode' = 'latest-offset'"
-    } else {
-        ""
-    };
-    format!(
-        "CREATE TEMPORARY TABLE source (id BIGINT NOT NULL, attr_1 STRING, attr_2 STRING, \
-         attr_3 STRING) WITH ('connector' = 'kafka', 'topic' = '{source}', 'format' = 'csv', \
-         'properties.bootstrap.servers' = '{bootstrap}', 'properties.group.id' = 'passthrough', \
-         'scan.startup.mode' = 'earliest-offset'{bound});\n\
-         CREATE TEMPORARY TABLE sink (attr_1 STRING, attr_2 STRING) WITH ('connector' = 'kafka', \
-         'topic' = '{sink}', 'format' = 'csv', 'properties.bootstrap.servers' = '{bootstrap}', \
-         'sink.delivery-guarantee' = 'exactly-once', 'sink.transactional-id-prefix' = '{prefix}');\n\
-         INSERT INTO sink SELECT attr_1, attr_2 FROM source;\n",
-        source = topics.source,
-        sink = topics.sink,
-        prefix = topics.prefix,
-        bootstrap = broker.bootstrap_servers(),
+    kafka_support::script(
+        &broker.bootstrap_servers(),
+        &topics.source,
+        &topics.sink,
+        &topics.prefix,
+        bounded,
     )
 }
 
@@ -342,7 +332,7 @@ fn a_job_killed_between_checkpoints_restores_without_loss_or_duplicates() {
 
     // First attempt: the first records are committed by a checkpoint, the next are written in
     // the open transaction of the following one, and the process dies (SIGKILL) there.
-    let mut doomed = Process::spawn(directory.path(), &job, "first", &script, false, 3_000);
+    let mut doomed = Process::spawn(directory.path(), &job, "first", &script, false, 8_000);
     wait_until(
         "the first checkpoint's commit",
         Duration::from_secs(60),
@@ -355,13 +345,15 @@ fn a_job_killed_between_checkpoints_restores_without_loss_or_duplicates() {
         Duration::from_secs(60),
         || uncommitted(&broker, &topics.sink) > first.len(),
     );
-    let before_kill = committed(&broker, &topics.sink).len();
     doomed.child.kill().unwrap();
     doomed.wait_for_exit(Duration::from_secs(10));
+    // The kill must come between checkpoints: the second batch is in an open transaction and
+    // no checkpoint has committed it. (The interval is 8 s; if a loaded machine let a
+    // checkpoint in before the kill, this fails and the test is run again.)
     assert_eq!(
-        before_kill,
+        committed(&broker, &topics.sink).len(),
         first.len(),
-        "the kill must come between checkpoints; the checkpoint interval is 3 s. Output:\n{}",
+        "a checkpoint committed the second batch before the kill. Output:\n{}",
         doomed.output()
     );
 

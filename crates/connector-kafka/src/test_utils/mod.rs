@@ -590,32 +590,27 @@ impl Broker {
     }
 }
 
-// The broker image declares anonymous volumes; `rm -v` removes them with the container, as
-// otherwise every broker leaves volumes behind until podman runs out of volume locks.
 /// A consumer following a topic; see [`Broker::tail`].
 pub struct Tail {
     consumer: BaseConsumer,
 }
 
 impl Tail {
-    /// The next record and the instant it was received, waiting up to `timeout`.
-    pub fn next(&self, timeout: Duration) -> Option<(DrainedRecord, Instant)> {
+    /// The next record, waiting up to `timeout`.
+    pub fn next(&self, timeout: Duration) -> Option<DrainedRecord> {
         use rdkafka::Message;
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match self.consumer.poll(remaining.min(Duration::from_millis(50))) {
                 Some(Ok(message)) => {
-                    return Some((
-                        DrainedRecord {
-                            partition: message.partition(),
-                            offset: message.offset(),
-                            key: message.key().map(<[u8]>::to_vec),
-                            value: message.payload().map(<[u8]>::to_vec),
-                            timestamp: message.timestamp().to_millis(),
-                        },
-                        Instant::now(),
-                    ));
+                    return Some(DrainedRecord {
+                        partition: message.partition(),
+                        offset: message.offset(),
+                        key: message.key().map(<[u8]>::to_vec),
+                        value: message.payload().map(<[u8]>::to_vec),
+                        timestamp: message.timestamp().to_millis(),
+                    });
                 }
                 Some(Err(error)) => panic!("tailing failed: {error}"),
                 None if Instant::now() >= deadline => return None,
@@ -625,6 +620,8 @@ impl Tail {
     }
 }
 
+// The broker image declares anonymous volumes; `rm -v` removes them with the container, as
+// otherwise every broker leaves volumes behind until podman runs out of volume locks.
 impl Drop for Broker {
     fn drop(&mut self) {
         let _ = podman(&["rm", "-f", "-v", "-t", "0", &self.name]);

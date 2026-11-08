@@ -5,7 +5,7 @@
 //! as a throughput measurement means a broker) and each ending with a check that the sink holds
 //! exactly what was produced, so a fast run that lost records is a failure, not a result:
 //!
-//! * **Throughput.** `KORAL_BENCH_RECORDS` records (default 200 000, 100-byte values, one
+//! * **Throughput.** `KORAL_BENCH_RECORDS` records (default 200 000, 85-byte values, one
 //!   source partition) are produced first; the bounded job then reads them all. The clock covers
 //!   `Engine::run_script`: startup, the source and sink, the records and the final checkpoint's
 //!   commit. Records per second and megabytes of source payload per second.
@@ -24,6 +24,8 @@
 //! scripts/check test --release -p koral --test kafka_benchmark -- --ignored --nocapture --test-threads=1
 //! ```
 
+mod kafka_support;
+
 use koral::{JobConfig, Outcome, StopHandle, builtin_engine};
 use koral_connector_kafka::test_utils::Broker;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,20 +40,23 @@ fn env_number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn script(broker: &Broker, source: &str, sink: &str) -> String {
-    format!(
-        "CREATE TEMPORARY TABLE source (id BIGINT NOT NULL, attr_1 STRING, attr_2 STRING, \
-         attr_3 STRING) WITH ('connector' = 'kafka', 'topic' = '{source}', 'format' = 'csv', \
-         'properties.bootstrap.servers' = '{bootstrap}', 'properties.group.id' = 'bench', \
-         'scan.startup.mode' = 'earliest-offset' {bound});\n\
-         CREATE TEMPORARY TABLE sink (attr_1 STRING, attr_2 STRING) WITH ('connector' = 'kafka', \
-         'topic' = '{sink}', 'format' = 'csv', 'properties.bootstrap.servers' = '{bootstrap}', \
-         'sink.delivery-guarantee' = 'exactly-once', \
-         'sink.transactional-id-prefix' = 'bench-{sink}');\n\
-         INSERT INTO sink SELECT attr_1, attr_2 FROM source;\n",
-        bootstrap = broker.bootstrap_servers(),
-        bound = "@BOUND@",
+fn script(broker: &Broker, source: &str, sink: &str, bounded: bool) -> String {
+    kafka_support::script(
+        &broker.bootstrap_servers(),
+        source,
+        sink,
+        &format!("bench-{sink}"),
+        bounded,
     )
+}
+
+/// Stops the job when the test ends, however it ends, so a failed assertion does not leave a
+/// running job behind.
+struct StopOnDrop(StopHandle);
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.request_stop();
+    }
 }
 
 fn micros_now() -> u128 {
@@ -98,8 +103,7 @@ fn throughput() {
     broker.flush(&producer);
 
     let directory = tempfile::tempdir().unwrap();
-    let script =
-        script(&broker, source, sink).replace("@BOUND@", ", 'scan.bounded.mode' = 'latest-offset'");
+    let script = script(&broker, source, sink, true);
     let started = Instant::now();
     let job = builtin_engine()
         .run_script(
@@ -144,7 +148,7 @@ fn end_to_end_latency() {
     broker.create_topic(sink, 1);
 
     let directory = tempfile::tempdir().unwrap();
-    let script = script(&broker, source, sink).replace("@BOUND@", "");
+    let script = script(&broker, source, sink, false);
     let stop = StopHandle::new();
     let job = {
         let stop = stop.clone();
@@ -152,6 +156,8 @@ fn end_to_end_latency() {
         config.checkpoint_interval = checkpoint;
         std::thread::spawn(move || builtin_engine().run_script(&script, &config, &stop))
     };
+
+    let _stop_on_failure = StopOnDrop(stop.clone());
 
     let consumer = |read_committed: bool| {
         let tail = broker.tail(sink, read_committed);
@@ -164,7 +170,7 @@ fn end_to_end_latency() {
                     "the sink delivered {} of {expected}",
                     latencies.len()
                 );
-                if let Some((record, _)) = tail.next(Duration::from_millis(100)) {
+                if let Some(record) = tail.next(Duration::from_millis(100)) {
                     let arrived = micros_now();
                     let value = String::from_utf8(record.value.unwrap()).unwrap();
                     let (index, produced) = value.split_once(',').unwrap();

@@ -134,7 +134,7 @@ def audit(root, policy, metadata):
                 continue
             seen.add(ident)
             target = packages[ident]
-            # `native` names exact packages a connector (or the conformance tests of it) may have
+            # `native` names exact packages a connector (the conformance tests of it, or the composition root that links it) may have
             # in its closure; every other forbidden package is still rejected.
             if any(part in target['name'].lower() for part in FORBIDDEN) and target['name'] not in native:
                 raise ValueError('native/connector/UI dependency in contract closure')

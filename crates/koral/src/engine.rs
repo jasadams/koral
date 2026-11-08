@@ -124,6 +124,9 @@ impl EngineBuilder {
 
 /// A frozen set of connectors. It holds no job state: every run builds a new session, new
 /// operators and a new attempt.
+///
+/// An engine that owns a runtime must be dropped outside an asynchronous context (Tokio refuses
+/// to drop a runtime inside one); the registry and sources go first, the runtime last.
 pub struct Engine {
     registry: Arc<BindingRegistry>,
     sources: BTreeMap<String, SourceBuilder>,
