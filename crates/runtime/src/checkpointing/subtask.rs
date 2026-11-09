@@ -19,125 +19,47 @@
 
 //! Flink's task-side checkpoint coordinator, reduced to operator list state.
 //!
-//! Channel state, alignment timers, priority events, synchronous-phase
-//! watchdogs, file-merging snapshots, local recovery and metrics are deferred.
-//! The operator chain is a narrow trait so the operator-wiring slice can wire
-//! the source and sink operators without an execution-graph dependency.
+//! The task asks it to snapshot its operator chain at a barrier or a trigger, and it runs
+//! Flink's synchronous phase in Flink's order (the aborted-checkpoint bookkeeping, the pre-barrier
+//! hook, the barrier broadcast, the operators' snapshots into the checkpoint's storage location)
+//! and hands the snapshots to an [`AsyncCheckpointRunnable`] that finalizes and reports them to
+//! the [`TaskStateManager`] (and so to the checkpoint responder) on the injected executor.
+//!
+//! Channel state, alignment timers, priority events, synchronous-phase watchdogs, file-merging
+//! snapshots, local recovery and metrics are deferred.
+//!
+//! How the Java maps:
+//!
+//! - `SubtaskCheckpointCoordinator` and `SubtaskCheckpointCoordinatorImpl` are one struct: the
+//!   interface has one implementation, as for the chain. Its methods take the operator chain,
+//!   which Java types `OperatorChain<?, ?>`; Rust has no wildcard, so they are generic over the
+//!   head operator's types, and the narrow `OperatorChain` trait that stood in for the chain
+//!   before the chain was ported is gone.
+//! - A method declares `throws Exception`: it returns the cause (an operator's error, an I/O
+//!   error from the storage, the coordinator's own `CheckpointException`) as an
+//!   [`OperatorError`], and does not wrap or tag it.
+//! - `checkpointStorage.resolveCheckpointStorageLocation(checkpointId, targetLocation)` is
+//!   [`CheckpointStorageAccess::initialize_location_for_checkpoint`]: the port's storage access
+//!   combines the coordinator's and the task's views (see `docs/flink-port.md`).
 
+use crate::chain::RegularOperatorChain;
 use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason, CheckpointMetaData};
 use crate::checkpointing::async_checkpoint::{AsyncCheckpointRunnable, OperatorSnapshotFutures};
 use crate::executor_notifier::Executor;
 use crate::jobgraph::OperatorId;
-use crate::state::TaskStateManager;
-use crate::stream_task::CheckpointBarrier;
+use crate::operators::{OperatorError, StreamOperator};
+use crate::state::{CheckpointStorageAccess, TaskStateManager};
+use crate::stream_task::{CancelCheckpointMarker, CheckpointBarrier, InputEvent};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// A task-running predicate shared with the asynchronous runnable.
 pub type TaskRunning = dyn Fn() -> bool + Send + Sync;
 
-/// The narrow operator-chain view used by the subtask coordinator.
-pub trait OperatorChain: Send {
-    /// Flink `prepareSnapshotPreBarrier`.
-    fn prepare_snapshot_pre_barrier(
-        &mut self,
-        checkpoint_id: i64,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `OperatorChain.snapshotState`: fills one future per operator.
-    fn snapshot_state(
-        &mut self,
-        metadata: CheckpointMetaData,
-        snapshots: &mut BTreeMap<OperatorId, OperatorSnapshotFutures>,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `abortCheckpoint`: aborts the operator-side checkpoint.
-    fn abort_checkpoint(
-        &mut self,
-        checkpoint_id: i64,
-        cause: &CheckpointException,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `broadcastEvent(CheckpointBarrier)` between the pre-barrier hook
-    /// and the snapshot.
-    fn broadcast_checkpoint_barrier(
-        &mut self,
-        barrier: CheckpointBarrier,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `broadcastEvent(new CancelCheckpointMarker(id))`.
-    fn broadcast_cancel_checkpoint_marker(
-        &mut self,
-        checkpoint_id: i64,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `notifyCheckpointComplete`.
-    fn notify_checkpoint_complete(&mut self, checkpoint_id: i64)
-    -> Result<(), CheckpointException>;
-
-    /// Flink `notifyCheckpointAborted`.
-    fn notify_checkpoint_aborted(&mut self, checkpoint_id: i64) -> Result<(), CheckpointException>;
-
-    /// Flink `OperatorChain::isTaskDeployedAsFinished`. `RegularOperatorChain`
-    /// always returns `false`; only `FinishedOperatorChain` (deferred, no
-    /// stand-in) returns `true`, so this defaults to `false`.
-    fn is_task_deployed_as_finished(&self) -> bool {
-        false
-    }
-}
-
-/// Flink `SubtaskCheckpointCoordinator`.
-pub trait SubtaskCheckpointCoordinator {
-    /// Flink `checkpointState`: snapshot the chain and start the async report.
-    /// `is_task_finished` is the task side's own finished flag (Flink's
-    /// `StreamTask`-supplied `isTaskFinished`), deferred with the rest of
-    /// the task side; every production caller in this port passes `false`.
-    fn checkpoint_state(
-        &mut self,
-        metadata: CheckpointMetaData,
-        operator_chain: &mut dyn OperatorChain,
-        is_task_finished: bool,
-        is_running: Arc<TaskRunning>,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `abortCheckpointOnBarrier`.
-    fn abort_checkpoint_on_barrier(
-        &mut self,
-        checkpoint_id: i64,
-        cause: CheckpointException,
-        operator_chain: &mut dyn OperatorChain,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `notifyCheckpointComplete`.
-    fn notify_checkpoint_complete(
-        &mut self,
-        checkpoint_id: i64,
-        operator_chain: &mut dyn OperatorChain,
-        is_running: &TaskRunning,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `notifyCheckpointAborted`.
-    fn notify_checkpoint_aborted(
-        &mut self,
-        checkpoint_id: i64,
-        operator_chain: &mut dyn OperatorChain,
-        is_running: &TaskRunning,
-    ) -> Result<(), CheckpointException>;
-
-    /// Flink `waitForPendingCheckpoints`. FLIP-147 checkpoints-after-tasks-finished
-    /// is deferred, so the port never enables the wait and this is a no-op.
-    fn wait_for_pending_checkpoints(&mut self);
-
-    /// Flink `cancel`: discard every registered async runnable.
-    fn cancel(&mut self);
-
-    /// Flink `close`.
-    fn close(&mut self);
-}
-
 /// Flink `SubtaskCheckpointCoordinatorImpl`.
-pub struct SubtaskCheckpointCoordinatorImpl {
+pub struct SubtaskCheckpointCoordinator {
     task_name: String,
+    checkpoint_storage: Arc<dyn CheckpointStorageAccess>,
     task_state_manager: Arc<dyn TaskStateManager>,
     executor: Arc<dyn Executor>,
     max_record_aborted_checkpoints: usize,
@@ -148,15 +70,20 @@ pub struct SubtaskCheckpointCoordinatorImpl {
     closed: bool,
 }
 
-impl SubtaskCheckpointCoordinatorImpl {
+impl SubtaskCheckpointCoordinator {
+    /// A coordinator that snapshots into `checkpoint_storage`, reports through
+    /// `task_state_manager` and runs the asynchronous phase on `executor` (Flink's async
+    /// operations thread pool).
     pub fn new(
         task_name: impl Into<String>,
+        checkpoint_storage: Arc<dyn CheckpointStorageAccess>,
         task_state_manager: Arc<dyn TaskStateManager>,
         executor: Arc<dyn Executor>,
         max_record_aborted_checkpoints: usize,
     ) -> Self {
         Self {
             task_name: task_name.into(),
+            checkpoint_storage,
             task_state_manager,
             executor,
             max_record_aborted_checkpoints,
@@ -168,6 +95,75 @@ impl SubtaskCheckpointCoordinatorImpl {
         }
     }
 
+    /// Flink `checkpointState`: snapshot the chain and start the async report.
+    /// `is_task_finished` is the task side's own finished flag (Flink's `StreamTask`-supplied
+    /// `isTaskFinished`).
+    pub fn checkpoint_state<OUT, OP: StreamOperator + 'static>(
+        &mut self,
+        metadata: CheckpointMetaData,
+        operator_chain: &RegularOperatorChain<OUT, OP>,
+        is_task_finished: bool,
+        is_running: Arc<TaskRunning>,
+    ) -> Result<(), OperatorError> {
+        let checkpoint_id = metadata.checkpoint_id();
+        if self.last_checkpoint_id >= checkpoint_id {
+            let _ = self.check_and_clear_aborted_status(checkpoint_id);
+            return Ok(());
+        }
+        self.last_checkpoint_id = checkpoint_id;
+
+        if self.check_and_clear_aborted_status(checkpoint_id) {
+            operator_chain.broadcast_event(InputEvent::Cancellation(
+                CancelCheckpointMarker::new(checkpoint_id),
+            ))?;
+            return Ok(());
+        }
+
+        operator_chain.prepare_snapshot_pre_barrier(checkpoint_id)?;
+        operator_chain.broadcast_event(InputEvent::Barrier(CheckpointBarrier::new(
+            checkpoint_id,
+            metadata.timestamp(),
+        )))?;
+
+        let mut snapshots = BTreeMap::new();
+        match self.take_snapshot_sync(&mut snapshots, metadata, operator_chain) {
+            Ok(()) => self.finish_and_report_async(
+                snapshots,
+                metadata,
+                operator_chain.is_task_deployed_as_finished(),
+                is_task_finished,
+                is_running,
+            ),
+            Err(error) => {
+                Self::cleanup(&snapshots);
+                Err(error)
+            }
+        }
+    }
+
+    /// Flink `takeSnapshotSync`: every operator snapshots into the checkpoint's storage
+    /// location, tail to head.
+    fn take_snapshot_sync<OUT, OP: StreamOperator + 'static>(
+        &self,
+        snapshots: &mut BTreeMap<OperatorId, OperatorSnapshotFutures>,
+        metadata: CheckpointMetaData,
+        operator_chain: &RegularOperatorChain<OUT, OP>,
+    ) -> Result<(), OperatorError> {
+        assert!(
+            !operator_chain.is_closed(),
+            "OperatorChain and Task should never be closed at this point"
+        );
+        let storage = self
+            .checkpoint_storage
+            .initialize_location_for_checkpoint(metadata.checkpoint_id())?;
+        operator_chain.snapshot_state(
+            metadata.checkpoint_id(),
+            metadata.timestamp(),
+            &*storage,
+            snapshots,
+        )
+    }
+
     fn finish_and_report_async(
         &mut self,
         snapshots: BTreeMap<OperatorId, OperatorSnapshotFutures>,
@@ -175,7 +171,7 @@ impl SubtaskCheckpointCoordinatorImpl {
         is_task_deployed_as_finished: bool,
         is_task_finished: bool,
         is_running: Arc<TaskRunning>,
-    ) -> Result<(), CheckpointException> {
+    ) -> Result<(), OperatorError> {
         let checkpoint_id = metadata.checkpoint_id();
         let checkpoints = Arc::clone(&self.checkpoints);
         let unregister: Arc<dyn Fn(i64) + Send + Sync> = Arc::new(move |checkpoint_id| {
@@ -198,7 +194,7 @@ impl SubtaskCheckpointCoordinatorImpl {
             self.register_async_checkpoint_runnable(checkpoint_id, Arc::clone(&runnable))
         {
             runnable.close();
-            return Err(error);
+            return Err(Box::new(error));
         }
         let task = Arc::clone(&runnable);
         self.executor.execute(Box::new(move || task.run()));
@@ -300,54 +296,15 @@ impl SubtaskCheckpointCoordinatorImpl {
     ) -> Result<(), CheckpointException> {
         self.register_async_checkpoint_runnable(checkpoint_id, runnable)
     }
-}
 
-impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
-    fn checkpoint_state(
-        &mut self,
-        metadata: CheckpointMetaData,
-        operator_chain: &mut dyn OperatorChain,
-        is_task_finished: bool,
-        is_running: Arc<TaskRunning>,
-    ) -> Result<(), CheckpointException> {
-        let checkpoint_id = metadata.checkpoint_id();
-        if self.last_checkpoint_id >= checkpoint_id {
-            let _ = self.check_and_clear_aborted_status(checkpoint_id);
-            return Ok(());
-        }
-        self.last_checkpoint_id = checkpoint_id;
-
-        if self.check_and_clear_aborted_status(checkpoint_id) {
-            operator_chain.broadcast_cancel_checkpoint_marker(checkpoint_id)?;
-            return Ok(());
-        }
-
-        operator_chain.prepare_snapshot_pre_barrier(checkpoint_id)?;
-        operator_chain.broadcast_checkpoint_barrier(CheckpointBarrier::new(
-            checkpoint_id,
-            metadata.timestamp(),
-        ))?;
-        let mut snapshots = BTreeMap::new();
-        if let Err(error) = operator_chain.snapshot_state(metadata, &mut snapshots) {
-            Self::cleanup(&snapshots);
-            return Err(error);
-        }
-        let is_task_deployed_as_finished = operator_chain.is_task_deployed_as_finished();
-        self.finish_and_report_async(
-            snapshots,
-            metadata,
-            is_task_deployed_as_finished,
-            is_task_finished,
-            is_running,
-        )
-    }
-
-    fn abort_checkpoint_on_barrier(
+    /// Flink `abortCheckpointOnBarrier`: a cancellation barrier or a cancelled task declines the
+    /// checkpoint, aborts it in the chain and tells the outputs.
+    pub fn abort_checkpoint_on_barrier<OUT, OP: StreamOperator + 'static>(
         &mut self,
         checkpoint_id: i64,
         cause: CheckpointException,
-        operator_chain: &mut dyn OperatorChain,
-    ) -> Result<(), CheckpointException> {
+        operator_chain: &RegularOperatorChain<OUT, OP>,
+    ) -> Result<(), OperatorError> {
         self.last_checkpoint_id = self.last_checkpoint_id.max(checkpoint_id);
         // Flink iterates in insertion order and stops at the first id that is
         // not smaller than the last checkpoint.
@@ -360,17 +317,20 @@ impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
         }
 
         self.task_state_manager
-            .decline_checkpoint(checkpoint_id, cause.clone());
-        operator_chain.abort_checkpoint(checkpoint_id, &cause)?;
-        operator_chain.broadcast_cancel_checkpoint_marker(checkpoint_id)
+            .decline_checkpoint(checkpoint_id, cause);
+        operator_chain.abort_checkpoint(checkpoint_id);
+        operator_chain.broadcast_event(InputEvent::Cancellation(CancelCheckpointMarker::new(
+            checkpoint_id,
+        )))
     }
 
-    fn notify_checkpoint_complete(
-        &mut self,
+    /// Flink `notifyCheckpointComplete`.
+    pub fn notify_checkpoint_complete<OUT, OP: StreamOperator + 'static>(
+        &self,
         checkpoint_id: i64,
-        operator_chain: &mut dyn OperatorChain,
+        operator_chain: &RegularOperatorChain<OUT, OP>,
         is_running: &TaskRunning,
-    ) -> Result<(), CheckpointException> {
+    ) -> Result<(), OperatorError> {
         let mut failure = None;
         if is_running()
             && let Err(error) = operator_chain.notify_checkpoint_complete(checkpoint_id)
@@ -385,12 +345,13 @@ impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
         }
     }
 
-    fn notify_checkpoint_aborted(
+    /// Flink `notifyCheckpointAborted`.
+    pub fn notify_checkpoint_aborted<OUT, OP: StreamOperator + 'static>(
         &mut self,
         checkpoint_id: i64,
-        operator_chain: &mut dyn OperatorChain,
+        operator_chain: &RegularOperatorChain<OUT, OP>,
         is_running: &TaskRunning,
-    ) -> Result<(), CheckpointException> {
+    ) -> Result<(), OperatorError> {
         let running = is_running();
         let mut failure = None;
         if running {
@@ -410,9 +371,12 @@ impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
         }
     }
 
-    fn wait_for_pending_checkpoints(&mut self) {}
+    /// Flink `waitForPendingCheckpoints`. FLIP-147 checkpoints-after-tasks-finished
+    /// is deferred, so the port never enables the wait and this is a no-op.
+    pub fn wait_for_pending_checkpoints(&mut self) {}
 
-    fn cancel(&mut self) {
+    /// Flink `cancel`: discard every registered async runnable.
+    pub fn cancel(&mut self) {
         if self.closed {
             return;
         }
@@ -429,7 +393,8 @@ impl SubtaskCheckpointCoordinator for SubtaskCheckpointCoordinatorImpl {
         }
     }
 
-    fn close(&mut self) {
+    /// Flink `close`.
+    pub fn close(&mut self) {
         self.cancel();
     }
 }

@@ -168,6 +168,12 @@ impl<OUT, OP: StreamOperator + 'static> RegularOperatorChain<OUT, OP> {
         self.closed.get()
     }
 
+    /// Flink `isTaskDeployedAsFinished`: false for a regular chain. `FinishedOperatorChain`, a
+    /// chain of a task that was deployed finished, is deferred with FLIP-147's task side.
+    pub fn is_task_deployed_as_finished(&self) -> bool {
+        false
+    }
+
     /// Flink `getOperatorEventDispatcher`.
     pub fn operator_event_dispatcher(&self) -> &Rc<OperatorEventDispatcher> {
         &self.operator_event_dispatcher

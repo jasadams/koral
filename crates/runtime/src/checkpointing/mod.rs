@@ -24,6 +24,4 @@ pub mod subtask;
 pub use async_checkpoint::{
     AsyncCheckpointRunnable, AsyncCheckpointState, OperatorSnapshotFutures,
 };
-pub use subtask::{
-    OperatorChain, SubtaskCheckpointCoordinator, SubtaskCheckpointCoordinatorImpl, TaskRunning,
-};
+pub use subtask::{SubtaskCheckpointCoordinator, TaskRunning};
