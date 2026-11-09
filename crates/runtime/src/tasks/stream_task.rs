@@ -613,7 +613,7 @@ impl<OUT: 'static, OP: StreamOperator + 'static> StreamTask<OUT, OP> {
         self.flags.is_running.store(false, Ordering::SeqCst);
         if self.checkpoints_with_finished_tasks_enabled() {
             self.subtask_checkpoint_coordinator
-                .wait_for_pending_checkpoints()?;
+                .wait_for_pending_checkpoints();
         }
         self.close_all_operators()
     }

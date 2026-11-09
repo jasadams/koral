@@ -1789,7 +1789,7 @@ fn waiting_for_pending_checkpoints_waits_for_the_asynchronous_phase() {
         late.run_all()
     });
     let start = std::time::Instant::now();
-    coordinator.wait_for_pending_checkpoints().unwrap();
+    coordinator.wait_for_pending_checkpoints();
     assert!(start.elapsed() >= std::time::Duration::from_millis(40));
     assert_eq!(runner.join().unwrap(), 1);
     assert_eq!(task_state_manager.reported.lock().unwrap().len(), 1);
@@ -1802,5 +1802,31 @@ fn waiting_with_nothing_pending_returns_at_once() {
         Arc::new(InlineExecutor),
         16,
     );
-    coordinator.wait_for_pending_checkpoints().unwrap();
+    coordinator.wait_for_pending_checkpoints();
+}
+
+/// A failed asynchronous phase does not fail the wait (Flink ignores it).
+#[test]
+fn waiting_ignores_a_failed_asynchronous_phase() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    *task_state_manager.report_error.lock().unwrap() = Some(CheckpointException::new(
+        CheckpointFailureReason::IoException,
+    ));
+    let executor = Arc::new(QueuedExecutor::default());
+    let mut coordinator = coordinator(
+        Arc::clone(&task_state_manager),
+        Arc::clone(&executor) as Arc<dyn Executor>,
+        16,
+    );
+    let chain = TestOperatorChain::default();
+    coordinator
+        .checkpoint_state(
+            CheckpointMetaData::new(42, 7),
+            &chain.chain,
+            false,
+            running(),
+        )
+        .unwrap();
+    executor.run_all();
+    coordinator.wait_for_pending_checkpoints();
 }
