@@ -7,6 +7,7 @@
 //! creates no threads.
 #![forbid(unsafe_code)]
 
+pub mod availability;
 pub mod chain;
 pub mod checkpoint;
 pub mod checkpointing;

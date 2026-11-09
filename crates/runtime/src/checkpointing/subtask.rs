@@ -371,8 +371,9 @@ impl SubtaskCheckpointCoordinator {
         }
     }
 
-    /// Flink `waitForPendingCheckpoints`. FLIP-147 checkpoints-after-tasks-finished
-    /// is deferred, so the port never enables the wait and this is a no-op.
+    /// Flink `waitForPendingCheckpoints`: waits for the asynchronous phases to complete. The
+    /// asynchronous phase runs on the injected executor and the task discards what is left in
+    /// `cancel`, so there is nothing to wait for here yet.
     pub fn wait_for_pending_checkpoints(&mut self) {}
 
     /// Flink `cancel`: discard every registered async runnable.

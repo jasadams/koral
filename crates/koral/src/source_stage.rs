@@ -273,6 +273,43 @@ struct NoTaskContext;
 
 impl TaskContext for NoTaskContext {
     fn invoke_processing_time_callback(&mut self, _timer_id: u64, _timestamp: i64) {}
+
+    fn trigger_checkpoint_in_mailbox(
+        &mut self,
+        _metadata: koral_runtime::checkpoint::CheckpointMetaData,
+    ) -> Result<bool, koral_runtime::operators::OperatorError> {
+        Ok(false)
+    }
+
+    fn notify_checkpoint_complete_in_mailbox(
+        &mut self,
+        _checkpoint_id: i64,
+    ) -> Result<(), koral_runtime::operators::OperatorError> {
+        Ok(())
+    }
+
+    fn notify_checkpoint_aborted_in_mailbox(
+        &mut self,
+        _checkpoint_id: i64,
+        _latest_completed_checkpoint_id: i64,
+    ) -> Result<(), koral_runtime::operators::OperatorError> {
+        Ok(())
+    }
+
+    fn dispatch_operator_event_in_mailbox(
+        &mut self,
+        _operator: koral_runtime::jobgraph::OperatorId,
+        _event: Box<dyn koral_runtime::coordination::OperatorEvent>,
+    ) -> Result<(), koral_runtime::operators::OperatorError> {
+        Ok(())
+    }
+
+    fn process_input(
+        &mut self,
+        _controller: &koral_runtime::tasks::mailbox::MailboxController<dyn TaskContext>,
+    ) -> Result<(), koral_runtime::operators::OperatorError> {
+        Ok(())
+    }
 }
 
 /// Drives the reader's asynchronous close to completion on the job thread. The reader's close

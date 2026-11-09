@@ -1011,6 +1011,43 @@ impl crate::tasks::TaskContext for TestTaskContext {
     fn invoke_processing_time_callback(&mut self, timer_id: u64, timestamp: i64) {
         self.callbacks.fire(timer_id, timestamp);
     }
+
+    fn trigger_checkpoint_in_mailbox(
+        &mut self,
+        _metadata: crate::checkpoint::CheckpointMetaData,
+    ) -> Result<bool, OperatorError> {
+        unreachable!("a test task takes no checkpoint")
+    }
+
+    fn notify_checkpoint_complete_in_mailbox(
+        &mut self,
+        _checkpoint_id: i64,
+    ) -> Result<(), OperatorError> {
+        unreachable!("a test task takes no checkpoint")
+    }
+
+    fn notify_checkpoint_aborted_in_mailbox(
+        &mut self,
+        _checkpoint_id: i64,
+        _latest_completed_checkpoint_id: i64,
+    ) -> Result<(), OperatorError> {
+        unreachable!("a test task takes no checkpoint")
+    }
+
+    fn dispatch_operator_event_in_mailbox(
+        &mut self,
+        _operator: crate::jobgraph::OperatorId,
+        _event: Box<dyn crate::coordination::OperatorEvent>,
+    ) -> Result<(), OperatorError> {
+        unreachable!("a test task has no coordinator")
+    }
+
+    fn process_input(
+        &mut self,
+        _controller: &crate::tasks::mailbox::MailboxController<dyn crate::tasks::TaskContext>,
+    ) -> Result<(), OperatorError> {
+        unreachable!("a test task has no input")
+    }
 }
 
 impl Default for TestTask {

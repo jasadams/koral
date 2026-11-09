@@ -49,6 +49,40 @@ impl TaskContext for Context {
     fn invoke_processing_time_callback(&mut self, timer_id: u64, timestamp: i64) {
         self.callbacks.fire(timer_id, timestamp);
     }
+
+    fn trigger_checkpoint_in_mailbox(
+        &mut self,
+        _: koral_runtime::checkpoint::CheckpointMetaData,
+    ) -> Result<bool, OperatorError> {
+        unreachable!("no checkpoint")
+    }
+
+    fn notify_checkpoint_complete_in_mailbox(&mut self, _: i64) -> Result<(), OperatorError> {
+        unreachable!("no checkpoint")
+    }
+
+    fn notify_checkpoint_aborted_in_mailbox(
+        &mut self,
+        _: i64,
+        _: i64,
+    ) -> Result<(), OperatorError> {
+        unreachable!("no checkpoint")
+    }
+
+    fn dispatch_operator_event_in_mailbox(
+        &mut self,
+        _: koral_runtime::jobgraph::OperatorId,
+        _: Box<dyn koral_runtime::coordination::OperatorEvent>,
+    ) -> Result<(), OperatorError> {
+        unreachable!("no coordinator")
+    }
+
+    fn process_input(
+        &mut self,
+        _: &koral_runtime::tasks::mailbox::MailboxController<dyn TaskContext>,
+    ) -> Result<(), OperatorError> {
+        unreachable!("no input")
+    }
 }
 
 struct Fixture {

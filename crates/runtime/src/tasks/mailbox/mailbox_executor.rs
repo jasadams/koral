@@ -80,6 +80,11 @@ impl<C: ?Sized> MailboxExecutor<C> {
         self.priority
     }
 
+    /// The mailbox this executor puts its mails in.
+    pub fn mailbox(&self) -> &Arc<TaskMailbox<C>> {
+        &self.mailbox
+    }
+
     /// Flink `execute(mailOptions, command, descriptionFormat, descriptionArgs)`: runs `command`
     /// on the task thread some time later. Any thread.
     pub fn execute(

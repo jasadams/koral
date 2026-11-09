@@ -65,6 +65,16 @@ pub struct MailboxProcessor<C: ?Sized> {
     state: Arc<LoopState>,
 }
 
+impl<C: ?Sized> Clone for MailboxProcessor<C> {
+    /// A handle to the same processor: the loop and its flags are shared.
+    fn clone(&self) -> Self {
+        Self {
+            mailbox: Arc::clone(&self.mailbox),
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
 impl<C: ?Sized + 'static> MailboxProcessor<C> {
     /// A processor over `mailbox`.
     pub fn new(mailbox: Arc<TaskMailbox<C>>) -> Self {
