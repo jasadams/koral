@@ -8,11 +8,11 @@ Only this crate knows which connectors exist; the runner has no connector-specif
 | Module | Contents |
 |---|---|
 | `engine` | `EngineBuilder` / `Engine`: the factory registry, connector definitions and per-connector source runtimes, frozen before any job runs; `Engine::run_script` |
-| `runner` | `run`, `JobConfig`, `StopHandle`, `JobReport`: the job loop and the checkpoint step |
+| `runner` | `run`, `JobConfig`, `StopHandle`, `JobReport`: composition of one job: the threads, the checkpoint coordinator, the `Task`, the supervisor |
 | `job_dir` | `JobDirectory`, `JobIdentity`: durable job identity, generation and the exclusive lock |
-| `source_stage` | `SourceStage`, `TypedSourceStage`: the head of the operator chain: a source, its split coordinator and source operator, their event plumbing, and the `RegularOperatorChain` that the operators after it make with it; generic over the source's split and enumerator checkpoint types |
-| `sink_stage` | `build_downstream`: the projection, sink writer and committer operators over one sink, linked by chaining outputs |
-| `task`, `time`, `block` | The one-task checkpoint participant, and the loop-driven executors, timer and processing-time service the runtime expects to be injected |
+| `source_runtime` | `SourceRuntime`, `TypedSourceRuntime`: a source and its split coordinator (on the coordinator thread), the event transport to and from the task's mailbox, and the creation of the reader and the chain on the task thread; generic over the source's split and enumerator checkpoint types |
+| `sink_chain` | `create_downstream`: the projection, sink writer and committer operators created into the task's chain |
+| `threads` | `ExecutorThread`: one real thread implementing the runtime's executor, timer and scheduled-executor traits; the job starts five of them and joins them |
 | `adapt` | The projection edge: selected columns presented under the sink schema, as an operator of the chain |
 | `cli` | Argument parsing and exit codes for `koral run` |
 | `builtin_engine` (`lib.rs`) | The connectors this build links: Kafka with the CSV format |
@@ -26,8 +26,8 @@ on both sides, because the only format linked is CSV, which carries no row kinds
 table whose actual change mode differs from the declared one, so a format that carried updates would
 register its own definition). The Kafka readers need a Tokio runtime: the engine builds one
 (two worker threads, timers on), gives its handle to the table factory, keeps it for its lifetime
-(`EngineBuilder::runtime`) and **enters it for the duration of a job**, because the job loop polls
-a source's availability future on its own thread and that future's timers need a runtime context.
+(`EngineBuilder::runtime`) and **enters it for the duration of a job**, because the task thread polls
+a source's availability future and that future's timers need a runtime context.
 Dropping an engine drops the runtime after the jobs it ran; a job that panics while its Kafka source
 is open can take up to the source's 30 s close bound to unwind.
 
@@ -71,32 +71,33 @@ let engine = builder.freeze()?;
 `source_runtime::<S>` is the seam for a real connector. `ErasedSource` hides the source's split
 and enumerator checkpoint types, so the composition root recovers the concrete `S: Source<Record =
 Change> + Send + Sync` through the provider's `typed_source` (the shared allocation, so `S`
-need not be `Clone`) and the generic `TypedSourceStage<S>` drives it. A created source that is not an `S`, a connector with
+need not be `Clone`) and the generic `TypedSourceRuntime<S>` runs it. A created source that is not an `S`, a connector with
 no registered runtime and a sink without a `SinkV2Provider` each fail the job with
 `RunError::Binding` before it reads or writes anything. Sinks need no registration: the created
 `Sink` is already the object the writer and committer operators drive.
 
 ## The job
 
-One thread runs everything.
+The task runs on the calling thread; the source coordinator, the source workers, the checkpoint
+coordinator, the timers and the asynchronous snapshots each run on a thread the runner owns and
+joins; a supervisor thread starts the periodic checkpoints and answers a stop request.
 
 1. The script is parsed and bound (`RunError::Script` on failure; nothing exists yet).
 2. The job directory is acquired: the lock, then the next generation, durably (below).
-3. The source stage (coordinator and reader) is built from the plan, and the checkpoint coordinator
+3. The source runtime (coordinator) and the `Task` are built from the plan, and the checkpoint coordinator
    over `FileSystemCheckpointStorage` in `<job-dir>/checkpoints/gen-<n>`. A storage that cannot be
    prepared fails the job.
-4. With `restore_from`, the coordinator restores that checkpoint (`NoClaim`: the run never deletes
-   it). The projection, writer and committer operators are built and linked after the source's
-   operator into a chain. The chain starts the source coordinator and then initializes and opens
-   its operators from the last to the first, in Flink's order: **the committer commits everything
-   up to the restored checkpoint**, then the writer, the projection and the source operator;
-   only then does input flow.
-5. The loop pulls the source. What the source emits goes through the chain in the same call: its
-   output calls the projection, whose output calls the writer, whose committables the committer
-   receives. At each interval the loop takes a checkpoint.
+4. With `restore_from`, the coordinator restores that checkpoint on its thread (`NoClaim`: the run
+   never deletes it) and hands the task its state. The source coordinator starts, then the task
+   runs: it creates the reader and the chain (source, projection, writer, committer), initializes
+   and opens the operators from the last to the first, in Flink's order: **the committer commits
+   everything up to the restored checkpoint**, then the writer, the projection and the source
+   operator; only then does input flow.
+5. The task's mailbox loop reads the source; what it emits goes through the chain in the same call.
+   Checkpoints, completion notifications, timers and the coordinator's events are mails.
 
 A checkpoint is the runtime's, not a runner invention. The checkpoint coordinator triggers it; the
-chain takes it in Flink's order (the loop is single-threaded, so the reader position, the
+chain takes it in Flink's order (the task thread takes it between two records, so the reader position, the
 writer's state and the committables are one cut): the operators' pre-barrier hooks from the source
 to the committer (the writer flushes and emits its committables to the committer), the barrier
 to the chain's non-chained outputs (none in one task), then `snapshotState` from the committer to
@@ -105,34 +106,30 @@ coordinator's enumerator state are written through the file-system storage; the 
 completes the checkpoint and tells the task, and the chain notifies its operators, the committer
 first. **Only that completion notification commits the
 checkpoint's committables.** A write, completion or commit failure fails the job
-(`RunError::Checkpoint`, `RunError::Operator`); a prepared committable is not aborted, so the next
+(`RunError::Failed`, with the cause); a prepared committable is not aborted, so the next
 run's restore resolves it.
 
 **Bounded input.** At the end of input the chain finishes its operators: the writer ends its input,
-which hands the committer the final committables under the next checkpoint id, and a final
-checkpoint is taken and completed; the commit happens on its completion, never at end of input
-itself. (The runtime README records that the ported operators do not make a finite task wait for
-that checkpoint; the runner does.) The runner refuses to finish if the committer still holds a
+which hands the committer the final committables under the next checkpoint id; the job then
+triggers the final checkpoint (`SchedulerBase.notifyEndOfData`) and the task waits for it (FLIP-147); the commit happens on its completion, never at end of input
+itself. The task refuses to finish if the committer still holds a
 checkpoint after the final one completed, which is what the writer assigning an id other than the
 coordinator's would leave.
 
-**Failures.** The chain's operators fail with the connector's own error, wrapped by each chaining
-output the failure passes (Flink's `ExceptionInChainedOperatorException`), and the runner reports it
-with its cause chain, as Flink reports the operator's exception to the task. The variant says
-when the job was: a failure of what the source emitted is `RunError::Operator` (`emit`), of the
-finish, of the completion notification (where the committer commits) or of the close is
-`RunError::Operator` with that operation, of the barrier (flush, snapshot, state write) is
-`RunError::Checkpoint`, and of initializing and opening the operators (a restored committer's
-re-commit included) is `RunError::Restore`. The runner does not say which side of the sink
-failed.
+**Failures.** A failure of an operator, a checkpoint (write, completion, commit) or a coordinator
+fails the task, which is cancelled; the job reports it as `RunError::Failed` with the cause chain
+(the connector's own error, wrapped by each chaining output it passes, Flink's
+`ExceptionInChainedOperatorException`). Nothing says which side of a sink failed. A restore of the
+checkpoint that cannot be read or does not match the operators is `RunError::Restore`.
 
-**Stop.** `StopHandle::request_stop` takes a final checkpoint, commits it and returns
-`Outcome::Stopped` without draining the input. Restoring from it continues the input.
+**Stop.** `StopHandle::request_stop` holds the source back (the chain is unavailable), takes a
+checkpoint at once, waits until it is committed, cancels the task and returns `Outcome::Stopped`
+without draining the input. Restoring from it continues the input.
 
 **Signals.** The binary calls `cli::run_until_signalled`, which registers SIGINT and SIGTERM with
 `signal-hook` (`=0.3.18`; only its `flag` module and signal constants are used, so the handlers merely
-set the stop flag and our code stays free of `unsafe`). The loop sees the flag between steps and
-stops acquiring input, then takes the final checkpoint and commits it only once the coordinator
+set the stop flag and our code stays free of `unsafe`). The task sees the flag after each step and
+stops reading input, then takes the final checkpoint and commits it only once the coordinator
 reports it durable, exactly as on the end-of-input path, closes the operators, releases the job
 lock and exits 0 with a `stopped:` line. A second signal only sets the same flag, so it cannot
 interrupt the final checkpoint or the commit; the default terminating action is replaced for the

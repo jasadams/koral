@@ -473,13 +473,16 @@ actually turns out to need it.
 
 ## Subtask checkpointing
 
-`checkpointing::subtask` ports `SubtaskCheckpointCoordinatorImpl` for the
-in-scope operator list state. `checkpoint_state` ignores an out-of-order or
+`checkpointing::subtask` ports `SubtaskCheckpointCoordinator` and
+`SubtaskCheckpointCoordinatorImpl` (one struct) for the in-scope operator list
+state. Its methods take the real `RegularOperatorChain`, resolve the checkpoint's
+storage location for the operators' snapshots and return failures with their
+cause. `checkpoint_state` ignores an out-of-order or
 already-aborted checkpoint, broadcasts a cancel marker for a checkpoint aborted
 before the async phase, runs the chain's pre-barrier hook, broadcasts the
 checkpoint barrier, snapshots every operator into per-operator futures and
 registers one `AsyncCheckpointRunnable` on the injected executor, carrying the
-operator chain's `is_task_deployed_as_finished()` and the caller's
+operator chain's `is_task_deployed_as_finished()` (always `false` for a regular chain) and the caller's
 `is_task_finished` argument through to it. `abort_checkpoint_on_barrier`
 updates the last checkpoint, prunes the leading older aborted ids, declines through the task
 state manager, aborts the chain and broadcasts the cancel marker, in Flink's
@@ -915,20 +918,17 @@ not `koral-runtime` dependencies.
   coordinator and `CheckpointPlanCalculator` are already calculator-agnostic.
   `checkpoint::restore::assign_states` deploys a fully finished vertex as
   finished on restore (`TaskStateSnapshot::finished_on_restore`) and skips its
-  parallelism checks. `SubtaskCheckpointCoordinatorImpl::checkpoint_state`
+  parallelism checks. `SubtaskCheckpointCoordinator::checkpoint_state`
   takes the task side's `is_task_finished` flag and the operator chain's
   `is_task_deployed_as_finished()`, and threads both into the
   `AsyncCheckpointRunnable` it registers, which reports the resulting
-  deployed-as-finished or task-finished snapshot. Not yet wired in: no
-  production caller in this port ever calls `checkpoint_state` with
-  `is_task_finished = true` or builds an operator chain whose
-  `is_task_deployed_as_finished()` returns `true`, since deciding either is
-  `StreamTask`'s job and deferred with the rest of the task side (no
-  `FinishedOperatorChain` equivalent exists here either). The aligned barrier
-  handler's `enable_checkpoints_after_tasks_finish` constructor parameter
-  does treat a finished channel's end of partition as aligned when set; no
-  production caller in this port sets it, since reading the real job
-  configuration option is deferred.
+  deployed-as-finished or task-finished snapshot. The stream task passes
+  `is_task_finished` (its operators finished) from `perform_checkpoint`; no
+  operator chain returns `true` from `is_task_deployed_as_finished()` (no
+  `FinishedOperatorChain` equivalent exists, deferred with a task deployed
+  finished). The aligned barrier handler's `enable_checkpoints_after_tasks_finish`
+  constructor parameter is not set by the job: the barrier handler serves the
+  network input, which the one-task job does not have.
   Union list state's partial-finishing checks are deferred with union list
   state itself. A vertex with no current attempt is represented by omitting
   that task; Flink's null-attempt check is deferred. `OperatorState`'s
