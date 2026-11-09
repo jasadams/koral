@@ -103,6 +103,24 @@ impl<C: ?Sized> MailboxExecutor<C> {
             .map_err(RejectedExecutionError)
     }
 
+    /// As [`Self::execute`], with what happens to the mail when the mailbox drops it unrun
+    /// (Java: `Mail.tryCancel` of a command that is a `Future`): a caller that waits on the mail
+    /// must not wait for ever.
+    pub fn execute_with_cancel(
+        &self,
+        options: MailOptions,
+        command: MailCommand<C>,
+        description: impl Into<String>,
+        cancel: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<(), RejectedExecutionError> {
+        self.mailbox
+            .put(
+                Mail::with_options(options, command, self.priority, description)
+                    .with_cancel(cancel),
+            )
+            .map_err(RejectedExecutionError)
+    }
+
     /// Flink `execute(command, description)`: default options.
     pub fn execute_default(
         &self,

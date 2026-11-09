@@ -1273,3 +1273,21 @@ fn a_dropped_mail_runs_its_cancellation_and_a_run_mail_does_not() {
     // A mail without a cancellation (Java: not a `Future`) does nothing when cancelled.
     plain(DEFAULT_PRIORITY, "plain").try_cancel();
 }
+
+#[test]
+fn a_mail_with_a_cancel_runs_it_when_the_mailbox_drops_the_mail() {
+    let processor = MailboxProcessor::<()>::for_current_thread();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancelled);
+    processor
+        .get_main_mailbox_executor()
+        .execute_with_cancel(
+            MailOptions::options(),
+            Box::new(|_| Ok(())),
+            "mail",
+            Box::new(move || flag.store(true, Ordering::SeqCst)),
+        )
+        .unwrap();
+    processor.close();
+    assert!(cancelled.load(Ordering::SeqCst));
+}

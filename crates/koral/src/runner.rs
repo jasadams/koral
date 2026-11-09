@@ -666,7 +666,16 @@ impl Run {
             }
         }
         let supervisor = Supervisor(Arc::clone(&done), Some(supervisor));
-        let outcome = self.task.run();
+        // A panic out of the task is its failure; the teardown below still runs.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.task.run()))
+            .unwrap_or_else(|payload| {
+                let cause = payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                TaskOutcome::Failed(format!("the task panicked: {cause}").into())
+            });
         drop(supervisor);
 
         // Pending checkpoints are aborted and their partial files disposed.

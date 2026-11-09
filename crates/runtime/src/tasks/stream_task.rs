@@ -254,7 +254,8 @@ impl StreamTaskHandle {
     ) -> Result<CompletableFuture<bool>, RejectedExecutionError> {
         let result = CompletableFuture::new();
         let completion = result.clone();
-        self.mailbox.execute(
+        let cancelled = result.clone();
+        self.mailbox.execute_with_cancel(
             MailOptions::options(),
             Box::new(move |context: &mut dyn TaskContext| {
                 match context.trigger_checkpoint_in_mailbox(metadata) {
@@ -270,6 +271,9 @@ impl StreamTaskHandle {
                 }
             }),
             format!("checkpoint {}", metadata.checkpoint_id()),
+            Box::new(move || {
+                cancelled.complete_exceptionally("the task ended before it took the checkpoint");
+            }),
         )?;
         Ok(result)
     }
@@ -311,22 +315,29 @@ impl StreamTaskHandle {
     ) -> Result<CompletableFuture<()>, RejectedExecutionError> {
         let result = CompletableFuture::new();
         let completion = result.clone();
-        self.processor.get_mailbox_executor(i32::MAX).execute(
-            MailOptions::options(),
-            Box::new(
-                move |context: &mut dyn TaskContext| match operation(context) {
-                    Ok(()) => {
-                        completion.complete(());
-                        Ok(())
-                    }
-                    Err(error) => {
-                        completion.complete_exceptionally(error.to_string());
-                        Err(error)
-                    }
-                },
-            ),
-            description,
-        )?;
+        let cancelled = result.clone();
+        self.processor
+            .get_mailbox_executor(i32::MAX)
+            .execute_with_cancel(
+                MailOptions::options(),
+                Box::new(
+                    move |context: &mut dyn TaskContext| match operation(context) {
+                        Ok(()) => {
+                            completion.complete(());
+                            Ok(())
+                        }
+                        Err(error) => {
+                            completion.complete_exceptionally(error.to_string());
+                            Err(error)
+                        }
+                    },
+                ),
+                description,
+                Box::new(move || {
+                    cancelled
+                        .complete_exceptionally("the task ended before it ran the notification");
+                }),
+            )?;
         Ok(result)
     }
 
