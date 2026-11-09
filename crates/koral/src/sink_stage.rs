@@ -6,13 +6,9 @@
 //! the chain and drives the chain's lifecycle.
 
 use crate::adapt::{EdgeAdapter, ProjectionOperator};
-use crate::error::{RunError, SinkFailure};
+use crate::error::RunError;
 use crate::task::{COMMITTER_OPERATOR, PROJECTION_OPERATOR, WRITER_OPERATOR};
-use koral_connector_api::sink::{CommitterInit, Sink, WriterInit};
-use koral_connector_api::{
-    CommitRequest, Committer, ProcessingTimeService as ConnectorProcessingTime, SinkError,
-    SinkWriter, SinkWriterContext, Watermark,
-};
+use koral_connector_api::sink::{CommitterInit, Sink};
 use koral_runtime::chain::{BroadcastingOutputCollector, ChainingOutput, CountingOutput};
 use koral_runtime::committable::CommittableMessage;
 use koral_runtime::committer::CommitterOperator;
@@ -57,7 +53,10 @@ pub fn build_downstream(
         .create_committer(CommitterInit {
             restored_checkpoint,
         })
-        .map_err(|error| RunError::Sink(error.to_string()))?;
+        .map_err(|error| RunError::Operator {
+            operation: "create committer",
+            cause: error.to_string(),
+        })?;
     // An operator without an output downstream has an empty broadcast, as in Flink's chain.
     let end: Rc<RefCell<dyn Output<CommittableMessage>>> =
         Rc::new(RefCell::new(BroadcastingOutputCollector::new(Vec::new())));
@@ -66,7 +65,7 @@ pub fn build_downstream(
     let committer = committer.map(|committer| {
         let operator = Rc::new(RefCell::new(CommitterOperator::new(
             StreamOperatorParameters::new(COMMITTER_OPERATOR, Rc::clone(&end)),
-            Box::new(ClassifyingCommitter(committer)),
+            committer,
             COMMIT_RETRIES,
             false,
         )));
@@ -83,7 +82,7 @@ pub fn build_downstream(
     let writer = Rc::new(RefCell::new(SinkWriterOperator::new(
         StreamOperatorParameters::new(WRITER_OPERATOR, writer_output)
             .with_processing_time_service(processing_time),
-        Arc::new(ClassifyingSink(sink)),
+        sink,
         0,
         1,
         committer.is_some(),
@@ -115,76 +114,4 @@ pub fn build_downstream(
         committer,
         records_out,
     })
-}
-
-/// A sink whose writers say that their failures are the writer's.
-struct ClassifyingSink(Arc<dyn Sink>);
-
-impl Sink for ClassifyingSink {
-    fn create_writer(
-        &self,
-        init: WriterInit,
-        processing_time_service: Rc<dyn ConnectorProcessingTime>,
-    ) -> Result<Box<dyn SinkWriter>, SinkError> {
-        self.0
-            .create_writer(init, processing_time_service)
-            .map(|writer| Box::new(ClassifyingWriter(writer)) as Box<dyn SinkWriter>)
-            .map_err(writer_failure)
-    }
-
-    fn create_committer(
-        &self,
-        init: CommitterInit,
-    ) -> Result<Option<Box<dyn Committer>>, SinkError> {
-        self.0.create_committer(init)
-    }
-}
-
-fn writer_failure(cause: SinkError) -> SinkError {
-    Box::new(SinkFailure::Writer(cause))
-}
-
-struct ClassifyingWriter(Box<dyn SinkWriter>);
-
-impl SinkWriter for ClassifyingWriter {
-    fn write(&mut self, change: &Change, context: &dyn SinkWriterContext) -> Result<(), SinkError> {
-        self.0.write(change, context).map_err(writer_failure)
-    }
-
-    fn flush(&mut self, end_of_input: bool) -> Result<(), SinkError> {
-        self.0.flush(end_of_input).map_err(writer_failure)
-    }
-
-    fn write_watermark(&mut self, watermark: Watermark) -> Result<(), SinkError> {
-        self.0.write_watermark(watermark).map_err(writer_failure)
-    }
-
-    fn snapshot_state(&mut self, checkpoint: u64) -> Result<Vec<Vec<u8>>, SinkError> {
-        self.0.snapshot_state(checkpoint).map_err(writer_failure)
-    }
-
-    fn prepare_commit(&mut self) -> Result<Vec<Vec<u8>>, SinkError> {
-        self.0.prepare_commit().map_err(writer_failure)
-    }
-
-    fn close(self: Box<Self>) -> Result<(), SinkError> {
-        self.0.close().map_err(writer_failure)
-    }
-}
-
-/// A committer whose failures are the committer's.
-struct ClassifyingCommitter(Box<dyn Committer>);
-
-fn committer_failure(cause: SinkError) -> SinkError {
-    Box::new(SinkFailure::Committer(cause))
-}
-
-impl Committer for ClassifyingCommitter {
-    fn commit(&mut self, requests: &mut [CommitRequest]) -> Result<(), SinkError> {
-        self.0.commit(requests).map_err(committer_failure)
-    }
-
-    fn close(self: Box<Self>) -> Result<(), SinkError> {
-        self.0.close().map_err(committer_failure)
-    }
 }

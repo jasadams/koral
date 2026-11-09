@@ -13,7 +13,7 @@
 //! split and enumerator checkpoint types.
 
 use crate::block::block_on_with_timeout;
-use crate::error::{RunError, classify};
+use crate::error::{RunError, cause_chain, failed_in_chain};
 use crate::sink_stage::Downstream;
 use crate::time::{LoopExecutor, LoopProcessingTime};
 use koral_connector_api::config::Configuration;
@@ -32,7 +32,8 @@ use koral_runtime::coordination::{
 use koral_runtime::executor_notifier::{Executor, ScheduledExecutor};
 use koral_runtime::jobgraph::OperatorId;
 use koral_runtime::operators::{
-    OperatorEventHandler, StopMode, StreamOperatorParameters, StreamTaskStateInitializer,
+    OperatorError, OperatorEventHandler, StopMode, StreamOperatorParameters,
+    StreamTaskStateInitializer,
 };
 use koral_runtime::source::coordinator::{SourceCoordinator, SourceCoordinatorContext};
 use koral_runtime::source::event::{RequestSplitEvent, SourceEventWrapper};
@@ -464,9 +465,20 @@ where
     }
 }
 
-/// A failure of the chain in `operation`, when nothing in it says which side of the sink failed.
-fn failed(operation: &'static str) -> impl FnOnce(String) -> RunError {
-    move |cause| RunError::Checkpoint { operation, cause }
+/// A failure of an operator of the chain while the job is in `operation`.
+fn operator_failed(operation: &'static str) -> impl FnOnce(OperatorError) -> RunError {
+    move |error| RunError::Operator {
+        operation,
+        cause: cause_chain(error.as_ref()),
+    }
+}
+
+/// A failure of the chain while it takes a checkpoint: the checkpoint fails.
+fn checkpoint_failed(error: OperatorError) -> RunError {
+    RunError::Checkpoint {
+        operation: "snapshot",
+        cause: cause_chain(error.as_ref()),
+    }
 }
 
 impl<S> SourceStage for TypedSourceStage<S>
@@ -497,7 +509,7 @@ where
         self.coordinator_executor.run_all();
         self.chain()?
             .initialize_state_and_open_operators(initializer)
-            .map_err(|error| classify(error.as_ref(), RunError::Restore))?;
+            .map_err(|error| RunError::Restore(cause_chain(error.as_ref())))?;
         self.pump()
     }
 
@@ -512,10 +524,17 @@ where
             .clone()
             .ok_or(RunError::Internal("the source stage was not started"))?;
         let main = Rc::clone(self.chain()?.main_operator());
-        let status = main
-            .borrow_mut()
-            .emit_next(output)
-            .map_err(|error| classify(error.as_ref(), RunError::Source))?;
+        let status = main.borrow_mut().emit_next(output).map_err(|error| {
+            if failed_in_chain(error.as_ref()) {
+                // The operators after the source failed on what it emitted.
+                RunError::Operator {
+                    operation: "emit",
+                    cause: cause_chain(error.as_ref()),
+                }
+            } else {
+                RunError::Source(cause_chain(error.as_ref()))
+            }
+        })?;
         Ok(match status {
             DataInputStatus::MoreAvailable => SourceStep::More,
             DataInputStatus::NothingAvailable => SourceStep::Idle,
@@ -539,7 +558,7 @@ where
         chain
             .end_input(1)
             .and_then(|()| chain.finish_operators(StopMode::Drain))
-            .map_err(|error| classify(error.as_ref(), failed("finish")))
+            .map_err(operator_failed("finish"))
     }
 
     fn snapshot(
@@ -560,11 +579,11 @@ where
                     timestamp,
                 )))
             })
-            .map_err(|error| classify(error.as_ref(), failed("snapshot")))?;
+            .map_err(checkpoint_failed)?;
         let mut snapshots = BTreeMap::new();
         chain
             .snapshot_state(checkpoint_id, timestamp, storage, &mut snapshots)
-            .map_err(|error| classify(error.as_ref(), failed("snapshot")))?;
+            .map_err(checkpoint_failed)?;
         // The chain told the coordinator that the task acknowledges the checkpoint; deliver it.
         self.pump()?;
         Ok(snapshots)
@@ -574,7 +593,7 @@ where
         self.coordinator_executor.run_all();
         self.chain()?
             .notify_checkpoint_complete(checkpoint_id)
-            .map_err(|error| classify(error.as_ref(), failed("complete")))?;
+            .map_err(operator_failed("complete"))?;
         self.pump()
     }
 
@@ -586,7 +605,7 @@ where
         let closed = match self.chain.as_mut() {
             Some(chain) => chain
                 .close_all_operators()
-                .map_err(|error| classify(error.as_ref(), failed("close"))),
+                .map_err(operator_failed("close")),
             // Never started: the reader exists but no operator took it.
             None => {
                 if let Some(mut reader) = self.reader.take() {

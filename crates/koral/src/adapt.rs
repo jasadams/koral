@@ -5,7 +5,6 @@
 //! and nullability, so this only moves arrays. Row identities, change order, clocks and
 //! before/after references are those of the source change.
 
-use crate::error::SinkFailure;
 use arrow_array::RecordBatch;
 use koral_connector_api::eventtime::Watermark;
 use koral_plan::LinearPlan;
@@ -84,13 +83,11 @@ impl StreamOperator for ProjectionOperator {
 }
 
 impl Input<Change> for ProjectionOperator {
-    /// A projection that does not fit the sink is a sink failure, as it was when the job loop
-    /// projected.
     fn process_element(&mut self, element: &StreamRecord<Change>) -> Result<(), OperatorError> {
         let projected = self
             .adapter
             .adapt(element.value())
-            .map_err(|cause| -> OperatorError { Box::new(SinkFailure::Writer(cause.into())) })?;
+            .map_err(|cause| -> OperatorError { cause.into() })?;
         self.base
             .output()
             .borrow_mut()

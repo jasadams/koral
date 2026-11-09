@@ -105,7 +105,7 @@ coordinator's enumerator state are written through the file-system storage; the 
 completes the checkpoint and tells the task, and the chain notifies its operators, the committer
 first. **Only that completion notification commits the
 checkpoint's committables.** A write, completion or commit failure fails the job
-(`RunError::Checkpoint`, `RunError::Commit`); a prepared committable is not aborted, so the next
+(`RunError::Checkpoint`, `RunError::Operator`); a prepared committable is not aborted, so the next
 run's restore resolves it.
 
 **Bounded input.** At the end of input the chain finishes its operators: the writer ends its input,
@@ -116,12 +116,15 @@ that checkpoint; the runner does.) The runner refuses to finish if the committer
 checkpoint after the final one completed, which is what the writer assigning an id other than the
 coordinator's would leave.
 
-**Failures.** The chain's operators fail with the connector's own error, wrapped by each
-chaining output the failure passes (Flink's `ExceptionInChainedOperatorException`). The runner
-wraps the sink it gives the chain so that a failure of the writer or committer is still
-reported as `RunError::Sink` or `RunError::Commit`; the typed runtime error model that would
-replace this is a later ticket. A failure while the chain initializes and opens its operators that names neither side of the sink
-(for example the source operator failing to serialize its registration) is `RunError::Restore`.
+**Failures.** The chain's operators fail with the connector's own error, wrapped by each chaining
+output the failure passes (Flink's `ExceptionInChainedOperatorException`), and the runner reports it
+with its cause chain, as Flink reports the operator's exception to the task. The variant says
+when the job was: a failure of what the source emitted is `RunError::Operator` (`emit`), of the
+finish, of the completion notification (where the committer commits) or of the close is
+`RunError::Operator` with that operation, of the barrier (flush, snapshot, state write) is
+`RunError::Checkpoint`, and of initializing and opening the operators (a restored committer's
+re-commit included) is `RunError::Restore`. The runner does not say which side of the sink
+failed.
 
 **Stop.** `StopHandle::request_stop` takes a final checkpoint, commits it and returns
 `Outcome::Stopped` without draining the input. Restoring from it continues the input.
@@ -253,7 +256,7 @@ gave 32 100 to 35 600 records/s (5.6 to 6.2 s), read-uncommitted p50 63 to 329 m
 p99 1.7 to 2.7 s, and read-committed p50 1.36 to 1.87 s, p90 2.4 to 3.4 s, p99 3.0 to 4.0 s. Throughput is
 not lower than the baseline above; latency overlaps it.
 
-Through the operator chain (KOR-23: records flow source, projection, writer, committer by chaining outputs
+Through the operator chain (records flow source, projection, writer, committer by chaining outputs
 in one call), two runs of the defaults gave 32 291 and 30 692 records/s (6.2 and 6.5 s),
 read-uncommitted p50 52 to 81 ms, p90 1.2 to 1.6 s, p99 1.7 to 2.2 s, and read-committed p50 1.27 to
 1.64 s, p90 2.5 to 2.8 s, p99 3.0 to 3.4 s: inside the ranges above, at their lower end for
