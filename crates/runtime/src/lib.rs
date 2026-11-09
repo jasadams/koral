@@ -25,6 +25,7 @@ pub mod source;
 pub mod state;
 pub mod stream_task;
 pub mod streamrecord;
+pub mod tasks;
 pub mod util;
 pub mod watermarkstatus;
 
