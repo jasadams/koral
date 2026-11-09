@@ -1115,3 +1115,35 @@ impl TestTask {
         move |executor| executor.try_yield_ignoring_deferrable(&mut self.context)
     }
 }
+
+/// The two queues of a test that pumps the transport by hand: what the operator sent to its
+/// coordinator (`outbox`) and what the coordinator sent to the operator (`inbox`).
+#[derive(Clone, Default)]
+pub struct EventQueues {
+    pub outbox: EventQueue,
+    pub inbox: EventQueue,
+}
+
+/// A queue of operator events.
+pub type EventQueue =
+    Arc<std::sync::Mutex<std::collections::VecDeque<Box<dyn crate::coordination::OperatorEvent>>>>;
+
+impl crate::tasks::OperatorCoordinatorEventSender for EventQueues {
+    fn send_operator_event_to_coordinator(
+        &self,
+        _operator: crate::jobgraph::OperatorId,
+        event: Box<dyn crate::coordination::OperatorEvent>,
+    ) {
+        self.outbox.lock().unwrap().push_back(event);
+    }
+}
+
+impl crate::source::wiring::SubtaskEventDelivery for EventQueues {
+    fn deliver(
+        &self,
+        event: Box<dyn crate::coordination::OperatorEvent>,
+    ) -> crate::concurrent::CompletableFuture<()> {
+        self.inbox.lock().unwrap().push_back(event);
+        crate::concurrent::CompletableFuture::completed(())
+    }
+}

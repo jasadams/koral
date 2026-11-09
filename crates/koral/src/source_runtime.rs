@@ -8,29 +8,31 @@
 //! reader and the operators are not `Send`.
 
 use crate::adapt::EdgeAdapter;
-use crate::runner::{SOURCE_OPERATOR, StopGate, StopHandle};
+use crate::runner::{StopGate, StopHandle};
 use crate::sink_chain::create_downstream;
 use crate::threads::{ExecutorThread, FailureHandler};
+use koral_connector_api::SimpleVersionedSerializer;
 use koral_connector_api::config::Configuration;
 use koral_connector_api::eventtime::TimestampAssigner;
 use koral_connector_api::sink::{CommitterInit, Sink};
 use koral_connector_api::source::{Source, SourceReaderContext, SourceSplit};
-use koral_connector_api::{SimpleVersionedSerializer, SourceEvent};
 use koral_runtime::chain::CountingOutput;
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{
-    Context, CoordinatorExecutor, ExecutionAttemptId, JobId, OperatorCoordinatorCheckpointContext,
-    OperatorCoordinatorHolder, OperatorEvent, SubtaskAccess, SubtaskAccessFactory,
+    CoordinatorExecutor, ExecutionAttemptId, JobId, OperatorCoordinatorCheckpointContext,
+    OperatorCoordinatorHolder, OperatorEvent,
 };
 use koral_runtime::executor_notifier::ScheduledExecutor;
 use koral_runtime::jobgraph::OperatorId;
 use koral_runtime::operators::{OperatorError, OperatorEventHandler, Output};
 use koral_runtime::source::blocking::blocking_reader_closer;
 use koral_runtime::source::coordinator::{SourceCoordinator, SourceCoordinatorContext};
-use koral_runtime::source::event::{RequestSplitEvent, SourceEventWrapper};
 use koral_runtime::source::operator::SourceOperator;
 use koral_runtime::source::timestamps::NoOpTimestampsAndWatermarks;
 use koral_runtime::source::tracker::SplitAssignmentTracker;
+use koral_runtime::source::wiring::{
+    JobContext, OperatorAccess, OperatorAccessFactory, ReaderContext, SubtaskEventDelivery,
+};
 use koral_runtime::tasks::{
     ChainFactory, ChainParts, Environment, InvokableFactory, OperatorCoordinatorEventSender,
     SourceOperatorStreamTask, StreamTaskHandle, Task, TaskInvokable, TaskInvokableRemote,
@@ -92,34 +94,6 @@ pub trait SourceRuntime: Send + Sync {
     fn invokable(&self, chain: JobChain) -> InvokableFactory;
 }
 
-struct JobContext {
-    job_id: JobId,
-    operator_id: OperatorId,
-    failure: FailureHandler,
-}
-
-impl Context for JobContext {
-    fn job_id(&self) -> JobId {
-        self.job_id
-    }
-
-    fn operator_id(&self) -> OperatorId {
-        self.operator_id
-    }
-
-    fn fail_job(&self, cause: String) {
-        (self.failure)(cause);
-    }
-
-    fn current_parallelism(&self) -> usize {
-        1
-    }
-
-    fn is_concurrent_execution_attempts_supported(&self) -> bool {
-        false
-    }
-}
-
 /// How an operator's events reach the coordinator: in order, on the coordinator thread.
 struct CoordinatorEventSender {
     holder: Arc<OperatorCoordinatorHolder>,
@@ -141,25 +115,13 @@ impl OperatorCoordinatorEventSender for CoordinatorEventSender {
 }
 
 /// How the coordinator's events reach the task: through the task's mailbox.
-struct OperatorAccess {
+struct TaskDelivery {
     operator_id: OperatorId,
     task: TaskSlot,
 }
 
-impl SubtaskAccess for OperatorAccess {
-    fn attempt(&self) -> ExecutionAttemptId {
-        ExecutionAttemptId::new(0, 0)
-    }
-
-    fn subtask(&self) -> usize {
-        0
-    }
-
-    fn is_running(&self) -> bool {
-        true
-    }
-
-    fn send_event(&self, event: Box<dyn OperatorEvent>) -> CompletableFuture<()> {
+impl SubtaskEventDelivery for TaskDelivery {
+    fn deliver(&self, event: Box<dyn OperatorEvent>) -> CompletableFuture<()> {
         let result = CompletableFuture::new();
         match self.task.get().and_then(Weak::upgrade) {
             Some(task) => match task.deliver_operator_event(self.operator_id, event) {
@@ -169,54 +131,6 @@ impl SubtaskAccess for OperatorAccess {
             None => result.complete_exceptionally("the task does not exist"),
         }
         result
-    }
-}
-
-struct OperatorAccessFactory {
-    access: Arc<OperatorAccess>,
-    ready: Arc<AtomicBool>,
-}
-
-impl SubtaskAccessFactory for OperatorAccessFactory {
-    fn accesses_for_subtask(&self, subtask: usize) -> Vec<Arc<dyn SubtaskAccess>> {
-        if subtask == 0 && self.ready.load(Ordering::SeqCst) {
-            vec![Arc::clone(&self.access) as Arc<dyn SubtaskAccess>]
-        } else {
-            Vec::new()
-        }
-    }
-}
-
-/// What a reader may tell the coordinator, on the task thread.
-struct ReaderContext {
-    sender: Arc<dyn OperatorCoordinatorEventSender>,
-}
-
-impl SourceReaderContext for ReaderContext {
-    fn local_host_name(&self) -> &str {
-        "localhost"
-    }
-
-    fn index_of_subtask(&self) -> usize {
-        0
-    }
-
-    fn send_split_request(&self) {
-        self.sender.send_operator_event_to_coordinator(
-            SOURCE_OPERATOR,
-            Box::new(RequestSplitEvent::new(Some("localhost".to_owned()))),
-        );
-    }
-
-    fn send_source_event_to_coordinator(&self, event: Box<dyn SourceEvent>) {
-        self.sender.send_operator_event_to_coordinator(
-            SOURCE_OPERATOR,
-            Box::new(SourceEventWrapper::new(event)),
-        );
-    }
-
-    fn configuration(&self) -> Configuration {
-        Configuration::new()
     }
 }
 
@@ -271,11 +185,11 @@ where
         let coordinator_context = Arc::new(SourceCoordinatorContext::new(
             Arc::clone(&context.coordinator_executor) as Arc<dyn CoordinatorExecutor>,
             Arc::clone(&context.worker_executor) as Arc<dyn ScheduledExecutor>,
-            Arc::new(JobContext {
-                job_id: context.job_id,
-                operator_id: context.operator_id,
-                failure: Arc::clone(&context.failure),
-            }),
+            Arc::new(JobContext::new(
+                context.job_id,
+                context.operator_id,
+                Arc::clone(&context.failure),
+            )),
             typed.split_serializer(),
             SplitAssignmentTracker::new(),
             false,
@@ -287,13 +201,16 @@ where
             context.operator_id,
             Box::new(coordinator),
             Arc::clone(&context.coordinator_executor) as Arc<dyn CoordinatorExecutor>,
-            Arc::new(OperatorAccessFactory {
-                access: Arc::new(OperatorAccess {
-                    operator_id: context.operator_id,
-                    task: Arc::clone(&task),
-                }),
-                ready: Arc::clone(&subtask_ready),
-            }),
+            Arc::new(OperatorAccessFactory::new(
+                Arc::new(OperatorAccess::new(
+                    ExecutionAttemptId::new(0, 0),
+                    Arc::new(TaskDelivery {
+                        operator_id: context.operator_id,
+                        task: Arc::clone(&task),
+                    }),
+                )),
+                Arc::clone(&subtask_ready),
+            )),
             1,
             128,
         );
@@ -402,9 +319,11 @@ where
                 restored_checkpoint: restored,
             })?;
             let length = 3 + usize::from(committer.is_some());
-            let reader = typed.create_reader(Rc::new(ReaderContext {
-                sender: Arc::clone(&environment.operator_coordinator_event_sender),
-            }) as Rc<dyn SourceReaderContext>)?;
+            let reader = typed.create_reader(Rc::new(ReaderContext::new(
+                operator_id,
+                Arc::clone(&environment.operator_coordinator_event_sender),
+                Configuration::new(),
+            )) as Rc<dyn SourceReaderContext>)?;
             let split_serializer = typed.split_serializer();
 
             let records = Rc::new(Cell::new(0));

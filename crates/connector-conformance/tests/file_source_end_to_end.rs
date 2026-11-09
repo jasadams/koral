@@ -31,11 +31,11 @@
 //! after the checkpoint are read again, so every line must appear exactly once in the
 //! delivered records of the first phase followed by the records of the second.
 
+use koral_connector_api::SimpleVersionedSerializer;
 use koral_connector_api::config::{Configuration, MemorySize};
 use koral_connector_api::eventtime::{TimestampAssigner, Watermark};
 use koral_connector_api::fs::Path;
 use koral_connector_api::source::{Source, SourceReaderContext};
-use koral_connector_api::{SimpleVersionedSerializer, SourceEvent};
 use koral_connector_files::{
     FETCH_IO_SIZE, FileSource, FileSourceSplit, PendingSplitsCheckpoint, TextLineInputFormat,
 };
@@ -49,9 +49,8 @@ use koral_runtime::checkpoint::{
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{
-    AcknowledgeCheckpointEvent, Context, CoordinatorExecutor, ExecutionAttemptId, JobId,
-    OperatorCoordinatorCheckpointContext, OperatorCoordinatorHolder, OperatorEvent, SubtaskAccess,
-    SubtaskAccessFactory,
+    AcknowledgeCheckpointEvent, CoordinatorExecutor, ExecutionAttemptId, JobId,
+    OperatorCoordinatorCheckpointContext, OperatorCoordinatorHolder,
 };
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::{Executor, ScheduledExecutor};
@@ -61,8 +60,7 @@ use koral_runtime::operators::{
 };
 use koral_runtime::processing_time::ProcessingTimeService;
 use koral_runtime::source::coordinator::{SourceCoordinator, SourceCoordinatorContext};
-use koral_runtime::source::event::{RequestSplitEvent, SourceEventWrapper};
-use koral_runtime::source::operator::{DataInputStatus, OperatorEventGateway, SourceOperator};
+use koral_runtime::source::operator::{DataInputStatus, SourceOperator};
 use koral_runtime::source::output::{DataOutput, SharedDataOutput};
 use koral_runtime::source::timestamps::NoOpTimestampsAndWatermarks;
 use koral_runtime::source::tracker::SplitAssignmentTracker;
@@ -239,122 +237,10 @@ impl ScheduledExecutor for ManualExecutor {
 // The wiring between the operator and the coordinator
 // ---------------------------------------------------------------------------
 
-type EventQueue = Arc<Mutex<VecDeque<Box<dyn OperatorEvent>>>>;
-
-struct JobContext {
-    failures: Arc<Mutex<Vec<String>>>,
-}
-
-impl Context for JobContext {
-    fn job_id(&self) -> JobId {
-        JOB_ID
-    }
-
-    fn operator_id(&self) -> OperatorId {
-        SOURCE_OP
-    }
-
-    fn fail_job(&self, cause: String) {
-        self.failures.lock().unwrap().push(cause);
-    }
-
-    fn current_parallelism(&self) -> usize {
-        1
-    }
-
-    fn is_concurrent_execution_attempts_supported(&self) -> bool {
-        false
-    }
-}
-
-/// Operator to coordinator.
-struct OperatorGateway {
-    outbox: EventQueue,
-}
-
-impl OperatorEventGateway for OperatorGateway {
-    fn send_event_to_coordinator(&self, event: Box<dyn OperatorEvent>) {
-        self.outbox.lock().unwrap().push_back(event);
-    }
-}
-
-/// Coordinator to operator.
-struct OperatorAccess {
-    attempt: ExecutionAttemptId,
-    inbox: EventQueue,
-}
-
-impl SubtaskAccess for OperatorAccess {
-    fn attempt(&self) -> ExecutionAttemptId {
-        self.attempt
-    }
-
-    fn subtask(&self) -> usize {
-        0
-    }
-
-    fn is_running(&self) -> bool {
-        true
-    }
-
-    fn send_event(&self, event: Box<dyn OperatorEvent>) -> CompletableFuture<()> {
-        self.inbox.lock().unwrap().push_back(event);
-        CompletableFuture::completed(())
-    }
-}
-
-/// The subtask has an execution to talk to only once it is ready, as in Flink where the
-/// executions exist after the coordinator was created.
-struct OperatorAccessFactory {
-    access: Arc<OperatorAccess>,
-    ready: Arc<AtomicBool>,
-}
-
-impl SubtaskAccessFactory for OperatorAccessFactory {
-    fn accesses_for_subtask(&self, subtask: usize) -> Vec<Arc<dyn SubtaskAccess>> {
-        if subtask == 0 && self.ready.load(Ordering::SeqCst) {
-            vec![Arc::clone(&self.access) as Arc<dyn SubtaskAccess>]
-        } else {
-            Vec::new()
-        }
-    }
-}
-
-/// The reader's view of its task: a split request becomes a `RequestSplitEvent`.
-struct ReaderContext {
-    outbox: EventQueue,
-    configuration: Configuration,
-}
-
-impl SourceReaderContext for ReaderContext {
-    fn local_host_name(&self) -> &str {
-        "localhost"
-    }
-
-    fn index_of_subtask(&self) -> usize {
-        0
-    }
-
-    fn send_split_request(&self) {
-        self.outbox
-            .lock()
-            .unwrap()
-            .push_back(Box::new(RequestSplitEvent::new(Some(
-                "localhost".to_owned(),
-            ))));
-    }
-
-    fn send_source_event_to_coordinator(&self, event: Box<dyn SourceEvent>) {
-        self.outbox
-            .lock()
-            .unwrap()
-            .push_back(Box::new(SourceEventWrapper::new(event)));
-    }
-
-    fn configuration(&self) -> Configuration {
-        self.configuration.clone()
-    }
-}
+use koral_runtime::source::wiring::{
+    JobContext, OperatorAccess, OperatorAccessFactory, ReaderContext, SenderGateway,
+};
+use koral_runtime::test_utils::{EventQueue, EventQueues};
 
 struct SplitSerializer;
 
@@ -582,9 +468,10 @@ impl Job {
         let context = Arc::new(SourceCoordinatorContext::new(
             Arc::clone(&coordinator_executor) as Arc<dyn CoordinatorExecutor>,
             Arc::clone(&worker_executor) as Arc<dyn ScheduledExecutor>,
-            Arc::new(JobContext {
-                failures: Arc::clone(&job_failures),
-            }),
+            Arc::new(JobContext::new(JOB_ID, SOURCE_OP, {
+                let failures = Arc::clone(&job_failures);
+                Arc::new(move |cause| failures.lock().unwrap().push(cause))
+            })),
             source.split_serializer(),
             SplitAssignmentTracker::new(),
             false,
@@ -592,21 +479,21 @@ impl Job {
         let source_coordinator =
             SourceCoordinator::new("file-source", Arc::clone(&source), context);
 
-        let outbox: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
-        let inbox: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
-        let access = Arc::new(OperatorAccess {
-            attempt: ExecutionAttemptId::new(0, 0),
-            inbox: Arc::clone(&inbox),
-        });
+        let queues = EventQueues::default();
+        let (outbox, inbox) = (Arc::clone(&queues.outbox), Arc::clone(&queues.inbox));
+        let access = Arc::new(OperatorAccess::new(
+            ExecutionAttemptId::new(0, 0),
+            Arc::new(queues.clone()),
+        ));
         let subtask_ready = Arc::new(AtomicBool::new(false));
         let holder = OperatorCoordinatorHolder::create(
             SOURCE_OP,
             Box::new(source_coordinator),
             Arc::clone(&coordinator_executor) as Arc<dyn CoordinatorExecutor>,
-            Arc::new(OperatorAccessFactory {
+            Arc::new(OperatorAccessFactory::new(
                 access,
-                ready: Arc::clone(&subtask_ready),
-            }),
+                Arc::clone(&subtask_ready),
+            )),
             1,
             128,
         );
@@ -615,10 +502,11 @@ impl Job {
         configuration
             .set(&FETCH_IO_SIZE, MemorySize::new(FETCH_SIZE_BYTES))
             .unwrap();
-        let reader_context = Rc::new(ReaderContext {
-            outbox: Arc::clone(&outbox),
+        let reader_context = Rc::new(ReaderContext::new(
+            SOURCE_OP,
+            Arc::new(queues.clone()),
             configuration,
-        });
+        ));
         let reader = {
             // The reader's fetcher tasks need the runtime's context while it is built.
             let _guard = runtime.enter();
@@ -636,9 +524,7 @@ impl Job {
             ),
             reader,
             Rc::new(SplitSerializer),
-            Rc::new(OperatorGateway {
-                outbox: Arc::clone(&outbox),
-            }),
+            Rc::new(SenderGateway::new(SOURCE_OP, Arc::new(queues.clone()))),
             Box::new(NoOpTimestampsAndWatermarks::new(Rc::new(RefCell::new(
                 NoTimestamps,
             )))),

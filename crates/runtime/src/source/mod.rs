@@ -8,6 +8,7 @@ pub mod output;
 pub mod provider;
 pub mod timestamps;
 pub mod tracker;
+pub mod wiring;
 
 #[cfg(test)]
 mod coordinator_tests;
