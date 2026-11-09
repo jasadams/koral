@@ -574,6 +574,9 @@ const MAX_MIN_PAUSE: i64 = 365 * 24 * 60 * 60 * 1_000;
 /// `execution.checkpointing.checkpoints-after-tasks-finish` option is defined in
 /// `options`, but nothing in this crate reads it; the composition root supplies its
 /// resolved value as this flag.
+// The source of randomness is a function pointer: two configurations are equal when they hold the
+// same one, which is all a configuration comparison needs.
+#[allow(unpredictable_function_pointer_comparisons)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointCoordinatorConfiguration {
     checkpoint_interval: i64,

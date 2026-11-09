@@ -86,6 +86,10 @@ struct WorldState {
     /// Called with the number of rows the reader has produced in this world.
     on_read: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     reads: usize,
+    /// The reader is unavailable once it produced this many rows, until the gate is released:
+    /// the task thread stays free for checkpoints and stops while the test observes.
+    gate_at: Option<usize>,
+    gate_wakers: Vec<std::task::Waker>,
     /// The checkpoint root the committer checks for `_metadata` files.
     checkpoint_root: Option<std::path::PathBuf>,
     /// At each commit: how many `_metadata` files existed, and how many commits had run.
@@ -141,6 +145,36 @@ impl World {
 
     pub fn set_fail_write_at(&self, value: Option<i64>) {
         self.state.lock().unwrap().fail_write_at = value;
+    }
+
+    /// The reader produces `rows` rows and is then unavailable until [`World::release_gate`].
+    pub fn set_gate(&self, rows: usize) {
+        self.move_gate(Some(rows));
+    }
+
+    pub fn release_gate(&self) {
+        self.move_gate(None);
+    }
+
+    fn move_gate(&self, gate: Option<usize>) {
+        let wakers = {
+            let mut state = self.state.lock().unwrap();
+            state.gate_at = gate;
+            std::mem::take(&mut state.gate_wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// How many rows the reader produced.
+    pub fn reads(&self) -> usize {
+        self.state.lock().unwrap().reads
+    }
+
+    fn gated(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.gate_at.is_some_and(|rows| state.reads >= rows)
     }
 
     pub fn set_on_read(&self, hook: impl Fn(usize) + Send + Sync + 'static) {
@@ -339,6 +373,22 @@ impl SplitEnumerator<ListSplit, EnumState> for ListEnumerator {
     }
 }
 
+/// Pending while the world's gate holds the reader; the release wakes it.
+struct GateFuture(Arc<World>);
+
+impl Future for GateFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let mut state = self.0.state.lock().unwrap();
+        if !state.gate_at.is_some_and(|rows| state.reads >= rows) {
+            return std::task::Poll::Ready(());
+        }
+        state.gate_wakers.push(context.waker().clone());
+        std::task::Poll::Pending
+    }
+}
+
 struct ListReader {
     context: Rc<dyn SourceReaderContext>,
     world: Arc<World>,
@@ -354,6 +404,9 @@ impl SourceReader<Change, ListSplit> for ListReader {
         &mut self,
         output: &mut dyn ReaderOutput<Change>,
     ) -> Result<InputStatus, SourceError> {
+        if self.world.gated() {
+            return Ok(InputStatus::NothingAvailable);
+        }
         let Some(split) = self.split.as_mut() else {
             return Ok(if self.no_more_splits && self.world.bounded {
                 InputStatus::EndOfInput
@@ -410,6 +463,9 @@ impl SourceReader<Change, ListSplit> for ListReader {
     }
 
     fn is_available(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        if self.world.gated() {
+            return Box::pin(GateFuture(Arc::clone(&self.world)));
+        }
         let exhausted = self
             .split
             .as_ref()
