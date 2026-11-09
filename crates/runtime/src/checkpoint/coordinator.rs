@@ -266,6 +266,7 @@ impl CheckpointCoordinator {
             }),
             Arc::new(move || cleaner_for_decider.number_of_checkpoints_to_clean()),
         );
+        let initial_triggering_delay = configuration.initial_triggering_delay();
         let inner = Arc::new(CoordinatorInner {
             job,
             configuration,
@@ -291,7 +292,7 @@ impl CheckpointCoordinator {
             periodic_scheduling,
             is_triggering: AtomicBool::new(false),
             base_locations_initialized: AtomicBool::new(base_locations_initialized),
-            trigger_delay_millis: AtomicI64::new(0),
+            trigger_delay_millis: AtomicI64::new(initial_triggering_delay),
             last_checkpoint_completion_relative_time: AtomicI64::new(0),
         });
         let _ = inner.scheduler.coordinator.set(Arc::downgrade(&inner));

@@ -45,8 +45,6 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 
 /// Flink's internal `DataInputStatus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,83 +58,7 @@ pub enum DataInputStatus {
 
 pub use crate::operators::{OperatorEventGateway, StopMode};
 
-/// A shared availability future. Clones observe the same state, and a stop can
-/// force every outstanding clone to resolve, matching Flink's
-/// `AvailabilityProvider.AVAILABLE`.
-#[derive(Clone)]
-pub struct AvailabilityFuture {
-    state: Arc<Mutex<AvailabilityState>>,
-}
-
-struct AvailabilityState {
-    complete: bool,
-    reader: Option<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
-}
-
-impl AvailabilityFuture {
-    fn new(reader: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(AvailabilityState {
-                complete: false,
-                reader: Some(reader),
-            })),
-        }
-    }
-
-    fn complete_now() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(AvailabilityState {
-                complete: true,
-                reader: None,
-            })),
-        }
-    }
-
-    fn force_complete(&self) {
-        let mut state = self.state.lock().expect("availability state lock");
-        state.complete = true;
-        state.reader = None;
-    }
-}
-
-impl PartialEq for AvailabilityFuture {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.state, &other.state)
-    }
-}
-
-impl Eq for AvailabilityFuture {}
-
-impl Future for AvailabilityFuture {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        let reader = {
-            let mut state = self.state.lock().expect("availability state lock");
-            if state.complete {
-                return Poll::Ready(());
-            }
-            state.reader.take()
-        };
-        let Some(mut reader) = reader else {
-            return Poll::Pending;
-        };
-        let reader_ready = reader.as_mut().poll(context).is_ready();
-
-        let mut state = self.state.lock().expect("availability state lock");
-        if state.complete {
-            return Poll::Ready(());
-        }
-        if reader_ready {
-            state.complete = true;
-            state.reader = None;
-            Poll::Ready(())
-        } else {
-            state.reader = Some(reader);
-            Poll::Pending
-        }
-    }
-}
+pub use crate::availability::AvailabilityFuture;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OperatingMode {
@@ -343,6 +265,12 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
 impl<T, S: SourceSplit + Clone + 'static> OperatorEventHandler for SourceOperator<T, S> {
     /// Dispatches an operator event to the reader.
     fn handle_operator_event(&mut self, event: Box<dyn OperatorEvent>) {
+        // An event changes what the reader has to read (splits, the end of the splits, what the
+        // coordinator told it): the availability the reader reported before it is stale. Flink's
+        // reader completes its own availability future when that happens; a Rust reader returns a
+        // future computed from its state, which only the operator can invalidate. A task that
+        // suspended on it resumes and asks the reader again.
+        self.force_availability();
         let event: Box<dyn Any> = event;
         if event.is::<AddSplitEvent>() {
             let event = event

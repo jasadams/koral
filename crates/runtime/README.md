@@ -7,7 +7,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 |---|---|---|
 | `operators::{StreamOperator, OneInputStreamOperator, Input, Output, BoundedOneInput, OperatorEventGateway, OperatorEventHandler, StopMode}` | `streaming.api.operators.{StreamOperator,OneInputStreamOperator,Input,Output,BoundedOneInput}`, `runtime.operators.coordination.{OperatorEventGateway,OperatorEventHandler}` | Flink's operator contract with `AbstractStreamOperator`'s lifecycle (`initializeState`, `open`, `prepareSnapshotPreBarrier`, `snapshotState`, `notifyCheckpointComplete`, `notifyCheckpointAborted`, `finish`, `close`) as the defaults. `endInput` is `BoundedOneInput`, as in Flink: the chain's `finish` calls it for every operator after the head. See "Operator contract" below |
 | `operators::{AbstractStreamOperator, StreamOperatorParameters, StreamOperatorStateHandler, StreamTaskStateInitializer, StreamTaskStateInitializerImpl}` | `streaming.api.operators.{AbstractStreamOperator,StreamOperatorParameters,StreamOperatorStateHandler,StreamTaskStateInitializer,StreamTaskStateInitializerImpl}` | The operator's fields (id, output, processing time service, state handler), its watermark forwarding, and the state handler that snapshots the registered operator list state into one `OperatorSnapshotFutures`; the initializer builds an operator's `StateInitializationContext` from the task restore |
-| `chain::{RegularOperatorChain, StreamOperatorWrapper, RecordWriterOutput}` | `streaming.runtime.tasks.{OperatorChain,RegularOperatorChain,StreamOperatorWrapper}`, `streaming.runtime.io.RecordWriterOutput` | The operators of a task and both paths through them. Initialization, opening, `snapshotState`, completion and closing run tail to head; `prepareSnapshotPreBarrier` and `finish` run head to tail; `snapshotState` ends with each registered operator's `AcknowledgeCheckpointEvent`; `closeAllOperators` and the notifications close or notify every operator and throw the first failure; `broadcastEvent` carries a barrier or cancellation in-band to the non-chained outputs |
+| `chain::{RegularOperatorChain, StreamOperatorWrapper, RecordWriterOutput}` | `streaming.runtime.tasks.{OperatorChain,RegularOperatorChain,StreamOperatorWrapper}`, `streaming.runtime.io.RecordWriterOutput` | The operators of a task and both paths through them. Initialization, opening, `snapshotState`, completion and closing run tail to head; `prepareSnapshotPreBarrier` and `finish` run head to tail; `snapshotState` ends with each registered operator's `AcknowledgeCheckpointEvent`; `closeAllOperators` and the notifications close or notify every operator and throw the first failure; `broadcastEvent` carries a barrier or cancellation in-band to the non-chained outputs; `finishOperators` quiesces each operator's timers and finishes it behind the mails already in the mailbox (`StreamOperatorWrapper.finish`), with the mailbox run by the task's yielder |
 | `chain::{ChainingOutput, BroadcastingOutputCollector, CountingOutput, ExceptionInChainedOperatorException}` | `streaming.runtime.tasks.{ChainingOutput,BroadcastingOutputCollector,ExceptionInChainedOperatorException}`, `streaming.api.operators.CountingOutput` | The data path: an operator's output calls the next operator's `Input` in the same call; a status is announced only when it changes and an idle output drops watermarks; a downstream failure comes back wrapped as `ExceptionInChainedOperatorException`; an operator with no downstream has an empty broadcast |
 | `chain::{OperatorEventDispatcher, TaskOperatorEventGateway}` | `streaming.runtime.tasks.OperatorEventDispatcherImpl`, `runtime.taskmanager.TaskOperatorEventGateway` | Routes a coordinator's events to the operator they are for and gives an operator its gateway to the coordinator; the chain acknowledges a checkpoint to every operator that registered a handler |
 | `streamrecord::StreamElement` | `streaming.runtime.streamrecord.StreamElement` | A record, a watermark or a watermark status. A barrier and the end of the input are not elements: inside a chain they are the lifecycle above, and between tasks they are network events (`stream_task::InputEvent`) |
@@ -15,6 +15,10 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `committable` | `sink.committables.CommittableCollector`, `CheckpointCommittableManagerImpl`, `SubtaskCommittableManager`, `CommittableMessage` | Groups committables by checkpoint and subtask; commits a checkpoint only when every subtask has reported |
 | `committable::CommittableCollectorSerializer` | `sink.committables.CommittableCollectorSerializer` | Version-2 committer state: magic number, checkpoint/subtask/request lists, retry counts and request states |
 | `committer::CommitterOperator` | `sink.CommitterOperator` | A one-input operator over `CommittableMessage`: buffers what the writer emits, commits checkpoints as they complete, with retries; its state is the `streaming_committer_raw_states` list, and it re-commits up to the restored checkpoint id when it initializes |
+| `tasks::mailbox::{TaskMailbox, Mail, MailOptions, MailboxExecutor, MailboxProcessor, MailboxDefaultAction, MailboxController, DefaultActionSuspension}` | `streaming.runtime.tasks.mailbox.{TaskMailbox,TaskMailboxImpl,Mail,MailboxExecutorImpl,MailboxProcessor,MailboxDefaultAction}`, `api.common.operators.MailboxExecutor` | The task thread's queue of mails (any thread puts, the mailbox thread takes, urgent mails first, priorities, deferrable mails), its executor (`execute`, `submit`, `yield`) and the loop that runs the default action between mails, suspends it while there is no input and resumes it from any thread. A mail is a `Send` closure that receives the task's context |
+| `tasks::{TimerService, SystemProcessingTimeService, ProcessingTimeServiceImpl, TimerCallbacks, ScheduledExecutorService, ScheduledFuture, NeverCompleteFuture, TaskContext}` | `streaming.runtime.tasks.{TimerService,SystemProcessingTimeService,ProcessingTimeServiceImpl,ProcessingTimeServiceUtil}`, `util.concurrent.NeverCompleteFuture`, and `StreamTask`'s `deferCallbackToMailbox` | The processing-time service of a task: the system clock and timers on an injected one-thread scheduled executor (the composition root's), quiescing and shutdown phases, and the operator-facing service whose timers put a mail in the task's mailbox so the operator's callback runs on the task thread. `TaskContext` is what a mail may do to the task |
+| `tasks::{StreamTask, StreamTaskHandle, StreamTaskKind, SourceOperatorStreamTask, ChainSetup, ChainParts, Environment, Task, TaskInvokable, TaskInvokableRemote}`, `availability::{AvailabilityProvider, AvailabilityFuture}`, `state::TaskStateManagerImpl` | `streaming.runtime.tasks.{StreamTask,SourceOperatorStreamTask}`, `runtime.taskmanager.Task`, `runtime.execution.Environment`, `runtime.io.AvailabilityProvider`, `runtime.state.TaskStateManagerImpl` | The task that runs one operator chain on the mailbox: restore, invoke (default action with availability-driven suspend), the mails for checkpoint triggers, notifications, operator events and timers, FLIP-147's final-checkpoint wait, clean up; and the reduced `Task` with its execution state machine and its checkpoint-coordinator adapter |
+| `source::wiring::{JobContext, SenderGateway, OperatorAccess, OperatorAccessFactory, ReaderContext, SubtaskEventDelivery}`, `test_utils::EventQueues` | `OperatorCoordinator.Context`, `OperatorEventGateway`, `SubtaskAccess` (`flink-runtime`, `operators/coordination`) | The wiring between a source operator and its coordinator that every composition needs; the transport is the two traits `OperatorCoordinatorEventSender` and `SubtaskEventDelivery` (the job: the coordinator thread and the task's mailbox; the conformance tests: queues pumped by hand) |
 | `executor_notifier::ExecutorNotifier` | `runtime.source.coordinator.ExecutorNotifier` | Hands callbacks from a worker to the mailbox executor |
 | `source::output::SourceOutputWithWatermarks` | `streaming.api.operators.source.SourceOutputWithWatermarks` | Assigns timestamps, emits the record before the generated watermark, and emits periodic watermarks on demand |
 | `source::output::{DataOutput, WatermarkToDataOutput, AsyncDataOutputToOutput}` | `streaming.runtime.io.PushingAsyncDataInput.DataOutput`, `streaming.api.operators.source.WatermarkToDataOutput`, `streaming.runtime.tasks.SourceOperatorStreamTask.AsyncDataOutputToOutput` | The record/watermark/status sink, the monotonic watermark-to-output adapter, and the adapter that makes the source's output the chain's |
@@ -59,7 +63,7 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 | `state::operator_state_backend` | `runtime.state.{DefaultOperatorStateBackend,DefaultOperatorStateBackendSnapshotStrategy,PartitionableListState,OperatorStateRestoreOperation}` and `streaming.api.operators.util.SimpleVersionedListState` | Named split-distributed lists: registration, get/update/add/clear over versioned element bytes, and snapshot/restore through a real `CheckpointStreamFactory` and the operator backend serialization proxy |
 | `state::checkpoint_hooks` | `runtime.state.{StateInitializationContextImpl,FunctionSnapshotContext}`, `streaming.api.checkpoint.CheckpointedFunction` and `api.common.state.CheckpointListener` | Operator initialization/snapshot hooks, completion/abort notifications, the task-restore checkpoint id and the operator list-state store |
 | `state::task_state_manager` | `taskmanager.TaskStateManager` | Task-side snapshot reporting, decline and completion/abort notification seam |
-| `checkpointing::subtask` | `streaming.runtime.tasks.{SubtaskCheckpointCoordinator,SubtaskCheckpointCoordinatorImpl}` | Task-side checkpoint registry: ordered snapshot/report, aborted-id tracking, chain hooks and async discard |
+| `checkpointing::subtask` | `streaming.runtime.tasks.{SubtaskCheckpointCoordinator,SubtaskCheckpointCoordinatorImpl}` | The task's checkpointing: the synchronous phase over the real chain (pre-barrier hook, barrier, snapshots into the checkpoint's storage location), aborted-id tracking, the asynchronous report and discard |
 | `checkpointing::async_checkpoint` | `streaming.runtime.tasks.AsyncCheckpointRunnable` and the task-side `OperatorSnapshotFutures` | Finalizes per-operator futures, reports the task snapshot, declines failures and discards on abort/close |
 | `checkpoint::{operator_state,plan}` | `checkpoint.{OperatorState,OperatorSubtaskState,FullyFinishedOperatorState,FinishedOperatorSubtaskState}`, `runtime.state.TaskStateSnapshot`, `checkpoint.{CheckpointPlan,FinishedTaskStateProvider}` | At most one managed-operator-state handle per subtask, a coordinator-state handle per operator, `fully_finished`/`finished`/`is_task_(deployed_as_)finished` flags standing in for Flink's finished-state subclasses, and the narrow execution-graph plan view (`CheckpointPlan` with `FinishedTaskStateProvider` as its supertrait) used by the pending checkpoint |
 | `jobgraph::{JobEdge,DistributionPattern}` | `jobgraph.{JobEdge,DistributionPattern}` | Edge source vertex and distribution pattern, restricted to what the after-tasks-finish plan calculation needs |
@@ -470,13 +474,16 @@ actually turns out to need it.
 
 ## Subtask checkpointing
 
-`checkpointing::subtask` ports `SubtaskCheckpointCoordinatorImpl` for the
-in-scope operator list state. `checkpoint_state` ignores an out-of-order or
+`checkpointing::subtask` ports `SubtaskCheckpointCoordinator` and
+`SubtaskCheckpointCoordinatorImpl` (one struct) for the in-scope operator list
+state. Its methods take the real `RegularOperatorChain`, resolve the checkpoint's
+storage location for the operators' snapshots and return failures with their
+cause. `checkpoint_state` ignores an out-of-order or
 already-aborted checkpoint, broadcasts a cancel marker for a checkpoint aborted
 before the async phase, runs the chain's pre-barrier hook, broadcasts the
 checkpoint barrier, snapshots every operator into per-operator futures and
 registers one `AsyncCheckpointRunnable` on the injected executor, carrying the
-operator chain's `is_task_deployed_as_finished()` and the caller's
+operator chain's `is_task_deployed_as_finished()` (always `false` for a regular chain) and the caller's
 `is_task_finished` argument through to it. `abort_checkpoint_on_barrier`
 updates the last checkpoint, prunes the leading older aborted ids, declines through the task
 state manager, aborts the chain and broadcasts the cancel marker, in Flink's
@@ -508,8 +515,8 @@ watchdog, file-merging snapshots, local recovery, statistics/metrics and the
 FLIP-147 wait are deferred. Writer/committer list-state update failures and the
 writer snapshot-before-update ordering are known untested paths because their
 internal serializers have no failure-injection seam; the source update failure
-is tested. `wait_for_pending_checkpoints` is a no-op because the
-port never enables checkpoints after tasks finish. The abort-time close runs
+is tested. `wait_for_pending_checkpoints` waits for the finished future of every
+registered runnable (tested with an executor that runs them late). The abort-time close runs
 synchronously rather than on the async pool; close only cancels futures, so the
 observable state is the same.
 
@@ -855,7 +862,7 @@ Rust-forced boundaries:
   savepoint branches need `PendingCheckpoint`, the stats tracker, master hooks
   and savepoints; they arrive or remain deferred with those features.
 - Deliberately not ported in the value slice: `CheckpointException` cause
-  constructors (Rust errors have no cause chain), `getInitialTriggeringDelay`
+  constructors (Rust errors have no cause chain)
   (arrives with the scheduler), `JobVertexID.writeTo`/`fromByteBuf` (no Netty),
   the savepoint checkpoint-type/property factories (savepoints deferred) and
   Java serialization of `AbstractID`.
@@ -912,20 +919,17 @@ not `koral-runtime` dependencies.
   coordinator and `CheckpointPlanCalculator` are already calculator-agnostic.
   `checkpoint::restore::assign_states` deploys a fully finished vertex as
   finished on restore (`TaskStateSnapshot::finished_on_restore`) and skips its
-  parallelism checks. `SubtaskCheckpointCoordinatorImpl::checkpoint_state`
+  parallelism checks. `SubtaskCheckpointCoordinator::checkpoint_state`
   takes the task side's `is_task_finished` flag and the operator chain's
   `is_task_deployed_as_finished()`, and threads both into the
   `AsyncCheckpointRunnable` it registers, which reports the resulting
-  deployed-as-finished or task-finished snapshot. Not yet wired in: no
-  production caller in this port ever calls `checkpoint_state` with
-  `is_task_finished = true` or builds an operator chain whose
-  `is_task_deployed_as_finished()` returns `true`, since deciding either is
-  `StreamTask`'s job and deferred with the rest of the task side (no
-  `FinishedOperatorChain` equivalent exists here either). The aligned barrier
-  handler's `enable_checkpoints_after_tasks_finish` constructor parameter
-  does treat a finished channel's end of partition as aligned when set; no
-  production caller in this port sets it, since reading the real job
-  configuration option is deferred.
+  deployed-as-finished or task-finished snapshot. The stream task passes
+  `is_task_finished` (its operators finished) from `perform_checkpoint`; no
+  operator chain returns `true` from `is_task_deployed_as_finished()` (no
+  `FinishedOperatorChain` equivalent exists, deferred with a task deployed
+  finished). The aligned barrier handler's `enable_checkpoints_after_tasks_finish`
+  constructor parameter is not set by the job: the barrier handler serves the
+  network input, which the one-task job does not have.
   Union list state's partial-finishing checks are deferred with union list
   state itself. A vertex with no current attempt is represented by omitting
   that task; Flink's null-attempt check is deferred. `OperatorState`'s

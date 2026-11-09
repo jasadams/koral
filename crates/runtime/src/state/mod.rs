@@ -51,4 +51,4 @@ pub use storage::{
     OperatorStatePartitions, OperatorStreamStateHandle, PhysicalStateHandleId, StateInputStream,
     StateObject, StreamStateHandle,
 };
-pub use task_state_manager::TaskStateManager;
+pub use task_state_manager::{TaskStateManager, TaskStateManagerImpl};

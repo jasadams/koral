@@ -574,6 +574,9 @@ const MAX_MIN_PAUSE: i64 = 365 * 24 * 60 * 60 * 1_000;
 /// `execution.checkpointing.checkpoints-after-tasks-finish` option is defined in
 /// `options`, but nothing in this crate reads it; the composition root supplies its
 /// resolved value as this flag.
+// The source of randomness is a function pointer: two configurations are equal when they hold the
+// same one, which is all a configuration comparison needs.
+#[allow(unpredictable_function_pointer_comparisons)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointCoordinatorConfiguration {
     checkpoint_interval: i64,
@@ -585,9 +588,27 @@ pub struct CheckpointCoordinatorConfiguration {
     is_exactly_once: bool,
     checkpoint_id_of_ignored_in_flight_data: i64,
     enable_checkpoints_after_tasks_finish: bool,
+    random: fn(i64, i64) -> i64,
 }
 
 impl CheckpointCoordinatorConfiguration {
+    /// Flink `getInitialTriggeringDelay` (without `pauseSourcesUntilFirstCheckpoint`, which is not
+    /// ported): a random delay between the minimum pause and the interval, so that the jobs of
+    /// one process do not checkpoint together. The source of randomness is the builder's.
+    pub fn initial_triggering_delay(&self) -> i64 {
+        let upper =
+            self.checkpoint_interval
+                .saturating_add(if self.checkpoint_interval == i64::MAX {
+                    0
+                } else {
+                    1
+                });
+        if self.min_pause_between_checkpoints >= upper {
+            return self.min_pause_between_checkpoints;
+        }
+        (self.random)(self.min_pause_between_checkpoints, upper)
+    }
+
     pub fn builder() -> CheckpointCoordinatorConfigurationBuilder {
         CheckpointCoordinatorConfigurationBuilder::default()
     }
@@ -652,6 +673,7 @@ pub struct CheckpointCoordinatorConfigurationBuilder {
     is_exactly_once: bool,
     checkpoint_id_of_ignored_in_flight_data: i64,
     enable_checkpoints_after_tasks_finish: bool,
+    random: fn(i64, i64) -> i64,
 }
 
 impl Default for CheckpointCoordinatorConfigurationBuilder {
@@ -666,6 +688,7 @@ impl Default for CheckpointCoordinatorConfigurationBuilder {
             is_exactly_once: true,
             checkpoint_id_of_ignored_in_flight_data: 0,
             enable_checkpoints_after_tasks_finish: false,
+            random: system_random,
         }
     }
 }
@@ -678,6 +701,14 @@ impl CheckpointCoordinatorConfigurationBuilder {
 
     pub fn set_checkpoint_timeout(mut self, timeout: i64) -> Self {
         self.checkpoint_timeout = timeout;
+        self
+    }
+
+    /// The source of the initial triggering delay: a value in `[low, high)`. The default is the
+    /// system's randomness (Flink's `ThreadLocalRandom.nextLong(low, high)`); a test injects a
+    /// fixed one.
+    pub fn set_random_source(mut self, random: fn(i64, i64) -> i64) -> Self {
+        self.random = random;
         self
     }
 
@@ -737,6 +768,17 @@ impl CheckpointCoordinatorConfigurationBuilder {
             is_exactly_once: self.is_exactly_once,
             checkpoint_id_of_ignored_in_flight_data: self.checkpoint_id_of_ignored_in_flight_data,
             enable_checkpoints_after_tasks_finish: self.enable_checkpoints_after_tasks_finish,
+            random: self.random,
         }
     }
+}
+
+/// `ThreadLocalRandom.nextLong(low, high)`: a value in `[low, high)`.
+fn system_random(low: i64, high: i64) -> i64 {
+    use std::hash::{BuildHasher, Hasher};
+    let draw = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let span = (i128::from(high) - i128::from(low)).max(1) as u128;
+    low + i64::try_from(u128::from(draw) % span).unwrap_or(0)
 }

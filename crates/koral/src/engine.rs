@@ -9,7 +9,7 @@
 
 use crate::error::RunError;
 use crate::runner::{self, JobConfig, JobReport, StopHandle};
-use crate::source_stage::{SourceStage, StageContext, TypedSourceStage};
+use crate::source_runtime::{SourceContext, SourceRuntime, TypedSourceRuntime};
 use koral_connector_api::config::{Configuration, ReadableConfig};
 use koral_connector_api::source::{Source, SourceSplit};
 use koral_plan::{
@@ -23,8 +23,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Builds the source stage for one connector from the node the plan resolved.
-pub type SourceBuilder =
-    Box<dyn Fn(&SourceNode, &StageContext) -> Result<Box<dyn SourceStage>, RunError> + Send + Sync>;
+pub type SourceBuilder = Box<
+    dyn Fn(&SourceNode, &SourceContext) -> Result<Box<dyn SourceRuntime>, RunError> + Send + Sync,
+>;
 
 pub(crate) struct RunnerScanContext;
 impl DynamicTableSourceContext for RunnerScanContext {}
@@ -56,7 +57,7 @@ impl EngineBuilder {
 
     /// Hands the engine the Tokio runtime its connectors' sources run on. The engine keeps it
     /// for as long as it exists and enters it while a job runs, because a source's availability
-    /// future is polled by the job loop (which is not a Tokio worker) and the timers in it need
+    /// future is polled by the task thread (which is not a Tokio worker) and the timers in it need
     /// a runtime context. It is dropped with the engine, after any job the engine ran.
     pub fn runtime(&mut self, runtime: tokio::runtime::Runtime) -> &mut Self {
         self.runtime = Some(runtime);
@@ -102,7 +103,7 @@ impl EngineBuilder {
                 let source = provider
                     .typed_source::<S>()
                     .ok_or_else(|| binding("the created source is not the registered type"))?;
-                Ok(Box::new(TypedSourceStage::new(source, context)?) as Box<dyn SourceStage>)
+                Ok(Box::new(TypedSourceRuntime::new(source, context)) as Box<dyn SourceRuntime>)
             }),
         );
         self

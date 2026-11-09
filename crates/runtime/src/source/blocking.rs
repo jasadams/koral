@@ -1,4 +1,8 @@
-//! Waiting on a future from the job loop, without a runtime.
+//! Waiting on a future from the task thread, without a runtime.
+//!
+//! Flink's `SourceReader.close()` blocks; a Rust reader's close is a future. The task thread
+//! drives it with this and the waker of the thread (Rust-forced: no blocking close in the
+//! connector contract).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -38,6 +42,14 @@ pub fn block_on_with_timeout(
         }
         thread::park_timeout(deadline - now);
     }
+}
+
+/// The closer a source operator gets: drives the reader's close to completion on this thread,
+/// for at most `timeout`.
+pub fn blocking_reader_closer(timeout: Duration) -> super::operator::ReaderCloser {
+    std::rc::Rc::new(move |mut closing: Pin<Box<dyn Future<Output = ()> + '_>>| {
+        block_on_with_timeout(closing.as_mut(), timeout);
+    })
 }
 
 #[cfg(test)]

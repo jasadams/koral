@@ -7,6 +7,7 @@
 //! creates no threads.
 #![forbid(unsafe_code)]
 
+pub mod availability;
 pub mod chain;
 pub mod checkpoint;
 pub mod checkpointing;
@@ -25,6 +26,7 @@ pub mod source;
 pub mod state;
 pub mod stream_task;
 pub mod streamrecord;
+pub mod tasks;
 pub mod util;
 pub mod watermarkstatus;
 

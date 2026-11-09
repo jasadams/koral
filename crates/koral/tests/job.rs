@@ -143,6 +143,8 @@ fn periodic_checkpoints_commit_in_order_and_a_stop_commits_the_last() {
 fn a_stop_before_any_input_commits_nothing_and_stops_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], false);
+    // The reader holds before its first row: the stop's checkpoint is the cut at no input.
+    world.set_gate(0);
     let engine = engine(model("m", &world), true);
     let stop = StopHandle::new();
     stop.request_stop();
@@ -152,6 +154,8 @@ fn a_stop_before_any_input_commits_nothing_and_stops_cleanly() {
         .unwrap();
 
     assert_eq!(report.outcome, Outcome::Stopped);
+    assert_eq!(report.checkpoints, [1]);
+    assert_eq!(world.reads(), 0);
     assert_eq!(world.published(), Vec::<i64>::new());
 }
 
@@ -172,11 +176,10 @@ fn a_restore_commits_the_checkpoint_before_it_accepts_input_and_loses_nothing() 
         .run_script(&script("m"), &first, &StopHandle::new())
         .unwrap_err();
     match &error {
-        RunError::Operator { operation, cause } => {
-            assert_eq!(*operation, "complete", "{error}");
+        RunError::Failed(cause) => {
             assert!(cause.contains("injected commit failure"), "{cause}");
         }
-        other => panic!("not an operator failure: {other}"),
+        other => panic!("not a task failure: {other}"),
     }
     assert_eq!(world.published(), Vec::<i64>::new());
     let pointer = latest_checkpoint(&first.job_directory).expect("a durable checkpoint");
@@ -447,55 +450,60 @@ fn a_checkpoint_write_that_fails_mid_run_fails_the_job_and_commits_nothing_of_it
     }
     let dir = tempfile::tempdir().unwrap();
     let world = World::new((1..=6).collect(), true);
-    let mut connector = model("m", &world);
-    connector.pace = Duration::from_millis(8);
-    let engine = engine(connector, true);
-    let cfg = config(dir.path());
-    let generation = cfg.job_directory.join("checkpoints").join("gen-1");
-    let hook_dir = generation.clone();
-    // After the third row the job's checkpoint storage becomes read-only.
-    let locked = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
-    let hook_locked = std::sync::Arc::clone(&locked);
-    world.set_on_read(move |reads| {
-        if reads == 3 {
-            let job = std::fs::read_dir(&hook_dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path.is_dir())
-                .unwrap();
-            std::fs::set_permissions(&job, std::fs::Permissions::from_mode(0o555)).unwrap();
-            *hook_locked.lock().unwrap() = Some(job);
-        }
-    });
-    let mut cfg = cfg;
+    // The reader holds before its first row, while the checkpoint storage becomes read-only, then
+    // may read three rows and holds again for good: the job fails at its first checkpoint
+    // after that, and nothing is read past the three rows.
+    world.set_gate(0);
+    let engine = engine(model("m", &world), true);
+    let mut cfg = config(dir.path());
     cfg.checkpoint_interval = Duration::from_millis(10);
+    let generation = cfg.job_directory.join("checkpoints").join("gen-1");
+    let locker = {
+        let world = std::sync::Arc::clone(&world);
+        std::thread::spawn(move || {
+            let job = loop {
+                let found = std::fs::read_dir(&generation)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| path.is_dir());
+                // The base locations exist once the job is ready to take checkpoints.
+                if let Some(found) = found
+                    .filter(|path| path.join("shared").is_dir() && path.join("taskowned").is_dir())
+                {
+                    break found;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            std::fs::set_permissions(&job, std::fs::Permissions::from_mode(0o555)).unwrap();
+            world.set_gate(3);
+            job
+        })
+    };
 
     let error = engine
         .run_script(&script("m"), &cfg, &StopHandle::new())
         .unwrap_err();
-    let job = locked
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("the storage was locked");
+    let job = locker.join().unwrap();
     std::fs::set_permissions(&job, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(matches!(error, RunError::Checkpoint { .. }), "{error}");
-    // Only what checkpoints completed before the failure was published: never the rows
-    // read after the storage stopped accepting writes.
-    let published = world.published();
-    assert!(published.len() <= 3, "{published:?}");
-    // The first failed checkpoint ended the run: the source was not read to its end.
-    let reads = world
-        .events()
-        .iter()
-        .filter(|event| matches!(event, Event::Read(_)))
-        .count();
-    assert!(reads < 6, "{reads} rows were read after the storage failed");
-    assert_eq!(
-        published,
-        (1..=published.len() as i64).collect::<Vec<i64>>()
-    );
+    match &error {
+        // Flink's `CheckpointFailureManager` message and the failure reason of the checkpoint
+        // (the port's `CheckpointException` has no cause chain below the reason).
+        RunError::Failed(cause) => {
+            assert!(
+                cause.contains("Exceeded checkpoint tolerable failure threshold"),
+                "{cause}"
+            );
+            assert!(cause.contains("Failure to finalize checkpoint"), "{cause}");
+        }
+        other => panic!("not a task failure: {other}"),
+    }
+    // No checkpoint could be written after the storage locked, and the rows were read after it:
+    // nothing is published, and the source did not read past its three rows.
+    assert_eq!(world.published(), Vec::<i64>::new());
+    assert!(world.reads() <= 3, "{} rows were read", world.reads());
 }
 
 #[test]
@@ -510,11 +518,10 @@ fn a_writer_failure_fails_the_job_and_publishes_nothing() {
         .unwrap_err();
 
     match &error {
-        RunError::Operator { operation, cause } => {
-            assert_eq!(*operation, "emit", "{error}");
+        RunError::Failed(cause) => {
             assert!(cause.contains("injected write failure"), "{cause}");
         }
-        other => panic!("not an operator failure: {other}"),
+        other => panic!("not a task failure: {other}"),
     }
     assert_eq!(world.published(), Vec::<i64>::new());
 }
@@ -692,11 +699,10 @@ fn the_frontier_of_a_failed_run_is_its_last_published_checkpoint() {
         .run_script(&script("m"), &cfg, &StopHandle::new())
         .unwrap_err();
     match &error {
-        RunError::Operator { operation, cause } => {
-            assert_eq!(*operation, "complete", "{error}");
+        RunError::Failed(cause) => {
             assert!(cause.contains("injected commit failure"), "{cause}");
         }
-        other => panic!("not an operator failure: {other}"),
+        other => panic!("not a task failure: {other}"),
     }
 
     let latest = JobDirectory::latest_checkpoint(&cfg.job_directory)
@@ -853,10 +859,10 @@ fn a_checkpoint_that_fails_midway_leaves_no_partial_checkpoint_behind() {
         .unwrap_err();
 
     match &error {
-        RunError::Checkpoint { cause, .. } => {
+        RunError::Failed(cause) => {
             assert!(cause.contains("injected snapshot failure"), "{cause}")
         }
-        other => panic!("not a checkpoint failure: {other}"),
+        other => panic!("not a task failure: {other}"),
     }
     // The checkpoint's directory was created before the failure; closing the job aborts the
     // pending checkpoint and disposes it.

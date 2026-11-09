@@ -38,7 +38,7 @@
 use koral_connector_api::eventtime::Watermark;
 use koral_runtime::chain::{
     BroadcastingOutputCollector, ChainingOutput, ExceptionInChainedOperatorException,
-    OperatorEventDispatcher, RegularOperatorChain, TaskOperatorEventGateway,
+    OperatorEventDispatcher, OperatorServices, RegularOperatorChain, TaskOperatorEventGateway,
 };
 use koral_runtime::coordination::{JobId, OperatorEvent};
 use koral_runtime::jobgraph::OperatorId;
@@ -52,6 +52,7 @@ use koral_runtime::state::{
     JobManagerCheckpointStorage, StateInitializationContext,
 };
 use koral_runtime::streamrecord::StreamRecord;
+use koral_runtime::test_utils::TestTask;
 use koral_runtime::watermarkstatus::WatermarkStatus;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -243,6 +244,7 @@ impl TaskOperatorEventGateway for NoGateway {
 }
 
 struct Built {
+    task: TestTask,
     chain: RegularOperatorChain<String, Op>,
     operators: Vec<Rc<RefCell<Op>>>,
 }
@@ -269,8 +271,9 @@ fn build(log: &Log, names: &[&str], configure: impl Fn(&mut Op)) -> Built {
         Rc::new(RefCell::new(BroadcastingOutputCollector::new(vec![
             LogOutput::shared(log, "tail output"),
         ])));
+    let task = TestTask::new();
     let mut operators = Vec::new();
-    let mut chained: Vec<Rc<RefCell<dyn StreamOperator>>> = Vec::new();
+    let mut chained: Vec<(Rc<RefCell<dyn StreamOperator>>, OperatorServices)> = Vec::new();
     let mut head = None;
     for (position, name) in names.iter().enumerate().rev() {
         let mut operator = op(name, position as u128 + 1, Rc::clone(&output), log);
@@ -282,17 +285,22 @@ fn build(log: &Log, names: &[&str], configure: impl Fn(&mut Op)) -> Built {
         } else {
             let input: Rc<RefCell<dyn Input<String>>> = operator.clone();
             output = Rc::new(RefCell::new(ChainingOutput::new(input)));
-            chained.push(operator);
+            chained.push((operator, task.services(position as i32)));
         }
     }
     let chain = RegularOperatorChain::new(
         chained,
         head.expect("a head"),
+        task.services(0),
         output,
         Vec::new(),
         Rc::new(OperatorEventDispatcher::new(Rc::new(NoGateway))),
     );
-    Built { chain, operators }
+    Built {
+        task,
+        chain,
+        operators,
+    }
 }
 
 /// Flink's `describe`: `Chained(message)` for a wrapper, then its cause; the leaf's message.
@@ -363,7 +371,9 @@ fn lifecycle() -> Vec<String> {
         built.chain.notify_checkpoint_aborted(6)?;
         note(log, "-- the end of the input");
         built.chain.end_input(1)?;
-        built.chain.finish_operators(StopMode::Drain)?;
+        built
+            .chain
+            .finish_operators(StopMode::Drain, &mut built.task.yielder())?;
         note(log, "-- closing");
         built.chain.close_all_operators()?;
         note(log, "-- a closed chain skips its operators");
@@ -379,7 +389,9 @@ fn lifecycle() -> Vec<String> {
 fn finish_no_drain() -> Vec<String> {
     scenario(|log| {
         let mut built = build(log, &THREE, |_| {});
-        built.chain.finish_operators(StopMode::NoDrain)
+        built
+            .chain
+            .finish_operators(StopMode::NoDrain, &mut built.task.yielder())
     })
 }
 
@@ -389,20 +401,24 @@ fn finish_without_bounded_input() -> Vec<String> {
         let mut built = build(log, &THREE, |operator| {
             operator.bounded = operator.name != "middle";
         });
-        built.chain.finish_operators(StopMode::Drain)
+        built
+            .chain
+            .finish_operators(StopMode::Drain, &mut built.task.yielder())
     })
 }
 
 fn finish_failure() -> Vec<String> {
     scenario(|log| {
         let mut built = build(log, &["only"], |operator| operator.fail_finish = true);
-        built.chain.finish_operators(StopMode::Drain)
+        built
+            .chain
+            .finish_operators(StopMode::Drain, &mut built.task.yielder())
     })
 }
 
 fn complete_failures() -> Vec<String> {
     scenario(|log| {
-        let mut built = build(log, &THREE, |operator| {
+        let built = build(log, &THREE, |operator| {
             operator.fail_complete = operator.name != "tail";
         });
         built.chain.notify_checkpoint_complete(3)
@@ -411,7 +427,7 @@ fn complete_failures() -> Vec<String> {
 
 fn close_failures() -> Vec<String> {
     scenario(|log| {
-        let mut built = build(log, &THREE, |operator| {
+        let built = build(log, &THREE, |operator| {
             operator.fail_close = operator.name != "tail";
         });
         built.chain.close_all_operators()

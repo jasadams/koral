@@ -437,6 +437,7 @@ fn coordinator_with_failure(
     Arc<Mutex<Vec<(i64, i64)>>>,
 ) {
     let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_random_source(no_initial_delay)
         .set_checkpoint_interval(interval)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(1)
@@ -1396,6 +1397,7 @@ fn a_trigger_with_a_finished_vertex_never_touches_failing_storage_or_the_id_coun
     );
 
     let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_random_source(no_initial_delay)
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(1)
@@ -1711,6 +1713,7 @@ fn trigger_fixture_with_cleaner(
     Arc<CheckpointFailureManager>,
 ) {
     let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_random_source(no_initial_delay)
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(1)
@@ -2050,6 +2053,7 @@ fn gate_fixture_with_pause(
     Arc<GateTimer>,
 ) {
     let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_random_source(no_initial_delay)
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(1)
@@ -2253,6 +2257,7 @@ impl CheckpointIdCounter for FailingCounter {
 #[test]
 fn a_counter_failure_maps_to_the_io_exception_reason() {
     let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_random_source(no_initial_delay)
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(1)
@@ -2318,6 +2323,7 @@ fn double_start_restarts_without_panicking() {
 fn a_manual_trigger_works_with_the_interval_disabled() {
     let (coordinator, executor, _timer, _counter) = {
         let configuration = CheckpointCoordinatorConfiguration::builder()
+            .set_random_source(no_initial_delay)
             .set_checkpoint_interval(koral_runtime::checkpoint::value::DISABLED_CHECKPOINT_INTERVAL)
             .set_checkpoint_timeout(10)
             .set_max_concurrent_checkpoints(1)
@@ -2502,6 +2508,7 @@ fn order_fixture_with_interval(
     Arc<OrderSink>,
 ) {
     let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_random_source(no_initial_delay)
         .set_checkpoint_interval(checkpoint_interval)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(1)
@@ -2667,6 +2674,7 @@ fn the_next_interval_is_scheduled_from_the_advanced_clock() {
         CheckpointCoordinator::new(
             JOB_ID,
             CheckpointCoordinatorConfiguration::builder()
+                .set_random_source(no_initial_delay)
                 .set_checkpoint_interval(10)
                 .set_checkpoint_timeout(10)
                 .set_max_concurrent_checkpoints(1)
@@ -2758,6 +2766,7 @@ fn a_minimum_pause_reschedule_racing_stop_cannot_rearm() {
 fn a_successful_dispatch_pumps_a_request_queued_behind_it() {
     let calculator = Arc::new(ControlledPlanCalculator::new(2));
     let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_random_source(no_initial_delay)
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(2)
@@ -3091,6 +3100,7 @@ fn completion_fixture_full_with_coordinators(
             .collect(),
     });
     let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_random_source(no_initial_delay)
         .set_checkpoint_interval(10)
         .set_checkpoint_timeout(10)
         .set_max_concurrent_checkpoints(max_concurrent)
@@ -4190,6 +4200,7 @@ fn a_completion_panic_fails_the_request_before_removing_the_entry() {
         CheckpointCoordinator::new(
             JOB_ID,
             CheckpointCoordinatorConfiguration::builder()
+                .set_random_source(no_initial_delay)
                 .set_checkpoint_interval(10)
                 .set_checkpoint_timeout(10)
                 .set_max_concurrent_checkpoints(1)
@@ -4456,6 +4467,7 @@ fn restore_coordinator(store: Arc<dyn CompletedCheckpointStore>) -> Arc<Checkpoi
         CheckpointCoordinator::new(
             JOB_ID,
             CheckpointCoordinatorConfiguration::builder()
+                .set_random_source(no_initial_delay)
                 .set_checkpoint_interval(10)
                 .set_checkpoint_timeout(10)
                 .set_max_concurrent_checkpoints(1)
@@ -5159,6 +5171,7 @@ fn restore_coordinator_with(
         CheckpointCoordinator::new(
             JOB_ID,
             CheckpointCoordinatorConfiguration::builder()
+                .set_random_source(no_initial_delay)
                 .set_checkpoint_interval(10)
                 .set_checkpoint_timeout(10)
                 .set_max_concurrent_checkpoints(1)
@@ -5371,6 +5384,7 @@ fn restore_coordinator_full(
         CheckpointCoordinator::new(
             JOB_ID,
             CheckpointCoordinatorConfiguration::builder()
+                .set_random_source(no_initial_delay)
                 .set_checkpoint_interval(10)
                 .set_checkpoint_timeout(10)
                 .set_max_concurrent_checkpoints(1)
@@ -5960,6 +5974,7 @@ fn an_abort_notifies_coordinators_even_when_the_failure_callback_panics() {
         CheckpointCoordinator::new(
             JOB_ID,
             CheckpointCoordinatorConfiguration::builder()
+                .set_random_source(no_initial_delay)
                 .set_checkpoint_interval(10)
                 .set_checkpoint_timeout(10)
                 .set_max_concurrent_checkpoints(1)
@@ -6227,6 +6242,7 @@ fn end_to_end_fixture() -> (
         CheckpointCoordinator::new(
             JOB_ID,
             CheckpointCoordinatorConfiguration::builder()
+                .set_random_source(no_initial_delay)
                 .set_checkpoint_interval(10)
                 .set_checkpoint_timeout(10)
                 .set_max_concurrent_checkpoints(1)
@@ -6848,6 +6864,7 @@ fn a_pending_checkpoint_aborted_before_the_snapshot_is_skipped() {
         CheckpointCoordinator::new(
             JOB_ID,
             CheckpointCoordinatorConfiguration::builder()
+                .set_random_source(no_initial_delay)
                 .set_checkpoint_interval(10)
                 .set_checkpoint_timeout(10)
                 .set_max_concurrent_checkpoints(1)
@@ -6875,4 +6892,33 @@ fn a_pending_checkpoint_aborted_before_the_snapshot_is_skipped() {
     assert_eq!(context.abort_current.load(Ordering::SeqCst), 1);
     assert_eq!(callback.failures.lock().unwrap().len(), 1);
     assert_eq!(coordinator.get_number_of_pending_checkpoints(), 0);
+}
+
+/// The tests drive the scheduler's clock by hand: no initial delay, as Flink's tests that do.
+fn no_initial_delay(_low: i64, _high: i64) -> i64 {
+    0
+}
+
+/// Flink `getInitialTriggeringDelay`: between the minimum pause and the interval (inclusive),
+/// from the injected source of randomness; the default source stays in that range.
+#[test]
+fn the_initial_triggering_delay_is_between_the_minimum_pause_and_the_interval() {
+    let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_checkpoint_interval(1_000)
+        .set_min_pause_between_checkpoints(100)
+        .set_random_source(|low, high| {
+            assert_eq!((low, high), (100, 1_001));
+            high - 1
+        })
+        .build();
+    assert_eq!(configuration.initial_triggering_delay(), 1_000);
+
+    let configuration = CheckpointCoordinatorConfiguration::builder()
+        .set_checkpoint_interval(1_000)
+        .set_min_pause_between_checkpoints(100)
+        .build();
+    for _ in 0..200 {
+        let delay = configuration.initial_triggering_delay();
+        assert!((100..=1_000).contains(&delay), "{delay}");
+    }
 }
