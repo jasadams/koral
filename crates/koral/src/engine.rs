@@ -57,7 +57,7 @@ impl EngineBuilder {
 
     /// Hands the engine the Tokio runtime its connectors' sources run on. The engine keeps it
     /// for as long as it exists and enters it while a job runs, because a source's availability
-    /// future is polled by the job loop (which is not a Tokio worker) and the timers in it need
+    /// future is polled by the task thread (which is not a Tokio worker) and the timers in it need
     /// a runtime context. It is dropped with the engine, after any job the engine ran.
     pub fn runtime(&mut self, runtime: tokio::runtime::Runtime) -> &mut Self {
         self.runtime = Some(runtime);

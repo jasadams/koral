@@ -196,7 +196,7 @@ fenced by each connector's own protocol.
   the last 1024 checkpoint ids and a total count.
 - `koral-connector-base` is not linked: it is connector-side reader machinery; the runtime
   drives the reader through `SourceOperator`.
-- The `time`, `task` and `source_stage` wiring is the production counterpart of what the
+- The `threads`, `source_runtime` and `sink_chain` wiring is the production counterpart of what the
   conformance end-to-end tests hand-build; conformance may not depend on `koral`, so the two
   stay separate while those tests hand-build the same wiring.
 
