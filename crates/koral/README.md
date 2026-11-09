@@ -253,6 +253,12 @@ gave 32 100 to 35 600 records/s (5.6 to 6.2 s), read-uncommitted p50 63 to 329 m
 p99 1.7 to 2.7 s, and read-committed p50 1.36 to 1.87 s, p90 2.4 to 3.4 s, p99 3.0 to 4.0 s. Throughput is
 not lower than the baseline above; latency overlaps it.
 
+Through the operator chain (KOR-23: records flow source, projection, writer, committer by chaining outputs
+in one call), two runs of the defaults gave 32 291 and 30 692 records/s (6.2 and 6.5 s),
+read-uncommitted p50 52 to 81 ms, p90 1.2 to 1.6 s, p99 1.7 to 2.2 s, and read-committed p50 1.27 to
+1.64 s, p90 2.5 to 2.8 s, p99 3.0 to 3.4 s: inside the ranges above, at their lower end for
+throughput. Two runs on a shared machine do not show a difference from the earlier four.
+
 ## Not covered
 
 - **Other connectors.** Only Kafka with CSV is linked. The file connector has no table factory
