@@ -690,3 +690,307 @@ impl crate::state::StateInputStream for NoopStateInputStream {
         0
     }
 }
+
+/// A [`ScheduledExecutorService`](crate::tasks::ScheduledExecutorService) on virtual time, for
+/// tests: nothing runs until [`ManualScheduledExecutor::advance`], which runs the tasks that
+/// fall due on the calling thread. The policies are the ones `SystemProcessingTimeService` sets
+/// on Flink's `ScheduledThreadPoolExecutor`: a cancelled task is removed, and a shutdown drops
+/// (and cancels) the tasks that are queued.
+pub struct ManualScheduledExecutor {
+    me: std::sync::Weak<ManualScheduledExecutor>,
+    state: std::sync::Mutex<ManualState>,
+    changed: std::sync::Condvar,
+    termination: crate::concurrent::CompletableFuture<()>,
+}
+
+struct ManualState {
+    now: std::time::Duration,
+    queue: Vec<ManualTask>,
+    next_sequence: u64,
+    shutdown: bool,
+    running: usize,
+    terminated: bool,
+}
+
+enum ManualKind {
+    Once(Option<Box<dyn FnOnce() + Send + 'static>>),
+    Repeat {
+        task: Option<Box<dyn FnMut() + Send + 'static>>,
+        period: std::time::Duration,
+        fixed_delay: bool,
+    },
+}
+
+struct ManualTask {
+    sequence: u64,
+    due: std::time::Duration,
+    kind: ManualKind,
+    future: Arc<ManualFuture>,
+}
+
+/// The future of a [`ManualScheduledExecutor`] task.
+pub struct ManualFuture {
+    flags: std::sync::Mutex<(bool, bool)>, // cancelled, done
+    changed: std::sync::Condvar,
+    executor: std::sync::Weak<ManualScheduledExecutor>,
+    sequence: u64,
+}
+
+impl ManualFuture {
+    fn finish(&self, cancelled: bool) {
+        let mut flags = self.flags.lock().expect("future flags");
+        flags.0 |= cancelled;
+        flags.1 = true;
+        self.changed.notify_all();
+    }
+}
+
+impl crate::tasks::ScheduledFuture for ManualFuture {
+    fn cancel(&self) -> bool {
+        {
+            let flags = self.flags.lock().expect("future flags");
+            if flags.1 {
+                return false;
+            }
+        }
+        // Removes the task, as `setRemoveOnCancelPolicy(true)` does.
+        if let Some(executor) = self.executor.upgrade() {
+            let mut state = executor.state.lock().expect("executor state");
+            state.queue.retain(|task| task.sequence != self.sequence);
+            executor.terminate_if_idle(&mut state);
+        }
+        self.finish(true);
+        true
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flags.lock().expect("future flags").0
+    }
+
+    fn is_done(&self) -> bool {
+        self.flags.lock().expect("future flags").1
+    }
+
+    fn wait_done(&self, timeout: std::time::Duration) -> bool {
+        let flags = self.flags.lock().expect("future flags");
+        let (flags, _) = self
+            .changed
+            .wait_timeout_while(flags, timeout, |flags| !flags.1)
+            .expect("future flags");
+        flags.1
+    }
+}
+
+impl ManualScheduledExecutor {
+    pub fn new() -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            state: std::sync::Mutex::new(ManualState {
+                now: std::time::Duration::ZERO,
+                queue: Vec::new(),
+                next_sequence: 0,
+                shutdown: false,
+                running: 0,
+                terminated: false,
+            }),
+            changed: std::sync::Condvar::new(),
+            termination: crate::concurrent::CompletableFuture::new(),
+        })
+    }
+
+    fn enqueue(
+        &self,
+        delay: std::time::Duration,
+        make: impl FnOnce() -> ManualKind,
+    ) -> Result<Arc<dyn crate::tasks::ScheduledFuture>, crate::tasks::RejectedExecution> {
+        let mut state = self.state.lock().expect("executor state");
+        if state.shutdown {
+            return Err(crate::tasks::RejectedExecution);
+        }
+        let sequence = state.next_sequence;
+        state.next_sequence += 1;
+        let future = Arc::new(ManualFuture {
+            flags: std::sync::Mutex::new((false, false)),
+            changed: std::sync::Condvar::new(),
+            executor: self.me.clone(),
+            sequence,
+        });
+        let due = state.now + delay;
+        state.queue.push(ManualTask {
+            sequence,
+            due,
+            kind: make(),
+            future: Arc::clone(&future),
+        });
+        Ok(future)
+    }
+
+    /// Moves virtual time forward by `by`, running on this thread, in due order, the tasks that
+    /// fall due (and the ones they schedule that fall due as well).
+    pub fn advance(&self, by: std::time::Duration) {
+        let target = self.state.lock().expect("executor state").now + by;
+        loop {
+            let next = {
+                let mut state = self.state.lock().expect("executor state");
+                let index = state
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, task)| task.due <= target)
+                    .min_by_key(|(_, task)| (task.due, task.sequence))
+                    .map(|(index, _)| index);
+                match index {
+                    None => {
+                        state.now = target;
+                        return;
+                    }
+                    Some(index) => {
+                        let task = state.queue.remove(index);
+                        state.now = state.now.max(task.due);
+                        state.running += 1;
+                        task
+                    }
+                }
+            };
+            let ManualTask {
+                sequence,
+                due,
+                kind,
+                future,
+            } = next;
+            match kind {
+                ManualKind::Once(task) => {
+                    if let Some(task) = task {
+                        task();
+                    }
+                    future.finish(false);
+                }
+                ManualKind::Repeat {
+                    task,
+                    period,
+                    fixed_delay,
+                } => {
+                    let mut task = task.expect("a periodic task");
+                    task();
+                    let mut state = self.state.lock().expect("executor state");
+                    if state.shutdown {
+                        // A shutdown that ran while the task did cancels it, as Flink's
+                        // `reExecutePeriodic` does.
+                        future.finish(true);
+                    } else if !future.is_done_flag() {
+                        let next_due = if fixed_delay {
+                            state.now + period
+                        } else {
+                            due + period
+                        };
+                        state.queue.push(ManualTask {
+                            sequence,
+                            due: next_due,
+                            kind: ManualKind::Repeat {
+                                task: Some(task),
+                                period,
+                                fixed_delay,
+                            },
+                            future,
+                        });
+                    }
+                }
+            }
+            let mut state = self.state.lock().expect("executor state");
+            state.running -= 1;
+            self.terminate_if_idle(&mut state);
+        }
+    }
+
+    fn terminate_if_idle(&self, state: &mut ManualState) {
+        if state.shutdown && state.running == 0 && state.queue.is_empty() && !state.terminated {
+            state.terminated = true;
+            self.changed.notify_all();
+            self.termination.complete(());
+        }
+    }
+
+    fn do_shutdown(&self) {
+        let mut state = self.state.lock().expect("executor state");
+        if state.shutdown {
+            return;
+        }
+        state.shutdown = true;
+        // The delayed and the periodic tasks that are queued are dropped, and cancelled.
+        for task in state.queue.drain(..) {
+            task.future.finish(true);
+        }
+        self.terminate_if_idle(&mut state);
+    }
+}
+
+impl ManualFuture {
+    fn is_done_flag(&self) -> bool {
+        self.flags.lock().expect("future flags").1
+    }
+}
+
+impl crate::tasks::ScheduledExecutorService for ManualScheduledExecutor {
+    fn schedule(
+        &self,
+        delay: std::time::Duration,
+        task: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<Arc<dyn crate::tasks::ScheduledFuture>, crate::tasks::RejectedExecution> {
+        self.enqueue(delay, || ManualKind::Once(Some(task)))
+    }
+
+    fn schedule_at_fixed_rate(
+        &self,
+        initial_delay: std::time::Duration,
+        period: std::time::Duration,
+        task: Box<dyn FnMut() + Send + 'static>,
+    ) -> Result<Arc<dyn crate::tasks::ScheduledFuture>, crate::tasks::RejectedExecution> {
+        self.enqueue(initial_delay, || ManualKind::Repeat {
+            task: Some(task),
+            period,
+            fixed_delay: false,
+        })
+    }
+
+    fn schedule_with_fixed_delay(
+        &self,
+        initial_delay: std::time::Duration,
+        delay: std::time::Duration,
+        task: Box<dyn FnMut() + Send + 'static>,
+    ) -> Result<Arc<dyn crate::tasks::ScheduledFuture>, crate::tasks::RejectedExecution> {
+        self.enqueue(initial_delay, || ManualKind::Repeat {
+            task: Some(task),
+            period: delay,
+            fixed_delay: true,
+        })
+    }
+
+    fn shutdown(&self) {
+        self.do_shutdown();
+    }
+
+    fn shutdown_now(&self) {
+        self.do_shutdown();
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.state.lock().expect("executor state").terminated
+    }
+
+    fn await_termination(&self, timeout: std::time::Duration) -> bool {
+        let state = self.state.lock().expect("executor state");
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| !state.terminated)
+            .expect("executor state");
+        state.terminated
+    }
+
+    fn termination(&self) -> crate::concurrent::CompletableFuture<()> {
+        self.termination.clone()
+    }
+
+    fn queue_size(&self) -> usize {
+        self.state.lock().expect("executor state").queue.len()
+    }
+}
