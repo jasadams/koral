@@ -1760,3 +1760,47 @@ fn a_closed_chain_is_never_snapshotted() {
         "{message}"
     );
 }
+
+/// Flink `waitForPendingCheckpoints`: blocks until the asynchronous phase of a registered
+/// checkpoint finished.
+#[test]
+fn waiting_for_pending_checkpoints_waits_for_the_asynchronous_phase() {
+    let task_state_manager = Arc::new(TestTaskStateManager::default());
+    let executor = Arc::new(QueuedExecutor::default());
+    let mut coordinator = coordinator(
+        Arc::clone(&task_state_manager),
+        Arc::clone(&executor) as Arc<dyn Executor>,
+        16,
+    );
+    let chain = TestOperatorChain::default();
+    coordinator
+        .checkpoint_state(
+            CheckpointMetaData::new(42, 7),
+            &chain.chain,
+            false,
+            running(),
+        )
+        .unwrap();
+    assert_eq!(coordinator.async_checkpoint_runnable_size(), 1);
+
+    let late = Arc::clone(&executor);
+    let runner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        late.run_all()
+    });
+    let start = std::time::Instant::now();
+    coordinator.wait_for_pending_checkpoints().unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_millis(40));
+    assert_eq!(runner.join().unwrap(), 1);
+    assert_eq!(task_state_manager.reported.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn waiting_with_nothing_pending_returns_at_once() {
+    let coordinator = coordinator(
+        Arc::new(TestTaskStateManager::default()),
+        Arc::new(InlineExecutor),
+        16,
+    );
+    coordinator.wait_for_pending_checkpoints().unwrap();
+}

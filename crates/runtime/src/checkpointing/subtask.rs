@@ -371,10 +371,24 @@ impl SubtaskCheckpointCoordinator {
         }
     }
 
-    /// Flink `waitForPendingCheckpoints`: waits for the asynchronous phases to complete. The
-    /// asynchronous phase runs on the injected executor and the task discards what is left in
-    /// `cancel`, so there is nothing to wait for here yet.
-    pub fn wait_for_pending_checkpoints(&mut self) {}
+    /// Flink `waitForPendingCheckpoints`: waits until the asynchronous phase of every registered
+    /// checkpoint finished (completed, or discarded). A task deployed as finished has none.
+    pub fn wait_for_pending_checkpoints(&self) -> Result<(), OperatorError> {
+        if self.task_state_manager.is_task_deployed_as_finished() {
+            return Ok(());
+        }
+        let runnables: Vec<Arc<AsyncCheckpointRunnable>> = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for runnable in runnables {
+            runnable.finished_future().get()?;
+        }
+        Ok(())
+    }
 
     /// Flink `cancel`: discard every registered async runnable.
     pub fn cancel(&mut self) {

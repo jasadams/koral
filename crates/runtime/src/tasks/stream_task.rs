@@ -592,10 +592,6 @@ impl<OUT: 'static, OP: StreamOperator + 'static> StreamTask<OUT, OP> {
 
         self.run_mailbox_loop()?;
 
-        if self.end_of_data_received && self.checkpoints_with_finished_tasks_enabled() {
-            self.subtask_checkpoint_coordinator
-                .wait_for_pending_checkpoints();
-        }
         self.timer_service.quiesce().get()?;
         processor.prepare_close();
         {
@@ -604,6 +600,10 @@ impl<OUT: 'static, OP: StreamOperator + 'static> StreamTask<OUT, OP> {
             processor.drain(context)?;
         }
         self.flags.is_running.store(false, Ordering::SeqCst);
+        if self.checkpoints_with_finished_tasks_enabled() {
+            self.subtask_checkpoint_coordinator
+                .wait_for_pending_checkpoints()?;
+        }
         self.close_all_operators()
     }
 

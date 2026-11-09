@@ -514,8 +514,8 @@ watchdog, file-merging snapshots, local recovery, statistics/metrics and the
 FLIP-147 wait are deferred. Writer/committer list-state update failures and the
 writer snapshot-before-update ordering are known untested paths because their
 internal serializers have no failure-injection seam; the source update failure
-is tested. `wait_for_pending_checkpoints` is a no-op because the
-port never enables checkpoints after tasks finish. The abort-time close runs
+is tested. `wait_for_pending_checkpoints` waits for the finished future of every
+registered runnable (tested with an executor that runs them late). The abort-time close runs
 synchronously rather than on the async pool; close only cancels futures, so the
 observable state is the same.
 
