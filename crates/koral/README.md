@@ -10,10 +10,10 @@ Only this crate knows which connectors exist; the runner has no connector-specif
 | `engine` | `EngineBuilder` / `Engine`: the factory registry, connector definitions and per-connector source runtimes, frozen before any job runs; `Engine::run_script` |
 | `runner` | `run`, `JobConfig`, `StopHandle`, `JobReport`: the job loop and the checkpoint step |
 | `job_dir` | `JobDirectory`, `JobIdentity`: durable job identity, generation and the exclusive lock |
-| `source_stage` | `SourceStage`, `TypedSourceStage`: a source, its split coordinator and reader operator, and their event plumbing, generic over the source's split and enumerator checkpoint types |
-| `sink_stage` | The sink writer and committer operators over one sink |
+| `source_stage` | `SourceStage`, `TypedSourceStage`: the head of the operator chain: a source, its split coordinator and source operator, their event plumbing, and the `RegularOperatorChain` that the operators after it make with it; generic over the source's split and enumerator checkpoint types |
+| `sink_stage` | `build_downstream`: the projection, sink writer and committer operators over one sink, linked by chaining outputs |
 | `task`, `time`, `block` | The one-task checkpoint participant, and the loop-driven executors, timer and processing-time service the runtime expects to be injected |
-| `adapt` | The projection edge: selected columns presented under the sink schema |
+| `adapt` | The projection edge: selected columns presented under the sink schema, as an operator of the chain |
 | `cli` | Argument parsing and exit codes for `koral run` |
 | `builtin_engine` (`lib.rs`) | The connectors this build links: Kafka with the CSV format |
 
@@ -82,30 +82,49 @@ One thread runs everything.
 
 1. The script is parsed and bound (`RunError::Script` on failure; nothing exists yet).
 2. The job directory is acquired: the lock, then the next generation, durably (below).
-3. The source and sink are built from the plan; the checkpoint coordinator is built over
-   `FileSystemCheckpointStorage` in `<job-dir>/checkpoints/gen-<n>`. A storage that cannot be
+3. The source stage (coordinator and reader) is built from the plan, and the checkpoint coordinator
+   over `FileSystemCheckpointStorage` in `<job-dir>/checkpoints/gen-<n>`. A storage that cannot be
    prepared fails the job.
 4. With `restore_from`, the coordinator restores that checkpoint (`NoClaim`: the run never deletes
-   it). Then, in Flink's order for a chain, **the committer opens first and commits everything up
-   to the restored checkpoint**, then the writer, then the reader; only then does the source start
-   and input flow.
-5. The loop pulls the source, runs each record through the projection into the sink writer, and at
-   each interval takes a checkpoint.
+   it). The projection, writer and committer operators are built and linked after the source's
+   operator into a chain. The chain starts the source coordinator and then initializes and opens
+   its operators from the last to the first, in Flink's order: **the committer commits everything
+   up to the restored checkpoint**, then the writer, the projection and the source operator;
+   only then does input flow.
+5. The loop pulls the source. What the source emits goes through the chain in the same call: its
+   output calls the projection, whose output calls the writer, whose committables the committer
+   receives. At each interval the loop takes a checkpoint.
 
 A checkpoint is the runtime's, not a runner invention. The checkpoint coordinator triggers it; the
-barrier passes the chain in one step (the loop is single-threaded, so the reader position, the
-writer's state and the committables are one cut); the three operator states and the source
+chain takes it in Flink's order (the loop is single-threaded, so the reader position, the
+writer's state and the committables are one cut): the operators' pre-barrier hooks from the source
+to the committer (the writer flushes and emits its committables to the committer), the barrier
+to the chain's non-chained outputs (none in one task), then `snapshotState` from the committer to
+the source and the coordinator's acknowledgement; the operator states and the source
 coordinator's enumerator state are written through the file-system storage; the coordinator
-completes the checkpoint and tells the task. **Only that completion notification commits the
+completes the checkpoint and tells the task, and the chain notifies its operators, the committer
+first. **Only that completion notification commits the
 checkpoint's committables.** A write, completion or commit failure fails the job
-(`RunError::Checkpoint`, `RunError::Commit`); a prepared committable is not aborted, so the next
+(`RunError::Checkpoint`, `RunError::Operator`); a prepared committable is not aborted, so the next
 run's restore resolves it.
 
-**Bounded input.** At the end of input the writer is ended, which hands the committer the final
-committables under the next checkpoint id, and a final checkpoint is taken and completed; the
-commit happens on its completion, never at end of input itself. (The runtime README records that
-the ported operators do not make a finite task wait for that checkpoint; the runner does.) The
-runner refuses to continue if the id the writer assigned is not the id the coordinator assigned.
+**Bounded input.** At the end of input the chain finishes its operators: the writer ends its input,
+which hands the committer the final committables under the next checkpoint id, and a final
+checkpoint is taken and completed; the commit happens on its completion, never at end of input
+itself. (The runtime README records that the ported operators do not make a finite task wait for
+that checkpoint; the runner does.) The runner refuses to finish if the committer still holds a
+checkpoint after the final one completed, which is what the writer assigning an id other than the
+coordinator's would leave.
+
+**Failures.** The chain's operators fail with the connector's own error, wrapped by each chaining
+output the failure passes (Flink's `ExceptionInChainedOperatorException`), and the runner reports it
+with its cause chain, as Flink reports the operator's exception to the task. The variant says
+when the job was: a failure of what the source emitted is `RunError::Operator` (`emit`), of the
+finish, of the completion notification (where the committer commits) or of the close is
+`RunError::Operator` with that operation, of the barrier (flush, snapshot, state write) is
+`RunError::Checkpoint`, and of initializing and opening the operators (a restored committer's
+re-commit included) is `RunError::Restore`. The runner does not say which side of the sink
+failed.
 
 **Stop.** `StopHandle::request_stop` takes a final checkpoint, commits it and returns
 `Outcome::Stopped` without draining the input. Restoring from it continues the input.
@@ -236,6 +255,12 @@ The element is one `Change` per record and the engine adds no batching: four run
 gave 32 100 to 35 600 records/s (5.6 to 6.2 s), read-uncommitted p50 63 to 329 ms, p90 1.2 to 2.2 s,
 p99 1.7 to 2.7 s, and read-committed p50 1.36 to 1.87 s, p90 2.4 to 3.4 s, p99 3.0 to 4.0 s. Throughput is
 not lower than the baseline above; latency overlaps it.
+
+Through the operator chain (records flow source, projection, writer, committer by chaining outputs
+in one call), two runs of the defaults gave 32 291 and 30 692 records/s (6.2 and 6.5 s),
+read-uncommitted p50 52 to 81 ms, p90 1.2 to 1.6 s, p99 1.7 to 2.2 s, and read-committed p50 1.27 to
+1.64 s, p90 2.5 to 2.8 s, p99 3.0 to 3.4 s: inside the ranges above, at their lower end for
+throughput. Two runs on a shared machine do not show a difference from the earlier four.
 
 ## Not covered
 

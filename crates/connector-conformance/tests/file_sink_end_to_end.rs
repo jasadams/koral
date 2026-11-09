@@ -40,6 +40,8 @@
 //! `restores_a_checkpoint_in_one_process_as_in_two` runs the same two phases with fresh objects
 //! in one process.
 
+#[path = "support/operators.rs"]
+mod operators;
 #[allow(dead_code)]
 #[path = "support/transactional_sink.rs"]
 mod transactional_sink;
@@ -51,7 +53,7 @@ use koral_connector_api::fs::{
     ResumeRecoverableSerializer, Uri, WriteMode,
 };
 use koral_connector_api::io::SimpleVersionedSerialization;
-use koral_connector_api::{CommitRequest, Committer, Sink, SinkError, WriterInit};
+use koral_connector_api::{CommitRequest, Committer, Sink, SinkError};
 use koral_connector_files::sink::filesystem::{
     DefaultRollingPolicy, OnCheckpointRollingPolicy, OutputFileConfig, PartFileInfo, RollingPolicy,
 };
@@ -59,13 +61,10 @@ use koral_connector_files::sink::{Encoder, FileSink};
 use koral_runtime::committable::{
     CommittableCollector, CommittableCollectorSerializer, CommittableMessage,
 };
-use koral_runtime::committer::CommitterOperator;
-use koral_runtime::sink_writer::SinkWriterOperator;
-use koral_runtime::test_utils::TestProcessingTimeService;
 use koral_types::Change;
+use operators::{CommitterHarness, WriterHarness};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use transactional_sink::{changes, values};
@@ -136,11 +135,15 @@ impl RollingPolicy<Change, String> for EachChangeRollingPolicy {
     }
 }
 
-fn file_sink(output: &std::path::Path, rolling: Rolling) -> FileSink<Change> {
+fn file_sink(output: &std::path::Path, rolling: Rolling) -> Arc<FileSink<Change>> {
     file_sink_at(Path::from_local_file(output).unwrap(), rolling)
 }
 
-fn file_sink_at(base: Path, rolling: Rolling) -> FileSink<Change> {
+fn file_sink_at(base: Path, rolling: Rolling) -> Arc<FileSink<Change>> {
+    Arc::new(file_sink_builder(base, rolling))
+}
+
+fn file_sink_builder(base: Path, rolling: Rolling) -> FileSink<Change> {
     let builder = FileSink::for_row_format(base, Arc::new(RowsEncoder))
         .with_output_file_config(OutputFileConfig::builder().with_part_prefix("part").build());
     match rolling {
@@ -159,20 +162,14 @@ fn file_sink_at(base: Path, rolling: Rolling) -> FileSink<Change> {
 }
 
 fn open_writer(
-    sink: &FileSink<Change>,
+    sink: &Arc<FileSink<Change>>,
     restored: Vec<Vec<u8>>,
     restored_checkpoint: Option<u64>,
-) -> SinkWriterOperator {
-    SinkWriterOperator::open(
-        sink,
-        WriterInit {
-            subtask: 0,
-            parallelism: 1,
-            restored_checkpoint,
-            restored,
-        },
-        true,
-        Rc::new(TestProcessingTimeService::new()),
+) -> WriterHarness {
+    WriterHarness::open(
+        Arc::clone(sink) as Arc<dyn Sink>,
+        &restored,
+        restored_checkpoint,
     )
     .unwrap()
 }
@@ -212,25 +209,25 @@ impl Committer for ObservedCommitter {
 }
 
 fn open_committer(
-    sink: &FileSink<Change>,
+    sink: &Arc<FileSink<Change>>,
     restored: Option<(CommittableCollector, u64)>,
-) -> CommitterOperator {
+) -> CommitterHarness {
     open_observed_committer(sink, restored, Arc::default(), Crash::Never).unwrap()
 }
 
 fn open_observed_committer(
-    sink: &FileSink<Change>,
+    sink: &Arc<FileSink<Change>>,
     restored: Option<(CommittableCollector, u64)>,
     seen: Arc<AtomicUsize>,
     crash: Crash,
-) -> Result<CommitterOperator, SinkError> {
+) -> Result<CommitterHarness, SinkError> {
     let inner = sink
         .create_committer(koral_connector_api::CommitterInit {
             restored_checkpoint: restored.as_ref().map(|(_, checkpoint)| *checkpoint),
         })
         .unwrap()
         .expect("the file sink has a committer");
-    CommitterOperator::open(
+    CommitterHarness::open(
         Box::new(ObservedCommitter { inner, seen, crash }),
         RETRIES,
         true,
@@ -238,7 +235,7 @@ fn open_observed_committer(
     )
 }
 
-fn feed(committer: &mut CommitterOperator, messages: Vec<CommittableMessage>) {
+fn feed(committer: &mut CommitterHarness, messages: Vec<CommittableMessage>) {
     for message in messages {
         committer.process_message(message).unwrap();
     }
@@ -289,7 +286,7 @@ fn published_parts(directory: &std::path::Path) -> Vec<Vec<i64>> {
     parts
 }
 
-fn serialize_collector(committer: &CommitterOperator) -> Vec<u8> {
+fn serialize_collector(committer: &CommitterHarness) -> Vec<u8> {
     SimpleVersionedSerialization::write_version_and_serialize(
         &CommittableCollectorSerializer::new(),
         &committer.snapshot_state(),
@@ -414,8 +411,7 @@ fn commit_then_die_before_notification(dir: &std::path::Path) {
         published(&output).is_empty(),
         "nothing is published before the commit"
     );
-    let report = committer.notify_checkpoint_complete(1).unwrap();
-    assert_eq!(report.committed, 1);
+    committer.notify_checkpoint_complete(1).unwrap();
     assert_eq!(published_parts(&output), vec![vec![1, 2, 3]]);
 }
 

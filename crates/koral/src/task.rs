@@ -16,12 +16,16 @@ use std::sync::{Arc, Mutex};
 pub const SOURCE_OPERATOR: OperatorId = OperatorId::new(1);
 pub const WRITER_OPERATOR: OperatorId = OperatorId::new(2);
 pub const COMMITTER_OPERATOR: OperatorId = OperatorId::new(3);
+/// The projection operator between the source and the writer. It keeps no state, so it takes no
+/// part in the checkpoint plan and its id is not one of the vertex's: the Calc operator that
+/// replaces it is assigned its identity with the executable job graph.
+pub const PROJECTION_OPERATOR: OperatorId = OperatorId::new(4);
 
 /// What the checkpoint coordinator told the task.
 #[derive(Default)]
 pub struct TaskEvents {
-    /// The last barrier the coordinator triggered.
-    pub last_triggered: Option<i64>,
+    /// The last barrier the coordinator triggered, with its timestamp.
+    pub last_triggered: Option<(i64, i64)>,
     /// Checkpoints the coordinator reported complete (durably stored), in order.
     pub completed: Vec<i64>,
     /// The state to restore, if the coordinator restored one.
@@ -111,8 +115,8 @@ impl CheckpointTask for ChainTask {
         ExecutionState::Running
     }
 
-    fn trigger_checkpoint(&self, checkpoint_id: i64, _timestamp: i64) -> CompletableFuture<()> {
-        self.events.lock().expect("task events").last_triggered = Some(checkpoint_id);
+    fn trigger_checkpoint(&self, checkpoint_id: i64, timestamp: i64) -> CompletableFuture<()> {
+        self.events.lock().expect("task events").last_triggered = Some((checkpoint_id, timestamp));
         CompletableFuture::completed(())
     }
 

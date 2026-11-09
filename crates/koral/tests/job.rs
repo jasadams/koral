@@ -171,7 +171,13 @@ fn a_restore_commits_the_checkpoint_before_it_accepts_input_and_loses_nothing() 
     let error = engine
         .run_script(&script("m"), &first, &StopHandle::new())
         .unwrap_err();
-    assert!(matches!(error, RunError::Commit(_)), "{error}");
+    match &error {
+        RunError::Operator { operation, cause } => {
+            assert_eq!(*operation, "complete", "{error}");
+            assert!(cause.contains("injected commit failure"), "{cause}");
+        }
+        other => panic!("not an operator failure: {other}"),
+    }
     assert_eq!(world.published(), Vec::<i64>::new());
     let pointer = latest_checkpoint(&first.job_directory).expect("a durable checkpoint");
 
@@ -503,7 +509,13 @@ fn a_writer_failure_fails_the_job_and_publishes_nothing() {
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap_err();
 
-    assert!(matches!(error, RunError::Sink(_)), "{error}");
+    match &error {
+        RunError::Operator { operation, cause } => {
+            assert_eq!(*operation, "emit", "{error}");
+            assert!(cause.contains("injected write failure"), "{cause}");
+        }
+        other => panic!("not an operator failure: {other}"),
+    }
     assert_eq!(world.published(), Vec::<i64>::new());
 }
 
@@ -679,7 +691,13 @@ fn the_frontier_of_a_failed_run_is_its_last_published_checkpoint() {
     let error = engine
         .run_script(&script("m"), &cfg, &StopHandle::new())
         .unwrap_err();
-    assert!(matches!(error, RunError::Commit(_)), "{error}");
+    match &error {
+        RunError::Operator { operation, cause } => {
+            assert_eq!(*operation, "complete", "{error}");
+            assert!(cause.contains("injected commit failure"), "{cause}");
+        }
+        other => panic!("not an operator failure: {other}"),
+    }
 
     let latest = JobDirectory::latest_checkpoint(&cfg.job_directory)
         .unwrap()
@@ -834,7 +852,12 @@ fn a_checkpoint_that_fails_midway_leaves_no_partial_checkpoint_behind() {
         .run_script(&script("m"), &cfg, &StopHandle::new())
         .unwrap_err();
 
-    assert!(matches!(error, RunError::Sink(_)), "{error}");
+    match &error {
+        RunError::Checkpoint { cause, .. } => {
+            assert!(cause.contains("injected snapshot failure"), "{cause}")
+        }
+        other => panic!("not a checkpoint failure: {other}"),
+    }
     // The checkpoint's directory was created before the failure; closing the job aborts the
     // pending checkpoint and disposes it.
     fn chk_dirs(path: &Path, found: &mut Vec<PathBuf>) {

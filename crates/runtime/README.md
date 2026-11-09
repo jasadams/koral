@@ -5,16 +5,22 @@ Small drivers and the reader-side output, each a port of one Flink unit at the p
 
 | Module | Flink unit | Role |
 |---|---|---|
-| `sink_writer::SinkWriterOperator` | `streaming.runtime.operators.sink.SinkWriterOperator` | Drives one writer on its task: write (with the element's timestamp and the current watermark as `SinkWriter.Context`), flush and prepare at barriers, watermark, end of input; `open` and `open_with_context` give the writer the task's processing time service; `open_with_context`/`snapshot_state_to_context` use the `writer_raw_states` list |
+| `operators::{StreamOperator, OneInputStreamOperator, Input, Output, BoundedOneInput, OperatorEventGateway, OperatorEventHandler, StopMode}` | `streaming.api.operators.{StreamOperator,OneInputStreamOperator,Input,Output,BoundedOneInput}`, `runtime.operators.coordination.{OperatorEventGateway,OperatorEventHandler}` | Flink's operator contract with `AbstractStreamOperator`'s lifecycle (`initializeState`, `open`, `prepareSnapshotPreBarrier`, `snapshotState`, `notifyCheckpointComplete`, `notifyCheckpointAborted`, `finish`, `close`) as the defaults. `endInput` is `BoundedOneInput`, as in Flink: the chain's `finish` calls it for every operator after the head. See "Operator contract" below |
+| `operators::{AbstractStreamOperator, StreamOperatorParameters, StreamOperatorStateHandler, StreamTaskStateInitializer, StreamTaskStateInitializerImpl}` | `streaming.api.operators.{AbstractStreamOperator,StreamOperatorParameters,StreamOperatorStateHandler,StreamTaskStateInitializer,StreamTaskStateInitializerImpl}` | The operator's fields (id, output, processing time service, state handler), its watermark forwarding, and the state handler that snapshots the registered operator list state into one `OperatorSnapshotFutures`; the initializer builds an operator's `StateInitializationContext` from the task restore |
+| `chain::{RegularOperatorChain, StreamOperatorWrapper, RecordWriterOutput}` | `streaming.runtime.tasks.{OperatorChain,RegularOperatorChain,StreamOperatorWrapper}`, `streaming.runtime.io.RecordWriterOutput` | The operators of a task and both paths through them. Initialization, opening, `snapshotState`, completion and closing run tail to head; `prepareSnapshotPreBarrier` and `finish` run head to tail; `snapshotState` ends with each registered operator's `AcknowledgeCheckpointEvent`; `closeAllOperators` and the notifications close or notify every operator and throw the first failure; `broadcastEvent` carries a barrier or cancellation in-band to the non-chained outputs |
+| `chain::{ChainingOutput, BroadcastingOutputCollector, CountingOutput, ExceptionInChainedOperatorException}` | `streaming.runtime.tasks.{ChainingOutput,BroadcastingOutputCollector,ExceptionInChainedOperatorException}`, `streaming.api.operators.CountingOutput` | The data path: an operator's output calls the next operator's `Input` in the same call; a status is announced only when it changes and an idle output drops watermarks; a downstream failure comes back wrapped as `ExceptionInChainedOperatorException`; an operator with no downstream has an empty broadcast |
+| `chain::{OperatorEventDispatcher, TaskOperatorEventGateway}` | `streaming.runtime.tasks.OperatorEventDispatcherImpl`, `runtime.taskmanager.TaskOperatorEventGateway` | Routes a coordinator's events to the operator they are for and gives an operator its gateway to the coordinator; the chain acknowledges a checkpoint to every operator that registered a handler |
+| `streamrecord::StreamElement` | `streaming.runtime.streamrecord.StreamElement` | A record, a watermark or a watermark status. A barrier and the end of the input are not elements: inside a chain they are the lifecycle above, and between tasks they are network events (`stream_task::InputEvent`) |
+| `sink_writer::SinkWriterOperator` | `streaming.runtime.operators.sink.SinkWriterOperator` | A one-input operator: writes (with the record's own timestamp and the current watermark as `SinkWriter.Context`), flushes and emits `CommittableMessage` records through its `Output` at the pre-barrier hook and at the end of the input, forwards watermarks downstream and hands them to the writer. `initialize_operator_state` creates the writer with the restored checkpoint and the `writer_raw_states` list |
 | `committable` | `sink.committables.CommittableCollector`, `CheckpointCommittableManagerImpl`, `SubtaskCommittableManager`, `CommittableMessage` | Groups committables by checkpoint and subtask; commits a checkpoint only when every subtask has reported |
 | `committable::CommittableCollectorSerializer` | `sink.committables.CommittableCollectorSerializer` | Version-2 committer state: magic number, checkpoint/subtask/request lists, retry counts and request states |
-| `committer::CommitterOperator` | `sink.CommitterOperator` | Commits checkpoints as they complete, with retries; `open_with_context`/`snapshot_state_to_context` use the `streaming_committer_raw_states` list and restore at the checkpoint id |
+| `committer::CommitterOperator` | `sink.CommitterOperator` | A one-input operator over `CommittableMessage`: buffers what the writer emits, commits checkpoints as they complete, with retries; its state is the `streaming_committer_raw_states` list, and it re-commits up to the restored checkpoint id when it initializes |
 | `executor_notifier::ExecutorNotifier` | `runtime.source.coordinator.ExecutorNotifier` | Hands callbacks from a worker to the mailbox executor |
 | `source::output::SourceOutputWithWatermarks` | `streaming.api.operators.source.SourceOutputWithWatermarks` | Assigns timestamps, emits the record before the generated watermark, and emits periodic watermarks on demand |
-| `source::output::{DataOutput, WatermarkToDataOutput}` | `streaming.runtime.io.PushingAsyncDataInput.DataOutput`, `streaming.api.operators.source.WatermarkToDataOutput` | The record/watermark/status sink and the monotonic watermark-to-output adapter |
+| `source::output::{DataOutput, WatermarkToDataOutput, AsyncDataOutputToOutput}` | `streaming.runtime.io.PushingAsyncDataInput.DataOutput`, `streaming.api.operators.source.WatermarkToDataOutput`, `streaming.runtime.tasks.SourceOperatorStreamTask.AsyncDataOutputToOutput` | The record/watermark/status sink, the monotonic watermark-to-output adapter, and the adapter that makes the source's output the chain's |
 | `source::timestamps::TimestampsAndWatermarks` | `streaming.api.operators.source.TimestampsAndWatermarks` | Event-time logic contract; the progressive and no-op implementations are below |
 | `source::timestamps::{ProgressiveTimestampsAndWatermarks, NoOpTimestampsAndWatermarks}` | `streaming.api.operators.source.{ProgressiveTimestampsAndWatermarks,NoOpTimestampsAndWatermarks}` | Per-split generators, multiplexed watermarks, idleness and periodic emission; timestamp-only no-op mode |
-| `source::operator::SourceOperator` | `streaming.api.operators.SourceOperator` | Drives one reader: restored splits, registration, operator-event dispatch, snapshots, checkpoint notifications, stop/drain and cached availability; `initialize_state_from_context`/`snapshot_state_to_context` use the `SourceReaderState` list |
+| `source::operator::SourceOperator` | `streaming.api.operators.SourceOperator` | The head of a source chain: restored splits (the `SourceReaderState` list), registration, operator events (`OperatorEventHandler`), snapshots, checkpoint notifications, stop/drain and cached availability. `emit_next` writes to the `DataOutput` it is given; a source task gives it `AsyncDataOutputToOutput` over the chain's main operator output |
 | `streamrecord::StreamRecord` | `streaming.runtime.streamrecord.StreamRecord` | One value with an optional event-time timestamp |
 | `watermarkstatus::WatermarkStatus` | `streaming.runtime.watermarkstatus.WatermarkStatus` | Idle/active status emitted by a source |
 | `processing_time::ProcessingTimeService` | `streaming.runtime.tasks.ProcessingTimeService` | Processing-time service contract: the clock, the periodic schedules and `quiesce`, on top of `koral_connector_api::processing_time::ProcessingTimeService` (current time, one-shot timers), as in Flink |
@@ -70,20 +76,19 @@ on the injected executor.
 
 ## Sink lifecycle
 
-- `open` creates the writer with the restored checkpoint and writer states
-  (Flink `initializeState`). A restored committer commits everything up to the
-  restored checkpoint before it accepts messages.
-- `process_element` borrows one `Change`, a single element. The caller releases its row lease
-  after the call returns. Elements after end of input are refused.
-- `prepare_snapshot_pre_barrier(cp)` flushes and returns a summary and one
-  committable message per committable. Without a committer it still calls
-  `prepare_commit` and returns nothing, as Flink does.
-- `snapshot_state(cp)` returns writer states for the checkpoint;
-  `open_with_context`/`snapshot_state_to_context` use the `writer_raw_states`
-  list state.
-- `end_input` flushes with end-of-input and emits at the last checkpoint plus one.
-  A second call is a no-op.
-- `CommitterOperator::process_message` buffers messages.
+- `initialize_operator_state` (reached through `initialize_state`) creates the writer with
+  the restored checkpoint and the writer states of the `writer_raw_states` list (Flink
+  `initializeState`). A restored committer, which the chain initializes first, commits
+  everything up to the restored checkpoint before the writer, and any input, exists.
+- `process_element` takes one `Change` record and borrows it. The caller releases its row
+  lease after the call returns. Elements after end of input are refused.
+- `prepare_snapshot_pre_barrier(cp)` flushes and emits a summary and one committable record per
+  committable through the operator's output. Without a committer it still calls
+  `prepare_commit` and emits nothing, as Flink does.
+- `snapshot_operator_state` writes the writer's states to the `writer_raw_states` list.
+- `end_input` (`BoundedOneInput`) flushes with end-of-input and emits at the last checkpoint
+  plus one. A second call is a no-op.
+- `CommitterOperator::process_element` buffers the records the writer emitted.
   `notify_checkpoint_complete(cp)` commits and removes checkpoints up to `cp`,
   in order. `end_input` commits everything only when `commit_at_end_of_input` is set
   (Flink: no checkpointing, or batch mode); otherwise, a checkpoint taken after
@@ -91,8 +96,51 @@ on the injected executor.
   and FLIP-147's task-side final-checkpoint wait deferred (see "Aligned
   checkpoint barriers" below), nothing makes a finite-input task wait for
   that checkpoint before finishing, so in this port a finite-input job's
-  final batch is not committed. The restored checkpoint id is given to `open`
-  by the caller and is not persisted.
+  final batch is committed by the job's own final checkpoint (the composition root's
+  driver takes it).
+- Both operators forward a watermark and a watermark status to their output, as
+  `AbstractStreamOperator` does; the writer also hands the watermark to the writer.
+
+## Operator contract
+
+Each difference from Flink here is Rust-forced; the module documentation of
+`operators::stream_operator` is the full list. In short:
+
+- Java's `throws Exception` is `Result<_, OperatorError>`. `Output` does not throw a checked
+  exception in Java because `ChainingOutput` wraps a failure in the unchecked
+  `ExceptionInChainedOperatorException`; Rust has no unchecked exceptions, so `Output` returns
+  the same `Result` and `ChainingOutput` returns the same wrapper.
+- `StreamOperator<OUT>` has no type parameter (a chain of operators with different outputs is
+  `StreamOperator<?>` in Java; Rust has no wildcard). `Output<OUT>` and `Input<IN>` carry the types.
+- `AbstractStreamOperator`'s behaviour is the default of each `StreamOperator` method, over the
+  two accessors an operator implements (`operator_id`, `state_handler_slot`); the struct
+  `AbstractStreamOperator` holds the base's fields. There is no inheritance.
+- Java overloads `initializeState` and `snapshotState` (`StreamOperator` and
+  `CheckpointedStreamOperator`); the second pair is `initialize_operator_state` and
+  `snapshot_operator_state`. `instanceof BoundedOneInput` is `as_bounded_one_input`.
+- A stream record is borrowed (`&StreamRecord<T>`): Flink reuses one record object and a receiver
+  copies what it keeps. `CopyingChainingOutput` and `CopyingBroadcastingOutputCollector` are
+  Java-only: a `Change` is immutable behind `Arc`s.
+- `SourceOperator::close` drives the reader's asynchronous `close` future with an injected
+  `ReaderCloser`; Flink's `SourceReader.close()` blocks, and this crate creates no threads or
+  runtime.
+- The committer operator is constructed with its committer. Flink creates it in `initializeState`
+  from a `committerSupplier`, and learns whether the sink has a committer from its type
+  (`SupportsCommitter`); `Sink::create_committer` returns `None` for a sink without one, so the
+  composition root must create it to know.
+
+Not ported (deferred with the feature, or Java-only): keyed state and timers (`KeyContext`,
+`setKeyContextElement*`, `InternalTimeServiceManager`, `StreamOperatorStateHandler`'s keyed part,
+raw state streams), metrics (`getMetricGroup`, `LatencyMarker`, `WatermarkGauge`, `Counter` other
+than `CountingOutput`'s cell), side outputs (`OutputTag`), `RecordAttributes` and `WatermarkEvent`
+(experimental), `CheckpointOptions` (aligned checkpoints only), the multiple-input interfaces, the
+chained sources of a multiple-input task, `StreamOperatorFactory` and the chain's construction from a
+`StreamConfig` (the executable job graph is a later ticket: the composition root assembles the
+chain and passes it to `RegularOperatorChain::new`, the shape of Flink's `@VisibleForTesting`
+constructor), `FinishedOperatorChain` and the abstract `OperatorChain` (folded into
+`RegularOperatorChain`), the quiescing of the processing time service and the mailbox deferral of
+`finish` (the stream task, next ticket), `alignedBarrierTimeout`, channel state, the committer's
+post-commit emission, and the legacy SinkV1 writer state.
 
 ## Commit semantics (Flink `CommittableManager`)
 
@@ -109,9 +157,8 @@ on the injected executor.
 
 ## Committer state
 
-The context-backed source, writer and committer operators hold `Rc` list state
-and are `!Send`; they stay on the caller's task thread. The low-level constructors
-remain available, but their types also contain the optional list-state field.
+The source, writer and committer operators hold `Rc` list state and are `!Send`; they stay on the
+task's thread.
 
 `CommittableCollectorSerializer` ports Flink's version-2 committable collector
 state. Koral committables are already connector-serialized bytes, so the inner
@@ -918,17 +965,15 @@ not `koral-runtime` dependencies.
   back-pressure input-activity clocks, latency markers, backlog attributes and
   concurrent execution attempts.
 - `SourceOperator`'s pause-until-checkpoint, final-savepoint and remaining
-  task-loop plumbing. `initialize_state_from_context`/`snapshot_state_to_context`
-  use the `SourceReaderState` list; the older direct
-  `initialize_state(Vec<S>)`/`snapshot_state` methods remain low-level seams for
-  tests and callers that already own the split list.
+  task-loop plumbing. `initialize_operator_state`/`snapshot_operator_state`
+  use the `SourceReaderState` list.
 - Subtask-checkpoint channel state, alignment timers and priority events, the
   synchronous-phase watchdog, file-merging snapshots, local recovery and
   statistics. Async report failures decline without discarding; materialization
   failures cancel futures.
-- Driving `SourceOperator::close`; the operator returns the reader's async close
-  future for the task integration, because this crate has no injected executor
-  and must not block.
+- Blocking on the reader's `close` future: `SourceOperator::close` hands it to the injected
+  `ReaderCloser`, because this crate has no executor and must not block (`close_reader` returns
+  the future for a caller that drives it itself).
 - `StopMode` beyond a drained/no-drain source stop; savepoint semantics belong to
   the task-side checkpoint integration.
 - `DataOutput`'s latency-marker, record-attribute and datastream-watermark

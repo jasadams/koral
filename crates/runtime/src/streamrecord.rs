@@ -19,7 +19,8 @@
 //! Flink's `StreamRecord`: one value in a data stream with an optional
 //! timestamp.
 
-use koral_connector_api::eventtime::NO_TIMESTAMP;
+use crate::watermarkstatus::WatermarkStatus;
+use koral_connector_api::eventtime::{NO_TIMESTAMP, Watermark};
 
 /// One value in a data stream, with an optional event-time timestamp.
 ///
@@ -90,10 +91,81 @@ impl<T> StreamRecord<T> {
     }
 }
 
+/// Flink's `StreamElement`: what travels in a data stream between operators.
+///
+/// Flink's class has a record, a watermark, a watermark status, a latency marker and (experimental)
+/// record attributes. Latency markers and record attributes are not ported: the first belongs to
+/// the deferred metrics, and the second is experimental and unused by the operators ported so far.
+/// A checkpoint barrier and the end of the input are not stream elements in Flink either: they are
+/// events of the network layer (`AbstractEvent`), and inside a chain they are the operator
+/// lifecycle (`prepareSnapshotPreBarrier`, `snapshotState`, `endInput`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamElement<T> {
+    Record(StreamRecord<T>),
+    Watermark(Watermark),
+    WatermarkStatus(WatermarkStatus),
+}
+
+impl<T> StreamElement<T> {
+    /// Flink `isRecord`.
+    pub fn is_record(&self) -> bool {
+        matches!(self, Self::Record(_))
+    }
+
+    /// Flink `isWatermark`.
+    pub fn is_watermark(&self) -> bool {
+        matches!(self, Self::Watermark(_))
+    }
+
+    /// Flink `isWatermarkStatus`.
+    pub fn is_watermark_status(&self) -> bool {
+        matches!(self, Self::WatermarkStatus(_))
+    }
+
+    /// Flink `asRecord`; Flink throws a `ClassCastException` for another element, this is `None`.
+    pub fn as_record(&self) -> Option<&StreamRecord<T>> {
+        match self {
+            Self::Record(record) => Some(record),
+            _ => None,
+        }
+    }
+
+    /// Flink `asWatermark`.
+    pub fn as_watermark(&self) -> Option<Watermark> {
+        match self {
+            Self::Watermark(watermark) => Some(*watermark),
+            _ => None,
+        }
+    }
+
+    /// Flink `asWatermarkStatus`.
+    pub fn as_watermark_status(&self) -> Option<WatermarkStatus> {
+        match self {
+            Self::WatermarkStatus(status) => Some(*status),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::StreamRecord;
-    use koral_connector_api::eventtime::NO_TIMESTAMP;
+    use super::{StreamElement, StreamRecord};
+    use crate::watermarkstatus::WatermarkStatus;
+    use koral_connector_api::eventtime::{NO_TIMESTAMP, Watermark};
+
+    #[test]
+    fn an_element_is_exactly_one_kind() {
+        let record = StreamElement::Record(StreamRecord::new(1));
+        let watermark = StreamElement::<i32>::Watermark(Watermark::new(2));
+        let status = StreamElement::<i32>::WatermarkStatus(WatermarkStatus::Idle);
+        assert!(record.is_record() && !record.is_watermark() && !record.is_watermark_status());
+        assert!(watermark.is_watermark() && !watermark.is_record());
+        assert!(status.is_watermark_status() && !status.is_record());
+        assert_eq!(record.as_record().map(|r| *r.value()), Some(1));
+        assert_eq!(watermark.as_watermark(), Some(Watermark::new(2)));
+        assert_eq!(status.as_watermark_status(), Some(WatermarkStatus::Idle));
+        assert_eq!(record.as_watermark(), None);
+    }
 
     #[test]
     fn an_unset_timestamp_reads_as_no_timestamp() {

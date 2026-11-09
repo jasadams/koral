@@ -14,7 +14,8 @@
 // streaming.api.operators.source.SourceOutputWithWatermarks,
 // streaming.api.operators.source.WatermarkToDataOutput,
 // streaming.runtime.io.PushingAsyncDataInput.DataOutput and flink-core
-// SourceOutput at the module pin.
+// SourceOutput, and streaming.runtime.tasks.SourceOperatorStreamTask.AsyncDataOutputToOutput at the
+// module pin.
 
 //! Flink's source-side output stack: the record/watermark/status sink
 //! (`DataOutput`), the `WatermarkOutput` adapter (`WatermarkToDataOutput`) and
@@ -23,6 +24,7 @@
 //! The output is shared through `Rc<RefCell<...>>`, the Rust mapping for Java's
 //! single reused `DataOutput` instance passed to `SourceOperator.emitNext`.
 
+use crate::operators::Output;
 use crate::source::timestamps::{NoOpWatermarkUpdateListener, WatermarkUpdateListener};
 use crate::streamrecord::StreamRecord;
 use crate::watermarkstatus::WatermarkStatus;
@@ -58,6 +60,45 @@ pub trait DataOutput<T> {
     fn emit_watermark(&mut self, watermark: Watermark) -> io::Result<()>;
 
     fn emit_watermark_status(&mut self, status: WatermarkStatus) -> io::Result<()>;
+}
+
+/// Flink's `SourceOperatorStreamTask.AsyncDataOutputToOutput`: what the source operator emits is
+/// what the head of the chain emits. The operator's `emitNext` takes a [`DataOutput`]; this is the
+/// one a source task gives it, in front of the chain's main operator output.
+///
+/// A failure of the chain reaches the reader that emitted the element as an `io::Error` whose
+/// source is the chain's error; the metric group's `recordEmitted` is not ported.
+pub struct AsyncDataOutputToOutput<T> {
+    output: Rc<RefCell<dyn Output<T>>>,
+}
+
+impl<T> AsyncDataOutputToOutput<T> {
+    pub fn new(output: Rc<RefCell<dyn Output<T>>>) -> Self {
+        Self { output }
+    }
+}
+
+impl<T> DataOutput<T> for AsyncDataOutputToOutput<T> {
+    fn emit_record(&mut self, record: &StreamRecord<T>) -> io::Result<()> {
+        self.output
+            .borrow_mut()
+            .collect(record)
+            .map_err(io::Error::other)
+    }
+
+    fn emit_watermark(&mut self, watermark: Watermark) -> io::Result<()> {
+        self.output
+            .borrow_mut()
+            .emit_watermark(watermark)
+            .map_err(io::Error::other)
+    }
+
+    fn emit_watermark_status(&mut self, status: WatermarkStatus) -> io::Result<()> {
+        self.output
+            .borrow_mut()
+            .emit_watermark_status(status)
+            .map_err(io::Error::other)
+    }
 }
 
 /// An adapter from [`WatermarkOutput`] to a [`DataOutput`].

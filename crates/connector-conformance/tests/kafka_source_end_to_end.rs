@@ -58,6 +58,9 @@ use koral_runtime::coordination::{
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::{Executor, ScheduledExecutor};
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
+use koral_runtime::operators::{
+    OperatorEventHandler, Output, StreamOperator, StreamOperatorParameters,
+};
 use koral_runtime::processing_time::ProcessingTimeService;
 use koral_runtime::source::coordinator::{SourceCoordinator, SourceCoordinatorContext};
 use koral_runtime::source::event::{RequestSplitEvent, SourceEventWrapper};
@@ -67,10 +70,12 @@ use koral_runtime::source::timestamps::NoOpTimestampsAndWatermarks;
 use koral_runtime::source::tracker::SplitAssignmentTracker;
 use koral_runtime::state::filesystem_checkpoint_storage::FileSystemCheckpointStorage;
 use koral_runtime::state::{
-    CheckpointStorage, CheckpointStreamFactory, StateInitializationContext,
+    CheckpointStorage, CheckpointStreamFactory, FunctionSnapshotContext, StateInitializationContext,
 };
 use koral_runtime::streamrecord::StreamRecord;
-use koral_runtime::test_utils::{TestExecutor, TestProcessingTimeService, TestTimer};
+use koral_runtime::test_utils::{
+    CollectingOutput, TestExecutor, TestProcessingTimeService, TestTimer, blocking_reader_closer,
+};
 use koral_runtime::watermarkstatus::WatermarkStatus;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -635,7 +640,14 @@ impl Job {
                 .create_reader(reader_context as Rc<dyn SourceReaderContext>)
                 .unwrap()
         };
+        // The test is the task: what the operator emits through its own output goes nowhere; the
+        // records are collected from the output `emit_next` is given.
+        let operator_output: Rc<RefCell<dyn Output<String>>> =
+            Rc::new(RefCell::new(CollectingOutput::<String>::new()));
         let operator = SourceOperator::new(
+            StreamOperatorParameters::new(SOURCE_OP, operator_output).with_processing_time_service(
+                Rc::new(TestProcessingTimeService::with_current_time(0)),
+            ),
             reader,
             Rc::new(SplitSerializer),
             Rc::new(OperatorGateway {
@@ -644,10 +656,10 @@ impl Job {
             Box::new(NoOpTimestampsAndWatermarks::new(Rc::new(RefCell::new(
                 NoTimestamps,
             )))),
-            Rc::new(TestProcessingTimeService::with_current_time(0)),
             0,
             "localhost".to_owned(),
             false,
+            blocking_reader_closer(),
         );
         let records = Rc::new(RefCell::new(Vec::new()));
         let output: SharedDataOutput<String> = Rc::new(RefCell::new(RecordCollector {
@@ -844,10 +856,10 @@ impl Job {
         });
         // Register the reader's state list the first time, as `initializeState` does.
         self.operator
-            .initialize_state_from_context(&state_context)
+            .initialize_operator_state(&state_context)
             .unwrap();
         self.operator
-            .snapshot_state_to_context(checkpoint_id as u64)
+            .snapshot_operator_state(&FunctionSnapshotContext::new(checkpoint_id, 0))
             .unwrap();
         let subtask_state: OperatorSubtaskState = state_context
             .operator_state_store()
@@ -879,7 +891,8 @@ impl Job {
         assert_eq!(completed.checkpoint_id(), checkpoint_id);
         self.coordinator_executor.run_all();
         self.operator
-            .notify_checkpoint_complete(checkpoint_id as u64);
+            .notify_checkpoint_complete(checkpoint_id)
+            .unwrap();
         self.pump();
         assert!(
             self.checkpoint_failures.lock().unwrap().is_empty(),
@@ -921,9 +934,7 @@ impl Job {
             .expect("the source task received its state");
         let context = StateInitializationContext::from_task_restore(Some(&restore), SOURCE_OP)
             .expect("the reader state restores");
-        self.operator
-            .initialize_state_from_context(&context)
-            .unwrap();
+        self.operator.initialize_operator_state(&context).unwrap();
         self.pending_state = Some(context);
         restore.checkpoint_id()
     }
@@ -935,7 +946,10 @@ impl Job {
     }
 
     fn splits_in_reader(&mut self) -> Vec<KafkaPartitionSplit> {
-        self.operator.snapshot_state(u64::MAX)
+        self.operator
+            .snapshot_operator_state(&FunctionSnapshotContext::new(i64::MAX, 0))
+            .unwrap();
+        self.operator.reader_state().to_vec()
     }
 
     fn close(mut self) {
@@ -943,7 +957,7 @@ impl Job {
             .runtime
             .take()
             .expect("the runtime is present until the job is closed");
-        runtime.block_on(self.operator.close());
+        runtime.block_on(self.operator.close_reader());
         runtime.shutdown_background();
         let holder = Arc::clone(&self.holder);
         self.coordinator_executor

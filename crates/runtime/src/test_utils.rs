@@ -18,9 +18,10 @@
 //! Reusable recording collaborators. Enabled by the `test-utils` feature and by
 //! this crate's own tests; it is never part of a production dependency closure.
 
+use crate::operators::{OperatorError, Output};
 use crate::processing_time::{ProcessingTimeCallback, ProcessingTimeService, TimerHandle};
 use crate::source::{DataOutput, SharedDataOutput};
-use crate::streamrecord::StreamRecord;
+use crate::streamrecord::{StreamElement, StreamRecord};
 use crate::watermarkstatus::WatermarkStatus;
 use koral_connector_api::eventtime::{Watermark, WatermarkOutput};
 use koral_connector_api::processing_time::ProcessingTimeService as _;
@@ -80,12 +81,70 @@ impl<T: Clone> DataOutput<T> for RecordingDataOutput<T> {
     }
 }
 
+/// A [`ReaderCloser`](crate::source::ReaderCloser) that polls the reader's close future until it
+/// completes, as a task's blocking closer does. It spins with the thread's yield: a test reader's
+/// close completes without outside help.
+pub fn blocking_reader_closer() -> crate::source::ReaderCloser {
+    Rc::new(|mut closing| {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        while closing.as_mut().poll(&mut context).is_pending() {
+            std::thread::yield_now();
+        }
+    })
+}
+
 /// One collected stream element.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DataOutputEvent<T> {
-    Record(StreamRecord<T>),
-    Watermark(Watermark),
-    WatermarkStatus(WatermarkStatus),
+pub type DataOutputEvent<T> = StreamElement<T>;
+
+/// Collects what an operator emits through [`Output`], as Flink's test harnesses' output queue
+/// does.
+pub struct CollectingOutput<T> {
+    elements: Vec<StreamElement<T>>,
+}
+
+impl<T> CollectingOutput<T> {
+    pub fn new() -> Self {
+        Self {
+            elements: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone> CollectingOutput<T> {
+    /// Everything emitted so far, in order.
+    pub fn elements(&self) -> Vec<StreamElement<T>> {
+        self.elements.clone()
+    }
+}
+
+impl<T> CollectingOutput<T> {
+    /// Everything emitted since the last call, in order; the output is empty afterwards.
+    pub fn take(&mut self) -> Vec<StreamElement<T>> {
+        std::mem::take(&mut self.elements)
+    }
+}
+
+impl<T> Default for CollectingOutput<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> Output<T> for CollectingOutput<T> {
+    fn collect(&mut self, record: &StreamRecord<T>) -> Result<(), OperatorError> {
+        self.elements.push(StreamElement::Record(record.clone()));
+        Ok(())
+    }
+
+    fn emit_watermark(&mut self, mark: Watermark) -> Result<(), OperatorError> {
+        self.elements.push(StreamElement::Watermark(mark));
+        Ok(())
+    }
+
+    fn emit_watermark_status(&mut self, status: WatermarkStatus) -> Result<(), OperatorError> {
+        self.elements.push(StreamElement::WatermarkStatus(status));
+        Ok(())
+    }
 }
 
 /// Flink's `CollectingDataOutput`: records every emitted element.
