@@ -34,7 +34,7 @@ use koral_connector_api::processing_time::ProcessingTimeService;
 use koral_connector_api::sink::{
     Committer, CommitterInit, Sink, SinkError, SinkWriter, SinkWriterContext, WriterInit,
 };
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -188,17 +188,18 @@ impl<IN: 'static> KafkaSink<IN> {
     }
 }
 
-/// How a change batch becomes the elements a writer takes.
-pub type BatchConverter<IN> = Arc<dyn Fn(&ChangeBatch) -> Result<Vec<IN>, SinkError> + Send + Sync>;
+/// How a change becomes the elements a writer takes (Flink's record serialization of a row: an
+/// update pair is two rows because one `RowData` has one `RowKind`).
+pub type ChangeConverter<IN> = Arc<dyn Fn(&Change) -> Result<Vec<IN>, SinkError> + Send + Sync>;
 
 impl<IN: 'static> KafkaSink<IN> {
-    /// The Koral [`SinkWriter`] of this sink: `convert` turns each change batch into the elements
+    /// The Koral [`SinkWriter`] of this sink: `convert` turns each change into the elements
     /// the Kafka writer takes, and writer states and committables are written as bytes with
     /// their serializer's version.
-    pub fn create_batch_writer(
+    pub fn create_change_writer(
         &self,
         init: WriterInit,
-        convert: BatchConverter<IN>,
+        convert: ChangeConverter<IN>,
     ) -> Result<Box<dyn SinkWriter>, SinkError> {
         let state_serializer = self.get_writer_state_serializer();
         let mut recovered = Vec::with_capacity(init.restored.len());
@@ -215,7 +216,7 @@ impl<IN: 'static> KafkaSink<IN> {
             restored_checkpoint,
             recovered,
         )?;
-        Ok(Box::new(BatchKafkaWriter {
+        Ok(Box::new(ChangeKafkaWriter {
             writer,
             convert,
             state_serializer,
@@ -225,15 +226,15 @@ impl<IN: 'static> KafkaSink<IN> {
     }
 }
 
-/// The Koral sink contract for a Kafka sink of change batches: an element is a batch, which the
+/// The Koral sink contract for a Kafka sink of changes: an element is one change, which the
 /// record serialization schema turns into at most one record.
-impl Sink for KafkaSink<ChangeBatch> {
+impl Sink for KafkaSink<Change> {
     fn create_writer(
         &self,
         init: WriterInit,
         _processing_time_service: Rc<dyn ProcessingTimeService>,
     ) -> Result<Box<dyn SinkWriter>, SinkError> {
-        self.create_batch_writer(init, Arc::new(|batch| Ok(vec![batch.clone()])))
+        self.create_change_writer(init, Arc::new(|change| Ok(vec![change.clone()])))
     }
 
     fn create_committer(
@@ -244,35 +245,31 @@ impl Sink for KafkaSink<ChangeBatch> {
     }
 }
 
-/// The [`SinkWriter`] of a Kafka writer fed from change batches: states and committables are
+/// The [`SinkWriter`] of a Kafka writer fed from changes: states and committables are
 /// written as bytes with their serializer's version.
-struct BatchKafkaWriter<IN> {
+struct ChangeKafkaWriter<IN> {
     writer: Box<dyn PrecommittingStatefulSinkWriter<IN>>,
-    convert: BatchConverter<IN>,
+    convert: ChangeConverter<IN>,
     state_serializer: KafkaWriterStateSerializer,
     committable_serializer: KafkaCommittableSerializer,
-    /// Set when a write failed after earlier elements of its batch may have been sent: the batch
+    /// Set when a write failed after earlier elements of its change may have been sent: the change
     /// is then partly written, so the writer refuses everything after it (the attempt fails).
     poisoned: bool,
 }
 
-impl<IN> BatchKafkaWriter<IN> {
+impl<IN> ChangeKafkaWriter<IN> {
     fn check_not_poisoned(&self) -> Result<(), SinkError> {
         if self.poisoned {
-            return Err("The writer failed in the middle of a batch.".into());
+            return Err("The writer failed in the middle of a change.".into());
         }
         Ok(())
     }
 }
 
-impl<IN: 'static> SinkWriter for BatchKafkaWriter<IN> {
-    fn write(
-        &mut self,
-        batch: &ChangeBatch,
-        context: &dyn SinkWriterContext,
-    ) -> Result<(), SinkError> {
+impl<IN: 'static> SinkWriter for ChangeKafkaWriter<IN> {
+    fn write(&mut self, change: &Change, context: &dyn SinkWriterContext) -> Result<(), SinkError> {
         self.check_not_poisoned()?;
-        let elements = (self.convert)(batch)?;
+        let elements = (self.convert)(change)?;
         for element in elements {
             if let Err(error) = self.writer.write(&element, context) {
                 self.poisoned = true;

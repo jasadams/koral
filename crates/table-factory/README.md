@@ -12,7 +12,7 @@ Ports the factory and format interfaces of Flink's `flink-table-common`
 | `catalog` | `table.catalog.{ResolvedCatalogTable,ResolvedSchema}` | Reduced to schema, primary key, partition keys and options |
 | `options` | `ConfigOption<?>` in `Factory` option sets | `OptionHandle` type-erased view |
 | `factories` | `table.factories.{Factory,FormatFactory,DynamicTableFactory,DynamicTableSourceFactory,DynamicTableSinkFactory,DecodingFormatFactory,EncodingFormatFactory}` | Done |
-| `connector::source` | `table.connector.source.{DynamicTableSource,ScanTableSource,SourceProvider}` | Done, `SourceProvider` wraps a `Source` of `ChangeBatch` |
+| `connector::source` | `table.connector.source.{DynamicTableSource,ScanTableSource,SourceProvider}` | Done, `SourceProvider` wraps a `Source` of `Change` |
 | `connector::sink` | `table.connector.sink.{DynamicTableSink,SinkV2Provider}` | Done, `SinkV2Provider` wraps a `Sink` |
 | `connector::format` | `table.connector.format.{Format,DecodingFormat,EncodingFormat}`, and `flink-core`'s `DeserializationSchema<RowData>`/`SerializationSchema<RowData>` | Interfaces, plus the connector-neutral row schemas `RowDataDeserializationSchema` and `RowDataSerializationSchema` (additive, below) |
 | `data` | `table.data.{RowData,GenericRowData,ArrayData,GenericArrayData,StringData,DecimalData,TimestampData}` | `GenericRowData` (with `RowKind`), `GenericArrayData`, `StringData` (ordered by UTF-16 code units), `DecimalData` (an `i128` unscaled value, numeric equality and order), `TimestampData` (`from_local_date_time` validates the fields like `LocalDateTime.of`) and the `Value` enum for a field. Row and array equality follow Java's boxed equality (`NaN` equals `NaN`, `+0.0` differs from `-0.0`); `Hash` agrees with it. Not covered, deferred until a format needs them: `BinaryRowData` and the binary data layouts, `MapData`, `RawValueData`, the `RowData`/`ArrayData` interfaces with typed getters |
@@ -37,8 +37,8 @@ The pinned `FactoryUtilTest` cases are mapped in `tests/factory_util.rs`; The cl
   presence is checked separately from the keys.
 - **`instanceof`.** `as_scan_table_source`, `as_source_provider` and `as_sink_v2_provider`
   return the narrower view, `None` by default.
-- **`SourceProvider` and `SinkV2Provider`.** Rows are `ChangeBatch`es instead of
-  `RowData`. `<dyn SourceProvider>::of(source)` wraps a `Source<Record = ChangeBatch>`
+- **`SourceProvider` and `SinkV2Provider`.** Rows are `Change`s instead of
+  `RowData`. `<dyn SourceProvider>::of(source)` wraps a `Source<Record = Change>`
   behind the object-safe `ErasedSource`; `as_any` recovers the concrete source.
   `<dyn SinkV2Provider>::of(sink)` wraps an `Arc<dyn Sink>`. The overloads with a
   parallelism belong to `ParallelismProvider` and are not ported. `Arc<T>` implements the

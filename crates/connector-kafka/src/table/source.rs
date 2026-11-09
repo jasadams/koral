@@ -19,10 +19,10 @@
 //!
 //! Not ported: metadata columns, watermark push-down, projection push-down, the topic pattern,
 //! the parallelism (the engine runs one subtask) and `DataStreamScanProvider` (the provider is
-//! a [`SourceProvider`] of change batches).
+//! a [`SourceProvider`] of changes).
 
 use super::bridge::RecordIdentityMapper;
-use super::deserialization::{ChangeBatchDeserializationSchema, DynamicKafkaDeserializationSchema};
+use super::deserialization::{ChangeDeserializationSchema, DynamicKafkaDeserializationSchema};
 use super::options::{BoundedMode, BoundedOptions, StartupMode, StartupOptions, project_schema};
 use super::row_arrow::RowCodec;
 use crate::enumerator::initializer::{self, NoStoppingOffsetsInitializer};
@@ -35,7 +35,7 @@ use koral_table_factory::connector::source::{
     DynamicTableSource, DynamicTableSourceContext, ScanContext, ScanRuntimeProvider,
     ScanTableSource, SourceProvider,
 };
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -112,7 +112,7 @@ impl KafkaDynamicSource {
     pub(crate) fn build_source(
         &self,
         context: &dyn DynamicTableSourceContext,
-    ) -> Result<KafkaSource<ChangeBatch>, String> {
+    ) -> Result<KafkaSource<Change>, String> {
         let key_deserialization = self.create_deserialization(
             context,
             &self.key_decoding_format,
@@ -136,13 +136,13 @@ impl KafkaDynamicSource {
             false,
         )?;
         let codec = RowCodec::new(&self.physical_data_type).map_err(|e| e.to_string())?;
-        let deserializer = Arc::new(ChangeBatchDeserializationSchema::new(
+        let deserializer = Arc::new(ChangeDeserializationSchema::new(
             rows,
             codec,
             Arc::clone(&self.identity),
         ));
 
-        let mut builder = KafkaSource::<ChangeBatch>::builder().set_topics(self.topics.clone());
+        let mut builder = KafkaSource::<Change>::builder().set_topics(self.topics.clone());
         builder = match self.startup.startup_mode {
             StartupMode::Earliest => builder.set_starting_offsets(initializer::earliest()),
             StartupMode::Latest => builder.set_starting_offsets(initializer::latest()),
@@ -220,8 +220,8 @@ impl ScanTableSource for KafkaDynamicSource {
         self.value_decoding_format.changelog_mode()
     }
 
-    /// The provider wraps a [`KafkaSource`] of change batches; a runtime recovers it with
-    /// `typed_source::<KafkaSource<ChangeBatch>>()`.
+    /// The provider wraps a [`KafkaSource`] of changes; a runtime recovers it with
+    /// `typed_source::<KafkaSource<Change>>()`.
     fn scan_runtime_provider(&self, context: &dyn ScanContext) -> Box<dyn ScanRuntimeProvider> {
         let source = self
             .build_source(context)

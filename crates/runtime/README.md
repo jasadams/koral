@@ -73,7 +73,7 @@ on the injected executor.
 - `open` creates the writer with the restored checkpoint and writer states
   (Flink `initializeState`). A restored committer commits everything up to the
   restored checkpoint before it accepts messages.
-- `process_element` borrows a `ChangeBatch`. The caller releases its row lease
+- `process_element` borrows one `Change`, a single element. The caller releases its row lease
   after the call returns. Elements after end of input are refused.
 - `prepare_snapshot_pre_barrier(cp)` flushes and returns a summary and one
   committable message per committable. Without a committer it still calls

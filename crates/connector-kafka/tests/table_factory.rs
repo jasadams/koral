@@ -16,7 +16,7 @@ use koral_connector_kafka::types::TopicPartition;
 use koral_table_factory::ChangelogMode;
 use koral_table_factory::connector::sink::DynamicTableSink;
 use koral_table_factory::connector::source::DynamicTableSource;
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::any::Any;
 use table_support::*;
 
@@ -163,7 +163,7 @@ fn every_bounded_mode_is_read_and_a_bounded_source_reports_it() {
 }
 
 #[test]
-fn the_runtime_provider_wraps_a_kafka_source_of_change_batches_a_runtime_can_recover() {
+fn the_runtime_provider_wraps_a_kafka_source_of_changes_a_runtime_can_recover() {
     let bounded = source_of(&[
         ("scan.startup.mode", "earliest-offset"),
         ("scan.bounded.mode", "latest-offset"),
@@ -175,7 +175,7 @@ fn the_runtime_provider_wraps_a_kafka_source_of_change_batches_a_runtime_can_rec
     let source_provider = provider.as_source_provider().unwrap();
     // The typed accessor of the table-factory contract: the concrete source, shared.
     let typed = source_provider
-        .typed_source::<KafkaSource<ChangeBatch>>()
+        .typed_source::<KafkaSource<Change>>()
         .unwrap();
     assert_eq!(typed.boundedness_for_test(), Boundedness::Bounded);
     assert_eq!(
@@ -207,7 +207,7 @@ fn the_runtime_provider_wraps_a_kafka_source_of_change_batches_a_runtime_can_rec
 trait BoundednessForTest {
     fn boundedness_for_test(&self) -> Boundedness;
 }
-impl BoundednessForTest for KafkaSource<ChangeBatch> {
+impl BoundednessForTest for KafkaSource<Change> {
     fn boundedness_for_test(&self) -> Boundedness {
         koral_connector_api::source::Source::boundedness(self)
     }
@@ -602,7 +602,7 @@ fn sink_options_are_validated_with_flinks_messages() {
 }
 
 #[test]
-fn the_sink_provider_creates_a_sink_of_change_batches() {
+fn the_sink_provider_creates_a_sink_of_changes() {
     let sink = create_sink(strings(&["k", "v"]), base_options(&[]), &[]).unwrap();
     let provider = sink.sink_runtime_provider(&NoSinkContext);
     let sink_provider = provider.as_sink_v2_provider().unwrap();
@@ -665,7 +665,7 @@ mod insert_only_guard {
     };
     use koral_connector_api::sink::{SinkWriterContext, WriterInit};
     use koral_connector_kafka::table::{
-        OffsetIdentity, RecordIdentityMapper, RowCodec, change_batch_of_row,
+        OffsetIdentity, RecordIdentityMapper, RowCodec, change_of_row,
     };
     use std::rc::Rc;
 
@@ -722,7 +722,7 @@ mod insert_only_guard {
             .unwrap();
         let codec = RowCodec::new(&schema).unwrap();
         let id = OffsetIdentity.identify("orders", 0, 0).unwrap();
-        let delete = change_batch_of_row(
+        let delete = change_of_row(
             &codec,
             &string_row(RowKind::Delete, &[Some("a"), Some("b")]),
             id,
@@ -761,8 +761,8 @@ mod insert_only_guard {
         }
     }
 
-    /// A write that fails after the batch was accepted poisons the writer: nothing after it, a
-    /// barrier included, may publish a cut that holds part of a batch.
+    /// A write that fails after the change was accepted poisons the writer: nothing after it, a
+    /// barrier included, may publish a cut that holds part of a change.
     #[test]
     fn a_failed_write_poisons_the_writer_for_every_later_call() {
         let schema = strings(&["k", "v"]);
@@ -782,7 +782,7 @@ mod insert_only_guard {
             .unwrap();
         let codec = RowCodec::new(&schema).unwrap();
         let id = OffsetIdentity.identify("orders", 0, 0).unwrap();
-        let bad = change_batch_of_row(
+        let bad = change_of_row(
             &codec,
             &string_row(RowKind::Insert, &[Some("FAIL"), Some("b")]),
             id,
@@ -796,7 +796,12 @@ mod insert_only_guard {
             writer.prepare_commit().map(|_| ()),
             writer.snapshot_state(1).map(|_| ()),
         ] {
-            assert!(later.unwrap_err().to_string().contains("middle of a batch"));
+            assert!(
+                later
+                    .unwrap_err()
+                    .to_string()
+                    .contains("middle of a change")
+            );
         }
     }
 }

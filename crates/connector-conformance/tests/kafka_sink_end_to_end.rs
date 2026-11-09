@@ -56,13 +56,13 @@ use koral_runtime::state::{
     StateInitializationContext,
 };
 use koral_runtime::test_utils::{TestExecutor, TestProcessingTimeService, TestTimer};
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use transactional_sink::{batch, values};
+use transactional_sink::{change, values};
 
 use koral_connector_api::SinkError;
 use koral_runtime::coordination::JobId;
@@ -101,20 +101,20 @@ impl Drop for ScratchDir {
 
 // ----------------------------------------------------------------------------- the sink
 
-/// A batch is one row; its record has the row as key and value.
+/// A change is one row; its record has the row as key and value.
 struct RowSerializer {
     topic: String,
 }
 
-impl KafkaRecordSerializationSchema<ChangeBatch> for RowSerializer {
+impl KafkaRecordSerializationSchema<Change> for RowSerializer {
     fn serialize(
         &self,
-        element: &ChangeBatch,
+        element: &Change,
         _context: &dyn KafkaSinkContext,
         _timestamp: Option<i64>,
     ) -> Result<Option<ProducerRecord>, SinkError> {
         let rows = values(element);
-        assert_eq!(rows.len(), 1, "one row per batch");
+        assert_eq!(rows.len(), 1, "one row per change");
         let bytes = rows[0].to_be_bytes().to_vec();
         Ok(Some(ProducerRecord {
             topic: self.topic.clone(),
@@ -127,10 +127,10 @@ impl KafkaRecordSerializationSchema<ChangeBatch> for RowSerializer {
     }
 }
 
-fn sink(bootstrap: &str, topic: &str, prefix: &str) -> KafkaSink<ChangeBatch> {
+fn sink(bootstrap: &str, topic: &str, prefix: &str) -> KafkaSink<Change> {
     let mut properties = Properties::new();
     properties.set_property("bootstrap.servers", bootstrap);
-    KafkaSink::<ChangeBatch>::builder()
+    KafkaSink::<Change>::builder()
         .set_kafka_producer_config(&properties)
         .set_delivery_guarantee(DeliveryGuarantee::ExactlyOnce)
         .set_transactional_id_prefix(prefix)
@@ -175,7 +175,7 @@ impl TransactionEnder for CrashingEnder {
 }
 
 fn committer(
-    sink: &KafkaSink<ChangeBatch>,
+    sink: &KafkaSink<Change>,
     prefix: &str,
     crash: Option<CrashPoint>,
 ) -> Box<dyn Committer> {
@@ -314,7 +314,7 @@ impl FailJobCallback for RecordingFailJob {
 // ------------------------------------------------------------- one run of the job
 
 struct Job {
-    sink: KafkaSink<ChangeBatch>,
+    sink: KafkaSink<Change>,
     writer: Option<SinkWriterOperator>,
     committer: Option<CommitterOperator>,
     writer_state: Option<StateInitializationContext>,
@@ -449,7 +449,7 @@ impl Job {
         for row in rows {
             self.next_ordinal += 1;
             writer
-                .process_element(&batch(&[row], self.next_ordinal), None)
+                .process_element(&change(row, self.next_ordinal), None)
                 .unwrap();
         }
     }
@@ -642,7 +642,7 @@ fn a_bounded_job_commits_at_the_end_of_the_input() {
         CommitterOperator::open(committer(&sink, &prefix, None), RETRIES, true, None).unwrap();
     for row in 0..7 {
         writer
-            .process_element(&batch(&[row], u128::try_from(row).unwrap() + 1), None)
+            .process_element(&change(row, u128::try_from(row).unwrap() + 1), None)
             .unwrap();
     }
     assert_eq!(read_values(&broker, &topic, true), Vec::<i64>::new());

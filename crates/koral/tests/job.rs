@@ -70,7 +70,7 @@ fn a_bounded_job_publishes_every_row_once_through_its_final_checkpoint() {
         .unwrap();
 
     assert_eq!(report.outcome, Outcome::Finished);
-    assert_eq!(report.batches, 5);
+    assert_eq!(report.records, 5);
     assert_eq!(report.checkpoints, [1]);
     assert_eq!(world.published(), [1, 2, 3, 4, 5]);
     assert_eq!(report.identity.generation, 1);
@@ -624,9 +624,11 @@ fn a_checkpoint_is_committed_before_the_source_is_told_it_completed() {
 }
 
 #[test]
-fn watermarks_and_record_timestamps_do_not_cross_the_seam_to_the_sink() {
-    // A linear job has no event-time operator. The source's timestamps and watermarks are
-    // dropped at the source output and the sink writer sees none; this records that.
+fn record_timestamps_reach_the_sink_writer_and_watermarks_do_not_yet() {
+    // Each record carries its own timestamp from the source to the sink writer (Flink's
+    // `StreamRecord` and `SinkWriterOperator.processElement`). Watermarks are dropped at the
+    // source output until watermarks are carried end to end (docs/flink-port.md, next steps),
+    // so the writer's current watermark stays at its initial value.
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2], true);
     world.set_event_time(true);
@@ -635,7 +637,10 @@ fn watermarks_and_record_timestamps_do_not_cross_the_seam_to_the_sink() {
         .unwrap();
 
     assert_eq!(world.published(), [1, 2]);
-    assert_eq!(world.sink_contexts(), [(None, i64::MIN), (None, i64::MIN)]);
+    assert_eq!(
+        world.sink_contexts(),
+        [(Some(42), i64::MIN), (Some(42), i64::MIN)]
+    );
 }
 
 #[test]

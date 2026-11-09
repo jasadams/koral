@@ -8,11 +8,11 @@
 // either express or implied. See the License for the specific language governing permissions
 // and limitations under the License.
 // Koral code: no Flink counterpart. Flink hands `RowData` to its sink and takes it from its
-// source; Koral's engine boundary is a `ChangeBatch` of Arrow arrays, so the table connector
+// source; Koral's engine boundary is a `Change` over Arrow arrays, so the table connector
 // converts between the two here.
 
 //! Conversion between the table-factory row model ([`GenericRowData`], what a record format
-//! reads and writes) and the Arrow arrays of a [`ChangeBatch`].
+//! reads and writes) and the Arrow arrays of a [`Change`].
 //!
 //! A [`RowCodec`] is built from a table schema once, and refuses a schema holding a column
 //! type it cannot convert exactly, so an unsupported column is found when the table is
@@ -109,7 +109,7 @@ impl RowCodec {
         for field in schema.arrow().fields() {
             columns.push(column_of(field.data_type()).map_err(|type_name| {
                 RowCodecError::new(format!(
-                    "Column '{}' has the type {type_name}, which the Kafka table connector cannot convert between records and change batches.",
+                    "Column '{}' has the type {type_name}, which the Kafka table connector cannot convert between records and changes.",
                     field.name()
                 ))
             })?);

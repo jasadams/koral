@@ -18,7 +18,7 @@
 //! Flink `FileSink`: the row-format and bulk-format file sinks and their builders.
 //!
 //! Compaction (`enableCompact`, `disableCompact`, `addPreCommitTopology`) is deferred; see the
-//! README. A [`FileSink`] of [`ChangeBatch`] implements the Koral [`Sink`] contract: its writer
+//! README. A [`FileSink`] of [`Change`] implements the Koral [`Sink`] contract: its writer
 //! states and committables are bytes, written and read with their serializer's version.
 
 use super::committer::FileCommitter;
@@ -39,7 +39,7 @@ use koral_connector_api::processing_time::ProcessingTimeService;
 use koral_connector_api::sink::{
     Committer, CommitterInit, Sink, SinkError, SinkWriter, SinkWriterContext, WriterInit,
 };
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -395,8 +395,8 @@ impl<IN: 'static> BucketsBuilder<IN> for DefaultBulkFormatBuilder<IN> {
     }
 }
 
-/// The Koral sink contract for a file sink of change batches.
-impl Sink for FileSink<ChangeBatch> {
+/// The Koral sink contract for a file sink of changes.
+impl Sink for FileSink<Change> {
     fn create_writer(
         &self,
         init: WriterInit,
@@ -411,7 +411,7 @@ impl Sink for FileSink<ChangeBatch> {
             )?);
         }
         let writer = self.restore_writer(processing_time_service, &recovered)?;
-        Ok(Box::new(ChangeBatchFileWriter {
+        Ok(Box::new(ChangeFileWriter {
             writer,
             state_serializer: serializer,
             committable_serializer: self.get_committable_serializer()?,
@@ -426,21 +426,17 @@ impl Sink for FileSink<ChangeBatch> {
     }
 }
 
-/// The [`SinkWriter`] of a [`FileWriter`] of change batches: states and committables are
+/// The [`SinkWriter`] of a [`FileWriter`] of changes: states and committables are
 /// written as bytes with their serializer's version.
-struct ChangeBatchFileWriter {
-    writer: FileWriter<ChangeBatch>,
+struct ChangeFileWriter {
+    writer: FileWriter<Change>,
     state_serializer: FileWriterBucketStateSerializer,
     committable_serializer: FileSinkCommittableSerializer,
 }
 
-impl SinkWriter for ChangeBatchFileWriter {
-    fn write(
-        &mut self,
-        batch: &ChangeBatch,
-        context: &dyn SinkWriterContext,
-    ) -> Result<(), SinkError> {
-        Ok(self.writer.write(batch, context)?)
+impl SinkWriter for ChangeFileWriter {
+    fn write(&mut self, change: &Change, context: &dyn SinkWriterContext) -> Result<(), SinkError> {
+        Ok(self.writer.write(change, context)?)
     }
 
     fn flush(&mut self, end_of_input: bool) -> Result<(), SinkError> {

@@ -67,7 +67,7 @@ obligations; this document does not prescribe an unimplemented ABI.
 
 ## 3. Shared values and execution control
 
-The data boundary carries typed schemas/batches and declared change semantics,
+The data boundary carries typed schemas and changes, one change per stream element, and declared change semantics,
 not transport bytes with application-defined interpretation. Preserve SQL NULL,
 exact numeric representation, array/record structure and field identity. Key and
 state codecs must be typed, unambiguous and versioned, never display strings.
@@ -105,7 +105,7 @@ a table then resolves once to a source or sink node carrying its binding identit
 A missing, ambiguous or duplicate declaration fails when the registry is frozen. A
 connector whose created source or sink disagrees with its declaration, or whose recorded
 identity is stale, fails when the table is resolved, before any job runs.
-A sink accepts typed `ChangeBatch`es and the planned change mode is checked against the
+A sink accepts typed `Change`s and the planned change mode is checked against the
 source's before any job runs.
 
 There is no universal `exactly_once` flag. Source replay, consistent operator state
@@ -140,7 +140,7 @@ multiple external partitions without changing engine contracts.
 
 The sink is the Flink sink2 shape (`koral-connector-api`: `Sink`, `SinkWriter`,
 `Committer`, `CommitRequest`). Calls are synchronous on the sink's task. The writer
-receives borrowed, typed change batches and owns external encoding, bounded writes,
+receives one borrowed, typed change per call and owns external encoding, bounded writes,
 writer state and delivery mechanics. The planned change mode is validated before
 the writer runs, so unsupported retractions or updates cannot become extra appends.
 
@@ -187,7 +187,7 @@ the way a runtime that must drive a source recovers the concrete source behind `
 `SinkV2Provider` needs none, because `Sink` is not generic. Both additions are additive and leave existing
 registrations unchanged.
 
-**ChangeBatch record bridge.** A connector that maps external records to typed changes owns the
+**Change record bridge.** A connector that maps external records to typed changes owns the
 mapping from the external position to the change's identity: a `LogicalRowId`, `LogicalChangeId` and
 `LogicalOrder` that are pure functions of the record's position (so a replay after recovery gives a record the
 identity it had), different for different records, without an invented event clock. The Kafka
@@ -338,7 +338,7 @@ The Rust reference is the public code and Rustdoc in:
   order vocabulary, and owned row leases.
 - `crates/connector-api/src/sink.rs`: the sink port in Flink sink2 shape (`Sink`,
   `SinkWriter`, `Committer`, `CommitRequest`). It is synchronous, takes borrowed
-  `ChangeBatch`es, and uses connector-owned bytes for committables and writer states.
+  `Change`s, and uses connector-owned bytes for committables and writer states.
   Errors are `SinkError` and fail the attempt.
 - `crates/connector-api`: the source contracts in `source.rs`, input status in
   `io.rs`, event-time contracts in `eventtime.rs`, the clock contract in
@@ -351,7 +351,7 @@ The Rust reference is the public code and Rustdoc in:
   README for what is not ported.
 - `crates/table-factory`: the table factory, source/sink declaration and format interfaces, the connector-neutral
   row schemas (`connector/format.rs`) and the typed source accessor (`connector/source.rs`).
-- `crates/connector-kafka` `table`: the Kafka table factory and the ChangeBatch record bridge.
+- `crates/connector-kafka` `table`: the Kafka table factory and the Change record bridge.
 - `crates/connector-conformance`: an in-memory transactional sink exercised through
   the public sink traits. It qualifies the interface, not production delivery.
 

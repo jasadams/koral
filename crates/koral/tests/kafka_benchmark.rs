@@ -126,13 +126,13 @@ fn throughput() {
     }
     println!(
         "throughput: {records} records ({:.1} MB of source payload) in {:.2}s = {:.0} records/s, \
-         {:.1} MB/s; {} checkpoints, {} batches",
+         {:.1} MB/s; {} checkpoints, {} records",
         payload_bytes as f64 / 1e6,
         elapsed.as_secs_f64(),
         records as f64 / elapsed.as_secs_f64(),
         payload_bytes as f64 / 1e6 / elapsed.as_secs_f64(),
         job.checkpoint_count,
-        job.batches,
+        job.records,
     );
 }
 

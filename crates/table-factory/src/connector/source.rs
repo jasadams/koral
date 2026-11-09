@@ -18,7 +18,7 @@
 
 use crate::changelog::ChangelogMode;
 use koral_connector_api::source::{Boundedness, Source};
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::any::Any;
 use std::sync::Arc;
 
@@ -75,7 +75,7 @@ impl<T: ScanRuntimeProvider + ?Sized> ScanRuntimeProvider for Arc<T> {
     }
 }
 
-/// An object-safe view of a [`Source`] of change batches. The split and enumerator
+/// An object-safe view of a [`Source`] of changes. The split and enumerator
 /// checkpoint types are erased, so a consumer cannot drive the source through this
 /// view: it reads the boundedness and recovers the concrete source with
 /// [`ErasedSource::as_any`], which is how the composition root that built the source
@@ -95,7 +95,7 @@ pub trait ErasedSource: Send + Sync {
 
 impl<S> ErasedSource for S
 where
-    S: Source<Record = ChangeBatch> + 'static,
+    S: Source<Record = Change> + 'static,
 {
     fn boundedness(&self) -> Boundedness {
         Source::boundedness(self)
@@ -121,7 +121,7 @@ impl dyn ErasedSource {
 }
 
 /// Flink `SourceProvider`, which wraps `Source<RowData, ?, ?>`. Rows are
-/// [`ChangeBatch`]es here. Create one with `<dyn SourceProvider>::of`.
+/// [`Change`]s here. Create one with `<dyn SourceProvider>::of`.
 pub trait SourceProvider: ScanRuntimeProvider {
     /// Flink `createSource`.
     fn create_source(&self) -> Arc<dyn ErasedSource>;
@@ -160,7 +160,7 @@ impl dyn SourceProvider {
     /// belongs to `ParallelismProvider` and is not ported.
     pub fn of<S>(source: S) -> Arc<dyn SourceProvider>
     where
-        S: Source<Record = ChangeBatch> + 'static,
+        S: Source<Record = Change> + 'static,
     {
         Arc::new(WrappedSourceProvider {
             source: Arc::new(source),

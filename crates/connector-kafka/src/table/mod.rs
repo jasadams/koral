@@ -16,7 +16,7 @@
 // (2960af0eb26dfac3e224f5edf1db6f867888c62f).
 
 //! The table integration of Flink's Kafka connector (`streaming.connectors.kafka.table`): the
-//! `kafka` table factory, the table source and sink, their options, and the ChangeBatch record
+//! `kafka` table factory, the table source and sink, their options, and the Change record
 //! bridge between Kafka records and the engine's typed changes.
 //!
 //! See the crate README for what is ported and what is not.
@@ -31,10 +31,10 @@ pub mod sink;
 pub mod source;
 
 pub use bridge::{
-    BridgeError, OffsetIdentity, RecordIdentity, RecordIdentityMapper, change_batch_of_row,
-    check_topic_hashes, rows_of_change_batch, topic_hash,
+    BridgeError, OffsetIdentity, RecordIdentity, RecordIdentityMapper, change_of_row,
+    check_topic_hashes, rows_of_change, topic_hash,
 };
-pub use deserialization::{ChangeBatchDeserializationSchema, DynamicKafkaDeserializationSchema};
+pub use deserialization::{ChangeDeserializationSchema, DynamicKafkaDeserializationSchema};
 pub use factory::KafkaDynamicTableFactory;
 pub use row_arrow::{RowCodec, RowCodecError};
 pub use serialization::{DynamicKafkaRecordSerializationSchema, FlinkFixedPartitioner};

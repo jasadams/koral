@@ -11,7 +11,7 @@ use koral_runtime::sink_writer::SinkWriterOperator;
 use koral_runtime::state::{
     CheckpointStreamFactory, DefaultOperatorStateBackend, StateInitializationContext,
 };
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::rc::Rc;
 
 /// How often the committer retries a `retry_later` request.
@@ -99,11 +99,12 @@ impl SinkStage {
         })
     }
 
-    pub fn write(&mut self, batch: &ChangeBatch) -> Result<(), RunError> {
+    /// One element, with the record's own timestamp (Flink `processElement`).
+    pub fn write(&mut self, change: &Change, timestamp: Option<i64>) -> Result<(), RunError> {
         self.writer
             .as_mut()
             .ok_or(RunError::Internal("the sink is closed"))?
-            .process_element(batch, None)
+            .process_element(change, timestamp)
             .map_err(|error| RunError::Sink(error.to_string()))
     }
 

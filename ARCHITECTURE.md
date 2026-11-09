@@ -117,7 +117,7 @@ deferred; the reasons are in [Runtime decisions](#runtime-decisions).
 | Code generation | `CodeGenOperatorFactory` (`flink-table-runtime`), `ProcessOperator` (`flink-runtime`) | Native operators (planned operator families) | Planner specialisation: generated Java is replaced by native operators |
 | Changelog-mode inference | `FlinkChangelogModeInferenceProgram` (`flink-table-planner`), `ScanTableSource.getChangelogMode()`, `DynamicTableSink.getChangelogMode(requestedMode)` (`flink-table-common`) | `koral-sql` (planned); `koral-table-factory` carries the declarations | None. See [changelog-mode inference](#runtime-decisions) |
 | Table factories, options, connector declarations | `FactoryUtil`, `DynamicTableSourceFactory`, `DynamicTableSinkFactory` (`flink-table-common`), `ConfigOption` (`flink-core`) | `koral-table-factory`, `koral-connector-api` (configuration) | Java-only: an explicit `FactoryRegistry` replaces `ServiceLoader` and the class loader |
-| Table rows and logical types | `RowData`, `GenericRowData`, `DecimalData`, `LogicalType` (`flink-table-common`), `RowKind` (`flink-core`) | `koral-types` (`ChangeBatch`), `koral-table-factory` (row data, logical types) | Type specialisation: SQL-typed rows with before/after images and accepted clocks replace `RowData` with `RowKind` |
+| Table rows and logical types | `RowData`, `GenericRowData`, `DecimalData`, `LogicalType` (`flink-table-common`), `RowKind` (`flink-core`) | `koral-types` (`Change`), `koral-table-factory` (row data, logical types) | Type specialisation: SQL-typed rows with before/after images and accepted clocks replace `RowData` with `RowKind` |
 | Row codecs | `DecodingFormat`, `EncodingFormat` (`flink-table-common`), `DeserializationSchema`, `SerializationSchema` (`flink-core`) | `koral-table-factory` (row codec interfaces) | Byte-level, one row per message; `TypeInformation` and `Row` are Java-only and not ported |
 | Stream formats and bulk writers | `CsvReaderFormat`, `CsvBulkWriter` (`flink-formats/flink-csv`), `StreamFormat` (`flink-connector-files`), `BulkWriter` (`flink-core`) | `koral-format-csv` (role `format`), `koral-connector-files` | None: the format uses the file connector's interfaces, as `flink-csv` does |
 | Source API and event time | `Source`, `SplitEnumerator`, `SourceReader`, `WatermarkStrategy`, `WatermarkOutput`, `TimestampAssigner` (`flink-core`) | `koral-connector-api` (source, eventtime, clock); `koral-connector-base` (reader machinery) | Rust ownership: shared `Arc` values and injected executors (`docs/flink-port.md`) |
@@ -184,9 +184,7 @@ reason is stated. Deviations are limited to the typed value, the SQL state requi
   images, accepted clock, logical order, exact decimals) replaces `RowData` with `RowKind`; that
   specialisation is justified for the type only: `RowKind` tags one image, so a before and after pair
   cannot be one `RowData` value, and decimal and nullability checks must be SQL-exact
-  (`docs/flink-port.md`). The batch is not a stream element. Today the connectors and runtime still
-  exchange `ChangeBatch`; moving them is planned work (see the port guide, "Planned: one change per
-  element").
+  (`docs/flink-port.md`). A batch is not a stream element.
 - **Changelog-mode inference (target).** Flink: `ScanTableSource.getChangelogMode()` comes from
   the format; `FlinkChangelogModeInferenceProgram` propagates modes through the plan; the sink is
   asked `getChangelogMode(requestedMode)`. Koral: the same, in `koral-sql`. The composition root
@@ -293,7 +291,7 @@ check needs its own justification.
 Initial concrete implementation crates are `koral-connector-files` and
 `koral-connector-kafka`. Each implements Flink's source and sink interfaces.
 
-Sources own bounded acquisition, replay position, batch/time metadata, consistent
+Sources own bounded acquisition, replay position, record/time metadata, consistent
 offset/barrier ordering, pause/stop responsiveness and restore. Sinks own bounded
 external writes, the change kinds they accept, writer state, prepared committables
 at each checkpoint, and the committer's commit of those committables. A restored
@@ -384,7 +382,7 @@ may take it as a dev-dependency only, with the same three names; the composition
 links it as an ordinary dependency and carries the same three names, because it selects the
 implementation; no other package may, and the connector may not import the runtime. The connector takes `koral-table-factory`
 (its table factory and the connector-neutral row schemas) and `arrow-array`/`arrow-schema`
-(the ChangeBatch bridge) as ordinary dependencies, and a record format (`koral-format-csv`) only as a
+(the Change bridge) as ordinary dependencies, and a record format (`koral-format-csv`) only as a
 dev-dependency, through the policy's `dev_allows` key; production code finds formats through the
 factory registry. Native and actual
 broker/resource/recovery checks remain separate required gates where applicable.

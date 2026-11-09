@@ -21,14 +21,14 @@
 //! source, and the `Collector` overloads: a message is one row (see
 //! [`RowDataDeserializationSchema`]), so a record yields at most one row.
 
-use super::bridge::{RecordIdentityMapper, change_batch_of_row};
+use super::bridge::{RecordIdentityMapper, change_of_row};
 use super::row_arrow::RowCodec;
 use crate::reader::{Collector, KafkaRecordDeserializationSchema};
 use crate::types::ConsumerRecord;
 use koral_connector_api::RowKind;
 use koral_table_factory::connector::format::RowDeserializer;
 use koral_table_factory::data::GenericRowData;
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::io;
 use std::sync::Arc;
 
@@ -139,15 +139,15 @@ impl DynamicKafkaDeserializationSchema {
     }
 }
 
-/// The record deserializer of the table source: a record becomes a [`ChangeBatch`] whose
+/// The record deserializer of the table source: a record becomes a [`Change`] whose
 /// identity comes from the position of the record.
-pub struct ChangeBatchDeserializationSchema {
+pub struct ChangeDeserializationSchema {
     rows: DynamicKafkaDeserializationSchema,
     codec: RowCodec,
     identity: Arc<dyn RecordIdentityMapper>,
 }
 
-impl ChangeBatchDeserializationSchema {
+impl ChangeDeserializationSchema {
     pub fn new(
         rows: DynamicKafkaDeserializationSchema,
         codec: RowCodec,
@@ -161,11 +161,11 @@ impl ChangeBatchDeserializationSchema {
     }
 }
 
-impl KafkaRecordDeserializationSchema<ChangeBatch> for ChangeBatchDeserializationSchema {
+impl KafkaRecordDeserializationSchema<Change> for ChangeDeserializationSchema {
     fn deserialize(
         &self,
         record: &ConsumerRecord,
-        out: &mut dyn Collector<ChangeBatch>,
+        out: &mut dyn Collector<Change>,
     ) -> io::Result<()> {
         let mut rows = self.rows.deserialize_rows(record)?;
         if rows.len() > 1 {
@@ -181,7 +181,7 @@ impl KafkaRecordDeserializationSchema<ChangeBatch> for ChangeBatchDeserializatio
             .identity
             .identify(&record.topic, record.partition, record.offset)
             .map_err(io::Error::other)?;
-        out.collect(change_batch_of_row(&self.codec, &row, identity).map_err(io::Error::other)?)
+        out.collect(change_of_row(&self.codec, &row, identity).map_err(io::Error::other)?)
     }
 }
 

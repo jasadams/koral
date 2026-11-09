@@ -19,7 +19,7 @@
 
 use crate::eventtime::Watermark;
 use crate::processing_time::ProcessingTimeService;
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::rc::Rc;
 
 /// Any sink failure fails the attempt that called the sink (Flink throws).
@@ -74,13 +74,10 @@ pub trait SinkWriterContext {
 /// A writer is not `Send`: it lives on its task's mailbox with the single-threaded
 /// [`ProcessingTimeService`] it registers timers with.
 pub trait SinkWriter {
-    /// The batch is borrowed; the runtime releases its row lease after this returns.
+    /// Flink `write`: one element, one change. The change is borrowed; the runtime releases its row
+    /// lease after this returns.
     /// `context` is Flink's `SinkWriter.Context`, valid for this call only.
-    fn write(
-        &mut self,
-        batch: &ChangeBatch,
-        context: &dyn SinkWriterContext,
-    ) -> Result<(), SinkError>;
+    fn write(&mut self, change: &Change, context: &dyn SinkWriterContext) -> Result<(), SinkError>;
     fn flush(&mut self, end_of_input: bool) -> Result<(), SinkError>;
     fn write_watermark(&mut self, _watermark: Watermark) -> Result<(), SinkError> {
         Ok(())

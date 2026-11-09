@@ -1,16 +1,16 @@
-//! The plan's projection edge: select the projected columns of each batch and present them
+//! The plan's projection edge: select the projected columns of each change and present them
 //! under the sink's schema.
 //!
 //! The plan has already checked that the projected columns match the sink's by position, type
 //! and nullability, so this only moves arrays. Row identities, change order, clocks and
-//! before/after references are those of the source batch.
+//! before/after references are those of the source change.
 
 use arrow_array::RecordBatch;
 use koral_plan::LinearPlan;
-use koral_types::{BoundSchema, ChangeBatch};
+use koral_types::{BoundSchema, Change};
 use std::sync::Arc;
 
-/// Projects batches of the source schema onto the sink schema.
+/// Projects changes of the source schema onto the sink schema.
 pub struct EdgeAdapter {
     indices: Vec<usize>,
     sink: Arc<BoundSchema>,
@@ -24,26 +24,23 @@ impl EdgeAdapter {
         }
     }
 
-    /// Re-expresses `batch` in the sink's columns.
-    pub fn adapt(&self, batch: &ChangeBatch) -> Result<ChangeBatch, String> {
-        let values = batch
-            .values()
+    /// Re-expresses `change` in the sink's columns.
+    pub fn adapt(&self, change: &Change) -> Result<Change, String> {
+        let columns = self
+            .indices
             .iter()
-            .map(|values| {
-                let columns = self
-                    .indices
-                    .iter()
-                    .map(|&index| {
-                        values.columns().get(index).cloned().ok_or_else(|| {
-                            "a projected column is missing from the batch".to_owned()
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                RecordBatch::try_new(Arc::clone(self.sink.arrow()), columns)
-                    .map_err(|_| "the projected columns do not fit the sink schema".to_owned())
+            .map(|&index| {
+                change
+                    .values()
+                    .columns()
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| "a projected column is missing from the change".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        ChangeBatch::new(Arc::clone(&self.sink), values, batch.changes().to_vec())
-            .map_err(|error| format!("the projected batch is invalid: {error}"))
+        let values = RecordBatch::try_new(Arc::clone(self.sink.arrow()), columns)
+            .map_err(|_| "the projected columns do not fit the sink schema".to_owned())?;
+        Change::new(Arc::clone(&self.sink), values, change.change().clone())
+            .map_err(|error| format!("the projected change is invalid: {error}"))
     }
 }

@@ -32,7 +32,7 @@ use koral_runtime::source::tracker::SplitAssignmentTracker;
 use koral_runtime::state::{CheckpointStreamFactory, StateInitializationContext};
 use koral_runtime::streamrecord::StreamRecord;
 use koral_runtime::watermarkstatus::WatermarkStatus;
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
@@ -43,10 +43,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// What one step of the source did.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SourceStep {
-    /// The given number of batches were appended to the output buffer.
-    Emitted(usize),
+    /// The operator emitted one record (Flink's `emitNext` emits at most one per call), with
+    /// the record's own timestamp if it has one.
+    Record(Change, Option<i64>),
+    /// The operator emitted nothing but more input is available: step again.
+    More,
     /// Nothing is available now; wait with [`SourceStage::wait_for_data`].
     Idle,
     /// The bounded input ended.
@@ -69,7 +72,7 @@ pub trait SourceStage {
     fn drain_events(&mut self) -> Result<(), RunError>;
 
     /// Moves events between the reader and its coordinator, then pulls once.
-    fn step(&mut self, output: &mut Vec<ChangeBatch>) -> Result<SourceStep, RunError>;
+    fn step(&mut self) -> Result<SourceStep, RunError>;
 
     /// Waits up to `timeout` for the reader to have data. Returns whether it has.
     fn wait_for_data(&mut self, timeout: Duration) -> bool;
@@ -233,19 +236,30 @@ impl<S> SimpleVersionedSerializer<S> for SerializerAdapter<S> {
 /// Event time is the record's own; the engine adds none.
 struct RecordTimestamps;
 
-impl TimestampAssigner<ChangeBatch> for RecordTimestamps {
-    fn extract_timestamp(&mut self, _element: &ChangeBatch, record_timestamp: i64) -> i64 {
+impl TimestampAssigner<Change> for RecordTimestamps {
+    fn extract_timestamp(&mut self, _element: &Change, record_timestamp: i64) -> i64 {
         record_timestamp
     }
 }
 
+/// The one record of the current `emitNext` call, with its timestamp.
+type EmittedSlot = Rc<RefCell<Option<(Change, Option<i64>)>>>;
+
+/// The operator's output: the one record of the current `emitNext` call.
 struct Collector {
-    batches: Rc<RefCell<Vec<ChangeBatch>>>,
+    slot: EmittedSlot,
 }
 
-impl DataOutput<ChangeBatch> for Collector {
-    fn emit_record(&mut self, record: &StreamRecord<ChangeBatch>) -> io::Result<()> {
-        self.batches.borrow_mut().push(record.value().clone());
+impl DataOutput<Change> for Collector {
+    fn emit_record(&mut self, record: &StreamRecord<Change>) -> io::Result<()> {
+        let mut slot = self.slot.borrow_mut();
+        if slot.is_some() {
+            return Err(io::Error::other(
+                "the source emitted two records in one step",
+            ));
+        }
+        let timestamp = record.has_timestamp().then(|| record.timestamp());
+        *slot = Some((record.value().clone(), timestamp));
         Ok(())
     }
 
@@ -258,8 +272,8 @@ impl DataOutput<ChangeBatch> for Collector {
     }
 }
 
-/// A source stage over a typed source of change batches.
-pub struct TypedSourceStage<S: Source<Record = ChangeBatch> + 'static>
+/// A source stage over a typed source of changes.
+pub struct TypedSourceStage<S: Source<Record = Change> + 'static>
 where
     S::Split: SourceSplit + Clone + PartialEq,
 {
@@ -267,9 +281,9 @@ where
     worker_executor: Arc<LoopExecutor>,
     subtask_ready: Arc<AtomicBool>,
     holder: Arc<OperatorCoordinatorHolder>,
-    operator: SourceOperator<ChangeBatch, S::Split>,
-    output: SharedDataOutput<ChangeBatch>,
-    emitted: Rc<RefCell<Vec<ChangeBatch>>>,
+    operator: SourceOperator<Change, S::Split>,
+    output: SharedDataOutput<Change>,
+    emitted: EmittedSlot,
     outbox: EventQueue,
     inbox: EventQueue,
     failures: Arc<Mutex<Vec<String>>>,
@@ -279,7 +293,7 @@ where
 
 impl<S> TypedSourceStage<S>
 where
-    S: Source<Record = ChangeBatch> + 'static,
+    S: Source<Record = Change> + 'static,
     S::Split: SourceSplit + Clone + PartialEq,
 {
     /// Builds the coordinator and the reader of `source`. A reader that needs an async
@@ -287,7 +301,7 @@ where
     pub fn new(source: Arc<S>, context: &StageContext) -> Result<Self, RunError> {
         let failures = Arc::new(Mutex::new(Vec::new()));
         let typed: Arc<
-            dyn Source<Record = ChangeBatch, Split = S::Split, EnumCheckpoint = S::EnumCheckpoint>,
+            dyn Source<Record = Change, Split = S::Split, EnumCheckpoint = S::EnumCheckpoint>,
         > = source;
         let coordinator_context = Arc::new(SourceCoordinatorContext::new(
             Arc::clone(&context.coordinator_executor) as Arc<dyn CoordinatorExecutor>,
@@ -337,9 +351,9 @@ where
             "localhost".to_owned(),
             false,
         );
-        let emitted = Rc::new(RefCell::new(Vec::new()));
-        let output: SharedDataOutput<ChangeBatch> = Rc::new(RefCell::new(Collector {
-            batches: Rc::clone(&emitted),
+        let emitted = Rc::new(RefCell::new(None));
+        let output: SharedDataOutput<Change> = Rc::new(RefCell::new(Collector {
+            slot: Rc::clone(&emitted),
         }));
         Ok(Self {
             coordinator_executor: Arc::clone(&context.coordinator_executor),
@@ -400,7 +414,7 @@ where
 
 impl<S> SourceStage for TypedSourceStage<S>
 where
-    S: Source<Record = ChangeBatch> + 'static,
+    S: Source<Record = Change> + 'static,
     S::Split: SourceSplit + Clone + PartialEq,
 {
     fn coordinator_context(&self) -> Arc<dyn OperatorCoordinatorCheckpointContext> {
@@ -435,19 +449,17 @@ where
         self.pump()
     }
 
-    fn step(&mut self, output: &mut Vec<ChangeBatch>) -> Result<SourceStep, RunError> {
+    fn step(&mut self) -> Result<SourceStep, RunError> {
         self.pump()?;
         let status = self
             .operator
             .emit_next(Rc::clone(&self.output))
             .map_err(|error| RunError::Source(error.to_string()))?;
-        let mut emitted = self.emitted.borrow_mut();
-        let count = emitted.len();
-        output.append(&mut emitted);
-        drop(emitted);
+        if let Some((change, timestamp)) = self.emitted.borrow_mut().take() {
+            return Ok(SourceStep::Record(change, timestamp));
+        }
         Ok(match status {
-            DataInputStatus::MoreAvailable => SourceStep::Emitted(count),
-            DataInputStatus::NothingAvailable if count > 0 => SourceStep::Emitted(count),
+            DataInputStatus::MoreAvailable => SourceStep::More,
             DataInputStatus::NothingAvailable => SourceStep::Idle,
             DataInputStatus::EndOfData | DataInputStatus::EndOfInput => SourceStep::End,
             DataInputStatus::Stopped => {
@@ -534,7 +546,7 @@ where
 
 impl<S> Drop for TypedSourceStage<S>
 where
-    S: Source<Record = ChangeBatch> + 'static,
+    S: Source<Record = Change> + 'static,
     S::Split: SourceSplit + Clone + PartialEq,
 {
     /// A stage abandoned by an early failure still closes its reader and coordinator.
