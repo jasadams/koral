@@ -468,7 +468,10 @@ fn a_checkpoint_write_that_fails_mid_run_fails_the_job_and_commits_nothing_of_it
                     .flatten()
                     .map(|entry| entry.path())
                     .find(|path| path.is_dir());
-                if let Some(found) = found {
+                // The base locations exist once the job is ready to take checkpoints.
+                if let Some(found) = found
+                    .filter(|path| path.join("shared").is_dir() && path.join("taskowned").is_dir())
+                {
                     break found;
                 }
                 std::thread::sleep(Duration::from_millis(1));
