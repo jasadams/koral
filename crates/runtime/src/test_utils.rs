@@ -994,3 +994,87 @@ impl crate::tasks::ScheduledExecutorService for ManualScheduledExecutor {
         self.state.lock().expect("executor state").queue.len()
     }
 }
+
+/// A stand-in for the task that a chain's tests need: its mailbox, the task's registry of timer
+/// callbacks, and the context that runs the mails.
+pub struct TestTask {
+    mailbox: Arc<crate::tasks::mailbox::TaskMailbox<dyn crate::tasks::TaskContext>>,
+    callbacks: Rc<crate::tasks::TimerCallbacks>,
+    context: TestTaskContext,
+}
+
+struct TestTaskContext {
+    callbacks: Rc<crate::tasks::TimerCallbacks>,
+}
+
+impl crate::tasks::TaskContext for TestTaskContext {
+    fn invoke_processing_time_callback(&mut self, timer_id: u64, timestamp: i64) {
+        self.callbacks.fire(timer_id, timestamp);
+    }
+}
+
+impl Default for TestTask {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestTask {
+    /// A task whose mailbox thread is the calling thread.
+    pub fn new() -> Self {
+        let callbacks = crate::tasks::TimerCallbacks::new();
+        Self {
+            mailbox: Arc::new(crate::tasks::mailbox::TaskMailbox::for_current_thread()),
+            context: TestTaskContext {
+                callbacks: Rc::clone(&callbacks),
+            },
+            callbacks,
+        }
+    }
+
+    /// Flink `getMailboxExecutorFactory().createExecutor(priority)`.
+    pub fn executor(&self, priority: i32) -> crate::tasks::TaskMailboxExecutor {
+        crate::tasks::mailbox::MailboxExecutor::new(Arc::clone(&self.mailbox), priority)
+    }
+
+    /// The services of an operator at chain index `priority` that has no processing time
+    /// service.
+    pub fn services(&self, priority: i32) -> crate::chain::OperatorServices {
+        crate::chain::OperatorServices {
+            processing_time_service: None,
+            mailbox_executor: self.executor(priority),
+        }
+    }
+
+    /// The services of an operator at chain index `priority` with `service` as its processing
+    /// time service.
+    pub fn services_with(
+        &self,
+        priority: i32,
+        service: Rc<dyn ProcessingTimeService>,
+    ) -> crate::chain::OperatorServices {
+        crate::chain::OperatorServices {
+            processing_time_service: Some(service),
+            mailbox_executor: self.executor(priority),
+        }
+    }
+
+    /// The registry of the timer callbacks of the task.
+    pub fn callbacks(&self) -> &Rc<crate::tasks::TimerCallbacks> {
+        &self.callbacks
+    }
+
+    pub fn mailbox(
+        &self,
+    ) -> &Arc<crate::tasks::mailbox::TaskMailbox<dyn crate::tasks::TaskContext>> {
+        &self.mailbox
+    }
+
+    /// The yielder a task gives a finishing chain: runs the mail at the head of the executor's
+    /// mailbox with this task's context.
+    pub fn yielder(
+        &mut self,
+    ) -> impl FnMut(&crate::tasks::TaskMailboxExecutor) -> Result<bool, OperatorError> + '_ {
+        move |executor| executor.try_yield_ignoring_deferrable(&mut self.context)
+    }
+}

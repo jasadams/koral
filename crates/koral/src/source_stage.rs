@@ -21,7 +21,7 @@ use koral_connector_api::eventtime::TimestampAssigner;
 use koral_connector_api::source::{Source, SourceReader, SourceReaderContext, SourceSplit};
 use koral_connector_api::{SimpleVersionedSerializer, SourceEvent};
 use koral_runtime::chain::{
-    OperatorEventDispatcher, RegularOperatorChain, TaskOperatorEventGateway,
+    OperatorEventDispatcher, OperatorServices, RegularOperatorChain, TaskOperatorEventGateway,
 };
 use koral_runtime::checkpointing::OperatorSnapshotFutures;
 use koral_runtime::concurrent::CompletableFuture;
@@ -43,6 +43,8 @@ use koral_runtime::source::timestamps::NoOpTimestampsAndWatermarks;
 use koral_runtime::source::tracker::SplitAssignmentTracker;
 use koral_runtime::state::CheckpointStreamFactory;
 use koral_runtime::stream_task::{CheckpointBarrier, InputEvent};
+use koral_runtime::tasks::TaskContext;
+use koral_runtime::tasks::mailbox::{MailboxExecutor, TaskMailbox};
 use koral_types::Change;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -266,6 +268,13 @@ impl TimestampAssigner<Change> for RecordTimestamps {
     }
 }
 
+/// The mails of a job that has no task yet: none carries anything for this context.
+struct NoTaskContext;
+
+impl TaskContext for NoTaskContext {
+    fn invoke_processing_time_callback(&mut self, _timer_id: u64, _timestamp: i64) {}
+}
+
 /// Drives the reader's asynchronous close to completion on the job thread. The reader's close
 /// completes without further input.
 fn reader_closer() -> ReaderCloser {
@@ -295,6 +304,7 @@ where
     outbox: EventQueue,
     inbox: EventQueue,
     failures: Arc<Mutex<Vec<String>>>,
+    mailbox: Arc<TaskMailbox<dyn TaskContext>>,
     closed: bool,
 }
 
@@ -359,6 +369,7 @@ where
             outbox,
             inbox,
             failures,
+            mailbox: Arc::new(TaskMailbox::for_current_thread()),
             closed: false,
         })
     }
@@ -400,9 +411,29 @@ where
             self.operator_id,
             Rc::clone(&operator) as Rc<RefCell<dyn OperatorEventHandler>>,
         );
+        let mailbox = Arc::clone(&self.mailbox);
+        // Temporary: this stage is replaced by the stream task. Every operator shares the job's
+        // one processing time service here, so the head's finish quiesces the others' timers;
+        // the task gives each operator its own, as Flink does.
+        let services = |index: usize| OperatorServices {
+            processing_time_service: Some(Rc::new(self.processing_time.clone())),
+            mailbox_executor: MailboxExecutor::new(
+                Arc::clone(&mailbox),
+                i32::try_from(index).unwrap_or(i32::MAX),
+            ),
+        };
+        // The operators are listed from the last; the head is index 0.
+        let count = downstream.operators.len();
+        let chained = downstream
+            .operators
+            .into_iter()
+            .enumerate()
+            .map(|(position, operator)| (operator, services(count - position)))
+            .collect();
         let chain = RegularOperatorChain::new(
-            downstream.operators,
+            chained,
             operator,
+            services(0),
             downstream.output,
             Vec::new(),
             dispatcher,
@@ -557,7 +588,11 @@ where
         let chain = self.chain()?;
         chain
             .end_input(1)
-            .and_then(|()| chain.finish_operators(StopMode::Drain))
+            .and_then(|()| {
+                chain.finish_operators(StopMode::Drain, &mut |executor| {
+                    executor.try_yield_ignoring_deferrable(&mut NoTaskContext)
+                })
+            })
             .map_err(operator_failed("finish"))
     }
 

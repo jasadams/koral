@@ -29,8 +29,9 @@
 //!   deduplication half is `chaining_output_forwards_only_status_changes` and its
 //!   `ExceptionInChainedOperatorException` half is `a_failing_input_surfaces_as_a_chained_operator_exception`.
 //! - `StreamOperatorWrapperTest.testFinish` -> `finish_ends_input_of_non_head_operators_then_finishes`
-//!   (timers and mailbox mails are deferred with the stream task), `.testFinishingOperatorWithException`
-//!   -> `finishing_an_operator_with_an_exception_fails_the_chain`, `.testReadIterator` ->
+//!   (the operators here have no timer; the timers and the mails of the same test are in
+//!   `tests/stream_operator_wrapper.rs`), `.testFinishingOperatorWithException` ->
+//!   `finishing_an_operator_with_an_exception_fails_the_chain`, `.testReadIterator` ->
 //!   `the_chain_reads_operators_in_both_directions`.
 //! - Koral cases for the lifecycle orders that `RegularOperatorChain` fixes: initialization and
 //!   opening, snapshotting, completion and closing go tail to head; the pre-barrier hook and
@@ -40,8 +41,8 @@ use koral_connector_api::eventtime::Watermark;
 use koral_connector_api::io::SimpleVersionedSerializer;
 use koral_runtime::chain::{
     BroadcastingOutputCollector, ChainingOutput, CountingOutput,
-    ExceptionInChainedOperatorException, OperatorEventDispatcher, RecordWriterOutput,
-    RegularOperatorChain, TaskOperatorEventGateway,
+    ExceptionInChainedOperatorException, OperatorEventDispatcher, OperatorServices,
+    RecordWriterOutput, RegularOperatorChain, TaskOperatorEventGateway,
 };
 use koral_runtime::checkpoint::OperatorSubtaskState;
 use koral_runtime::checkpointing::OperatorSnapshotFutures;
@@ -59,7 +60,7 @@ use koral_runtime::state::{
 };
 use koral_runtime::stream_task::{CancelCheckpointMarker, CheckpointBarrier, InputEvent};
 use koral_runtime::streamrecord::{StreamElement, StreamRecord};
-use koral_runtime::test_utils::CollectingOutput;
+use koral_runtime::test_utils::{CollectingOutput, TestTask};
 use koral_runtime::watermarkstatus::WatermarkStatus;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -221,6 +222,7 @@ impl Input<String> for Recording {
 /// `names` are tail-last: the first name is the head, as in a job's data flow. Returns the chain,
 /// the operators in the same order and the output of the last operator.
 struct Built {
+    task: TestTask,
     chain: RegularOperatorChain<String, Recording>,
     operators: Vec<Rc<RefCell<Recording>>>,
     tail: Rc<RefCell<CollectingOutput<String>>>,
@@ -261,8 +263,9 @@ fn build_with(names: &[&str], configure: impl Fn(&mut Recording)) -> Built {
         Rc::new(RefCell::new(BroadcastingOutputCollector::new(vec![
             Rc::clone(&tail) as Rc<RefCell<dyn Output<String>>>,
         ])));
+    let task = TestTask::new();
     let mut operators = Vec::new();
-    let mut non_head: Vec<Rc<RefCell<dyn StreamOperator>>> = Vec::new();
+    let mut non_head: Vec<(Rc<RefCell<dyn StreamOperator>>, OperatorServices)> = Vec::new();
     let mut main = None;
     for (position, name) in names.iter().enumerate().rev() {
         let operator = Recording::new(name, position as u128 + 1, Rc::clone(&output), &log);
@@ -273,17 +276,19 @@ fn build_with(names: &[&str], configure: impl Fn(&mut Recording)) -> Built {
         } else {
             let input: Rc<RefCell<dyn Input<String>>> = operator.clone();
             output = Rc::new(RefCell::new(ChainingOutput::new(input)));
-            non_head.push(operator);
+            non_head.push((operator, task.services(position as i32)));
         }
     }
     let chain = RegularOperatorChain::new(
         non_head,
         main.expect("a head"),
+        task.services(0),
         output,
         Vec::new(),
         Rc::clone(&dispatcher),
     );
     Built {
+        task,
         chain,
         operators,
         tail,
@@ -330,7 +335,7 @@ fn initializer() -> StreamTaskStateInitializerImpl {
 // OperatorChainTest.testPrepareCheckpointPreBarrier
 #[test]
 fn prepare_snapshot_pre_barrier_runs_head_to_tail() {
-    let mut built = build(&["one", "two", "three"]);
+    let built = build(&["one", "two", "three"]);
     built.chain.prepare_snapshot_pre_barrier(5_765_167).unwrap();
     assert_eq!(
         entries(&built.log),
@@ -344,7 +349,7 @@ fn prepare_snapshot_pre_barrier_runs_head_to_tail() {
 
 #[test]
 fn initialization_and_opening_run_tail_to_head_per_operator() {
-    let mut built = build(&["head", "middle", "tail"]);
+    let built = build(&["head", "middle", "tail"]);
     built
         .chain
         .initialize_state_and_open_operators(&initializer())
@@ -409,7 +414,7 @@ fn watermarks_and_statuses_flow_through_every_operator() {
 
 #[test]
 fn snapshots_run_tail_to_head_then_acknowledge_every_registered_operator() {
-    let mut built = build(&["head", "middle", "tail"]);
+    let built = build(&["head", "middle", "tail"]);
     built
         .chain
         .initialize_state_and_open_operators(&initializer())
@@ -443,7 +448,7 @@ fn snapshots_run_tail_to_head_then_acknowledge_every_registered_operator() {
 
 #[test]
 fn completion_runs_tail_to_head_and_rethrows_the_first_failure_after_all() {
-    let mut built = build_with(&["head", "middle", "tail"], |operator| {
+    let built = build_with(&["head", "middle", "tail"], |operator| {
         if operator.name == "middle" || operator.name == "head" {
             operator.fail_complete = true;
         }
@@ -463,7 +468,7 @@ fn completion_runs_tail_to_head_and_rethrows_the_first_failure_after_all() {
 
 #[test]
 fn aborts_notify_tail_to_head() {
-    let mut built = build(&["head", "tail"]);
+    let built = build(&["head", "tail"]);
     built.chain.notify_checkpoint_aborted(4).unwrap();
     assert_eq!(
         entries(&built.log),
@@ -475,7 +480,10 @@ fn aborts_notify_tail_to_head() {
 #[test]
 fn finish_ends_input_of_non_head_operators_then_finishes() {
     let mut built = build(&["Operator0", "Operator1", "Operator2"]);
-    built.chain.finish_operators(StopMode::Drain).unwrap();
+    built
+        .chain
+        .finish_operators(StopMode::Drain, &mut built.task.yielder())
+        .unwrap();
     // The head's end of input is the task's; each later operator ends its input and then finishes
     // before the next one starts.
     assert_eq!(
@@ -493,13 +501,16 @@ fn finish_ends_input_of_non_head_operators_then_finishes() {
 #[test]
 fn finishing_without_draining_calls_neither_end_of_input_nor_finish() {
     let mut built = build(&["head", "tail"]);
-    built.chain.finish_operators(StopMode::NoDrain).unwrap();
+    built
+        .chain
+        .finish_operators(StopMode::NoDrain, &mut built.task.yielder())
+        .unwrap();
     assert!(entries(&built.log).is_empty());
 }
 
 #[test]
 fn the_head_end_of_input_is_the_tasks_to_call() {
-    let mut built = build(&["head", "tail"]);
+    let built = build(&["head", "tail"]);
     built.chain.end_input(1).unwrap();
     assert_eq!(entries(&built.log), ["[head]: end of input"]);
 }
@@ -508,14 +519,20 @@ fn the_head_end_of_input_is_the_tasks_to_call() {
 #[test]
 fn finishing_an_operator_with_an_exception_fails_the_chain() {
     let mut built = build_with(&["head"], |operator| operator.fail_finish = true);
-    let error = built.chain.finish_operators(StopMode::Drain).unwrap_err();
+    let error = built
+        .chain
+        .finish_operators(StopMode::Drain, &mut built.task.yielder())
+        .unwrap_err();
     assert!(error.to_string().contains("test exception at finishing"));
 }
 
 #[test]
 fn an_operator_that_is_not_bounded_has_no_end_of_input() {
     let mut built = build_with(&["head", "tail"], |operator| operator.bounded = false);
-    built.chain.finish_operators(StopMode::Drain).unwrap();
+    built
+        .chain
+        .finish_operators(StopMode::Drain, &mut built.task.yielder())
+        .unwrap();
     assert_eq!(
         entries(&built.log),
         ["[head]: finish", "[tail]: finish"],
@@ -544,7 +561,7 @@ fn the_chain_reads_operators_in_both_directions() {
 
 #[test]
 fn closing_runs_tail_to_head_and_throws_the_first_failure_after_closing_all() {
-    let mut built = build_with(&["head", "middle", "tail"], |operator| {
+    let built = build_with(&["head", "middle", "tail"], |operator| {
         if operator.name != "tail" {
             operator.fail_close = true;
         }
@@ -743,9 +760,11 @@ fn the_chain_broadcasts_barriers_to_its_non_chained_outputs() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let tail = Rc::new(RefCell::new(CollectingOutput::<String>::new()));
     let head = Recording::new("head", 1, tail, &log());
-    let mut chain: RegularOperatorChain<String, Recording> = RegularOperatorChain::new(
+    let task = TestTask::new();
+    let chain: RegularOperatorChain<String, Recording> = RegularOperatorChain::new(
         Vec::new(),
         head,
+        task.services(0),
         Rc::new(RefCell::new(BroadcastingOutputCollector::new(Vec::new()))),
         vec![Box::new(RecordingWriter(Rc::clone(&events)))],
         Rc::new(OperatorEventDispatcher::new(Rc::new(SentEvents(
@@ -766,7 +785,7 @@ fn the_chain_broadcasts_barriers_to_its_non_chained_outputs() {
 
 #[test]
 fn an_operator_that_was_not_initialized_cannot_be_snapshotted() {
-    let mut built = build(&["head"]);
+    let built = build(&["head"]);
     let location = location();
     let factory: &dyn CheckpointStreamFactory = &*location;
     let error = built

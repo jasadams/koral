@@ -11,5 +11,5 @@ pub use chaining_output::{
     ExceptionInChainedOperatorException,
 };
 pub use event_dispatcher::{OperatorEventDispatcher, TaskOperatorEventGateway};
-pub use regular_operator_chain::{RecordWriterOutput, RegularOperatorChain};
-pub use wrapper::StreamOperatorWrapper;
+pub use regular_operator_chain::{OperatorServices, RecordWriterOutput, RegularOperatorChain};
+pub use wrapper::{MailboxYielder, StreamOperatorWrapper};
