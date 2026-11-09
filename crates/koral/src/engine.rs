@@ -18,7 +18,7 @@ use koral_plan::{
 use koral_sql::Session;
 use koral_table_factory::FactoryRegistry;
 use koral_table_factory::connector::source::{DynamicTableSourceContext, ScanContext};
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -80,7 +80,7 @@ impl EngineBuilder {
     /// of another type fails the job's binding.
     pub fn source_runtime<S>(&mut self, identifier: &str) -> &mut Self
     where
-        S: Source<Record = ChangeBatch> + Send + Sync + 'static,
+        S: Source<Record = Change> + Send + Sync + 'static,
         S::Split: SourceSplit + Clone + PartialEq,
     {
         let name = identifier.to_owned();

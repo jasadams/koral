@@ -21,7 +21,7 @@ Only this crate knows which connectors exist; the runner has no connector-specif
 
 `builtin_engine()` registers the Kafka table factory as a source and a sink, the CSV row format as a
 decoder and an encoder of rows (the connector finds it through the registry and names no format),
-the source runtime for `KafkaSource<ChangeBatch>`, and one definition: connector `kafka`, insert-only
+the source runtime for `KafkaSource<Change>`, and one definition: connector `kafka`, insert-only
 on both sides, because the only format linked is CSV, which carries no row kinds (the plan refuses a
 table whose actual change mode differs from the declared one, so a format that carried updates would
 register its own definition). The Kafka readers need a Tokio runtime: the engine builds one
@@ -70,7 +70,7 @@ let engine = builder.freeze()?;
 
 `source_runtime::<S>` is the seam for a real connector. `ErasedSource` hides the source's split
 and enumerator checkpoint types, so the composition root recovers the concrete `S: Source<Record =
-ChangeBatch> + Send + Sync` through the provider's `typed_source` (the shared allocation, so `S`
+Change> + Send + Sync` through the provider's `typed_source` (the shared allocation, so `S`
 need not be `Clone`) and the generic `TypedSourceStage<S>` drives it. A created source that is not an `S`, a connector with
 no registered runtime and a sink without a `SinkV2Provider` each fail the job with
 `RunError::Binding` before it reads or writes anything. Sinks need no registration: the created
@@ -89,7 +89,7 @@ One thread runs everything.
    it). Then, in Flink's order for a chain, **the committer opens first and commits everything up
    to the restored checkpoint**, then the writer, then the reader; only then does the source start
    and input flow.
-5. The loop pulls the source, runs each batch through the projection into the sink writer, and at
+5. The loop pulls the source, runs each record through the projection into the sink writer, and at
    each interval takes a checkpoint.
 
 A checkpoint is the runtime's, not a runner invention. The checkpoint coordinator triggers it; the
@@ -224,13 +224,18 @@ producer, release build, rustc 1.96.0), four runs of the defaults, other work on
 | Latency, read-uncommitted, 500 records/s | p50 80 to 310 ms, p90 1.3 to 2.2 s, p99 1.8 to 2.7 s |
 | Latency, read-committed, checkpoint every 1 s | p50 1.5 to 1.8 s, p90 2.8 to 3.8 s, p99 3.3 to 4.3 s, max 3.4 to 4.4 s |
 
-Reading the numbers: the engine passes one record per batch (a Kafka record is one `ChangeBatch`),
-so throughput is per-record, not per-batch, cost on one thread. The commit-visible latency is the
+Reading the numbers: the engine passes one record per element (a Kafka record is one `Change`, the
+stream element), so throughput is per-record cost on one thread. The commit-visible latency is the
 checkpoint interval plus the time a checkpoint takes with this sink (a new transactional producer
 and `init_transactions` per checkpoint, and a statistics report every 100 ms: the connector README
 lists these costs); a checkpoint round was seen to take about 1.7 s with a 1 s interval, so the
 checkpoint cadence, not the interval setting, bounds the commit latency here. The numbers vary
 between runs; compare changes against several runs, not one.
+
+The element is one `Change` per record and the engine adds no batching: four runs of the defaults
+gave 32 100 to 35 600 records/s (5.6 to 6.2 s), read-uncommitted p50 63 to 329 ms, p90 1.2 to 2.2 s,
+p99 1.7 to 2.7 s, and read-committed p50 1.36 to 1.87 s, p90 2.4 to 3.4 s, p99 3.0 to 4.0 s. Throughput is
+not lower than the baseline above; latency overlaps it.
 
 ## Not covered
 

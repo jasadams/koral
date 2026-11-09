@@ -80,7 +80,9 @@ fn committer_of(sink: &TransactionalSink) -> Box<dyn Committer> {
 
 /// One checkpoint interval: write, flush(false), prepare_commit, as the barrier does.
 fn checkpoint(writer: &mut dyn SinkWriter, rows: &[i64], ordinal: u128) -> Vec<Vec<u8>> {
-    writer.write(&batch(rows, ordinal), &NoContext).unwrap();
+    for change in changes(rows, ordinal) {
+        writer.write(&change, &NoContext).unwrap();
+    }
     writer.flush(false).unwrap();
     writer.prepare_commit().unwrap()
 }
@@ -90,8 +92,12 @@ fn write_prepare_commit_publishes_exactly_the_written_rows() {
     let external = new_external();
     let sink = TransactionalSink::new(external.clone());
     let mut writer = writer_of(&sink, 0, vec![]);
-    writer.write(&batch(&[1, 2], 1), &NoContext).unwrap();
-    writer.write(&batch(&[3], 3), &NoContext).unwrap();
+    for change in changes(&[1, 2], 1) {
+        writer.write(&change, &NoContext).unwrap();
+    }
+    for change in changes(&[3], 3) {
+        writer.write(&change, &NoContext).unwrap();
+    }
     writer.flush(false).unwrap();
     let committables = writer.prepare_commit().unwrap();
     assert_eq!(committables.len(), 1);
@@ -118,7 +124,9 @@ fn restored_writer_state_round_trips_buffered_rows_and_batch_identity() {
     let sink = TransactionalSink::new(external.clone());
     let mut first = writer_of(&sink, 0, vec![]);
     let mut committed = checkpoint(first.as_mut(), &[7], 1);
-    first.write(&batch(&[7], 2), &NoContext).unwrap();
+    for change in changes(&[7], 2) {
+        first.write(&change, &NoContext).unwrap();
+    }
     let states = first.snapshot_state(1).unwrap();
     drop(first);
     let mut second = writer_of(&sink, 0, states);

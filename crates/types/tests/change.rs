@@ -16,7 +16,7 @@ fn insert(row: usize, order: u128) -> AcceptedChange {
             row_id: LogicalRowId(order),
             before: None,
             after: Some(RowImage {
-                value: RowRef { batch: 0, row },
+                value: RowRef { row },
                 original_clock: None,
                 order: LogicalOrder(order),
             }),
@@ -35,35 +35,76 @@ fn ints(values: Vec<Option<i64>>, nullable: bool) -> (Arc<BoundSchema>, RecordBa
 }
 
 #[test]
-fn accepts_complete_changes() {
+fn accepts_one_complete_change() {
+    let (schema, batch) = ints(vec![Some(1)], false);
+    let change = Change::new(schema, batch, insert(0, 1)).unwrap();
+    assert_eq!(change.rows(), 1);
+    assert_eq!(change.change().order, LogicalOrder(1));
+}
+
+#[test]
+fn a_change_carries_its_before_and_after_images_together() {
     let (schema, batch) = ints(vec![Some(1), Some(2)], false);
-    let changes = ChangeBatch::new(schema, vec![batch], vec![insert(0, 1), insert(1, 2)]).unwrap();
-    assert_eq!(changes.rows(), 2);
+    let update = AcceptedChange {
+        id: LogicalChangeId(1),
+        trigger: TriggerContext::None,
+        order: LogicalOrder(1),
+        transitions: vec![RowTransition {
+            row_id: LogicalRowId(1),
+            before: Some(RowImage {
+                value: RowRef { row: 0 },
+                original_clock: None,
+                order: LogicalOrder(1),
+            }),
+            after: Some(RowImage {
+                value: RowRef { row: 1 },
+                original_clock: None,
+                order: LogicalOrder(1),
+            }),
+        }],
+    };
+    assert_eq!(Change::new(schema, batch, update).unwrap().rows(), 2);
 }
 
 #[test]
 fn reference_outside_the_values_is_refused() {
     let (schema, batch) = ints(vec![Some(1)], false);
     assert_eq!(
-        ChangeBatch::new(schema, vec![batch], vec![insert(5, 1)]).unwrap_err(),
+        Change::new(schema, batch, insert(5, 1)).unwrap_err(),
         Invalid::Reference
     );
 }
 
 #[test]
-fn change_order_must_increase_and_ids_must_be_unique() {
-    let (schema, batch) = ints(vec![Some(1), Some(2)], false);
+fn a_change_without_transitions_or_images_is_refused() {
+    let (schema, batch) = ints(vec![Some(1)], false);
+    let mut none = insert(0, 1);
+    none.transitions.clear();
     assert_eq!(
-        ChangeBatch::new(
-            schema.clone(),
-            vec![batch.clone()],
-            vec![insert(0, 2), insert(1, 1)]
-        )
-        .unwrap_err(),
+        Change::new(schema.clone(), batch.clone(), none).unwrap_err(),
         Invalid::Change
     );
+    let mut empty = insert(0, 1);
+    empty.transitions[0].after = None;
     assert_eq!(
-        ChangeBatch::new(schema, vec![batch], vec![]).unwrap_err(),
+        Change::new(schema, batch, empty).unwrap_err(),
+        Invalid::Change
+    );
+}
+
+#[test]
+fn a_change_refuses_duplicate_row_ids() {
+    let (schema, batch) = ints(vec![Some(1), Some(2)], false);
+    let mut change = insert(0, 1);
+    let mut second = change.transitions[0].clone();
+    second.after = Some(RowImage {
+        value: RowRef { row: 1 },
+        original_clock: None,
+        order: LogicalOrder(1),
+    });
+    change.transitions.push(second);
+    assert_eq!(
+        Change::new(schema, batch, change).unwrap_err(),
         Invalid::Change
     );
 }
@@ -74,7 +115,7 @@ fn decimal_value_beyond_its_precision_is_refused() {
     let values = Decimal128Array::from(vec![1000_i128]).with_data_type(DataType::Decimal128(3, 0));
     let batch = RecordBatch::try_new(schema.arrow().clone(), vec![Arc::new(values)]).unwrap();
     assert_eq!(
-        ChangeBatch::new(schema, vec![batch], vec![insert(0, 1)]).unwrap_err(),
+        Change::new(schema, batch, insert(0, 1)).unwrap_err(),
         Invalid::Schema
     );
 }

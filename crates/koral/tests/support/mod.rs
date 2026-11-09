@@ -30,7 +30,7 @@ use koral_table_factory::factories::{
 };
 use koral_table_factory::{ChangelogMode, OptionRef, ValidationException, erase};
 use koral_types::{
-    AcceptedChange, BoundSchema, ChangeBatch, ComponentId, EventClock, FieldId, LogicalChangeId,
+    AcceptedChange, BoundSchema, Change, ComponentId, EventClock, FieldId, LogicalChangeId,
     LogicalOrder, LogicalRowId, RowImage, RowRef, RowTransition, TimelineId, TriggerContext,
 };
 use std::collections::BTreeMap;
@@ -101,7 +101,7 @@ struct WorldState {
     fail_snapshot: bool,
     enum_snapshots: Vec<u32>,
     enum_restored: Vec<u32>,
-    /// (timestamp, current watermark) the writer saw with each batch.
+    /// (timestamp, current watermark) the writer saw with each change.
     sink_contexts: Vec<(Option<i64>, i64)>,
 }
 
@@ -221,7 +221,7 @@ fn metadata_files(root: &std::path::Path) -> usize {
 }
 
 // ---------------------------------------------------------------------------------------
-// The source: one split that walks `rows`, emitting one batch per poll
+// The source: one split that walks `rows`, emitting one change per poll
 // ---------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,12 +347,12 @@ struct ListReader {
     pace: std::time::Duration,
 }
 
-impl SourceReader<ChangeBatch, ListSplit> for ListReader {
+impl SourceReader<Change, ListSplit> for ListReader {
     fn start(&mut self) {}
 
     fn poll_next(
         &mut self,
-        output: &mut dyn ReaderOutput<ChangeBatch>,
+        output: &mut dyn ReaderOutput<Change>,
     ) -> Result<InputStatus, SourceError> {
         let Some(split) = self.split.as_mut() else {
             return Ok(if self.no_more_splits && self.world.bounded {
@@ -380,10 +380,10 @@ impl SourceReader<ChangeBatch, ListSplit> for ListReader {
         self.world.log(Event::Read(row));
         let event_time = self.world.state.lock().unwrap().event_time;
         if event_time {
-            output.collect_with_timestamp(source_batch(row, split.next as u128), 42)?;
+            output.collect_with_timestamp(source_change(row, split.next as u128), 42)?;
             output.emit_watermark(Watermark::new(41));
         } else {
-            output.collect(source_batch(row, split.next as u128))?;
+            output.collect(source_change(row, split.next as u128))?;
         }
         if self.world.state.lock().unwrap().send_events {
             self.context
@@ -442,7 +442,7 @@ pub struct ListSource {
 }
 
 impl Source for ListSource {
-    type Record = ChangeBatch;
+    type Record = Change;
     type Split = ListSplit;
     type EnumCheckpoint = EnumState;
 
@@ -486,7 +486,7 @@ impl Source for ListSource {
     fn create_reader(
         &self,
         context: Rc<dyn SourceReaderContext>,
-    ) -> Result<Box<dyn SourceReader<ChangeBatch, ListSplit>>, SourceError> {
+    ) -> Result<Box<dyn SourceReader<Change, ListSplit>>, SourceError> {
         Ok(Box::new(ListReader {
             context,
             world: Arc::clone(&self.world),
@@ -530,7 +530,7 @@ fn schema(columns: &[(&str, DataType, bool)]) -> Arc<BoundSchema> {
 }
 
 /// One insert of `("row-<row>", row)`.
-fn source_batch(row: i64, ordinal: u128) -> ChangeBatch {
+fn source_change(row: i64, ordinal: u128) -> Change {
     let schema = source_schema();
     let values = RecordBatch::try_new(
         schema.arrow().clone(),
@@ -544,7 +544,7 @@ fn source_batch(row: i64, ordinal: u128) -> ChangeBatch {
         timeline: TimelineId(1),
         timestamp_nanos: 3,
     };
-    let change = AcceptedChange {
+    let accepted = AcceptedChange {
         id: LogicalChangeId(ordinal),
         trigger: TriggerContext::Single {
             origin: ComponentId(1),
@@ -555,13 +555,13 @@ fn source_batch(row: i64, ordinal: u128) -> ChangeBatch {
             row_id: LogicalRowId(ordinal),
             before: None,
             after: Some(RowImage {
-                value: RowRef { batch: 0, row: 0 },
+                value: RowRef { row: 0 },
                 original_clock: Some(clock),
                 order: LogicalOrder(ordinal),
             }),
         }],
     };
-    ChangeBatch::new(schema, vec![values], vec![change]).unwrap()
+    Change::new(schema, values, accepted).unwrap()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -580,11 +580,7 @@ struct ModelWriter {
 }
 
 impl SinkWriter for ModelWriter {
-    fn write(
-        &mut self,
-        batch: &ChangeBatch,
-        context: &dyn SinkWriterContext,
-    ) -> Result<(), SinkError> {
+    fn write(&mut self, change: &Change, context: &dyn SinkWriterContext) -> Result<(), SinkError> {
         self.world
             .state
             .lock()
@@ -592,7 +588,7 @@ impl SinkWriter for ModelWriter {
             .sink_contexts
             .push((context.timestamp(), context.current_watermark()));
         self.world.state.lock().unwrap().sink_columns.push(
-            batch
+            change
                 .schema()
                 .arrow()
                 .fields()
@@ -600,20 +596,19 @@ impl SinkWriter for ModelWriter {
                 .map(|field| field.name().clone())
                 .collect(),
         );
-        for values in batch.values() {
-            let column = values
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or("the first column is not an Int64")?;
-            for index in 0..column.len() {
-                let value = column.value(index);
-                if self.world.state.lock().unwrap().fail_write_at == Some(value) {
-                    return Err("injected write failure".into());
-                }
-                self.world.log(Event::Write(value));
-                self.pending.push(value);
+        let column = change
+            .values()
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("the first column is not an Int64")?;
+        for index in 0..column.len() {
+            let value = column.value(index);
+            if self.world.state.lock().unwrap().fail_write_at == Some(value) {
+                return Err("injected write failure".into());
             }
+            self.world.log(Event::Write(value));
+            self.pending.push(value);
         }
         Ok(())
     }

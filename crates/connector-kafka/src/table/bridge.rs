@@ -9,17 +9,17 @@
 // and limitations under the License.
 // Koral code: no Flink counterpart (Flink's table runtime exchanges `RowData`).
 
-//! The ChangeBatch record bridge: how a Kafka record becomes a [`ChangeBatch`] and a
-//! [`ChangeBatch`] becomes Kafka records.
+//! The Change record bridge: how a Kafka record becomes a [`Change`] and a
+//! [`Change`] becomes Kafka records.
 //!
 //! **Source.** One consumed record carries at most one row (the record formats return one row
-//! per message). The row becomes one `ChangeBatch` of one change with one transition, by its
+//! per message). The row becomes one `Change` with one transition, by its
 //! `RowKind`: `INSERT` and `UPDATE_AFTER` have an after image only (the row is the new state),
 //! `DELETE` and `UPDATE_BEFORE` have a before image only (the row is retracted). A tombstone
 //! of an upsert source is a `DELETE`. The identity of the change comes from where the record
 //! is in the log, through a [`RecordIdentityMapper`]; see [`OffsetIdentity`].
 //!
-//! **Sink.** Each transition of each change becomes rows in change order: an after image
+//! **Sink.** Each transition of the change becomes rows in transition order: an after image
 //! alone is `INSERT`, a before image alone is `DELETE`, and both are `UPDATE_BEFORE` followed
 //! by `UPDATE_AFTER` (only `UPDATE_AFTER` when the sink writes an upsert changelog). The rows
 //! then go through the record serialization schema exactly as Flink's sink does.
@@ -28,7 +28,7 @@ use super::row_arrow::{RowCodec, RowCodecError};
 use koral_connector_api::RowKind;
 use koral_table_factory::data::GenericRowData;
 use koral_types::{
-    AcceptedChange, ChangeBatch, LogicalChangeId, LogicalOrder, LogicalRowId, RowImage, RowRef,
+    AcceptedChange, Change, LogicalChangeId, LogicalOrder, LogicalRowId, RowImage, RowRef,
     RowTransition, TriggerContext,
 };
 use std::fmt;
@@ -153,15 +153,15 @@ pub fn check_topic_hashes(topics: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The change batch of one consumed row.
-pub fn change_batch_of_row(
+/// The change of one consumed row.
+pub fn change_of_row(
     codec: &RowCodec,
     row: &GenericRowData,
     identity: RecordIdentity,
-) -> Result<ChangeBatch, BridgeError> {
-    let batch = codec.rows_to_batch(std::slice::from_ref(row))?;
+) -> Result<Change, BridgeError> {
+    let values = codec.rows_to_batch(std::slice::from_ref(row))?;
     let image = Some(RowImage {
-        value: RowRef { batch: 0, row: 0 },
+        value: RowRef { row: 0 },
         original_clock: None,
         order: identity.order,
     });
@@ -169,10 +169,10 @@ pub fn change_batch_of_row(
         RowKind::Insert | RowKind::UpdateAfter => (None, image),
         RowKind::Delete | RowKind::UpdateBefore => (image, None),
     };
-    ChangeBatch::new(
+    Change::new(
         std::sync::Arc::clone(codec.schema()),
-        vec![batch],
-        vec![AcceptedChange {
+        values,
+        AcceptedChange {
             id: identity.change_id,
             trigger: TriggerContext::None,
             order: identity.order,
@@ -181,40 +181,34 @@ pub fn change_batch_of_row(
                 before,
                 after,
             }],
-        }],
+        },
     )
     .map_err(|e| BridgeError::new(format!("The row is not a valid change: {e}.")))
 }
 
-/// The rows of a change batch in change order, with their kinds. `upsert` is true when the
+/// The rows of a change in transition order, with their kinds. `upsert` is true when the
 /// sink writes an upsert changelog, which has no `UPDATE_BEFORE`.
-pub fn rows_of_change_batch(
+pub fn rows_of_change(
     codec: &RowCodec,
-    batch: &ChangeBatch,
+    change: &Change,
     upsert: bool,
 ) -> Result<Vec<GenericRowData>, BridgeError> {
     let mut rows = Vec::new();
-    for change in batch.changes() {
-        for transition in &change.transitions {
-            let read = |image: &RowImage, kind| -> Result<GenericRowData, BridgeError> {
-                let record_batch = batch
-                    .values()
-                    .get(image.value.batch)
-                    .ok_or_else(|| BridgeError::new("A change refers to a missing batch."))?;
-                Ok(codec.row_at(record_batch, image.value.row, kind)?)
-            };
-            match (&transition.before, &transition.after) {
-                (None, Some(after)) => rows.push(read(after, RowKind::Insert)?),
-                (Some(before), None) => rows.push(read(before, RowKind::Delete)?),
-                (Some(before), Some(after)) => {
-                    if !upsert {
-                        rows.push(read(before, RowKind::UpdateBefore)?);
-                    }
-                    rows.push(read(after, RowKind::UpdateAfter)?);
+    for transition in &change.change().transitions {
+        let read = |image: &RowImage, kind| -> Result<GenericRowData, BridgeError> {
+            Ok(codec.row_at(change.values(), image.value.row, kind)?)
+        };
+        match (&transition.before, &transition.after) {
+            (None, Some(after)) => rows.push(read(after, RowKind::Insert)?),
+            (Some(before), None) => rows.push(read(before, RowKind::Delete)?),
+            (Some(before), Some(after)) => {
+                if !upsert {
+                    rows.push(read(before, RowKind::UpdateBefore)?);
                 }
-                (None, None) => {
-                    return Err(BridgeError::new("A transition has no image."));
-                }
+                rows.push(read(after, RowKind::UpdateAfter)?);
+            }
+            (None, None) => {
+                return Err(BridgeError::new("A transition has no image."));
             }
         }
     }

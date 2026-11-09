@@ -41,7 +41,7 @@ use koral_runtime::{
 use koral_types::*;
 use std::sync::{Arc, Mutex};
 
-fn batch(values: &[i64]) -> ChangeBatch {
+fn change(value: i64) -> Change {
     let schema = Arc::new(
         BoundSchema::new(
             Arc::new(Schema::new(vec![Field::new(
@@ -55,35 +55,31 @@ fn batch(values: &[i64]) -> ChangeBatch {
     );
     let rows = RecordBatch::try_new(
         schema.arrow().clone(),
-        vec![Arc::new(Int64Array::from(values.to_vec()))],
+        vec![Arc::new(Int64Array::from(vec![value]))],
     )
     .unwrap();
-    let changes = (0..values.len())
-        .map(|i| AcceptedChange {
-            id: LogicalChangeId(i as u128),
-            trigger: TriggerContext::Single {
-                origin: ComponentId(1),
-                clock: EventClock {
-                    timeline: TimelineId(1),
-                    timestamp_nanos: 3,
-                },
-            },
-            order: LogicalOrder(i as u128),
-            transitions: vec![RowTransition {
-                row_id: LogicalRowId(i as u128),
-                before: None,
-                after: Some(RowImage {
-                    value: RowRef { batch: 0, row: i },
-                    original_clock: Some(EventClock {
-                        timeline: TimelineId(1),
-                        timestamp_nanos: 3,
-                    }),
-                    order: LogicalOrder(i as u128),
-                }),
-            }],
-        })
-        .collect();
-    ChangeBatch::new(schema, vec![rows], changes).unwrap()
+    let clock = EventClock {
+        timeline: TimelineId(1),
+        timestamp_nanos: 3,
+    };
+    let accepted = AcceptedChange {
+        id: LogicalChangeId(value as u128),
+        trigger: TriggerContext::Single {
+            origin: ComponentId(1),
+            clock,
+        },
+        order: LogicalOrder(value as u128),
+        transitions: vec![RowTransition {
+            row_id: LogicalRowId(value as u128),
+            before: None,
+            after: Some(RowImage {
+                value: RowRef { row: 0 },
+                original_clock: Some(clock),
+                order: LogicalOrder(value as u128),
+            }),
+        }],
+    };
+    Change::new(schema, rows, accepted).unwrap()
 }
 
 #[derive(Default)]
@@ -104,7 +100,7 @@ struct FakeWriter(Arc<Mutex<WriterProbe>>);
 impl SinkWriter for FakeWriter {
     fn write(
         &mut self,
-        _batch: &ChangeBatch,
+        _change: &Change,
         context: &dyn koral_connector_api::SinkWriterContext,
     ) -> Result<(), SinkError> {
         let mut probe = self.0.lock().unwrap();
@@ -211,7 +207,7 @@ fn writer_without_committer_emits_nothing_but_still_prepares() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().pending = vec![b"discarded".to_vec()];
     let mut writer = open_writer(&probe, false, writer_init(0, None, vec![]));
-    writer.process_element(&batch(&[1]), None).unwrap();
+    writer.process_element(&change(1), None).unwrap();
     let messages = writer.prepare_snapshot_pre_barrier(1).unwrap();
     assert!(messages.is_empty());
     assert_eq!(probe.lock().unwrap().prepares, 1);
@@ -222,7 +218,8 @@ fn barrier_flushes_then_emits_summary_and_committables() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().pending = vec![b"a".to_vec(), b"b".to_vec()];
     let mut writer = open_writer(&probe, true, writer_init(2, None, vec![]));
-    writer.process_element(&batch(&[1, 2]), None).unwrap();
+    writer.process_element(&change(1), None).unwrap();
+    writer.process_element(&change(2), None).unwrap();
     let messages = writer.prepare_snapshot_pre_barrier(3).unwrap();
     assert_eq!(
         messages,
@@ -262,15 +259,15 @@ fn watermark_is_propagated_to_the_writer() {
 fn the_write_context_carries_the_timestamp_and_the_current_watermark() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     let mut writer = open_writer(&probe, false, writer_init(0, None, vec![]));
-    writer.process_element(&batch(&[1]), Some(5)).unwrap();
-    writer.process_element(&batch(&[2]), None).unwrap();
+    writer.process_element(&change(1), Some(5)).unwrap();
+    writer.process_element(&change(2), None).unwrap();
     writer
-        .process_element(&batch(&[3]), Some(NO_TIMESTAMP))
+        .process_element(&change(3), Some(NO_TIMESTAMP))
         .unwrap();
     writer.process_watermark(Watermark::new(7)).unwrap();
-    writer.process_element(&batch(&[4]), Some(8)).unwrap();
+    writer.process_element(&change(4), Some(8)).unwrap();
     writer.process_watermark(Watermark::new(9)).unwrap();
-    writer.process_element(&batch(&[5]), Some(0)).unwrap();
+    writer.process_element(&change(5), Some(0)).unwrap();
     assert_eq!(
         probe.lock().unwrap().contexts,
         vec![
@@ -288,7 +285,7 @@ fn end_of_input_emits_at_last_checkpoint_plus_one_in_batch_mode() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().pending = vec![b"tail".to_vec()];
     let mut writer = open_writer(&probe, true, writer_init(0, Some(4), vec![]));
-    writer.process_element(&batch(&[1]), None).unwrap();
+    writer.process_element(&change(1), None).unwrap();
     let messages = writer.end_input().unwrap();
     assert_eq!(
         messages.first(),
@@ -353,7 +350,7 @@ fn element_after_end_of_input_is_refused() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
     writer.end_input().unwrap();
-    assert!(writer.process_element(&batch(&[1]), None).is_err());
+    assert!(writer.process_element(&change(1), None).is_err());
     assert_eq!(probe.lock().unwrap().writes, 0);
 }
 

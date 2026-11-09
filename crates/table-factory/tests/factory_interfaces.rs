@@ -41,7 +41,7 @@ use koral_table_factory::{
     ChangelogMode, FactoryKind, FactoryRegistry, ObjectIdentifier, OptionRef, ResolvedCatalogTable,
     ValidationException, erase,
 };
-use koral_types::{BoundSchema, ChangeBatch, FieldId};
+use koral_types::{BoundSchema, Change, FieldId};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::io;
@@ -352,7 +352,7 @@ fn scan_source_declares_changelog_mode_and_provider() {
     assert_eq!(sink.copy().as_summary_string(), "TestSink");
 }
 
-// ---- SourceProvider over a Source of change batches ----
+// ---- SourceProvider over a Source of changes ----
 
 #[derive(Clone)]
 struct Split;
@@ -405,7 +405,7 @@ struct BatchSource {
 }
 
 impl Source for BatchSource {
-    type Record = ChangeBatch;
+    type Record = Change;
     type Split = Split;
     type EnumCheckpoint = ();
 
@@ -428,7 +428,7 @@ impl Source for BatchSource {
     fn create_reader(
         &self,
         _context: Rc<dyn SourceReaderContext>,
-    ) -> Result<Box<dyn SourceReader<ChangeBatch, Split>>, SourceError> {
+    ) -> Result<Box<dyn SourceReader<Change, Split>>, SourceError> {
         Err(io::Error::other("no reader").into())
     }
     fn split_serializer(&self) -> Arc<dyn SimpleVersionedSerializer<Split> + Send + Sync> {

@@ -35,7 +35,7 @@ use koral_runtime::state::{
     JobManagerCheckpointStorage, StateInitializationContext,
 };
 use koral_runtime::test_utils::{TestProcessingTimeService, TestSplit, TestSplitSerializer};
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
@@ -101,7 +101,7 @@ struct TestWriter;
 impl SinkWriter for TestWriter {
     fn write(
         &mut self,
-        _batch: &ChangeBatch,
+        _change: &Change,
         _context: &dyn koral_connector_api::SinkWriterContext,
     ) -> Result<(), SinkError> {
         Ok(())

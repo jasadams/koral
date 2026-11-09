@@ -8,7 +8,7 @@ use koral_connector_api::{
     NO_TIMESTAMP, ProcessingTimeService, Sink, SinkError, SinkWriter, SinkWriterContext, Watermark,
     WriterInit,
 };
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::rc::Rc;
 
 pub struct SinkWriterOperator {
@@ -106,7 +106,7 @@ impl SinkWriterOperator {
     /// `timestamp` is the timestamp of the element's record, if it has one.
     pub fn process_element(
         &mut self,
-        batch: &ChangeBatch,
+        change: &Change,
         timestamp: Option<i64>,
     ) -> Result<(), SinkError> {
         if self.end_of_input {
@@ -116,7 +116,7 @@ impl SinkWriterOperator {
             current_watermark: self.current_watermark,
             timestamp,
         };
-        self.writer.write(batch, &context)
+        self.writer.write(change, &context)
     }
 
     /// Flink `processWatermark`.

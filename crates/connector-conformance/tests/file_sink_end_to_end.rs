@@ -16,7 +16,7 @@
 // Modified for Koral from flink-connector-files StreamingExecutionFileSinkITCase.java and
 // BatchExecutionFileSinkITCase.java at c48b1f1746dfd8d38858fd35468f5ab90797513d.
 
-//! The file sink behind the runtime: a `FileSink` of change batches in `SinkWriterOperator`
+//! The file sink behind the runtime: a `FileSink` of changes in `SinkWriterOperator`
 //! with its `FileCommitter` in `CommitterOperator`, on real files, killed at the two points
 //! where publication can go wrong:
 //!
@@ -62,21 +62,21 @@ use koral_runtime::committable::{
 use koral_runtime::committer::CommitterOperator;
 use koral_runtime::sink_writer::SinkWriterOperator;
 use koral_runtime::test_utils::TestProcessingTimeService;
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use transactional_sink::{batch, values};
+use transactional_sink::{changes, values};
 
 const RETRIES: u32 = 3;
 
 /// One line per row: the value.
 struct RowsEncoder;
 
-impl Encoder<ChangeBatch> for RowsEncoder {
-    fn encode(&self, element: &ChangeBatch, stream: &mut dyn Write) -> io::Result<()> {
+impl Encoder<Change> for RowsEncoder {
+    fn encode(&self, element: &Change, stream: &mut dyn Write) -> io::Result<()> {
         for value in values(element) {
             writeln!(stream, "{value}")?;
         }
@@ -111,23 +111,19 @@ enum Rolling {
     Default,
     /// Every checkpoint closes the part file.
     OnCheckpoint,
-    /// Every batch goes to a part file of its own.
-    EachBatch,
+    /// Every change goes to a part file of its own.
+    EachChange,
 }
 
 /// A policy that opens a new part file for every element.
-struct EachBatchRollingPolicy;
+struct EachChangeRollingPolicy;
 
-impl RollingPolicy<ChangeBatch, String> for EachBatchRollingPolicy {
+impl RollingPolicy<Change, String> for EachChangeRollingPolicy {
     fn should_roll_on_checkpoint(&self, _: &dyn PartFileInfo<String>) -> io::Result<bool> {
         Ok(true)
     }
 
-    fn should_roll_on_event(
-        &self,
-        _: &dyn PartFileInfo<String>,
-        _: &ChangeBatch,
-    ) -> io::Result<bool> {
+    fn should_roll_on_event(&self, _: &dyn PartFileInfo<String>, _: &Change) -> io::Result<bool> {
         Ok(true)
     }
 
@@ -140,21 +136,21 @@ impl RollingPolicy<ChangeBatch, String> for EachBatchRollingPolicy {
     }
 }
 
-fn file_sink(output: &std::path::Path, rolling: Rolling) -> FileSink<ChangeBatch> {
+fn file_sink(output: &std::path::Path, rolling: Rolling) -> FileSink<Change> {
     file_sink_at(Path::from_local_file(output).unwrap(), rolling)
 }
 
-fn file_sink_at(base: Path, rolling: Rolling) -> FileSink<ChangeBatch> {
+fn file_sink_at(base: Path, rolling: Rolling) -> FileSink<Change> {
     let builder = FileSink::for_row_format(base, Arc::new(RowsEncoder))
         .with_output_file_config(OutputFileConfig::builder().with_part_prefix("part").build());
     match rolling {
         Rolling::Default => builder.with_rolling_policy(Arc::new(
-            DefaultRollingPolicy::<ChangeBatch, String>::builder().build(),
+            DefaultRollingPolicy::<Change, String>::builder().build(),
         )),
         Rolling::OnCheckpoint => {
             builder.with_rolling_policy(Arc::new(OnCheckpointRollingPolicy::build()))
         }
-        Rolling::EachBatch => builder.with_rolling_policy(Arc::new(EachBatchRollingPolicy)),
+        Rolling::EachChange => builder.with_rolling_policy(Arc::new(EachChangeRollingPolicy)),
     }
     .with_bucket_assigner(Arc::new(
         koral_connector_files::sink::filesystem::BasePathBucketAssigner::new(),
@@ -163,7 +159,7 @@ fn file_sink_at(base: Path, rolling: Rolling) -> FileSink<ChangeBatch> {
 }
 
 fn open_writer(
-    sink: &FileSink<ChangeBatch>,
+    sink: &FileSink<Change>,
     restored: Vec<Vec<u8>>,
     restored_checkpoint: Option<u64>,
 ) -> SinkWriterOperator {
@@ -216,14 +212,14 @@ impl Committer for ObservedCommitter {
 }
 
 fn open_committer(
-    sink: &FileSink<ChangeBatch>,
+    sink: &FileSink<Change>,
     restored: Option<(CommittableCollector, u64)>,
 ) -> CommitterOperator {
     open_observed_committer(sink, restored, Arc::default(), Crash::Never).unwrap()
 }
 
 fn open_observed_committer(
-    sink: &FileSink<ChangeBatch>,
+    sink: &FileSink<Change>,
     restored: Option<(CommittableCollector, u64)>,
     seen: Arc<AtomicUsize>,
     crash: Crash,
@@ -351,13 +347,17 @@ fn write_then_die_before_commit(dir: &std::path::Path) {
     let sink = file_sink(&output, Rolling::Default);
     let mut writer = open_writer(&sink, vec![], None);
     let mut committer = open_committer(&sink, None);
-    writer.process_element(&batch(&[1, 2, 3], 0), None).unwrap();
+    for change in changes(&[1, 2, 3], 0) {
+        writer.process_element(&change, None).unwrap();
+    }
     let messages = writer.prepare_snapshot_pre_barrier(1).unwrap();
     let states = writer.snapshot_state(1).unwrap();
     feed(&mut committer, messages);
     save_checkpoint(dir, &states, &serialize_collector(&committer));
     // The rows after the checkpoint are in the staging file when the process dies.
-    writer.process_element(&batch(&[4, 5], 10), None).unwrap();
+    for change in changes(&[4, 5], 10) {
+        writer.process_element(&change, None).unwrap();
+    }
     assert!(
         published(&output).is_empty(),
         "nothing is published before a commit"
@@ -372,9 +372,9 @@ fn restore_and_finish_after_a_kill_before_commit(dir: &std::path::Path) {
     let (states, committer_state) = load_checkpoint(dir);
     let mut writer = open_writer(&sink, states, Some(1));
     let mut committer = open_committer(&sink, Some((deserialize_collector(&committer_state), 1)));
-    writer
-        .process_element(&batch(&[4, 5, 6], 20), None)
-        .unwrap();
+    for change in changes(&[4, 5, 6], 20) {
+        writer.process_element(&change, None).unwrap();
+    }
     let messages = writer.end_input().unwrap();
     feed(&mut committer, messages);
     committer.end_input().unwrap();
@@ -403,7 +403,9 @@ fn commit_then_die_before_notification(dir: &std::path::Path) {
     let sink = file_sink(&output, Rolling::OnCheckpoint);
     let mut writer = open_writer(&sink, vec![], None);
     let mut committer = open_committer(&sink, None);
-    writer.process_element(&batch(&[1, 2, 3], 0), None).unwrap();
+    for change in changes(&[1, 2, 3], 0) {
+        writer.process_element(&change, None).unwrap();
+    }
     let messages = writer.prepare_snapshot_pre_barrier(1).unwrap();
     let states = writer.snapshot_state(1).unwrap();
     feed(&mut committer, messages);
@@ -424,7 +426,9 @@ fn restore_and_finish_after_a_kill_before_notification(dir: &std::path::Path) {
     let (states, committer_state) = load_checkpoint(dir);
     let mut writer = open_writer(&sink, states, Some(1));
     let mut committer = open_committer(&sink, Some((deserialize_collector(&committer_state), 1)));
-    writer.process_element(&batch(&[4, 5], 20), None).unwrap();
+    for change in changes(&[4, 5], 20) {
+        writer.process_element(&change, None).unwrap();
+    }
     let messages = writer.prepare_snapshot_pre_barrier(2).unwrap();
     feed(&mut committer, messages);
     committer.notify_checkpoint_complete(2).unwrap();
@@ -572,15 +576,16 @@ fn restores_a_checkpoint_in_one_process_as_in_two() {
 // Killed in the middle of a commit
 // ---------------------------------------------------------------------------
 
-/// Writes the batches [1, 2] and [3] to two part files, takes checkpoint 1, and dies as the
+/// Writes the changes 1 and 2 to two part files, takes checkpoint 1, and dies as the
 /// committer is handed the second file: the first is published, the second is not.
 fn commit_one_file_then_die(dir: &std::path::Path, crash: Crash) {
     let output = dir.join("output");
-    let sink = file_sink(&output, Rolling::EachBatch);
+    let sink = file_sink(&output, Rolling::EachChange);
     let mut writer = open_writer(&sink, vec![], None);
     let mut committer = open_observed_committer(&sink, None, Arc::default(), Crash::Never).unwrap();
-    writer.process_element(&batch(&[1, 2], 0), None).unwrap();
-    writer.process_element(&batch(&[3], 10), None).unwrap();
+    for change in changes(&[1], 0).into_iter().chain(changes(&[2], 10)) {
+        writer.process_element(&change, None).unwrap();
+    }
     let messages = writer.prepare_snapshot_pre_barrier(1).unwrap();
     let states = writer.snapshot_state(1).unwrap();
     feed(&mut committer, messages);
@@ -602,10 +607,10 @@ fn commit_one_file_then_die(dir: &std::path::Path, crash: Crash) {
 /// which is published already.
 fn restore_after_a_kill_in_the_middle_of_a_commit(dir: &std::path::Path) {
     let output = dir.join("output");
-    let sink = file_sink(&output, Rolling::EachBatch);
+    let sink = file_sink(&output, Rolling::EachChange);
     assert_eq!(
         published_parts(&output),
-        vec![vec![1, 2]],
+        vec![vec![1]],
         "the first file is published and the second is not"
     );
     let (states, committer_state) = load_checkpoint(dir);
@@ -625,7 +630,7 @@ fn restore_after_a_kill_in_the_middle_of_a_commit(dir: &std::path::Path) {
     );
     assert_eq!(
         published_parts(&output),
-        vec![vec![1, 2], vec![3]],
+        vec![vec![1], vec![2]],
         "the second file is published by the restore"
     );
     writer.close().unwrap();
@@ -834,7 +839,9 @@ fn the_in_progress_file_of_an_earlier_checkpoint_is_cleaned_up_when_the_next_one
     let mut writer = open_writer(&sink, vec![], None);
     let mut committer = open_committer(&sink, None);
 
-    writer.process_element(&batch(&[1, 2], 0), None).unwrap();
+    for change in changes(&[1, 2], 0) {
+        writer.process_element(&change, None).unwrap();
+    }
     feed(
         &mut committer,
         writer.prepare_snapshot_pre_barrier(1).unwrap(),
@@ -847,7 +854,9 @@ fn the_in_progress_file_of_an_earlier_checkpoint_is_cleaned_up_when_the_next_one
         "nothing to clean up yet"
     );
 
-    writer.process_element(&batch(&[3], 10), None).unwrap();
+    for change in changes(&[3], 10) {
+        writer.process_element(&change, None).unwrap();
+    }
     feed(
         &mut committer,
         writer.prepare_snapshot_pre_barrier(2).unwrap(),

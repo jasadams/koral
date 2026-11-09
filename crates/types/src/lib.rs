@@ -140,9 +140,9 @@ pub enum TriggerContext {
     },
     Ambiguous,
 }
+/// A row image of one change: the row of the change's value batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowRef {
-    pub batch: usize,
     pub row: usize,
 }
 /// A contribution's clock/order belong to its image, not to the correction that
@@ -167,87 +167,72 @@ pub struct AcceptedChange {
     pub transitions: Vec<RowTransition>,
 }
 
-/// Immutable complete accepted changes. The referenced old/new rows travel together.
+/// One immutable complete accepted change: the stream element, as Flink's `StreamRecord` is one
+/// record. The referenced old/new rows travel together in `values`; a before and after pair
+/// cannot be one `RowData` value, which is why the element is this type and not `RowData`.
 #[derive(Clone, Debug)]
-pub struct ChangeBatch {
+pub struct Change {
     schema: Arc<BoundSchema>,
-    values: Vec<RecordBatch>,
-    changes: Vec<AcceptedChange>,
-    rows: usize,
+    values: RecordBatch,
+    change: AcceptedChange,
 }
-impl ChangeBatch {
+impl Change {
     pub fn new(
         schema: Arc<BoundSchema>,
-        values: Vec<RecordBatch>,
-        changes: Vec<AcceptedChange>,
+        values: RecordBatch,
+        change: AcceptedChange,
     ) -> Result<Self, Invalid> {
-        if changes.is_empty() {
+        if values.schema().as_ref() != schema.arrow().as_ref() {
+            return Err(Invalid::Schema);
+        }
+        if values.num_rows() == 0 {
             return Err(Invalid::Change);
         }
-        let mut rows = 0usize;
-        for batch in &values {
-            if batch.schema().as_ref() != schema.arrow().as_ref() {
-                return Err(Invalid::Schema);
-            }
-            rows += batch.num_rows();
-            for (array, field) in batch.columns().iter().zip(schema.arrow().fields()) {
-                array
-                    .to_data()
-                    .validate_full()
-                    .map_err(|_| Invalid::Schema)?;
-                check_nulls(
-                    array.as_ref(),
-                    field.is_nullable(),
-                    &(0..array.len()).collect::<Vec<_>>(),
-                )?;
-            }
+        for (array, field) in values.columns().iter().zip(schema.arrow().fields()) {
+            array
+                .to_data()
+                .validate_full()
+                .map_err(|_| Invalid::Schema)?;
+            check_nulls(
+                array.as_ref(),
+                field.is_nullable(),
+                &(0..array.len()).collect::<Vec<_>>(),
+            )?;
         }
-        if rows == 0 {
+        if change.transitions.is_empty() {
             return Err(Invalid::Change);
         }
-        let mut ids = std::collections::BTreeSet::new();
-        let mut last = None;
-        for change in &changes {
-            if change.transitions.is_empty()
-                || !ids.insert(change.id)
-                || last.is_some_and(|v| v >= change.order)
+        let mut row_ids = std::collections::BTreeSet::new();
+        for transition in &change.transitions {
+            if !row_ids.insert(transition.row_id)
+                || (transition.before.is_none() && transition.after.is_none())
             {
                 return Err(Invalid::Change);
             }
-            last = Some(change.order);
-            let mut row_ids = std::collections::BTreeSet::new();
-            for transition in &change.transitions {
-                if !row_ids.insert(transition.row_id)
-                    || (transition.before.is_none() && transition.after.is_none())
-                {
-                    return Err(Invalid::Change);
-                }
-                for r in [transition.before, transition.after].into_iter().flatten() {
-                    let r = r.value;
-                    if values.get(r.batch).is_none_or(|b| r.row >= b.num_rows()) {
-                        return Err(Invalid::Reference);
-                    }
+            for image in [transition.before, transition.after].into_iter().flatten() {
+                if image.value.row >= values.num_rows() {
+                    return Err(Invalid::Reference);
                 }
             }
         }
         Ok(Self {
             schema,
             values,
-            changes,
-            rows,
+            change,
         })
     }
     pub fn schema(&self) -> &Arc<BoundSchema> {
         &self.schema
     }
-    pub fn values(&self) -> &[RecordBatch] {
+    /// The rows the change's images refer to.
+    pub fn values(&self) -> &RecordBatch {
         &self.values
     }
-    pub fn changes(&self) -> &[AcceptedChange] {
-        &self.changes
+    pub fn change(&self) -> &AcceptedChange {
+        &self.change
     }
     pub fn rows(&self) -> usize {
-        self.rows
+        self.values.num_rows()
     }
 }
 fn check_nulls(array: &dyn Array, nullable: bool, visible: &[usize]) -> Result<(), Invalid> {

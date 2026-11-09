@@ -19,9 +19,9 @@
 //!
 //! Not ported: writable metadata, the buffered upsert sink (`ReducingUpsertSink`), the
 //! parallelism and `DataStreamSinkProvider`; the provider is a [`SinkV2Provider`] of a sink of
-//! change batches.
+//! changes.
 
-use super::bridge::rows_of_change_batch;
+use super::bridge::rows_of_change;
 use super::options::project_schema;
 use super::row_arrow::RowCodec;
 use super::serialization::{DynamicKafkaRecordSerializationSchema, FlinkFixedPartitioner};
@@ -37,7 +37,7 @@ use koral_table_factory::connector::sink::{
     DynamicTableSink, DynamicTableSinkContext, SinkRuntimeProvider, SinkV2Provider,
 };
 use koral_table_factory::data::GenericRowData;
-use koral_types::ChangeBatch;
+use koral_types::Change;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -193,7 +193,7 @@ impl DynamicTableSink for KafkaDynamicSink {
         self.value_encoding_format.changelog_mode()
     }
 
-    /// The provider wraps a [`KafkaTableSink`], a [`Sink`] of change batches.
+    /// The provider wraps a [`KafkaTableSink`], a [`Sink`] of changes.
     fn sink_runtime_provider(
         &self,
         context: &dyn DynamicTableSinkContext,
@@ -213,8 +213,8 @@ impl DynamicTableSink for KafkaDynamicSink {
     }
 }
 
-/// The sink of change batches the table sink provides: a [`KafkaSink`] of rows whose writer
-/// first turns each change batch into rows (see the module `bridge`).
+/// The sink of changes the table sink provides: a [`KafkaSink`] of rows whose writer
+/// first turns each change into rows (see the module `bridge`).
 pub struct KafkaTableSink {
     sink: KafkaSink<GenericRowData>,
     codec: RowCodec,
@@ -238,10 +238,10 @@ impl Sink for KafkaTableSink {
         let codec = self.codec.clone();
         let upsert = self.upsert;
         let mode = self.mode.clone();
-        self.sink.create_batch_writer(
+        self.sink.create_change_writer(
             init,
-            Arc::new(move |batch: &ChangeBatch| {
-                let rows = rows_of_change_batch(&codec, batch, upsert)?;
+            Arc::new(move |change: &Change| {
+                let rows = rows_of_change(&codec, change, upsert)?;
                 check_kinds(&mode, &rows)?;
                 Ok(rows)
             }),

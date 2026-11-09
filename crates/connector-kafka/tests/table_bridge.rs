@@ -1,4 +1,4 @@
-//! The row/Arrow codec and the ChangeBatch record bridge of the Kafka table connector.
+//! The row/Arrow codec and the Change record bridge of the Kafka table connector.
 //!
 //! These tests have no Flink counterpart (Flink exchanges `RowData`); the expectations are
 //! written down here, independently of the code: the packing of a record position, the
@@ -10,12 +10,12 @@ use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, TimeUnit};
 use koral_connector_api::RowKind;
 use koral_connector_kafka::table::{
-    OffsetIdentity, RecordIdentity, RecordIdentityMapper, RowCodec, change_batch_of_row,
-    check_topic_hashes, rows_of_change_batch, topic_hash,
+    OffsetIdentity, RecordIdentity, RecordIdentityMapper, RowCodec, change_of_row,
+    check_topic_hashes, rows_of_change, topic_hash,
 };
 use koral_table_factory::data::{DecimalData, GenericRowData, StringData, TimestampData, Value};
 use koral_types::{
-    AcceptedChange, ChangeBatch, LogicalChangeId, LogicalOrder, LogicalRowId, RowImage, RowRef,
+    AcceptedChange, Change, LogicalChangeId, LogicalOrder, LogicalRowId, RowImage, RowRef,
     RowTransition, TriggerContext,
 };
 use std::collections::BTreeSet;
@@ -296,12 +296,12 @@ fn the_codec_rejects_values_that_do_not_fit_the_column_without_echoing_them() {
 }
 
 #[test]
-fn a_null_in_a_not_null_column_is_refused_by_the_change_batch() {
+fn a_null_in_a_not_null_column_is_refused_by_the_change() {
     let data_type = schema(&[("id", DataType::Int64, false)]);
     let codec = RowCodec::new(&data_type).unwrap();
     let null_row = GenericRowData::of_kind(RowKind::Insert, 1);
     // The record batch itself cannot hold a null in a NOT NULL column.
-    let error = change_batch_of_row(&codec, &null_row, identity("t", 0, 0)).unwrap_err();
+    let error = change_of_row(&codec, &null_row, identity("t", 0, 0)).unwrap_err();
     assert!(!error.to_string().is_empty());
 }
 
@@ -409,12 +409,10 @@ fn a_source_row_becomes_one_change_by_its_kind() {
         (RowKind::UpdateBefore, true, false),
         (RowKind::Delete, true, false),
     ] {
-        let batch = change_batch_of_row(&codec, &string_row(kind, &[Some("a"), None]), id).unwrap();
-        assert_eq!(batch.rows(), 1);
-        assert!(Arc::ptr_eq(batch.schema(), &data_type));
-        let [change] = batch.changes() else {
-            panic!("one change")
-        };
+        let element = change_of_row(&codec, &string_row(kind, &[Some("a"), None]), id).unwrap();
+        assert_eq!(element.rows(), 1);
+        assert!(Arc::ptr_eq(element.schema(), &data_type));
+        let change = element.change();
         assert_eq!(change.id, id.change_id);
         assert_eq!(change.order, id.order);
         assert_eq!(change.trigger, TriggerContext::None);
@@ -425,22 +423,22 @@ fn a_source_row_becomes_one_change_by_its_kind() {
         assert_eq!(transition.before.is_some(), has_before, "{kind:?}");
         assert_eq!(transition.after.is_some(), has_after, "{kind:?}");
         let image = transition.before.or(transition.after).unwrap();
-        assert_eq!(image.value, RowRef { batch: 0, row: 0 });
+        assert_eq!(image.value, RowRef { row: 0 });
         assert_eq!(image.order, id.order);
         assert!(image.original_clock.is_none(), "no event clock is invented");
     }
 }
 
 #[test]
-fn the_row_values_of_a_change_batch_are_the_row_that_was_read() {
+fn the_row_values_of_a_change_are_the_row_that_was_read() {
     let (_, codec) = kv();
-    let batch = change_batch_of_row(
+    let change = change_of_row(
         &codec,
         &string_row(RowKind::Insert, &[Some("key"), Some("value")]),
         identity("t", 0, 0),
     )
     .unwrap();
-    let values: &RecordBatch = &batch.values()[0];
+    let values: &RecordBatch = change.values();
     let k = values
         .column(0)
         .as_any()
@@ -457,16 +455,15 @@ fn the_row_values_of_a_change_batch_are_the_row_that_was_read() {
 
 type Fields<'a> = Option<&'a [Option<&'a str>]>;
 
-fn transitions_batch(codec: &RowCodec, transitions: &[(Fields<'_>, Fields<'_>)]) -> ChangeBatch {
-    // One record batch holds every image; changes are in increasing order.
-    let mut rows = Vec::new();
-    let mut changes = Vec::new();
+/// One change per tuple, each its own element with its own images.
+fn transition_changes(codec: &RowCodec, transitions: &[(Fields<'_>, Fields<'_>)]) -> Vec<Change> {
+    let mut elements = Vec::new();
     for (index, (before, after)) in transitions.iter().enumerate() {
+        let mut rows = Vec::new();
         let mut image = |fields: &[Option<&str>]| {
             rows.push(string_row(RowKind::Insert, fields));
             RowImage {
                 value: RowRef {
-                    batch: 0,
                     row: rows.len() - 1,
                 },
                 original_clock: None,
@@ -475,23 +472,25 @@ fn transitions_batch(codec: &RowCodec, transitions: &[(Fields<'_>, Fields<'_>)])
         };
         let before = before.map(&mut image);
         let after = after.map(&mut image);
-        changes.push(AcceptedChange {
-            id: LogicalChangeId(index as u128),
-            trigger: TriggerContext::None,
-            order: LogicalOrder(index as u128),
-            transitions: vec![RowTransition {
-                row_id: LogicalRowId(index as u128),
-                before,
-                after,
-            }],
-        });
+        elements.push(
+            Change::new(
+                Arc::clone(codec.schema()),
+                codec.rows_to_batch(&rows).unwrap(),
+                AcceptedChange {
+                    id: LogicalChangeId(index as u128),
+                    trigger: TriggerContext::None,
+                    order: LogicalOrder(index as u128),
+                    transitions: vec![RowTransition {
+                        row_id: LogicalRowId(index as u128),
+                        before,
+                        after,
+                    }],
+                },
+            )
+            .unwrap(),
+        );
     }
-    ChangeBatch::new(
-        Arc::clone(codec.schema()),
-        vec![codec.rows_to_batch(&rows).unwrap()],
-        changes,
-    )
-    .unwrap()
+    elements
 }
 
 fn texts(rows: &[GenericRowData]) -> Vec<String> {
@@ -499,9 +498,9 @@ fn texts(rows: &[GenericRowData]) -> Vec<String> {
 }
 
 #[test]
-fn a_sink_writes_each_transition_in_change_order_with_the_kind_it_implies() {
+fn a_sink_writes_each_change_in_stream_order_with_the_kind_it_implies() {
     let (_, codec) = kv();
-    let batch = transitions_batch(
+    let changes = transition_changes(
         &codec,
         &[
             (None, Some(&[Some("a"), Some("1")])),
@@ -509,27 +508,35 @@ fn a_sink_writes_each_transition_in_change_order_with_the_kind_it_implies() {
             (Some(&[Some("a"), Some("2")]), None),
         ],
     );
+    let rows = |upsert| -> Vec<GenericRowData> {
+        changes
+            .iter()
+            .flat_map(|change| rows_of_change(&codec, change, upsert).unwrap())
+            .collect()
+    };
     assert_eq!(
-        texts(&rows_of_change_batch(&codec, &batch, false).unwrap()),
+        texts(&rows(false)),
         ["+I|a|1", "-U|a|1", "+U|a|2", "-D|a|2"]
     );
     // An upsert changelog has no UPDATE_BEFORE.
+    assert_eq!(texts(&rows(true)), ["+I|a|1", "+U|a|2", "-D|a|2"]);
+    // An update is one change whose images travel together.
     assert_eq!(
-        texts(&rows_of_change_batch(&codec, &batch, true).unwrap()),
-        ["+I|a|1", "+U|a|2", "-D|a|2"]
+        texts(&rows_of_change(&codec, &changes[1], false).unwrap()),
+        ["-U|a|1", "+U|a|2"]
     );
 }
 
 #[test]
-fn a_transition_without_images_is_refused_by_the_change_batch_so_the_sink_never_sees_one() {
+fn a_transition_without_images_is_refused_by_the_change_so_the_sink_never_sees_one() {
     let (_, codec) = kv();
-    let batch = codec
+    let values = codec
         .rows_to_batch(&[string_row(RowKind::Insert, &[Some("a"), None])])
         .unwrap();
-    let invalid = ChangeBatch::new(
+    let invalid = Change::new(
         Arc::clone(codec.schema()),
-        vec![batch],
-        vec![AcceptedChange {
+        values,
+        AcceptedChange {
             id: LogicalChangeId(1),
             trigger: TriggerContext::None,
             order: LogicalOrder(1),
@@ -538,13 +545,13 @@ fn a_transition_without_images_is_refused_by_the_change_batch_so_the_sink_never_
                 before: None,
                 after: None,
             }],
-        }],
+        },
     );
     assert!(invalid.is_err());
 }
 
 #[test]
-fn rows_survive_a_trip_through_a_change_batch_except_the_update_split() {
+fn rows_survive_a_trip_through_a_change_except_the_update_split() {
     let (_, codec) = kv();
     for (kind, back) in [
         (RowKind::Insert, RowKind::Insert),
@@ -556,8 +563,8 @@ fn rows_survive_a_trip_through_a_change_batch_except_the_update_split() {
         (RowKind::UpdateBefore, RowKind::Delete),
     ] {
         let row = string_row(kind, &[Some("k"), None]);
-        let batch = change_batch_of_row(&codec, &row, identity("t", 0, 7)).unwrap();
-        let [out] = rows_of_change_batch(&codec, &batch, false)
+        let change = change_of_row(&codec, &row, identity("t", 0, 7)).unwrap();
+        let [out] = rows_of_change(&codec, &change, false)
             .unwrap()
             .try_into()
             .unwrap();

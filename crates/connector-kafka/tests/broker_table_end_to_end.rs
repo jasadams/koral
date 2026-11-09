@@ -1,5 +1,5 @@
 //! The Kafka table connector against a real broker: a source and a sink created from DDL options
-//! through the factory registry, the ChangeBatch bridge between them, and the sink's
+//! through the factory registry, the Change bridge between them, and the sink's
 //! exactly-once commit.
 //!
 //! These tests need podman and the `apache/kafka` image; see `broker-tests`. The engine runtime
@@ -11,7 +11,7 @@
 mod support;
 mod table_support;
 
-use arrow_array::{Array, Date32Array, Decimal128Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, Date32Array, Decimal128Array, Int64Array, StringArray};
 use koral_connector_api::RowKind;
 use koral_connector_api::processing_time::{
     ProcessingTimeCallback, ProcessingTimeService, TimerHandle,
@@ -26,8 +26,8 @@ use koral_connector_kafka::table::{
 use koral_connector_kafka::test_utils::{Broker, SharedBroker};
 use koral_table_factory::data::days_from_civil;
 use koral_types::{
-    AcceptedChange, BoundSchema, ChangeBatch, LogicalChangeId, LogicalOrder, LogicalRowId,
-    RowImage, RowRef, RowTransition, TriggerContext,
+    AcceptedChange, BoundSchema, Change, LogicalChangeId, LogicalOrder, LogicalRowId, RowImage,
+    RowRef, RowTransition, TriggerContext,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -87,7 +87,7 @@ fn read_source(
     registry: Arc<koral_table_factory::FactoryRegistry>,
     schema: koral_table_factory::DataType,
     options: std::collections::BTreeMap<String, String>,
-) -> Vec<ChangeBatch> {
+) -> Vec<Change> {
     let source = create_source_in(registry, schema, options, &[]).unwrap();
     let provider = source
         .as_scan_table_source()
@@ -97,13 +97,13 @@ fn read_source(
     let typed = provider
         .as_source_provider()
         .unwrap()
-        .typed_source::<KafkaSource<ChangeBatch>>()
+        .typed_source::<KafkaSource<Change>>()
         .expect("the engine path recovers the concrete source");
     let mut job = Job::start(typed, runtime, None);
     job.emit_all();
-    let batches = job.records();
+    let changes = job.records();
     job.close();
-    batches
+    changes
 }
 
 fn sink_writer_init() -> WriterInit {
@@ -122,10 +122,10 @@ fn text(
     (utf8(&record.key), utf8(&record.value))
 }
 
-/// The batch with only the columns at `columns`, the ids of the kept columns unchanged: the
+/// The change with only the columns at `columns`, the ids of the kept columns unchanged: the
 /// projection the engine puts between a source and a sink.
-fn project(batch: &ChangeBatch, columns: &[usize]) -> ChangeBatch {
-    let schema = batch.schema();
+fn project(change: &Change, columns: &[usize]) -> Change {
+    let schema = change.schema();
     let fields: Vec<_> = columns
         .iter()
         .map(|c| Arc::new(schema.arrow().field(*c).clone()))
@@ -133,12 +133,8 @@ fn project(batch: &ChangeBatch, columns: &[usize]) -> ChangeBatch {
     let ids = columns.iter().map(|c| schema.fields()[*c]).collect();
     let bound =
         Arc::new(BoundSchema::new(Arc::new(arrow_schema::Schema::new(fields)), ids).unwrap());
-    let values: Vec<RecordBatch> = batch
-        .values()
-        .iter()
-        .map(|v| v.project(columns).unwrap())
-        .collect();
-    ChangeBatch::new(bound, values, batch.changes().to_vec()).unwrap()
+    let values = change.values().project(columns).unwrap();
+    Change::new(bound, values, change.change().clone()).unwrap()
 }
 
 #[test]
@@ -182,7 +178,7 @@ fn csv_rows_travel_from_one_topic_to_another_projected_and_exactly_once() {
         ("format", "csv"),
     ]);
 
-    // ---- source: records to change batches --------------------------------------------------
+    // ---- source: records to changes --------------------------------------------------
     let batches = read_source(
         runtime,
         Arc::clone(&registry),
@@ -192,9 +188,7 @@ fn csv_rows_travel_from_one_topic_to_another_projected_and_exactly_once() {
     assert_eq!(batches.len(), lines.len());
     for (offset, batch) in batches.iter().enumerate() {
         let identity = OffsetIdentity.identify(&input, 0, offset as i64).unwrap();
-        let [change] = batch.changes() else {
-            panic!("one change")
-        };
+        let change = batch.change();
         assert_eq!(change.id, identity.change_id);
         assert_eq!(change.order, identity.order);
         let [transition] = change.transitions.as_slice() else {
@@ -209,7 +203,7 @@ fn csv_rows_travel_from_one_topic_to_another_projected_and_exactly_once() {
             "field ids kept"
         );
     }
-    let column = |batch: &ChangeBatch, c: usize| batch.values()[0].column(c).clone();
+    let column = |batch: &Change, c: usize| batch.values().column(c).clone();
     let ids: Vec<i64> = batches
         .iter()
         .map(|b| {
@@ -287,18 +281,15 @@ fn csv_rows_travel_from_one_topic_to_another_projected_and_exactly_once() {
         source_options,
     );
     assert_eq!(
-        again
-            .iter()
-            .map(|b| b.changes().to_vec())
-            .collect::<Vec<_>>(),
+        again.iter().map(|b| b.change().clone()).collect::<Vec<_>>(),
         batches
             .iter()
-            .map(|b| b.changes().to_vec())
+            .map(|b| b.change().clone())
             .collect::<Vec<_>>()
     );
 
     // ---- sink: the projection (id, price) written with exactly-once ---------------------------
-    let projected: Vec<ChangeBatch> = batches.iter().map(|b| project(b, &[0, 2])).collect();
+    let projected: Vec<Change> = batches.iter().map(|b| project(b, &[0, 2])).collect();
     let sink_schema = projected[0].schema().clone();
     let sink_table = create_sink_in(
         Arc::clone(&registry),
@@ -386,18 +377,17 @@ fn csv_rows_travel_from_one_topic_to_another_projected_and_exactly_once() {
 
 // ---- a changelog with a key ----------------------------------------------------------------
 
-fn kv_batch(
+fn kv_change(
     codec: &RowCodec,
     index: u128,
     before: Option<(&str, &str)>,
     after: Option<(&str, &str)>,
-) -> ChangeBatch {
+) -> Change {
     let mut rows = Vec::new();
     let mut image = |pair: (&str, &str)| {
         rows.push(string_row(RowKind::Insert, &[Some(pair.0), Some(pair.1)]));
         RowImage {
             value: RowRef {
-                batch: 0,
                 row: rows.len() - 1,
             },
             original_clock: None,
@@ -406,10 +396,10 @@ fn kv_batch(
     };
     let before = before.map(&mut image);
     let after = after.map(&mut image);
-    ChangeBatch::new(
+    Change::new(
         Arc::clone(codec.schema()),
-        vec![codec.rows_to_batch(&rows).unwrap()],
-        vec![AcceptedChange {
+        codec.rows_to_batch(&rows).unwrap(),
+        AcceptedChange {
             id: LogicalChangeId(index),
             trigger: TriggerContext::None,
             order: LogicalOrder(index),
@@ -418,7 +408,7 @@ fn kv_batch(
                 before,
                 after,
             }],
-        }],
+        },
     )
     .unwrap()
 }
@@ -454,9 +444,9 @@ fn a_keyed_changelog_is_written_with_its_kinds_and_read_back_with_its_images() {
         .create_writer(sink_writer_init(), Rc::new(NoClock))
         .unwrap();
     for batch in [
-        kv_batch(&codec, 1, None, Some(("a", "1"))),
-        kv_batch(&codec, 2, Some(("a", "1")), Some(("a", "2"))),
-        kv_batch(&codec, 3, Some(("a", "2")), None),
+        kv_change(&codec, 1, None, Some(("a", "1"))),
+        kv_change(&codec, 2, Some(("a", "1")), Some(("a", "2"))),
+        kv_change(&codec, 3, Some(("a", "2")), None),
     ] {
         writer.write(&batch, &Context).unwrap();
     }
@@ -494,8 +484,8 @@ fn a_keyed_changelog_is_written_with_its_kinds_and_read_back_with_its_images() {
     let shape: Vec<(bool, bool, String, String)> = batches
         .iter()
         .map(|b| {
-            let t = &b.changes()[0].transitions[0];
-            let values = &b.values()[0];
+            let t = &b.change().transitions[0];
+            let values = b.values();
             let s = |c: usize| {
                 values
                     .column(c)
@@ -518,18 +508,18 @@ fn a_keyed_changelog_is_written_with_its_kinds_and_read_back_with_its_images() {
         ]
     );
     // And they are in log order.
-    let orders: Vec<_> = batches.iter().map(|b| b.changes()[0].order).collect();
+    let orders: Vec<_> = batches.iter().map(|b| b.change().order).collect();
     assert!(orders.windows(2).all(|w| w[0] < w[1]));
 }
 
-fn csv_batches(codec: &RowCodec, from: i64, count: i64) -> Vec<ChangeBatch> {
+fn csv_changes(codec: &RowCodec, from: i64, count: i64) -> Vec<Change> {
     use koral_table_factory::data::{GenericRowData, Value};
     (from..from + count)
         .map(|n| {
             let mut row = GenericRowData::of_kind(RowKind::Insert, 1);
             row.set_field(0, Some(Value::BigInt(n)));
             let id = OffsetIdentity.identify("restore", 0, n).unwrap();
-            koral_connector_kafka::table::change_batch_of_row(codec, &row, id).unwrap()
+            koral_connector_kafka::table::change_of_row(codec, &row, id).unwrap()
         })
         .collect()
 }
@@ -574,13 +564,13 @@ fn a_restored_table_sink_commits_the_completed_checkpoint_once_and_aborts_the_re
     let mut first = sink
         .create_writer(sink_writer_init(), Rc::new(NoClock))
         .unwrap();
-    for batch in csv_batches(&codec, 0, 3) {
+    for batch in csv_changes(&codec, 0, 3) {
         first.write(&batch, &Context).unwrap();
     }
     first.flush(false).unwrap();
     let committables = first.prepare_commit().unwrap();
     let states = first.snapshot_state(1).unwrap();
-    for batch in csv_batches(&codec, 3, 2) {
+    for batch in csv_changes(&codec, 3, 2) {
         first.write(&batch, &Context).unwrap();
     }
     first.flush(false).unwrap();
@@ -624,7 +614,7 @@ fn a_restored_table_sink_commits_the_completed_checkpoint_once_and_aborts_the_re
     assert_ne!(after.as_deref(), Some("Ongoing"), "{after:?}");
 
     // And it continues: its own checkpoint adds exactly its record.
-    for batch in csv_batches(&codec, 10, 1) {
+    for batch in csv_changes(&codec, 10, 1) {
         second.write(&batch, &Context).unwrap();
     }
     second.flush(false).unwrap();

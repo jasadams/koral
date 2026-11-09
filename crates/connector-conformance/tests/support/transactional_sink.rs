@@ -102,10 +102,10 @@ struct Writer {
 impl SinkWriter for Writer {
     fn write(
         &mut self,
-        batch: &ChangeBatch,
+        change: &Change,
         _context: &dyn koral_connector_api::SinkWriterContext,
     ) -> Result<(), SinkError> {
-        self.rows.extend(values(batch));
+        self.rows.extend(values(change));
         Ok(())
     }
     fn flush(&mut self, _end_of_input: bool) -> Result<(), SinkError> {
@@ -222,55 +222,58 @@ pub fn schema() -> Arc<BoundSchema> {
     )
 }
 
-/// One insert per value; `ordinal` only seeds logical identities.
-pub fn batch(values: &[i64], ordinal: u128) -> ChangeBatch {
-    let schema = schema();
-    let values_batch = RecordBatch::try_new(
-        schema.arrow().clone(),
-        vec![Arc::new(Int64Array::from(values.to_vec()))],
-    )
-    .unwrap();
-    let changes = values
+/// One insert change per value, each its own element; `ordinal` only seeds logical identities.
+pub fn changes(values: &[i64], ordinal: u128) -> Vec<Change> {
+    values
         .iter()
         .enumerate()
-        .map(|(i, _)| AcceptedChange {
-            id: LogicalChangeId(ordinal + i as u128),
-            trigger: TriggerContext::Single {
-                origin: ComponentId(1),
-                clock: EventClock {
-                    timeline: TimelineId(1),
-                    timestamp_nanos: 3,
-                },
-            },
-            order: LogicalOrder(ordinal + i as u128),
-            transitions: vec![RowTransition {
-                row_id: LogicalRowId(ordinal + i as u128),
-                before: None,
-                after: Some(RowImage {
-                    value: RowRef { batch: 0, row: i },
-                    original_clock: Some(EventClock {
-                        timeline: TimelineId(1),
-                        timestamp_nanos: 3,
-                    }),
-                    order: LogicalOrder(ordinal + i as u128),
-                }),
-            }],
-        })
-        .collect();
-    ChangeBatch::new(schema, vec![values_batch], changes).unwrap()
+        .map(|(i, value)| change(*value, ordinal + i as u128))
+        .collect()
 }
 
-pub fn values(batch: &ChangeBatch) -> Vec<i64> {
-    batch
+/// One insert change; `ordinal` only seeds its logical identity.
+pub fn change(value: i64, ordinal: u128) -> Change {
+    let schema = schema();
+    let values = RecordBatch::try_new(
+        schema.arrow().clone(),
+        vec![Arc::new(Int64Array::from(vec![value]))],
+    )
+    .unwrap();
+    let clock = EventClock {
+        timeline: TimelineId(1),
+        timestamp_nanos: 3,
+    };
+    Change::new(
+        schema,
+        values,
+        AcceptedChange {
+            id: LogicalChangeId(ordinal),
+            trigger: TriggerContext::Single {
+                origin: ComponentId(1),
+                clock,
+            },
+            order: LogicalOrder(ordinal),
+            transitions: vec![RowTransition {
+                row_id: LogicalRowId(ordinal),
+                before: None,
+                after: Some(RowImage {
+                    value: RowRef { row: 0 },
+                    original_clock: Some(clock),
+                    order: LogicalOrder(ordinal),
+                }),
+            }],
+        },
+    )
+    .unwrap()
+}
+
+pub fn values(change: &Change) -> Vec<i64> {
+    change
         .values()
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .values()
-                .to_vec()
-        })
-        .collect()
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .values()
+        .to_vec()
 }

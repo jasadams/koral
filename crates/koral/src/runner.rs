@@ -1,6 +1,6 @@
 //! Runs one linear job: source, projection, sink, in this process at parallelism one.
 //!
-//! One thread drives everything. The loop pulls the source, moves batches through the
+//! One thread drives everything. The loop pulls the source, moves records through the
 //! projection into the sink writer, and takes a checkpoint when the interval passes. A
 //! checkpoint is the runtime's: the checkpoint coordinator triggers it, the barrier passes
 //! the chain in one step (source position, writer state and committables are one cut), the
@@ -115,8 +115,8 @@ pub struct JobReport {
     pub checkpoints: Vec<i64>,
     /// How many checkpoints completed and were committed in this run.
     pub checkpoint_count: u64,
-    /// Batches the source emitted in this run.
-    pub batches: u64,
+    /// Records the source emitted in this run: one per change.
+    pub records: u64,
     /// The pointer of the last completed checkpoint, to pass as `restore_from`.
     pub last_checkpoint: Option<PathBuf>,
 }
@@ -231,7 +231,7 @@ struct Run {
     checkpoints: std::collections::VecDeque<i64>,
     checkpoint_count: u64,
     last_pointer: Option<PathBuf>,
-    batches: u64,
+    records: u64,
     closed: bool,
 }
 
@@ -406,28 +406,27 @@ impl Run {
             checkpoints: std::collections::VecDeque::new(),
             checkpoint_count: 0,
             last_pointer: None,
-            batches: 0,
+            records: 0,
             closed: false,
         })
     }
 
     fn drive(&mut self, config: &JobConfig, stop: &StopHandle) -> Result<Outcome, RunError> {
         let mut due = Instant::now() + config.checkpoint_interval;
-        let mut buffer = Vec::new();
         loop {
             if stop.is_stop_requested() {
                 self.checkpoint()?;
                 return Ok(Outcome::Stopped);
             }
             self.tick();
-            match self.source.step(&mut buffer)? {
-                SourceStep::Emitted(_) => self.write_buffered(&mut buffer)?,
+            match self.source.step()? {
+                SourceStep::Record(change, timestamp) => self.write_record(&change, timestamp)?,
+                SourceStep::More => {}
                 SourceStep::Idle => {
                     let wait = due.saturating_duration_since(Instant::now()).min(IDLE_WAIT);
                     self.source.wait_for_data(wait);
                 }
                 SourceStep::End => {
-                    self.write_buffered(&mut buffer)?;
                     let assigned = self.sink.end_input()?;
                     self.checkpoint_after_end(assigned)?;
                     return Ok(Outcome::Finished);
@@ -449,16 +448,15 @@ impl Run {
         self.worker_executor.run_all();
     }
 
-    fn write_buffered(
+    /// One record from the source to the sink writer.
+    fn write_record(
         &mut self,
-        buffer: &mut Vec<koral_types::ChangeBatch>,
+        change: &koral_types::Change,
+        timestamp: Option<i64>,
     ) -> Result<(), RunError> {
-        for batch in buffer.drain(..) {
-            self.batches += 1;
-            let projected = self.adapter.adapt(&batch).map_err(RunError::Sink)?;
-            self.sink.write(&projected)?;
-        }
-        Ok(())
+        let projected = self.adapter.adapt(change).map_err(RunError::Sink)?;
+        self.records += 1;
+        self.sink.write(&projected, timestamp)
     }
 
     /// The final checkpoint of a bounded job. The writer already handed the committer the
@@ -599,7 +597,7 @@ impl Run {
             restored_checkpoint: self.restored_checkpoint,
             checkpoints: self.checkpoints.iter().copied().collect(),
             checkpoint_count: self.checkpoint_count,
-            batches: self.batches,
+            records: self.records,
             last_checkpoint: self.last_pointer.clone(),
         }
     }
