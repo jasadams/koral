@@ -861,7 +861,7 @@ Rust-forced boundaries:
   savepoint branches need `PendingCheckpoint`, the stats tracker, master hooks
   and savepoints; they arrive or remain deferred with those features.
 - Deliberately not ported in the value slice: `CheckpointException` cause
-  constructors (Rust errors have no cause chain), `getInitialTriggeringDelay`
+  constructors (Rust errors have no cause chain)
   (arrives with the scheduler), `JobVertexID.writeTo`/`fromByteBuf` (no Netty),
   the savepoint checkpoint-type/property factories (savepoints deferred) and
   Java serialization of `AbstractID`.

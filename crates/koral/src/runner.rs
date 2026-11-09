@@ -549,9 +549,6 @@ impl Run {
                 job,
                 CheckpointCoordinatorConfiguration::builder()
                     .set_checkpoint_interval(interval)
-                    // The first periodic checkpoint is one interval after the task runs, as the
-                    // job's checkpoints always were; a stop asks for its own at once.
-                    .set_initial_triggering_delay(interval)
                     .set_checkpoint_timeout(CHECKPOINT_TIMEOUT_MS)
                     .set_max_concurrent_checkpoints(1)
                     .build(),

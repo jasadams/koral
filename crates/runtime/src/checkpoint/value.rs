@@ -585,15 +585,25 @@ pub struct CheckpointCoordinatorConfiguration {
     is_exactly_once: bool,
     checkpoint_id_of_ignored_in_flight_data: i64,
     enable_checkpoints_after_tasks_finish: bool,
-    initial_triggering_delay: i64,
+    random: fn(i64, i64) -> i64,
 }
 
 impl CheckpointCoordinatorConfiguration {
-    /// Flink `getInitialTriggeringDelay`: when the scheduler's first checkpoint fires after it
-    /// starts. Flink draws it at random between the minimum pause and the interval; the port
-    /// takes it from the builder and defaults to 0 (see `docs/flink-port.md`).
-    pub const fn initial_triggering_delay(&self) -> i64 {
-        self.initial_triggering_delay
+    /// Flink `getInitialTriggeringDelay` (without `pauseSourcesUntilFirstCheckpoint`, which is not
+    /// ported): a random delay between the minimum pause and the interval, so that the jobs of
+    /// one process do not checkpoint together. The source of randomness is the builder's.
+    pub fn initial_triggering_delay(&self) -> i64 {
+        let upper =
+            self.checkpoint_interval
+                .saturating_add(if self.checkpoint_interval == i64::MAX {
+                    0
+                } else {
+                    1
+                });
+        if self.min_pause_between_checkpoints >= upper {
+            return self.min_pause_between_checkpoints;
+        }
+        (self.random)(self.min_pause_between_checkpoints, upper)
     }
 
     pub fn builder() -> CheckpointCoordinatorConfigurationBuilder {
@@ -660,7 +670,7 @@ pub struct CheckpointCoordinatorConfigurationBuilder {
     is_exactly_once: bool,
     checkpoint_id_of_ignored_in_flight_data: i64,
     enable_checkpoints_after_tasks_finish: bool,
-    initial_triggering_delay: i64,
+    random: fn(i64, i64) -> i64,
 }
 
 impl Default for CheckpointCoordinatorConfigurationBuilder {
@@ -675,7 +685,7 @@ impl Default for CheckpointCoordinatorConfigurationBuilder {
             is_exactly_once: true,
             checkpoint_id_of_ignored_in_flight_data: 0,
             enable_checkpoints_after_tasks_finish: false,
-            initial_triggering_delay: 0,
+            random: system_random,
         }
     }
 }
@@ -691,8 +701,11 @@ impl CheckpointCoordinatorConfigurationBuilder {
         self
     }
 
-    pub fn set_initial_triggering_delay(mut self, delay: i64) -> Self {
-        self.initial_triggering_delay = delay;
+    /// The source of the initial triggering delay: a value in `[low, high)`. The default is the
+    /// system's randomness (Flink's `ThreadLocalRandom.nextLong(low, high)`); a test injects a
+    /// fixed one.
+    pub fn set_random_source(mut self, random: fn(i64, i64) -> i64) -> Self {
+        self.random = random;
         self
     }
 
@@ -752,7 +765,17 @@ impl CheckpointCoordinatorConfigurationBuilder {
             is_exactly_once: self.is_exactly_once,
             checkpoint_id_of_ignored_in_flight_data: self.checkpoint_id_of_ignored_in_flight_data,
             enable_checkpoints_after_tasks_finish: self.enable_checkpoints_after_tasks_finish,
-            initial_triggering_delay: self.initial_triggering_delay,
+            random: self.random,
         }
     }
+}
+
+/// `ThreadLocalRandom.nextLong(low, high)`: a value in `[low, high)`.
+fn system_random(low: i64, high: i64) -> i64 {
+    use std::hash::{BuildHasher, Hasher};
+    let draw = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let span = (i128::from(high) - i128::from(low)).max(1) as u128;
+    low + i64::try_from(u128::from(draw) % span).unwrap_or(0)
 }
