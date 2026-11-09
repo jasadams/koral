@@ -7,6 +7,7 @@
 //! creates no threads.
 #![forbid(unsafe_code)]
 
+pub mod chain;
 pub mod checkpoint;
 pub mod checkpointing;
 pub mod committable;
@@ -16,6 +17,7 @@ pub mod coordination;
 pub mod core;
 pub mod executor_notifier;
 pub mod jobgraph;
+pub mod operators;
 pub mod options;
 pub mod processing_time;
 pub mod sink_writer;

@@ -23,11 +23,13 @@
 //!
 //! These tests need podman; see `crates/connector-kafka/tests/broker-tests`.
 
+#[path = "support/operators.rs"]
+mod operators;
 #[allow(dead_code)]
 #[path = "support/transactional_sink.rs"]
 mod transactional_sink;
 
-use koral_connector_api::sink::{Committer, Sink, WriterInit};
+use koral_connector_api::sink::{Committer, Sink};
 use koral_connector_kafka::sink::{
     DeliveryGuarantee, EndTransactionError, KafkaCommitter, KafkaRecordSerializationSchema,
     KafkaSink, KafkaSinkContext, ProducerRecord, TransactionCoordinatorClient, TransactionEnder,
@@ -42,14 +44,12 @@ use koral_runtime::checkpoint::{
     FinishedTaskStateProvider, JobManagerTaskRestore, RecoveryClaimMode, SavepointRestoreSettings,
     StandaloneCheckpointIdCounter, StandaloneCompletedCheckpointStore, TaskStateSnapshot,
 };
-use koral_runtime::committer::CommitterOperator;
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::ExecutionAttemptId;
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::Executor;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::processing_time::ProcessingTimeService;
-use koral_runtime::sink_writer::SinkWriterOperator;
 use koral_runtime::state::filesystem_checkpoint_storage::FileSystemCheckpointStorage;
 use koral_runtime::state::{
     CheckpointStorage, CheckpointStreamFactory, DefaultOperatorStateBackend,
@@ -57,8 +57,8 @@ use koral_runtime::state::{
 };
 use koral_runtime::test_utils::{TestExecutor, TestProcessingTimeService, TestTimer};
 use koral_types::Change;
+use operators::{CommitterHarness, WriterHarness};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -127,17 +127,19 @@ impl KafkaRecordSerializationSchema<Change> for RowSerializer {
     }
 }
 
-fn sink(bootstrap: &str, topic: &str, prefix: &str) -> KafkaSink<Change> {
+fn sink(bootstrap: &str, topic: &str, prefix: &str) -> Arc<KafkaSink<Change>> {
     let mut properties = Properties::new();
     properties.set_property("bootstrap.servers", bootstrap);
-    KafkaSink::<Change>::builder()
-        .set_kafka_producer_config(&properties)
-        .set_delivery_guarantee(DeliveryGuarantee::ExactlyOnce)
-        .set_transactional_id_prefix(prefix)
-        .set_record_serializer(Arc::new(RowSerializer {
-            topic: topic.to_owned(),
-        }))
-        .build()
+    Arc::new(
+        KafkaSink::<Change>::builder()
+            .set_kafka_producer_config(&properties)
+            .set_delivery_guarantee(DeliveryGuarantee::ExactlyOnce)
+            .set_transactional_id_prefix(prefix)
+            .set_record_serializer(Arc::new(RowSerializer {
+                topic: topic.to_owned(),
+            }))
+            .build(),
+    )
 }
 
 /// Where the committer's process dies.
@@ -314,9 +316,9 @@ impl FailJobCallback for RecordingFailJob {
 // ------------------------------------------------------------- one run of the job
 
 struct Job {
-    sink: KafkaSink<Change>,
-    writer: Option<SinkWriterOperator>,
-    committer: Option<CommitterOperator>,
+    sink: Arc<KafkaSink<Change>>,
+    writer: Option<WriterHarness>,
+    committer: Option<CommitterHarness>,
     writer_state: Option<StateInitializationContext>,
     committer_state: Option<StateInitializationContext>,
     checkpoint_coordinator: Arc<CheckpointCoordinator>,
@@ -327,15 +329,6 @@ struct Job {
     prefix: String,
     crash: Option<CrashPoint>,
     next_ordinal: u128,
-}
-
-fn writer_init() -> WriterInit {
-    WriterInit {
-        subtask: 0,
-        parallelism: 1,
-        restored_checkpoint: None,
-        restored: Vec::new(),
-    }
 }
 
 impl Job {
@@ -416,7 +409,7 @@ impl Job {
             StateInitializationContext::new(None, DefaultOperatorStateBackend::new())
         };
         self.committer = Some(
-            CommitterOperator::open_with_context(
+            CommitterHarness::open_with_context(
                 committer(&self.sink, &self.prefix, self.crash),
                 RETRIES,
                 false,
@@ -432,12 +425,9 @@ impl Job {
             StateInitializationContext::new(None, DefaultOperatorStateBackend::new())
         };
         self.writer = Some(
-            SinkWriterOperator::open_with_context(
-                &self.sink as &dyn Sink,
-                writer_init(),
-                true,
-                Rc::new(TestProcessingTimeService::new()),
-                &writer_context,
+            WriterHarness::open_with_context(
+                Arc::clone(&self.sink) as Arc<dyn Sink>,
+                writer_context.clone(),
             )
             .unwrap(),
         );
@@ -631,15 +621,9 @@ fn a_bounded_job_commits_at_the_end_of_the_input() {
     broker.create_topic(&topic, 3);
     let prefix = unique("prefix");
     let sink = sink(&broker.bootstrap_servers(), &topic, &prefix);
-    let mut writer = SinkWriterOperator::open(
-        &sink as &dyn Sink,
-        writer_init(),
-        true,
-        Rc::new(TestProcessingTimeService::new()),
-    )
-    .unwrap();
+    let mut writer = WriterHarness::open(Arc::clone(&sink) as Arc<dyn Sink>, &[], None).unwrap();
     let mut committer =
-        CommitterOperator::open(committer(&sink, &prefix, None), RETRIES, true, None).unwrap();
+        CommitterHarness::open(committer(&sink, &prefix, None), RETRIES, true, None).unwrap();
     for row in 0..7 {
         writer
             .process_element(&change(row, u128::try_from(row).unwrap() + 1), None)

@@ -1,0 +1,81 @@
+lifecycle	0	[tail]: initialize state
+lifecycle	1	[tail]: open
+lifecycle	2	[middle]: initialize state
+lifecycle	3	[middle]: open
+lifecycle	4	[head]: initialize state
+lifecycle	5	[head]: open
+lifecycle	6	-- an element, a watermark status and a watermark from the head
+lifecycle	7	[head]: element a
+lifecycle	8	[middle]: element a
+lifecycle	9	[tail]: element a
+lifecycle	10	tail output: record a ts 7
+lifecycle	11	[head]: status Idle
+lifecycle	12	[middle]: status Idle
+lifecycle	13	[tail]: status Idle
+lifecycle	14	tail output: status Idle
+lifecycle	15	[head]: status Active
+lifecycle	16	[middle]: status Active
+lifecycle	17	[tail]: status Active
+lifecycle	18	tail output: status Active
+lifecycle	19	[head]: watermark 9
+lifecycle	20	[middle]: watermark 9
+lifecycle	21	[tail]: watermark 9
+lifecycle	22	tail output: watermark 9
+lifecycle	23	-- a checkpoint
+lifecycle	24	[head]: prepare 5
+lifecycle	25	[middle]: prepare 5
+lifecycle	26	[tail]: prepare 5
+lifecycle	27	[tail]: snapshot 5
+lifecycle	28	[middle]: snapshot 5
+lifecycle	29	[head]: snapshot 5
+lifecycle	30	snapshot map order: tail middle head
+lifecycle	31	[tail]: complete 5
+lifecycle	32	[middle]: complete 5
+lifecycle	33	[head]: complete 5
+lifecycle	34	[tail]: aborted 6
+lifecycle	35	[middle]: aborted 6
+lifecycle	36	[head]: aborted 6
+lifecycle	37	-- the end of the input
+lifecycle	38	[head]: end of input
+lifecycle	39	[head]: finish
+lifecycle	40	[middle]: end of input
+lifecycle	41	[middle]: finish
+lifecycle	42	[tail]: end of input
+lifecycle	43	[tail]: finish
+lifecycle	44	-- closing
+lifecycle	45	[tail]: close
+lifecycle	46	[middle]: close
+lifecycle	47	[head]: close
+lifecycle	48	-- a closed chain skips its operators
+finish-without-bounded-input	0	[head]: finish
+finish-without-bounded-input	1	[middle]: finish
+finish-without-bounded-input	2	[tail]: end of input
+finish-without-bounded-input	3	[tail]: finish
+finish-failure	0	[only]: finish
+finish-failure	1	thrown: org.apache.flink.streaming.runtime.tasks.OperatorChainDiffGen$Boom: test exception at finishing <- test exception at finishing
+complete-failures	0	[tail]: complete 3
+complete-failures	1	[middle]: complete 3
+complete-failures	2	[head]: complete 3
+complete-failures	3	thrown: complete failed
+close-failures	0	[tail]: close
+close-failures	1	[middle]: close
+close-failures	2	[head]: close
+close-failures	3	thrown: close failed
+element-failure-one-hop	0	[head]: element x
+element-failure-one-hop	1	[tail]: element x
+element-failure-one-hop	2	thrown: Chained(Could not forward element to next operator) <- boom
+element-failure-two-hops	0	[head]: element x
+element-failure-two-hops	1	[middle]: element x
+element-failure-two-hops	2	[tail]: element x
+element-failure-two-hops	3	thrown: Chained(Could not forward element to next operator) <- Chained(Could not forward element to next operator) <- boom
+chaining-output-statuses	0	input: status Idle
+chaining-output-statuses	1	input: status Active
+chaining-output-statuses	2	input: watermark MAX
+chaining-output-statuses	3	input: record r ts 3
+broadcast-order	0	first: record a ts -
+broadcast-order	1	second: record a ts -
+broadcast-order	2	first: watermark 3
+broadcast-order	3	second: watermark 3
+broadcast-order	4	first: status Idle
+broadcast-order	5	second: status Idle
+broadcast-order	6	an empty broadcast drops

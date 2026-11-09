@@ -1,42 +1,53 @@
-//! The source side of a job: a source, its split coordinator, the reader operator and the
-//! event plumbing between them, driven from the job loop.
+//! The head of a job's operator chain and the task-side plumbing around it: a source, its split
+//! coordinator, the source operator, the event plumbing between them, and the chain that the
+//! operators after it make with it.
 //!
-//! This is the production counterpart of the wiring the conformance tests build by hand. The
-//! composition root registers, per connector, how to obtain the typed source from the created
+//! The stage does not drive an operator by hand. It builds the chain from the source operator
+//! and the [`Downstream`] operators, initializes and opens it, pulls the source (whose output is
+//! the chain's), and asks the chain to prepare, snapshot, notify, finish and close, in the
+//! chain's orders. This is the production counterpart of the wiring the conformance tests build
+//! by hand, and what the stream task replaces. The composition root registers, per connector, how
+//! to obtain the typed source from the created
 //! [`DynamicTableSource`](koral_table_factory::connector::source::DynamicTableSource)
 //! ([`crate::EngineBuilder::source_runtime`]); everything else is generic over the source's
 //! split and enumerator checkpoint types.
 
 use crate::block::block_on_with_timeout;
-use crate::error::RunError;
+use crate::error::{RunError, classify};
+use crate::sink_stage::Downstream;
 use crate::time::{LoopExecutor, LoopProcessingTime};
 use koral_connector_api::config::Configuration;
-use koral_connector_api::eventtime::{TimestampAssigner, Watermark};
-use koral_connector_api::source::{Source, SourceReaderContext, SourceSplit};
+use koral_connector_api::eventtime::TimestampAssigner;
+use koral_connector_api::source::{Source, SourceReader, SourceReaderContext, SourceSplit};
 use koral_connector_api::{SimpleVersionedSerializer, SourceEvent};
-use koral_runtime::checkpoint::OperatorSubtaskState;
+use koral_runtime::chain::{
+    OperatorEventDispatcher, RegularOperatorChain, TaskOperatorEventGateway,
+};
+use koral_runtime::checkpointing::OperatorSnapshotFutures;
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{
-    AcknowledgeCheckpointEvent, Context, CoordinatorExecutor, ExecutionAttemptId, JobId,
-    OperatorCoordinatorCheckpointContext, OperatorCoordinatorHolder, OperatorEvent, SubtaskAccess,
-    SubtaskAccessFactory,
+    Context, CoordinatorExecutor, ExecutionAttemptId, JobId, OperatorCoordinatorCheckpointContext,
+    OperatorCoordinatorHolder, OperatorEvent, SubtaskAccess, SubtaskAccessFactory,
 };
 use koral_runtime::executor_notifier::{Executor, ScheduledExecutor};
 use koral_runtime::jobgraph::OperatorId;
+use koral_runtime::operators::{
+    OperatorEventHandler, StopMode, StreamOperatorParameters, StreamTaskStateInitializer,
+};
 use koral_runtime::source::coordinator::{SourceCoordinator, SourceCoordinatorContext};
 use koral_runtime::source::event::{RequestSplitEvent, SourceEventWrapper};
-use koral_runtime::source::operator::{DataInputStatus, OperatorEventGateway, SourceOperator};
-use koral_runtime::source::output::{DataOutput, SharedDataOutput};
+use koral_runtime::source::operator::{DataInputStatus, ReaderCloser, SourceOperator};
+use koral_runtime::source::output::{AsyncDataOutputToOutput, SharedDataOutput};
 use koral_runtime::source::timestamps::NoOpTimestampsAndWatermarks;
 use koral_runtime::source::tracker::SplitAssignmentTracker;
-use koral_runtime::state::{CheckpointStreamFactory, StateInitializationContext};
-use koral_runtime::streamrecord::StreamRecord;
-use koral_runtime::watermarkstatus::WatermarkStatus;
+use koral_runtime::state::CheckpointStreamFactory;
+use koral_runtime::stream_task::{CheckpointBarrier, InputEvent};
 use koral_types::Change;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::io;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,10 +56,8 @@ use std::time::Duration;
 /// What one step of the source did.
 #[derive(Debug)]
 pub enum SourceStep {
-    /// The operator emitted one record (Flink's `emitNext` emits at most one per call), with
-    /// the record's own timestamp if it has one.
-    Record(Change, Option<i64>),
-    /// The operator emitted nothing but more input is available: step again.
+    /// The operator emitted something (Flink's `emitNext` emits at most one record per call,
+    /// through the chain) or nothing but more input is available: step again.
     More,
     /// Nothing is available now; wait with [`SourceStage::wait_for_data`].
     Idle,
@@ -56,40 +65,49 @@ pub enum SourceStep {
     End,
 }
 
-/// What the source side of a job offers the loop.
+/// What the head of the chain and its plumbing offer the job loop.
 pub trait SourceStage {
     /// The coordinator's participation in checkpoints.
     fn coordinator_context(&self) -> Arc<dyn OperatorCoordinatorCheckpointContext>;
 
-    /// Registers the reader's state, restored from `context`. Call before [`Self::start`].
-    fn initialize_state(&mut self, context: StateInitializationContext) -> Result<(), RunError>;
-
-    /// Starts the coordinator, registers the reader and opens the operator.
-    fn start(&mut self) -> Result<(), RunError>;
+    /// Starts the coordinator, builds the chain that the source operator heads with the
+    /// `downstream` operators, then initializes and opens every operator of the chain, from the
+    /// last to the first, with the state `initializer` gives each.
+    fn start(
+        &mut self,
+        downstream: Downstream,
+        initializer: &dyn StreamTaskStateInitializer,
+    ) -> Result<(), RunError>;
 
     /// Delivers every event the reader has sent to the coordinator, and the coordinator's
     /// replies, so a checkpoint cuts the coordinator after them.
     fn drain_events(&mut self) -> Result<(), RunError>;
 
-    /// Moves events between the reader and its coordinator, then pulls once.
+    /// Moves events between the reader and its coordinator, then pulls once. What the source
+    /// emits goes through the chain.
     fn step(&mut self) -> Result<SourceStep, RunError>;
 
     /// Waits up to `timeout` for the reader to have data. Returns whether it has.
     fn wait_for_data(&mut self, timeout: Duration) -> bool;
 
-    /// The barrier: delivers the events the coordinator sent before it took its state,
-    /// snapshots the reader and acknowledges to the coordinator.
+    /// The end of the bounded input: the operators after the source end their input and finish.
+    fn end_of_input(&mut self) -> Result<(), RunError>;
+
+    /// The barrier: delivers the events the coordinator sent before it took its state, then the
+    /// chain prepares, broadcasts the barrier, snapshots every operator through `storage`, and
+    /// acknowledges to the coordinator.
     fn snapshot(
         &mut self,
         checkpoint_id: i64,
-        factory: &dyn CheckpointStreamFactory,
-    ) -> Result<OperatorSubtaskState, RunError>;
+        timestamp: i64,
+        storage: &dyn CheckpointStreamFactory,
+    ) -> Result<BTreeMap<OperatorId, OperatorSnapshotFutures>, RunError>;
 
-    /// The checkpoint is durable.
+    /// The checkpoint is durable: every operator is told, and the committer commits it.
     fn notify_checkpoint_complete(&mut self, checkpoint_id: i64) -> Result<(), RunError>;
 
-    /// Closes the reader and the coordinator.
-    fn close(&mut self);
+    /// Closes the operators of the chain and the coordinator.
+    fn close(&mut self) -> Result<(), RunError>;
 }
 
 /// What the loop gives a source stage at construction.
@@ -131,13 +149,18 @@ impl Context for JobContext {
     }
 }
 
-/// Operator to coordinator.
+/// Operator to coordinator: what the chain's event dispatcher sends goes to the outbox, which the
+/// stage moves to the coordinator. There is one coordinator, so the operator's id is not needed.
 struct OperatorGateway {
     outbox: EventQueue,
 }
 
-impl OperatorEventGateway for OperatorGateway {
-    fn send_event_to_coordinator(&self, event: Box<dyn OperatorEvent>) {
+impl TaskOperatorEventGateway for OperatorGateway {
+    fn send_operator_event_to_coordinator(
+        &self,
+        _operator: OperatorId,
+        event: Box<dyn OperatorEvent>,
+    ) {
         self.outbox.lock().expect("outbox").push_back(event);
     }
 }
@@ -242,34 +265,12 @@ impl TimestampAssigner<Change> for RecordTimestamps {
     }
 }
 
-/// The one record of the current `emitNext` call, with its timestamp.
-type EmittedSlot = Rc<RefCell<Option<(Change, Option<i64>)>>>;
-
-/// The operator's output: the one record of the current `emitNext` call.
-struct Collector {
-    slot: EmittedSlot,
-}
-
-impl DataOutput<Change> for Collector {
-    fn emit_record(&mut self, record: &StreamRecord<Change>) -> io::Result<()> {
-        let mut slot = self.slot.borrow_mut();
-        if slot.is_some() {
-            return Err(io::Error::other(
-                "the source emitted two records in one step",
-            ));
-        }
-        let timestamp = record.has_timestamp().then(|| record.timestamp());
-        *slot = Some((record.value().clone(), timestamp));
-        Ok(())
-    }
-
-    fn emit_watermark(&mut self, _watermark: Watermark) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn emit_watermark_status(&mut self, _status: WatermarkStatus) -> io::Result<()> {
-        Ok(())
-    }
+/// Drives the reader's asynchronous close to completion on the job thread. The reader's close
+/// completes without further input.
+fn reader_closer() -> ReaderCloser {
+    Rc::new(|mut closing: Pin<Box<dyn Future<Output = ()> + '_>>| {
+        block_on_with_timeout(closing.as_mut(), Duration::from_secs(30));
+    })
 }
 
 /// A source stage over a typed source of changes.
@@ -277,17 +278,22 @@ pub struct TypedSourceStage<S: Source<Record = Change> + 'static>
 where
     S::Split: SourceSplit + Clone + PartialEq,
 {
+    operator_id: OperatorId,
+    processing_time: LoopProcessingTime,
     coordinator_executor: Arc<LoopExecutor>,
     worker_executor: Arc<LoopExecutor>,
     subtask_ready: Arc<AtomicBool>,
     holder: Arc<OperatorCoordinatorHolder>,
-    operator: SourceOperator<Change, S::Split>,
-    output: SharedDataOutput<Change>,
-    emitted: EmittedSlot,
+    /// The reader, until the source operator takes it at `start`.
+    reader: Option<Box<dyn SourceReader<Change, S::Split>>>,
+    split_serializer: Arc<dyn SimpleVersionedSerializer<S::Split> + Send + Sync>,
+    /// Built at `start`, from the source operator and the downstream operators.
+    chain: Option<RegularOperatorChain<Change, SourceOperator<Change, S::Split>>>,
+    /// What the source operator's `emitNext` emits into: the chain's main operator output.
+    data_output: Option<SharedDataOutput<Change>>,
     outbox: EventQueue,
     inbox: EventQueue,
     failures: Arc<Mutex<Vec<String>>>,
-    state: Option<StateInitializationContext>,
     closed: bool,
 }
 
@@ -296,8 +302,8 @@ where
     S: Source<Record = Change> + 'static,
     S::Split: SourceSplit + Clone + PartialEq,
 {
-    /// Builds the coordinator and the reader of `source`. A reader that needs an async
-    /// runtime is created here, so the caller must have entered it.
+    /// Builds the coordinator, the reader of `source` and the chain it heads. A reader that needs
+    /// an async runtime is created here, so the caller must have entered it.
     pub fn new(source: Arc<S>, context: &StageContext) -> Result<Self, RunError> {
         let failures = Arc::new(Mutex::new(Vec::new()));
         let typed: Arc<
@@ -337,38 +343,74 @@ where
                 outbox: Arc::clone(&outbox),
             }) as Rc<dyn SourceReaderContext>)
             .map_err(|error| RunError::Source(error.to_string()))?;
-        let operator = SourceOperator::new(
-            reader,
-            Rc::new(SerializerAdapter(typed.split_serializer())),
-            Rc::new(OperatorGateway {
-                outbox: Arc::clone(&outbox),
-            }),
-            Box::new(NoOpTimestampsAndWatermarks::new(Rc::new(RefCell::new(
-                RecordTimestamps,
-            )))),
-            Rc::new(context.processing_time.clone()),
-            0,
-            "localhost".to_owned(),
-            false,
-        );
-        let emitted = Rc::new(RefCell::new(None));
-        let output: SharedDataOutput<Change> = Rc::new(RefCell::new(Collector {
-            slot: Rc::clone(&emitted),
-        }));
+
         Ok(Self {
+            operator_id: context.operator_id,
+            processing_time: context.processing_time.clone(),
             coordinator_executor: Arc::clone(&context.coordinator_executor),
             worker_executor: Arc::clone(&context.worker_executor),
             subtask_ready,
             holder,
-            operator,
-            output,
-            emitted,
+            reader: Some(reader),
+            split_serializer: typed.split_serializer(),
+            chain: None,
+            data_output: None,
             outbox,
             inbox,
             failures,
-            state: None,
             closed: false,
         })
+    }
+
+    fn chain(
+        &mut self,
+    ) -> Result<&mut RegularOperatorChain<Change, SourceOperator<Change, S::Split>>, RunError> {
+        self.chain
+            .as_mut()
+            .ok_or(RunError::Internal("the source stage was not started"))
+    }
+
+    /// Builds the source operator and the chain it heads: the operator emits into the first of the
+    /// `downstream` operators' chaining outputs, and the chain's event dispatcher routes the
+    /// coordinator's events to it and its requests to the coordinator.
+    fn build_chain(&mut self, downstream: Downstream) -> Result<(), RunError> {
+        let reader = self
+            .reader
+            .take()
+            .ok_or(RunError::Internal("the source stage was already started"))?;
+        let dispatcher = Rc::new(OperatorEventDispatcher::new(Rc::new(OperatorGateway {
+            outbox: Arc::clone(&self.outbox),
+        })));
+        let operator = Rc::new(RefCell::new(SourceOperator::new(
+            StreamOperatorParameters::new(self.operator_id, Rc::clone(&downstream.output))
+                .with_processing_time_service(Rc::new(self.processing_time.clone())),
+            reader,
+            Rc::new(SerializerAdapter(Arc::clone(&self.split_serializer))),
+            dispatcher.get_operator_event_gateway(self.operator_id),
+            Box::new(NoOpTimestampsAndWatermarks::new(Rc::new(RefCell::new(
+                RecordTimestamps,
+            )))),
+            0,
+            "localhost".to_owned(),
+            false,
+            reader_closer(),
+        )));
+        dispatcher.register_event_handler(
+            self.operator_id,
+            Rc::clone(&operator) as Rc<RefCell<dyn OperatorEventHandler>>,
+        );
+        let chain = RegularOperatorChain::new(
+            downstream.operators,
+            operator,
+            downstream.output,
+            Vec::new(),
+            dispatcher,
+        );
+        self.data_output = Some(Rc::new(RefCell::new(AsyncDataOutputToOutput::new(
+            Rc::clone(chain.main_operator_output()),
+        ))));
+        self.chain = Some(chain);
+        Ok(())
     }
 
     fn check_failures(&self) -> Result<(), RunError> {
@@ -376,6 +418,20 @@ where
         match failures.first() {
             Some(cause) => Err(RunError::Source(cause.clone())),
             None => Ok(()),
+        }
+    }
+
+    /// Hands the events the coordinator sent to the operator they are for, through the chain.
+    fn deliver_inbox(&mut self) -> Result<(), RunError> {
+        loop {
+            let event = self.inbox.lock().expect("inbox").pop_front();
+            let Some(event) = event else {
+                return Ok(());
+            };
+            let operator_id = self.operator_id;
+            self.chain()?
+                .dispatch_operator_event(operator_id, event)
+                .map_err(|_| RunError::Internal("an event reached an operator with no handler"))?;
         }
     }
 
@@ -396,13 +452,9 @@ where
             }
             self.coordinator_executor.run_all();
             self.worker_executor.run_all();
-            loop {
-                let event = self.inbox.lock().expect("inbox").pop_front();
-                let Some(event) = event else {
-                    break;
-                };
+            if !self.inbox.lock().expect("inbox").is_empty() {
                 progress = true;
-                self.operator.handle_operator_event(event);
+                self.deliver_inbox()?;
             }
             if !progress {
                 break;
@@ -410,6 +462,11 @@ where
         }
         self.check_failures()
     }
+}
+
+/// A failure of the chain in `operation`, when nothing in it says which side of the sink failed.
+fn failed(operation: &'static str) -> impl FnOnce(String) -> RunError {
+    move |cause| RunError::Checkpoint { operation, cause }
 }
 
 impl<S> SourceStage for TypedSourceStage<S>
@@ -421,15 +478,14 @@ where
         Arc::clone(&self.holder) as Arc<dyn OperatorCoordinatorCheckpointContext>
     }
 
-    fn initialize_state(&mut self, context: StateInitializationContext) -> Result<(), RunError> {
-        self.operator
-            .initialize_state_from_context(&context)
-            .map_err(|error| RunError::Restore(error.to_string()))?;
-        self.state = Some(context);
-        Ok(())
-    }
-
-    fn start(&mut self) -> Result<(), RunError> {
+    fn start(
+        &mut self,
+        downstream: Downstream,
+        initializer: &dyn StreamTaskStateInitializer,
+    ) -> Result<(), RunError> {
+        self.build_chain(downstream)?;
+        // The coordinator runs before the task's operators, as in Flink: the job master starts
+        // it, then the task initializes and opens its operators and the reader registers.
         let holder = Arc::clone(&self.holder);
         self.coordinator_executor
             .execute(Box::new(move || holder.start()));
@@ -439,9 +495,9 @@ where
         self.coordinator_executor
             .execute(Box::new(move || holder.subtask_ready(0)));
         self.coordinator_executor.run_all();
-        self.operator
-            .open()
-            .map_err(|error| RunError::Source(error.to_string()))?;
+        self.chain()?
+            .initialize_state_and_open_operators(initializer)
+            .map_err(|error| classify(error.as_ref(), RunError::Restore))?;
         self.pump()
     }
 
@@ -451,13 +507,15 @@ where
 
     fn step(&mut self) -> Result<SourceStep, RunError> {
         self.pump()?;
-        let status = self
-            .operator
-            .emit_next(Rc::clone(&self.output))
-            .map_err(|error| RunError::Source(error.to_string()))?;
-        if let Some((change, timestamp)) = self.emitted.borrow_mut().take() {
-            return Ok(SourceStep::Record(change, timestamp));
-        }
+        let output = self
+            .data_output
+            .clone()
+            .ok_or(RunError::Internal("the source stage was not started"))?;
+        let main = Rc::clone(self.chain()?.main_operator());
+        let status = main
+            .borrow_mut()
+            .emit_next(output)
+            .map_err(|error| classify(error.as_ref(), RunError::Source))?;
         Ok(match status {
             DataInputStatus::MoreAvailable => SourceStep::More,
             DataInputStatus::NothingAvailable => SourceStep::Idle,
@@ -469,78 +527,79 @@ where
     }
 
     fn wait_for_data(&mut self, timeout: Duration) -> bool {
-        let mut available = self.operator.is_available();
+        let Some(chain) = self.chain.as_ref() else {
+            return false;
+        };
+        let mut available = chain.main_operator().borrow_mut().is_available();
         block_on_with_timeout(pin!(&mut available), timeout)
+    }
+
+    fn end_of_input(&mut self) -> Result<(), RunError> {
+        let chain = self.chain()?;
+        chain
+            .end_input(1)
+            .and_then(|()| chain.finish_operators(StopMode::Drain))
+            .map_err(|error| classify(error.as_ref(), failed("finish")))
     }
 
     fn snapshot(
         &mut self,
         checkpoint_id: i64,
-        factory: &dyn CheckpointStreamFactory,
-    ) -> Result<OperatorSubtaskState, RunError> {
+        timestamp: i64,
+        storage: &dyn CheckpointStreamFactory,
+    ) -> Result<BTreeMap<OperatorId, OperatorSnapshotFutures>, RunError> {
         // The barrier reaches the reader after every event the coordinator sent before it took
         // its state; the event valve holds the later ones back until the acknowledgement.
-        loop {
-            let event = self.inbox.lock().expect("inbox").pop_front();
-            let Some(event) = event else {
-                break;
-            };
-            self.operator.handle_operator_event(event);
-        }
-        let checkpoint = u64::try_from(checkpoint_id)
-            .map_err(|_| RunError::Internal("a negative checkpoint id"))?;
-        self.operator
-            .snapshot_state_to_context(checkpoint)
-            .map_err(|error| RunError::Checkpoint {
-                operation: "source snapshot",
-                cause: error.to_string(),
-            })?;
-        let state = self
-            .state
-            .as_ref()
-            .ok_or(RunError::Internal("the source state was not initialized"))?;
-        let snapshot = state
-            .operator_state_store()
-            .snapshot(factory)
-            .map_err(|error| RunError::Checkpoint {
-                operation: "source state write",
-                cause: error.to_string(),
-            })?
-            .ok_or(RunError::Internal("the source produced no state"))?;
-        let holder = Arc::clone(&self.holder);
-        self.coordinator_executor.execute(Box::new(move || {
-            holder.handle_event_from_operator(
-                0,
-                0,
-                Box::new(AcknowledgeCheckpointEvent::new(checkpoint_id)),
-            );
-        }));
-        self.coordinator_executor.run_all();
-        self.check_failures()?;
-        Ok(snapshot)
+        self.deliver_inbox()?;
+        let chain = self.chain()?;
+        chain
+            .prepare_snapshot_pre_barrier(checkpoint_id)
+            .and_then(|()| {
+                chain.broadcast_event(InputEvent::Barrier(CheckpointBarrier::new(
+                    checkpoint_id,
+                    timestamp,
+                )))
+            })
+            .map_err(|error| classify(error.as_ref(), failed("snapshot")))?;
+        let mut snapshots = BTreeMap::new();
+        chain
+            .snapshot_state(checkpoint_id, timestamp, storage, &mut snapshots)
+            .map_err(|error| classify(error.as_ref(), failed("snapshot")))?;
+        // The chain told the coordinator that the task acknowledges the checkpoint; deliver it.
+        self.pump()?;
+        Ok(snapshots)
     }
 
     fn notify_checkpoint_complete(&mut self, checkpoint_id: i64) -> Result<(), RunError> {
         self.coordinator_executor.run_all();
-        let checkpoint = u64::try_from(checkpoint_id)
-            .map_err(|_| RunError::Internal("a negative checkpoint id"))?;
-        self.operator.notify_checkpoint_complete(checkpoint);
+        self.chain()?
+            .notify_checkpoint_complete(checkpoint_id)
+            .map_err(|error| classify(error.as_ref(), failed("complete")))?;
         self.pump()
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> Result<(), RunError> {
         if self.closed {
-            return;
+            return Ok(());
         }
         self.closed = true;
-        let mut closing = self.operator.close();
-        // The reader's close is asynchronous but completes without further input.
-        block_on_with_timeout(pin!(&mut closing), Duration::from_secs(30));
-        drop(closing);
+        let closed = match self.chain.as_mut() {
+            Some(chain) => chain
+                .close_all_operators()
+                .map_err(|error| classify(error.as_ref(), failed("close"))),
+            // Never started: the reader exists but no operator took it.
+            None => {
+                if let Some(mut reader) = self.reader.take() {
+                    reader_closer()(reader.close());
+                }
+                Ok(())
+            }
+        };
         let holder = Arc::clone(&self.holder);
         self.coordinator_executor
             .execute(Box::new(move || holder.close()));
         self.coordinator_executor.run_all();
+        closed
     }
 }
 
@@ -549,8 +608,8 @@ where
     S: Source<Record = Change> + 'static,
     S::Split: SourceSplit + Clone + PartialEq,
 {
-    /// A stage abandoned by an early failure still closes its reader and coordinator.
+    /// A stage abandoned by an early failure still closes its operators and coordinator.
     fn drop(&mut self) {
-        SourceStage::close(self);
+        let _ = SourceStage::close(self);
     }
 }

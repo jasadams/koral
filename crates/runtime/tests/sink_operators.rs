@@ -34,11 +34,22 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use koral_connector_api::*;
 use koral_runtime::{
-    committable::{CollectorError, CommittableCollector, CommittableMessage},
+    committable::{
+        CollectorError, CommittableCollector, CommittableCollectorSerializer, CommittableMessage,
+    },
     committer::CommitterOperator,
+    jobgraph::OperatorId,
+    operators::{
+        BoundedOneInput, Input, OperatorError, Output, StreamOperator, StreamOperatorParameters,
+    },
     sink_writer::SinkWriterOperator,
+    state::{DefaultOperatorStateBackend, FunctionSnapshotContext, StateInitializationContext},
+    streamrecord::{StreamElement, StreamRecord},
+    test_utils::{CollectingOutput, TestProcessingTimeService},
 };
 use koral_types::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 fn change(value: i64) -> Change {
@@ -169,22 +180,115 @@ fn writer_init(
     }
 }
 
-fn open_writer(
+/// Flink's `SinkV2SinkWriterOperatorTest` fixture: the operator, and what it emitted downstream.
+struct Writer {
+    op: SinkWriterOperator,
+    out: Rc<RefCell<CollectingOutput<CommittableMessage>>>,
+}
+
+struct BytesSerializer;
+
+impl SimpleVersionedSerializer<Vec<u8>> for BytesSerializer {
+    fn version(&self) -> i32 {
+        0
+    }
+    fn serialize(&self, value: &Vec<u8>) -> std::io::Result<Vec<u8>> {
+        Ok(value.clone())
+    }
+    fn deserialize(&self, _version: i32, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+}
+
+/// The context of a restored (or fresh) writer: `restored` states in the `writer_raw_states` list.
+fn writer_context(
+    restored_checkpoint: Option<i64>,
+    restored: &[Vec<u8>],
+) -> StateInitializationContext {
+    let backend = DefaultOperatorStateBackend::new();
+    backend
+        .get_list_state("writer_raw_states", Rc::new(BytesSerializer))
+        .update(restored)
+        .unwrap();
+    StateInitializationContext::new(restored_checkpoint, backend)
+}
+
+fn writer_with_context(
     probe: &Arc<Mutex<WriterProbe>>,
     committer: bool,
-    init: WriterInit,
-) -> SinkWriterOperator {
-    let sink = FakeSink {
+    subtask: usize,
+    context: &StateInitializationContext,
+) -> Writer {
+    let sink = Arc::new(FakeSink {
         probe: probe.clone(),
         committer,
-    };
-    SinkWriterOperator::open(
-        &sink,
-        init,
+    });
+    let out = Rc::new(RefCell::new(CollectingOutput::<CommittableMessage>::new()));
+    let output: Rc<RefCell<dyn Output<CommittableMessage>>> = out.clone();
+    let mut op = SinkWriterOperator::new(
+        StreamOperatorParameters::new(OperatorId::new(2), output)
+            .with_processing_time_service(Rc::new(TestProcessingTimeService::new())),
+        sink,
+        subtask,
+        3,
         committer,
-        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
-    )
-    .unwrap()
+    );
+    op.initialize_operator_state(context).unwrap();
+    Writer { op, out }
+}
+
+/// A writer restored from `restored_checkpoint` with `restored` states, as `writer_init` says.
+fn open_writer(probe: &Arc<Mutex<WriterProbe>>, committer: bool, init: WriterInit) -> Writer {
+    let context = writer_context(init.restored_checkpoint.map(|id| id as i64), &init.restored);
+    writer_with_context(probe, committer, init.subtask, &context)
+}
+
+impl Writer {
+    /// What the operator has emitted since the last call.
+    fn drain(&self) -> Vec<CommittableMessage> {
+        let elements = self.out.borrow_mut().take();
+        elements
+            .into_iter()
+            .map(|element| match element {
+                StreamElement::Record(record) => record.into_value(),
+                other => panic!("the writer emitted {other:?} instead of a committable"),
+            })
+            .collect()
+    }
+
+    fn process_element(
+        &mut self,
+        change: &Change,
+        timestamp: Option<i64>,
+    ) -> Result<(), OperatorError> {
+        let record = match timestamp {
+            Some(timestamp) => StreamRecord::with_timestamp(change.clone(), timestamp),
+            None => StreamRecord::new(change.clone()),
+        };
+        self.op.process_element(&record)
+    }
+
+    fn process_watermark(&mut self, watermark: Watermark) -> Result<(), OperatorError> {
+        self.op.process_watermark(watermark)
+    }
+
+    fn prepare_snapshot_pre_barrier(
+        &mut self,
+        checkpoint: i64,
+    ) -> Result<Vec<CommittableMessage>, OperatorError> {
+        self.op.prepare_snapshot_pre_barrier(checkpoint)?;
+        Ok(self.drain())
+    }
+
+    fn end_input(&mut self) -> Result<Vec<CommittableMessage>, OperatorError> {
+        self.op.end_input()?;
+        Ok(self.drain())
+    }
+
+    fn snapshot_state(&mut self, checkpoint: i64) -> Result<(), OperatorError> {
+        self.op
+            .snapshot_operator_state(&FunctionSnapshotContext::new(checkpoint, 0))
+    }
 }
 
 #[test]
@@ -319,12 +423,28 @@ fn end_of_input_follows_the_last_barrier_checkpoint() {
 fn end_of_input_does_not_commit_when_checkpointing_decides() {
     let committer = ScriptedCommitter::accept();
     let attempts = committer.attempts.clone();
-    let mut op = CommitterOperator::open(Box::new(committer), 0, false, None).unwrap();
+    // Flink's `isCheckpointingEnabled` and not batch mode: the final checkpoint commits.
+    let mut op = CommitterOperator::new(
+        StreamOperatorParameters::new(
+            OperatorId::new(3),
+            Rc::new(RefCell::new(CollectingOutput::<CommittableMessage>::new())),
+        ),
+        Box::new(committer),
+        0,
+        false,
+    );
+    op.initialize_operator_state(&StateInitializationContext::new(
+        None,
+        DefaultOperatorStateBackend::new(),
+    ))
+    .unwrap();
+    let mut op = CommitterHarness { op };
     op.process_message(summary(0, 1, 1)).unwrap();
     op.process_message(committable(0, 1, b"x")).unwrap();
-    assert_eq!(op.end_input().unwrap().committed, 0);
+    op.end_input().unwrap();
     assert!(attempts.lock().unwrap().is_empty());
-    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 1);
+    op.notify_checkpoint_complete(1).unwrap();
+    assert_eq!(attempts.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -352,17 +472,6 @@ fn element_after_end_of_input_is_refused() {
     writer.end_input().unwrap();
     assert!(writer.process_element(&change(1), None).is_err());
     assert_eq!(probe.lock().unwrap().writes, 0);
-}
-
-#[test]
-fn snapshot_state_returns_writer_states() {
-    let probe = Arc::new(Mutex::new(WriterProbe::default()));
-    probe.lock().unwrap().states = vec![b"offset-5".to_vec()];
-    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
-    assert_eq!(
-        writer.snapshot_state(5).unwrap(),
-        vec![b"offset-5".to_vec()]
-    );
 }
 
 /// Committer whose behaviour is a closure over the request batch.
@@ -397,8 +506,81 @@ impl Committer for ScriptedCommitter {
     }
 }
 
-fn committer_op(committer: ScriptedCommitter, retries: u32) -> CommitterOperator {
-    CommitterOperator::open(Box::new(committer), retries, true, None).unwrap()
+/// Flink's `SinkV2CommitterOperatorTest` fixture.
+struct CommitterHarness {
+    op: CommitterOperator,
+}
+
+fn committer_operator(committer: Box<dyn Committer>, retries: u32) -> CommitterOperator {
+    let output: Rc<RefCell<dyn Output<CommittableMessage>>> =
+        Rc::new(RefCell::new(CollectingOutput::<CommittableMessage>::new()));
+    CommitterOperator::new(
+        StreamOperatorParameters::new(OperatorId::new(3), output),
+        committer,
+        retries,
+        true,
+    )
+}
+
+/// A committer operator with no restored state, in batch mode.
+fn committer_op(committer: ScriptedCommitter, retries: u32) -> CommitterHarness {
+    committer_with_context(
+        Box::new(committer),
+        retries,
+        &StateInitializationContext::new(None, DefaultOperatorStateBackend::new()),
+    )
+    .unwrap()
+}
+
+fn committer_with_context(
+    committer: Box<dyn Committer>,
+    retries: u32,
+    context: &StateInitializationContext,
+) -> Result<CommitterHarness, OperatorError> {
+    let mut op = committer_operator(committer, retries);
+    op.initialize_operator_state(context)?;
+    Ok(CommitterHarness { op })
+}
+
+/// The context of a committer restored from `checkpoint` with `collector` as its state.
+fn collector_context(
+    collector: &CommittableCollector,
+    checkpoint: i64,
+) -> StateInitializationContext {
+    let backend = DefaultOperatorStateBackend::new();
+    backend
+        .get_list_state(
+            "streaming_committer_raw_states",
+            Rc::new(CommittableCollectorSerializer::new()),
+        )
+        .add(collector)
+        .unwrap();
+    StateInitializationContext::new(Some(checkpoint), backend)
+}
+
+impl CommitterHarness {
+    fn process_message(&mut self, message: CommittableMessage) -> Result<(), CollectorError> {
+        self.op
+            .process_element(&StreamRecord::new(message))
+            .map_err(|error| {
+                *error
+                    .downcast::<CollectorError>()
+                    .expect("a collector error")
+            })
+    }
+
+    fn notify_checkpoint_complete(&mut self, checkpoint: i64) -> Result<(), OperatorError> {
+        self.op.notify_checkpoint_complete(checkpoint)
+    }
+
+    fn end_input(&mut self) -> Result<(), OperatorError> {
+        self.op.end_input()
+    }
+
+    /// What a checkpoint would write: the checkpoints still waiting to be committed.
+    fn pending_checkpoints(&self) -> Vec<u64> {
+        self.op.collector().checkpoints_up_to(u64::MAX)
+    }
 }
 
 fn summary(subtask: usize, checkpoint: u64, committables: usize) -> CommittableMessage {
@@ -440,9 +622,7 @@ fn complete_checkpoint_commits_every_committable() {
     op.process_message(committable(1, 1, b"3")).unwrap();
     op.process_message(committable(2, 1, b"4")).unwrap();
     op.process_message(committable(2, 1, b"5")).unwrap();
-    let report = op.notify_checkpoint_complete(1).unwrap();
-    assert_eq!(report.committed, 3);
-    assert_eq!(report.failed, 0);
+    op.notify_checkpoint_complete(1).unwrap();
     let attempts = attempts.lock().unwrap();
     assert_eq!(attempts.len(), 1);
     let mut seen = attempts[0].clone();
@@ -509,9 +689,9 @@ fn retry_later_is_attempted_again_until_retries_are_spent() {
     let mut op = committer_op(committer, 1);
     op.process_message(summary(0, 1, 1)).unwrap();
     op.process_message(committable(0, 1, b"x")).unwrap();
-    let report = op.notify_checkpoint_complete(1).unwrap();
-    assert_eq!(report.committed, 1);
+    op.notify_checkpoint_complete(1).unwrap();
     assert_eq!(attempts.lock().unwrap().len(), 2);
+    assert!(op.pending_checkpoints().is_empty());
 }
 
 #[test]
@@ -528,7 +708,7 @@ fn retries_exhausted_fails_the_checkpoint() {
     op.process_message(committable(0, 1, b"x")).unwrap();
     assert!(op.notify_checkpoint_complete(1).is_err());
     assert_eq!(attempts.lock().unwrap().len(), 3);
-    assert_eq!(op.snapshot_state().checkpoints_up_to(u64::MAX), vec![1]);
+    assert_eq!(op.pending_checkpoints(), vec![1]);
 }
 
 #[test]
@@ -542,11 +722,35 @@ fn known_failure_is_counted_and_not_retried() {
     op.process_message(summary(0, 1, 2)).unwrap();
     op.process_message(committable(0, 1, b"bad")).unwrap();
     op.process_message(committable(0, 1, b"ok")).unwrap();
-    let report = op.notify_checkpoint_complete(1);
+    op.notify_checkpoint_complete(1).unwrap();
     assert_eq!(attempts.lock().unwrap().len(), 1);
-    let report = report.unwrap();
+    assert!(op.pending_checkpoints().is_empty());
+}
+
+/// The collector's own report: what Flink's `CheckpointCommittableManager` counts and the
+/// post-commit emission (deferred) would carry.
+#[test]
+fn the_collector_counts_known_failures_and_already_committed_requests() {
+    let mut collector = CommittableCollector::default();
+    collector.add_message(summary(0, 1, 2)).unwrap();
+    collector.add_message(committable(0, 1, b"bad")).unwrap();
+    collector.add_message(committable(0, 1, b"ok")).unwrap();
+    let mut committer = ScriptedCommitter::with(|requests| {
+        requests[0].signal_failed_with_known_reason();
+        Ok(())
+    });
+    let report = collector.commit_checkpoint(1, &mut committer, 5).unwrap();
     assert_eq!((report.committed, report.failed), (1, 1));
-    assert!(op.snapshot_state().checkpoints_up_to(u64::MAX).is_empty());
+
+    let mut collector = CommittableCollector::default();
+    collector.add_message(summary(0, 1, 1)).unwrap();
+    collector.add_message(committable(0, 1, b"x")).unwrap();
+    let mut committer = ScriptedCommitter::with(|requests| {
+        requests[0].signal_already_committed();
+        Ok(())
+    });
+    let report = collector.commit_checkpoint(1, &mut committer, 0).unwrap();
+    assert_eq!((report.committed, report.failed), (1, 0));
 }
 
 #[test]
@@ -559,9 +763,9 @@ fn already_committed_counts_as_committed() {
     let mut op = committer_op(committer, 0);
     op.process_message(summary(0, 1, 1)).unwrap();
     op.process_message(committable(0, 1, b"x")).unwrap();
-    let report = op.notify_checkpoint_complete(1).unwrap();
-    assert_eq!(report.committed, 1);
+    op.notify_checkpoint_complete(1).unwrap();
     assert_eq!(attempts.lock().unwrap().len(), 1);
+    assert!(op.pending_checkpoints().is_empty());
 }
 
 #[test]
@@ -607,7 +811,7 @@ fn failed_attempt_keeps_its_committables_for_a_later_commit() {
     op.process_message(summary(0, 1, 1)).unwrap();
     op.process_message(committable(0, 1, b"kept")).unwrap();
     assert!(op.notify_checkpoint_complete(1).is_err());
-    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 1);
+    op.notify_checkpoint_complete(1).unwrap();
     let attempts = attempts.lock().unwrap();
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[1], vec![b"kept".to_vec()]);
@@ -623,9 +827,9 @@ fn notification_commits_only_checkpoints_up_to_its_id() {
         op.process_message(committable(0, checkpoint, &[checkpoint as u8]))
             .unwrap();
     }
-    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 1);
+    op.notify_checkpoint_complete(1).unwrap();
     assert_eq!(*attempts.lock().unwrap(), vec![vec![vec![1u8]]]);
-    assert_eq!(op.notify_checkpoint_complete(2).unwrap().committed, 1);
+    op.notify_checkpoint_complete(2).unwrap();
     assert_eq!(attempts.lock().unwrap().len(), 2);
 }
 
@@ -638,8 +842,9 @@ fn end_of_input_commits_everything_pending() {
     op.process_message(committable(0, 1, b"a")).unwrap();
     op.process_message(summary(0, 2, 1)).unwrap();
     op.process_message(committable(0, 2, b"b")).unwrap();
-    assert_eq!(op.end_input().unwrap().committed, 2);
+    op.end_input().unwrap();
     assert_eq!(attempts.lock().unwrap().len(), 2);
+    assert!(op.pending_checkpoints().is_empty());
 }
 
 #[test]
@@ -653,33 +858,78 @@ fn restore_commits_checkpoints_up_to_the_restored_checkpoint() {
     collector.add_message(committable(0, 2, b"later")).unwrap();
     let committer = ScriptedCommitter::accept();
     let attempts = committer.attempts.clone();
-    let op = CommitterOperator::open(Box::new(committer), 0, true, Some((collector, 1))).unwrap();
+    let op =
+        committer_with_context(Box::new(committer), 0, &collector_context(&collector, 1)).unwrap();
     assert_eq!(*attempts.lock().unwrap(), vec![vec![b"restored".to_vec()]]);
-    assert_eq!(op.snapshot_state().checkpoints_up_to(u64::MAX), vec![2]);
+    assert_eq!(op.pending_checkpoints(), vec![2]);
 }
 
+/// Flink `SinkV2CommitterOperatorTest.testEmitCommittables` at the chain level: the writer's
+/// output is a chaining output into the committer, so the committables the writer emits are
+/// the committer's input, with no test code in between.
 #[test]
 fn writer_messages_feed_the_committer_end_to_end() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().pending = vec![b"row-1".to_vec()];
-    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
     let committer = ScriptedCommitter::accept();
     let attempts = committer.attempts.clone();
-    let mut op = committer_op(committer, 0);
-    for message in writer.prepare_snapshot_pre_barrier(1).unwrap() {
-        op.process_message(message).unwrap();
-    }
-    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 1);
+    let committer_operator = Rc::new(RefCell::new(committer_operator(Box::new(committer), 0)));
+    committer_operator
+        .borrow_mut()
+        .initialize_operator_state(&StateInitializationContext::new(
+            None,
+            DefaultOperatorStateBackend::new(),
+        ))
+        .unwrap();
+    let input: Rc<RefCell<dyn Input<CommittableMessage>>> = committer_operator.clone();
+    let output: Rc<RefCell<dyn Output<CommittableMessage>>> = Rc::new(RefCell::new(
+        koral_runtime::chain::ChainingOutput::new(input),
+    ));
+    let mut writer = SinkWriterOperator::new(
+        StreamOperatorParameters::new(OperatorId::new(2), output)
+            .with_processing_time_service(Rc::new(TestProcessingTimeService::new())),
+        Arc::new(FakeSink {
+            probe: probe.clone(),
+            committer: true,
+        }),
+        0,
+        1,
+        true,
+    );
+    writer
+        .initialize_operator_state(&writer_context(None, &[]))
+        .unwrap();
+    writer.prepare_snapshot_pre_barrier(1).unwrap();
+    committer_operator
+        .borrow_mut()
+        .notify_checkpoint_complete(1)
+        .unwrap();
     assert_eq!(*attempts.lock().unwrap(), vec![vec![b"row-1".to_vec()]]);
+}
+
+/// A watermark passes the writer downstream, as `AbstractStreamOperator.processWatermark` does.
+#[test]
+fn the_writer_forwards_watermarks_and_statuses_downstream() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let mut writer = open_writer(&probe, true, writer_init(0, None, vec![]));
+    writer.process_watermark(Watermark::new(7)).unwrap();
+    writer
+        .op
+        .process_watermark_status(koral_runtime::watermarkstatus::WatermarkStatus::Idle)
+        .unwrap();
+    assert_eq!(
+        writer.out.borrow().elements(),
+        vec![
+            StreamElement::Watermark(Watermark::new(7)),
+            StreamElement::WatermarkStatus(koral_runtime::watermarkstatus::WatermarkStatus::Idle),
+        ]
+    );
 }
 
 #[test]
 fn sink_writer_context_state_restores_writer_states() {
     use koral_runtime::coordination::JobId;
-    use koral_runtime::state::{
-        CheckpointStorage, DefaultOperatorStateBackend, JobManagerCheckpointStorage,
-        StateInitializationContext,
-    };
+    use koral_runtime::state::{CheckpointStorage, JobManagerCheckpointStorage};
 
     let storage = JobManagerCheckpointStorage::new()
         .create_checkpoint_storage(JobId::new(1))
@@ -689,21 +939,9 @@ fn sink_writer_context_state_restores_writer_states() {
 
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
     probe.lock().unwrap().states = vec![b"offset-5".to_vec()];
-    let backend = DefaultOperatorStateBackend::new();
-    let context = StateInitializationContext::new(Some(5), backend);
-    let sink = FakeSink {
-        probe: probe.clone(),
-        committer: true,
-    };
-    let mut writer = SinkWriterOperator::open_with_context(
-        &sink,
-        writer_init(0, Some(5), vec![]),
-        true,
-        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
-        &context,
-    )
-    .unwrap();
-    writer.snapshot_state_to_context(5).unwrap();
+    let context = StateInitializationContext::new(Some(5), DefaultOperatorStateBackend::new());
+    let mut writer = writer_with_context(&probe, true, 0, &context);
+    writer.snapshot_state(5).unwrap();
     let snapshot = context
         .operator_state_store()
         .snapshot(stream_factory)
@@ -713,18 +951,7 @@ fn sink_writer_context_state_restores_writer_states() {
     let restored_backend = DefaultOperatorStateBackend::restore(Some(&snapshot)).unwrap();
     let restored_context = StateInitializationContext::new(Some(5), restored_backend);
     let restored_probe = Arc::new(Mutex::new(WriterProbe::default()));
-    let restored_sink = FakeSink {
-        probe: restored_probe.clone(),
-        committer: true,
-    };
-    let _writer = SinkWriterOperator::open_with_context(
-        &restored_sink,
-        writer_init(0, Some(5), vec![]),
-        true,
-        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
-        &restored_context,
-    )
-    .unwrap();
+    let _writer = writer_with_context(&restored_probe, true, 0, &restored_context);
     assert_eq!(
         restored_probe.lock().unwrap().inits[0].restored,
         vec![b"offset-5".to_vec()]
@@ -733,13 +960,8 @@ fn sink_writer_context_state_restores_writer_states() {
 
 #[test]
 fn committer_context_state_restores_the_collector() {
-    use koral_runtime::committable::CommittableCollectorSerializer;
     use koral_runtime::coordination::JobId;
-    use koral_runtime::state::{
-        CheckpointStorage, DefaultOperatorStateBackend, JobManagerCheckpointStorage,
-        StateInitializationContext,
-    };
-    use std::rc::Rc;
+    use koral_runtime::state::{CheckpointStorage, JobManagerCheckpointStorage};
 
     let storage = JobManagerCheckpointStorage::new()
         .create_checkpoint_storage(JobId::new(1))
@@ -752,26 +974,19 @@ fn committer_context_state_restores_the_collector() {
     collector
         .add_message(committable(0, 1, b"restored"))
         .unwrap();
-    let backend = DefaultOperatorStateBackend::new();
-    backend
-        .get_list_state(
-            "streaming_committer_raw_states",
-            Rc::new(CommittableCollectorSerializer::new()),
-        )
-        .add(&collector)
-        .unwrap();
-    let context = StateInitializationContext::new(Some(1), backend);
+    let context = collector_context(&collector, 1);
 
     let committer = ScriptedCommitter::accept();
     let attempts = committer.attempts.clone();
-    let mut op =
-        CommitterOperator::open_with_context(Box::new(committer), 0, true, &context).unwrap();
+    let mut op = committer_with_context(Box::new(committer), 0, &context).unwrap();
     assert_eq!(*attempts.lock().unwrap(), vec![vec![b"restored".to_vec()]]);
-    assert!(op.snapshot_state().checkpoints_up_to(u64::MAX).is_empty());
+    assert!(op.pending_checkpoints().is_empty());
 
     op.process_message(summary(0, 2, 1)).unwrap();
     op.process_message(committable(0, 2, b"next")).unwrap();
-    op.snapshot_state_to_context().unwrap();
+    op.op
+        .snapshot_operator_state(&FunctionSnapshotContext::new(2, 0))
+        .unwrap();
     let snapshot = context
         .operator_state_store()
         .snapshot(stream_factory)
@@ -781,45 +996,36 @@ fn committer_context_state_restores_the_collector() {
     let restored_context = StateInitializationContext::new(Some(2), restored_backend);
     let restored_committer = ScriptedCommitter::accept();
     let restored_attempts = restored_committer.attempts.clone();
-    CommitterOperator::open_with_context(Box::new(restored_committer), 0, true, &restored_context)
-        .unwrap();
+    committer_with_context(Box::new(restored_committer), 0, &restored_context).unwrap();
     assert_eq!(
         *restored_attempts.lock().unwrap(),
         vec![vec![b"next".to_vec()]]
     );
 }
 
+/// The writer's restored checkpoint is the context's, not the caller's: the operator has no
+/// other source.
 #[test]
-fn writer_context_checkpoint_overrides_the_caller_init() {
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
-
+fn the_writer_takes_its_restored_checkpoint_from_the_context() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
-    let sink = FakeSink {
-        probe: probe.clone(),
-        committer: true,
-    };
-    let backend = DefaultOperatorStateBackend::new();
-    let context = StateInitializationContext::new(Some(5), backend);
-    let _writer = SinkWriterOperator::open_with_context(
-        &sink,
-        writer_init(0, Some(9), vec![]),
-        true,
-        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
-        &context,
-    )
-    .unwrap();
-    assert_eq!(probe.lock().unwrap().inits[0].restored_checkpoint, Some(5));
+    let context = writer_context(Some(5), &[b"state".to_vec()]);
+    let _writer = writer_with_context(&probe, true, 0, &context);
+    let probe = probe.lock().unwrap();
+    assert_eq!(probe.inits[0].restored_checkpoint, Some(5));
+    assert_eq!(probe.inits[0].restored, vec![b"state".to_vec()]);
+}
+
+#[test]
+fn a_negative_restored_checkpoint_is_no_restored_checkpoint() {
+    let probe = Arc::new(Mutex::new(WriterProbe::default()));
+    let _writer = writer_with_context(&probe, true, 0, &writer_context(Some(-1), &[]));
+    assert_eq!(probe.lock().unwrap().inits[0].restored_checkpoint, None);
 }
 
 #[test]
 fn committer_ignores_state_when_the_context_is_not_restored() {
-    use koral_runtime::committable::CommittableCollectorSerializer;
     use koral_runtime::coordination::JobId;
-    use koral_runtime::state::{
-        CheckpointStorage, DefaultOperatorStateBackend, JobManagerCheckpointStorage,
-        StateInitializationContext,
-    };
-    use std::rc::Rc;
+    use koral_runtime::state::{CheckpointStorage, JobManagerCheckpointStorage};
 
     let storage = JobManagerCheckpointStorage::new()
         .create_checkpoint_storage(JobId::new(1))
@@ -850,10 +1056,9 @@ fn committer_ignores_state_when_the_context_is_not_restored() {
         });
         let committer = ScriptedCommitter::accept();
         let attempts = committer.attempts.clone();
-        let op =
-            CommitterOperator::open_with_context(Box::new(committer), 0, true, &context).unwrap();
+        let op = committer_with_context(Box::new(committer), 0, &context).unwrap();
         assert!(attempts.lock().unwrap().is_empty());
-        assert!(op.snapshot_state().checkpoints_up_to(u64::MAX).is_empty());
+        assert!(op.pending_checkpoints().is_empty());
     }
 }
 
@@ -872,58 +1077,36 @@ impl Committer for FailingCloseCommitter {
     }
 }
 
+/// A restore that cannot re-commit fails the initialization; the task then closes the chain's
+/// operators, and the committer is closed with the operator.
 #[test]
-fn committer_context_closes_the_committer_when_recommit_fails() {
-    use koral_runtime::committable::CommittableCollectorSerializer;
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
-    use std::rc::Rc;
-
+fn a_committer_whose_recommit_fails_is_closed_with_its_operator() {
     let mut collector = CommittableCollector::default();
     collector.add_message(summary(0, 1, 1)).unwrap();
     collector.add_message(committable(0, 1, b"x")).unwrap();
-    let backend = DefaultOperatorStateBackend::new();
-    backend
-        .get_list_state(
-            "streaming_committer_raw_states",
-            Rc::new(CommittableCollectorSerializer::new()),
-        )
-        .add(&collector)
-        .unwrap();
-    let context = StateInitializationContext::new(Some(1), backend);
     let closed = Arc::new(Mutex::new(false));
-    let result = CommitterOperator::open_with_context(
+    let mut op = committer_operator(
         Box::new(FailingCloseCommitter {
             closed: closed.clone(),
         }),
         0,
-        true,
-        &context,
     );
-    assert!(result.is_err());
+    assert!(
+        op.initialize_operator_state(&collector_context(&collector, 1))
+            .is_err()
+    );
+    assert!(!*closed.lock().unwrap(), "closing is the task's step");
+    op.close().unwrap();
     assert!(*closed.lock().unwrap());
 }
 
 #[test]
-fn writer_context_without_restore_clears_the_caller_checkpoint_and_state() {
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
-
+fn a_writer_without_restore_starts_fresh() {
     let probe = Arc::new(Mutex::new(WriterProbe::default()));
-    let sink = FakeSink {
-        probe: probe.clone(),
-        committer: true,
-    };
-    let context = StateInitializationContext::new(None, DefaultOperatorStateBackend::new());
-    let _writer = SinkWriterOperator::open_with_context(
-        &sink,
-        writer_init(0, Some(9), vec![b"caller".to_vec()]),
-        true,
-        std::rc::Rc::new(koral_runtime::test_utils::TestProcessingTimeService::new()),
-        &context,
-    )
-    .unwrap();
-    let inits = probe.lock().unwrap();
-    assert_eq!(inits.inits[0].restored_checkpoint, None);
-    assert!(inits.inits[0].restored.is_empty());
+    let _writer = writer_with_context(&probe, true, 0, &writer_context(None, &[]));
+    let probe = probe.lock().unwrap();
+    assert_eq!(probe.inits[0].restored_checkpoint, None);
+    assert!(probe.inits[0].restored.is_empty());
 }
 
 #[test]
@@ -937,12 +1120,12 @@ fn committer_rejects_an_incomplete_batch_then_commits_after_the_last_committable
     assert!(attempts.lock().unwrap().is_empty());
 
     op.process_message(committable(0, 1, b"second")).unwrap();
-    assert_eq!(op.notify_checkpoint_complete(1).unwrap().committed, 2);
+    op.notify_checkpoint_complete(1).unwrap();
     assert_eq!(attempts.lock().unwrap().len(), 1);
 }
 
 #[test]
-fn committer_context_closes_the_committer_on_corrupt_restored_state() {
+fn corrupt_restored_collector_state_fails_the_initialization_and_the_committer_is_closed() {
     use koral_runtime::checkpoint::OperatorSubtaskState;
     use koral_runtime::state::{
         ByteStreamStateHandle, DefaultOperatorStateBackend, OperatorStateDistributionMode,
@@ -972,14 +1155,13 @@ fn committer_context_closes_the_committer_on_corrupt_restored_state() {
     let backend = DefaultOperatorStateBackend::restore(Some(&state)).unwrap();
     let context = StateInitializationContext::new(Some(1), backend);
     let closed = Arc::new(Mutex::new(false));
-    let result = CommitterOperator::open_with_context(
+    let mut op = committer_operator(
         Box::new(FailingCloseCommitter {
             closed: closed.clone(),
         }),
         0,
-        true,
-        &context,
     );
-    assert!(result.is_err());
+    assert!(op.initialize_operator_state(&context).is_err());
+    op.close().unwrap();
     assert!(*closed.lock().unwrap());
 }

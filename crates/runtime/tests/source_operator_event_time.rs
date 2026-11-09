@@ -27,14 +27,19 @@ use koral_connector_api::eventtime::{
 use koral_connector_api::processing_time::ProcessingTimeService;
 use koral_connector_api::source::{ReaderOutput, SourceReader};
 use koral_runtime::coordination::OperatorEvent;
+use koral_runtime::jobgraph::OperatorId;
+use koral_runtime::operators::{
+    OperatorEventHandler, Output, StreamOperator, StreamOperatorParameters,
+};
 use koral_runtime::source::event::AddSplitEvent;
 use koral_runtime::source::operator::{DataInputStatus, OperatorEventGateway, SourceOperator};
 use koral_runtime::source::timestamps::{
     ProgressiveTimestampsAndWatermarks, TimestampsAndWatermarks, WatermarkGeneratorFactory,
 };
+use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
 use koral_runtime::test_utils::{
-    CollectingDataOutput, DataOutputEvent, TestProcessingTimeService, TestSplit,
-    TestSplitSerializer,
+    CollectingDataOutput, CollectingOutput, DataOutputEvent, TestProcessingTimeService, TestSplit,
+    TestSplitSerializer, blocking_reader_closer,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -163,19 +168,30 @@ fn create_operator_with_restored(
     let gateway = Rc::new(RecordingGateway {
         events: Rc::new(RefCell::new(Vec::new())),
     });
+    let output: Rc<RefCell<dyn Output<i64>>> =
+        Rc::new(RefCell::new(CollectingOutput::<i64>::new()));
     let mut operator = SourceOperator::new(
+        StreamOperatorParameters::new(OperatorId::new(1), output)
+            .with_processing_time_service(Rc::new(time_service.clone())),
         Box::new(ScriptedReader {
             actions: actions.into(),
         }),
         Rc::new(TestSplitSerializer),
         gateway,
         event_time_logic,
-        Rc::new(time_service.clone()),
         0,
         "localhost".to_owned(),
         false,
+        blocking_reader_closer(),
     );
-    operator.initialize_state(restored_splits);
+    let backend = DefaultOperatorStateBackend::new();
+    backend
+        .get_list_state("SourceReaderState", Rc::new(TestSplitSerializer))
+        .update(&restored_splits)
+        .expect("the splits are written to the list state");
+    operator
+        .initialize_operator_state(&StateInitializationContext::new(None, backend))
+        .expect("the state initializes");
     operator.open().expect("the operator opens");
     (operator, time_service)
 }

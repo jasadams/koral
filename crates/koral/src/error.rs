@@ -1,7 +1,10 @@
 //! The typed failures of building and running a job. No variant carries an option value;
 //! causes from other components are rendered by their own (secret-hiding) `Display`.
 
+use koral_connector_api::SinkError;
+use koral_runtime::committable::CollectorError;
 use koral_sql::SqlError;
+use std::error::Error;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -121,4 +124,79 @@ impl From<OwnershipError> for RunError {
     fn from(error: OwnershipError) -> Self {
         Self::Ownership(error)
     }
+}
+
+/// Marks a failure of the sink's writer or committer, which the job reports as
+/// [`RunError::Sink`] or [`RunError::Commit`].
+///
+/// The chain's operators fail with the connector's own error, as Flink's do, and the failure
+/// reaches the task through the operators that emitted into the failing one. The composition
+/// root wraps the sink it hands to the runtime so that it can still say which side failed.
+/// A typed runtime error model (a later ticket) replaces this.
+#[derive(Debug)]
+pub(crate) enum SinkFailure {
+    Writer(SinkError),
+    Committer(SinkError),
+}
+
+impl fmt::Display for SinkFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Writer(cause) | Self::Committer(cause) => write!(f, "{cause}"),
+        }
+    }
+}
+
+impl Error for SinkFailure {}
+
+/// The first failure in `error` and its causes that names a side of the sink, or `default`
+/// with the whole chain of messages when it names none.
+///
+/// A chained operator wraps what the operator after it threw; an `io::Error` holds the failure
+/// of an operator that was reached through a reader's output, and its `source` does not
+/// return that failure, so it is read explicitly.
+pub(crate) fn classify(
+    error: &(dyn Error + 'static),
+    default: impl FnOnce(String) -> RunError,
+) -> RunError {
+    fn find(error: &(dyn Error + 'static)) -> Option<RunError> {
+        if let Some(failure) = error.downcast_ref::<SinkFailure>() {
+            return Some(match failure {
+                SinkFailure::Writer(cause) => RunError::Sink(cause.to_string()),
+                SinkFailure::Committer(cause) => RunError::Commit(cause.to_string()),
+            });
+        }
+        if let Some(collector) = error.downcast_ref::<CollectorError>() {
+            return Some(RunError::Commit(collector.to_string()));
+        }
+        if let Some(wrapped) = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            && let Some(found) = find(wrapped)
+        {
+            return Some(found);
+        }
+        error.source().and_then(find)
+    }
+
+    fn messages(error: &(dyn Error + 'static), out: &mut Vec<String>) {
+        // An `io::Error` that wraps another error prints that error: its own text is not repeated.
+        if let Some(wrapped) = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+        {
+            messages(wrapped, out);
+            return;
+        }
+        out.push(error.to_string());
+        if let Some(source) = error.source() {
+            messages(source, out);
+        }
+    }
+
+    find(error).unwrap_or_else(|| {
+        let mut parts = Vec::new();
+        messages(error, &mut parts);
+        default(parts.join(": "))
+    })
 }

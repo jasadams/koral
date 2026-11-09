@@ -45,6 +45,10 @@ use koral_connector_api::eventtime::TimestampAssigner;
 use koral_connector_api::source::{ReaderOutput, SourceReader};
 use koral_connector_api::{InputStatus, SimpleVersionedSerializer, SourceError};
 use koral_runtime::coordination::OperatorEvent;
+use koral_runtime::jobgraph::OperatorId;
+use koral_runtime::operators::{
+    OperatorEventHandler, Output, StreamOperator, StreamOperatorParameters,
+};
 use koral_runtime::source::event::{
     AddSplitEvent, NoMoreSplitsEvent, ReaderRegistrationEvent, SourceEventWrapper,
 };
@@ -52,8 +56,12 @@ use koral_runtime::source::operator::{
     AvailabilityFuture, DataInputStatus, OperatorEventGateway, SourceOperator, StopMode,
 };
 use koral_runtime::source::timestamps::{NoOpTimestampsAndWatermarks, TimestampsAndWatermarks};
+use koral_runtime::state::{
+    DefaultOperatorStateBackend, FunctionSnapshotContext, StateInitializationContext,
+};
 use koral_runtime::test_utils::{
-    CollectingDataOutput, TestProcessingTimeService, TestSplit, TestSplitSerializer,
+    CollectingDataOutput, CollectingOutput, TestProcessingTimeService, TestSplit,
+    TestSplitSerializer, blocking_reader_closer,
 };
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -179,7 +187,32 @@ struct Harness {
     operator: SourceOperator<i64, TestSplit>,
     events: Rc<RefCell<Vec<Box<dyn Any>>>>,
     logs: ReaderLogs,
+    split_serializer: Rc<dyn SimpleVersionedSerializer<TestSplit>>,
     _time_service: TestProcessingTimeService,
+}
+
+impl Harness {
+    /// Flink's `initializeState(StateInitializationContext)` of a restored operator: the context's
+    /// `SourceReaderState` list holds `splits`.
+    fn initialize(&mut self, splits: Vec<TestSplit>) {
+        let backend = DefaultOperatorStateBackend::new();
+        backend
+            .get_list_state("SourceReaderState", Rc::clone(&self.split_serializer))
+            .update(&splits)
+            .expect("the splits are written to the list state");
+        let context = StateInitializationContext::new(None, backend);
+        self.operator
+            .initialize_operator_state(&context)
+            .expect("the state initializes");
+    }
+
+    /// The hook of `snapshotState`; the splits it reported are the operator's `reader_state`.
+    fn snapshot(&mut self, checkpoint_id: i64) -> Vec<TestSplit> {
+        self.operator
+            .snapshot_operator_state(&FunctionSnapshotContext::new(checkpoint_id, 0))
+            .expect("the snapshot succeeds");
+        self.operator.reader_state().to_vec()
+    }
 }
 
 fn reader() -> TestReader {
@@ -217,20 +250,25 @@ fn harness_with_serializer(
         Rc::new(RefCell::new(RecordTimestampAssigner)),
     ));
     let logs = reader.logs.clone();
+    let output: Rc<RefCell<dyn Output<i64>>> =
+        Rc::new(RefCell::new(CollectingOutput::<i64>::new()));
     let operator = SourceOperator::new(
+        StreamOperatorParameters::new(OperatorId::new(1), output)
+            .with_processing_time_service(Rc::new(time_service.clone())),
         Box::new(reader),
-        split_serializer,
+        Rc::clone(&split_serializer),
         gateway,
         logic,
-        Rc::new(time_service.clone()),
         0,
         "localhost".to_owned(),
         supports_reassignment,
+        blocking_reader_closer(),
     );
     Harness {
         operator,
         events,
         logs,
+        split_serializer,
         _time_service: time_service,
     }
 }
@@ -252,7 +290,7 @@ fn availability_ready(future: &mut AvailabilityFuture) -> bool {
 fn open_restores_splits_and_registers_the_reader() {
     let split = TestSplit::new("1");
     let mut harness = harness(reader(), false);
-    harness.operator.initialize_state(vec![split.clone()]);
+    harness.initialize(vec![split.clone()]);
     harness.operator.open().expect("open succeeds");
 
     assert!(harness.logs.started.get());
@@ -268,7 +306,7 @@ fn open_restores_splits_and_registers_the_reader() {
 fn open_with_reassignment_reports_but_does_not_assign_restored_splits() {
     let split = TestSplit::new("1");
     let mut harness = harness(reader(), true);
-    harness.operator.initialize_state(vec![split.clone()]);
+    harness.initialize(vec![split.clone()]);
     harness.operator.open().expect("open succeeds");
 
     assert!(harness.logs.started.get());
@@ -287,7 +325,7 @@ fn open_with_reassignment_reports_but_does_not_assign_restored_splits() {
 #[test]
 fn add_splits_event_reaches_the_reader_and_the_snapshot() {
     let mut harness = harness(reader(), false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     harness.operator.handle_operator_event(Box::new(
         AddSplitEvent::new(&[TestSplit::new("2")], &TestSplitSerializer)
@@ -295,13 +333,13 @@ fn add_splits_event_reaches_the_reader_and_the_snapshot() {
     ));
 
     assert_eq!(*harness.logs.assigned.borrow(), [TestSplit::new("2")]);
-    assert_eq!(harness.operator.snapshot_state(100), [TestSplit::new("2")]);
+    assert_eq!(harness.snapshot(100), [TestSplit::new("2")]);
 }
 
 #[test]
 fn source_event_and_no_more_splits_reach_the_reader() {
     let mut harness = harness(reader(), false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     harness
         .operator
@@ -317,33 +355,31 @@ fn source_event_and_no_more_splits_reach_the_reader() {
 #[test]
 fn snapshot_and_notify_checkpoints_reach_the_reader() {
     let mut harness = harness(reader(), false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     harness.operator.handle_operator_event(Box::new(
         AddSplitEvent::new(&[TestSplit::new("1")], &TestSplitSerializer)
             .expect("the splits serialize"),
     ));
 
-    assert_eq!(harness.operator.snapshot_state(100), [TestSplit::new("1")]);
-    harness.operator.notify_checkpoint_complete(100);
-    harness.operator.notify_checkpoint_aborted(101);
+    assert_eq!(harness.snapshot(100), [TestSplit::new("1")]);
+    harness.operator.notify_checkpoint_complete(100).unwrap();
+    harness.operator.notify_checkpoint_aborted(101).unwrap();
     assert_eq!(*harness.logs.completed.borrow(), [100]);
     assert_eq!(*harness.logs.aborted.borrow(), [101]);
     assert_eq!(harness.operator.reader_state(), [TestSplit::new("1")]);
 }
 
-/// The reader's `notifyCheckpointAborted` throws in Flink, which fails the task; a
-/// failing notification panics here, as a failing completion notification does.
+/// The reader's `notifyCheckpointAborted` throws in Flink, which fails the task; here the operator
+/// returns the failure, as it does for a failing completion notification.
 #[test]
 fn a_reader_that_rejects_an_abort_notification_fails_the_operator() {
     let mut harness = harness(reader(), false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     harness.logs.fail_abort.set(true);
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        harness.operator.notify_checkpoint_aborted(5);
-    }));
-    assert!(outcome.is_err());
+    let error = harness.operator.notify_checkpoint_aborted(5).unwrap_err();
+    assert_eq!(error.to_string(), "abort notification failed");
     assert_eq!(*harness.logs.aborted.borrow(), [5]);
 }
 
@@ -352,7 +388,7 @@ fn stop_drain_forces_availability_and_ends_data() {
     let mut reader = reader();
     reader.poll_status = Some(InputStatus::NothingAvailable);
     let mut harness = harness(reader, false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     let output = CollectingDataOutput::<i64>::new().shared();
 
@@ -377,7 +413,7 @@ fn stop_drain_forces_availability_and_ends_data() {
         harness.operator.emit_next(output).expect("poll succeeds"),
         DataInputStatus::EndOfData
     );
-    harness.operator.finish();
+    harness.operator.finish().unwrap();
     assert!(stopped.is_done());
 }
 
@@ -386,7 +422,7 @@ fn stop_no_drain_completes_and_returns_stopped() {
     let mut reader = reader();
     reader.poll_status = Some(InputStatus::NothingAvailable);
     let mut harness = harness(reader, false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     let output = CollectingDataOutput::<i64>::new().shared();
 
@@ -411,9 +447,9 @@ fn stop_no_drain_completes_and_returns_stopped() {
 #[test]
 fn finish_completes_the_future_and_a_later_stop_stays_completed() {
     let mut harness = harness(reader(), false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
-    harness.operator.finish();
+    harness.operator.finish().unwrap();
 
     let stopped = harness.operator.stop(StopMode::Drain);
     assert!(stopped.is_done());
@@ -422,7 +458,7 @@ fn finish_completes_the_future_and_a_later_stop_stays_completed() {
 #[test]
 fn add_splits_after_stop_before_first_emit_queues_without_panic() {
     let mut harness = harness(reader(), false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     harness.operator.stop(StopMode::NoDrain);
     harness.operator.handle_operator_event(Box::new(
@@ -436,10 +472,18 @@ fn add_splits_after_stop_before_first_emit_queues_without_panic() {
 #[test]
 fn close_delegates_to_the_reader() {
     let mut harness = harness(reader(), false);
-    let mut close = harness.operator.close();
+    let mut close = harness.operator.close_reader();
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     assert!(close.as_mut().poll(&mut context).is_ready());
+    drop(close);
+    assert!(harness.logs.close_calls.get());
+}
+
+#[test]
+fn closing_the_operator_drives_the_readers_close_to_completion() {
+    let mut harness = harness(reader(), false);
+    harness.operator.close().expect("the operator closes");
     assert!(harness.logs.close_calls.get());
 }
 
@@ -448,7 +492,7 @@ fn a_finished_operator_does_not_transition_to_drained() {
     let mut reader = reader();
     reader.poll_status = Some(InputStatus::EndOfInput);
     let mut harness = harness(reader, false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     let output = CollectingDataOutput::<i64>::new().shared();
 
@@ -471,7 +515,7 @@ fn emit_next_force_completes_a_previously_returned_availability_clone() {
     let mut reader = reader();
     reader.poll_status = Some(InputStatus::NothingAvailable);
     let mut harness = harness(reader, false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     let output = CollectingDataOutput::<i64>::new().shared();
 
@@ -488,7 +532,7 @@ fn no_drain_completes_the_pre_stop_availability_clone() {
     let mut reader = reader();
     reader.poll_status = Some(InputStatus::NothingAvailable);
     let mut harness = harness(reader, false);
-    harness.operator.initialize_state(Vec::new());
+    harness.initialize(Vec::new());
     harness.operator.open().expect("open succeeds");
     let output = CollectingDataOutput::<i64>::new().shared();
 
@@ -549,7 +593,7 @@ fn context_state_restores_and_snapshots_the_source_splits() {
     let mut harness = harness(reader(), false);
     harness
         .operator
-        .initialize_state_from_context(&context)
+        .initialize_operator_state(&context)
         .unwrap();
     harness.operator.open().unwrap();
     assert_eq!(*harness.logs.assigned.borrow(), [split]);
@@ -557,7 +601,7 @@ fn context_state_restores_and_snapshots_the_source_splits() {
         AddSplitEvent::new(&[TestSplit::new("split-2")], &TestSplitSerializer).unwrap(),
     ));
 
-    let splits = harness.operator.snapshot_state_to_context(8).unwrap();
+    let splits = harness.snapshot(8);
     assert_eq!(
         splits,
         [TestSplit::new("restored"), TestSplit::new("split-2")]
@@ -580,13 +624,11 @@ fn context_state_restores_and_snapshots_the_source_splits() {
 
 #[test]
 fn an_unrestored_empty_context_starts_with_no_splits() {
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
-
     let mut harness = harness(reader(), false);
     let context = StateInitializationContext::new(None, DefaultOperatorStateBackend::new());
     harness
         .operator
-        .initialize_state_from_context(&context)
+        .initialize_operator_state(&context)
         .unwrap();
     harness.operator.open().unwrap();
     assert!(harness.logs.assigned.borrow().is_empty());
@@ -611,24 +653,24 @@ impl SimpleVersionedSerializer<TestSplit> for FailingSplitSerializer {
 
 #[test]
 fn a_split_state_update_failure_is_returned() {
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
-
     let mut harness = harness_with_serializer(reader(), false, Rc::new(FailingSplitSerializer));
     let context = StateInitializationContext::new(None, DefaultOperatorStateBackend::new());
     harness
         .operator
-        .initialize_state_from_context(&context)
+        .initialize_operator_state(&context)
         .unwrap();
-    harness.operator.initialize_state(vec![TestSplit::new("1")]);
+    // The reader holds a split that the failing serializer cannot write.
+    harness.logs.assigned.borrow_mut().push(TestSplit::new("1"));
     harness.operator.open().unwrap();
-    let error = harness.operator.snapshot_state_to_context(1).unwrap_err();
+    let error = harness
+        .operator
+        .snapshot_operator_state(&FunctionSnapshotContext::new(1, 0))
+        .unwrap_err();
     assert!(error.to_string().contains("split serialization failed"));
 }
 
 #[test]
 fn corrupt_restored_split_state_returns_the_deserialization_error() {
-    use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
-
     struct FailingDeserialize;
 
     impl SimpleVersionedSerializer<TestSplit> for FailingDeserialize {
@@ -654,7 +696,7 @@ fn corrupt_restored_split_state_returns_the_deserialization_error() {
     let mut harness = harness_with_serializer(reader(), false, Rc::new(FailingDeserialize));
     let error = harness
         .operator
-        .initialize_state_from_context(&context)
+        .initialize_operator_state(&context)
         .unwrap_err();
     assert!(error.to_string().contains("split deserialization failed"));
 }

@@ -13,11 +13,12 @@ mod coordinator_tests;
 
 pub use coordinator::{SourceCoordinator, SourceCoordinatorContext};
 pub use operator::{
-    AvailabilityFuture, DataInputStatus, OperatorEventGateway, SourceOperator, StopMode,
+    AvailabilityFuture, DataInputStatus, OperatorEventGateway, ReaderCloser, SourceOperator,
+    StopMode,
 };
 pub use output::{
-    DataOutput, SharedDataOutput, SharedTimestampAssigner, SharedWatermarkOutput,
-    SourceOutputWithWatermarks, WatermarkToDataOutput,
+    AsyncDataOutputToOutput, DataOutput, SharedDataOutput, SharedTimestampAssigner,
+    SharedWatermarkOutput, SourceOutputWithWatermarks, WatermarkToDataOutput,
 };
 pub use provider::{CoordinatorServices, SourceCoordinatorProvider};
 pub use timestamps::{

@@ -1,21 +1,58 @@
-//! Flink `SinkWriterOperator`: drives one synchronous writer on its task thread.
-//! Checkpoint and end-of-input barriers flush the writer and emit its committables
-//! downstream as Flink does. Rows are borrowed; the caller releases row leases.
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// Modified for Koral from flink-runtime
+// streaming/runtime/operators/sink/SinkWriterOperator.java at
+// c48b1f1746dfd8d38858fd35468f5ab90797513d.
+
+//! Flink `SinkWriterOperator`: drives one synchronous writer on its task thread, as a one-input
+//! operator of a chain.
+//!
+//! A checkpoint's pre-barrier hook and the end of the input flush the writer and emit its
+//! committables through the operator's [`Output`] as `CommittableMessage` records, which the
+//! next operator (the committer) receives as its input. A change is borrowed from its record; the
+//! caller releases row leases.
+//!
+//! Not ported: the legacy SinkV1 committer state (`legacyCommittables`), the mailbox executor and
+//! the metric group of the writer's init context, and `SupportsWriterState`'s separate state
+//! handler classes (the `writer_raw_states` list is read and written here).
+
 use crate::committable::CommittableMessage;
-use crate::state::{SimpleVersionedListState, StateInitializationContext};
+use crate::operators::{
+    AbstractStreamOperator, BoundedOneInput, Input, OperatorError, StreamOperator,
+    StreamOperatorParameters, StreamOperatorStateHandler,
+};
+use crate::state::{FunctionSnapshotContext, SimpleVersionedListState, StateInitializationContext};
+use crate::streamrecord::StreamRecord;
+use crate::watermarkstatus::WatermarkStatus;
 use koral_connector_api::io::SimpleVersionedSerializer;
 use koral_connector_api::{
-    NO_TIMESTAMP, ProcessingTimeService, Sink, SinkError, SinkWriter, SinkWriterContext, Watermark,
-    WriterInit,
+    NO_TIMESTAMP, Sink, SinkWriter, SinkWriterContext, Watermark, WriterInit,
 };
 use koral_types::Change;
 use std::rc::Rc;
+use std::sync::Arc;
 
+/// Flink `SinkWriterOperator<InputT, CommT>`.
 pub struct SinkWriterOperator {
-    writer: Box<dyn SinkWriter>,
+    base: AbstractStreamOperator<CommittableMessage>,
+    sink: Arc<dyn Sink>,
     subtask: usize,
+    parallelism: usize,
     /// Flink `emitDownstream`: whether the sink has a committer.
-    emit_committables: bool,
+    emit_downstream: bool,
+    writer: Option<Box<dyn SinkWriter>>,
     last_known_checkpoint: u64,
     end_of_input: bool,
     writer_state: Option<SimpleVersionedListState<Vec<u8>>>,
@@ -23,7 +60,7 @@ pub struct SinkWriterOperator {
     current_watermark: i64,
 }
 
-/// Flink's `SinkWriterOperator.SinkWriterContext`.
+/// Flink's `SinkWriterOperator.Context`.
 struct ElementContext {
     current_watermark: i64,
     timestamp: Option<i64>,
@@ -42,141 +79,182 @@ impl SinkWriterContext for ElementContext {
 }
 
 impl SinkWriterOperator {
-    /// Flink `initializeState`: create the writer with restored states and checkpoint.
-    pub fn open(
-        sink: &dyn Sink,
-        init: WriterInit,
-        emit_committables: bool,
-        processing_time_service: Rc<dyn ProcessingTimeService>,
-    ) -> Result<Self, SinkError> {
-        let subtask = init.subtask;
-        let last_known_checkpoint = init.restored_checkpoint.unwrap_or(0);
-        let writer = sink.create_writer(init, processing_time_service)?;
-        Ok(Self {
-            writer,
+    /// Flink's constructor. The writer is created by `initialize_state`, as in Flink, with the
+    /// restored checkpoint and writer states. `parameters` must carry the processing time
+    /// service, which Flink requires (`checkNotNull`); `emit_downstream` is whether the sink has
+    /// a committer (Flink: `sink instanceof SupportsCommitter`).
+    pub fn new(
+        parameters: StreamOperatorParameters<CommittableMessage>,
+        sink: Arc<dyn Sink>,
+        subtask: usize,
+        parallelism: usize,
+        emit_downstream: bool,
+    ) -> Self {
+        Self {
+            base: AbstractStreamOperator::new(parameters),
+            sink,
             subtask,
-            emit_committables,
-            last_known_checkpoint,
+            parallelism,
+            emit_downstream,
+            writer: None,
+            last_known_checkpoint: 0,
             end_of_input: false,
             writer_state: None,
             current_watermark: i64::MIN,
-        })
+        }
     }
 
-    /// Flink `initializeState`: creates the writer with states restored from
-    /// the `writer_raw_states` list.
-    pub fn open_with_context(
-        sink: &dyn Sink,
-        mut init: WriterInit,
-        emit_committables: bool,
-        processing_time_service: Rc<dyn ProcessingTimeService>,
+    fn writer(&mut self) -> Result<&mut Box<dyn SinkWriter>, OperatorError> {
+        self.writer
+            .as_mut()
+            .ok_or_else(|| "the sink writer was not created: the state was not initialized".into())
+    }
+
+    /// Flink `emitCommittables`. `prepare_commit` runs even without a committer, as in Flink.
+    fn emit_committables(&mut self, checkpoint: u64) -> Result<(), OperatorError> {
+        self.last_known_checkpoint = checkpoint;
+        let committables = self.writer()?.prepare_commit()?;
+        if !self.emit_downstream {
+            return Ok(());
+        }
+        let subtask = self.subtask;
+        let emit = |message: CommittableMessage| -> Result<(), OperatorError> {
+            self.base
+                .output()
+                .borrow_mut()
+                .collect(&StreamRecord::new(message))
+        };
+        emit(CommittableMessage::Summary {
+            subtask,
+            checkpoint,
+            committables: committables.len(),
+        })?;
+        for committable in committables {
+            emit(CommittableMessage::Committable {
+                subtask,
+                checkpoint,
+                committable,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl StreamOperator for SinkWriterOperator {
+    fn operator_id(&self) -> crate::jobgraph::OperatorId {
+        self.base.operator_id()
+    }
+
+    fn state_handler_slot(&mut self) -> &mut Option<StreamOperatorStateHandler> {
+        self.base.state_handler_slot()
+    }
+
+    /// Flink `initializeState(StateInitializationContext)`: create the writer with the restored
+    /// checkpoint and the states of the `writer_raw_states` list.
+    fn initialize_operator_state(
+        &mut self,
         context: &StateInitializationContext,
-    ) -> Result<Self, SinkError> {
+    ) -> Result<(), OperatorError> {
+        let processing_time_service = self
+            .base
+            .processing_time_service()
+            .cloned()
+            .ok_or("the sink writer needs a processing time service")?;
         let state = context
             .operator_state_store()
             .get_list_state("writer_raw_states", Rc::new(SinkWriterStateSerializer));
-        init.restored_checkpoint = context
+        let restored_checkpoint = context
             .restored_checkpoint_id()
             .and_then(|checkpoint| u64::try_from(checkpoint).ok());
-        init.restored = state
-            .get()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| -> SinkError { Box::new(error) })?;
-        let mut operator = Self::open(sink, init, emit_committables, processing_time_service)?;
-        operator.writer_state = Some(state);
-        Ok(operator)
+        let restored = state.get().collect::<Result<Vec<_>, _>>()?;
+        self.last_known_checkpoint = restored_checkpoint.unwrap_or(0);
+        self.writer = Some(self.sink.create_writer(
+            WriterInit {
+                subtask: self.subtask,
+                parallelism: self.parallelism,
+                restored_checkpoint,
+                restored,
+            },
+            processing_time_service,
+        )?);
+        self.writer_state = Some(state);
+        Ok(())
     }
 
     /// Flink `snapshotState`: updates the `writer_raw_states` list.
-    pub fn snapshot_state_to_context(
+    fn snapshot_operator_state(
         &mut self,
-        checkpoint: u64,
-    ) -> Result<Vec<Vec<u8>>, SinkError> {
-        let states = self.snapshot_state(checkpoint)?;
+        context: &FunctionSnapshotContext,
+    ) -> Result<(), OperatorError> {
+        let checkpoint = u64::try_from(context.checkpoint_id())?;
+        let states = self.writer()?.snapshot_state(checkpoint)?;
         if let Some(state) = &self.writer_state {
-            state
-                .update(&states)
-                .map_err(|error| -> SinkError { Box::new(error) })?;
+            state.update(&states)?;
         }
-        Ok(states)
+        Ok(())
     }
 
-    /// Flink `processElement`.
-    ///
-    /// `timestamp` is the timestamp of the element's record, if it has one.
-    pub fn process_element(
-        &mut self,
-        change: &Change,
-        timestamp: Option<i64>,
-    ) -> Result<(), SinkError> {
+    /// Flink `prepareSnapshotPreBarrier`: flush and emit this checkpoint's committables.
+    fn prepare_snapshot_pre_barrier(&mut self, checkpoint_id: i64) -> Result<(), OperatorError> {
+        if self.end_of_input {
+            return Ok(());
+        }
+        self.writer()?.flush(false)?;
+        self.emit_committables(u64::try_from(checkpoint_id)?)
+    }
+
+    /// Flink `close`: `closeAll(sinkWriter, super::close)`. A prepared committable is not aborted;
+    /// the committer of a later run resolves it.
+    fn close(&mut self) -> Result<(), OperatorError> {
+        let writer = self.writer.take().map(|writer| writer.close());
+        if let Some(handler) = self.base.state_handler_slot().as_mut() {
+            handler.dispose();
+        }
+        writer.unwrap_or(Ok(()))
+    }
+
+    fn as_bounded_one_input(&mut self) -> Option<&mut dyn BoundedOneInput> {
+        Some(self)
+    }
+}
+
+impl Input<Change> for SinkWriterOperator {
+    /// Flink `processElement`: the record's own timestamp is the writer's context.
+    fn process_element(&mut self, element: &StreamRecord<Change>) -> Result<(), OperatorError> {
         if self.end_of_input {
             return Err("received an element after end of input".into());
         }
         let context = ElementContext {
             current_watermark: self.current_watermark,
-            timestamp,
+            timestamp: element.has_timestamp().then(|| element.timestamp()),
         };
-        self.writer.write(change, &context)
+        self.writer()?.write(element.value(), &context)?;
+        Ok(())
     }
 
-    /// Flink `processWatermark`.
-    pub fn process_watermark(&mut self, watermark: Watermark) -> Result<(), SinkError> {
-        self.current_watermark = watermark.timestamp();
-        self.writer.write_watermark(watermark)
+    /// Flink `processWatermark`: forwards the watermark downstream, remembers it for the writer's
+    /// context and hands it to the writer.
+    fn process_watermark(&mut self, mark: Watermark) -> Result<(), OperatorError> {
+        self.base.process_watermark(mark)?;
+        self.current_watermark = mark.timestamp();
+        self.writer()?.write_watermark(mark)?;
+        Ok(())
     }
 
-    /// Flink `prepareSnapshotPreBarrier`: flush and emit this checkpoint's committables.
-    pub fn prepare_snapshot_pre_barrier(
-        &mut self,
-        checkpoint: u64,
-    ) -> Result<Vec<CommittableMessage>, SinkError> {
-        if self.end_of_input {
-            return Ok(Vec::new());
-        }
-        self.writer.flush(false)?;
-        self.emit(checkpoint)
+    fn process_watermark_status(&mut self, status: WatermarkStatus) -> Result<(), OperatorError> {
+        self.base.process_watermark_status(status)
     }
+}
 
-    /// Flink `snapshotState`.
-    pub fn snapshot_state(&mut self, checkpoint: u64) -> Result<Vec<Vec<u8>>, SinkError> {
-        self.writer.snapshot_state(checkpoint)
-    }
-
+impl BoundedOneInput for SinkWriterOperator {
     /// Flink `endInput`. A second call is a no-op (Flink `testDoubleEndOfInput`).
-    pub fn end_input(&mut self) -> Result<Vec<CommittableMessage>, SinkError> {
+    fn end_input(&mut self) -> Result<(), OperatorError> {
         if self.end_of_input {
-            return Ok(Vec::new());
+            return Ok(());
         }
         self.end_of_input = true;
-        self.writer.flush(true)?;
-        self.emit(self.last_known_checkpoint + 1)
-    }
-
-    pub fn close(self) -> Result<(), SinkError> {
-        self.writer.close()
-    }
-
-    /// Flink `emitCommittables`. `prepare_commit` runs even without a committer, as in Flink.
-    fn emit(&mut self, checkpoint: u64) -> Result<Vec<CommittableMessage>, SinkError> {
-        self.last_known_checkpoint = checkpoint;
-        let committables = self.writer.prepare_commit()?;
-        if !self.emit_committables {
-            return Ok(Vec::new());
-        }
-        let mut messages = Vec::with_capacity(committables.len() + 1);
-        messages.push(CommittableMessage::Summary {
-            subtask: self.subtask,
-            checkpoint,
-            committables: committables.len(),
-        });
-        messages.extend(committables.into_iter().map(|committable| {
-            CommittableMessage::Committable {
-                subtask: self.subtask,
-                checkpoint,
-                committable,
-            }
-        }));
-        Ok(messages)
+        self.writer()?.flush(true)?;
+        self.emit_committables(self.last_known_checkpoint + 1)
     }
 }
 

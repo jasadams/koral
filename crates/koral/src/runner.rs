@@ -1,17 +1,18 @@
 //! Runs one linear job: source, projection, sink, in this process at parallelism one.
 //!
-//! One thread drives everything. The loop pulls the source, moves records through the
-//! projection into the sink writer, and takes a checkpoint when the interval passes. A
-//! checkpoint is the runtime's: the checkpoint coordinator triggers it, the barrier passes
-//! the chain in one step (source position, writer state and committables are one cut), the
-//! operator states are written through the file-system checkpoint storage, and only the
-//! coordinator's completion notification commits the checkpoint's committables.
+//! One thread drives everything. The loop pulls the source, whose records flow through the
+//! operator chain (projection, sink writer, committer) in the same call, and takes a
+//! checkpoint when the interval passes. A checkpoint is the runtime's: the checkpoint
+//! coordinator triggers it, the chain takes it in Flink's order (source position, writer state
+//! and committables are one cut), the operator states are written through the file-system
+//! checkpoint storage, and only the coordinator's completion notification commits the
+//! checkpoint's committables.
 
 use crate::adapt::EdgeAdapter;
 use crate::engine::{Engine, RunnerScanContext};
 use crate::error::RunError;
 use crate::job_dir::{JobDirectory, JobIdentity};
-use crate::sink_stage::SinkStage;
+use crate::sink_stage::build_downstream;
 use crate::source_stage::{SourceStage, SourceStep, StageContext};
 use crate::task::{
     COMMITTER_OPERATOR, ChainPlanCalculator, ChainTask, RecordedFailures, SOURCE_OPERATOR,
@@ -27,15 +28,15 @@ use koral_runtime::checkpoint::{
     RecoveryClaimMode, SavepointRestoreSettings, StandaloneCheckpointIdCounter,
     StandaloneCompletedCheckpointStore, TaskStateSnapshot,
 };
+use koral_runtime::committer::CommitterOperator;
 use koral_runtime::coordination::{JobId, Timer};
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::Executor;
+use koral_runtime::operators::StreamTaskStateInitializerImpl;
 use koral_runtime::state::filesystem_checkpoint_storage::FileSystemCheckpointStorage;
-use koral_runtime::state::{
-    CheckpointStorage, CheckpointStreamFactory, DefaultOperatorStateBackend,
-    StateInitializationContext,
-};
+use koral_runtime::state::{CheckpointStorage, CheckpointStreamFactory};
 use koral_table_factory::connector::sink::DynamicTableSinkContext;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -225,13 +226,14 @@ struct Run {
     events: Arc<Mutex<TaskEvents>>,
     failures: Arc<RecordedFailures>,
     source: Box<dyn SourceStage>,
-    sink: SinkStage,
-    adapter: EdgeAdapter,
+    /// The committer of the chain, when the sink has one.
+    committer: Option<Rc<RefCell<CommitterOperator>>>,
+    /// Records the source emitted into the chain.
+    records_out: Rc<Cell<u64>>,
     restored_checkpoint: Option<i64>,
     checkpoints: std::collections::VecDeque<i64>,
     checkpoint_count: u64,
     last_pointer: Option<PathBuf>,
-    records: u64,
     closed: bool,
 }
 
@@ -370,23 +372,20 @@ impl Run {
             None => None,
         };
 
-        // Restore commits before input: the committer, then the writer, then the reader.
-        let sink = SinkStage::open(
-            sink.as_ref(),
-            restore.as_ref(),
-            WRITER_OPERATOR,
-            COMMITTER_OPERATOR,
+        // The operators after the source, linked: projection, writer and committer.
+        let downstream = build_downstream(
+            sink,
+            EdgeAdapter::new(plan),
+            restore
+                .as_ref()
+                .and_then(|restore| u64::try_from(restore.checkpoint_id()).ok()),
             Rc::new(processing_time.clone()),
         )?;
-        let source_state = match restore.as_ref() {
-            Some(restore) => {
-                StateInitializationContext::from_task_restore(Some(restore), SOURCE_OPERATOR)
-                    .map_err(|error| RunError::Restore(error.to_string()))?
-            }
-            None => StateInitializationContext::new(None, DefaultOperatorStateBackend::new()),
-        };
-        source.initialize_state(source_state)?;
-        source.start()?;
+        let committer = downstream.committer.clone();
+        let records_out = Rc::clone(&downstream.records_out);
+        // Restore commits before input: the chain initializes and opens its operators from the
+        // last to the first, the committer, then the writer, then the reader.
+        source.start(downstream, &StreamTaskStateInitializerImpl::new(restore))?;
 
         Ok(Self {
             job,
@@ -400,13 +399,12 @@ impl Run {
             events,
             failures,
             source,
-            sink,
-            adapter: EdgeAdapter::new(plan),
+            committer,
+            records_out,
             restored_checkpoint,
             checkpoints: std::collections::VecDeque::new(),
             checkpoint_count: 0,
             last_pointer: None,
-            records: 0,
             closed: false,
         })
     }
@@ -420,15 +418,14 @@ impl Run {
             }
             self.tick();
             match self.source.step()? {
-                SourceStep::Record(change, timestamp) => self.write_record(&change, timestamp)?,
                 SourceStep::More => {}
                 SourceStep::Idle => {
                     let wait = due.saturating_duration_since(Instant::now()).min(IDLE_WAIT);
                     self.source.wait_for_data(wait);
                 }
                 SourceStep::End => {
-                    let assigned = self.sink.end_input()?;
-                    self.checkpoint_after_end(assigned)?;
+                    self.source.end_of_input()?;
+                    self.checkpoint_after_end()?;
                     return Ok(Outcome::Finished);
                 }
             }
@@ -448,28 +445,25 @@ impl Run {
         self.worker_executor.run_all();
     }
 
-    /// One record from the source to the sink writer.
-    fn write_record(
-        &mut self,
-        change: &koral_types::Change,
-        timestamp: Option<i64>,
-    ) -> Result<(), RunError> {
-        let projected = self.adapter.adapt(change).map_err(RunError::Sink)?;
-        self.records += 1;
-        self.sink.write(&projected, timestamp)
-    }
-
-    /// The final checkpoint of a bounded job. The writer already handed the committer the
-    /// final committables under the id the coordinator is about to assign; if the ids ever
-    /// differed the commit would miss them, so that is refused.
-    fn checkpoint_after_end(&mut self, assigned: Option<u64>) -> Result<(), RunError> {
-        let id = self.checkpoint()?;
-        match assigned {
-            Some(assigned) if i64::try_from(assigned).ok() != Some(id) => Err(RunError::Internal(
+    /// The final checkpoint of a bounded job. The writer already handed the committer the final
+    /// committables under the id the coordinator is about to assign; if the ids ever differed the
+    /// commit would miss them, which shows as a checkpoint the committer still holds once the
+    /// final checkpoint completed, and that is refused.
+    fn checkpoint_after_end(&mut self) -> Result<(), RunError> {
+        self.checkpoint()?;
+        let held = self.committer.as_ref().is_some_and(|committer| {
+            !committer
+                .borrow()
+                .collector()
+                .checkpoints_up_to(u64::MAX)
+                .is_empty()
+        });
+        if held {
+            return Err(RunError::Internal(
                 "the final committables were not assigned to the final checkpoint",
-            )),
-            _ => Ok(()),
+            ));
         }
+        Ok(())
     }
 
     /// Takes one checkpoint through the checkpoint coordinator and commits it once the
@@ -494,9 +488,15 @@ impl Run {
                 },
                 Ok(_) => RunError::Internal("a checkpoint completed before its barrier"),
             })?;
-        if self.events.lock().expect("task events").last_triggered != Some(id) {
+        let Some((_, timestamp)) = self
+            .events
+            .lock()
+            .expect("task events")
+            .last_triggered
+            .filter(|(triggered, _)| *triggered == id)
+        else {
             return Err(RunError::Internal("the barrier did not reach the task"));
-        }
+        };
 
         let access = self
             .storage
@@ -512,22 +512,28 @@ impl Run {
         // failure takes them away instead of leaving a half-written directory.
         let written = (|| {
             let factory: &dyn CheckpointStreamFactory = &*location;
-            let source_state = self.source.snapshot(id, factory)?;
-            let (writer_state, committer_state) = self.sink.snapshot(id, factory)?;
+            let snapshots = self.source.snapshot(id, timestamp, factory)?;
+            // The task acknowledges the state of the operators that have some: the projection
+            // keeps none, and a sink without a committer has no committer to snapshot.
+            let mut task_state = TaskStateSnapshot::new();
+            for (operator, futures) in snapshots {
+                let state = futures
+                    .state_future()
+                    .get()
+                    .map_err(|error| RunError::Checkpoint {
+                        operation: "snapshot",
+                        cause: error.to_string(),
+                    })?;
+                if state.has_state() {
+                    task_state = task_state.with_state(operator, state);
+                }
+            }
             self.checkpoint_coordinator
                 .receive_acknowledge_message(AcknowledgeCheckpoint::new_with_subtask_state(
                     self.job,
                     id,
                     koral_runtime::coordination::ExecutionAttemptId::new(0, 0),
-                    {
-                        let snapshot = TaskStateSnapshot::new()
-                            .with_state(SOURCE_OPERATOR, source_state)
-                            .with_state(WRITER_OPERATOR, writer_state);
-                        match committer_state {
-                            Some(state) => snapshot.with_state(COMMITTER_OPERATOR, state),
-                            None => snapshot,
-                        }
-                    },
+                    task_state,
                 ))
                 .map_err(|error| RunError::Checkpoint {
                     operation: "complete",
@@ -572,8 +578,7 @@ impl Run {
             ));
         }
         for completed in completed {
-            // The commit does not wait on, or depend on, the source's notification.
-            self.sink.notify_checkpoint_complete(completed)?;
+            // The chain notifies the committer, which commits, then the other operators.
             self.source.notify_checkpoint_complete(completed)?;
         }
         Ok(())
@@ -586,8 +591,7 @@ impl Run {
         self.closed = true;
         // Pending checkpoints are aborted and their partial files disposed.
         self.checkpoint_coordinator.shutdown();
-        self.source.close();
-        self.sink.close()
+        self.source.close()
     }
 
     fn report(&self, identity: JobIdentity, outcome: Outcome) -> JobReport {
@@ -597,7 +601,7 @@ impl Run {
             restored_checkpoint: self.restored_checkpoint,
             checkpoints: self.checkpoints.iter().copied().collect(),
             checkpoint_count: self.checkpoint_count,
-            records: self.records,
+            records: self.records_out.get(),
             last_checkpoint: self.last_pointer.clone(),
         }
     }

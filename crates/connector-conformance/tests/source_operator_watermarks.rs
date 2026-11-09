@@ -27,13 +27,18 @@ use koral_connector_base::test_utils::{
     RecordingReaderContext, Split, TestEmitter, TestHooks, TestReader, TestRecord, values,
 };
 use koral_runtime::coordination::OperatorEvent;
+use koral_runtime::jobgraph::OperatorId;
+use koral_runtime::operators::{
+    OperatorEventHandler, Output, StreamOperator, StreamOperatorParameters,
+};
 use koral_runtime::source::operator::{DataInputStatus, OperatorEventGateway, SourceOperator};
 use koral_runtime::source::output::{DataOutput, SharedDataOutput};
 use koral_runtime::source::timestamps::{
     ProgressiveTimestampsAndWatermarks, WatermarkGeneratorFactory,
 };
+use koral_runtime::state::{DefaultOperatorStateBackend, StateInitializationContext};
 use koral_runtime::streamrecord::StreamRecord;
-use koral_runtime::test_utils::TestProcessingTimeService;
+use koral_runtime::test_utils::{TestProcessingTimeService, blocking_reader_closer};
 use koral_runtime::watermarkstatus::WatermarkStatus;
 use std::cell::RefCell;
 use std::io;
@@ -152,21 +157,32 @@ async fn run_scenario(emit_before_split_addition: bool) {
         Rc::new(time_service.clone()),
         0,
     );
+    let operator_output: Rc<RefCell<dyn Output<TestRecord>>> =
+        Rc::new(RefCell::new(koral_runtime::test_utils::CollectingOutput::<
+            TestRecord,
+        >::new()));
     let mut operator = SourceOperator::new(
+        StreamOperatorParameters::new(OperatorId::new(1), operator_output)
+            .with_processing_time_service(Rc::new(time_service)),
         Box::new(reader),
         Rc::new(SplitSerializer),
         Rc::new(NoopGateway),
         Box::new(event_time_logic),
-        Rc::new(time_service),
         0,
         "localhost".to_owned(),
         false,
+        blocking_reader_closer(),
     );
     let output = CollectingOutput::new();
     let records = output.records.clone();
     let watermarks = output.watermarks.clone();
     let shared = output.shared();
-    operator.initialize_state(Vec::new());
+    operator
+        .initialize_operator_state(&StateInitializationContext::new(
+            None,
+            DefaultOperatorStateBackend::new(),
+        ))
+        .expect("the state initializes");
     operator.open().expect("the operator opens");
     if emit_before_split_addition {
         assert_eq!(
@@ -219,7 +235,7 @@ async fn run_scenario(emit_before_split_addition: bool) {
     assert_eq!(records, [100, 150, 200, 250, 300, 350]);
     assert_eq!(*watermarks.borrow(), [150, 250, 300]);
 
-    let mut close = operator.close();
+    let mut close = operator.close_reader();
     tokio::time::timeout(Duration::from_secs(5), &mut close)
         .await
         .expect("the reader closes before the test ends");

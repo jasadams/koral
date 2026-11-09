@@ -81,6 +81,7 @@ use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
+use koral_runtime::operators::{Input, Output, StreamOperator, StreamOperatorParameters};
 use koral_runtime::processing_time::ProcessingTimeService;
 use koral_runtime::state::filesystem::METADATA_FILE_NAME;
 use koral_runtime::state::filesystem_checkpoint_storage::FileSystemCheckpointStorage;
@@ -88,7 +89,10 @@ use koral_runtime::state::{
     ByteStreamStateHandle, CheckpointStorage, CheckpointStreamFactory, DefaultOperatorStateBackend,
     OperatorStreamStateHandle, StateInitializationContext,
 };
-use koral_runtime::test_utils::{TestExecutor, TestProcessingTimeService, TestTimer};
+use koral_runtime::streamrecord::StreamRecord;
+use koral_runtime::test_utils::{
+    CollectingOutput, TestExecutor, TestProcessingTimeService, TestTimer,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -388,34 +392,37 @@ fn phase_one(dir: &Path) -> (i64, String) {
         let committer_backend = DefaultOperatorStateBackend::new();
         let committer_context = StateInitializationContext::new(None, committer_backend);
         let phase_one_committed = Arc::new(Mutex::new(Vec::new()));
-        let mut committer_operator = CommitterOperator::open_with_context(
+        let mut committer_operator = initialized_committer(
+            committer_task.operator_id,
             Box::new(RecordingCommitter {
                 committed: Arc::clone(&phase_one_committed),
             }),
-            0,
-            true,
             &committer_context,
-        )
-        .unwrap();
+        );
         committer_operator
-            .process_message(CommittableMessage::Summary {
+            .process_element(&StreamRecord::new(CommittableMessage::Summary {
                 subtask: 0,
                 checkpoint: checkpoint_id as u64,
                 committables: 1,
-            })
+            }))
             .unwrap();
         committer_operator
-            .process_message(CommittableMessage::Committable {
+            .process_element(&StreamRecord::new(CommittableMessage::Committable {
                 subtask: 0,
                 checkpoint: checkpoint_id as u64,
                 committable: PENDING_COMMITTABLE.to_vec(),
-            })
+            }))
             .unwrap();
         assert!(
             phase_one_committed.lock().unwrap().is_empty(),
             "nothing is committed before notify_checkpoint_complete, which never runs here"
         );
-        committer_operator.snapshot_state_to_context().unwrap();
+        committer_operator
+            .snapshot_operator_state(&koral_runtime::state::FunctionSnapshotContext::new(
+                checkpoint_id,
+                0,
+            ))
+            .unwrap();
         let committer_subtask_state = committer_context
             .operator_state_store()
             .snapshot(committer_stream_factory)
@@ -581,15 +588,13 @@ fn phase_two(dir: &Path, checkpoint_id: i64, pointer: String) {
         StateInitializationContext::from_task_restore(Some(&committer_state), COMMITTER_OP)
             .unwrap();
     let recommitted = Arc::new(Mutex::new(Vec::new()));
-    CommitterOperator::open_with_context(
+    initialized_committer(
+        COMMITTER_OP,
         Box::new(RecordingCommitter {
             committed: Arc::clone(&recommitted),
         }),
-        0,
-        true,
         &committer_context,
-    )
-    .unwrap();
+    );
     assert_eq!(
         *recommitted.lock().unwrap(),
         vec![PENDING_COMMITTABLE.to_vec()],
@@ -634,6 +639,27 @@ fn child_phase_two() {
         .split_once('\n')
         .expect("the handoff file has an id line and a pointer line");
     phase_two(&dir, checkpoint_id.parse().unwrap(), pointer.to_owned());
+}
+
+/// Flink's `initializeState` of a committer operator: it commits what is pending up to the
+/// restored checkpoint as part of initializing.
+fn initialized_committer(
+    operator: OperatorId,
+    committer: Box<dyn koral_connector_api::Committer>,
+    context: &StateInitializationContext,
+) -> CommitterOperator {
+    let output: std::rc::Rc<std::cell::RefCell<dyn Output<CommittableMessage>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(CollectingOutput::<
+            CommittableMessage,
+        >::new()));
+    let mut operator = CommitterOperator::new(
+        StreamOperatorParameters::new(operator, output),
+        committer,
+        0,
+        true,
+    );
+    operator.initialize_operator_state(context).unwrap();
+    operator
 }
 
 /// Parses the single libtest summary line a one-test child run prints,

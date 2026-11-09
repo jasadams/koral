@@ -5,31 +5,68 @@ mod transactional_sink;
 
 use koral_connector_api::{Committer, CommitterInit, Sink, SinkError, SinkWriter, WriterInit};
 use koral_runtime::{
-    committable::{CommitReport, CommittableMessage},
+    committable::{CommitReport, CommittableCollector, CommittableMessage},
     committer::CommitterOperator,
+    jobgraph::OperatorId,
+    operators::{Input, Output, StreamOperator, StreamOperatorParameters},
+    state::{DefaultOperatorStateBackend, StateInitializationContext},
+    streamrecord::StreamRecord,
+    test_utils::CollectingOutput,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use transactional_sink::*;
 
 /// Commit one checkpoint's committables through the real `CommitterOperator`.
-fn commit_all(
-    committer: Box<dyn Committer>,
+fn commit_all(committer: Box<dyn Committer>, committables: Vec<Vec<u8>>) -> Result<(), SinkError> {
+    let output: Rc<RefCell<dyn Output<CommittableMessage>>> =
+        Rc::new(RefCell::new(CollectingOutput::<CommittableMessage>::new()));
+    let mut operator = CommitterOperator::new(
+        StreamOperatorParameters::new(OperatorId::new(3), output),
+        committer,
+        MAX_RETRIES,
+        true,
+    );
+    operator.initialize_operator_state(&StateInitializationContext::new(
+        None,
+        DefaultOperatorStateBackend::new(),
+    ))?;
+    operator.process_element(&StreamRecord::new(CommittableMessage::Summary {
+        subtask: 0,
+        checkpoint: 1,
+        committables: committables.len(),
+    }))?;
+    for committable in committables {
+        operator.process_element(&StreamRecord::new(CommittableMessage::Committable {
+            subtask: 0,
+            checkpoint: 1,
+            committable,
+        }))?;
+    }
+    operator.notify_checkpoint_complete(1)
+}
+
+/// What the committer's checkpoint manager counted for one checkpoint's committables. The
+/// operator exposes no count: the post-commit emission that Flink reports it in is deferred.
+fn commit_report(
+    mut committer: Box<dyn Committer>,
     committables: Vec<Vec<u8>>,
 ) -> Result<CommitReport, SinkError> {
-    let mut operator = CommitterOperator::open(committer, MAX_RETRIES, true, None)?;
-    operator.process_message(CommittableMessage::Summary {
+    let mut collector = CommittableCollector::default();
+    collector.add_message(CommittableMessage::Summary {
         subtask: 0,
         checkpoint: 1,
         committables: committables.len(),
     })?;
     for committable in committables {
-        operator.process_message(CommittableMessage::Committable {
+        collector.add_message(CommittableMessage::Committable {
             subtask: 0,
             checkpoint: 1,
             committable,
         })?;
     }
-    operator.notify_checkpoint_complete(1)
+    collector.commit_checkpoint(1, committer.as_mut(), MAX_RETRIES)
 }
 
 fn new_external() -> Arc<Mutex<External>> {
@@ -170,7 +207,7 @@ fn known_failure_is_counted_and_not_retried() {
     let external = new_external();
     let sink = sink_on(&external, Fault::KnownFailure);
     let committables = checkpoint(writer_of(&sink, 0, vec![]).as_mut(), &[5], 1);
-    let report = commit_all(committer_of(&sink), committables).unwrap();
+    let report = commit_report(committer_of(&sink), committables).unwrap();
     assert_eq!((report.committed, report.failed), (0, 1));
     let published = external.lock().unwrap();
     assert_eq!(published.commit_calls, 1);

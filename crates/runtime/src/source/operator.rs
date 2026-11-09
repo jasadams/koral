@@ -25,7 +25,11 @@
 
 use crate::concurrent::CompletableFuture;
 use crate::coordination::OperatorEvent;
-use crate::processing_time::ProcessingTimeService;
+use crate::jobgraph::OperatorId;
+use crate::operators::{
+    AbstractStreamOperator, OperatorError, OperatorEventHandler, StreamOperator,
+    StreamOperatorParameters, StreamOperatorStateHandler,
+};
 use crate::source::event::{
     AddSplitEvent, NoMoreSplitsEvent, ReaderRegistrationEvent, SourceEventWrapper,
 };
@@ -33,7 +37,7 @@ use crate::source::output::SharedDataOutput;
 use crate::source::timestamps::{
     NoOpWatermarkUpdateListener, TimestampsAndWatermarks, WatermarkUpdateListener,
 };
-use crate::state::{CheckpointFunctionError, SimpleVersionedListState, StateInitializationContext};
+use crate::state::{FunctionSnapshotContext, SimpleVersionedListState, StateInitializationContext};
 use koral_connector_api::io::InputStatus;
 use koral_connector_api::{SimpleVersionedSerializer, SourceError, SourceReader, SourceSplit};
 use std::any::Any;
@@ -54,17 +58,7 @@ pub enum DataInputStatus {
     EndOfInput,
 }
 
-/// Flink's `StopMode`, limited to the two source behaviours the operator has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StopMode {
-    Drain,
-    NoDrain,
-}
-
-/// The gateway from an operator to its coordinator.
-pub trait OperatorEventGateway {
-    fn send_event_to_coordinator(&self, event: Box<dyn OperatorEvent>);
-}
+pub use crate::operators::{OperatorEventGateway, StopMode};
 
 /// A shared availability future. Clones observe the same state, and a stop can
 /// force every outstanding clone to resolve, matching Flink's
@@ -153,8 +147,18 @@ enum OperatingMode {
     DataFinished,
 }
 
+/// How the operator waits for the reader's asynchronous `close`.
+///
+/// Flink's `SourceReader.close()` blocks; the Koral reader's close is a future, and this crate
+/// creates no threads or runtime, so the composition root supplies the function that drives the
+/// future to completion (the task integration the operator's `close_reader` has always left to its
+/// caller).
+pub type ReaderCloser = Rc<dyn for<'a> Fn(Pin<Box<dyn Future<Output = ()> + 'a>>)>;
+
 /// Flink's `SourceOperator`.
 pub struct SourceOperator<T, S: SourceSplit> {
+    base: AbstractStreamOperator<T>,
+    reader_closer: ReaderCloser,
     reader: Box<dyn SourceReader<T, S>>,
     split_serializer: Rc<dyn SimpleVersionedSerializer<S>>,
     gateway: Rc<dyn OperatorEventGateway>,
@@ -175,16 +179,19 @@ pub struct SourceOperator<T, S: SourceSplit> {
 impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        parameters: StreamOperatorParameters<T>,
         reader: Box<dyn SourceReader<T, S>>,
         split_serializer: Rc<dyn SimpleVersionedSerializer<S>>,
         gateway: Rc<dyn OperatorEventGateway>,
         event_time_logic: Box<dyn TimestampsAndWatermarks<T>>,
-        _time_service: Rc<dyn ProcessingTimeService>,
         subtask_index: usize,
         local_hostname: String,
         supports_split_reassignment_on_recovery: bool,
+        reader_closer: ReaderCloser,
     ) -> Self {
         Self {
+            base: AbstractStreamOperator::new(parameters),
+            reader_closer,
             reader,
             split_serializer,
             gateway,
@@ -201,38 +208,6 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
             availability: None,
             finished: CompletableFuture::new(),
         }
-    }
-
-    /// Supplies the restored splits before [`Self::open`].
-    pub fn initialize_state(&mut self, restored_splits: Vec<S>) {
-        self.restored_splits = restored_splits;
-    }
-
-    /// Starts the reader and registers it with the coordinator.
-    pub fn open(&mut self) -> Result<(), SourceError> {
-        if !self.supports_split_reassignment_on_recovery && !self.restored_splits.is_empty() {
-            self.pending_splits.clone_from(&self.restored_splits);
-            self.reader.add_splits(self.restored_splits.clone());
-        }
-
-        let reported = if self.supports_split_reassignment_on_recovery {
-            self.restored_splits.as_slice()
-        } else {
-            &[]
-        };
-        let registration = ReaderRegistrationEvent::create(
-            self.subtask_index,
-            self.local_hostname.clone(),
-            reported,
-            self.split_serializer.as_ref(),
-        )
-        .map_err(|error| -> SourceError { Box::new(error) })?;
-        self.gateway
-            .send_event_to_coordinator(Box::new(registration));
-
-        self.reader.start();
-        self.event_time_logic.start_periodic_watermark_emits();
-        Ok(())
     }
 
     /// Pulls one element (or status) from the reader.
@@ -284,41 +259,6 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
         })
     }
 
-    /// Dispatches an operator event to the reader.
-    pub fn handle_operator_event(&mut self, event: Box<dyn OperatorEvent>) {
-        let event: Box<dyn Any> = event;
-        if event.is::<AddSplitEvent>() {
-            let event = event
-                .downcast::<AddSplitEvent>()
-                .expect("the event type was just checked");
-            let capacity = event.splits().len();
-            let mut splits = Vec::with_capacity(capacity);
-            for bytes in event.splits() {
-                splits.push(
-                    self.split_serializer
-                        .deserialize(event.serializer_version(), bytes)
-                        .expect("the split serializer accepts the event payload"),
-                );
-            }
-            self.handle_add_splits(splits);
-            return;
-        }
-        if event.is::<SourceEventWrapper>() {
-            let event = event
-                .downcast::<SourceEventWrapper>()
-                .expect("the event type was just checked");
-            self.reader
-                .handle_source_events(event.into_source_event())
-                .expect("the reader handles the source event");
-            return;
-        }
-        if event.is::<NoMoreSplitsEvent>() {
-            self.reader.notify_no_more_splits();
-            return;
-        }
-        panic!("received an unexpected operator event");
-    }
-
     fn handle_add_splits(&mut self, splits: Vec<S>) {
         match self.current_main_output.as_mut() {
             Some(output) => {
@@ -331,54 +271,7 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
         self.reader.add_splits(splits);
     }
 
-    /// Flink `initializeState`: registers the `SourceReaderState` list state and
-    /// restores the reader's splits from it.
-    pub fn initialize_state_from_context(
-        &mut self,
-        context: &StateInitializationContext,
-    ) -> Result<(), CheckpointFunctionError> {
-        let state = context
-            .operator_state_store()
-            .get_list_state("SourceReaderState", Rc::clone(&self.split_serializer));
-        let restored = state.get().collect::<Result<Vec<_>, _>>()?;
-        self.initialize_state(restored);
-        self.reader_state_list = Some(state);
-        Ok(())
-    }
-
-    /// Snapshots the reader and returns the currently assigned splits.
-    pub fn snapshot_state(&mut self, checkpoint_id: u64) -> Vec<S> {
-        let splits = self.reader.snapshot_state(checkpoint_id);
-        self.reader_state.clone_from(&splits);
-        splits
-    }
-
-    /// Flink `snapshotState`: updates the `SourceReaderState` list state with the
-    /// reader's current splits.
-    pub fn snapshot_state_to_context(
-        &mut self,
-        checkpoint_id: u64,
-    ) -> Result<Vec<S>, CheckpointFunctionError> {
-        let splits = self.snapshot_state(checkpoint_id);
-        if let Some(state) = &self.reader_state_list {
-            state.update(&splits)?;
-        }
-        Ok(splits)
-    }
-
-    pub fn notify_checkpoint_complete(&mut self, checkpoint_id: u64) {
-        self.reader
-            .notify_checkpoint_complete(checkpoint_id)
-            .expect("the reader accepts the completed checkpoint");
-    }
-
-    pub fn notify_checkpoint_aborted(&mut self, checkpoint_id: u64) {
-        self.reader
-            .notify_checkpoint_aborted(checkpoint_id)
-            .expect("the reader accepts the aborted checkpoint");
-    }
-
-    /// The last splits returned by [`Self::snapshot_state`].
+    /// The splits the reader reported at the last snapshot.
     pub fn reader_state(&self) -> &[S] {
         &self.reader_state
     }
@@ -440,17 +333,140 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
         self.finished.clone()
     }
 
-    /// Finishes the operator and completes the stop future.
-    pub fn finish(&mut self) {
-        self.event_time_logic.stop_periodic_watermark_emits();
-        self.finished.complete(());
+    /// Closes the reader and drives its asynchronous close with the injected [`ReaderCloser`].
+    /// Flink's `close` blocks on `sourceReader.close()`.
+    pub fn close_reader(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        self.reader.close()
+    }
+}
+
+impl<T, S: SourceSplit + Clone + 'static> OperatorEventHandler for SourceOperator<T, S> {
+    /// Dispatches an operator event to the reader.
+    fn handle_operator_event(&mut self, event: Box<dyn OperatorEvent>) {
+        let event: Box<dyn Any> = event;
+        if event.is::<AddSplitEvent>() {
+            let event = event
+                .downcast::<AddSplitEvent>()
+                .expect("the event type was just checked");
+            let capacity = event.splits().len();
+            let mut splits = Vec::with_capacity(capacity);
+            for bytes in event.splits() {
+                splits.push(
+                    self.split_serializer
+                        .deserialize(event.serializer_version(), bytes)
+                        .expect("the split serializer accepts the event payload"),
+                );
+            }
+            self.handle_add_splits(splits);
+            return;
+        }
+        if event.is::<SourceEventWrapper>() {
+            let event = event
+                .downcast::<SourceEventWrapper>()
+                .expect("the event type was just checked");
+            self.reader
+                .handle_source_events(event.into_source_event())
+                .expect("the reader handles the source event");
+            return;
+        }
+        if event.is::<NoMoreSplitsEvent>() {
+            self.reader.notify_no_more_splits();
+            return;
+        }
+        panic!("received an unexpected operator event");
+    }
+}
+
+impl<T, S: SourceSplit + Clone + 'static> StreamOperator for SourceOperator<T, S> {
+    fn operator_id(&self) -> OperatorId {
+        self.base.operator_id()
     }
 
-    /// Delegates the reader's async close to the task integration.
-    ///
-    /// The caller must drive the returned future; the operator owns the reader
-    /// and must stay alive until it completes.
-    pub fn close(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
-        self.reader.close()
+    fn state_handler_slot(&mut self) -> &mut Option<StreamOperatorStateHandler> {
+        self.base.state_handler_slot()
+    }
+
+    /// Flink `initializeState`: registers the `SourceReaderState` list state and takes the
+    /// reader's splits to restore from it.
+    fn initialize_operator_state(
+        &mut self,
+        context: &StateInitializationContext,
+    ) -> Result<(), OperatorError> {
+        let state = context
+            .operator_state_store()
+            .get_list_state("SourceReaderState", Rc::clone(&self.split_serializer));
+        self.restored_splits = state.get().collect::<Result<Vec<_>, _>>()?;
+        self.reader_state_list = Some(state);
+        Ok(())
+    }
+
+    /// Starts the reader and registers it with the coordinator.
+    fn open(&mut self) -> Result<(), OperatorError> {
+        if !self.supports_split_reassignment_on_recovery && !self.restored_splits.is_empty() {
+            self.pending_splits.clone_from(&self.restored_splits);
+            self.reader.add_splits(self.restored_splits.clone());
+        }
+
+        let reported = if self.supports_split_reassignment_on_recovery {
+            self.restored_splits.as_slice()
+        } else {
+            &[]
+        };
+        let registration = ReaderRegistrationEvent::create(
+            self.subtask_index,
+            self.local_hostname.clone(),
+            reported,
+            self.split_serializer.as_ref(),
+        )?;
+        self.gateway
+            .send_event_to_coordinator(Box::new(registration));
+
+        self.reader.start();
+        self.event_time_logic.start_periodic_watermark_emits();
+        Ok(())
+    }
+
+    /// Finishes the operator and completes the stop future.
+    fn finish(&mut self) -> Result<(), OperatorError> {
+        self.event_time_logic.stop_periodic_watermark_emits();
+        self.finished.complete(());
+        Ok(())
+    }
+
+    /// Flink `close`: closes the reader, then the base.
+    fn close(&mut self) -> Result<(), OperatorError> {
+        let closing = self.reader.close();
+        (self.reader_closer)(closing);
+        if let Some(handler) = self.base.state_handler_slot().as_mut() {
+            handler.dispose();
+        }
+        Ok(())
+    }
+
+    /// Flink `snapshotState`: updates the `SourceReaderState` list state with the reader's
+    /// current splits.
+    fn snapshot_operator_state(
+        &mut self,
+        context: &FunctionSnapshotContext,
+    ) -> Result<(), OperatorError> {
+        let checkpoint_id = u64::try_from(context.checkpoint_id())?;
+        let splits = self.reader.snapshot_state(checkpoint_id);
+        self.reader_state.clone_from(&splits);
+        if let Some(state) = &self.reader_state_list {
+            state.update(&splits)?;
+        }
+        Ok(())
+    }
+
+    fn notify_checkpoint_complete(&mut self, checkpoint_id: i64) -> Result<(), OperatorError> {
+        self.reader
+            .notify_checkpoint_complete(u64::try_from(checkpoint_id)?)?;
+        Ok(())
+    }
+
+    fn notify_checkpoint_aborted(&mut self, checkpoint_id: i64) -> Result<(), OperatorError> {
+        self.reader
+            .notify_checkpoint_aborted(u64::try_from(checkpoint_id)?)?;
+        Ok(())
     }
 }
