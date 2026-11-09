@@ -381,7 +381,7 @@ impl Future for GateFuture {
 
     fn poll(self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
         let mut state = self.0.state.lock().unwrap();
-        if !state.gate_at.is_some_and(|rows| state.reads >= rows) {
+        if state.gate_at.is_none_or(|rows| state.reads < rows) {
             return std::task::Poll::Ready(());
         }
         state.gate_wakers.push(context.waker().clone());
