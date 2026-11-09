@@ -1,47 +1,53 @@
 //! Runs one linear job: source, projection, sink, in this process at parallelism one.
 //!
-//! One thread drives everything. The loop pulls the source, whose records flow through the
-//! operator chain (projection, sink writer, committer) in the same call, and takes a
-//! checkpoint when the interval passes. A checkpoint is the runtime's: the checkpoint
-//! coordinator triggers it, the chain takes it in Flink's order (source position, writer state
-//! and committables are one cut), the operator states are written through the file-system
-//! checkpoint storage, and only the coordinator's completion notification commits the
-//! checkpoint's committables.
+//! The runner is composition. It creates the job's threads (the source coordinator's, the
+//! source workers', the checkpoint coordinator's, the timers' and the asynchronous snapshots'),
+//! binds the connectors, builds the checkpoint coordinator and the task, and runs the task on the
+//! calling thread. The runtime does the rest: the task reads the source through its mailbox, the
+//! checkpoint coordinator triggers checkpoints on it, the chain takes them in Flink's order (the
+//! source position, the writer state and the committables are one cut), the operator states are
+//! written through the file-system checkpoint storage, and only the coordinator's completion
+//! notification commits a checkpoint's committables. A stop request triggers a checkpoint at
+//! once; when it is complete and committed the task is cancelled.
 
 use crate::adapt::EdgeAdapter;
 use crate::engine::{Engine, RunnerScanContext};
-use crate::error::RunError;
+use crate::error::{RunError, cause_chain};
 use crate::job_dir::{JobDirectory, JobIdentity};
-use crate::sink_stage::build_downstream;
-use crate::source_stage::{SourceStage, SourceStep, StageContext};
-use crate::task::{
-    COMMITTER_OPERATOR, ChainPlanCalculator, ChainTask, RecordedFailures, SOURCE_OPERATOR,
-    TaskEvents, WRITER_OPERATOR,
-};
-use crate::time::{LoopExecutor, LoopProcessingTime, LoopTimer};
+use crate::source_runtime::{JobChain, SourceContext, SourceRuntime};
+use crate::threads::{ExecutorThread, FailureHandler};
 use koral_connector_api::Sink;
 use koral_connector_api::util::clock::SystemClock;
 use koral_plan::{ConnectorRole, LinearPlan};
+use koral_runtime::availability::{AvailabilityFuture, AvailabilityProvider};
 use koral_runtime::checkpoint::{
     AcknowledgeCheckpoint, CheckpointCoordinator, CheckpointCoordinatorConfiguration,
-    CheckpointFailureManager, CheckpointsCleaner, CompletedCheckpointStore, FailJobCallback,
-    RecoveryClaimMode, SavepointRestoreSettings, StandaloneCheckpointIdCounter,
-    StandaloneCompletedCheckpointStore, TaskStateSnapshot,
+    CheckpointFailureManager, CheckpointPlanCalculatorContext, CheckpointResponder,
+    CheckpointsCleaner, CompletedCheckpoint, CompletedCheckpointStore, DeclineCheckpoint,
+    DefaultCheckpointPlanCalculator, FailJobCallback, RecoveryClaimMode, SavepointRestoreSettings,
+    StandaloneCheckpointIdCounter, StandaloneCompletedCheckpointStore,
 };
-use koral_runtime::committer::CommitterOperator;
-use koral_runtime::coordination::{JobId, Timer};
+use koral_runtime::concurrent::FutureError;
+use koral_runtime::coordination::{ExecutionAttemptId, JobId, Timer};
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::Executor;
-use koral_runtime::operators::StreamTaskStateInitializerImpl;
+use koral_runtime::jobgraph::{ExecutionState, JobStatus, JobVertexId, OperatorId};
+use koral_runtime::state::CheckpointStorage;
 use koral_runtime::state::filesystem_checkpoint_storage::FileSystemCheckpointStorage;
-use koral_runtime::state::{CheckpointStorage, CheckpointStreamFactory};
+use koral_runtime::tasks::{
+    ScheduledExecutorService, Task, TaskConfiguration, TaskManagerActions, TaskOutcome,
+};
 use koral_table_factory::connector::sink::DynamicTableSinkContext;
-use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+pub(crate) const SOURCE_OPERATOR: OperatorId = OperatorId::new(1);
+pub(crate) const WRITER_OPERATOR: OperatorId = OperatorId::new(2);
+pub(crate) const COMMITTER_OPERATOR: OperatorId = OperatorId::new(3);
+pub(crate) const PROJECTION_OPERATOR: OperatorId = OperatorId::new(4);
 
 /// How a job is run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +102,26 @@ impl StopHandle {
     }
 }
 
+/// The chain's availability: unavailable once a stop was requested, so that the source reads
+/// nothing past the request until the stop's checkpoint is taken and the task ends. This is the
+/// backpressure of `StreamTask.processInput` (`isAvailable`, `getAvailableFuture`).
+pub(crate) struct StopGate(pub(crate) StopHandle);
+
+impl AvailabilityProvider for StopGate {
+    fn is_available(&mut self) -> bool {
+        !self.0.is_stop_requested()
+    }
+
+    fn get_available_future(&mut self) -> AvailabilityFuture {
+        if self.is_available() {
+            AvailabilityFuture::complete_now()
+        } else {
+            // The task ends instead of resuming.
+            AvailabilityFuture::new(Box::pin(std::future::pending()))
+        }
+    }
+}
+
 /// How a job ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -138,13 +164,18 @@ const REPORTED_CHECKPOINTS: usize = 1024;
 const STATE_LAYOUT_VERSION: u32 = 1;
 /// The shortest checkpoint interval the checkpoint coordinator accepts.
 pub const MINIMUM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(10);
-/// A checkpoint step is synchronous on this thread, so a coordinator future that has not
-/// completed by now never will; the job fails instead of waiting forever.
-const WAIT_FOR_COMPLETION: Duration = Duration::from_secs(30);
-/// The longest the loop waits for source data before it checks the clock and the stop flag.
-const IDLE_WAIT: Duration = Duration::from_millis(20);
+/// How long a stop request waits for its checkpoint to complete and commit.
+const STOP_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the supervisor looks at the task and the stop flag.
+const SUPERVISE_PERIOD: Duration = Duration::from_millis(5);
 /// A checkpoint that does not complete within this is abandoned by the coordinator.
 const CHECKPOINT_TIMEOUT_MS: i64 = 10 * 60 * 1000;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Runs `plan` to completion or until `stop`. See the module documentation.
 pub fn run(
@@ -169,15 +200,10 @@ pub fn run(
         plan_fingerprint(plan),
         config.restore_from.as_deref(),
     )?;
-    let mut run = Run::start(engine, plan, config, &directory)?;
-    let result = run.drive(config, stop);
-    let closed = run.close();
+    let run = Run::start(engine, plan, config, &directory, stop)?;
+    let (result, report) = run.execute(stop);
     match result {
-        Ok(outcome) => {
-            closed?;
-            Ok(run.report(directory.identity(), outcome))
-        }
-        // The original failure is the cause; a close failure after it adds nothing.
+        Ok(outcome) => Ok(report(directory.identity(), outcome)),
         Err(error) => Err(error),
     }
 }
@@ -214,35 +240,199 @@ pub fn plan_fingerprint(plan: &LinearPlan) -> u64 {
     hash
 }
 
-struct Run {
-    job: JobId,
-    coordinator_executor: Arc<LoopExecutor>,
-    worker_executor: Arc<LoopExecutor>,
-    checkpoint_executor: Arc<LoopExecutor>,
-    timer: Arc<LoopTimer>,
-    processing_time: LoopProcessingTime,
-    storage: Arc<dyn CheckpointStorage>,
-    checkpoint_coordinator: Arc<CheckpointCoordinator>,
-    events: Arc<Mutex<TaskEvents>>,
-    failures: Arc<RecordedFailures>,
-    source: Box<dyn SourceStage>,
-    /// The committer of the chain, when the sink has one.
-    committer: Option<Rc<RefCell<CommitterOperator>>>,
-    /// Records the source emitted into the chain.
-    records_out: Rc<Cell<u64>>,
-    restored_checkpoint: Option<i64>,
-    checkpoints: std::collections::VecDeque<i64>,
-    checkpoint_count: u64,
-    last_pointer: Option<PathBuf>,
-    closed: bool,
+/// The job's threads: Flink's coordinator main thread, source workers, checkpoint thread, timer
+/// thread and asynchronous-operations pool. They are joined when the job ends or fails to start.
+struct Threads {
+    coordinator: Arc<ExecutorThread>,
+    worker: Arc<ExecutorThread>,
+    checkpoint: Arc<ExecutorThread>,
+    timer: Arc<ExecutorThread>,
+    asynchronous: Arc<ExecutorThread>,
 }
 
-fn checkpoint_error(operation: &'static str) -> impl FnOnce(std::io::Error) -> RunError {
-    move |error| RunError::Checkpoint {
-        operation,
-        cause: error.to_string(),
+impl Threads {
+    fn start(failure: &FailureHandler) -> Self {
+        let spawn = |name| ExecutorThread::spawn(name, Arc::clone(failure));
+        Self {
+            coordinator: spawn("source-coordinator"),
+            worker: spawn("source-worker"),
+            checkpoint: spawn("checkpoint"),
+            timer: spawn("timer"),
+            asynchronous: spawn("snapshot"),
+        }
+    }
+
+    fn shutdown(&self) {
+        for thread in [
+            &self.timer,
+            &self.checkpoint,
+            &self.asynchronous,
+            &self.coordinator,
+            &self.worker,
+        ] {
+            thread.shutdown_and_join();
+        }
     }
 }
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The first failure of the job, and the way to fail the task with it: Flink's
+/// `failJob`/`failExternally` of the scheduler.
+#[derive(Default)]
+struct Failure {
+    first: Mutex<Option<String>>,
+    task: OnceLock<Weak<Task>>,
+}
+
+impl Failure {
+    fn fail(&self, cause: String) {
+        {
+            let mut first = lock(&self.first);
+            if first.is_none() {
+                *first = Some(cause.clone());
+            }
+        }
+        if let Some(task) = self.task.get().and_then(Weak::upgrade) {
+            task.fail_externally(cause.into());
+        }
+    }
+}
+
+impl FailJobCallback for Failure {
+    fn fail_job(&self, cause: String) {
+        self.fail(cause);
+    }
+
+    fn fail_job_due_to_task_failure(&self, cause: String, _failing_task: ExecutionAttemptId) {
+        self.fail(cause);
+    }
+}
+
+/// The checkpoint coordinator, which the task reports to and which is created after the task
+/// (its plan names the task's vertex).
+#[derive(Default)]
+struct LateResponder(Mutex<Option<Arc<CheckpointCoordinator>>>);
+
+impl CheckpointResponder for LateResponder {
+    fn acknowledge_checkpoint(
+        &self,
+        message: AcknowledgeCheckpoint,
+    ) -> Result<bool, koral_runtime::checkpoint::CheckpointException> {
+        let coordinator = lock(&self.0).clone();
+        match coordinator {
+            Some(coordinator) => coordinator.acknowledge_checkpoint(message),
+            None => Ok(false),
+        }
+    }
+
+    fn decline_checkpoint(&self, message: DeclineCheckpoint) {
+        let coordinator = lock(&self.0).clone();
+        if let Some(coordinator) = coordinator {
+            coordinator.decline_checkpoint(message);
+        }
+    }
+}
+
+/// What the task tells the job's scheduler. Flink's `SchedulerBase.notifyEndOfData` triggers a
+/// checkpoint when every task's data ended (checkpoints after tasks finish): the final one.
+struct Actions(Arc<LateResponder>);
+
+impl TaskManagerActions for Actions {
+    fn notify_end_of_data(&self, _attempt: ExecutionAttemptId) {
+        let coordinator = lock(&(self.0).0).clone();
+        if let Some(coordinator) = coordinator {
+            let _ = coordinator.trigger_checkpoint(false);
+        }
+    }
+}
+
+/// What the checkpoint plan asks the job: where it is calculated and whether a task finished.
+struct PlanContext {
+    executor: Arc<dyn Executor>,
+    task: Arc<Task>,
+}
+
+impl CheckpointPlanCalculatorContext for PlanContext {
+    fn main_executor(&self) -> Arc<dyn Executor> {
+        Arc::clone(&self.executor)
+    }
+
+    fn has_finished_tasks(&self) -> bool {
+        self.task.execution_state() == ExecutionState::Finished
+    }
+}
+
+/// The completed checkpoints of this run, as the job report names them.
+struct RecordingStore {
+    inner: StandaloneCompletedCheckpointStore,
+    completed: Mutex<VecDeque<i64>>,
+    count: AtomicU64,
+    last: Mutex<Option<PathBuf>>,
+}
+
+impl CompletedCheckpointStore for RecordingStore {
+    fn add_checkpoint_and_subsume_oldest_one(
+        &self,
+        checkpoint: Arc<CompletedCheckpoint>,
+        checkpoints_cleaner: &CheckpointsCleaner,
+        post_cleanup: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Arc<CompletedCheckpoint>>, koral_connector_api::source::SourceError> {
+        let id = checkpoint.checkpoint_id();
+        let pointer = PathBuf::from(checkpoint.external_pointer());
+        let added = self.inner.add_checkpoint_and_subsume_oldest_one(
+            checkpoint,
+            checkpoints_cleaner,
+            post_cleanup,
+        )?;
+        let mut completed = lock(&self.completed);
+        if completed.len() == REPORTED_CHECKPOINTS {
+            completed.pop_front();
+        }
+        completed.push_back(id);
+        self.count.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.last) = Some(pointer);
+        Ok(added)
+    }
+
+    fn shutdown(
+        &self,
+        job_status: JobStatus,
+        checkpoints_cleaner: &CheckpointsCleaner,
+    ) -> Result<(), koral_connector_api::source::SourceError> {
+        self.inner.shutdown(job_status, checkpoints_cleaner)
+    }
+
+    fn get_all_checkpoints(&self) -> Vec<Arc<CompletedCheckpoint>> {
+        self.inner.get_all_checkpoints()
+    }
+
+    fn get_number_of_retained_checkpoints(&self) -> usize {
+        self.inner.get_number_of_retained_checkpoints()
+    }
+
+    fn get_max_number_of_retained_checkpoints(&self) -> usize {
+        self.inner.get_max_number_of_retained_checkpoints()
+    }
+}
+
+struct Run {
+    threads: Threads,
+    failure: Arc<Failure>,
+    responder: Arc<LateResponder>,
+    source: Arc<dyn SourceRuntime>,
+    task: Arc<Task>,
+    checkpoint_coordinator: Arc<CheckpointCoordinator>,
+    store: Arc<RecordingStore>,
+    records: Arc<AtomicU64>,
+    restored_checkpoint: Option<i64>,
+}
+
+type ReportFn = Box<dyn FnOnce(JobIdentity, Outcome) -> JobReport>;
 
 impl Run {
     fn start(
@@ -250,13 +440,15 @@ impl Run {
         plan: &LinearPlan,
         config: &JobConfig,
         directory: &JobDirectory,
+        stop: &StopHandle,
     ) -> Result<Self, RunError> {
         let job = JobId::new(directory.identity().job_id);
-        let coordinator_executor = LoopExecutor::new("source-coordinator");
-        let worker_executor = LoopExecutor::new("source-worker");
-        let checkpoint_executor = LoopExecutor::new("checkpoint");
-        let timer = LoopTimer::new();
-        let processing_time = LoopProcessingTime::new();
+        let failure = Arc::new(Failure::default());
+        let on_failure: FailureHandler = {
+            let failure = Arc::clone(&failure);
+            Arc::new(move |cause| failure.fail(cause))
+        };
+        let threads = Threads::start(&on_failure);
 
         // Bind: a connector without a runtime, or a created source or sink that is not what
         // the runtime was registered for, fails the job before it reads or writes anything.
@@ -267,16 +459,16 @@ impl Run {
                 identifier: identifier.clone(),
                 reason: "no source runtime is registered",
             })?;
-        let mut source = builder(
+        let source: Arc<dyn SourceRuntime> = Arc::from(builder(
             plan.source(),
-            &StageContext {
+            &SourceContext {
                 job_id: job,
                 operator_id: SOURCE_OPERATOR,
-                coordinator_executor: Arc::clone(&coordinator_executor),
-                worker_executor: Arc::clone(&worker_executor),
-                processing_time: processing_time.clone(),
+                coordinator_executor: Arc::clone(&threads.coordinator),
+                worker_executor: Arc::clone(&threads.worker),
+                failure: Arc::clone(&on_failure),
             },
-        )?;
+        )?);
         let sink_identifier = plan.sink().binding().component.clone();
         let bounded = plan
             .source()
@@ -298,33 +490,91 @@ impl Run {
             Arc::new(StdFileSystem),
             directory.checkpoint_directory(),
         )) as Arc<dyn CheckpointStorage>;
-        let failures = Arc::new(RecordedFailures::default());
-        let (task, events) = ChainTask::new();
+        let checkpoint_storage = storage
+            .create_checkpoint_storage(job)
+            .map_err(checkpoint_error("storage"))?;
+        checkpoint_storage
+            .initialize_base_locations_for_checkpoint()
+            .map_err(checkpoint_error("storage"))?;
+
+        // The task, which reports to the checkpoint coordinator that is created next.
+        let responder = Arc::new(LateResponder::default());
+        let records = Arc::new(AtomicU64::new(0));
+        let invokable = source.invokable(JobChain {
+            sink,
+            adapter: EdgeAdapter::new(plan),
+            records: Arc::clone(&records),
+            stop: stop.clone(),
+        });
+        let task = Task::new(
+            TaskConfiguration {
+                job_id: job,
+                execution_id: ExecutionAttemptId::new(0, 0),
+                vertex_id: JobVertexId::new_random(),
+                vertex_name: "job".to_owned(),
+                operator_ids: vec![
+                    SOURCE_OPERATOR,
+                    PROJECTION_OPERATOR,
+                    WRITER_OPERATOR,
+                    COMMITTER_OPERATOR,
+                ],
+                subtask_index: 0,
+                parallelism: 1,
+                max_parallelism: 128,
+                checkpoint_responder: Arc::clone(&responder) as Arc<dyn CheckpointResponder>,
+                checkpoint_storage,
+                operator_coordinator_event_sender: source.event_sender(),
+                task_manager_actions: Arc::new(Actions(Arc::clone(&responder))),
+                timer_executor: Arc::clone(&threads.timer) as Arc<dyn ScheduledExecutorService>,
+                async_operations_executor: Arc::clone(&threads.asynchronous) as Arc<dyn Executor>,
+                max_concurrent_checkpoints: 1,
+                enable_checkpoints_after_tasks_finish: true,
+            },
+            invokable,
+        );
+        let _ = failure.task.set(Arc::downgrade(&task));
+        source.set_task(&task);
+
         let interval = i64::try_from(config.checkpoint_interval.as_millis())
             .unwrap_or(i64::MAX)
             .max(1);
+        let store = Arc::new(RecordingStore {
+            inner: StandaloneCompletedCheckpointStore::new(config.retained_checkpoints.max(1)),
+            completed: Mutex::new(VecDeque::new()),
+            count: AtomicU64::new(0),
+            last: Mutex::new(None),
+        });
         let checkpoint_coordinator = Arc::new(
             CheckpointCoordinator::new(
                 job,
                 CheckpointCoordinatorConfiguration::builder()
                     .set_checkpoint_interval(interval)
+                    // The first periodic checkpoint is one interval after the task runs, as the
+                    // job's checkpoints always were; a stop asks for its own at once.
+                    .set_initial_triggering_delay(interval)
                     .set_checkpoint_timeout(CHECKPOINT_TIMEOUT_MS)
                     .set_max_concurrent_checkpoints(1)
                     .build(),
                 Arc::clone(&storage),
-                Arc::new(StandaloneCompletedCheckpointStore::new(
-                    config.retained_checkpoints.max(1),
-                )) as Arc<dyn CompletedCheckpointStore>,
+                Arc::clone(&store) as Arc<dyn CompletedCheckpointStore>,
                 Arc::new(StandaloneCheckpointIdCounter::new()),
-                Arc::clone(&checkpoint_executor) as Arc<dyn Executor>,
+                Arc::clone(&threads.checkpoint) as Arc<dyn Executor>,
                 CheckpointsCleaner::new(),
                 Arc::new(CheckpointFailureManager::new(
                     0,
-                    Arc::clone(&failures) as Arc<dyn FailJobCallback>,
+                    Arc::clone(&failure) as Arc<dyn FailJobCallback>,
                 )),
-                Arc::new(ChainPlanCalculator::new(&task)),
+                Arc::new(DefaultCheckpointPlanCalculator::new_with_allow_checkpoints_after_tasks_finished(
+                    job,
+                    Arc::new(PlanContext {
+                        executor: Arc::clone(&threads.checkpoint) as Arc<dyn Executor>,
+                        task: Arc::clone(&task),
+                    }),
+                    vec![task.vertex()],
+                    true,
+                )),
                 Arc::new(SystemClock::new()),
-                Arc::clone(&timer) as Arc<dyn Timer>,
+                Arc::clone(&threads.timer) as Arc<dyn Timer>,
                 vec![source.coordinator_context()],
             )
             .map_err(|error| RunError::Checkpoint {
@@ -334,275 +584,198 @@ impl Run {
         );
 
         let mut restored_checkpoint = None;
-        let restore = match &config.restore_from {
-            Some(path) => {
-                let settings = SavepointRestoreSettings::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
-                    path.to_string_lossy().into_owned(),
-                    Some(false),
-                    // The restored checkpoint is the operator's: this run never deletes it.
-                    Some(RecoveryClaimMode::NoClaim),
-                );
-                // The restore resets the source coordinator, which must happen on its thread.
-                // The runtime panics (as Flink throws) on operator state that does not map to
-                // the chain or on a parallelism mismatch; a checkpoint is input, so that is a
-                // failed restore, not a crashed process.
-                let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    coordinator_executor.run_inline(|| {
-                        checkpoint_coordinator.restore_savepoint(&settings, &[task.vertex()])
-                    })
+        if let Some(path) = &config.restore_from {
+            let settings = SavepointRestoreSettings::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
+                path.to_string_lossy().into_owned(),
+                Some(false),
+                // The restored checkpoint is the operator's: this run never deletes it.
+                Some(RecoveryClaimMode::NoClaim),
+            );
+            // The restore resets the source coordinator, which must happen on its thread. The
+            // runtime panics (as Flink throws) on operator state that does not map to the chain
+            // or on a parallelism mismatch; a checkpoint is input, so that is a failed restore,
+            // not a crashed process.
+            let (coordinator, vertex) = (Arc::clone(&checkpoint_coordinator), task.vertex());
+            let restored = threads.coordinator.call(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    coordinator.restore_savepoint(&settings, &[vertex])
                 }))
+            });
+            let restored = restored
+                .ok_or_else(|| RunError::Restore("the coordinator thread ended".into()))?
                 .map_err(|_| {
                     RunError::Restore(
                         "the checkpoint does not match this engine's operators".into(),
                     )
                 })?
                 .map_err(|error| RunError::Restore(error.to_string()))?;
-                if !restored {
-                    return Err(RunError::Restore("the checkpoint holds no state".into()));
-                }
-                let restore = events
-                    .lock()
-                    .expect("task events")
-                    .restored
-                    .clone()
-                    .ok_or_else(|| RunError::Restore("the task received no state".into()))?;
-                restored_checkpoint = Some(restore.checkpoint_id());
-                Some(restore)
+            if !restored {
+                return Err(RunError::Restore("the checkpoint holds no state".into()));
             }
-            None => None,
-        };
+            restored_checkpoint = Some(
+                task.initial_state_checkpoint_id()
+                    .ok_or_else(|| RunError::Restore("the task received no state".into()))?,
+            );
+        }
 
-        // The operators after the source, linked: projection, writer and committer.
-        let downstream = build_downstream(
-            sink,
-            EdgeAdapter::new(plan),
-            restore
-                .as_ref()
-                .and_then(|restore| u64::try_from(restore.checkpoint_id()).ok()),
-            Rc::new(processing_time.clone()),
-        )?;
-        let committer = downstream.committer.clone();
-        let records_out = Rc::clone(&downstream.records_out);
-        // Restore commits before input: the chain initializes and opens its operators from the
-        // last to the first, the committer, then the writer, then the reader.
-        source.start(downstream, &StreamTaskStateInitializerImpl::new(restore))?;
-
+        // Set last: it closes a reference cycle (task, responder, coordinator, plan), which the
+        // run breaks when it ends; an earlier failure above leaves none.
+        *lock(&responder.0) = Some(Arc::clone(&checkpoint_coordinator));
         Ok(Self {
-            job,
-            coordinator_executor,
-            worker_executor,
-            checkpoint_executor,
-            timer,
-            processing_time,
-            storage,
-            checkpoint_coordinator,
-            events,
-            failures,
+            threads,
+            failure,
+            responder,
             source,
-            committer,
-            records_out,
+            task,
+            checkpoint_coordinator,
+            store,
+            records,
             restored_checkpoint,
-            checkpoints: std::collections::VecDeque::new(),
-            checkpoint_count: 0,
-            last_pointer: None,
-            closed: false,
         })
     }
 
-    fn drive(&mut self, config: &JobConfig, stop: &StopHandle) -> Result<Outcome, RunError> {
-        let mut due = Instant::now() + config.checkpoint_interval;
-        loop {
-            if stop.is_stop_requested() {
-                self.checkpoint()?;
-                return Ok(Outcome::Stopped);
-            }
-            self.tick();
-            match self.source.step()? {
-                SourceStep::More => {}
-                SourceStep::Idle => {
-                    let wait = due.saturating_duration_since(Instant::now()).min(IDLE_WAIT);
-                    self.source.wait_for_data(wait);
-                }
-                SourceStep::End => {
-                    self.source.end_of_input()?;
-                    self.checkpoint_after_end()?;
-                    return Ok(Outcome::Finished);
-                }
-            }
-            if Instant::now() >= due {
-                self.checkpoint()?;
-                due = Instant::now() + config.checkpoint_interval;
-            }
-        }
-    }
-
-    /// Runs the work the executors and timers have queued.
-    fn tick(&self) {
-        self.timer.run_due();
-        self.processing_time.fire_due();
-        self.worker_executor.run_due_periodic();
-        self.coordinator_executor.run_all();
-        self.worker_executor.run_all();
-    }
-
-    /// The final checkpoint of a bounded job. The writer already handed the committer the final
-    /// committables under the id the coordinator is about to assign; if the ids ever differed the
-    /// commit would miss them, which shows as a checkpoint the committer still holds once the
-    /// final checkpoint completed, and that is refused.
-    fn checkpoint_after_end(&mut self) -> Result<(), RunError> {
-        self.checkpoint()?;
-        let held = self.committer.as_ref().is_some_and(|committer| {
-            !committer
-                .borrow()
-                .collector()
-                .checkpoints_up_to(u64::MAX)
-                .is_empty()
-        });
-        if held {
-            return Err(RunError::Internal(
-                "the final committables were not assigned to the final checkpoint",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Takes one checkpoint through the checkpoint coordinator and commits it once the
-    /// coordinator reports it complete. Returns its id.
-    fn checkpoint(&mut self) -> Result<i64, RunError> {
-        // Events the reader sent during its last poll belong to this cut: deliver them to the
-        // source coordinator before it snapshots its state.
-        self.source.drain_events()?;
-        let future = self.checkpoint_coordinator.trigger_checkpoint(false);
-        self.checkpoint_executor.run_all();
-        self.coordinator_executor.run_all();
-        self.checkpoint_executor.run_all();
-        let id = *self
-            .checkpoint_coordinator
-            .get_pending_checkpoints()
-            .keys()
-            .next()
-            .ok_or_else(|| match future.get_timeout(WAIT_FOR_COMPLETION) {
-                Err(error) => RunError::Checkpoint {
-                    operation: "trigger",
-                    cause: error.to_string(),
-                },
-                Ok(_) => RunError::Internal("a checkpoint completed before its barrier"),
-            })?;
-        let Some((_, timestamp)) = self
-            .events
-            .lock()
-            .expect("task events")
-            .last_triggered
-            .filter(|(triggered, _)| *triggered == id)
-        else {
-            return Err(RunError::Internal("the barrier did not reach the task"));
+    /// Runs the task on this thread until it ends, with a supervisor that starts the periodic
+    /// checkpoints once the task runs and answers a stop request.
+    fn execute(self, stop: &StopHandle) -> (Result<Outcome, RunError>, ReportFn) {
+        // The coordinator runs before the task's operators, as in Flink: the job master starts
+        // it, then the task initializes and opens its operators and the reader registers.
+        self.source.start_coordinator();
+        let done = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let supervisor = {
+            let (task, coordinator, stop) = (
+                Arc::clone(&self.task),
+                Arc::clone(&self.checkpoint_coordinator),
+                stop.clone(),
+            );
+            let (done, stopped) = (Arc::clone(&done), Arc::clone(&stopped));
+            std::thread::Builder::new()
+                .name("koral-supervisor".to_owned())
+                .spawn(move || supervise(&task, &coordinator, &stop, &done, &stopped))
+                .expect("the supervisor thread starts")
         };
 
-        let access = self
-            .storage
-            .create_checkpoint_storage(self.job)
-            .map_err(checkpoint_error("storage"))?;
-        access
-            .initialize_base_locations_for_checkpoint()
-            .map_err(checkpoint_error("storage"))?;
-        let location = access
-            .initialize_location_for_checkpoint(id)
-            .map_err(checkpoint_error("location"))?;
-        // Until the coordinator completes it, the checkpoint's files are not a checkpoint: a
-        // failure takes them away instead of leaving a half-written directory.
-        let written = (|| {
-            let factory: &dyn CheckpointStreamFactory = &*location;
-            let snapshots = self.source.snapshot(id, timestamp, factory)?;
-            // The task acknowledges the state of the operators that have some: the projection
-            // keeps none, and a sink without a committer has no committer to snapshot.
-            let mut task_state = TaskStateSnapshot::new();
-            for (operator, futures) in snapshots {
-                let state = futures
-                    .state_future()
-                    .get()
-                    .map_err(|error| RunError::Checkpoint {
-                        operation: "snapshot",
-                        cause: error.to_string(),
-                    })?;
-                if state.has_state() {
-                    task_state = task_state.with_state(operator, state);
+        // Ends the supervisor even if the task unwinds.
+        struct Supervisor(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for Supervisor {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                if let Some(handle) = self.1.take() {
+                    let _ = handle.join();
                 }
             }
-            self.checkpoint_coordinator
-                .receive_acknowledge_message(AcknowledgeCheckpoint::new_with_subtask_state(
-                    self.job,
-                    id,
-                    koral_runtime::coordination::ExecutionAttemptId::new(0, 0),
-                    task_state,
-                ))
-                .map_err(|error| RunError::Checkpoint {
-                    operation: "complete",
-                    cause: error.to_string(),
-                })?;
-            future
-                .get_timeout(WAIT_FOR_COMPLETION)
-                .map_err(|error| RunError::Checkpoint {
-                    operation: "complete",
-                    cause: error.to_string(),
-                })
-        })();
-        let completed = match written {
-            Ok(completed) => completed,
-            Err(error) => {
-                let _ = location.dispose_on_failure();
-                return Err(error);
-            }
-        };
-        if let Some(cause) = self.failures.0.lock().expect("failures").first() {
-            return Err(RunError::Checkpoint {
-                operation: "failure",
-                cause: cause.clone(),
-            });
         }
-        self.last_pointer = Some(PathBuf::from(completed.external_pointer()));
-        self.notify_completed(id)?;
-        self.checkpoint_count += 1;
-        if self.checkpoints.len() == REPORTED_CHECKPOINTS {
-            self.checkpoints.pop_front();
-        }
-        self.checkpoints.push_back(id);
-        Ok(id)
-    }
+        let supervisor = Supervisor(Arc::clone(&done), Some(supervisor));
+        let outcome = self.task.run();
+        drop(supervisor);
 
-    /// The coordinator reported the checkpoint durable: tell the operators, which commits.
-    fn notify_completed(&mut self, id: i64) -> Result<(), RunError> {
-        let completed = std::mem::take(&mut self.events.lock().expect("task events").completed);
-        if !completed.contains(&id) {
-            return Err(RunError::Internal(
-                "the coordinator completed a checkpoint without telling the task",
-            ));
-        }
-        for completed in completed {
-            // The chain notifies the committer, which commits, then the other operators.
-            self.source.notify_checkpoint_complete(completed)?;
-        }
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<(), RunError> {
-        if self.closed {
-            return Ok(());
-        }
-        self.closed = true;
         // Pending checkpoints are aborted and their partial files disposed.
         self.checkpoint_coordinator.shutdown();
-        self.source.close()
-    }
+        self.source.close_coordinator();
+        *lock(&self.responder.0) = None;
+        self.threads.shutdown();
 
-    fn report(&self, identity: JobIdentity, outcome: Outcome) -> JobReport {
-        JobReport {
+        let result = match outcome {
+            TaskOutcome::Finished => Ok(Outcome::Finished),
+            TaskOutcome::Canceled if stopped.load(Ordering::SeqCst) => Ok(Outcome::Stopped),
+            TaskOutcome::Canceled => Err(lock(&self.failure.first).clone().map_or(
+                RunError::Internal("the task was cancelled"),
+                RunError::Failed,
+            )),
+            TaskOutcome::Failed(error) => Err(RunError::Failed(cause_chain(error.as_ref()))),
+        };
+        // A failure the job recorded before its task could carry it (a coordinator's).
+        let result = match (result, lock(&self.failure.first).clone()) {
+            (Ok(_), Some(cause)) => Err(RunError::Failed(cause)),
+            (result, _) => result,
+        };
+        let restored_checkpoint = self.restored_checkpoint;
+        let (store, records) = (Arc::clone(&self.store), Arc::clone(&self.records));
+        let report: ReportFn = Box::new(move |identity, outcome| JobReport {
             identity,
             outcome,
-            restored_checkpoint: self.restored_checkpoint,
-            checkpoints: self.checkpoints.iter().copied().collect(),
-            checkpoint_count: self.checkpoint_count,
-            records: self.records_out.get(),
-            last_checkpoint: self.last_pointer.clone(),
+            restored_checkpoint,
+            checkpoints: lock(&store.completed).iter().copied().collect(),
+            checkpoint_count: store.count.load(Ordering::SeqCst),
+            records: records.load(Ordering::SeqCst),
+            last_checkpoint: lock(&store.last).clone(),
+        });
+        (result, report)
+    }
+}
+
+fn checkpoint_error(operation: &'static str) -> impl FnOnce(std::io::Error) -> RunError {
+    move |error| RunError::Checkpoint {
+        operation,
+        cause: error.to_string(),
+    }
+}
+
+/// Starts the periodic checkpoints when the task runs, and answers a stop request: a checkpoint
+/// at once, and when it is complete and committed, the end of the task. Returns when the task
+/// ended or `done` is set.
+fn supervise(
+    task: &Arc<Task>,
+    coordinator: &Arc<CheckpointCoordinator>,
+    stop: &StopHandle,
+    done: &AtomicBool,
+    stopped: &AtomicBool,
+) {
+    let mut scheduling = false;
+    while !done.load(Ordering::SeqCst) {
+        let state = task.execution_state();
+        if state.is_terminal() {
+            return;
         }
+        if state == ExecutionState::Running {
+            if !scheduling {
+                scheduling = true;
+                coordinator.start_checkpoint_scheduler();
+            }
+            if stop.is_stop_requested() {
+                stop_with_checkpoint(task, coordinator, done, stopped);
+                return;
+            }
+        }
+        std::thread::sleep(SUPERVISE_PERIOD);
+    }
+}
+
+fn stop_with_checkpoint(
+    task: &Arc<Task>,
+    coordinator: &Arc<CheckpointCoordinator>,
+    done: &AtomicBool,
+    stopped: &AtomicBool,
+) {
+    let future = coordinator.trigger_checkpoint(false);
+    let deadline = std::time::Instant::now() + STOP_CHECKPOINT_TIMEOUT;
+    let completed = loop {
+        match future.get_timeout(Duration::from_millis(50)) {
+            Ok(completed) => break completed,
+            Err(_) if task.execution_state().is_terminal() || done.load(Ordering::SeqCst) => {
+                return;
+            }
+            Err(FutureError::Timeout) if std::time::Instant::now() < deadline => {}
+            Err(error) => {
+                // The stop's checkpoint failed or did not complete: the stop cannot finish, so
+                // the job fails with that cause rather than hold the source back for ever.
+                task.fail_externally(format!("the stop checkpoint failed: {error}").into());
+                return;
+            }
+        }
+    };
+    // The coordinator's notification and this one are in the same mailbox, in order: when this
+    // one ran, the checkpoint is committed. A failing commit failed the task.
+    match task
+        .notify_checkpoint_complete_and_wait(completed.checkpoint_id(), STOP_CHECKPOINT_TIMEOUT)
+    {
+        Ok(()) => {
+            stopped.store(true, Ordering::SeqCst);
+            task.cancel_execution();
+        }
+        Err(error) if !task.execution_state().is_terminal() => {
+            task.fail_externally(format!("the stop checkpoint was not committed: {error}").into());
+        }
+        Err(_) => {}
     }
 }

@@ -585,9 +585,17 @@ pub struct CheckpointCoordinatorConfiguration {
     is_exactly_once: bool,
     checkpoint_id_of_ignored_in_flight_data: i64,
     enable_checkpoints_after_tasks_finish: bool,
+    initial_triggering_delay: i64,
 }
 
 impl CheckpointCoordinatorConfiguration {
+    /// Flink `getInitialTriggeringDelay`: when the scheduler's first checkpoint fires after it
+    /// starts. Flink draws it at random between the minimum pause and the interval; the port
+    /// takes it from the builder and defaults to 0 (see `docs/flink-port.md`).
+    pub const fn initial_triggering_delay(&self) -> i64 {
+        self.initial_triggering_delay
+    }
+
     pub fn builder() -> CheckpointCoordinatorConfigurationBuilder {
         CheckpointCoordinatorConfigurationBuilder::default()
     }
@@ -652,6 +660,7 @@ pub struct CheckpointCoordinatorConfigurationBuilder {
     is_exactly_once: bool,
     checkpoint_id_of_ignored_in_flight_data: i64,
     enable_checkpoints_after_tasks_finish: bool,
+    initial_triggering_delay: i64,
 }
 
 impl Default for CheckpointCoordinatorConfigurationBuilder {
@@ -666,6 +675,7 @@ impl Default for CheckpointCoordinatorConfigurationBuilder {
             is_exactly_once: true,
             checkpoint_id_of_ignored_in_flight_data: 0,
             enable_checkpoints_after_tasks_finish: false,
+            initial_triggering_delay: 0,
         }
     }
 }
@@ -678,6 +688,11 @@ impl CheckpointCoordinatorConfigurationBuilder {
 
     pub fn set_checkpoint_timeout(mut self, timeout: i64) -> Self {
         self.checkpoint_timeout = timeout;
+        self
+    }
+
+    pub fn set_initial_triggering_delay(mut self, delay: i64) -> Self {
+        self.initial_triggering_delay = delay;
         self
     }
 
@@ -737,6 +752,7 @@ impl CheckpointCoordinatorConfigurationBuilder {
             is_exactly_once: self.is_exactly_once,
             checkpoint_id_of_ignored_in_flight_data: self.checkpoint_id_of_ignored_in_flight_data,
             enable_checkpoints_after_tasks_finish: self.enable_checkpoints_after_tasks_finish,
+            initial_triggering_delay: self.initial_triggering_delay,
         }
     }
 }

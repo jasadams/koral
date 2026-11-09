@@ -9,7 +9,7 @@
 
 use crate::error::RunError;
 use crate::runner::{self, JobConfig, JobReport, StopHandle};
-use crate::source_stage::{SourceStage, StageContext, TypedSourceStage};
+use crate::source_runtime::{SourceContext, SourceRuntime, TypedSourceRuntime};
 use koral_connector_api::config::{Configuration, ReadableConfig};
 use koral_connector_api::source::{Source, SourceSplit};
 use koral_plan::{
@@ -23,8 +23,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Builds the source stage for one connector from the node the plan resolved.
-pub type SourceBuilder =
-    Box<dyn Fn(&SourceNode, &StageContext) -> Result<Box<dyn SourceStage>, RunError> + Send + Sync>;
+pub type SourceBuilder = Box<
+    dyn Fn(&SourceNode, &SourceContext) -> Result<Box<dyn SourceRuntime>, RunError> + Send + Sync,
+>;
 
 pub(crate) struct RunnerScanContext;
 impl DynamicTableSourceContext for RunnerScanContext {}
@@ -102,7 +103,7 @@ impl EngineBuilder {
                 let source = provider
                     .typed_source::<S>()
                     .ok_or_else(|| binding("the created source is not the registered type"))?;
-                Ok(Box::new(TypedSourceStage::new(source, context)?) as Box<dyn SourceStage>)
+                Ok(Box::new(TypedSourceRuntime::new(source, context)) as Box<dyn SourceRuntime>)
             }),
         );
         self

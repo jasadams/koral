@@ -1,5 +1,6 @@
 //! Flink `flink-runtime` source output, events and coordinator ports.
 
+pub mod blocking;
 pub mod coordinator;
 pub mod event;
 pub mod operator;

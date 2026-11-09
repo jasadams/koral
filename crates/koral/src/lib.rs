@@ -8,23 +8,21 @@
 #![forbid(unsafe_code)]
 
 mod adapt;
-mod block;
 pub mod cli;
 mod engine;
 mod error;
 mod job_dir;
 mod runner;
-mod sink_stage;
-mod source_stage;
-mod task;
-mod time;
+mod sink_chain;
+mod source_runtime;
+mod threads;
 
 pub use engine::{Engine, EngineBuilder, SourceBuilder};
 pub use error::{OwnershipError, RunError};
 pub use job_dir::{JobDirectory, JobIdentity};
 pub use runner::{JobConfig, JobReport, Outcome, StopHandle, plan_fingerprint, run};
-pub use source_stage::{SourceStage, SourceStep, StageContext, TypedSourceStage};
-pub use time::{LoopExecutor, LoopProcessingTime, LoopTimer};
+pub use source_runtime::{SourceContext, SourceRuntime, TypedSourceRuntime};
+pub use threads::{ExecutorThread, FailureHandler};
 
 /// The connectors this build links: Kafka, with the CSV record format, which is insert-only.
 ///

@@ -265,6 +265,12 @@ impl<T, S: SourceSplit + Clone + 'static> SourceOperator<T, S> {
 impl<T, S: SourceSplit + Clone + 'static> OperatorEventHandler for SourceOperator<T, S> {
     /// Dispatches an operator event to the reader.
     fn handle_operator_event(&mut self, event: Box<dyn OperatorEvent>) {
+        // An event changes what the reader has to read (splits, the end of the splits, what the
+        // coordinator told it): the availability the reader reported before it is stale. Flink's
+        // reader completes its own availability future when that happens; a Rust reader returns a
+        // future computed from its state, which only the operator can invalidate. A task that
+        // suspended on it resumes and asks the reader again.
+        self.force_availability();
         let event: Box<dyn Any> = event;
         if event.is::<AddSplitEvent>() {
             let event = event

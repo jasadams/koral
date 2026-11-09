@@ -1,7 +1,6 @@
 //! The typed failures of building and running a job. No variant carries an option value;
 //! causes from other components are rendered by their own (secret-hiding) `Display`.
 
-use koral_runtime::chain::ExceptionInChainedOperatorException;
 use koral_sql::SqlError;
 use std::error::Error;
 use std::fmt;
@@ -82,13 +81,9 @@ pub enum RunError {
     },
     /// Restoring from the given checkpoint path failed.
     Restore(String),
-    Source(String),
-    /// An operator of the chain failed in `operation`, with the failure's own cause. Flink reports
-    /// the operator's exception to the task and does not say which side of a sink it was.
-    Operator {
-        operation: &'static str,
-        cause: String,
-    },
+    /// The job's task failed: the failure's own cause and the causes under it, as Flink fails
+    /// the job with the exception of the task.
+    Failed(String),
     /// The job configuration is not usable.
     Config(&'static str),
     /// An invariant between the operators and the checkpoint coordinator did not hold.
@@ -105,8 +100,7 @@ impl fmt::Display for RunError {
             Self::Ownership(error) => write!(f, "{error}"),
             Self::Checkpoint { operation, cause } => write!(f, "checkpoint {operation}: {cause}"),
             Self::Restore(cause) => write!(f, "restore: {cause}"),
-            Self::Source(cause) => write!(f, "source: {cause}"),
-            Self::Operator { operation, cause } => write!(f, "operator {operation}: {cause}"),
+            Self::Failed(cause) => write!(f, "the job failed: {cause}"),
             Self::Config(what) => write!(f, "configuration: {what}"),
             Self::Internal(what) => write!(f, "internal: {what}"),
         }
@@ -149,20 +143,4 @@ pub(crate) fn cause_chain(error: &(dyn Error + 'static)) -> String {
     let mut parts = Vec::new();
     messages(error, &mut parts);
     parts.join(": ")
-}
-
-/// Whether `error` came back through a chaining output, that is, an operator after the one that
-/// emitted failed.
-pub(crate) fn failed_in_chain(error: &(dyn Error + 'static)) -> bool {
-    if error.is::<ExceptionInChainedOperatorException>() {
-        return true;
-    }
-    if let Some(wrapped) = error
-        .downcast_ref::<io::Error>()
-        .and_then(io::Error::get_ref)
-        && failed_in_chain(wrapped)
-    {
-        return true;
-    }
-    error.source().is_some_and(failed_in_chain)
 }

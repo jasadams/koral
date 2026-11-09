@@ -615,6 +615,14 @@ impl Task {
         }
     }
 
+    /// The id of the checkpoint the coordinator restored for this task, if it did.
+    pub fn initial_state_checkpoint_id(&self) -> Option<i64> {
+        lock(&self.shared)
+            .restore
+            .as_ref()
+            .map(JobManagerTaskRestore::checkpoint_id)
+    }
+
     /// The state the coordinator restored for this task (`Execution.setInitialState`): the task
     /// restores it when it runs.
     pub fn set_initial_state(&self, restore: JobManagerTaskRestore) {
@@ -702,6 +710,24 @@ impl Task {
         {
             self.notify(remote.notify_checkpoint_complete_async(checkpoint_id));
         }
+    }
+
+    /// Notifies the completion of `checkpoint_id` and waits until the task's mailbox ran the
+    /// notification, so that the operators have committed. A notification of a checkpoint the
+    /// task already was notified of is skipped by the task, and the wait ends when it was.
+    pub fn notify_checkpoint_complete_and_wait(
+        &self,
+        checkpoint_id: i64,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let remote = self
+            .remote()
+            .ok_or_else(|| "the task has no invokable".to_owned())?;
+        remote
+            .notify_checkpoint_complete_async(checkpoint_id)
+            .map_err(|error| error.to_string())?
+            .get_timeout(timeout)
+            .map_err(|error| error.to_string())
     }
 
     /// Flink `notifyCheckpointAborted`.
