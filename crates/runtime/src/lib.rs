@@ -17,6 +17,7 @@ pub mod concurrent;
 pub mod coordination;
 pub mod core;
 pub mod executor_notifier;
+pub mod graph;
 pub mod jobgraph;
 pub mod operators;
 pub mod options;

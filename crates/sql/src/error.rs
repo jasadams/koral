@@ -36,8 +36,11 @@ pub enum SqlError {
     NoInsert,
     /// The script has more than one `INSERT`; a script is one job.
     MultipleInserts,
-    /// The typed plan refused the job: connector binding, schema or change mode.
+    /// The typed plan refused the job: connector binding or schema.
     Plan(PlanError),
+    /// The sink does not accept the kinds of change the source produces (changelog-mode
+    /// inference).
+    UnsupportedChangeMode { source: String, sink: String },
 }
 
 impl fmt::Display for SqlError {
@@ -76,6 +79,9 @@ impl fmt::Display for SqlError {
                 f.write_str("a script is one job: it has more than one INSERT")
             }
             Self::Plan(cause) => write!(f, "plan: {cause}"),
+            Self::UnsupportedChangeMode { source, sink } => {
+                write!(f, "the sink accepts {sink}, the source produces {source}")
+            }
         }
     }
 }

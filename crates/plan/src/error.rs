@@ -43,15 +43,8 @@ pub enum PlanError {
     Configuration(String),
     /// The expected identity names another connector or role.
     IdentityMismatch { identifier: String },
-    /// The created source or sink disagrees with the capability its definition declares.
-    CapabilityMismatch {
-        identifier: String,
-        role: ConnectorRole,
-        declared: String,
-        actual: String,
-    },
-    /// The sink does not accept the kinds of change the source produces.
-    UnsupportedChangeMode { source: String, sink: String },
+    /// An operator graph is not well formed.
+    InvalidGraph(String),
     /// A schema is not a valid bound schema.
     InvalidSchema(Invalid),
     /// A column name is not in the schema.
@@ -106,18 +99,7 @@ impl fmt::Display for PlanError {
                 f,
                 "the expected binding identity is not the one of connector '{identifier}'"
             ),
-            Self::CapabilityMismatch {
-                identifier,
-                role,
-                declared,
-                actual,
-            } => write!(
-                f,
-                "connector '{identifier}' declares {declared} as a {role}, but the {role} has {actual}"
-            ),
-            Self::UnsupportedChangeMode { source, sink } => {
-                write!(f, "the sink accepts {sink}, the source produces {source}")
-            }
+            Self::InvalidGraph(detail) => write!(f, "invalid operator graph: {detail}"),
             Self::InvalidSchema(cause) => write!(f, "invalid schema: {cause}"),
             Self::UnknownColumn(name) => write!(f, "unknown column '{name}'"),
             Self::AmbiguousColumn(name) => write!(f, "column '{name}' is ambiguous"),

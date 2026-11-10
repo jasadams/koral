@@ -4,6 +4,7 @@ pub mod blocking;
 pub mod coordinator;
 pub mod event;
 pub mod operator;
+pub mod operator_factory;
 pub mod output;
 pub mod provider;
 pub mod timestamps;

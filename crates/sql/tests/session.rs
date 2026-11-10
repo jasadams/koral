@@ -4,11 +4,11 @@ mod support;
 
 use arrow_schema::DataType;
 use koral_connector_api::RowKind;
-use koral_plan::{ConnectorDefinition, PlanError, PlanNode};
+use koral_plan::{ConnectorDefinition, OperatorBinding, PlanError};
 use koral_sql::{Session, SqlError};
 use koral_table_factory::ChangelogMode;
 use std::sync::Arc;
-use support::{Connector, V1, freeze, insert_only, registry};
+use support::{Connector, Parts, V1, freeze, insert_only, registry};
 
 const SRC: &str = "CREATE TEMPORARY TABLE src (id BIGINT NOT NULL, name STRING, amount DOUBLE) \
                    WITH ('connector' = 'c', 'path' = '/in');";
@@ -19,7 +19,7 @@ fn session() -> Session {
     Session::new(insert_only())
 }
 
-fn plan(script: &str) -> Result<koral_plan::LinearPlan, SqlError> {
+fn plan(script: &str) -> Result<koral_sql::JobPlan, SqlError> {
     session().plan_job(script)
 }
 
@@ -38,10 +38,12 @@ fn a_script_becomes_a_source_projection_sink_plan() {
         "{SRC}{SINK} INSERT INTO snk SELECT id, name FROM src;"
     ))
     .unwrap();
-    let [a, b, c] = plan.nodes();
-    assert!(matches!(a, PlanNode::Source(_)));
-    assert!(matches!(b, PlanNode::Projection(_)));
-    assert!(matches!(c, PlanNode::Sink(_)));
+    let [a, b, c] = plan.graph().nodes() else {
+        panic!("three nodes")
+    };
+    assert!(matches!(a.binding(), OperatorBinding::Source(_)));
+    assert!(matches!(b.binding(), OperatorBinding::Projection(_)));
+    assert!(matches!(c.binding(), OperatorBinding::Sink(_)));
     assert_eq!(plan.projection().indices(), [0, 1]);
     assert_eq!(plan.source().schema().arrow().fields().len(), 3);
     assert_eq!(plan.sink().schema().arrow().fields().len(), 2);
@@ -304,11 +306,7 @@ fn a_connector_that_is_only_a_sink_cannot_be_read() {
                 ChangelogMode::insert_only(),
                 ChangelogMode::insert_only(),
             )],
-            vec![ConnectorDefinition::sink(
-                "c",
-                V1,
-                ChangelogMode::insert_only(),
-            )],
+            vec![ConnectorDefinition::sink("c", V1)],
         )
         .unwrap(),
     );
@@ -333,10 +331,7 @@ fn a_sink_that_does_not_accept_the_source_changes_is_refused() {
         ))
         .unwrap_err();
     assert!(
-        matches!(
-            error,
-            SqlError::Plan(PlanError::UnsupportedChangeMode { .. })
-        ),
+        matches!(error, SqlError::UnsupportedChangeMode { .. }),
         "{error:?}"
     );
 }

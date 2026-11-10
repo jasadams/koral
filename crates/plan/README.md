@@ -10,23 +10,27 @@ and `ChangelogMode`).
 |---|---|
 | `schema` | `ColumnProjection` (ordered selection keeping each column's `FieldId`), `SchemaMapping` (column to external field name, every column once) |
 | `binding` | `ConnectorDefinition`, `BindingRegistryBuilder` and `BindingRegistry`, `TableDeclaration`, `BindingIdentity`, `SourceNode`, `SinkNode` |
-| `graph` | `LinearPlan`, `PlanNode`, `sink_accepts` |
+| `graph` | `OperatorGraph`, `OperatorGraphBuilder`, `OperatorNode`, `OperatorBinding`, `NodeId` |
 | `error` | `PlanError`, a typed error; no variant carries an option value |
 
 ## Flow
 
 1. The composition root builds a `FactoryRegistry` and, for each connector, a
    `ConnectorDefinition`: the factory identifier, `ConnectorVersions` (component,
-   capability, layout) and the `ChangelogMode` the connector produces as a source or
-   accepts as a sink.
+   capability, layout) and the roles it serves. A definition declares no change mode: the
+   created source and sink answer it.
 2. `BindingRegistryBuilder::define` refuses duplicates; `freeze` checks that every
    declared role has exactly one factory of that identifier.
 3. `resolve_source` / `resolve_sink` take a `TableDeclaration` (schema, options, mapping),
    find the definition by the `connector` option, create the source or sink with the
-   table factory (`create_dynamic_table_source`/`sink`, which validates the options), and
-   compare what was created with what was declared.
-4. `LinearPlan::new` joins the nodes and checks each edge. After this nothing is looked up
-   by name.
+   table factory (`create_dynamic_table_source`/`sink`, which validates the options). A
+   source node records the change mode its created source answers.
+4. `OperatorGraph::builder()` adds the nodes in data-flow order (`add_source`, `add_projection`,
+   `add_sink`), checks each edge as it is added (the schema across it), and `build` checks that
+   the graph has a source and a sink and that every operator but a sink is read. A graph of any
+   number of operators is valid, and one node may feed several. A node may carry a `uid`
+   (`set_uid`), the identity its state is stored under. After this nothing is looked up by name.
+   The change modes across the edges are inferred by `koral-sql`.
 
 ## Decisions
 
@@ -37,12 +41,10 @@ and `ChangelogMode`).
   not change the identity.
 - **Restore.** A declaration built with `expecting(identity)` must resolve to the same
   identity, otherwise `VersionMismatch` (naming the kind) or `IdentityMismatch`.
-- **Capabilities.** A definition declares the change mode; the created source (via
-  `ScanTableSource::changelog_mode`) or sink (asked for its own declared mode) must
-  agree, otherwise `CapabilityMismatch`.
-- **Sink acceptance.** The sink is asked `changelog_mode(source_mode)`, as Flink's planner
-  does. Every kind the source produces must be in the answer, and a source with key-only
-  deletes needs a sink that accepts key-only deletes.
+- **Change modes.** A connector declares none. The created source answers
+  `ScanTableSource::changelog_mode`, and a sink is asked `changelog_mode(requested)` when
+  `koral-sql` infers the modes of a job (`FlinkChangelogModeInferenceProgram`), which is also
+  where acceptance is checked.
 - **Sink columns.** Positional, same Arrow type; a nullable column cannot feed a NOT NULL
   column. Names do not need to match.
 - **Projection.** A column can be selected once, since a selected column keeps its
@@ -58,10 +60,8 @@ carry.
 ## Phases and trust
 
 - **Freeze** (composition): every declared role has exactly one factory of that
-  identifier; the configuration's additional sensitive keys are read. A definition whose
-  declared mode disagrees with the factory it names is found at the first `resolve_*` for
-  a table of that connector, because a mode is a property of a created source or sink.
-  Both happen before any job runs.
+  identifier; the configuration's additional sensitive keys are read. This happens before any
+  job runs.
 - **Versions are declared, not discovered.** The composition root states component,
   capability and layout versions. The registry compares them with a recorded identity;
   it cannot tell that a different factory registered under the same identifier and

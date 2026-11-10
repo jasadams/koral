@@ -190,8 +190,8 @@ pub fn freeze(
 pub fn registry(source: ChangelogMode, sink: ChangelogMode) -> Arc<BindingRegistry> {
     Arc::new(
         freeze(
-            vec![Connector::new("c", source.clone(), sink.clone())],
-            vec![ConnectorDefinition::source("c", V1, source).with_sink(sink)],
+            vec![Connector::new("c", source, sink)],
+            vec![ConnectorDefinition::source("c", V1).with_sink()],
         )
         .unwrap(),
     )
@@ -199,4 +199,46 @@ pub fn registry(source: ChangelogMode, sink: ChangelogMode) -> Arc<BindingRegist
 
 pub fn insert_only() -> Arc<BindingRegistry> {
     registry(ChangelogMode::insert_only(), ChangelogMode::insert_only())
+}
+
+/// The three operators of a source, projection, sink job.
+pub trait Parts {
+    fn source(&self) -> &koral_plan::SourceNode;
+    fn projection(&self) -> &koral_plan::ColumnProjection;
+    fn sink(&self) -> &koral_plan::SinkNode;
+}
+
+impl Parts for koral_sql::JobPlan {
+    fn source(&self) -> &koral_plan::SourceNode {
+        self.graph()
+            .nodes()
+            .iter()
+            .find_map(|node| match node.binding() {
+                koral_plan::OperatorBinding::Source(source) => Some(source),
+                _ => None,
+            })
+            .expect("the plan has a source")
+    }
+
+    fn projection(&self) -> &koral_plan::ColumnProjection {
+        self.graph()
+            .nodes()
+            .iter()
+            .find_map(|node| match node.binding() {
+                koral_plan::OperatorBinding::Projection(projection) => Some(projection),
+                _ => None,
+            })
+            .expect("the plan has a projection")
+    }
+
+    fn sink(&self) -> &koral_plan::SinkNode {
+        self.graph()
+            .nodes()
+            .iter()
+            .find_map(|node| match node.binding() {
+                koral_plan::OperatorBinding::Sink(sink) => Some(sink),
+                _ => None,
+            })
+            .expect("the plan has a sink")
+    }
 }

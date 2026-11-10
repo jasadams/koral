@@ -30,6 +30,7 @@ use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::Executor;
+use koral_runtime::graph::OperatorIdPair;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::state::filesystem_checkpoint_storage::{
     FileSystemCheckpointStorage, FsCheckpointStorageAccess,
@@ -106,8 +107,12 @@ impl CheckpointJobVertex for TestVertex {
         "test vertex"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
-        self.operators.clone()
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
+        self.operators
+            .clone()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {
@@ -2119,8 +2124,12 @@ impl CheckpointJobVertex for FulfillFailureVertex {
         "fulfill-failure"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
-        self.operators.clone()
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
+        self.operators
+            .clone()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {

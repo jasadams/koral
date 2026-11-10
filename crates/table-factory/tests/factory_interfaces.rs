@@ -354,7 +354,7 @@ fn scan_source_declares_changelog_mode_and_provider() {
 
 // ---- SourceProvider over a Source of changes ----
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Split;
 impl SourceSplit for Split {
     fn split_id(&self) -> &str {

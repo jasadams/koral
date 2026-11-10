@@ -520,6 +520,7 @@ dependencies = [
  "arrow-schema",
  "koral-connector-api",
  "koral-plan",
+ "koral-runtime",
  "koral-table-factory",
  "koral-types",
  "sqlparser",

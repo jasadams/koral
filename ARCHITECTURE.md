@@ -73,7 +73,7 @@ validation. No production dependency closure may include test support.
 | `koral-connector-api` | Connector contracts: Flink sink2 and source traits, event time, clock, processing time and file-system contracts | types |
 | `koral-table-factory` | Flink table factory, source/sink declaration and format interfaces, with an explicit factory registry | types, connector-api |
 | `koral-aggregate-api` | Function definitions, eligibility, kernel contracts | types, plan |
-| `koral-sql` | SQL parsing, name/type/correlation binding, lowering and capability validation; translation into the runtime job graph when the operator graph lands (planned) | types, plan, connector-api, table-factory, aggregate-api (once it exists) |
+| `koral-sql` | SQL parsing, name/type/correlation binding, lowering, changelog-mode inference and capability validation; translation of the operator graph into the runtime's executable graph through injected operator translators | types, plan, connector-api, table-factory, runtime, aggregate-api (once it exists) |
 | `koral-runtime` | Flink's stream runtime: operator contracts, stream task and mailbox, executable job graph and operator factories, state SPI and operator state backend, timers, processing time, checkpoint coordinator and storage, source/sink operator drivers | types, connector-api |
 | `koral-connector-base` | Ported shared reader/fetcher handover and connector execution machinery | connector-api; never runtime or concrete connectors |
 | `koral-aggregate-execution` | Shared scalar/indexed/bounded-replay aggregation machinery | types, plan, aggregate-api, runtime |
@@ -115,7 +115,7 @@ deferred; the reasons are in [Runtime decisions](#runtime-decisions).
 | SQL parsing, validation and binding | `ParserImpl`, `PlannerBase` (`flink-table-planner`) | `koral-sql` | Planner specialisation: `sqlparser` and the native binder replace Calcite validation |
 | Logical and physical planning | `StreamExecCalc` and the other exec nodes (`flink-table-planner`) | `koral-plan` (typed plan), `koral-sql` (lowering) | Planner specialisation: Calcite optimisation is replaced by native lowering |
 | Code generation | `CodeGenOperatorFactory` (`flink-table-runtime`), `ProcessOperator` (`flink-runtime`) | Native operators (planned operator families) | Planner specialisation: generated Java is replaced by native operators |
-| Changelog-mode inference | `FlinkChangelogModeInferenceProgram` (`flink-table-planner`), `ScanTableSource.getChangelogMode()`, `DynamicTableSink.getChangelogMode(requestedMode)` (`flink-table-common`) | `koral-sql` (planned); `koral-table-factory` carries the declarations | None. See [changelog-mode inference](#runtime-decisions) |
+| Changelog-mode inference | `FlinkChangelogModeInferenceProgram` (`flink-table-planner`), `ScanTableSource.getChangelogMode()`, `DynamicTableSink.getChangelogMode(requestedMode)` (`flink-table-common`) | `koral-sql` (`infer_changelog_modes`); `koral-table-factory` carries the declarations | None. See [changelog-mode inference](#runtime-decisions) |
 | Table factories, options, connector declarations | `FactoryUtil`, `DynamicTableSourceFactory`, `DynamicTableSinkFactory` (`flink-table-common`), `ConfigOption` (`flink-core`) | `koral-table-factory`, `koral-connector-api` (configuration) | Java-only: an explicit `FactoryRegistry` replaces `ServiceLoader` and the class loader |
 | Table rows and logical types | `RowData`, `GenericRowData`, `DecimalData`, `LogicalType` (`flink-table-common`), `RowKind` (`flink-core`) | `koral-types` (`Change`), `koral-table-factory` (row data, logical types) | Type specialisation: SQL-typed rows with before/after images and accepted clocks replace `RowData` with `RowKind` |
 | Row codecs | `DecodingFormat`, `EncodingFormat` (`flink-table-common`), `DeserializationSchema`, `SerializationSchema` (`flink-core`) | `koral-table-factory` (row codec interfaces) | Byte-level, one row per message; `TypeInformation` and `Row` are Java-only and not ported |
@@ -136,7 +136,7 @@ deferred; the reasons are in [Runtime decisions](#runtime-decisions).
 | State backend implementations | `HeapKeyedStateBackend`, `RocksDBKeyedStateBackend`, `RocksDBKeyedStateBackendBuilder`, `RocksDBSharedResources` (`flink-state-backends`) | State backend adapter crates (planned: RocksDB and a reference adapter) | Only the RocksDB adapter imports RocksDB; one shared backend resource owner, as Flink's `RocksDBSharedResources`; no database per aggregate |
 | Checkpoint coordinator and plan | `CheckpointCoordinator`, `CheckpointFailureManager`, `CompletedCheckpointStore`, `DefaultCheckpointPlanCalculator`, `OperatorCoordinatorHolder` (`flink-runtime`) | `koral-runtime` (`checkpoint`) | No RPC: one process; typed in-process messages (`docs/flink-port.md`) |
 | Subtask checkpointing and storage | `SubtaskCheckpointCoordinatorImpl`, `AsyncCheckpointRunnable`, `TaskStateManagerImpl`, `CheckpointResponder`, `RpcCheckpointResponder`, `FsCheckpointStorageAccess`, `FileSystemCheckpointStorage`, `JobManagerCheckpointStorage` | `koral-runtime` (`checkpointing`, `state::task_state_manager`, `checkpoint::messages`, `state::storage`) | No RPC: the responder is in-process |
-| Job graph and operator identity | `Transformation` (`flink-core`, `api/dag`), `StreamGraph`, `StreamGraphGenerator`, `StreamGraphHasherV2`, `StreamConfig`, `StreamNode`, `JobGraph`, `JobVertex`, `OperatorID`, `OperatorIDPair`, `SavepointRestoreSettings` (`flink-runtime`) | `koral-runtime` (executable graph, operator identity, restore settings; planned); `koral-sql` translates into it (planned) | The typed `koral-plan` is a separate layer that the translation reads; it is not the graph. The planner-to-runtime edge is added with the translation |
+| Job graph and operator identity | `Transformation` (`flink-core`, `api/dag`), `StreamGraph`, `StreamGraphGenerator`, `StreamGraphHasherV2`, `StreamConfig`, `StreamNode`, `JobGraph`, `JobVertex`, `OperatorID`, `OperatorIDPair`, `SavepointRestoreSettings` (`flink-runtime`) | `koral-runtime` (executable graph, operator identity, restore settings); `koral-sql` translates into it | The typed `koral-plan` is a separate layer that the translation reads; it is not the graph. The planner-to-runtime edge (`koral-sql` to `koral-runtime`) exists for the translation |
 | Plan-time connector identity | `ObjectIdentifier` and the factory validation in `FactoryUtil` (`flink-table-common`) | `koral-plan` (versions, `ConfigurationFingerprint`, `SchemaFingerprint`) | Koral-only early-failure check, owner-approved (Runtime decisions) |
 | Job lifecycle (one local attempt) | None at parallelism one | `koral` runner: durable job identity, exclusive ownership, one attempt | Single process at parallelism one, from the product boundary above. Restore-point selection follows Flink with the durable store deferred (see [runtime decisions](#runtime-decisions)) |
 | Configuration options | `CheckpointingOptions` (`flink-core`), `CheckpointConfig` (`flink-runtime`, `streaming/api/environment`), `ConfigOption` (`flink-core`) | `koral-connector-api` (configuration), `koral-runtime` (options) | String-backed configuration (`docs/flink-port.md`) |
@@ -153,12 +153,17 @@ reason is stated. Deviations are limited to the typed value, the SQL state requi
   Koral: `koral-runtime` ports the operator contract and the chain; the stream task and mailbox
   are the next step. The source, sink writer, committer and every SQL operator implement the
   operator contract; operators do not drive the task or the barrier.
-- **Executable job graph (target).** Flink: `StreamGraph`, `StreamConfig` and `JobGraph`, with
+- **Executable job graph.** Flink: `StreamGraph`, `StreamConfig` and `JobGraph`, with
   operator factories and identities, live in `flink-runtime`, and the table planner generates
-  them. Koral: `koral-runtime` owns the executable graph. `koral-sql` translates the typed
-  `koral-plan` into it when the operator graph lands, and the planner-to-runtime edge is added
-  then. `koral-runtime` never depends on `koral-plan`.
-- **Operator identity and restore (target).** Flink: `StreamGraphHasherV2` generates each
+  them. Koral: `koral-runtime` owns the executable graph (`Transformation`, `StreamGraph`,
+  `StreamGraphGenerator`, `StreamGraphHasherV2`, `StreamingJobGraphGenerator`, `JobGraph`,
+  `StreamConfig`, operator factories). `koral-sql` translates the `koral-plan` operator graph into it
+  through operator translators (the connector translators live in `koral-sql`; the composition root
+  injects the translators of the operators it owns), and the task builds its chain from the head's
+  `StreamConfig`. `koral-runtime` never depends on `koral-plan`; `koral-sql` depends on
+  `koral-runtime` for the translation. The runtime runs one task: a graph whose operators do not
+  all chain is refused, because the edge between tasks is the network, which is not ported.
+- **Operator identity and restore.** Flink: `StreamGraphHasherV2` generates each
   operator's hash, and a user `uid` (`OperatorIDPair`) is used when the checkpoint holds state under it, and the generated hash otherwise. State is
   matched by identity; state with no matching operator fails the restore unless
   `allowNonRestoredState` is set, and that flag is job-wide (`StateAssignmentOperation`). Koral:
@@ -171,8 +176,8 @@ reason is stated. Deviations are limited to the typed value, the SQL state requi
   list state, committable collector, checkpoint metadata) Koral
   implements compatible as is and incompatible; migration and reconfiguration are deferred because each
   has one version today, and are added with the first second version. An added operator does
-  not invalidate other operators' state. The current restore compares a whole-plan fingerprint
-  (`crates/koral/src/job_dir.rs`, see the support matrix); this rule replaces it.
+  not invalidate other operators' state. There is no plan fingerprint and no fixed operator id
+  (`crates/koral/README.md`, "Identity and restore").
 - **Plan-time connector identity (approved).** Koral: `koral-plan` records each connector binding's
   versions, a configuration fingerprint without secrets, and a schema and mapping fingerprint, and
   checks them before any job runs, so a stale or mismatched binding fails early. Flink resolves
@@ -186,11 +191,11 @@ reason is stated. Deviations are limited to the typed value, the SQL state requi
   specialisation is justified for the type only: `RowKind` tags one image, so a before and after pair
   cannot be one `RowData` value, and decimal and nullability checks must be SQL-exact
   (`docs/flink-port.md`). A batch is not a stream element.
-- **Changelog-mode inference (target).** Flink: `ScanTableSource.getChangelogMode()` comes from
+- **Changelog-mode inference.** Flink: `ScanTableSource.getChangelogMode()` comes from
   the format; `FlinkChangelogModeInferenceProgram` propagates modes through the plan; the sink is
-  asked `getChangelogMode(requestedMode)`. Koral: the same, in `koral-sql`. The composition root
-  stops declaring a mode per connector, and the sink must accept the planned mode or planning
-  fails.
+  asked `getChangelogMode(requestedMode)`. Koral: the same, in `koral-sql`, for the operators
+  there are (a pass-through operator keeps the mode). The composition root declares no mode per
+  connector, and the sink must accept the planned mode or planning fails.
 - **State SPI placement (target).** Flink: `KeyedStateBackend`, `OperatorStateBackend` and
   `InternalTimerService` live in the runtime, and the RocksDB backend depends on them. Koral: the
   same; the state SPI lives in `koral-runtime`, with no separate state-API crate. An exception in an

@@ -48,6 +48,7 @@ use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::ExecutionAttemptId;
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::Executor;
+use koral_runtime::graph::OperatorIdPair;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::processing_time::ProcessingTimeService;
 use koral_runtime::state::filesystem_checkpoint_storage::FileSystemCheckpointStorage;
@@ -214,8 +215,11 @@ impl CheckpointJobVertex for SinkVertex {
         "kafka-sink"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
         vec![WRITER_OP, COMMITTER_OP]
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {

@@ -100,11 +100,10 @@ Replay resumes through the recovery protocol, not a catch-and-continue loop.
 
 Connector bindings, schema mapping and capability binding are defined in
 `koral-plan` ([README](crates/plan/README.md)), following Flink's factory and
-`ConfigOption` model; options are in `koral-connector-api` and factories in `koral-table-factory`. The composition root (`koral`) declares each connector's factory identifier and its component, capability and layout versions, and freezes the declarations against the factory registry. Change modes are not declared there: the planner infers them (target; ARCHITECTURE.md, runtime decisions).
+`ConfigOption` model; options are in `koral-connector-api` and factories in `koral-table-factory`. The composition root (`koral`) declares each connector's factory identifier and its component, capability and layout versions, and freezes the declarations against the factory registry. Change modes are not declared there: `koral-sql` infers them from what the created source and sink answer (ARCHITECTURE.md, runtime decisions).
 a table then resolves once to a source or sink node carrying its binding identity.
 A missing, ambiguous or duplicate declaration fails when the registry is frozen. A
-connector whose created source or sink disagrees with its declaration, or whose recorded
-identity is stale, fails when the table is resolved, before any job runs.
+connector whose recorded identity is stale fails when the table is resolved, before any job runs.
 A sink accepts typed `Change`s and the planned change mode is checked against the
 source's before any job runs.
 
@@ -182,10 +181,19 @@ a row's `RowKind`: the connector reads the format's `ChangelogMode`, and the sin
 mode is checked against the source's as in section 4, before any job runs. A format that needs several
 rows per message or per-row identity needs a reviewed extension of this contract.
 
-The typed provider accessor (`<dyn ErasedSource>::downcast` and `<dyn SourceProvider>::typed_source`) is
-the way a runtime that must drive a source recovers the concrete source behind `SourceProvider`;
-`SinkV2Provider` needs none, because `Sink` is not generic. Both additions are additive and leave existing
-registrations unchanged.
+A runtime that must drive a source takes it through `ErasedSource::erased`, which presents the
+source as a `Source<Record = Change>` whose split is an `ErasedSplit` and whose enumerator checkpoint is an
+`ErasedEnumCheckpoint` (`koral-connector-api::erased_source`). The adapter converts to the connector's own
+split and checkpoint types at the boundary (a value that is not the connector's own is a programming error and
+panics) and passes everything else through, so the source operator factory and the source coordinator run any
+connector's source without a registration. The concrete source remains reachable with the typed provider accessor
+(`<dyn ErasedSource>::downcast` and `<dyn SourceProvider>::typed_source`). A source needs `Clone + PartialEq`
+splits and a `Send + Sync` enumerator checkpoint to be provided as a `SourceProvider`. `SinkV2Provider` needs no
+erasure, because `Sink` is not generic; a sink says it has a committer with `Sink::as_supports_committer`
+(Flink's `instanceof SupportsCommitter`), which is `Some` exactly when `create_committer` returns `Some`, so
+a planner expands a sink into a writer and a committer before any committer exists. These additions are
+additive: a connector implements `Source` with its own types, and a sink with a committer implements the
+marker `SupportsCommitter`.
 
 **Change record bridge.** A connector that maps external records to typed changes owns the
 mapping from the external position to the change's identity: a `LogicalRowId`, `LogicalChangeId` and

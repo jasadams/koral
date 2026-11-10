@@ -34,12 +34,13 @@
 
 use crate::availability::{AvailabilityFuture, AvailabilityProvider};
 use crate::chain::RegularOperatorChain;
+use crate::graph::StreamConfig;
 use crate::operators::OperatorError;
 use crate::source::operator::{DataInputStatus, SourceOperator};
 use crate::source::output::{AsyncDataOutputToOutput, SharedDataOutput};
 use crate::tasks::environment::Environment;
 use crate::tasks::stream_task::{
-    ChainFactory, StreamInputProcessor, StreamTask, StreamTaskHandle, StreamTaskKind,
+    StreamInputProcessor, StreamTask, StreamTaskHandle, StreamTaskKind,
 };
 use crate::watermarkstatus::WatermarkStatus;
 use koral_connector_api::eventtime::Watermark;
@@ -53,12 +54,12 @@ use std::task::{Context, Poll, Waker};
 /// Flink's `SourceOperatorStreamTask<T>`: a stream task over a source operator.
 pub type SourceOperatorStreamTask<T, S> = StreamTask<T, SourceOperator<T, S>>;
 
-/// Flink's `new SourceOperatorStreamTask(env)`, with the factory of its chain, whose head is the
+/// Flink's `new SourceOperatorStreamTask(env)`, over the config of its chain, whose head is the
 /// source operator.
 pub fn source_operator_stream_task<T, S>(
     environment: Environment,
-    chain_length: usize,
-    chain_factory: ChainFactory<T, SourceOperator<T, S>>,
+    head: StreamConfig,
+    availability: Option<Box<dyn AvailabilityProvider>>,
 ) -> (SourceOperatorStreamTask<T, S>, StreamTaskHandle)
 where
     T: 'static,
@@ -66,8 +67,8 @@ where
 {
     StreamTask::new(
         environment,
-        chain_length,
-        chain_factory,
+        head,
+        availability,
         Box::new(SourceTaskKind { output: None }),
     )
 }

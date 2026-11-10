@@ -10,15 +10,13 @@
 //! notification commits a checkpoint's committables. A stop request triggers a checkpoint at
 //! once; when it is complete and committed the task is cancelled.
 
-use crate::adapt::EdgeAdapter;
-use crate::engine::{Engine, RunnerScanContext};
+use crate::adapt::ProjectionTranslator;
+use crate::engine::Engine;
 use crate::error::{RunError, cause_chain};
 use crate::job_dir::{JobDirectory, JobIdentity};
 use crate::source_runtime::{JobChain, SourceContext, SourceRuntime};
 use crate::threads::{ExecutorThread, FailureHandler};
-use koral_connector_api::Sink;
 use koral_connector_api::util::clock::SystemClock;
-use koral_plan::{ConnectorRole, LinearPlan};
 use koral_runtime::availability::{AvailabilityFuture, AvailabilityProvider};
 use koral_runtime::checkpoint::{
     AcknowledgeCheckpoint, CheckpointCoordinator, CheckpointCoordinatorConfiguration,
@@ -31,23 +29,19 @@ use koral_runtime::concurrent::FutureError;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId, Timer};
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::Executor;
-use koral_runtime::jobgraph::{ExecutionState, JobStatus, JobVertexId, OperatorId};
+use koral_runtime::graph::{GraphConfig, JobGraph, StreamingJobGraphGenerator};
+use koral_runtime::jobgraph::{ExecutionState, JobStatus};
 use koral_runtime::state::CheckpointStorage;
 use koral_runtime::state::filesystem_checkpoint_storage::FileSystemCheckpointStorage;
 use koral_runtime::tasks::{
     ScheduledExecutorService, Task, TaskConfiguration, TaskManagerActions, TaskOutcome,
 };
-use koral_table_factory::connector::sink::DynamicTableSinkContext;
+use koral_sql::{JobPlan, OperatorTranslators, TranslateError, translate};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
-
-pub(crate) const SOURCE_OPERATOR: OperatorId = OperatorId::new(1);
-pub(crate) const WRITER_OPERATOR: OperatorId = OperatorId::new(2);
-pub(crate) const COMMITTER_OPERATOR: OperatorId = OperatorId::new(3);
-pub(crate) const PROJECTION_OPERATOR: OperatorId = OperatorId::new(4);
 
 /// How a job is run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +55,9 @@ pub struct JobConfig {
     pub checkpoint_interval: Duration,
     /// How many completed checkpoints of this run are kept.
     pub retained_checkpoints: usize,
+    /// Flink's `--allowNonRestoredState`: a restore skips checkpoint state that no operator of
+    /// the job maps to, instead of failing. It applies to the whole job and is off by default.
+    pub allow_non_restored_state: bool,
 }
 
 impl JobConfig {
@@ -70,6 +67,7 @@ impl JobConfig {
             restore_from: None,
             checkpoint_interval: Duration::from_secs(10),
             retained_checkpoints: 2,
+            allow_non_restored_state: false,
         }
     }
 }
@@ -148,20 +146,8 @@ pub struct JobReport {
     pub last_checkpoint: Option<PathBuf>,
 }
 
-/// What the sink factory is told about the job: whether its source is bounded.
-struct RunnerSinkContext {
-    bounded: bool,
-}
-impl DynamicTableSinkContext for RunnerSinkContext {
-    fn is_bounded(&self) -> bool {
-        self.bounded
-    }
-}
-
 /// How many checkpoint ids a report keeps.
 const REPORTED_CHECKPOINTS: usize = 1024;
-/// Raise when the operators, their ids or the layout of their state change.
-const STATE_LAYOUT_VERSION: u32 = 1;
 /// The shortest checkpoint interval the checkpoint coordinator accepts.
 pub const MINIMUM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(10);
 /// How long a stop request waits for its checkpoint to complete and commit.
@@ -180,7 +166,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Runs `plan` to completion or until `stop`. See the module documentation.
 pub fn run(
     engine: &Engine,
-    plan: &LinearPlan,
+    plan: &JobPlan,
     config: &JobConfig,
     stop: &StopHandle,
 ) -> Result<JobReport, RunError> {
@@ -195,11 +181,7 @@ pub fn run(
     if config.checkpoint_interval < MINIMUM_CHECKPOINT_INTERVAL {
         return Err(RunError::Config("the checkpoint interval is below 10 ms"));
     }
-    let directory = JobDirectory::acquire(
-        &config.job_directory,
-        plan_fingerprint(plan),
-        config.restore_from.as_deref(),
-    )?;
+    let directory = JobDirectory::acquire(&config.job_directory, config.restore_from.as_deref())?;
     let run = Run::start(engine, plan, config, &directory, stop)?;
     let (result, report) = run.execute(stop);
     match result {
@@ -208,36 +190,30 @@ pub fn run(
     }
 }
 
-/// FNV-1a over explicit, length-prefixed fields of both binding identities and the
-/// projection: what a restore must find unchanged. It does not depend on any `Debug` text.
-pub fn plan_fingerprint(plan: &LinearPlan) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut feed = |bytes: &[u8]| {
-        for byte in (bytes.len() as u64).to_be_bytes().iter().chain(bytes) {
-            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    for identity in [plan.source().binding(), plan.sink().binding()] {
-        feed(identity.component.as_bytes());
-        feed(&[match identity.role {
-            ConnectorRole::Source => 1,
-            ConnectorRole::Sink => 2,
-        }]);
-        feed(&identity.versions.component.to_be_bytes());
-        feed(&identity.versions.capability.to_be_bytes());
-        feed(&identity.versions.layout.to_be_bytes());
-        feed(&identity.configuration.0.to_be_bytes());
-        feed(&identity.schema.0.to_be_bytes());
+/// Translates `plan` into the runtime's job graph: the plan becomes a stream graph of operator
+/// factories, and the job graph chains it into vertices, gives every operator its identity (the
+/// id its state is stored under) and names the head of each chain.
+///
+/// One task runs the job: an edge that does not chain would cross tasks through the network,
+/// which this runtime does not have, so a graph of more than one vertex is refused.
+pub fn build_job_graph(plan: &JobPlan) -> Result<JobGraph, RunError> {
+    let translators = OperatorTranslators::new().with_projection(Arc::new(ProjectionTranslator));
+    let stream_graph =
+        translate(plan, &translators, GraphConfig::default()).map_err(|error| match error {
+            TranslateError::Binding { identifier, reason } => {
+                RunError::Binding { identifier, reason }
+            }
+            other => RunError::Graph(other.to_string()),
+        })?;
+    let job_graph = StreamingJobGraphGenerator::create_job_graph(&stream_graph)
+        .map_err(|error| RunError::Graph(error.to_string()))?;
+    if job_graph.vertices().len() != 1 {
+        return Err(RunError::Graph(format!(
+            "the job has {} tasks, and this runtime runs one: its operators do not all chain",
+            job_graph.vertices().len()
+        )));
     }
-    // The engine's own state layout: the operator chain a checkpoint was written for.
-    feed(&STATE_LAYOUT_VERSION.to_be_bytes());
-    for operator in [SOURCE_OPERATOR, WRITER_OPERATOR, COMMITTER_OPERATOR] {
-        feed(&operator.value().to_be_bytes());
-    }
-    for index in plan.projection().indices() {
-        feed(&(*index as u64).to_be_bytes());
-    }
-    hash
+    Ok(job_graph)
 }
 
 /// The job's threads: Flink's coordinator main thread, source workers, checkpoint thread, timer
@@ -424,7 +400,7 @@ struct Run {
     threads: Threads,
     failure: Arc<Failure>,
     responder: Arc<LateResponder>,
-    source: Arc<dyn SourceRuntime>,
+    source: Arc<SourceRuntime>,
     task: Arc<Task>,
     checkpoint_coordinator: Arc<CheckpointCoordinator>,
     store: Arc<RecordingStore>,
@@ -436,8 +412,8 @@ type ReportFn = Box<dyn FnOnce(JobIdentity, Outcome) -> JobReport>;
 
 impl Run {
     fn start(
-        engine: &Engine,
-        plan: &LinearPlan,
+        _engine: &Engine,
+        plan: &JobPlan,
         config: &JobConfig,
         directory: &JobDirectory,
         stop: &StopHandle,
@@ -450,41 +426,27 @@ impl Run {
         };
         let threads = Threads::start(&on_failure);
 
-        // Bind: a connector without a runtime, or a created source or sink that is not what
-        // the runtime was registered for, fails the job before it reads or writes anything.
-        let identifier = plan.source().binding().component.clone();
-        let builder = engine
-            .source_builder(&identifier)
-            .ok_or_else(|| RunError::Binding {
-                identifier: identifier.clone(),
-                reason: "no source runtime is registered",
-            })?;
-        let source: Arc<dyn SourceRuntime> = Arc::from(builder(
-            plan.source(),
+        // Translate the plan, and chain it into the job's one task. A connector whose created
+        // source or sink cannot be run fails the job before it reads or writes anything.
+        let job_graph = build_job_graph(plan)?;
+        let [vertex] = job_graph.vertices() else {
+            unreachable!("build_job_graph returns a graph of one vertex");
+        };
+        let head = vertex.stream_config();
+        let coordinated = head
+            .stream_operator_factory()
+            .as_coordinated()
+            .ok_or_else(|| RunError::Graph("the head operator has no coordinator".into()))?;
+        let source = Arc::new(SourceRuntime::new(
+            coordinated,
             &SourceContext {
                 job_id: job,
-                operator_id: SOURCE_OPERATOR,
+                operator_id: head.operator_id(),
                 coordinator_executor: Arc::clone(&threads.coordinator),
                 worker_executor: Arc::clone(&threads.worker),
                 failure: Arc::clone(&on_failure),
             },
-        )?);
-        let sink_identifier = plan.sink().binding().component.clone();
-        let bounded = plan
-            .source()
-            .source()
-            .as_scan_table_source()
-            .is_some_and(|scan| scan.scan_runtime_provider(&RunnerScanContext).is_bounded());
-        let sink: Arc<dyn Sink> = plan
-            .sink()
-            .sink()
-            .sink_runtime_provider(&RunnerSinkContext { bounded })
-            .as_sink_v2_provider()
-            .map(|provider| provider.create_sink())
-            .ok_or(RunError::Binding {
-                identifier: sink_identifier,
-                reason: "the sink has no sink provider",
-            })?;
+        ));
 
         let storage = Arc::new(FileSystemCheckpointStorage::new(
             Arc::new(StdFileSystem),
@@ -501,8 +463,7 @@ impl Run {
         let responder = Arc::new(LateResponder::default());
         let records = Arc::new(AtomicU64::new(0));
         let invokable = source.invokable(JobChain {
-            sink,
-            adapter: EdgeAdapter::new(plan),
+            head: head.clone(),
             records: Arc::clone(&records),
             stop: stop.clone(),
         });
@@ -510,14 +471,9 @@ impl Run {
             TaskConfiguration {
                 job_id: job,
                 execution_id: ExecutionAttemptId::new(0, 0),
-                vertex_id: JobVertexId::new_random(),
-                vertex_name: "job".to_owned(),
-                operator_ids: vec![
-                    SOURCE_OPERATOR,
-                    PROJECTION_OPERATOR,
-                    WRITER_OPERATOR,
-                    COMMITTER_OPERATOR,
-                ],
+                vertex_id: vertex.id(),
+                vertex_name: vertex.name().to_owned(),
+                operator_ids: vertex.operator_ids().to_vec(),
                 subtask_index: 0,
                 parallelism: 1,
                 max_parallelism: 128,
@@ -584,13 +540,13 @@ impl Run {
         if let Some(path) = &config.restore_from {
             let settings = SavepointRestoreSettings::for_path_with_allow_non_restored_state_and_recovery_claim_mode(
                 path.to_string_lossy().into_owned(),
-                Some(false),
+                Some(config.allow_non_restored_state),
                 // The restored checkpoint is the operator's: this run never deletes it.
                 Some(RecoveryClaimMode::NoClaim),
             );
             // The restore resets the source coordinator, which must happen on its thread. The
-            // runtime panics (as Flink throws) on operator state that does not map to the chain
-            // or on a parallelism mismatch; a checkpoint is input, so that is a failed restore,
+            // runtime panics (as Flink throws) with Flink's message on operator state that does
+            // not map to the chain or on a parallelism mismatch; a checkpoint is input, so that is a failed restore,
             // not a crashed process.
             let (coordinator, vertex) = (Arc::clone(&checkpoint_coordinator), task.vertex());
             let restored = threads.coordinator.call(move || {
@@ -600,9 +556,21 @@ impl Run {
             });
             let restored = restored
                 .ok_or_else(|| RunError::Restore("the coordinator thread ended".into()))?
-                .map_err(|_| {
+                .map_err(|payload| {
+                    // The runtime panics with Flink's message ("Cannot map checkpoint/savepoint
+                    // state for operator ...") on state no operator maps to.
                     RunError::Restore(
-                        "the checkpoint does not match this engine's operators".into(),
+                        payload
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| {
+                                payload
+                                    .downcast_ref::<&str>()
+                                    .map(|text| (*text).to_owned())
+                            })
+                            .unwrap_or_else(|| {
+                                "the checkpoint does not match this job's operators".to_owned()
+                            }),
                     )
                 })?
                 .map_err(|error| RunError::Restore(error.to_string()))?;

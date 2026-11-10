@@ -772,7 +772,13 @@ impl Sink for ModelSink {
             world: Arc::clone(&self.world),
         })))
     }
+
+    fn as_supports_committer(&self) -> Option<&dyn koral_connector_api::SupportsCommitter> {
+        (!self.no_committer).then_some(self as &dyn koral_connector_api::SupportsCommitter)
+    }
 }
+
+impl koral_connector_api::SupportsCommitter for ModelSink {}
 
 // ---------------------------------------------------------------------------------------
 // The table factory, so the plan binds the models like any connector
@@ -913,8 +919,8 @@ impl DynamicTableSinkFactory for Registered {
     }
 }
 
-/// Registers the model connector `id`; with `runtime` it also registers the source runtime.
-pub fn engine(connector: ModelConnector, runtime: bool) -> Engine {
+/// Registers the model connector `id`.
+pub fn engine(connector: ModelConnector) -> Engine {
     let id = connector.id;
     let connector = Arc::new(connector);
     let mut builder = EngineBuilder::new();
@@ -925,14 +931,8 @@ pub fn engine(connector: ModelConnector, runtime: bool) -> Engine {
         .factories()
         .register_sink_factory(Arc::new(Registered(connector)));
     builder
-        .define(
-            ConnectorDefinition::source(id, V1, ChangelogMode::insert_only())
-                .with_sink(ChangelogMode::insert_only()),
-        )
+        .define(ConnectorDefinition::source(id, V1).with_sink())
         .unwrap();
-    if runtime {
-        builder.source_runtime::<ListSource>(id);
-    }
     builder.freeze().unwrap()
 }
 

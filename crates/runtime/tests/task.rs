@@ -32,6 +32,7 @@ use koral_runtime::checkpoint::{CheckpointException, CheckpointFailureReason, Ch
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId, OperatorEvent};
 use koral_runtime::executor_notifier::Executor;
+use koral_runtime::graph::OperatorIdPair;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::operators::OperatorError;
 use koral_runtime::state::{CheckpointStorage, JobManagerCheckpointStorage};
@@ -221,7 +222,10 @@ fn fixture(
         execution_id: ExecutionAttemptId::new(0, 0),
         vertex_id: JobVertexId::from_parts(1, 2),
         vertex_name: "source".to_owned(),
-        operator_ids: vec![OperatorId::new(1), OperatorId::new(2)],
+        operator_ids: vec![
+            OperatorIdPair::generated_id_only(OperatorId::new(1)),
+            OperatorIdPair::generated_id_only(OperatorId::new(2)),
+        ],
         subtask_index: 0,
         parallelism: 1,
         max_parallelism: 128,
@@ -501,7 +505,10 @@ fn the_task_is_a_checkpoint_task_with_one_vertex_of_its_operators() {
     assert_eq!(vertex.name(), "source");
     assert_eq!(
         vertex.operator_ids(),
-        [OperatorId::new(1), OperatorId::new(2)]
+        [
+            OperatorIdPair::generated_id_only(OperatorId::new(1)),
+            OperatorIdPair::generated_id_only(OperatorId::new(2))
+        ]
     );
     assert!(vertex.is_input_vertex());
     let tasks = vertex.task_vertices();

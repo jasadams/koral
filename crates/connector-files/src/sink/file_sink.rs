@@ -424,7 +424,13 @@ impl Sink for FileSink<Change> {
     ) -> Result<Option<Box<dyn Committer>>, SinkError> {
         Ok(Some(Box::new(self.create_file_committer()?)))
     }
+
+    fn as_supports_committer(&self) -> Option<&dyn koral_connector_api::SupportsCommitter> {
+        Some(self)
+    }
 }
+
+impl koral_connector_api::SupportsCommitter for FileSink<Change> {}
 
 /// The [`SinkWriter`] of a [`FileWriter`] of changes: states and committables are
 /// written as bytes with their serializer's version.

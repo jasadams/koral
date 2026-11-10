@@ -16,8 +16,7 @@ fn both(id: &'static str) -> Connector {
 }
 
 fn def(id: &str) -> ConnectorDefinition {
-    ConnectorDefinition::source(id, V1, ChangelogMode::insert_only())
-        .with_sink(ChangelogMode::all())
+    ConnectorDefinition::source(id, V1).with_sink()
 }
 
 #[test]
@@ -77,11 +76,7 @@ fn freezing_checks_each_declared_role_against_its_own_factories() {
     only_source.register_source_factory(Arc::new(both("c")));
     let mut builder = BindingRegistryBuilder::new();
     builder
-        .define(ConnectorDefinition::source(
-            "c",
-            V1,
-            ChangelogMode::insert_only(),
-        ))
+        .define(ConnectorDefinition::source("c", V1))
         .unwrap();
     assert!(
         builder
@@ -93,9 +88,7 @@ fn freezing_checks_each_declared_role_against_its_own_factories() {
     let mut only_source = FactoryRegistry::new();
     only_source.register_source_factory(Arc::new(both("c")));
     let mut builder = BindingRegistryBuilder::new();
-    builder
-        .define(ConnectorDefinition::sink("c", V1, ChangelogMode::all()))
-        .unwrap();
+    builder.define(ConnectorDefinition::sink("c", V1)).unwrap();
     let err = builder
         .freeze(Arc::new(only_source), Arc::new(Configuration::new()))
         .map(|_| ())
@@ -126,8 +119,8 @@ fn definitions_are_found_after_freezing() {
     let found = registry.definition("c").unwrap();
     assert_eq!(found.identifier(), "c");
     assert_eq!(found.versions(), V1);
-    assert_eq!(found.source_mode(), Some(&ChangelogMode::insert_only()));
-    assert_eq!(found.sink_mode(), Some(&ChangelogMode::all()));
+    assert!(found.serves_source());
+    assert!(found.serves_sink());
     assert!(registry.definition("d").is_none());
 }
 
@@ -164,7 +157,6 @@ fn a_sink_resolves_with_identity_schema_mode_and_mapping() {
     let node = registry.resolve_sink(&declaration).unwrap();
     assert_eq!(node.binding().role, ConnectorRole::Sink);
     assert_eq!(node.binding().versions, V1);
-    assert_eq!(node.accepted_mode(), &ChangelogMode::all());
     assert_eq!(node.mapping(), &mapping);
     assert!(Arc::ptr_eq(node.schema(), &schema));
     assert_eq!(node.sink().as_summary_string(), "TestSink(/data/in)");
@@ -200,15 +192,7 @@ fn unknown_and_missing_connectors_are_refused_before_any_factory_runs() {
 
 #[test]
 fn a_connector_cannot_serve_a_role_it_is_not_defined_for() {
-    let registry = freeze(
-        vec![both("c")],
-        vec![ConnectorDefinition::source(
-            "c",
-            V1,
-            ChangelogMode::insert_only(),
-        )],
-    )
-    .unwrap();
+    let registry = freeze(vec![both("c")], vec![ConnectorDefinition::source("c", V1)]).unwrap();
     let err = registry
         .resolve_sink(&table("c", people()).unwrap())
         .unwrap_err();
@@ -220,11 +204,7 @@ fn a_connector_cannot_serve_a_role_it_is_not_defined_for() {
         }
     ));
 
-    let registry = freeze(
-        vec![both("c")],
-        vec![ConnectorDefinition::sink("c", V1, ChangelogMode::all())],
-    )
-    .unwrap();
+    let registry = freeze(vec![both("c")], vec![ConnectorDefinition::sink("c", V1)]).unwrap();
     let err = registry
         .resolve_source(&table("c", people()).unwrap())
         .unwrap_err();
@@ -272,44 +252,18 @@ fn a_source_that_is_not_a_scan_source_is_refused() {
     assert!(matches!(err, PlanError::NotScanSource { identifier } if identifier == "c"));
 }
 
+/// The change mode is the created source's own answer (`getChangelogMode`), not a declaration:
+/// a connector that produces more than it once did needs no new definition.
 #[test]
-fn a_created_connector_must_have_the_capability_its_definition_declares() {
-    // The source produces all(), the definition declares insert-only.
-    let liar = Connector::new("c", ChangelogMode::all(), ChangelogMode::all());
-    let registry = freeze(vec![liar], vec![def("c")]).unwrap();
-    let err = registry
-        .resolve_source(&table("c", people()).unwrap())
-        .unwrap_err();
-    let PlanError::CapabilityMismatch {
-        role,
-        declared,
-        actual,
-        ..
-    } = &err
-    else {
-        panic!("{err}")
-    };
-    assert_eq!(*role, ConnectorRole::Source);
-    assert_eq!(declared, &ChangelogMode::insert_only().to_string());
-    assert_eq!(actual, &ChangelogMode::all().to_string());
-
-    // The sink answers insert-only, the definition declares all().
-    let liar = Connector::new(
-        "c",
-        ChangelogMode::insert_only(),
-        ChangelogMode::insert_only(),
-    );
-    let registry = freeze(vec![liar], vec![def("c")]).unwrap();
-    let err = registry
-        .resolve_sink(&table("c", people()).unwrap())
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        PlanError::CapabilityMismatch {
-            role: ConnectorRole::Sink,
-            ..
-        }
-    ));
+fn a_source_has_the_change_mode_it_answers() {
+    for mode in [ChangelogMode::insert_only(), ChangelogMode::all()] {
+        let connector = Connector::new("c", mode.clone(), ChangelogMode::all());
+        let registry = freeze(vec![connector], vec![def("c")]).unwrap();
+        let node = registry
+            .resolve_source(&table("c", people()).unwrap())
+            .unwrap();
+        assert_eq!(node.changelog_mode(), &mode);
+    }
 }
 
 fn identity(registry: &koral_plan::BindingRegistry, role: ConnectorRole) -> BindingIdentity {

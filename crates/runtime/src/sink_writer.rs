@@ -279,3 +279,67 @@ impl SimpleVersionedSerializer<Vec<u8>> for SinkWriterStateSerializer {
         Ok(bytes.to_vec())
     }
 }
+
+/// Flink's `SinkWriterOperatorFactory`: creates the writer operator, which takes changes and, for
+/// a sink with a committer, emits committables.
+pub struct SinkWriterOperatorFactory {
+    sink: Arc<dyn Sink>,
+    emit_downstream: bool,
+    chaining_strategy: crate::graph::ChainingStrategy,
+}
+
+impl SinkWriterOperatorFactory {
+    /// `emit_downstream` is whether the sink has a committer (Flink: `sink instanceof
+    /// SupportsCommitter`).
+    pub fn new(sink: Arc<dyn Sink>, emit_downstream: bool) -> Self {
+        Self {
+            sink,
+            emit_downstream,
+            chaining_strategy: crate::graph::ChainingStrategy::DEFAULT,
+        }
+    }
+}
+
+impl crate::graph::StreamOperatorFactory for SinkWriterOperatorFactory {
+    fn chaining_strategy(&self) -> crate::graph::ChainingStrategy {
+        self.chaining_strategy
+    }
+
+    fn set_chaining_strategy(&mut self, strategy: crate::graph::ChainingStrategy) {
+        self.chaining_strategy = strategy;
+    }
+
+    fn input_type(&self) -> Option<crate::graph::ElementType> {
+        Some(crate::graph::ElementType::of::<Change>())
+    }
+
+    fn output_type(&self) -> crate::graph::ElementType {
+        crate::graph::ElementType::of::<CommittableMessage>()
+    }
+
+    fn create_output(
+        &self,
+        inputs: &[crate::tasks::ErasedInput],
+        counter: Option<Rc<std::cell::Cell<u64>>>,
+    ) -> Result<crate::tasks::ErasedOutput, OperatorError> {
+        crate::tasks::chaining_output::<CommittableMessage>(inputs, counter)
+    }
+
+    fn create_stream_operator(
+        &self,
+        context: &crate::tasks::OperatorFactoryContext<'_>,
+        output: crate::tasks::ErasedOutput,
+    ) -> Result<crate::tasks::CreatedOperator, OperatorError> {
+        let environment = context.environment();
+        let operator = Rc::new(std::cell::RefCell::new(SinkWriterOperator::new(
+            context.parameters::<CommittableMessage>(&output)?,
+            Arc::clone(&self.sink),
+            environment.subtask_index,
+            environment.parallelism,
+            self.emit_downstream,
+        )));
+        Ok(crate::tasks::CreatedOperator::one_input::<Change, _>(
+            operator,
+        ))
+    }
+}

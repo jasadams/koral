@@ -11,7 +11,9 @@ Dependencies: `koral-types`, `koral-plan`, `koral-table-factory` (`ObjectIdentif
 | `script` | `parse_script`: statement splitting and the typed statements `CreateTemporaryTable` and `InsertSelect` |
 | `types` | SQL column type to Arrow type, exact or refused |
 | `catalog` | `Catalog`: the session's temporary tables, exact names, default catalog and database |
-| `session` | `Session::plan_job`: runs a script and returns the `LinearPlan` |
+| `session` | `Session::plan_job`: runs a script and returns the `JobPlan` (the `OperatorGraph` and the change mode of every node) |
+| `changelog` | `infer_changelog_modes`, `sink_accepts`: Flink's `FlinkChangelogModeInferenceProgram` for the operators there are: the source's answer flows through pass-through operators to the sink, which is asked what it accepts for it; a sink that does not accept every kind of change fails the plan |
+| `translate` | `translate`, `OperatorTranslators`, `OperatorTranslator`: the operator graph into the runtime's executable `StreamGraph` through operator factories (the table planner's `ExecNode`-to-`Transformation` translation and `SinkTransformationTranslator`). The source and sink translators are here (a sink expands into a writer and, if the sink `SupportsCommitter`, a committer); the root registers the projection's. A connector needs no registration |
 | `error` | `SqlError`, typed; no variant carries an option value or parser-found text |
 
 ## Accepted

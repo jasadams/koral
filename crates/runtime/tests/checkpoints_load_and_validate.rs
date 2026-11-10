@@ -42,7 +42,8 @@ use koral_runtime::checkpoint::{
 };
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
-use koral_runtime::jobgraph::{ExecutionState, OperatorId};
+use koral_runtime::graph::OperatorIdPair;
+use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::state::{
     ByteStreamStateHandle, CompletedCheckpointStorageLocation, OperatorStatePartitions,
     OperatorStreamStateHandle, RelativeFileStateHandle, StreamStateHandle,
@@ -140,8 +141,12 @@ impl CheckpointJobVertex for TestVertex {
         panic!("not expected to be called by load_and_validate_checkpoint")
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
-        self.operator_ids.clone()
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
+        self.operator_ids
+            .clone()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {
@@ -947,4 +952,79 @@ fn a_byte_flip_and_truncation_sweep_never_panics_with_an_unexpected_message() {
     eprintln!(
         "byte-flip/truncation sweep: {runs} runs, {panicked} panicked (all with a known Flink message)"
     );
+}
+
+/// A vertex whose operator has a user-defined id besides its generated one.
+struct PairVertex {
+    pair: OperatorIdPair,
+    tasks: Vec<Arc<dyn CheckpointTask>>,
+}
+
+impl CheckpointJobVertex for PairVertex {
+    fn job_vertex_id(&self) -> JobVertexId {
+        JobVertexId::from_parts(1, 0)
+    }
+
+    fn name(&self) -> &str {
+        "pair"
+    }
+
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
+        vec![self.pair.clone()]
+    }
+
+    fn is_input_vertex(&self) -> bool {
+        panic!("not expected to be called by load_and_validate_checkpoint")
+    }
+
+    fn task_vertices(&self) -> Vec<Arc<dyn CheckpointTask>> {
+        self.tasks.clone()
+    }
+}
+
+/// `Checkpoints.loadAndValidateCheckpoint` maps both ids of an `OperatorIDPair` to the vertex: a
+/// state stored under the user-defined id is loaded, and its max parallelism is checked against
+/// the vertex.
+#[test]
+fn a_state_under_the_user_defined_id_is_mapped_and_validated() {
+    let generated = OperatorId::new(1);
+    let user = OperatorId::new(11);
+    let vertex = |max_parallelism| -> Arc<dyn CheckpointJobVertex> {
+        Arc::new(PairVertex {
+            pair: OperatorIdPair::of(generated, Some(user), None, None).unwrap(),
+            tasks: vec![Arc::new(TestTask { max_parallelism })],
+        })
+    };
+
+    let location = location_for(
+        3,
+        operator_state_with_subtask(user, 2, 128),
+        "dummy/pointer",
+    );
+    let loaded = load_and_validate_checkpoint(
+        JobId::new(7),
+        &[vertex(128)],
+        location,
+        false,
+        savepoint_properties(),
+    )
+    .expect("a state under the user-defined id loads without allowNonRestoredState");
+    assert!(loaded.operator_states().contains_key(&user));
+
+    let location = location_for(3, operator_state_with_subtask(user, 2, 64), "dummy/pointer");
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        load_and_validate_checkpoint(
+            JobId::new(7),
+            &[vertex(128)],
+            location,
+            false,
+            savepoint_properties(),
+        )
+    }))
+    .expect_err("the max parallelism of the state under the user-defined id is checked");
+    let text = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(text.contains("Max parallelism mismatch"), "{text}");
 }

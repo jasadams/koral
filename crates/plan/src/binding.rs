@@ -144,54 +144,48 @@ pub struct BindingIdentity {
     pub schema: SchemaFingerprint,
 }
 
-/// A connector as the composition root declares it: the factory identifier, the
-/// versions, and for each role it serves the change mode it produces or accepts.
+/// A connector as the composition root declares it: the factory identifier, the versions and
+/// the roles it serves. What it produces or accepts is not declared: the source and the sink
+/// answer it (`ScanTableSource.getChangelogMode`, `DynamicTableSink.getChangelogMode`), and the
+/// SQL layer infers the change modes of a job from those answers.
 #[derive(Clone, Debug)]
 pub struct ConnectorDefinition {
     identifier: String,
     versions: ConnectorVersions,
-    source_mode: Option<ChangelogMode>,
-    sink_mode: Option<ChangelogMode>,
+    source: bool,
+    sink: bool,
 }
 
 impl ConnectorDefinition {
-    /// A connector that serves as a source producing `mode`.
-    pub fn source(
-        identifier: impl Into<String>,
-        versions: ConnectorVersions,
-        mode: ChangelogMode,
-    ) -> Self {
+    /// A connector that serves as a source.
+    pub fn source(identifier: impl Into<String>, versions: ConnectorVersions) -> Self {
         Self {
             identifier: identifier.into(),
             versions,
-            source_mode: Some(mode),
-            sink_mode: None,
+            source: true,
+            sink: false,
         }
     }
 
-    /// A connector that serves as a sink accepting `mode`.
-    pub fn sink(
-        identifier: impl Into<String>,
-        versions: ConnectorVersions,
-        mode: ChangelogMode,
-    ) -> Self {
+    /// A connector that serves as a sink.
+    pub fn sink(identifier: impl Into<String>, versions: ConnectorVersions) -> Self {
         Self {
             identifier: identifier.into(),
             versions,
-            source_mode: None,
-            sink_mode: Some(mode),
+            source: false,
+            sink: true,
         }
     }
 
-    /// Also serves as a source producing `mode`.
-    pub fn with_source(mut self, mode: ChangelogMode) -> Self {
-        self.source_mode = Some(mode);
+    /// Also serves as a source.
+    pub fn with_source(mut self) -> Self {
+        self.source = true;
         self
     }
 
-    /// Also serves as a sink accepting `mode`.
-    pub fn with_sink(mut self, mode: ChangelogMode) -> Self {
-        self.sink_mode = Some(mode);
+    /// Also serves as a sink.
+    pub fn with_sink(mut self) -> Self {
+        self.sink = true;
         self
     }
 
@@ -203,12 +197,12 @@ impl ConnectorDefinition {
         self.versions
     }
 
-    pub fn source_mode(&self) -> Option<&ChangelogMode> {
-        self.source_mode.as_ref()
+    pub fn serves_source(&self) -> bool {
+        self.source
     }
 
-    pub fn sink_mode(&self) -> Option<&ChangelogMode> {
-        self.sink_mode.as_ref()
+    pub fn serves_sink(&self) -> bool {
+        self.sink
     }
 }
 
@@ -247,7 +241,7 @@ impl BindingRegistryBuilder {
     ) -> Result<BindingRegistry, PlanError> {
         for definition in self.definitions.values() {
             let id = definition.identifier.as_str();
-            if definition.source_mode.is_some() {
+            if definition.source {
                 discover_factory::<dyn DynamicTableSourceFactory>(&factories, id).map_err(
                     |cause| PlanError::Factory {
                         identifier: id.to_owned(),
@@ -256,7 +250,7 @@ impl BindingRegistryBuilder {
                     },
                 )?;
             }
-            if definition.sink_mode.is_some() {
+            if definition.sink {
                 discover_factory::<dyn DynamicTableSinkFactory>(&factories, id).map_err(
                     |cause| PlanError::Factory {
                         identifier: id.to_owned(),
@@ -382,14 +376,13 @@ impl BindingRegistry {
     }
 
     /// Resolves a source table (as a temporary table, which only the factory context
-    /// records): finds the definition, creates the source with the table
-    /// factory, and checks the identity and the declared change mode.
+    /// records): finds the definition, creates the source with the table factory, and checks
+    /// the identity. The change mode the source produces is the source's own answer.
     pub fn resolve_source(&self, table: &TableDeclaration) -> Result<SourceNode, PlanError> {
         let definition = self.definition_of(table)?;
-        let declared = definition
-            .source_mode
-            .clone()
-            .ok_or_else(|| role_missing(definition, ConnectorRole::Source))?;
+        if !definition.source {
+            return Err(role_missing(definition, ConnectorRole::Source));
+        }
         let identity = self.identity(definition, ConnectorRole::Source, table)?;
         let source = create_dynamic_table_source(
             None,
@@ -400,37 +393,28 @@ impl BindingRegistry {
             true,
         )
         .map_err(|cause| factory_error(definition, ConnectorRole::Source, cause))?;
-        let actual = source
+        let changelog_mode = source
             .as_scan_table_source()
             .ok_or_else(|| PlanError::NotScanSource {
                 identifier: definition.identifier.clone(),
             })?
             .changelog_mode();
-        if actual != declared {
-            return Err(capability_mismatch(
-                definition,
-                ConnectorRole::Source,
-                &declared,
-                &actual,
-            ));
-        }
         Ok(SourceNode {
             identity,
             schema: table.schema.clone(),
             mapping: table.mapping.clone(),
-            changelog_mode: actual,
+            changelog_mode,
             source: Arc::from(source),
         })
     }
 
-    /// Resolves a sink table; see [`resolve_source`](Self::resolve_source). The sink must
-    /// accept its declared mode when asked for it.
+    /// Resolves a sink table; see [`resolve_source`](Self::resolve_source). What the sink
+    /// accepts depends on what it is asked, so it is asked when the modes are inferred.
     pub fn resolve_sink(&self, table: &TableDeclaration) -> Result<SinkNode, PlanError> {
         let definition = self.definition_of(table)?;
-        let declared = definition
-            .sink_mode
-            .clone()
-            .ok_or_else(|| role_missing(definition, ConnectorRole::Sink))?;
+        if !definition.sink {
+            return Err(role_missing(definition, ConnectorRole::Sink));
+        }
         let identity = self.identity(definition, ConnectorRole::Sink, table)?;
         let sink = create_dynamic_table_sink(
             None,
@@ -441,20 +425,10 @@ impl BindingRegistry {
             true,
         )
         .map_err(|cause| factory_error(definition, ConnectorRole::Sink, cause))?;
-        let actual = sink.changelog_mode(&declared);
-        if actual != declared {
-            return Err(capability_mismatch(
-                definition,
-                ConnectorRole::Sink,
-                &declared,
-                &actual,
-            ));
-        }
         Ok(SinkNode {
             identity,
             schema: table.schema.clone(),
             mapping: table.mapping.clone(),
-            accepted_mode: declared,
             sink: Arc::from(sink),
         })
     }
@@ -556,20 +530,6 @@ fn factory_error(
     }
 }
 
-fn capability_mismatch(
-    definition: &ConnectorDefinition,
-    role: ConnectorRole,
-    declared: &ChangelogMode,
-    actual: &ChangelogMode,
-) -> PlanError {
-    PlanError::CapabilityMismatch {
-        identifier: definition.identifier.clone(),
-        role,
-        declared: declared.to_string(),
-        actual: actual.to_string(),
-    }
-}
-
 /// A resolved source: the schema it produces, the mapping to its external fields, the
 /// change mode it produces and the source declaration the table factory created.
 #[derive(Clone)]
@@ -613,14 +573,13 @@ impl fmt::Debug for SourceNode {
     }
 }
 
-/// A resolved sink: the schema it writes, the mapping to its external fields, the
-/// change mode it accepts and the sink declaration the table factory created.
+/// A resolved sink: the schema it writes, the mapping to its external fields and the sink
+/// declaration the table factory created.
 #[derive(Clone)]
 pub struct SinkNode {
     identity: BindingIdentity,
     schema: DataType,
     mapping: SchemaMapping,
-    accepted_mode: ChangelogMode,
     sink: Arc<dyn DynamicTableSink>,
 }
 
@@ -637,11 +596,6 @@ impl SinkNode {
         &self.mapping
     }
 
-    /// The mode the definition declares and the sink confirmed at resolution.
-    pub fn accepted_mode(&self) -> &ChangelogMode {
-        &self.accepted_mode
-    }
-
     pub fn sink(&self) -> &Arc<dyn DynamicTableSink> {
         &self.sink
     }
@@ -651,7 +605,6 @@ impl fmt::Debug for SinkNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SinkNode")
             .field("binding", &self.identity)
-            .field("accepted_mode", &self.accepted_mode)
             .field("sink", &self.sink.as_summary_string())
             .finish_non_exhaustive()
     }

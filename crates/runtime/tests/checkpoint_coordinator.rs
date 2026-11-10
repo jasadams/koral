@@ -152,6 +152,7 @@ use koral_runtime::coordination::{
     OperatorCoordinatorHolder,
 };
 use koral_runtime::core::fs::StdFileSystem;
+use koral_runtime::graph::OperatorIdPair;
 use koral_runtime::jobgraph::{ExecutionState, JobStatus, JobVertexId, OperatorId};
 use koral_runtime::processing_time::ProcessingTimeService;
 use koral_runtime::state::JobManagerCheckpointStorage;
@@ -206,8 +207,11 @@ impl CheckpointJobVertex for TestVertex {
         "vertex"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
         Vec::new()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {
@@ -1132,8 +1136,11 @@ impl CheckpointJobVertex for StateVertex {
         "state"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
         Vec::new()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {
@@ -1199,8 +1206,12 @@ impl CheckpointJobVertex for FinishedPlanVertex {
         self.name
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
-        self.operators.clone()
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
+        self.operators
+            .clone()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {
@@ -2864,8 +2875,11 @@ impl CheckpointJobVertex for AckVertex {
         "ack"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
         vec![self.operator_id]
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {
@@ -4345,8 +4359,12 @@ impl CheckpointJobVertex for RestoreVertex {
         "restore"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
-        self.operator_ids.clone()
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
+        self.operator_ids
+            .clone()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {

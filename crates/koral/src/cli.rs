@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const USAGE: &str = "usage: koral run --job-dir <dir> [--restore <checkpoint>|latest] \
-[--checkpoint-interval-ms <n>] <script.sql>";
+[--checkpoint-interval-ms <n>] [--allow-non-restored-state] <script.sql>";
 
 /// A parsed command line.
 #[derive(Debug)]
@@ -29,6 +29,7 @@ pub fn parse(args: &[String]) -> Result<RunCommand, String> {
     let mut job_dir = None;
     let mut restore = None;
     let mut interval = None;
+    let mut allow_non_restored_state = false;
     let mut script = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -46,6 +47,7 @@ pub fn parse(args: &[String]) -> Result<RunCommand, String> {
                     .map_err(|_| "--checkpoint-interval-ms is not a number".to_owned())?;
                 interval = Some(Duration::from_millis(millis));
             }
+            "--allow-non-restored-state" => allow_non_restored_state = true,
             flag if flag.starts_with("--") => return Err(format!("unknown option '{flag}'")),
             path => {
                 if script.replace(PathBuf::from(path)).is_some() {
@@ -56,6 +58,7 @@ pub fn parse(args: &[String]) -> Result<RunCommand, String> {
     }
     let mut config = JobConfig::new(job_dir.ok_or("--job-dir is required")?);
     config.restore_from = restore;
+    config.allow_non_restored_state = allow_non_restored_state;
     if let Some(interval) = interval {
         config.checkpoint_interval = interval;
     }

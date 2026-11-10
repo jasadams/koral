@@ -42,7 +42,18 @@ pub trait Sink: Send + Sync {
         &self,
         init: CommitterInit,
     ) -> Result<Option<Box<dyn Committer>>, SinkError>;
+
+    /// Java's `instanceof SupportsCommitter`: the committer view of this sink, if it has a
+    /// committer. A planner expands a sink into a writer and a committer from this, before any
+    /// committer exists; `create_committer` returns `Some` exactly when it is `Some`.
+    fn as_supports_committer(&self) -> Option<&dyn SupportsCommitter> {
+        None
+    }
 }
+
+/// Flink `SupportsCommitter`: the sink has a committer, so its writer emits committables and
+/// the sink is followed by a committer operator (`SinkTransformationTranslator`).
+pub trait SupportsCommitter: Sink {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterInit {

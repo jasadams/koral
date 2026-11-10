@@ -36,6 +36,21 @@ fn arguments_become_a_job_configuration() {
 }
 
 #[test]
+fn non_restored_state_is_refused_unless_the_flag_allows_it() {
+    let without = cli::parse(&args(&["run", "--job-dir", "/j", "s.sql"])).unwrap();
+    assert!(!without.config.allow_non_restored_state);
+    let with = cli::parse(&args(&[
+        "run",
+        "--job-dir",
+        "/j",
+        "--allow-non-restored-state",
+        "s.sql",
+    ]))
+    .unwrap();
+    assert!(with.config.allow_non_restored_state);
+}
+
+#[test]
 fn malformed_command_lines_are_refused_with_the_usage_exit_code() {
     for bad in [
         vec![],
@@ -57,12 +72,7 @@ fn malformed_command_lines_are_refused_with_the_usage_exit_code() {
         assert!(cli::parse(&args(&bad)).is_err(), "{bad:?}");
         let world = World::new(vec![1], true);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = cli::run(
-            &args(&bad),
-            &engine(model("m", &world), true),
-            &mut out,
-            &mut err,
-        );
+        let code = cli::run(&args(&bad), &engine(model("m", &world)), &mut out, &mut err);
         assert_eq!(code, 2, "{bad:?}");
     }
 }
@@ -82,7 +92,7 @@ fn a_script_file_runs_through_the_engine_and_reports_its_checkpoint() {
             job.to_str().unwrap(),
             dir.path().join("s.sql").to_str().unwrap(),
         ]),
-        &engine(model("m", &world), true),
+        &engine(model("m", &world)),
         &mut out,
         &mut err,
     );
@@ -107,7 +117,7 @@ fn a_failing_job_exits_nonzero_and_says_why_on_stderr() {
             dir.path().join("job").to_str().unwrap(),
             dir.path().join("s.sql").to_str().unwrap(),
         ]),
-        &engine(model("m", &world), true),
+        &engine(model("m", &world)),
         &mut out,
         &mut err,
     );
@@ -155,7 +165,7 @@ fn a_missing_script_file_exits_nonzero() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = cli::run(
         &job_args(dir.path(), &[dir.path().join("none.sql").to_str().unwrap()]),
-        &engine(model("m", &world), true),
+        &engine(model("m", &world)),
         &mut out,
         &mut err,
     );
@@ -173,7 +183,7 @@ fn restore_latest_without_a_checkpoint_fails_and_after_a_run_resumes_it() {
     std::fs::write(dir.path().join("s.sql"), script("m")).unwrap();
     let sql = dir.path().join("s.sql");
     let world = World::new(vec![1, 2, 3], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = cli::run(
@@ -225,7 +235,7 @@ fn a_restore_path_that_is_not_a_checkpoint_of_the_job_exits_nonzero() {
                 dir.path().join("s.sql").to_str().unwrap(),
             ],
         ),
-        &engine(model("m", &world), true),
+        &engine(model("m", &world)),
         &mut out,
         &mut err,
     );
@@ -251,7 +261,7 @@ fn a_failed_run_names_the_last_checkpoint_it_completed() {
                 dir.path().join("s.sql").to_str().unwrap(),
             ],
         ),
-        &engine(connector, true),
+        &engine(connector),
         &mut out,
         &mut err,
     );
@@ -273,7 +283,7 @@ fn an_empty_job_directory_exits_nonzero_with_a_configuration_error() {
             "",
             dir.path().join("s.sql").to_str().unwrap(),
         ]),
-        &engine(model("m", &world), true),
+        &engine(model("m", &world)),
         &mut out,
         &mut err,
     );
@@ -296,7 +306,7 @@ fn a_relative_job_directory_runs_instead_of_panicking() {
             &relative,
             dir.path().join("s.sql").to_str().unwrap(),
         ]),
-        &engine(model("m", &world), true),
+        &engine(model("m", &world)),
         &mut out,
         &mut err,
     );

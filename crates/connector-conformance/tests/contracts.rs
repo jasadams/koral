@@ -115,6 +115,21 @@ fn committer_of(sink: &TransactionalSink) -> Box<dyn Committer> {
     .unwrap()
 }
 
+/// `instanceof SupportsCommitter` agrees with `createCommitter`: a planner expands the sink into
+/// a writer and a committer from the capability, before a committer exists.
+#[test]
+fn a_sink_with_a_committer_says_so_before_creating_it() {
+    let sink = TransactionalSink::new(new_external());
+    assert!(sink.as_supports_committer().is_some());
+    assert!(
+        sink.create_committer(CommitterInit {
+            restored_checkpoint: None
+        })
+        .unwrap()
+        .is_some()
+    );
+}
+
 /// One checkpoint interval: write, flush(false), prepare_commit, as the barrier does.
 fn checkpoint(writer: &mut dyn SinkWriter, rows: &[i64], ordinal: u128) -> Vec<Vec<u8>> {
     for change in changes(rows, ordinal) {

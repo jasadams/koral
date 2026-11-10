@@ -54,24 +54,28 @@
 //!   and the tests that need network gates.
 
 use koral_runtime::availability::{AvailabilityFuture, AvailabilityProvider};
-use koral_runtime::chain::BroadcastingOutputCollector;
 use koral_runtime::checkpoint::messages::{
     AcknowledgeCheckpoint, CheckpointResponder, DeclineCheckpoint,
 };
 use koral_runtime::checkpoint::{CheckpointException, CheckpointFailureReason, CheckpointMetaData};
 use koral_runtime::coordination::{ExecutionAttemptId, JobId, OperatorEvent};
 use koral_runtime::executor_notifier::Executor;
+use koral_runtime::graph::{
+    ChainingStrategy, ElementType, GraphConfig, StreamConfig, StreamGraphGenerator,
+    StreamOperatorFactory, StreamingJobGraphGenerator, Transformation,
+};
 use koral_runtime::jobgraph::OperatorId;
 use koral_runtime::operators::{
-    AbstractStreamOperator, OperatorError, OperatorEventHandler, Output, StreamOperator,
+    AbstractStreamOperator, OperatorError, OperatorEventHandler, StreamOperator,
     StreamOperatorStateHandler,
 };
 use koral_runtime::source::operator::DataInputStatus;
 use koral_runtime::state::{CheckpointStorage, JobManagerCheckpointStorage};
 use koral_runtime::tasks::{
-    CancelTaskException, ChainFactory, ChainParts, Environment, OperatorCoordinatorEventSender,
-    ScheduledExecutorService, StreamInputProcessor, StreamTask, StreamTaskHandle, StreamTaskKind,
-    TaskManagerActions,
+    CancelTaskException, CreatedOperator, Environment, ErasedInput, ErasedOutput,
+    OperatorCoordinatorEventSender, OperatorFactoryContext, ScheduledExecutorService,
+    StreamInputProcessor, StreamTask, StreamTaskHandle, StreamTaskKind, TaskManagerActions,
+    chaining_output,
 };
 use koral_runtime::test_utils::ManualScheduledExecutor;
 use std::cell::RefCell;
@@ -195,14 +199,14 @@ struct TestOperator {
     base: AbstractStreamOperator<String>,
     log: Log,
     behaviour: Behaviour,
-    timer_fired: Rc<RefCell<Vec<i64>>>,
+    timer_fired: Arc<Mutex<Vec<i64>>>,
 }
 
-struct TimerRecorder(Rc<RefCell<Vec<i64>>>, Log);
+struct TimerRecorder(Arc<Mutex<Vec<i64>>>, Log);
 
 impl koral_connector_api::processing_time::ProcessingTimeCallback for TimerRecorder {
     fn on_processing_time(&mut self, timestamp: i64) {
-        self.0.borrow_mut().push(timestamp);
+        self.0.lock().unwrap().push(timestamp);
         self.1.lock().unwrap().push(format!("timer {timestamp}"));
     }
 }
@@ -228,7 +232,7 @@ impl StreamOperator for TestOperator {
                 .register_timer(
                     at,
                     Box::new(TimerRecorder(
-                        Rc::clone(&self.timer_fired),
+                        Arc::clone(&self.timer_fired),
                         Arc::clone(&self.log),
                     )),
                 );
@@ -395,6 +399,71 @@ impl StreamTaskKind<String, TestOperator> for ScriptedKind {
     }
 }
 
+// ---- The factory ----
+
+/// The factory of the test operator: a source of strings.
+struct TestFactory {
+    strategy: ChainingStrategy,
+    log: Log,
+    behaviour: Behaviour,
+    timer_fired: Arc<Mutex<Vec<i64>>>,
+}
+
+impl StreamOperatorFactory for TestFactory {
+    fn chaining_strategy(&self) -> ChainingStrategy {
+        self.strategy
+    }
+
+    fn set_chaining_strategy(&mut self, strategy: ChainingStrategy) {
+        self.strategy = strategy;
+    }
+
+    fn is_stream_source(&self) -> bool {
+        true
+    }
+
+    fn input_type(&self) -> Option<ElementType> {
+        None
+    }
+
+    fn output_type(&self) -> ElementType {
+        ElementType::of::<String>()
+    }
+
+    fn create_output(
+        &self,
+        inputs: &[ErasedInput],
+        counter: Option<Rc<std::cell::Cell<u64>>>,
+    ) -> Result<ErasedOutput, OperatorError> {
+        chaining_output::<String>(inputs, counter)
+    }
+
+    fn create_stream_operator(
+        &self,
+        context: &OperatorFactoryContext<'_>,
+        output: ErasedOutput,
+    ) -> Result<CreatedOperator, OperatorError> {
+        let head = Rc::new(RefCell::new(TestOperator {
+            base: AbstractStreamOperator::new(context.parameters::<String>(&output)?),
+            log: Arc::clone(&self.log),
+            behaviour: self.behaviour.clone(),
+            timer_fired: Arc::clone(&self.timer_fired),
+        }));
+        context.register_event_handler(Rc::clone(&head) as _);
+        Ok(CreatedOperator::source(head))
+    }
+}
+
+/// The config of the head of a one-operator chain, as the job graph generator makes it.
+fn head_config(factory: TestFactory) -> StreamConfig {
+    let source = Arc::new(Transformation::source("test", Box::new(factory)));
+    let graph = StreamGraphGenerator::new(vec![source], GraphConfig::default())
+        .generate()
+        .unwrap();
+    let job_graph = StreamingJobGraphGenerator::create_job_graph(&graph).unwrap();
+    job_graph.vertices()[0].stream_config().clone()
+}
+
 // ---- The task ----
 
 struct Harness {
@@ -405,7 +474,8 @@ struct Harness {
     reports: Arc<Reports>,
     timers: Arc<ManualScheduledExecutor>,
     async_executor: Arc<QueuedExecutor>,
-    timer_fired: Rc<RefCell<Vec<i64>>>,
+    timer_fired: Arc<Mutex<Vec<i64>>>,
+    operator_id: OperatorId,
 }
 
 #[derive(Default)]
@@ -462,33 +532,24 @@ fn harness(options: Options) -> Harness {
     };
 
     let steps: Rc<RefCell<VecDeque<Step>>> = Rc::new(RefCell::new(VecDeque::new()));
-    let timer_fired = Rc::new(RefCell::new(Vec::new()));
+    let timer_fired = Arc::new(Mutex::new(Vec::new()));
     let operator_log = Arc::clone(&log);
     let behaviour = options.behaviour;
-    let fired = Rc::clone(&timer_fired);
+    let fired = Arc::clone(&timer_fired);
     let chain_availability = options.chain_availability;
-    let chain_factory: ChainFactory<String, TestOperator> = Box::new(move |setup| {
-        let output: Rc<RefCell<dyn Output<String>>> =
-            Rc::new(RefCell::new(BroadcastingOutputCollector::new(Vec::new())));
-        let head = setup.head_operator(OperatorId::new(1), Rc::clone(&output), |parameters| {
-            TestOperator {
-                base: AbstractStreamOperator::new(parameters),
-                log: operator_log,
-                behaviour,
-                timer_fired: fired,
-            }
-        });
-        setup.register_event_handler(OperatorId::new(1), Rc::clone(&head) as _);
-        let mut parts = ChainParts::new(head, output);
-        parts.availability = chain_availability;
-        Ok(parts)
+    let head = head_config(TestFactory {
+        strategy: ChainingStrategy::Always,
+        log: operator_log,
+        behaviour,
+        timer_fired: fired,
     });
+    let operator_id = head.operator_id();
     let kind = ScriptedKind {
         steps: Rc::clone(&steps),
         log: Arc::clone(&log),
         max_watermark: Rc::new(RefCell::new(false)),
     };
-    let (task, handle) = StreamTask::new(environment, 1, chain_factory, Box::new(kind));
+    let (task, handle) = StreamTask::new(environment, head, chain_availability, Box::new(kind));
     Harness {
         task,
         handle,
@@ -498,6 +559,7 @@ fn harness(options: Options) -> Harness {
         timers,
         async_executor,
         timer_fired,
+        operator_id,
     }
 }
 
@@ -836,9 +898,10 @@ fn an_event_of_the_coordinator_reaches_the_operator() {
     let mut harness = harness(Options::default());
     struct Event;
     let handle = harness.handle.clone();
+    let operator_id = harness.operator_id;
     harness.push(Step::Action(Box::new(move || {
         handle
-            .dispatch_operator_event(OperatorId::new(1), Box::new(Event))
+            .dispatch_operator_event(operator_id, Box::new(Event))
             .unwrap();
     })));
     harness.push(Step::Status(DataInputStatus::MoreAvailable));
@@ -1036,7 +1099,7 @@ fn a_timer_of_an_operator_fires_through_the_mailbox_between_two_steps() {
         .unwrap();
     // The callback ran on the task thread after the step that fired it and before the next.
     assert!(timer < next_step, "{log:?}");
-    assert_eq!(harness.timer_fired.borrow().len(), 1);
+    assert_eq!(harness.timer_fired.lock().unwrap().len(), 1);
 }
 
 /// `testQuiesceOfMailboxRightBeforeSubmittingActionViaTimerService`: a timer that fires after
@@ -1056,7 +1119,7 @@ fn a_timer_that_fires_as_the_mailbox_quiesces_is_not_an_error() {
     // The timer service is shut down and its callbacks dropped.
     harness.timers.advance(Duration::from_secs(1));
     assert!(harness.reports.failures.lock().unwrap().is_empty());
-    assert!(harness.timer_fired.borrow().is_empty());
+    assert!(harness.timer_fired.lock().unwrap().is_empty());
 }
 
 // ---- The mails left, and FLIP-147's final checkpoint ----

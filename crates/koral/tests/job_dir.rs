@@ -20,15 +20,10 @@ fn serial() -> MutexGuard<'static, ()> {
 fn the_first_owner_creates_an_identity_and_later_owners_keep_it_and_advance_the_generation() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let first = JobDirectory::acquire(dir.path(), 7, None)
-        .unwrap()
-        .identity();
+    let first = JobDirectory::acquire(dir.path(), None).unwrap().identity();
     assert_eq!(first.generation, 1);
-    assert_eq!(first.plan, 7);
 
-    let second = JobDirectory::acquire(dir.path(), 7, None)
-        .unwrap()
-        .identity();
+    let second = JobDirectory::acquire(dir.path(), None).unwrap().identity();
     assert_eq!(second.job_id, first.job_id);
     assert_eq!(second.generation, 2);
 }
@@ -37,7 +32,7 @@ fn the_first_owner_creates_an_identity_and_later_owners_keep_it_and_advance_the_
 fn the_generation_is_durable_before_the_owner_does_anything_else() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let owner = JobDirectory::acquire(dir.path(), 7, None).unwrap();
+    let owner = JobDirectory::acquire(dir.path(), None).unwrap();
     let text = fs::read_to_string(dir.path().join("identity")).unwrap();
     assert!(text.contains("generation=1\n"), "{text}");
     assert!(
@@ -50,9 +45,9 @@ fn the_generation_is_durable_before_the_owner_does_anything_else() {
 fn a_directory_has_one_owner_at_a_time_and_dropping_releases_it() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let owner = JobDirectory::acquire(dir.path(), 7, None).unwrap();
+    let owner = JobDirectory::acquire(dir.path(), None).unwrap();
 
-    let refused = JobDirectory::acquire(dir.path(), 7, None).unwrap_err();
+    let refused = JobDirectory::acquire(dir.path(), None).unwrap_err();
     assert!(matches!(refused, OwnershipError::Owned(_)), "{refused}");
     // A refused attempt changes nothing: it did not take a generation.
     assert!(
@@ -63,7 +58,7 @@ fn a_directory_has_one_owner_at_a_time_and_dropping_releases_it() {
 
     drop(owner);
     assert_eq!(
-        JobDirectory::acquire(dir.path(), 7, None)
+        JobDirectory::acquire(dir.path(), None)
             .unwrap()
             .identity()
             .generation,
@@ -76,17 +71,23 @@ fn an_identity_that_does_not_parse_is_refused_and_left_alone() {
     let _serial = serial();
     for garbage in [
         "".to_owned(),
-        "koral-job 2\nid=00000000000000000000000000000001\ngeneration=1\nplan=0000000000000007\n".to_owned(),
-        "koral-job 1\nid=00000000000000000000000000000001\ngeneration=0\nplan=0000000000000007\n".to_owned(),
-        "koral-job 1\nid=00000000000000000000000000000001\ngeneration=1\nplan=0000000000000007\nextra\n".to_owned(),
-        "koral-job 1\nid=1\ngeneration=1\nplan=0000000000000007\n".to_owned(),
-        "koral-job 1\nid=00000000000000000000000000000001\ngeneration=x\nplan=0000000000000007\n".to_owned(),
+        "koral-job 2\nid=00000000000000000000000000000001\ngeneration=1\n".to_owned(),
+        "koral-job 1\nid=00000000000000000000000000000001\ngeneration=0\n".to_owned(),
+        "koral-job 1\nid=00000000000000000000000000000001\ngeneration=1\nextra\n".to_owned(),
+        "koral-job 1\nid=1\ngeneration=1\n".to_owned(),
+        "koral-job 1\nid=00000000000000000000000000000001\ngeneration=x\n".to_owned(),
     ] {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("identity"), &garbage).unwrap();
-        let error = JobDirectory::acquire(dir.path(), 7, None).unwrap_err();
-        assert!(matches!(error, OwnershipError::CorruptIdentity(_)), "{garbage:?}: {error}");
-        assert_eq!(fs::read_to_string(dir.path().join("identity")).unwrap(), garbage);
+        let error = JobDirectory::acquire(dir.path(), None).unwrap_err();
+        assert!(
+            matches!(error, OwnershipError::CorruptIdentity(_)),
+            "{garbage:?}: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("identity")).unwrap(),
+            garbage
+        );
     }
 }
 
@@ -94,12 +95,10 @@ fn an_identity_that_does_not_parse_is_refused_and_left_alone() {
 fn a_crashed_writers_temporary_file_is_never_read_as_the_identity() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    JobDirectory::acquire(dir.path(), 7, None).unwrap();
+    JobDirectory::acquire(dir.path(), None).unwrap();
     fs::write(dir.path().join("identity.tmp"), "torn").unwrap();
 
-    let identity = JobDirectory::acquire(dir.path(), 7, None)
-        .unwrap()
-        .identity();
+    let identity = JobDirectory::acquire(dir.path(), None).unwrap().identity();
 
     assert_eq!(identity.generation, 2);
     assert!(!dir.path().join("identity.tmp").exists());
@@ -119,28 +118,38 @@ fn checkpoint_of(dir: &std::path::Path, generation: u64, job_id: u128) -> std::p
 }
 
 #[test]
-fn a_restore_is_judged_against_the_plan_of_the_checkpoint_it_names() {
+fn a_restore_names_a_published_checkpoint_of_this_job_and_a_file_pointer_is_understood() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let job = JobDirectory::acquire(dir.path(), 7, None)
+    let job = JobDirectory::acquire(dir.path(), None)
         .unwrap()
         .identity()
         .job_id;
     let old = checkpoint_of(dir.path(), 1, job);
-    // A later run under another plan does not make the older checkpoint restorable by it.
-    drop(JobDirectory::acquire(dir.path(), 8, None).unwrap());
-
-    let refused = JobDirectory::acquire(dir.path(), 8, Some(&old)).unwrap_err();
-    assert!(matches!(refused, OwnershipError::PlanChanged), "{refused}");
-    assert!(
-        fs::read_to_string(dir.path().join("identity"))
-            .unwrap()
-            .contains("generation=2\n"),
-        "a refused restore takes no generation"
-    );
-    // The same checkpoint under its own plan is accepted, and a `file:` pointer is understood.
     let pointer = std::path::PathBuf::from(format!("file:{}", old.display()));
-    assert!(JobDirectory::acquire(dir.path(), 7, Some(&pointer)).is_ok());
+    assert!(JobDirectory::acquire(dir.path(), Some(&old)).is_ok());
+    assert!(JobDirectory::acquire(dir.path(), Some(&pointer)).is_ok());
+}
+
+/// A directory written before operator identity replaced the plan fingerprint has a `plan=` line
+/// in its identity and a `plan` record in each generation. Both are ignored.
+#[test]
+fn an_identity_with_the_old_plan_line_is_still_read() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("identity"),
+        "koral-job 1\nid=00000000000000000000000000000001\ngeneration=3\nplan=0000000000000007\n",
+    )
+    .unwrap();
+    let identity = JobDirectory::acquire(dir.path(), None).unwrap().identity();
+    assert_eq!((identity.job_id, identity.generation), (1, 4));
+    assert!(
+        !fs::read_to_string(dir.path().join("identity"))
+            .unwrap()
+            .contains("plan="),
+        "the rewritten identity has no plan line"
+    );
 }
 
 #[test]
@@ -148,7 +157,7 @@ fn a_checkpoint_outside_the_job_directory_cannot_be_judged_and_is_refused() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    let job = JobDirectory::acquire(dir.path(), 7, None)
+    let job = JobDirectory::acquire(dir.path(), None)
         .unwrap()
         .identity()
         .job_id;
@@ -161,23 +170,12 @@ fn a_checkpoint_outside_the_job_directory_cannot_be_judged_and_is_refused() {
         dir.path().join("checkpoints").join("gen-1"),
         other,
     ] {
-        let refused = JobDirectory::acquire(dir.path(), 7, Some(&path)).unwrap_err();
+        let refused = JobDirectory::acquire(dir.path(), Some(&path)).unwrap_err();
         assert!(
             matches!(refused, OwnershipError::ForeignCheckpoint(_)),
             "{refused}"
         );
     }
-}
-
-#[test]
-fn each_generation_records_its_plan_beside_its_checkpoints() {
-    let _serial = serial();
-    let dir = tempfile::tempdir().unwrap();
-    let owner = JobDirectory::acquire(dir.path(), 0xabc, None).unwrap();
-    assert_eq!(
-        fs::read_to_string(owner.checkpoint_directory().join("plan")).unwrap(),
-        "0000000000000abc\n"
-    );
 }
 
 #[test]
@@ -187,12 +185,12 @@ fn an_exhausted_generation_counter_is_refused() {
     fs::write(
         dir.path().join("identity"),
         format!(
-            "koral-job 1\nid=00000000000000000000000000000001\ngeneration={}\nplan=0000000000000007\n",
+            "koral-job 1\nid=00000000000000000000000000000001\ngeneration={}\n",
             u64::MAX
         ),
     )
     .unwrap();
-    let error = JobDirectory::acquire(dir.path(), 7, None).unwrap_err();
+    let error = JobDirectory::acquire(dir.path(), None).unwrap_err();
     assert!(
         matches!(error, OwnershipError::GenerationExhausted),
         "{error}"
@@ -203,10 +201,10 @@ fn an_exhausted_generation_counter_is_refused() {
 fn each_generation_has_its_own_checkpoint_directory() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let first = JobDirectory::acquire(dir.path(), 7, None)
+    let first = JobDirectory::acquire(dir.path(), None)
         .unwrap()
         .checkpoint_directory();
-    let second = JobDirectory::acquire(dir.path(), 7, None)
+    let second = JobDirectory::acquire(dir.path(), None)
         .unwrap()
         .checkpoint_directory();
     assert_ne!(first, second);
@@ -216,27 +214,19 @@ fn each_generation_has_its_own_checkpoint_directory() {
 }
 
 #[test]
-fn a_checkpoint_without_published_metadata_or_a_plan_record_is_told_apart_from_a_foreign_one() {
+fn a_checkpoint_without_published_metadata_is_told_apart_from_a_foreign_one() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let job = JobDirectory::acquire(dir.path(), 7, None)
+    let job = JobDirectory::acquire(dir.path(), None)
         .unwrap()
         .identity()
         .job_id;
 
     let unpublished = checkpoint_of(dir.path(), 1, job);
     fs::remove_file(unpublished.join("_metadata")).unwrap();
-    let refused = JobDirectory::acquire(dir.path(), 7, Some(&unpublished)).unwrap_err();
+    let refused = JobDirectory::acquire(dir.path(), Some(&unpublished)).unwrap_err();
     assert!(
         matches!(refused, OwnershipError::NoCheckpoint(_)),
-        "{refused}"
-    );
-
-    let published = checkpoint_of(dir.path(), 1, job);
-    fs::remove_file(dir.path().join("checkpoints").join("gen-1").join("plan")).unwrap();
-    let refused = JobDirectory::acquire(dir.path(), 7, Some(&published)).unwrap_err();
-    assert!(
-        matches!(refused, OwnershipError::MissingPlanRecord(_)),
         "{refused}"
     );
 }
@@ -277,7 +267,7 @@ fn child_holds_the_directory() {
     let Some(dir) = std::env::var_os(LOCK_CHILD) else {
         return;
     };
-    let _owner = JobDirectory::acquire(std::path::Path::new(&dir), 7, None).unwrap();
+    let _owner = JobDirectory::acquire(std::path::Path::new(&dir), None).unwrap();
     let mut out = std::io::stdout();
     writeln!(out, "owned").unwrap();
     out.flush().unwrap();
@@ -306,10 +296,10 @@ fn another_process_cannot_take_a_directory_while_a_process_owns_it() {
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     while !lines.next().unwrap().unwrap().ends_with("owned") {}
 
-    let refused = JobDirectory::acquire(dir.path(), 7, None).unwrap_err();
+    let refused = JobDirectory::acquire(dir.path(), None).unwrap_err();
     assert!(matches!(refused, OwnershipError::Owned(_)), "{refused}");
 
     drop(child.stdin.take());
     child.wait().unwrap();
-    assert!(JobDirectory::acquire(dir.path(), 7, None).is_ok());
+    assert!(JobDirectory::acquire(dir.path(), None).is_ok());
 }

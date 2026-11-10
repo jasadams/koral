@@ -19,13 +19,12 @@
 //! partially or fully finished operator states can still be restored onto
 //! the current job graph.
 //!
-//! `OperatorIDPair`'s user-defined-operator-id lookup has no port (Koral
-//! vertices carry only generated operator ids, see docs/flink-port.md), so
-//! operator lookup is always by generated id, unlike Flink's
-//! user-defined-id-first `checkOperatorFinishedStatus`.
+//! An operator's state is looked up by its user-defined id when the checkpoint holds state under
+//! it, else by its generated id (`OperatorIDPair`, as Flink's `checkOperatorFinishedStatus`).
 
 use crate::checkpoint::operator_state::OperatorState;
 use crate::checkpoint::plan::CheckpointJobVertex;
+use crate::graph::OperatorIdPair;
 use crate::jobgraph::{DistributionPattern, JobVertexId, OperatorId};
 use std::collections::HashMap;
 use std::fmt;
@@ -103,7 +102,7 @@ fn finished_state(
     let mut states: Vec<VertexFinishedState> = vertex
         .operator_ids()
         .iter()
-        .map(|operator_id| operator_finished_state(operator_states, *operator_id))
+        .map(|pair| operator_finished_state(operator_states, pair))
         .collect();
     states.sort_unstable();
     states.dedup();
@@ -127,8 +126,12 @@ fn finished_state(
 /// Flink `VerticesFinishedStatusCache::checkOperatorFinishedStatus`.
 fn operator_finished_state(
     operator_states: &HashMap<OperatorId, OperatorState>,
-    operator_id: OperatorId,
+    pair: &OperatorIdPair,
 ) -> VertexFinishedState {
+    let operator_id = pair
+        .user_defined_operator_id()
+        .filter(|id| operator_states.contains_key(id))
+        .unwrap_or_else(|| pair.generated_operator_id());
     match operator_states.get(&operator_id) {
         None => VertexFinishedState::AllRunning,
         Some(state) if state.is_fully_finished() => VertexFinishedState::FullyFinished,
@@ -227,11 +230,8 @@ fn check_predecessors_of_partially_finished_vertex(
 // Pinned `@Test`s in `VertexFinishedStateCheckerTest`:
 // - testRestoringPartiallyFinishedChainsFailsWithoutUidHash ->
 //   `mixed_operator_finished_state_in_one_vertex_panics`.
-// - testRestoringPartiallyFinishedChainsFailsWithUidHash -> justified skip:
-//   it exercises `OperatorIDPair`'s user-defined-operator-id-first lookup,
-//   which has no port here (see the module doc comment and docs/flink-port.md's
-//   existing "generated operator ids only" row); the generated-id lookup this
-//   port always uses is exactly what the "WithoutUidHash" case already tests.
+// - testRestoringPartiallyFinishedChainsFailsWithUidHash ->
+//   `mixed_operator_finished_state_in_one_vertex_panics_with_a_user_defined_id`.
 // - testAddingRunningOperatorBeforeFinishedOneFails ->
 //   `fully_finished_vertex_with_an_all_running_predecessor_panics`.
 // - testAddingPartiallyFinishedOperatorBeforeFinishedOneFails ->
@@ -269,7 +269,7 @@ mod tests {
     struct TestVertex {
         id: JobVertexId,
         name: &'static str,
-        operator_ids: Vec<OperatorId>,
+        operator_ids: Vec<OperatorIdPair>,
         inputs: Vec<crate::jobgraph::JobEdge>,
     }
 
@@ -282,7 +282,7 @@ mod tests {
             self.name
         }
 
-        fn operator_ids(&self) -> Vec<OperatorId> {
+        fn operator_ids(&self) -> Vec<OperatorIdPair> {
             self.operator_ids.clone()
         }
 
@@ -303,6 +303,23 @@ mod tests {
         id: u64,
         name: &'static str,
         operator_ids: Vec<OperatorId>,
+        inputs: Vec<crate::jobgraph::JobEdge>,
+    ) -> Arc<dyn CheckpointJobVertex> {
+        vertex_with_pairs(
+            id,
+            name,
+            operator_ids
+                .into_iter()
+                .map(OperatorIdPair::generated_id_only)
+                .collect(),
+            inputs,
+        )
+    }
+
+    fn vertex_with_pairs(
+        id: u64,
+        name: &'static str,
+        operator_ids: Vec<OperatorIdPair>,
         inputs: Vec<crate::jobgraph::JobEdge>,
     ) -> Arc<dyn CheckpointJobVertex> {
         Arc::new(TestVertex {
@@ -362,6 +379,42 @@ mod tests {
             (
                 op2,
                 operator_state_for(op2, VertexFinishedState::AllRunning),
+            ),
+        ]);
+
+        let message = expect_panic(vec![vert1], states);
+        assert_eq!(
+            message,
+            format!(
+                "Can not restore vertex anon({}) which contain mixed operator finished state: [ALL_RUNNING, FULLY_FINISHED]",
+                JobVertexId::from_parts(1, 0)
+            )
+        );
+    }
+
+    /// `testRestoringPartiallyFinishedChainsFailsWithUidHash`: the states are stored under the
+    /// user-defined ids, which the lookup prefers when the checkpoint holds state under them.
+    #[test]
+    fn mixed_operator_finished_state_in_one_vertex_panics_with_a_user_defined_id() {
+        let (generated1, generated2) = (OperatorId::new(1), OperatorId::new(2));
+        let (user1, user2) = (OperatorId::new(11), OperatorId::new(12));
+        let pair = |generated, user| {
+            OperatorIdPair::of(generated, Some(user), None, None).expect("a pair")
+        };
+        let vert1 = vertex_with_pairs(
+            1,
+            "anon",
+            vec![pair(generated1, user1), pair(generated2, user2)],
+            Vec::new(),
+        );
+        let states = HashMap::from([
+            (
+                user1,
+                operator_state_for(user1, VertexFinishedState::FullyFinished),
+            ),
+            (
+                user2,
+                operator_state_for(user2, VertexFinishedState::AllRunning),
             ),
         ]);
 

@@ -50,7 +50,7 @@ fn child_signalled_job() {
     });
     let mut connector = model("m", &world);
     connector.pace = Duration::from_millis(5);
-    let engine = engine(connector, true);
+    let engine = engine(connector);
     std::fs::write(dir.join("job.sql"), script("m")).unwrap();
     let args: Vec<String> = [
         "run",
@@ -201,7 +201,7 @@ fn run_child_and_signal(signals: &[&str]) {
     assert!(checkpoints[0].join("_metadata").exists());
 
     // The lock is released: another owner takes the directory.
-    assert!(JobDirectory::acquire(&job, 0, None).is_ok());
+    assert!(JobDirectory::acquire(&job, None).is_ok());
 }
 
 #[test]
