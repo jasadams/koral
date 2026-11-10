@@ -280,6 +280,83 @@ Read-committed p50 was 1.0 and 1.5 s for the passthrough and 1.2 and 1.2 s for t
 runs each (`end_to_end_latency_through_a_calc`): the runs differ more from each other than the
 variants do.
 
+## Running the passthrough job and measuring it
+
+`scripts/kafka-demo` is the one-command demo: it builds the release `koral` binary
+(`scripts/check build --release -p koral --locked`, the canonical shared target), starts one Kafka
+broker in podman, runs the passthrough job of the section above against it at a fixed rate and prints
+throughput, CPU, memory and latency. The generator is Apache Kafka's own
+`kafka-producer-perf-test.sh` (run inside the broker container, `--throughput` is the rate), so
+nothing is built for it; the sampler is `scripts/kafka_demo_monitor.py`, which reads `/proc` and
+`podman stats`. Needs podman, python3 and the `docker.io/apache/kafka:4.0.0` image (pulled when
+absent); it stops with a message when podman or the release binary is missing.
+
+```text
+scripts/kafka-demo                                   # 10 000 records/s for 30 s
+scripts/kafka-demo --rate 40000 --duration 60
+scripts/kafka-demo --sweep 5000,10000,20000,40000,80000
+scripts/kafka-demo --mode bounded --rate 20000       # write 20000*30 records, then time a bounded job
+scripts/kafka-demo --query calc --delivery at-least-once --checkpoint-interval-ms 5000
+scripts/kafka-demo -h                                # every option and its default
+```
+
+Each rate of a sweep gets a fresh broker. Everything started (the broker container, the engine, the
+generator, the probe producer and the consumer) belongs to the run and is removed when the script
+ends, on success, on failure and on Ctrl-C, SIGTERM or SIGHUP. Containers carry the labels
+`koral-kafka-demo=1` and `koral-kafka-demo-run=<run id>`; the cleanup removes only containers (with
+their anonymous volumes) that carry the run's own id and never prunes anything else. The kept
+output is `--out-dir` (default `<repository target>/kafka-demo/<run id>`): `summary.txt`, and per
+rate `summary.json`, `samples.csv` (one row per sample: time, phase `warmup`/`load`/`drain`, engine
+CPU seconds and percent of one core, RSS, peak RSS, threads, disk I/O of the process, committed
+records in the sink, and the CPU percent and memory `podman stats` reports for the broker container;
+that container also runs the generator, the probe producer and the sink consumer, and podman's CPU
+window is not the sample interval, so treat those two columns as context, not a measurement) and `engine.log`.
+
+The sink is read with a `read_committed` consumer, so what is measured is what an exactly-once
+reader sees. The generator sends rows of the source schema (`id,attr_1,attr_2,attr_3`, padded to
+`--record-size`) from a payload file. Latency comes from probe records, a few per second
+(`--probe-rate`) written to the source topic through a console producer, carrying their creation
+time in `attr_1`; their latency is the time until the read-committed consumer receives them from
+the sink (host clock; the consumer's own polling and the read of one line add a few milliseconds).
+Probes are included in `in` and `out`; the percentiles use those created from the moment the
+generator process starts (its JVM startup, a second or two, is in that window) until it exits. Probes
+are periodic, so under an exactly-once sink many of them share a position within the checkpoint
+interval: `lat_n` overstates the independent samples. The sink consumer (a console consumer piped
+through `awk`) shares the machine with everything else and has no measured ceiling of its own.
+
+| Column | Meaning |
+|---|---|
+| `target/s` | the requested rate (`--rate`, or the rate of the sweep step). In `bounded` mode it only sizes the input (`target/s` times `--duration` records) |
+| `gen/s` | records per second the generator reported having sent; below 95% of the target the row is `generator-limited` and says nothing about the engine. In `bounded` mode the rate at which the input was written |
+| `out/s` | non-probe records committed to the sink divided by the generator's own run time plus `drain_s`: the end-to-end rate including the wait for the last commit. It is therefore below `gen/s` even for a pipeline that keeps up, by roughly the commit latency over the run length (a second or two on a 1 s checkpoint interval, about one checkpoint interval otherwise), and changes with `--duration`; compare it between runs of equal settings. `-` when the run did not drain. In `bounded` mode, records divided by the engine's run time (startup, all records, final checkpoint), timed to within a quarter second |
+| `cpu%avg` | engine CPU (user plus system) between the first and last sample of the generation phase, as a percent of one core (100 is one core busy; the engine runs several threads). The phase starts when the generator process starts, so the generator's JVM startup (a second or two) is in it. The drain phase is in `samples.csv`, not here. In `bounded` mode it covers the whole run |
+| `cpu%max` | highest one-sample value of the same |
+| `rss_MB` | mean resident set size of the engine during generation |
+| `peak_MB` | peak resident set size of the engine over the run (`VmHWM`) |
+| `thr` | highest thread count of the engine |
+| `p50_ms`, `p99_ms` | probe latency, producer to read-committed consumer, for probes created while the generator ran; `-` when the run did not drain (the slowest probes are missing then) |
+| `lat_n` | how many probes the percentiles rest on (`--probe-rate` per second of generation, so a short run has a coarse p99) |
+| `drain_s` | time from the end of generation until the sink had committed every record; grows with the backlog |
+| `in`, `out` | records produced (generator plus probes) and records the read-committed consumer received; unequal counts after the drain limit (the larger of 60 s and twice `--duration`) make the row `INCOMPLETE` or `DUPLICATES` and the exit status non-zero |
+| `verdict` | `keeps up`: complete and `drain_s` at most 3 s plus one and a half checkpoint intervals; `falls behind`: complete but the drain is longer; `generator-limited`; `INCOMPLETE` (fewer records out than in); `DUPLICATES` (more out than in, possible with at-least-once); `complete` (bounded mode) |
+
+The verdict describes the whole pipeline on this machine (broker, generator and consumer share its
+cores with the engine; the topics have one partition), not the engine alone, and it depends on
+`--duration`: a backlog grows with the run, so a short run hides a shortfall that a longer one shows.
+Use 30 s or more. A sweep prints the rates it tried grouped by verdict. To compare runs, keep the
+checkpoint interval, record size, query, delivery guarantee and machine load the same and compare
+the rows of the same target rate. With an exactly-once sink the checkpoint interval matters twice: a
+record is visible only at the checkpoint that commits it (`p50_ms` and `p99_ms` follow the interval),
+and short intervals lower the rate the job sustains (consistent with a per-checkpoint cost in the
+sink; the runs here do not isolate the mechanism); `--delivery at-least-once` removes both. Numbers on a shared machine
+vary from run to run. The broker's configuration is the test harness's (single node, KRaft, log
+flush left to the operating system), kept in step with `crates/connector-kafka/src/test_utils` by
+hand. The `out/s` count of an incomplete run can be stale by up to a thousand records.
+
+The pulled image and the output directory stay behind; nothing else does. A run killed with
+SIGKILL cannot clean up: remove its containers with
+`podman rm -f -v $(podman ps -a -q --filter label=koral-kafka-demo-run=<run id>)`.
+
 ## Not covered
 
 - **Other connectors.** Only Kafka with CSV is linked. The file connector has no table factory

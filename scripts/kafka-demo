@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# Runs the Kafka-to-Kafka passthrough job on this machine and measures it: a release build of the
+# koral binary, one Kafka broker in a podman container, Apache Kafka's own producer performance
+# tool as the rate-controlled generator, and a sampler of the engine process and the broker.
+# Usage: scripts/kafka-demo -h
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/kafka-demo [options]
+
+Builds the release koral binary, starts a Kafka broker in podman, feeds the passthrough job
+(INSERT INTO sink SELECT ... FROM source, Kafka to Kafka, CSV) at a fixed rate and prints
+throughput, CPU, memory and latency. Everything it starts is removed when it ends, also on
+failure and Ctrl-C; it removes only what carries its own run label.
+
+Options:
+  --rate N                  records per second to generate (default 10000)
+  --sweep R1,R2,...         run once per rate and print one table, e.g. 5000,10000,20000,40000,80000
+                            (replaces --rate)
+  --duration S              seconds of generation per run, at least 5 (default 30)
+  --record-size B           bytes per record value, at least 32 (default 100)
+  --checkpoint-interval-ms N  the job's checkpoint interval, at least 100 (default 1000)
+  --delivery exactly-once|at-least-once   the sink's delivery guarantee (default exactly-once)
+  --query passthrough|calc  passthrough: SELECT attr_1, attr_2; calc: SELECT UPPER(attr_1),
+                            attr_2 ... WHERE id >= 0 AND attr_3 IS NOT NULL (default passthrough)
+  --mode continuous|bounded continuous: generate while the job runs; bounded: write rate*duration
+                            records first, then time a bounded job that reads them (default
+                            continuous)
+  --probe-rate N            latency probe records per second, 1 to 1000 (default 10)
+  --sample-interval S       seconds between samples, 0.1 to 10 (default 1)
+  --out-dir DIR             where the per-second samples and summaries are written
+                            (default <repository target>/kafka-demo/<run id>)
+  --no-build                use the existing release binary instead of building it
+  -h, --help                this text
+
+Needs podman, python3 and the docker.io/apache/kafka:4.0.0 image (pulled when absent). The columns
+of the table are explained in crates/koral/README.md.
+EOF
+}
+
+die() { echo "kafka-demo: $*" >&2; exit 1; }
+bad() { echo "kafka-demo: $*" >&2; echo "run scripts/kafka-demo -h for usage" >&2; exit 2; }
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+IMAGE="docker.io/apache/kafka:4.0.0"
+LABEL="koral-kafka-demo=1"
+
+rate=10000 sweep="" duration=30 record_size=100 checkpoint_ms=1000 delivery=exactly-once
+query=passthrough mode=continuous probe_rate=10 sample_interval=1 out_dir="" build=1
+is_int() { [[ ${1:-} =~ ^[1-9][0-9]{0,8}$ ]]; }
+is_num() { [[ ${1:-} =~ ^[0-9]+(\.[0-9]+)?$ ]]; }
+need() { [[ $# -ge 2 ]] || bad "$1 needs a value"; }
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --rate) need "$@"; rate=$2; shift 2 ;;
+    --sweep) need "$@"; sweep=$2; shift 2 ;;
+    --duration) need "$@"; duration=$2; shift 2 ;;
+    --record-size) need "$@"; record_size=$2; shift 2 ;;
+    --checkpoint-interval-ms) need "$@"; checkpoint_ms=$2; shift 2 ;;
+    --delivery) need "$@"; delivery=$2; shift 2 ;;
+    --query) need "$@"; query=$2; shift 2 ;;
+    --mode) need "$@"; mode=$2; shift 2 ;;
+    --probe-rate) need "$@"; probe_rate=$2; shift 2 ;;
+    --sample-interval) need "$@"; sample_interval=$2; shift 2 ;;
+    --out-dir) need "$@"; out_dir=$2; shift 2 ;;
+    --no-build) build=0; shift ;;
+    *) bad "unknown option '$1'" ;;
+  esac
+done
+
+is_int "$duration" && (( duration >= 5 )) || bad "--duration must be an integer of at least 5"
+rates=("$rate")
+if [[ -n $sweep ]]; then IFS=, read -r -a rates <<<"$sweep"; fi
+declare -A seen_rates=()
+for r in "${rates[@]}"; do
+  is_int "$r" || bad "a rate must be a positive integer without leading zeros, got '$r'"
+  (( r * duration <= 400000000 )) || bad "rate $r for $duration s is more than 400000000 records"
+  [[ -z ${seen_rates[$r]:-} ]] || bad "--sweep lists the rate $r twice"
+  seen_rates[$r]=1
+done
+is_int "$record_size" && (( record_size >= 32 && record_size <= 1000000 )) \
+  || bad "--record-size must be an integer from 32 to 1000000"
+is_int "$checkpoint_ms" && (( checkpoint_ms >= 100 )) \
+  || bad "--checkpoint-interval-ms must be an integer of at least 100"
+[[ $delivery == exactly-once || $delivery == at-least-once ]] \
+  || bad "--delivery must be exactly-once or at-least-once"
+[[ $query == passthrough || $query == calc ]] || bad "--query must be passthrough or calc"
+[[ $mode == continuous || $mode == bounded ]] || bad "--mode must be continuous or bounded"
+is_int "$probe_rate" && (( probe_rate >= 1 && probe_rate <= 1000 )) \
+  || bad "--probe-rate must be an integer from 1 to 1000"
+is_num "$sample_interval" \
+  && awk -v v="$sample_interval" 'BEGIN{exit !(v >= 0.1 && v <= 10)}' \
+  || bad "--sample-interval must be from 0.1 to 10"
+awk -v v="$sample_interval" -v d="$duration" 'BEGIN{exit !(3 * v <= d)}' \
+  || bad "--duration must be at least three times --sample-interval"
+
+command -v podman >/dev/null || die "podman is not installed or not on PATH; it runs the Kafka broker"
+podman info >/dev/null 2>&1 || die "podman is installed but does not work (podman info failed)"
+command -v python3 >/dev/null || die "python3 is required"
+
+common_dir="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)"
+target="$(dirname "$common_dir")/target"
+binary="$target/release/koral"
+
+RUN_ID="$$-$(date +%s)-$RANDOM"
+work="" monitor_pid="" engine_pid=""
+run_label="koral-kafka-demo-run=$RUN_ID"
+
+remove_containers() {
+  podman ps -a -q --filter "label=$run_label" | xargs -r podman rm -f -v -t 0 >/dev/null 2>&1 || true
+}
+stop_pid() {
+  local pid=$1
+  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+cleanup() {
+  # Signals are ignored while cleaning up: a second Ctrl-C must not skip the removal below.
+  trap '' INT TERM HUP
+  trap - EXIT
+  remove_containers
+  stop_pid "$monitor_pid"
+  stop_pid "$engine_pid"
+  remove_containers
+  local left
+  left="$(podman ps -a -q --filter "label=$run_label" 2>/dev/null || true)"
+  [[ -z $left ]] || echo "kafka-demo: could not remove container(s) $left; remove with: podman rm -f -v \$(podman ps -a -q --filter label=$run_label)" >&2
+  [[ -n $work && -d $work ]] && rm -rf "$work"
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+if (( build )); then
+  echo "building the release binary (scripts/check build --release -p koral --locked)"
+  "$repo/scripts/check" build --release -p koral --locked >&2 || die "the release build failed"
+fi
+[[ -x $binary ]] || die "the release binary $binary is missing; run without --no-build to build it"
+
+podman image exists "$IMAGE" || { echo "pulling $IMAGE"; podman pull "$IMAGE" >/dev/null \
+  || die "cannot pull $IMAGE"; }
+
+[[ -n $out_dir ]] || out_dir="$target/kafka-demo/$RUN_ID"
+mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd)"
+work="$out_dir/.work-$RUN_ID"
+mkdir -p "$work"
+
+free_port() {
+  python3 -I -c '
+import random, socket
+while True:
+    port = random.randrange(10240, 31000)
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+    print(port)
+    break'
+}
+
+start_broker() {  # name port
+  local name=$1 port=$2 cport
+  cport="$(free_port)"
+  # The same single-node KRaft broker as the test harness (crates/connector-kafka/src/test_utils),
+  # with the log flush left to the operating system.
+  podman run -d --name "$name" --label "$LABEL" --label "$run_label" --network host \
+    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+    -e "KAFKA_LISTENERS=PLAINTEXT://127.0.0.1:$port,CONTROLLER://127.0.0.1:$cport" \
+    -e "KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:$port" \
+    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+    -e "KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:$cport" \
+    -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+    -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+    -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false \
+    -e KAFKA_LOG_RETENTION_MS=-1 -e KAFKA_TRANSACTION_MAX_TIMEOUT_MS=7200000 \
+    "$IMAGE" >/dev/null || die "cannot start the broker container"
+  [[ $cport != "$port" ]] || die "port clash"
+  local i
+  for i in $(seq 1 240); do
+    [[ $(podman inspect -f '{{.State.Running}}' "$name" 2>/dev/null) == true ]] \
+      || { podman logs --tail 30 "$name" >&2 || true; die "the broker container stopped"; }
+    podman exec "$name" /opt/kafka/bin/kafka-topics.sh --bootstrap-server "127.0.0.1:$port" --list \
+      >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  podman logs --tail 30 "$name" >&2 || true
+  die "the broker did not become ready"
+}
+
+create_topic() {  # name port topic
+  podman exec "$1" /opt/kafka/bin/kafka-topics.sh --bootstrap-server "127.0.0.1:$2" --create \
+    --topic "$3" --partitions 1 --replication-factor 1 >/dev/null || die "cannot create topic $3"
+}
+
+write_sql() {  # bootstrap file prefix
+  local bounded="" sink_options select
+  [[ $mode == bounded ]] && bounded=", 'scan.bounded.mode' = 'latest-offset'"
+  if [[ $query == calc ]]; then
+    select="SELECT UPPER(attr_1), attr_2 FROM source WHERE id >= 0 AND attr_3 IS NOT NULL"
+  else
+    select="SELECT attr_1, attr_2 FROM source"
+  fi
+  sink_options="'sink.delivery-guarantee' = '$delivery'"
+  [[ $delivery == exactly-once ]] && sink_options+=", 'sink.transactional-id-prefix' = '$3'"
+  cat >"$2" <<EOF
+CREATE TEMPORARY TABLE source (id BIGINT NOT NULL, attr_1 STRING, attr_2 STRING, attr_3 STRING)
+  WITH ('connector' = 'kafka', 'topic' = 'demo-in', 'format' = 'csv',
+        'properties.bootstrap.servers' = '$1', 'properties.group.id' = 'demo',
+        'scan.startup.mode' = 'earliest-offset'$bounded);
+CREATE TEMPORARY TABLE sink (attr_1 STRING, attr_2 STRING)
+  WITH ('connector' = 'kafka', 'topic' = 'demo-out', 'format' = 'csv',
+        'properties.bootstrap.servers' = '$1', $sink_options);
+INSERT INTO sink $select;
+EOF
+}
+
+summaries=()
+step() {  # rate
+  local r=$1 name port bootstrap records step_dir
+  name="koral-kafka-demo-$RUN_ID-$r"
+  port="$(free_port)"
+  bootstrap="127.0.0.1:$port"
+  records=$(( r * duration ))
+  step_dir="$out_dir/rate-$r"
+  mkdir -p "$step_dir" "$work/job-$r"
+  echo "== rate $r/s: $mode, $duration s, $records records, $record_size-byte values, $query, $delivery, checkpoint ${checkpoint_ms} ms"
+  start_broker "$name" "$port"
+  create_topic "$name" "$port" demo-in
+  create_topic "$name" "$port" demo-out
+  python3 -I "$repo/scripts/kafka_demo_monitor.py" payload --record-size "$record_size" \
+    --out "$work/payload.csv"
+  podman cp "$work/payload.csv" "$name:/tmp/koral-demo-payload.csv" >/dev/null
+  write_sql "$bootstrap" "$work/job-$r.sql" "demo-$RUN_ID-$r"
+
+  local common=(--container "$name" --bootstrap "$bootstrap" --source demo-in --sink demo-out
+    --records "$records" --json "$step_dir/summary.json")
+  local preload_rate=0
+  if [[ $mode == bounded ]]; then
+    python3 -I "$repo/scripts/kafka_demo_monitor.py" preload "${common[@]}" \
+      --json "$work/preload-$r.json" &
+    monitor_pid=$!
+    wait "$monitor_pid" || die "writing the input records failed"
+    monitor_pid=""
+    preload_rate="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["rate"])' \
+      "$work/preload-$r.json")"
+  fi
+  "$binary" run --job-dir "$work/job-$r" --checkpoint-interval-ms "$checkpoint_ms" \
+    "$work/job-$r.sql" >"$step_dir/engine.log" 2>&1 &
+  engine_pid=$!
+  python3 -I "$repo/scripts/kafka_demo_monitor.py" measure "${common[@]}" --pid "$engine_pid" \
+    --rate "$r" --duration "$duration" --mode "$mode" --record-size "$record_size" \
+    --checkpoint-ms "$checkpoint_ms" --query "$query" --delivery "$delivery" \
+    --probe-rate "$probe_rate" --sample-interval "$sample_interval" --preload-rate "$preload_rate" \
+    --csv "$step_dir/samples.csv" &
+  monitor_pid=$!
+  local monitor_status=0
+  wait "$monitor_pid" || monitor_status=$?
+  monitor_pid=""
+  # A bounded job ends by itself and must have succeeded; a continuous one is stopped with SIGINT,
+  # which takes its final checkpoint and commits it.
+  local engine_status=0
+  if kill -0 "$engine_pid" 2>/dev/null && { [[ $mode == continuous ]] || (( monitor_status != 0 )); }; then
+    kill -INT "$engine_pid" 2>/dev/null || true
+    local i
+    for i in $(seq 1 400); do kill -0 "$engine_pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$engine_pid" 2>/dev/null && { kill -KILL "$engine_pid" 2>/dev/null || true
+      echo "kafka-demo: the engine did not stop within 40 s and was killed" >&2; }
+  fi
+  wait "$engine_pid" 2>/dev/null || engine_status=$?
+  engine_pid=""
+  remove_containers
+  if (( monitor_status != 0 )); then
+    echo "--- engine log ($step_dir/engine.log)" >&2; tail -n 15 "$step_dir/engine.log" >&2 || true
+    die "the measurement of rate $r failed"
+  fi
+  if (( engine_status != 0 )); then
+    echo "--- engine log" >&2; tail -n 15 "$step_dir/engine.log" >&2 || true
+    die "the engine ended with status $engine_status"
+  fi
+  rm -rf "$work/job-$r"
+  summaries+=("$step_dir/summary.json")
+}
+
+for r in "${rates[@]}"; do step "$r"; done
+
+echo
+status=0
+python3 -I "$repo/scripts/kafka_demo_monitor.py" table "${summaries[@]}" | tee "$out_dir/summary.txt" \
+  || status=$?
+echo
+echo "samples and summaries: $out_dir"
+exit "$status"
