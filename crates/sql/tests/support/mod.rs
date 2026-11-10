@@ -201,10 +201,10 @@ pub fn insert_only() -> Arc<BindingRegistry> {
     registry(ChangelogMode::insert_only(), ChangelogMode::insert_only())
 }
 
-/// The three operators of a source, projection, sink job.
+/// The three operators of a source, calc, sink job.
 pub trait Parts {
     fn source(&self) -> &koral_plan::SourceNode;
-    fn projection(&self) -> &koral_plan::ColumnProjection;
+    fn calc(&self) -> &koral_plan::CalcNode;
     fn sink(&self) -> &koral_plan::SinkNode;
 }
 
@@ -220,15 +220,15 @@ impl Parts for koral_sql::JobPlan {
             .expect("the plan has a source")
     }
 
-    fn projection(&self) -> &koral_plan::ColumnProjection {
+    fn calc(&self) -> &koral_plan::CalcNode {
         self.graph()
             .nodes()
             .iter()
             .find_map(|node| match node.binding() {
-                koral_plan::OperatorBinding::Projection(projection) => Some(projection),
+                koral_plan::OperatorBinding::Calc(calc) => Some(calc),
                 _ => None,
             })
-            .expect("the plan has a projection")
+            .expect("the plan has a calc")
     }
 
     fn sink(&self) -> &koral_plan::SinkNode {

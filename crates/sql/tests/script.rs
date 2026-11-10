@@ -1,15 +1,17 @@
 //! Statement splitting and the supported statement shapes.
 
+mod support;
+
 use arrow_schema::{DataType, TimeUnit};
 use koral_sql::{
-    ColumnDefinition, CreateTemporaryTable, InsertSelect, SelectColumn, SqlError, Statement,
+    ColumnDefinition, CreateTemporaryTable, InsertSelect, Session, SqlError, Statement,
     parse_script,
 };
 use std::collections::BTreeMap;
 
 fn create(sql: &str) -> CreateTemporaryTable {
     match parse_script(sql).unwrap().remove(0) {
-        Statement::CreateTemporaryTable(create) => create,
+        Statement::CreateTemporaryTable(create) => *create,
         other => panic!("not a CREATE: {other:?}"),
     }
 }
@@ -25,6 +27,20 @@ fn unsupported(sql: &str) -> String {
     match parse_script(sql) {
         Err(SqlError::Unsupported(what)) => what,
         other => panic!("expected Unsupported for {sql}: {other:?}"),
+    }
+}
+
+/// What binding an `INSERT` of the given text over the tables `s (a INT, b INT, "" INT)` and
+/// `k (x INT)` refuses: the names of the expressions of a select list are checked when they are
+/// bound.
+fn bind_refusal(insert: &str) -> String {
+    let script = format!(
+        "CREATE TEMPORARY TABLE s (a INT, b INT) WITH ('connector' = 'c', 'path' = '/i'); \
+         CREATE TEMPORARY TABLE k (x INT) WITH ('connector' = 'c', 'path' = '/o'); {insert}"
+    );
+    match Session::new(support::insert_only()).plan_job(&script) {
+        Err(SqlError::Unsupported(what)) => what,
+        other => panic!("expected Unsupported for {insert}: {other:?}"),
     }
 }
 
@@ -265,7 +281,6 @@ fn unsupported_create_forms_fail_with_the_construct_named() {
 fn forms_the_parser_cannot_read_are_refused() {
     for sql in [
         "CREATE TEMPORARY TABLE t (x INT, y AS x + 1)",
-        "CREATE TEMPORARY TABLE t (x INT, WATERMARK FOR x AS x)",
         "CREATE TEMPORARY TABLE t (x INT) LIKE u",
         "CREATE TEMPORARY TABLE t (x INT) WITH ('a'='b') COMMENT 'c'",
         "INSERT INTO k SELECT a FROM s FOR SYSTEM_TIME AS OF t",
@@ -273,6 +288,90 @@ fn forms_the_parser_cannot_read_are_refused() {
     ] {
         assert!(
             matches!(parse_script(sql), Err(SqlError::Syntax { .. })),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_watermark_clause_is_taken_out_of_the_column_list() {
+    for (sql, columns) in [
+        (
+            "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), y INT, WATERMARK FOR x AS x - INTERVAL '5' SECOND)",
+            2,
+        ),
+        (
+            "CREATE TEMPORARY TABLE t (WATERMARK FOR x AS x, x TIMESTAMP(3), y INT)",
+            2,
+        ),
+        (
+            "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), watermark for `x` as x, y INT)",
+            2,
+        ),
+    ] {
+        let table = create(sql);
+        assert_eq!(table.columns.len(), columns, "{sql}");
+        let clause = table.watermark.expect(sql);
+        assert_eq!(clause.column, "x", "{sql}");
+    }
+    assert!(
+        create("CREATE TEMPORARY TABLE t (x INT)")
+            .watermark
+            .is_none()
+    );
+}
+
+#[test]
+fn a_watermark_is_found_in_its_own_statement_among_empty_ones_comments_and_a_nested_expression() {
+    let statements = parse_script(
+        ";; -- a comment\nCREATE TEMPORARY TABLE a (x INT);\n/* b */ ;\n\
+         CREATE TEMPORARY TABLE b (t TIMESTAMP(3), u TIMESTAMP(3), \
+         WATERMARK FOR t AS COALESCE(t, u) - INTERVAL '1' SECOND, v INT) WITH ('k' = 'v, (w)');\n\
+         INSERT INTO b SELECT x FROM a;",
+    )
+    .unwrap();
+    let [
+        Statement::CreateTemporaryTable(a),
+        Statement::CreateTemporaryTable(b),
+        Statement::InsertSelect(_),
+    ] = &statements[..]
+    else {
+        panic!("{statements:?}")
+    };
+    assert!(a.watermark.is_none());
+    let clause = b.watermark.as_ref().expect("the second table's watermark");
+    assert_eq!(clause.column, "t");
+    assert_eq!(
+        clause.expr.to_string(),
+        "COALESCE(t, u) - INTERVAL '1' SECOND"
+    );
+    assert_eq!(b.columns.len(), 3);
+    assert_eq!(b.options.get("k").map(String::as_str), Some("v, (w)"));
+}
+
+#[test]
+fn watermark_is_not_a_clause_of_other_statements_and_a_quoted_name_is_a_column() {
+    // Not a CREATE TABLE: the parser sees an unknown word.
+    assert!(parse_script("INSERT INTO k SELECT a FROM s WATERMARK FOR a AS a").is_err());
+    // A column that is called watermark (quoted) is a column.
+    let table = create("CREATE TEMPORARY TABLE t (`WATERMARK` INT, x INT)");
+    assert!(table.watermark.is_none());
+    assert_eq!(table.columns.len(), 2);
+}
+
+#[test]
+fn a_malformed_or_repeated_watermark_is_refused() {
+    for sql in [
+        "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), WATERMARK x AS x)",
+        "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), WATERMARK FOR x)",
+        "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), WATERMARK FOR x AS x, WATERMARK FOR x AS x)",
+        "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), WATERMARK FOR x AS x x)",
+    ] {
+        assert!(
+            matches!(
+                parse_script(sql),
+                Err(SqlError::Unsupported(_) | SqlError::Syntax { .. } | SqlError::Watermark(_))
+            ),
             "{sql}"
         );
     }
@@ -341,26 +440,24 @@ fn unsupported_column_types_say_why() {
 
 // ---- INSERT INTO ... SELECT -----------------------------------------------
 
+fn items(insert: &InsertSelect) -> Vec<(String, Option<String>)> {
+    insert
+        .items
+        .iter()
+        .map(|item| (item.expr.to_string(), item.alias.clone()))
+        .collect()
+}
+
 #[test]
 fn insert_select_of_column_references() {
     let insert = insert("INSERT INTO sink SELECT id, name FROM src");
     assert_eq!(insert.target, "sink");
     assert_eq!(insert.source, "src");
     assert_eq!(insert.source_alias, None);
+    assert_eq!(insert.selection, None);
     assert_eq!(
-        insert.columns,
-        [
-            SelectColumn {
-                qualifier: None,
-                column: "id".into(),
-                alias: None
-            },
-            SelectColumn {
-                qualifier: None,
-                column: "name".into(),
-                alias: None
-            },
-        ]
+        items(&insert),
+        [("id".to_owned(), None), ("name".to_owned(), None)]
     );
 }
 
@@ -373,24 +470,35 @@ fn aliases_qualifiers_and_quoted_names() {
     assert_eq!(insert.source, "src t");
     assert_eq!(insert.source_alias.as_deref(), Some("s"));
     assert_eq!(
-        insert.columns,
+        items(&insert),
         [
-            SelectColumn {
-                qualifier: Some("s".into()),
-                column: "id".into(),
-                alias: Some("key".into())
-            },
-            SelectColumn {
-                qualifier: Some("src t".into()),
-                column: "v".into(),
-                alias: Some("v2".into())
-            },
-            SelectColumn {
-                qualifier: None,
-                column: "w".into(),
-                alias: Some("W".into())
-            },
+            ("s.`id`".to_owned(), Some("key".to_owned())),
+            ("`src t`.v".to_owned(), Some("v2".to_owned())),
+            ("\"w\"".to_owned(), Some("W".to_owned())),
         ]
+    );
+}
+
+#[test]
+fn expressions_and_a_where_are_kept_as_syntax_for_the_binder() {
+    let insert = insert(
+        "INSERT INTO k SELECT a + 1 AS n, upper(b), 'x' FROM s WHERE a > 1 AND b IS NOT NULL",
+    );
+    assert_eq!(
+        items(&insert),
+        [
+            ("a + 1".to_owned(), Some("n".to_owned())),
+            ("upper(b)".to_owned(), None),
+            ("'x'".to_owned(), None),
+        ]
+    );
+    assert_eq!(
+        insert
+            .selection
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("a > 1 AND b IS NOT NULL")
     );
 }
 
@@ -405,26 +513,10 @@ fn source_alias_without_as() {
 }
 
 #[test]
-fn only_column_references_are_planned() {
+fn only_a_select_of_expressions_from_one_table_is_planned() {
     let cases = [
-        ("INSERT INTO k SELECT a + 1 FROM s", "expression"),
-        ("INSERT INTO k SELECT 1 FROM s", "expression"),
-        ("INSERT INTO k SELECT 'x' FROM s", "expression"),
-        ("INSERT INTO k SELECT upper(a) FROM s", "expression"),
-        (
-            "INSERT INTO k SELECT CAST(a AS BIGINT) FROM s",
-            "expression",
-        ),
-        (
-            "INSERT INTO k SELECT CASE WHEN a THEN b END FROM s",
-            "expression",
-        ),
-        ("INSERT INTO k SELECT count(*) FROM s", "expression"),
-        ("INSERT INTO k SELECT (a) FROM s", "expression"),
-        ("INSERT INTO k SELECT a.b.c FROM s", "qualified"),
         ("INSERT INTO k SELECT * FROM s", "wildcard"),
         ("INSERT INTO k SELECT s.* FROM s", "wildcard"),
-        ("INSERT INTO k SELECT a FROM s WHERE a > 1", "WHERE"),
         ("INSERT INTO k SELECT a FROM s GROUP BY a", "GROUP BY"),
         ("INSERT INTO k SELECT a FROM s HAVING a > 1", "HAVING"),
         ("INSERT INTO k SELECT a FROM s ORDER BY a", "ORDER BY"),
@@ -444,7 +536,7 @@ fn only_column_references_are_planned() {
             "UNION",
         ),
         ("INSERT INTO k VALUES (1)", "VALUES"),
-        ("INSERT INTO k SELECT 1", "expression"),
+        ("INSERT INTO k SELECT 1", "one table"),
         ("INSERT INTO k (x) SELECT a FROM s", "column list"),
         ("INSERT OVERWRITE k SELECT a FROM s", "OVERWRITE"),
         ("INSERT INTO k PARTITION (p=1) SELECT a FROM s", "PARTITION"),
@@ -526,13 +618,20 @@ fn empty_delimited_identifiers_are_refused_everywhere() {
         "CREATE TEMPORARY TABLE t (`` INT)",
         "CREATE TEMPORARY TABLE t (\"\" INT)",
         "INSERT INTO `` SELECT a FROM s",
-        "INSERT INTO k SELECT \"\" FROM s",
         "INSERT INTO k SELECT a AS `` FROM s",
         "INSERT INTO k SELECT a FROM ``",
         "INSERT INTO k SELECT a FROM s AS \"\"",
-        "INSERT INTO k SELECT \"\".a FROM s",
     ] {
         let what = unsupported(sql);
+        assert!(what.contains("empty identifier"), "{sql}: {what}");
+    }
+    // In an expression the name is checked when it is bound.
+    for sql in [
+        "INSERT INTO k SELECT \"\" FROM s",
+        "INSERT INTO k SELECT \"\".a FROM s",
+        "INSERT INTO k SELECT a FROM s WHERE \"\" > 1",
+    ] {
+        let what = bind_refusal(sql);
         assert!(what.contains("empty identifier"), "{sql}: {what}");
     }
     // A delimited name of one space is a name.
@@ -545,7 +644,6 @@ fn single_quotes_never_delimit_a_name() {
         "CREATE TEMPORARY TABLE 'a' (x INT)",
         "CREATE TEMPORARY TABLE t ('x' INT)",
         "INSERT INTO 'k' SELECT a FROM s",
-        "INSERT INTO k SELECT 'a'.b FROM s",
         "INSERT INTO k SELECT a AS 'b' FROM s",
         "INSERT INTO k SELECT a FROM 's'",
         "INSERT INTO k SELECT a FROM s AS 'x'",
@@ -563,6 +661,9 @@ fn single_quotes_never_delimit_a_name() {
         let what = unsupported(sql);
         assert!(what.contains("quoted with '"), "{sql}: {what}");
     }
+    // A string is a literal in an expression, never a name: `'a'.b` is not a column.
+    let what = bind_refusal("INSERT INTO k SELECT 'a'.b FROM s");
+    assert!(!what.is_empty(), "{what}");
 }
 
 #[test]
@@ -602,7 +703,7 @@ fn dialect_select_modifiers_are_not_columns() {
         "INSERT INTO k SELECT SQL_NO_CACHE a FROM s",
         "INSERT INTO k SELECT HIGH_PRIORITY a FROM s",
     ] {
-        let what = unsupported(sql);
+        let what = bind_refusal(sql);
         assert!(what.contains("reserved"), "{sql}: {what}");
     }
 }

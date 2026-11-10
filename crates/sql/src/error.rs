@@ -36,6 +36,8 @@ pub enum SqlError {
     NoInsert,
     /// The script has more than one `INSERT`; a script is one job.
     MultipleInserts,
+    /// A watermark declaration that Flink's schema resolver refuses, with Flink's message.
+    Watermark(String),
     /// The typed plan refused the job: connector binding or schema.
     Plan(PlanError),
     /// The sink does not accept the kinds of change the source produces (changelog-mode
@@ -78,6 +80,7 @@ impl fmt::Display for SqlError {
             Self::MultipleInserts => {
                 f.write_str("a script is one job: it has more than one INSERT")
             }
+            Self::Watermark(message) => f.write_str(message),
             Self::Plan(cause) => write!(f, "plan: {cause}"),
             Self::UnsupportedChangeMode { source, sink } => {
                 write!(f, "the sink accepts {sink}, the source produces {source}")
@@ -97,6 +100,9 @@ impl Error for SqlError {
 
 impl From<PlanError> for SqlError {
     fn from(cause: PlanError) -> Self {
-        Self::Plan(cause)
+        match cause {
+            PlanError::InvalidWatermark(message) => Self::Watermark(message),
+            other => Self::Plan(other),
+        }
     }
 }

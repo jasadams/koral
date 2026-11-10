@@ -3,7 +3,7 @@
 //! This is the planner's own description of a job, before it is translated into the runtime's
 //! executable graph (Flink's `ExecNodeGraph`, which the table planner translates into
 //! `Transformation`s). A node is an operator binding: a source resolved from the table factory,
-//! a column projection, or a sink resolved from the table factory. The nodes are added in
+//! a Calc, a watermark assigner, or a sink resolved from the table factory. The nodes are added in
 //! data-flow order and each reads nodes added before it, so a graph is acyclic by construction.
 //! Every edge has been checked when it was added (the schema across it), so the runtime does not
 //! recheck them. The change modes across the edges are inferred by the SQL layer, which owns the
@@ -14,8 +14,8 @@
 //! the graph.
 
 use crate::binding::{SinkNode, SourceNode};
+use crate::calc::{CalcNode, WatermarkAssignerNode};
 use crate::error::PlanError;
-use crate::schema::ColumnProjection;
 use koral_types::BoundSchema;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -40,7 +40,8 @@ impl std::fmt::Display for NodeId {
 #[derive(Clone, Debug)]
 pub enum OperatorBinding {
     Source(SourceNode),
-    Projection(ColumnProjection),
+    Calc(CalcNode),
+    WatermarkAssigner(WatermarkAssignerNode),
     Sink(SinkNode),
 }
 
@@ -49,7 +50,8 @@ impl OperatorBinding {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Source(_) => "source",
-            Self::Projection(_) => "projection",
+            Self::Calc(_) => "calc",
+            Self::WatermarkAssigner(_) => "watermark assigner",
             Self::Sink(_) => "sink",
         }
     }
@@ -109,11 +111,12 @@ impl OperatorGraph {
         self.nodes.iter().filter(move |node| node.input == Some(id))
     }
 
-    /// The schema a node produces: a source's, a projection's, or what a sink reads.
+    /// The schema a node produces: a source's, a calc's, an assigner's, or what a sink reads.
     pub fn output_schema(&self, id: NodeId) -> Option<&Arc<BoundSchema>> {
         Some(match &self.node(id)?.binding {
             OperatorBinding::Source(source) => source.schema(),
-            OperatorBinding::Projection(projection) => projection.output(),
+            OperatorBinding::Calc(calc) => calc.output(),
+            OperatorBinding::WatermarkAssigner(assigner) => assigner.output(),
             OperatorBinding::Sink(sink) => sink.schema(),
         })
     }
@@ -144,7 +147,8 @@ impl OperatorGraphBuilder {
             .ok_or_else(|| PlanError::InvalidGraph(format!("node {input} does not exist")))?;
         match &node.binding {
             OperatorBinding::Source(source) => Ok(source.schema()),
-            OperatorBinding::Projection(projection) => Ok(projection.output()),
+            OperatorBinding::Calc(calc) => Ok(calc.output()),
+            OperatorBinding::WatermarkAssigner(assigner) => Ok(assigner.output()),
             OperatorBinding::Sink(_) => Err(PlanError::InvalidGraph(format!(
                 "node {input} is a sink and produces nothing to read"
             ))),
@@ -155,18 +159,29 @@ impl OperatorGraphBuilder {
         self.push(OperatorBinding::Source(source), None)
     }
 
-    /// The projection must read the schema of `input`.
-    pub fn add_projection(
-        &mut self,
-        input: NodeId,
-        projection: ColumnProjection,
-    ) -> Result<NodeId, PlanError> {
-        if !same_schema(self.input_schema(input)?, projection.input()) {
+    /// The calc must read the schema of `input` (Flink's `StreamExecCalc`).
+    pub fn add_calc(&mut self, input: NodeId, calc: CalcNode) -> Result<NodeId, PlanError> {
+        if !same_schema(self.input_schema(input)?, calc.input()) {
             return Err(PlanError::SchemaMismatch(
-                "the projection does not read the source schema".into(),
+                "the calc does not read the schema of the operator before it".into(),
             ));
         }
-        Ok(self.push(OperatorBinding::Projection(projection), Some(input)))
+        Ok(self.push(OperatorBinding::Calc(calc), Some(input)))
+    }
+
+    /// The assigner must read the schema of `input` (Flink's `StreamExecWatermarkAssigner`); it
+    /// produces that schema.
+    pub fn add_watermark_assigner(
+        &mut self,
+        input: NodeId,
+        assigner: WatermarkAssignerNode,
+    ) -> Result<NodeId, PlanError> {
+        if !same_schema(self.input_schema(input)?, assigner.input()) {
+            return Err(PlanError::SchemaMismatch(
+                "the watermark assigner does not read the schema of the operator before it".into(),
+            ));
+        }
+        Ok(self.push(OperatorBinding::WatermarkAssigner(assigner), Some(input)))
     }
 
     /// The sink's columns must take the columns of `input` by position (same type, and a
@@ -238,7 +253,7 @@ fn check_columns(produced: &BoundSchema, written: &BoundSchema) -> Result<(), Pl
     let (produced_fields, written_fields) = (produced.arrow().fields(), written.arrow().fields());
     if produced_fields.len() != written_fields.len() {
         return Err(PlanError::SchemaMismatch(format!(
-            "the projection has {} columns, the sink {}",
+            "the operator before the sink produces {} columns, the sink {}",
             produced_fields.len(),
             written_fields.len()
         )));

@@ -1,4 +1,4 @@
-//! Runs one linear job: source, projection, sink, in this process at parallelism one.
+//! Runs one linear job: source, calc, sink, in this process at parallelism one.
 //!
 //! The runner is composition. It creates the job's threads (the source coordinator's, the
 //! source workers', the checkpoint coordinator's, the timers' and the asynchronous snapshots'),
@@ -10,12 +10,12 @@
 //! notification commits a checkpoint's committables. A stop request triggers a checkpoint at
 //! once; when it is complete and committed the task is cancelled.
 
-use crate::adapt::ProjectionTranslator;
 use crate::engine::Engine;
 use crate::error::{RunError, cause_chain};
 use crate::job_dir::{JobDirectory, JobIdentity};
 use crate::source_runtime::{JobChain, SourceContext, SourceRuntime};
 use crate::threads::{ExecutorThread, FailureHandler};
+use crate::translators::{CalcTranslator, WatermarkAssignerTranslator};
 use koral_connector_api::util::clock::SystemClock;
 use koral_runtime::availability::{AvailabilityFuture, AvailabilityProvider};
 use koral_runtime::checkpoint::{
@@ -197,7 +197,9 @@ pub fn run(
 /// One task runs the job: an edge that does not chain would cross tasks through the network,
 /// which this runtime does not have, so a graph of more than one vertex is refused.
 pub fn build_job_graph(plan: &JobPlan) -> Result<JobGraph, RunError> {
-    let translators = OperatorTranslators::new().with_projection(Arc::new(ProjectionTranslator));
+    let translators = OperatorTranslators::new()
+        .with_calc(Arc::new(CalcTranslator))
+        .with_watermark_assigner(Arc::new(WatermarkAssignerTranslator));
     let stream_graph =
         translate(plan, &translators, GraphConfig::default()).map_err(|error| match error {
             TranslateError::Binding { identifier, reason } => {

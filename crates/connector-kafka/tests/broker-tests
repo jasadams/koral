@@ -20,4 +20,4 @@ RUSTC_WRAPPER= scripts/check test -p koral-connector-kafka --locked -- --ignored
 RUSTC_WRAPPER= scripts/check test -p koral-connector-conformance --locked --test kafka_source_end_to_end --test kafka_sink_end_to_end -- --ignored
 # One test at a time: each starts its own broker and kills processes. The benchmark
 # (crates/koral/tests/kafka_benchmark.rs) is a measurement and is run by hand.
-RUSTC_WRAPPER= scripts/check test -p koral --locked --test kafka_passthrough -- --ignored --test-threads=1
+RUSTC_WRAPPER= scripts/check test -p koral --locked --test kafka_passthrough --test kafka_calc -- --ignored --test-threads=1

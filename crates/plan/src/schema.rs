@@ -1,75 +1,8 @@
-//! Column projection and the schema mapping of a connector.
+//! The schema mapping of a connector.
 
 use crate::error::PlanError;
-use arrow_schema::Schema;
 use koral_types::{BoundSchema, FieldId};
 use std::collections::BTreeSet;
-use std::sync::Arc;
-
-/// An ordered selection of columns of one schema. The output keeps the [`FieldId`] of
-/// every selected column, so a column is the same column on both sides of the edge.
-/// A column can be selected once; selecting it twice would need two ids.
-#[derive(Clone, Debug)]
-pub struct ColumnProjection {
-    input: Arc<BoundSchema>,
-    indices: Vec<usize>,
-    output: Arc<BoundSchema>,
-}
-
-impl ColumnProjection {
-    /// Selects columns by name, in the given order. A name that matches no column, or
-    /// more than one, is refused.
-    pub fn by_names(input: Arc<BoundSchema>, names: &[&str]) -> Result<Self, PlanError> {
-        let mut indices = Vec::with_capacity(names.len());
-        for name in names {
-            indices.push(find_column(&input, name)?);
-        }
-        Self::by_indices(input, &indices)
-    }
-
-    /// Selects columns by position, in the given order.
-    pub fn by_indices(input: Arc<BoundSchema>, indices: &[usize]) -> Result<Self, PlanError> {
-        if indices.is_empty() {
-            return Err(PlanError::IncompleteColumns(
-                "a projection selects at least one column".into(),
-            ));
-        }
-        let fields = input.arrow().fields();
-        let mut seen = BTreeSet::new();
-        let mut selected = Vec::with_capacity(indices.len());
-        let mut ids = Vec::with_capacity(indices.len());
-        for &index in indices {
-            let field = fields
-                .get(index)
-                .ok_or(PlanError::ColumnOutOfRange(index))?;
-            if !seen.insert(index) {
-                return Err(PlanError::DuplicateColumn(field.name().clone()));
-            }
-            selected.push(field.clone());
-            ids.push(input.fields()[index]);
-        }
-        let schema = Schema::new_with_metadata(selected, input.arrow().metadata().clone());
-        let output = Arc::new(BoundSchema::new(Arc::new(schema), ids)?);
-        Ok(Self {
-            input,
-            indices: indices.to_vec(),
-            output,
-        })
-    }
-
-    pub fn input(&self) -> &Arc<BoundSchema> {
-        &self.input
-    }
-
-    pub fn output(&self) -> &Arc<BoundSchema> {
-        &self.output
-    }
-
-    /// The position in the input of every output column.
-    pub fn indices(&self) -> &[usize] {
-        &self.indices
-    }
-}
 
 fn find_column(schema: &BoundSchema, name: &str) -> Result<usize, PlanError> {
     let mut found = schema

@@ -164,6 +164,19 @@ class ArchitectureTests(FixtureCase):
         self.assertNotIn('arrow-schema', spec['external'])
         self.assertEqual(sorted(spec['dev_external']), ['arrow-array', 'arrow-schema', 'tempfile'])
 
+    def test_table_runtime_is_an_operator_family_over_the_plan_and_the_runtime_only(self):
+        policy = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
+        spec = policy['koral-table-runtime']
+        self.assertEqual(spec['role'], 'operator')
+        self.assertIn('operator', ARCH.ROLES)
+        self.assertEqual(sorted(spec['allows']), ['koral-connector-api', 'koral-plan', 'koral-runtime', 'koral-types'])
+        self.assertEqual(sorted(spec['external']), ['arrow-array', 'arrow-schema'])
+        # It evaluates the plan's expressions on the runtime's operator contract: no SQL front end,
+        # no connector and no state backend.
+        for forbidden in ('koral-sql', 'koral-table-factory', 'koral-connector-kafka', 'koral-connector-files', 'koral-format-csv'):
+            self.assertNotIn(forbidden, spec['allows'])
+        self.assertNotIn('native', spec)
+
     def test_format_has_its_own_role_and_no_native_waiver(self):
         policy = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
         spec = policy['koral-format-csv']
@@ -481,7 +494,7 @@ class NativeAllowanceTests(FixtureCase):
         self.assertEqual(root_spec['role'], 'composition')
         self.assertEqual(
             sorted(root_spec['allows']),
-            ['koral-connector-api', 'koral-connector-kafka', 'koral-format-csv', 'koral-plan', 'koral-runtime', 'koral-sql', 'koral-table-factory', 'koral-types'],
+            ['koral-connector-api', 'koral-connector-kafka', 'koral-format-csv', 'koral-plan', 'koral-runtime', 'koral-sql', 'koral-table-factory', 'koral-table-runtime', 'koral-types'],
         )
         self.assertEqual(root_spec['external'], ['arrow-array', 'signal-hook', 'tokio'])
         self.assertEqual(sorted(root_spec['native']), self.NATIVE)

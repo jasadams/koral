@@ -1,0 +1,20 @@
+[package]
+name = "koral-table-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+koral-types.workspace = true
+koral-connector-api.workspace = true
+koral-plan.workspace = true
+koral-runtime.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+
+[dev-dependencies]
+koral-runtime = { workspace = true, features = ["test-utils"] }
+
+[lints]
+workspace = true
