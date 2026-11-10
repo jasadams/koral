@@ -254,4 +254,10 @@ impl Sink for KafkaTableSink {
     ) -> Result<Option<Box<dyn Committer>>, SinkError> {
         Ok(Some(self.sink.create_kafka_committer()?))
     }
+
+    fn as_supports_committer(&self) -> Option<&dyn koral_connector_api::SupportsCommitter> {
+        Some(self)
+    }
 }
+
+impl koral_connector_api::SupportsCommitter for KafkaTableSink {}

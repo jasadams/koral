@@ -53,6 +53,23 @@ impl StreamOperatorFactory for Factory {
     fn output_type(&self) -> ElementType {
         ElementType::of::<u64>()
     }
+
+    fn create_output(
+        &self,
+        _inputs: &[koral_runtime::tasks::ErasedInput],
+        _counter: Option<std::rc::Rc<std::cell::Cell<u64>>>,
+    ) -> Result<koral_runtime::tasks::ErasedOutput, koral_runtime::operators::OperatorError> {
+        Err("a test factory only describes an operator".into())
+    }
+
+    fn create_stream_operator(
+        &self,
+        _context: &koral_runtime::tasks::OperatorFactoryContext<'_>,
+        _output: koral_runtime::tasks::ErasedOutput,
+    ) -> Result<koral_runtime::tasks::CreatedOperator, koral_runtime::operators::OperatorError>
+    {
+        Err("a test factory only describes an operator".into())
+    }
 }
 
 fn source() -> Arc<Transformation> {

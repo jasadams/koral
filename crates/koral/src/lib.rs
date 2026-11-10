@@ -1,6 +1,6 @@
 //! The Koral composition root: reads a SQL script, binds it through `koral-sql` into the
-//! `koral-plan` graph, constructs the source and sink the plan names through the frozen
-//! connector registrations, and runs the job in this process at parallelism one.
+//! `koral-plan` operator graph, translates it into the runtime's executable graph (operator
+//! factories, operator identities, chains), and runs the job in this process at parallelism one.
 //!
 //! See the [README](https://github.com/jasadams/koral/blob/main/crates/koral/README.md) for
 //! the job directory, the checkpoint protocol and what is not covered.
@@ -13,33 +13,27 @@ mod engine;
 mod error;
 mod job_dir;
 mod runner;
-mod sink_chain;
 mod source_runtime;
 mod threads;
 
-pub use engine::{Engine, EngineBuilder, SourceBuilder};
+pub use engine::{Engine, EngineBuilder};
 pub use error::{OwnershipError, RunError};
 pub use job_dir::{JobDirectory, JobIdentity};
-pub use runner::{JobConfig, JobReport, Outcome, StopHandle, plan_fingerprint, run};
-pub use source_runtime::{SourceContext, SourceRuntime, TypedSourceRuntime};
+pub use runner::{JobConfig, JobReport, Outcome, StopHandle, build_job_graph, run};
+pub use source_runtime::{SourceContext, SourceRuntime};
 pub use threads::{ExecutorThread, FailureHandler};
 
-/// The connectors this build links: Kafka, with the CSV record format, which is insert-only.
+/// The connectors this build links: Kafka, with the CSV record format.
 ///
 /// The Kafka table factory is both a source and a sink factory; the format is found through the
 /// registry as a decoder and an encoder of rows, so the connector names no concrete format. The
-/// source runtime recovers the concrete `KafkaSource<Change>` from the created table
-/// source. The declared change modes are those of the only format linked, CSV, which carries no
-/// row kinds: the plan refuses a table whose actual mode differs from its declaration, so a
-/// format that carried updates or deletes would have to be registered with its own modes.
+/// change modes are the answers of the created source and sink (the CSV format carries no row
+/// kinds, so it is insert-only), inferred when a job is planned.
 pub fn builtin_engine() -> Engine {
-    use koral_connector_kafka::source::KafkaSource;
     use koral_connector_kafka::table::KafkaDynamicTableFactory;
     use koral_format_csv::CsvRowFormatFactory;
     use koral_plan::{ConnectorDefinition, ConnectorVersions};
-    use koral_table_factory::changelog::ChangelogMode;
     use koral_table_factory::connector::format::{RowDeserializer, RowSerializer};
-    use koral_types::Change;
     use std::sync::Arc;
 
     const VERSIONS: ConnectorVersions = ConnectorVersions {
@@ -71,12 +65,8 @@ pub fn builtin_engine() -> Engine {
         .factories()
         .register_encoding_format_factory::<RowSerializer, _>(csv);
     builder
-        .define(
-            ConnectorDefinition::source("kafka", VERSIONS, ChangelogMode::insert_only())
-                .with_sink(ChangelogMode::insert_only()),
-        )
+        .define(ConnectorDefinition::source("kafka", VERSIONS).with_sink())
         .expect("the kafka definition is unique");
-    builder.source_runtime::<KafkaSource<Change>>("kafka");
     builder
         .freeze()
         .expect("the built-in registrations are consistent")

@@ -89,7 +89,13 @@ impl Sink for TransactionalSink {
             fault: self.fault.clone(),
         })))
     }
+
+    fn as_supports_committer(&self) -> Option<&dyn koral_connector_api::SupportsCommitter> {
+        Some(self)
+    }
 }
+
+impl koral_connector_api::SupportsCommitter for TransactionalSink {}
 
 /// Rows of the open checkpoint interval. `next_batch` keeps committable identities
 /// unique across restores, so a restored writer never reuses a published committable.

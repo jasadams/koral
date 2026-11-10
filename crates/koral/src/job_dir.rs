@@ -21,10 +21,10 @@
 //!    synced. The generation is therefore durable before the attempt does anything else, and a
 //!    crash at any point leaves either the old identity or the new one, never a mixture.
 //!
-//! The plan fingerprint of each generation is written beside its checkpoints
-//! (`checkpoints/gen-<n>/plan`, synced), so a restore compares against the plan of the
-//! checkpoint it names. A checkpoint outside the job directory has no recorded plan and is
-//! refused.
+//! A restore names a checkpoint under this directory's `checkpoints/gen-<n>/<job-id>/chk-<m>`: one
+//! outside it, or of another job, or without published metadata, is refused. Whether the
+//! checkpoint's state fits the job is decided by the runtime's restore, by operator identity
+//! (`OperatorIDPair`), not by a fingerprint of the plan.
 //!
 //! A local lock is not a distributed lease and does not fence a remote writer: fencing of
 //! external effects belongs to each connector's own protocol.
@@ -44,15 +44,13 @@ pub struct JobIdentity {
     pub job_id: u128,
     /// Starts at 1; each owner of the directory takes the next one, durably, before it runs.
     pub generation: u64,
-    /// Fingerprint of the plan this generation runs.
-    pub plan: u64,
 }
 
 impl JobIdentity {
     fn render(&self) -> String {
         format!(
-            "{MAGIC}\nid={:032x}\ngeneration={}\nplan={:016x}\n",
-            self.job_id, self.generation, self.plan
+            "{MAGIC}\nid={:032x}\ngeneration={}\n",
+            self.job_id, self.generation
         )
     }
 
@@ -63,8 +61,14 @@ impl JobIdentity {
         }
         let id = lines.next()?.strip_prefix("id=")?;
         let generation = lines.next()?.strip_prefix("generation=")?;
-        let plan = lines.next()?.strip_prefix("plan=")?;
-        if lines.next().is_some() || id.len() != 32 || plan.len() != 16 {
+        // A directory written before operator identity replaced the plan fingerprint has a
+        // `plan=` line, which is ignored.
+        match lines.next() {
+            None => {}
+            Some(line) if line.starts_with("plan=") && lines.next().is_none() => {}
+            Some(_) => return None,
+        }
+        if id.len() != 32 {
             return None;
         }
         let generation = generation.parse::<u64>().ok()?;
@@ -74,7 +78,6 @@ impl JobIdentity {
         Some(Self {
             job_id: u128::from_str_radix(id, 16).ok()?,
             generation,
-            plan: u64::from_str_radix(plan, 16).ok()?,
         })
     }
 }
@@ -94,9 +97,9 @@ fn io_error(operation: &'static str) -> impl FnOnce(io::Error) -> OwnershipError
 impl JobDirectory {
     /// Takes exclusive ownership of `root` and durably advances its generation.
     ///
-    /// With `restore`, the plan recorded for the generation holding that checkpoint must equal
-    /// `plan`: a restore is refused rather than reinterpreted under a different plan.
-    pub fn acquire(root: &Path, plan: u64, restore: Option<&Path>) -> Result<Self, OwnershipError> {
+    /// With `restore`, the checkpoint must be a published checkpoint of this job under the
+    /// directory.
+    pub fn acquire(root: &Path, restore: Option<&Path>) -> Result<Self, OwnershipError> {
         fs::create_dir_all(root).map_err(io_error("create"))?;
         // Every later path, and the checkpoint storage, needs an absolute directory.
         let root = &root.canonicalize().map_err(io_error("resolve"))?;
@@ -130,10 +133,8 @@ impl JobDirectory {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(io_error("read identity")(error)),
         };
-        if let Some(restore) = restore
-            && generation_plan(root, restore, previous.map(|previous| previous.job_id))? != plan
-        {
-            return Err(OwnershipError::PlanChanged);
+        if let Some(restore) = restore {
+            check_restore_source(root, restore, previous.map(|previous| previous.job_id))?;
         }
         let identity = match previous {
             Some(previous) => JobIdentity {
@@ -142,12 +143,10 @@ impl JobDirectory {
                     .generation
                     .checked_add(1)
                     .ok_or(OwnershipError::GenerationExhausted)?,
-                plan,
             },
             None => JobIdentity {
                 job_id: new_job_id(),
                 generation: 1,
-                plan,
             },
         };
         persist(root, &identity)?;
@@ -156,27 +155,12 @@ impl JobDirectory {
             identity,
             _lock: lock,
         };
-        directory.record_plan(plan)?;
-        Ok(directory)
-    }
-
-    /// Records the plan this generation's checkpoints are written under, next to them, so a
-    /// restore can compare against the plan of the checkpoint it names and not against
-    /// whatever ran last.
-    fn record_plan(&self, plan: u64) -> Result<(), OwnershipError> {
-        let directory = self.checkpoint_directory();
-        fs::create_dir_all(&directory).map_err(io_error("create checkpoint directory"))?;
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(directory.join("plan"))
-            .map_err(io_error("create plan record"))?;
-        file.write_all(format!("{plan:016x}\n").as_bytes())
-            .map_err(io_error("write plan record"))?;
-        file.sync_all().map_err(io_error("sync plan record"))?;
-        File::open(&directory)
+        let checkpoints = directory.checkpoint_directory();
+        fs::create_dir_all(&checkpoints).map_err(io_error("create checkpoint directory"))?;
+        File::open(&checkpoints)
             .and_then(|handle| handle.sync_all())
-            .map_err(io_error("sync checkpoint directory"))
+            .map_err(io_error("sync checkpoint directory"))?;
+        Ok(directory)
     }
 
     pub fn identity(&self) -> JobIdentity {
@@ -197,16 +181,14 @@ impl JobDirectory {
     }
 }
 
-/// The plan fingerprint recorded for the generation whose checkpoints contain `restore`.
-///
-/// `restore` must be (or contain) a published checkpoint at
-/// `<root>/checkpoints/gen-<n>/<job-id>/chk-<m>`, where `<job-id>` is this directory's job:
-/// a checkpoint of another job copied under it is refused.
-fn generation_plan(
+/// Checks that `restore` is (or contains) a published checkpoint at
+/// `<root>/checkpoints/gen-<n>/<job-id>/chk-<m>`, where `<job-id>` is this directory's job: a
+/// checkpoint of another job copied under it is refused.
+fn check_restore_source(
     root: &Path,
     restore: &Path,
     job_id: Option<u128>,
-) -> Result<u64, OwnershipError> {
+) -> Result<(), OwnershipError> {
     let foreign = || OwnershipError::ForeignCheckpoint(restore.to_owned());
     let text = restore.to_string_lossy();
     let path = PathBuf::from(text.strip_prefix("file:").unwrap_or(&text));
@@ -217,7 +199,7 @@ fn generation_plan(
         .map_err(|_| foreign())?;
     let relative = path.strip_prefix(&checkpoints).map_err(|_| foreign())?;
     let mut components = relative.components();
-    let generation = components.next().ok_or_else(foreign)?;
+    components.next().ok_or_else(foreign)?;
     let job = components.next().ok_or_else(foreign)?;
     let expected = job_id.map(|id| JobId::new(id).to_string());
     if expected.as_deref() != job.as_os_str().to_str() {
@@ -228,10 +210,7 @@ fn generation_plan(
     if !published {
         return Err(OwnershipError::NoCheckpoint(restore.to_owned()));
     }
-    let record = checkpoints.join(generation).join("plan");
-    let text = fs::read_to_string(&record)
-        .map_err(|_| OwnershipError::MissingPlanRecord(record.clone()))?;
-    u64::from_str_radix(text.trim(), 16).map_err(|_| OwnershipError::MissingPlanRecord(record))
+    Ok(())
 }
 
 impl JobDirectory {

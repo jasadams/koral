@@ -11,7 +11,9 @@ mod task;
 mod task_context;
 mod timer_service;
 
-pub use chain_setup::{ChainParts, ChainSetup};
+pub use chain_setup::{
+    BuiltChain, CreatedOperator, ErasedInput, ErasedOutput, OperatorFactoryContext, chaining_output,
+};
 pub use environment::{
     Environment, OperatorCoordinatorEventSender, TaskFailure, TaskManagerActions,
 };
@@ -23,9 +25,8 @@ pub use source_operator_stream_task::{
     SourceOperatorStreamTask, SourceTaskKind, source_operator_stream_task,
 };
 pub use stream_task::{
-    AsynchronousException, CancelTaskException, ChainFactory, CheckpointTriggerError,
-    StreamInputProcessor, StreamTask, StreamTaskHandle, StreamTaskKind,
-    TASK_CANCELLATION_TIMEOUT_TIMERS, TimerException,
+    AsynchronousException, CancelTaskException, CheckpointTriggerError, StreamInputProcessor,
+    StreamTask, StreamTaskHandle, StreamTaskKind, TASK_CANCELLATION_TIMEOUT_TIMERS, TimerException,
 };
 pub use task::{
     InvokableFactory, Task, TaskConfiguration, TaskInvokable, TaskInvokableRemote, TaskNotRunning,

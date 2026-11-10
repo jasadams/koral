@@ -53,11 +53,12 @@ use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason, Che
 use crate::checkpointing::SubtaskCheckpointCoordinator;
 use crate::concurrent::{CompletableFuture, all_of};
 use crate::coordination::OperatorEvent;
+use crate::graph::StreamConfig;
 use crate::jobgraph::OperatorId;
 use crate::operators::{OperatorError, StopMode, StreamOperator, StreamTaskStateInitializerImpl};
 use crate::source::operator::DataInputStatus;
 use crate::stream_task::{CancelCheckpointMarker, InputEvent};
-use crate::tasks::chain_setup::{ChainParts, ChainSetup, EventSenderGateway};
+use crate::tasks::chain_setup::{ChainBuilder, ChainHandles, EventSenderGateway};
 use crate::tasks::environment::Environment;
 use crate::tasks::mailbox::{
     DefaultActionSuspension, MailOptions, MailboxController, MailboxProcessor,
@@ -67,6 +68,7 @@ use crate::tasks::processing_time_service_impl::TimerCallbacks;
 use crate::tasks::task_context::{TaskContext, TaskMailboxExecutor};
 use crate::tasks::timer_service::{ExceptionHandler, SystemProcessingTimeService, TimerService};
 use std::any::Any;
+use std::cell::RefCell;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -192,11 +194,6 @@ pub trait StreamTaskKind<OUT, OP> {
         Ok(())
     }
 }
-
-/// The closure that creates the operators of the chain, the head last. See
-/// [`crate::tasks::ChainSetup`].
-pub type ChainFactory<OUT, OP> =
-    Box<dyn FnOnce(&mut ChainSetup) -> Result<ChainParts<OUT, OP>, OperatorError>>;
 
 /// The state of the task that other threads read.
 #[derive(Default)]
@@ -381,8 +378,8 @@ pub struct StreamTask<OUT: 'static, OP: StreamOperator + 'static> {
     callbacks: Rc<TimerCallbacks>,
     subtask_checkpoint_coordinator: SubtaskCheckpointCoordinator,
     kind: Box<dyn StreamTaskKind<OUT, OP>>,
-    chain_length: usize,
-    chain_factory: Option<ChainFactory<OUT, OP>>,
+    head_config: Option<StreamConfig>,
+    chain_handles: Option<ChainHandles>,
     chain_availability: Option<Box<dyn AvailabilityProvider>>,
     operator_chain: Option<Rc<RegularOperatorChain<OUT, OP>>>,
     input_processor: Option<Box<dyn StreamInputProcessor>>,
@@ -396,12 +393,15 @@ pub struct StreamTask<OUT: 'static, OP: StreamOperator + 'static> {
 
 impl<OUT: 'static, OP: StreamOperator + 'static> StreamTask<OUT, OP> {
     /// Flink's constructor: the task is created on the thread that runs it, which is the
-    /// mailbox thread. `chain_length` is the number of operators `chain_factory` creates, the
-    /// head last. Returns the task and the handle that other threads use.
+    /// mailbox thread. `head` is the config of the chain's head operator, which holds the
+    /// configs of the operators chained after it; the task creates the operators from their
+    /// factories when it restores. `availability` is whether the chain can take more input, for
+    /// a chain that bounds what it buffers (Flink `getChainAvailabilityProvider`). Returns the
+    /// task and the handle that other threads use.
     pub fn new(
         environment: Environment,
-        chain_length: usize,
-        chain_factory: ChainFactory<OUT, OP>,
+        head: StreamConfig,
+        availability: Option<Box<dyn AvailabilityProvider>>,
         kind: Box<dyn StreamTaskKind<OUT, OP>>,
     ) -> (Self, StreamTaskHandle) {
         let processor = MailboxProcessor::<dyn TaskContext>::for_current_thread();
@@ -448,9 +448,9 @@ impl<OUT: 'static, OP: StreamOperator + 'static> StreamTask<OUT, OP> {
             callbacks: TimerCallbacks::new(),
             subtask_checkpoint_coordinator,
             kind,
-            chain_length,
-            chain_factory: Some(chain_factory),
-            chain_availability: None,
+            head_config: Some(head),
+            chain_handles: None,
+            chain_availability: availability,
             operator_chain: None,
             input_processor: None,
             finished_operators: false,
@@ -502,6 +502,17 @@ impl<OUT: 'static, OP: StreamOperator + 'static> StreamTask<OUT, OP> {
         }
     }
 
+    /// The operator of stream node `vertex_id` as its own type, once the chain is built.
+    pub fn chained_operator<T: 'static>(&self, vertex_id: i32) -> Option<Rc<RefCell<T>>> {
+        self.chain_handles.as_ref()?.operator::<T>(vertex_id)
+    }
+
+    /// The number of records the operator of stream node `vertex_id` emitted
+    /// (Flink's `numRecordsOut`).
+    pub fn records_out(&self, vertex_id: i32) -> Option<u64> {
+        self.chain_handles.as_ref()?.records_out(vertex_id)
+    }
+
     /// Flink `restore`.
     pub fn restore(&mut self) -> Result<(), OperatorError> {
         self.restore_internal()
@@ -518,22 +529,23 @@ impl<OUT: 'static, OP: StreamOperator + 'static> StreamTask<OUT, OP> {
         self.closed_operators = false;
 
         // The chain is built by the task, from the operators' factories.
-        let mut setup = ChainSetup::new(
-            self.chain_length,
+        let head = self
+            .head_config
+            .take()
+            .ok_or("the task has already built its operator chain")?;
+        let built = ChainBuilder::new(
             Arc::clone(&self.timer_service) as Arc<dyn TimerService>,
             Rc::clone(&self.callbacks),
             self.main_mailbox_executor.clone(),
             Rc::new(OperatorEventDispatcher::new(Rc::new(EventSenderGateway {
                 sender: Arc::clone(&self.environment.operator_coordinator_event_sender),
             }))),
-        );
-        let factory = self
-            .chain_factory
-            .take()
-            .ok_or("the task has already built its operator chain")?;
-        let mut parts = factory(&mut setup)?;
-        self.chain_availability = parts.availability.take();
-        let chain = Rc::new(setup.build(parts, Vec::new())?);
+            &self.environment,
+        )
+        .build(&head)?;
+        let (chain, handles) = built.into_chain::<OUT, OP>()?;
+        let chain = Rc::new(chain);
+        self.chain_handles = Some(handles);
         self.operator_chain = Some(Rc::clone(&chain));
 
         if let Some(restore_id) = self.environment.task_state_manager.restore_checkpoint_id() {

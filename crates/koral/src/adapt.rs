@@ -7,28 +7,37 @@
 
 use arrow_array::RecordBatch;
 use koral_connector_api::eventtime::Watermark;
-use koral_plan::LinearPlan;
+use koral_plan::{OperatorBinding, OperatorNode};
+use koral_runtime::graph::{ChainingStrategy, ElementType, StreamOperatorFactory, Transformation};
 use koral_runtime::jobgraph::OperatorId;
 use koral_runtime::operators::{
     AbstractStreamOperator, Input, OperatorError, StreamOperator, StreamOperatorParameters,
     StreamOperatorStateHandler,
 };
 use koral_runtime::streamrecord::StreamRecord;
+use koral_runtime::tasks::{
+    CreatedOperator, ErasedInput, ErasedOutput, OperatorFactoryContext, chaining_output,
+};
 use koral_runtime::watermarkstatus::WatermarkStatus;
+use koral_sql::{OperatorTranslator, TranslateError, TranslationContext};
 use koral_types::{BoundSchema, Change};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Projects changes of the source schema onto the sink schema.
+#[derive(Clone)]
 pub struct EdgeAdapter {
     indices: Vec<usize>,
     sink: Arc<BoundSchema>,
 }
 
 impl EdgeAdapter {
-    pub fn new(plan: &LinearPlan) -> Self {
+    /// Selects the columns at `indices` and presents them under `output`.
+    pub fn new(indices: Vec<usize>, output: Arc<BoundSchema>) -> Self {
         Self {
-            indices: plan.projection().indices().to_vec(),
-            sink: Arc::clone(plan.sink().schema()),
+            indices,
+            sink: output,
         }
     }
 
@@ -100,5 +109,94 @@ impl Input<Change> for ProjectionOperator {
 
     fn process_watermark_status(&mut self, status: WatermarkStatus) -> Result<(), OperatorError> {
         self.base.process_watermark_status(status)
+    }
+}
+
+/// The factory of the projection operator.
+pub struct ProjectionOperatorFactory {
+    adapter: EdgeAdapter,
+    chaining_strategy: ChainingStrategy,
+}
+
+impl ProjectionOperatorFactory {
+    pub fn new(adapter: EdgeAdapter) -> Self {
+        Self {
+            adapter,
+            chaining_strategy: ChainingStrategy::DEFAULT,
+        }
+    }
+}
+
+impl StreamOperatorFactory for ProjectionOperatorFactory {
+    fn chaining_strategy(&self) -> ChainingStrategy {
+        self.chaining_strategy
+    }
+
+    fn set_chaining_strategy(&mut self, strategy: ChainingStrategy) {
+        self.chaining_strategy = strategy;
+    }
+
+    fn input_type(&self) -> Option<ElementType> {
+        Some(ElementType::of::<Change>())
+    }
+
+    fn output_type(&self) -> ElementType {
+        ElementType::of::<Change>()
+    }
+
+    fn create_output(
+        &self,
+        inputs: &[ErasedInput],
+        counter: Option<Rc<Cell<u64>>>,
+    ) -> Result<ErasedOutput, OperatorError> {
+        chaining_output::<Change>(inputs, counter)
+    }
+
+    fn create_stream_operator(
+        &self,
+        context: &OperatorFactoryContext<'_>,
+        output: ErasedOutput,
+    ) -> Result<CreatedOperator, OperatorError> {
+        let operator = Rc::new(RefCell::new(ProjectionOperator::new(
+            context.parameters::<Change>(&output)?,
+            self.adapter.clone(),
+        )));
+        Ok(CreatedOperator::one_input::<Change, _>(operator))
+    }
+}
+
+/// The translator of the plan's projection node: one projection operator over the node's input.
+///
+/// The operator presents its columns under the schema of the sink that reads it, when the only
+/// reader is a sink, as the job has always done; otherwise under the projection's own output
+/// schema. The Calc operator replaces this when it lands.
+pub struct ProjectionTranslator;
+
+impl OperatorTranslator for ProjectionTranslator {
+    fn translate(
+        &self,
+        node: &OperatorNode,
+        input: Option<Arc<Transformation>>,
+        context: &TranslationContext<'_>,
+    ) -> Result<Arc<Transformation>, TranslateError> {
+        let OperatorBinding::Projection(projection) = node.binding() else {
+            return Err(TranslateError::Invalid("not a projection"));
+        };
+        let input = input.ok_or(TranslateError::Invalid("a projection without an input"))?;
+        let mut readers = context.graph().consumers(node.id());
+        let output = match (readers.next(), readers.next()) {
+            (Some(reader), None) => match reader.binding() {
+                OperatorBinding::Sink(sink) => Arc::clone(sink.schema()),
+                _ => Arc::clone(projection.output()),
+            },
+            _ => Arc::clone(projection.output()),
+        };
+        let factory =
+            ProjectionOperatorFactory::new(EdgeAdapter::new(projection.indices().to_vec(), output));
+        let transformation = Transformation::one_input(input, "Projection", Box::new(factory))?;
+        Ok(Arc::new(match node.uid() {
+            Some(uid) => transformation.with_uid(uid),
+            None => transformation,
+        }))
     }
 }

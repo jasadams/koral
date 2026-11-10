@@ -187,3 +187,82 @@ impl BoundedOneInput for CommitterOperator {
         Ok(())
     }
 }
+
+/// Flink's `CommitterOperatorFactory`: creates the committer operator for a sink that has a
+/// committer.
+pub struct CommitterOperatorFactory {
+    sink: std::sync::Arc<dyn koral_connector_api::Sink>,
+    retries: u32,
+    commit_at_end_of_input: bool,
+    chaining_strategy: crate::graph::ChainingStrategy,
+}
+
+impl CommitterOperatorFactory {
+    /// `commit_at_end_of_input` is Flink's `isBatchMode || !isCheckpointingEnabled`.
+    pub fn new(
+        sink: std::sync::Arc<dyn koral_connector_api::Sink>,
+        retries: u32,
+        commit_at_end_of_input: bool,
+    ) -> Self {
+        Self {
+            sink,
+            retries,
+            commit_at_end_of_input,
+            chaining_strategy: crate::graph::ChainingStrategy::DEFAULT,
+        }
+    }
+}
+
+impl crate::graph::StreamOperatorFactory for CommitterOperatorFactory {
+    fn chaining_strategy(&self) -> crate::graph::ChainingStrategy {
+        self.chaining_strategy
+    }
+
+    fn set_chaining_strategy(&mut self, strategy: crate::graph::ChainingStrategy) {
+        self.chaining_strategy = strategy;
+    }
+
+    fn input_type(&self) -> Option<crate::graph::ElementType> {
+        Some(crate::graph::ElementType::of::<CommittableMessage>())
+    }
+
+    fn output_type(&self) -> crate::graph::ElementType {
+        crate::graph::ElementType::of::<CommittableMessage>()
+    }
+
+    fn create_output(
+        &self,
+        inputs: &[crate::tasks::ErasedInput],
+        counter: Option<std::rc::Rc<std::cell::Cell<u64>>>,
+    ) -> Result<crate::tasks::ErasedOutput, OperatorError> {
+        crate::tasks::chaining_output::<CommittableMessage>(inputs, counter)
+    }
+
+    fn create_stream_operator(
+        &self,
+        context: &crate::tasks::OperatorFactoryContext<'_>,
+        output: crate::tasks::ErasedOutput,
+    ) -> Result<crate::tasks::CreatedOperator, OperatorError> {
+        let restored = context
+            .environment()
+            .task_state_manager
+            .restore_checkpoint_id()
+            .and_then(|id| u64::try_from(id).ok());
+        let committer = self
+            .sink
+            .create_committer(koral_connector_api::CommitterInit {
+                restored_checkpoint: restored,
+            })?
+            .ok_or("the sink has no committer")?;
+        let operator = std::rc::Rc::new(std::cell::RefCell::new(CommitterOperator::new(
+            context.parameters::<CommittableMessage>(&output)?,
+            committer,
+            self.retries,
+            self.commit_at_end_of_input,
+        )));
+        Ok(crate::tasks::CreatedOperator::one_input::<
+            CommittableMessage,
+            _,
+        >(operator))
+    }
+}

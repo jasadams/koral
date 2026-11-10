@@ -9,6 +9,7 @@ license = "Apache-2.0"
 koral-types.workspace = true
 koral-plan.workspace = true
 koral-table-factory.workspace = true
+koral-runtime.workspace = true
 arrow-schema.workspace = true
 sqlparser.workspace = true
 

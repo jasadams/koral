@@ -1,19 +1,18 @@
 # koral
 
 The composition root: a library and a thin CLI. It reads a SQL script, binds it through
-`koral-sql` into the `koral-plan` graph, constructs the source and sink the plan names through
-the frozen connector registrations, and runs the job in this process at parallelism one.
+`koral-sql` into the `koral-plan` operator graph, translates it (`koral-sql`) into the runtime's
+executable graph of operator factories, and runs the job in this process at parallelism one.
 Only this crate knows which connectors exist; the runner has no connector-specific branch.
 
 | Module | Contents |
 |---|---|
-| `engine` | `EngineBuilder` / `Engine`: the factory registry, connector definitions and per-connector source runtimes, frozen before any job runs; `Engine::run_script` |
+| `engine` | `EngineBuilder` / `Engine`: the factory registry and connector definitions, frozen before any job runs; `Engine::run_script` |
 | `runner` | `run`, `JobConfig`, `StopHandle`, `JobReport`: composition of one job: the threads, the checkpoint coordinator, the `Task`, the supervisor |
 | `job_dir` | `JobDirectory`, `JobIdentity`: durable job identity, generation and the exclusive lock |
-| `source_runtime` | `SourceRuntime`, `TypedSourceRuntime`: a source and its split coordinator (on the coordinator thread), the event transport to and from the task's mailbox, and the creation of the reader and the chain on the task thread; generic over the source's split and enumerator checkpoint types |
-| `sink_chain` | `create_downstream`: the projection, sink writer and committer operators created into the task's chain |
+| `source_runtime` | `SourceRuntime`: the head operator's coordinator (created by its factory, on the coordinator thread), the event transport to and from the task's mailbox, and the creation of the stream task of the chain on the task thread |
 | `threads` | `ExecutorThread`: one real thread implementing the runtime's executor, timer and scheduled-executor traits; the job starts five of them and joins them |
-| `adapt` | The projection edge: selected columns presented under the sink schema, as an operator of the chain |
+| `adapt` | The projection: its operator, its factory and its translator; selected columns presented under the schema of the sink that reads them |
 | `cli` | Argument parsing and exit codes for `koral run` |
 | `builtin_engine` (`lib.rs`) | The connectors this build links: Kafka with the CSV format |
 
@@ -21,10 +20,9 @@ Only this crate knows which connectors exist; the runner has no connector-specif
 
 `builtin_engine()` registers the Kafka table factory as a source and a sink, the CSV row format as a
 decoder and an encoder of rows (the connector finds it through the registry and names no format),
-the source runtime for `KafkaSource<Change>`, and one definition: connector `kafka`, insert-only
-on both sides, because the only format linked is CSV, which carries no row kinds (the plan refuses a
-table whose actual change mode differs from the declared one, so a format that carried updates would
-register its own definition). The Kafka readers need a Tokio runtime: the engine builds one
+and one definition: connector `kafka`, serving both roles. The change modes are not declared: the
+created source and sink answer them and the plan infers them (the only format linked is CSV, which
+carries no row kinds, so a Kafka job is insert-only). The Kafka readers need a Tokio runtime: the engine builds one
 (two worker threads, timers on), gives its handle to the table factory, keeps it for its lifetime
 (`EngineBuilder::runtime`) and **enters it for the duration of a job**, because the task thread polls
 a source's availability future and that future's timers need a runtime context.
@@ -63,18 +61,38 @@ schema); the record has no key unless `key.format` and `key.fields` define one.
 let mut builder = EngineBuilder::new();
 builder.factories().register_source_factory(..);    // the Flink table factories
 builder.factories().register_sink_factory(..);
-builder.define(ConnectorDefinition::source(id, versions, mode).with_sink(mode))?;
-builder.source_runtime::<MySource>(id);             // how the typed source is recovered
+builder.define(ConnectorDefinition::source(id, versions).with_sink())?;
 let engine = builder.freeze()?;
 ```
 
-`source_runtime::<S>` is the seam for a real connector. `ErasedSource` hides the source's split
-and enumerator checkpoint types, so the composition root recovers the concrete `S: Source<Record =
-Change> + Send + Sync` through the provider's `typed_source` (the shared allocation, so `S`
-need not be `Clone`) and the generic `TypedSourceRuntime<S>` runs it. A created source that is not an `S`, a connector with
-no registered runtime and a sink without a `SinkV2Provider` each fail the job with
-`RunError::Binding` before it reads or writes anything. Sinks need no registration: the created
-`Sink` is already the object the writer and committer operators drive.
+That is all a connector needs. A source runs through `SourceProvider` and `ErasedSource::erased`,
+which presents the source with its split and enumerator checkpoint types erased
+(`ErasedSplit`, `ErasedEnumCheckpoint`; the conversion to the connector's own types is at the
+boundary), so the source operator factory and the source coordinator take any connector's source.
+A sink runs through `SinkV2Provider`; the translation expands it into a writer and, when
+`Sink::as_supports_committer` says it has a committer (Flink's `instanceof SupportsCommitter`), a
+committer. A created source that is not a scan source, a source without a `SourceProvider` and a
+sink without a `SinkV2Provider` each fail the job with `RunError::Binding` before it reads or
+writes anything.
+
+## Identity and restore
+
+An operator's identity is Flink's: the translation builds `Transformation`s, the runtime's
+`StreamGraphHasherV2` gives each operator an id from its place in the graph (and a `uid`, if the
+plan gives one), and a checkpoint stores each operator's state under that id. A restore matches
+state to operators by identity (`OperatorIDPair`).
+
+- A job restores a checkpoint whose operators have the same ids: the same graph, whatever the
+  connector options, aliases or paths. A changed source topic, schema or table option is not
+  detected: the state is applied to the operator with the same id, as in Flink.
+- State that no operator of the job maps to fails the restore with Flink's message (`Cannot map
+  checkpoint/savepoint state for operator ... --allowNonRestoredState`) unless
+  `JobConfig::allow_non_restored_state` (CLI `--allow-non-restored-state`) is set, which skips it for
+  the whole job. An operator added to the job has no state and does not invalidate the others.
+- Changing the topology of a job (an operator added in front of or chained to another) changes the
+  ids of the operators it touches, as in Flink without `uid`s.
+- Checkpoints of the engine that used fixed operator ids 1 to 4 and a plan fingerprint are not
+  restorable: their state maps to no operator.
 
 ## The job
 
@@ -84,12 +102,15 @@ joins; a supervisor thread starts the periodic checkpoints and answers a stop re
 
 1. The script is parsed and bound (`RunError::Script` on failure; nothing exists yet).
 2. The job directory is acquired: the lock, then the next generation, durably (below).
-3. The source runtime (coordinator) and the `Task` are built from the plan, and the checkpoint coordinator
+3. The plan is translated into the job graph (one vertex: the chain of the job; an edge that does
+   not chain would need the network, which is not ported, and fails the job). The source runtime
+   (coordinator) and the `Task` are built from it, and the checkpoint coordinator
    over `FileSystemCheckpointStorage` in `<job-dir>/checkpoints/gen-<n>`. A storage that cannot be
    prepared fails the job.
 4. With `restore_from`, the coordinator restores that checkpoint on its thread (`NoClaim`: the run
    never deletes it) and hands the task its state. The source coordinator starts, then the task
-   runs: it creates the reader and the chain (source, projection, writer, committer), initializes
+   runs: it creates the chain from the head's `StreamConfig` (by default source, projection, writer,
+   committer), initializes
    and opens the operators from the last to the first, in Flink's order: **the committer commits
    everything up to the restored checkpoint**, then the writer, the projection and the source
    operator; only then does input flow.
@@ -148,7 +169,7 @@ reads nothing an earlier run wrote: its checkpoints go to its own generation dir
 
 ```text
 <job-dir>/lock                  advisory exclusive lock, held for the life of the owner
-<job-dir>/identity              koral-job 1 / id= / generation= / plan=
+<job-dir>/identity              koral-job 1 / id= / generation=
 <job-dir>/checkpoints/gen-<n>/  checkpoint storage of generation n
 ```
 
@@ -158,12 +179,9 @@ file that does not parse instead of regenerating it; compute the next identity (
 generation + 1, or a new id and generation 1); write it to `identity.tmp`, sync, rename over
 `identity`, sync the directory. The generation is durable before the attempt does anything else,
 so a crash leaves the old identity or the new one, never a mixture, and a generation is never
-reused. Each generation also records its plan fingerprint (explicit length-prefixed fields of both
-binding identities and the projection, FNV-1a; no `Debug` text) beside its checkpoints in
-`checkpoints/gen-<n>/plan`. A restore reads the record of the generation whose directory contains
-the named checkpoint and is refused (`PlanChanged`) if it differs from the plan to run; a checkpoint
-outside `<job-dir>/checkpoints/` has no record and is refused (`ForeignCheckpoint`). Both refusals
-happen before a generation is taken. A failed bind or start after the generation was taken still
+reused. A restore names a published checkpoint of this job under `<job-dir>/checkpoints/` (`ForeignCheckpoint`
+or `NoCheckpoint` otherwise, before a generation is taken); whether its state fits the job is
+decided by the runtime's restore, by operator identity. A failed bind or start after the generation was taken still
 burns it. Generation directories are never deleted by the runner; each keeps at most
 `retained_checkpoints` checkpoints.
 
@@ -186,8 +204,8 @@ fenced by each connector's own protocol.
   and disposes its partial files. Generation directories and their retained checkpoints are
   never reclaimed across runs.
 - A restore never panics on a bad checkpoint: the runtime's panics on unmapped operator state,
-  parallelism mismatches and undecodable coordinator state are turned into `RunError::Restore`,
-  and the plan record also covers the engine's operator ids and a state-layout version.
+  parallelism mismatches and undecodable coordinator state are turned into `RunError::Restore`
+  with the runtime's own message.
 - A sink without a committer is valid: it has no committer state in a checkpoint.
 - Reader-to-coordinator events are delivered before each checkpoint, so the coordinator's
   snapshot and the reader's snapshot are one cut.
@@ -196,7 +214,7 @@ fenced by each connector's own protocol.
   the last 1024 checkpoint ids and a total count.
 - `koral-connector-base` is not linked: it is connector-side reader machinery; the runtime
   drives the reader through `SourceOperator`.
-- The `threads`, `source_runtime` and `sink_chain` wiring is the production counterpart of what the
+- The `threads` and `source_runtime` wiring is the production counterpart of what the
   conformance end-to-end tests hand-build; conformance may not depend on `koral`, so the two
   stay separate while those tests hand-build the same wiring.
 

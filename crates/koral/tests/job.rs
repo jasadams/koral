@@ -63,7 +63,7 @@ fn position(events: &[Event], wanted: impl Fn(&Event) -> bool) -> Option<usize> 
 fn a_bounded_job_publishes_every_row_once_through_its_final_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3, 4, 5], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     let report = engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
@@ -80,7 +80,7 @@ fn a_bounded_job_publishes_every_row_once_through_its_final_checkpoint() {
 fn the_projection_reaches_the_sink_under_the_sink_schema() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![7], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
@@ -96,7 +96,7 @@ fn a_commit_happens_only_after_its_checkpoint_is_durable() {
     let world = World::new(vec![1, 2, 3], true);
     let cfg = config(dir.path());
     world.set_checkpoint_root(&cfg.job_directory.join("checkpoints"));
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     engine
         .run_script(&script("m"), &cfg, &StopHandle::new())
@@ -126,7 +126,7 @@ fn periodic_checkpoints_commit_in_order_and_a_stop_commits_the_last() {
     });
     let mut connector = model("m", &world);
     connector.pace = Duration::from_millis(15);
-    let engine = engine(connector, true);
+    let engine = engine(connector);
     let mut cfg = config(dir.path());
     cfg.checkpoint_interval = Duration::from_millis(40);
 
@@ -145,7 +145,7 @@ fn a_stop_before_any_input_commits_nothing_and_stops_cleanly() {
     let world = World::new(vec![1, 2, 3], false);
     // The reader holds before its first row: the stop's checkpoint is the cut at no input.
     world.set_gate(0);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let stop = StopHandle::new();
     stop.request_stop();
 
@@ -165,7 +165,7 @@ fn a_restore_commits_the_checkpoint_before_it_accepts_input_and_loses_nothing() 
     let world = World::new((1..=10).collect(), true);
     let mut connector = model("m", &world);
     connector.pace = Duration::from_millis(5);
-    let engine = engine(connector, true);
+    let engine = engine(connector);
     let mut first = config(dir.path());
     first.checkpoint_interval = Duration::from_millis(10);
 
@@ -221,7 +221,7 @@ fn a_restore_continues_from_the_checkpointed_position_without_duplicates() {
             hook_stop.request_stop();
         }
     });
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     let first = engine
         .run_script(&script("m"), &config(dir.path()), &stop)
@@ -250,11 +250,13 @@ fn a_restore_continues_from_the_checkpointed_position_without_duplicates() {
     assert_eq!(world.published(), (1..=10).collect::<Vec<i64>>());
 }
 
+/// Restore matches state by operator identity, and the identity of an operator is its place in
+/// the job graph: a different sink path or a table alias leaves every operator where it was.
 #[test]
-fn a_restore_under_a_different_plan_is_refused_before_anything_runs() {
+fn a_restore_is_accepted_when_the_operators_keep_their_identities() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let first = engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap();
@@ -264,62 +266,56 @@ fn a_restore_under_a_different_plan_is_refused_before_anything_runs() {
     let mut cfg = config(dir.path());
     cfg.restore_from = first.last_checkpoint.clone();
 
-    // A table alias does not change the plan, so its restore is accepted.
     engine
         .run_script(&aliased, &cfg, &StopHandle::new())
         .unwrap();
-    world.clear_events();
-    // A different sink path is a different sink configuration: refused.
-    let error = engine
-        .run_script(&other, &cfg, &StopHandle::new())
-        .unwrap_err();
-
-    assert!(
-        matches!(
-            error,
-            RunError::Ownership(koral::OwnershipError::PlanChanged)
-        ),
-        "{error}"
-    );
-    assert!(world.events().is_empty());
+    engine.run_script(&other, &cfg, &StopHandle::new()).unwrap();
 }
 
+/// `Checkpoints.loadAndValidateCheckpoint`: state that no operator of the job
+/// maps to fails the restore with Flink's message, unless the job allows non restored state
+/// (`--allowNonRestoredState`). The checkpoint here holds the writer's and the committer's state;
+/// the job restored into has no committer, so the writer's identity changed too (it is chained to
+/// no successor) and neither maps.
 #[test]
-fn a_restore_of_an_older_checkpoint_is_refused_after_a_run_under_another_plan() {
+fn state_no_operator_maps_to_fails_the_restore_unless_it_is_allowed_to_be_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
-    let engine = engine(model("m", &world), true);
-    let first = engine
+    let first = engine(model("m", &world))
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap();
-    // A run without a restore under another plan, in the same directory.
-    let other = script("m").replace("'/out'", "'/elsewhere'");
-    engine
-        .run_script(&other, &config(dir.path()), &StopHandle::new())
-        .unwrap();
     world.clear_events();
+    let mut changed = model("m", &world);
+    changed.fault = Fault::NoCommitter;
+    let engine = engine(changed);
     let mut cfg = config(dir.path());
     cfg.restore_from = first.last_checkpoint.clone();
 
     let error = engine
-        .run_script(&other, &cfg, &StopHandle::new())
+        .run_script(&script("m"), &cfg, &StopHandle::new())
         .unwrap_err();
-
+    let RunError::Restore(cause) = &error else {
+        panic!("{error}")
+    };
+    // Flink's `Checkpoints.loadAndValidateCheckpoint` refuses it first.
     assert!(
-        matches!(
-            error,
-            RunError::Ownership(koral::OwnershipError::PlanChanged)
-        ),
-        "{error}"
+        cause.contains("Cannot map checkpoint/savepoint state for operator")
+            && cause.contains("--allowNonRestoredState"),
+        "{cause}"
     );
     assert!(world.events().is_empty());
+
+    cfg.allow_non_restored_state = true;
+    engine
+        .run_script(&script("m"), &cfg, &StopHandle::new())
+        .unwrap();
 }
 
 #[test]
 fn a_run_without_a_restore_reads_nothing_an_earlier_run_left() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
@@ -339,7 +335,7 @@ fn a_run_without_a_restore_reads_nothing_an_earlier_run_left() {
 fn a_checkpoint_interval_the_coordinator_would_refuse_is_a_configuration_error() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let mut cfg = config(dir.path());
     cfg.checkpoint_interval = Duration::from_millis(1);
 
@@ -352,26 +348,12 @@ fn a_checkpoint_interval_the_coordinator_would_refuse_is_a_configuration_error()
 }
 
 #[test]
-fn a_connector_without_a_source_runtime_fails_the_job_before_it_runs() {
-    let dir = tempfile::tempdir().unwrap();
-    let world = World::new(vec![1, 2, 3], true);
-    let engine = engine(model("m", &world), false);
-
-    let error = engine
-        .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
-        .unwrap_err();
-
-    assert!(matches!(error, RunError::Binding { .. }), "{error}");
-    assert!(world.events().is_empty());
-}
-
-#[test]
-fn a_source_that_is_not_the_registered_type_fails_the_job() {
+fn a_source_without_a_source_provider_fails_the_job() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1], true);
     let mut connector = model("m", &world);
     connector.fault = Fault::NoSourceProvider;
-    let engine = engine(connector, true);
+    let engine = engine(connector);
 
     let error = engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
@@ -387,7 +369,7 @@ fn a_sink_without_a_provider_fails_the_job() {
     let world = World::new(vec![1], true);
     let mut connector = model("m", &world);
     connector.fault = Fault::NoSinkProvider;
-    let engine = engine(connector, true);
+    let engine = engine(connector);
 
     let error = engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
@@ -401,7 +383,7 @@ fn a_sink_without_a_provider_fails_the_job() {
 fn a_script_that_does_not_bind_fails_before_the_job_directory_exists() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let cfg = config(dir.path());
 
     let error = engine
@@ -416,7 +398,7 @@ fn a_script_that_does_not_bind_fails_before_the_job_directory_exists() {
 fn a_checkpoint_storage_that_cannot_be_written_fails_the_job() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let cfg = config(dir.path());
     // `checkpoints` is a file, so no generation directory can be created under it.
     std::fs::create_dir_all(&cfg.job_directory).unwrap();
@@ -454,7 +436,7 @@ fn a_checkpoint_write_that_fails_mid_run_fails_the_job_and_commits_nothing_of_it
     // may read three rows and holds again for good: the job fails at its first checkpoint
     // after that, and nothing is read past the three rows.
     world.set_gate(0);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let mut cfg = config(dir.path());
     cfg.checkpoint_interval = Duration::from_millis(10);
     let generation = cfg.job_directory.join("checkpoints").join("gen-1");
@@ -511,7 +493,7 @@ fn a_writer_failure_fails_the_job_and_publishes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
     world.set_fail_write_at(Some(2));
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     let error = engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
@@ -530,7 +512,7 @@ fn a_writer_failure_fails_the_job_and_publishes_nothing() {
 fn two_jobs_in_one_directory_cannot_run_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], false);
-    let engine = std::sync::Arc::new(engine(model("m", &world), true));
+    let engine = std::sync::Arc::new(engine(model("m", &world)));
     let cfg = config(dir.path());
     let stop = StopHandle::new();
     watchdog(&stop, 30);
@@ -579,7 +561,7 @@ fn two_jobs_in_one_directory_cannot_run_at_once() {
 #[test]
 fn a_relative_job_directory_is_resolved_instead_of_panicking() {
     let world = World::new(vec![1, 2], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let relative = PathBuf::from(format!("koral-relative-job-{}", std::process::id()));
     let mut cfg = JobConfig::new(&relative);
     cfg.checkpoint_interval = Duration::from_secs(3600);
@@ -595,7 +577,7 @@ fn a_relative_job_directory_is_resolved_instead_of_panicking() {
 fn an_empty_job_directory_or_zero_retention_is_a_configuration_error() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let mut empty = config(dir.path());
     empty.job_directory = PathBuf::new();
     let mut none = config(dir.path());
@@ -613,7 +595,7 @@ fn an_empty_job_directory_or_zero_retention_is_a_configuration_error() {
 fn the_sink_is_told_whether_its_source_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let bounded = World::new(vec![1], true);
-    engine(model("m", &bounded), true)
+    engine(model("m", &bounded))
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap();
     assert_eq!(bounded.sink_bounded(), [true]);
@@ -621,7 +603,7 @@ fn the_sink_is_told_whether_its_source_is_bounded() {
     let unbounded = World::new(vec![1], false);
     let stop = StopHandle::new();
     stop.request_stop();
-    engine(model("m", &unbounded), true)
+    engine(model("m", &unbounded))
         .run_script(&script("m"), &config(&dir.path().join("other")), &stop)
         .unwrap();
     assert_eq!(unbounded.sink_bounded(), [false]);
@@ -631,7 +613,7 @@ fn the_sink_is_told_whether_its_source_is_bounded() {
 fn a_checkpoint_is_committed_before_the_source_is_told_it_completed() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
-    engine(model("m", &world), true)
+    engine(model("m", &world))
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap();
 
@@ -651,7 +633,7 @@ fn record_timestamps_reach_the_sink_writer_and_watermarks_do_not_yet() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2], true);
     world.set_event_time(true);
-    engine(model("m", &world), true)
+    engine(model("m", &world))
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap();
 
@@ -666,7 +648,7 @@ fn record_timestamps_reach_the_sink_writer_and_watermarks_do_not_yet() {
 fn a_corrupt_checkpoint_fails_the_restore_instead_of_panicking() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let first = engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap();
@@ -690,7 +672,7 @@ fn the_frontier_of_a_failed_run_is_its_last_published_checkpoint() {
     let world = World::new((1..=10).collect(), true);
     let mut connector = model("m", &world);
     connector.pace = Duration::from_millis(5);
-    let engine = engine(connector, true);
+    let engine = engine(connector);
     let mut cfg = config(dir.path());
     cfg.checkpoint_interval = Duration::from_millis(10);
     world.set_fail_commit(true);
@@ -723,7 +705,7 @@ fn the_frontier_of_a_failed_run_is_its_last_published_checkpoint() {
 fn a_report_keeps_a_count_of_every_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
-    let report = engine(model("m", &world), true)
+    let report = engine(model("m", &world))
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap();
     assert_eq!(report.checkpoint_count, report.checkpoints.len() as u64);
@@ -736,7 +718,7 @@ fn a_sink_without_a_committer_checkpoints_and_publishes() {
     let world = World::new(vec![1, 2, 3], true);
     let mut connector = model("m", &world);
     connector.fault = Fault::NoCommitter;
-    let engine = engine(connector, true);
+    let engine = engine(connector);
 
     let report = engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
@@ -766,7 +748,7 @@ fn the_events_a_reader_sent_in_its_last_poll_are_in_the_checkpoint_it_is_cut_wit
             hook_stop.request_stop();
         }
     });
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     // One checkpoint, the stop's, taken right after the sixth row and its event.
     let first = engine
@@ -808,7 +790,7 @@ fn a_stop_alone_takes_the_final_checkpoint_that_commits_the_tail() {
             hook_stop.request_stop();
         }
     });
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
 
     // The interval is an hour: the only checkpoint is the stop's.
     let report = engine
@@ -824,7 +806,7 @@ fn a_stop_alone_takes_the_final_checkpoint_that_commits_the_tail() {
 fn no_flipped_byte_of_a_checkpoints_metadata_panics_the_restore() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let first = engine
         .run_script(&script("m"), &config(dir.path()), &StopHandle::new())
         .unwrap();
@@ -851,7 +833,7 @@ fn a_checkpoint_that_fails_midway_leaves_no_partial_checkpoint_behind() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2, 3], true);
     world.set_fail_snapshot(true);
-    let engine = engine(model("m", &world), true);
+    let engine = engine(model("m", &world));
     let cfg = config(dir.path());
 
     let error = engine
@@ -886,21 +868,84 @@ fn a_checkpoint_that_fails_midway_leaves_no_partial_checkpoint_behind() {
     assert_eq!(world.published(), Vec::<i64>::new());
 }
 
+/// The ids a checkpoint stores state under are the job graph's: a change to the operators or to
+/// the algorithm that names them must change these on purpose, because it makes older checkpoints
+/// unrestorable (Flink's `StreamGraphHasherV2` is stable for the same reason).
 #[test]
-fn the_plan_fingerprint_is_pinned_so_a_layout_or_operator_change_is_deliberate() {
-    // The value covers the binding identities, the projection, the engine's state-layout
-    // version and its operator ids. Changing any of them must change this number on purpose:
-    // it is what makes an older checkpoint refuse to restore.
+fn the_operator_ids_of_the_standard_job_are_pinned() {
     let world = World::new(vec![1], true);
-    let engine = engine(model("m", &world), true);
-    let plan = engine.plan(&script("m")).unwrap();
-    assert_eq!(koral::plan_fingerprint(&plan), PINNED_FINGERPRINT);
-
-    // A different projection, binding option or schema is a different plan.
-    let other = engine
-        .plan(&script("m").replace("'/out'", "'/elsewhere'"))
-        .unwrap();
-    assert_ne!(koral::plan_fingerprint(&other), PINNED_FINGERPRINT);
+    let engine = engine(model("m", &world));
+    let graph = koral::build_job_graph(&engine.plan(&script("m")).unwrap()).unwrap();
+    let vertex = &graph.vertices()[0];
+    let ids: Vec<String> = vertex
+        .operator_ids()
+        .iter()
+        .map(|pair| pair.generated_operator_id().to_string())
+        .collect();
+    assert_eq!(vertex.id().to_string(), PINNED_VERTEX);
+    // The last operator first and the head last.
+    assert_eq!(ids, PINNED_OPERATORS);
+    assert!(
+        vertex
+            .operator_ids()
+            .iter()
+            .all(|pair| pair.user_defined_operator_id().is_none())
+    );
+    assert_eq!(
+        vertex.name(),
+        "Source: ModelSource -> Projection -> ModelSink: Writer -> ModelSink: Committer"
+    );
 }
 
-const PINNED_FINGERPRINT: u64 = 6_345_438_331_160_649_941;
+const PINNED_VERTEX: &str = "cbc357ccb763df2852fee8c4fc7d55f2";
+const PINNED_OPERATORS: [&str; 4] = [
+    "3d05135cf7d8f1375d8f655ba9d20255",
+    "ba40499bacce995f15693b1735928377",
+    "570f707193e0fe32f4d86d067aba243b",
+    "cbc357ccb763df2852fee8c4fc7d55f2",
+];
+
+/// More than the three nodes of a SQL job, bound, translated and run: a source, two projections
+/// and a sink (which expands into a writer and a committer) are five operators of one chain.
+#[test]
+fn a_graph_of_more_than_three_nodes_is_translated_and_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 2, 3], true);
+    let engine = engine(model("m", &world));
+    // The nodes of the SQL job, rebuilt into a longer graph.
+    let sql = engine.plan(&script("m")).unwrap();
+    let [source, projection, sink] = sql.graph().nodes() else {
+        panic!("three nodes")
+    };
+    let (
+        koral_plan::OperatorBinding::Source(source),
+        koral_plan::OperatorBinding::Projection(projection),
+        koral_plan::OperatorBinding::Sink(sink),
+    ) = (source.binding(), projection.binding(), sink.binding())
+    else {
+        panic!("source, projection, sink")
+    };
+    // Both columns of the source, then the id column of those.
+    let widen = koral_plan::ColumnProjection::by_indices(source.schema().clone(), &[1, 0]).unwrap();
+    let narrow = koral_plan::ColumnProjection::by_indices(widen.output().clone(), &[0]).unwrap();
+    assert_eq!(projection.indices(), [1]);
+    let mut graph = koral_plan::OperatorGraph::builder();
+    let source = graph.add_source(source.clone());
+    let widen = graph.add_projection(source, widen).unwrap();
+    let narrow = graph.add_projection(widen, narrow).unwrap();
+    graph.add_sink(narrow, sink.clone()).unwrap();
+    let plan = koral_sql::JobPlan::from_graph(graph.build().unwrap()).unwrap();
+
+    let job_graph = koral::build_job_graph(&plan).unwrap();
+    assert_eq!(
+        job_graph.vertices()[0].name(),
+        "Source: ModelSource -> Projection -> Projection -> ModelSink: Writer -> ModelSink: Committer"
+    );
+    assert_eq!(job_graph.vertices()[0].operator_ids().len(), 5);
+
+    let report = koral::run(&engine, &plan, &config(dir.path()), &StopHandle::new()).unwrap();
+
+    assert_eq!(report.outcome, koral::Outcome::Finished);
+    assert_eq!(report.records, 3);
+    assert_eq!(world.published(), vec![1, 2, 3]);
+}

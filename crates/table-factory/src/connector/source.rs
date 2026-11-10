@@ -17,7 +17,8 @@
 //! Flink `DynamicTableSource`, `ScanTableSource` and `SourceProvider`.
 
 use crate::changelog::ChangelogMode;
-use koral_connector_api::source::{Boundedness, Source};
+use koral_connector_api::erased_source::{ErasedEnumCheckpoint, ErasedSourceAdapter, ErasedSplit};
+use koral_connector_api::source::{Boundedness, Source, SourceSplit};
 use koral_types::Change;
 use std::any::Any;
 use std::sync::Arc;
@@ -87,6 +88,14 @@ pub trait ErasedSource: Send + Sync {
     /// The concrete source, for downcasting.
     fn as_any(&self) -> &dyn Any;
 
+    /// The source driven without naming its types: a source of [`ErasedSplit`]s and
+    /// [`ErasedEnumCheckpoint`]s that converts to the connector's own at the boundary. This is
+    /// what a job graph's source operator factory and the source coordinator use, so the
+    /// runtime needs no per-connector registration.
+    fn erased(
+        self: Arc<Self>,
+    ) -> Arc<dyn Source<Record = Change, Split = ErasedSplit, EnumCheckpoint = ErasedEnumCheckpoint>>;
+
     /// The shared handle as `Arc<dyn Any>`, for [`<dyn ErasedSource>::downcast`]. Callers use
     /// that function.
     #[doc(hidden)]
@@ -96,6 +105,8 @@ pub trait ErasedSource: Send + Sync {
 impl<S> ErasedSource for S
 where
     S: Source<Record = Change> + 'static,
+    S::Split: SourceSplit + Clone + PartialEq,
+    S::EnumCheckpoint: Send + Sync + 'static,
 {
     fn boundedness(&self) -> Boundedness {
         Source::boundedness(self)
@@ -107,6 +118,13 @@ where
 
     fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
+    }
+
+    fn erased(
+        self: Arc<Self>,
+    ) -> Arc<dyn Source<Record = Change, Split = ErasedSplit, EnumCheckpoint = ErasedEnumCheckpoint>>
+    {
+        Arc::new(ErasedSourceAdapter::new(self))
     }
 }
 
@@ -161,6 +179,8 @@ impl dyn SourceProvider {
     pub fn of<S>(source: S) -> Arc<dyn SourceProvider>
     where
         S: Source<Record = Change> + 'static,
+        S::Split: SourceSplit + Clone + PartialEq,
+        S::EnumCheckpoint: Send + Sync + 'static,
     {
         Arc::new(WrappedSourceProvider {
             source: Arc::new(source),

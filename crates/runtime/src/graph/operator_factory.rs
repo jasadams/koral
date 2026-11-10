@@ -34,8 +34,13 @@
 //!   `isInputTypeConfigurable`/`setInputType` (`TypeInformation` does not exist in Koral),
 //!   `getStreamOperatorClass` (a class name, for logs) and `getOperatorAttributes`.
 
+use crate::operators::OperatorError;
+use crate::source::operator_factory::CoordinatedOperatorFactory;
+use crate::tasks::{CreatedOperator, ErasedInput, ErasedOutput, OperatorFactoryContext};
 use std::any::TypeId;
+use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
 
 /// Flink's `ChainingStrategy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,4 +129,28 @@ pub trait StreamOperatorFactory: Send + Sync {
 
     /// The type of the elements the operator emits.
     fn output_type(&self) -> ElementType;
+
+    /// Flink `OperatorChain.createOutputCollector`, for the elements this factory's operator
+    /// emits: the output that feeds the chained `inputs`, counting records when given a counter.
+    /// The factory knows the element type, which the chain builder does not
+    /// ([`crate::tasks::chaining_output`] does the work).
+    fn create_output(
+        &self,
+        inputs: &[ErasedInput],
+        counter: Option<Rc<Cell<u64>>>,
+    ) -> Result<ErasedOutput, OperatorError>;
+
+    /// Flink `createStreamOperator(StreamOperatorParameters)`: creates the operator where the
+    /// task runs, from `output` (where it emits) and the context.
+    fn create_stream_operator(
+        &self,
+        context: &OperatorFactoryContext<'_>,
+        output: ErasedOutput,
+    ) -> Result<CreatedOperator, OperatorError>;
+
+    /// Java's `instanceof CoordinatedOperatorFactory`: the factory of an operator that has a
+    /// coordinator on the job master, if this is one.
+    fn as_coordinated(&self) -> Option<&dyn CoordinatedOperatorFactory> {
+        None
+    }
 }

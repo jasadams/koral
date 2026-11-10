@@ -20,6 +20,7 @@
 
 pub mod config;
 pub mod data;
+pub mod erased_source;
 pub mod eventtime;
 pub mod fs;
 pub mod io;
@@ -30,6 +31,7 @@ pub mod types;
 pub mod util;
 
 pub use config::{ConfigError, MemorySize, MemoryUnit, TimeUtils};
+pub use erased_source::{ErasedEnumCheckpoint, ErasedSourceAdapter, ErasedSplit};
 pub use eventtime::{
     AscendingTimestampsWatermarks, BoundedOutOfOrdernessWatermarks, NO_TIMESTAMP,
     NoOpWatermarkUpdateListener, TimestampAssigner, Watermark, WatermarkGenerator, WatermarkOutput,
@@ -39,7 +41,7 @@ pub use io::{InputStatus, SimpleVersionedSerialization, SimpleVersionedSerialize
 pub use processing_time::{ProcessingTimeCallback, ProcessingTimeService, TimerHandle};
 pub use sink::{
     CommitRequest, CommitState, Committer, CommitterInit, Sink, SinkError, SinkWriter,
-    SinkWriterContext, WriterInit,
+    SinkWriterContext, SupportsCommitter, WriterInit,
 };
 pub use source::{
     Boundedness, BoxedCallable, BoxedHandler, BoxedPeriodicCallable, DatastreamWatermark,

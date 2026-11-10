@@ -1,89 +1,232 @@
-//! The linear job graph.
+//! The operator graph: what a job does, as bound operators and the edges between them.
+//!
+//! This is the planner's own description of a job, before it is translated into the runtime's
+//! executable graph (Flink's `ExecNodeGraph`, which the table planner translates into
+//! `Transformation`s). A node is an operator binding: a source resolved from the table factory,
+//! a column projection, or a sink resolved from the table factory. The nodes are added in
+//! data-flow order and each reads nodes added before it, so a graph is acyclic by construction.
+//! Every edge has been checked when it was added (the schema across it), so the runtime does not
+//! recheck them. The change modes across the edges are inferred by the SQL layer, which owns the
+//! inference (Flink's `FlinkChangelogModeInferenceProgram`).
+//!
+//! A node may carry a `uid`, which is the operator identity a checkpoint stores its state under
+//! (Flink `Transformation.uid`); without one the runtime derives it from the node's position in
+//! the graph.
 
 use crate::binding::{SinkNode, SourceNode};
 use crate::error::PlanError;
 use crate::schema::ColumnProjection;
-use koral_table_factory::ChangelogMode;
 use koral_types::BoundSchema;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
-/// Whether a sink that answers with `accepted` to a request for `produced` can take
-/// everything the source produces. Every produced kind must be accepted. A source that
-/// sends only the key of a delete is refused by a sink that needs the whole row.
-pub fn sink_accepts(accepted: &ChangelogMode, produced: &ChangelogMode) -> bool {
-    produced
-        .contained_kinds()
-        .iter()
-        .all(|kind| accepted.contains(*kind))
-        && (accepted.key_only_deletes() || !produced.key_only_deletes())
+/// The identity of a node in its graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(u32);
+
+impl NodeId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
 }
 
-/// The nodes of a [`LinearPlan`], in data-flow order.
-#[derive(Debug)]
-pub enum PlanNode<'a> {
-    Source(&'a SourceNode),
-    Projection(&'a ColumnProjection),
-    Sink(&'a SinkNode),
+impl std::fmt::Display for NodeId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
 }
 
-/// `source -> column projection -> sink`. Built once; the schemas and change modes on
-/// every edge have been checked, so the runtime does not recheck them.
+/// What a node does.
 #[derive(Clone, Debug)]
-pub struct LinearPlan {
-    source: SourceNode,
-    projection: ColumnProjection,
-    sink: SinkNode,
+pub enum OperatorBinding {
+    Source(SourceNode),
+    Projection(ColumnProjection),
+    Sink(SinkNode),
 }
 
-impl LinearPlan {
-    /// Joins the three nodes. The projection must read the source's schema, the sink's
-    /// columns must take the projected columns by position (same type, and a nullable
-    /// column only into a nullable column), and the sink must accept the source's
-    /// change mode.
-    pub fn new(
-        source: SourceNode,
+impl OperatorBinding {
+    /// A name for messages and for the operator's name in the runtime graph.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Source(_) => "source",
+            Self::Projection(_) => "projection",
+            Self::Sink(_) => "sink",
+        }
+    }
+}
+
+/// A bound operator and the node it reads.
+#[derive(Clone, Debug)]
+pub struct OperatorNode {
+    id: NodeId,
+    binding: OperatorBinding,
+    input: Option<NodeId>,
+    uid: Option<String>,
+}
+
+impl OperatorNode {
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    pub fn binding(&self) -> &OperatorBinding {
+        &self.binding
+    }
+
+    /// The node this one reads: `None` for a source.
+    pub fn input(&self) -> Option<NodeId> {
+        self.input
+    }
+
+    /// The operator's `uid`, if it has one (Flink `Transformation.getUid`).
+    pub fn uid(&self) -> Option<&str> {
+        self.uid.as_deref()
+    }
+}
+
+/// A validated graph of operators, in data-flow order.
+#[derive(Clone, Debug)]
+pub struct OperatorGraph {
+    nodes: Vec<OperatorNode>,
+}
+
+impl OperatorGraph {
+    pub fn builder() -> OperatorGraphBuilder {
+        OperatorGraphBuilder::default()
+    }
+
+    /// The nodes in data-flow order: a node comes after the node it reads.
+    pub fn nodes(&self) -> &[OperatorNode] {
+        &self.nodes
+    }
+
+    pub fn node(&self, id: NodeId) -> Option<&OperatorNode> {
+        self.nodes.get(id.index())
+    }
+
+    /// The nodes that read `id`, in the order they were added.
+    pub fn consumers(&self, id: NodeId) -> impl Iterator<Item = &OperatorNode> {
+        self.nodes.iter().filter(move |node| node.input == Some(id))
+    }
+
+    /// The schema a node produces: a source's, a projection's, or what a sink reads.
+    pub fn output_schema(&self, id: NodeId) -> Option<&Arc<BoundSchema>> {
+        Some(match &self.node(id)?.binding {
+            OperatorBinding::Source(source) => source.schema(),
+            OperatorBinding::Projection(projection) => projection.output(),
+            OperatorBinding::Sink(sink) => sink.schema(),
+        })
+    }
+}
+
+/// Adds operators in data-flow order and checks every edge as it is added.
+#[derive(Default)]
+pub struct OperatorGraphBuilder {
+    nodes: Vec<OperatorNode>,
+}
+
+impl OperatorGraphBuilder {
+    fn push(&mut self, binding: OperatorBinding, input: Option<NodeId>) -> NodeId {
+        let id = NodeId(u32::try_from(self.nodes.len()).expect("a graph has under 2^32 nodes"));
+        self.nodes.push(OperatorNode {
+            id,
+            binding,
+            input,
+            uid: None,
+        });
+        id
+    }
+
+    fn input_schema(&self, input: NodeId) -> Result<&Arc<BoundSchema>, PlanError> {
+        let node = self
+            .nodes
+            .get(input.index())
+            .ok_or_else(|| PlanError::InvalidGraph(format!("node {input} does not exist")))?;
+        match &node.binding {
+            OperatorBinding::Source(source) => Ok(source.schema()),
+            OperatorBinding::Projection(projection) => Ok(projection.output()),
+            OperatorBinding::Sink(_) => Err(PlanError::InvalidGraph(format!(
+                "node {input} is a sink and produces nothing to read"
+            ))),
+        }
+    }
+
+    pub fn add_source(&mut self, source: SourceNode) -> NodeId {
+        self.push(OperatorBinding::Source(source), None)
+    }
+
+    /// The projection must read the schema of `input`.
+    pub fn add_projection(
+        &mut self,
+        input: NodeId,
         projection: ColumnProjection,
-        sink: SinkNode,
-    ) -> Result<Self, PlanError> {
-        if !same_schema(source.schema(), projection.input()) {
+    ) -> Result<NodeId, PlanError> {
+        if !same_schema(self.input_schema(input)?, projection.input()) {
             return Err(PlanError::SchemaMismatch(
                 "the projection does not read the source schema".into(),
             ));
         }
-        check_columns(projection.output(), sink.schema())?;
-        let requested = source.changelog_mode();
-        let answered = sink.sink().changelog_mode(requested);
-        if !sink_accepts(&answered, requested) {
-            return Err(PlanError::UnsupportedChangeMode {
-                source: requested.to_string(),
-                sink: answered.to_string(),
-            });
+        Ok(self.push(OperatorBinding::Projection(projection), Some(input)))
+    }
+
+    /// The sink's columns must take the columns of `input` by position (same type, and a
+    /// nullable column only into a nullable column).
+    pub fn add_sink(&mut self, input: NodeId, sink: SinkNode) -> Result<NodeId, PlanError> {
+        check_columns(self.input_schema(input)?, sink.schema())?;
+        Ok(self.push(OperatorBinding::Sink(sink), Some(input)))
+    }
+
+    /// Gives a node the `uid` its state is stored under; Flink's `Transformation.uid`. It must be
+    /// non-empty and unique in the graph.
+    pub fn set_uid(&mut self, node: NodeId, uid: impl Into<String>) -> Result<(), PlanError> {
+        let uid = uid.into();
+        if uid.is_empty() {
+            return Err(PlanError::InvalidGraph("a uid must not be empty".into()));
         }
-        Ok(Self {
-            source,
-            projection,
-            sink,
-        })
+        if self
+            .nodes
+            .iter()
+            .any(|other| other.uid.as_deref() == Some(&uid))
+        {
+            return Err(PlanError::InvalidGraph(format!(
+                "the uid \"{uid}\" is used by two operators"
+            )));
+        }
+        self.nodes
+            .get_mut(node.index())
+            .ok_or_else(|| PlanError::InvalidGraph(format!("node {node} does not exist")))?
+            .uid = Some(uid);
+        Ok(())
     }
 
-    pub fn source(&self) -> &SourceNode {
-        &self.source
-    }
-
-    pub fn projection(&self) -> &ColumnProjection {
-        &self.projection
-    }
-
-    pub fn sink(&self) -> &SinkNode {
-        &self.sink
-    }
-
-    /// The nodes in data-flow order.
-    pub fn nodes(&self) -> [PlanNode<'_>; 3] {
-        [
-            PlanNode::Source(&self.source),
-            PlanNode::Projection(&self.projection),
-            PlanNode::Sink(&self.sink),
-        ]
+    /// The graph has a source and a sink, and every operator but a sink is read by another.
+    pub fn build(self) -> Result<OperatorGraph, PlanError> {
+        let sinks = self
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.binding, OperatorBinding::Sink(_)))
+            .count();
+        let sources = self
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.binding, OperatorBinding::Source(_)))
+            .count();
+        if sources == 0 || sinks == 0 {
+            return Err(PlanError::InvalidGraph(
+                "a graph needs a source and a sink".into(),
+            ));
+        }
+        let read: BTreeSet<NodeId> = self.nodes.iter().filter_map(|node| node.input).collect();
+        for node in &self.nodes {
+            if !matches!(node.binding, OperatorBinding::Sink(_)) && !read.contains(&node.id) {
+                return Err(PlanError::InvalidGraph(format!(
+                    "the {} {} is not read by any operator",
+                    node.binding.kind(),
+                    node.id
+                )));
+            }
+        }
+        Ok(OperatorGraph { nodes: self.nodes })
     }
 }
 

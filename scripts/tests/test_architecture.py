@@ -184,12 +184,13 @@ class ArchitectureTests(FixtureCase):
         with self.assertRaisesRegex(ValueError, 'direct edge'):
             ARCH.check(root, policy)
 
-    def test_sql_policy_links_no_implementation_and_pins_one_parser(self):
+    def test_sql_policy_links_the_runtime_for_translation_and_no_connector_and_pins_one_parser(self):
         policy = json.loads((Path(__file__).resolve().parents[1] / 'architecture-policy.json').read_text())
         self.assertEqual(policy['koral-sql']['role'], 'sql')
-        self.assertEqual(sorted(policy['koral-sql']['allows']), ['koral-connector-api', 'koral-plan', 'koral-table-factory', 'koral-types'])
+        self.assertEqual(sorted(policy['koral-sql']['allows']), ['koral-connector-api', 'koral-plan', 'koral-runtime', 'koral-table-factory', 'koral-types'])
         self.assertEqual(sorted(policy['koral-sql']['external']), ['arrow-schema', 'sqlparser'])
-        for forbidden in ('koral-runtime', 'koral-connector-files', 'koral-connector-kafka', 'koral-format-csv', 'koral-connector-base'):
+        # The translation into the runtime's executable graph is the one edge that was added.
+        for forbidden in ('koral-connector-files', 'koral-connector-kafka', 'koral-format-csv', 'koral-connector-base'):
             self.assertNotIn(forbidden, policy['koral-sql']['allows'])
 
     def test_connector_is_classified_and_cannot_import_test_support(self):

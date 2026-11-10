@@ -1,7 +1,10 @@
 use crate::catalog::{Catalog, CatalogTable};
 use crate::error::SqlError;
+use crate::job_plan::JobPlan;
 use crate::script::{InsertSelect, Statement, parse_script};
-use koral_plan::{BindingRegistry, ColumnProjection, LinearPlan, SchemaMapping, TableDeclaration};
+use koral_plan::{
+    BindingRegistry, ColumnProjection, OperatorGraph, SchemaMapping, TableDeclaration,
+};
 use std::sync::Arc;
 
 /// One SQL session: a frozen connector registry and the catalog of temporary tables.
@@ -26,9 +29,9 @@ impl Session {
     }
 
     /// Plans a script of `CREATE TEMPORARY TABLE` statements and exactly one
-    /// `INSERT INTO ... SELECT` into the linear plan of that job. A table exists from
+    /// `INSERT INTO ... SELECT` into the operator graph of that job. A table exists from
     /// its statement onwards. A script that fails changes nothing in the session.
-    pub fn plan_job(&mut self, script: &str) -> Result<LinearPlan, SqlError> {
+    pub fn plan_job(&mut self, script: &str) -> Result<JobPlan, SqlError> {
         let statements = parse_script(script)?;
         // A script is one job: say so before any statement is bound.
         let inserts = statements
@@ -53,7 +56,7 @@ impl Session {
         Ok(plan)
     }
 
-    fn bind(&self, catalog: &Catalog, insert: &InsertSelect) -> Result<LinearPlan, SqlError> {
+    fn bind(&self, catalog: &Catalog, insert: &InsertSelect) -> Result<JobPlan, SqlError> {
         let source = table(catalog, &insert.source)?;
         let sink = table(catalog, &insert.target)?;
         // Without an alias the table's own name qualifies its columns.
@@ -79,7 +82,12 @@ impl Session {
         let source = self.registry.resolve_source(&declaration(source)?)?;
         let sink = self.registry.resolve_sink(&declaration(sink)?)?;
         let projection = ColumnProjection::by_indices(source.schema().clone(), &indices)?;
-        Ok(LinearPlan::new(source, projection, sink)?)
+        let mut graph = OperatorGraph::builder();
+        let source = graph.add_source(source);
+        let projection = graph.add_projection(source, projection)?;
+        graph.add_sink(projection, sink)?;
+        let graph = graph.build()?;
+        JobPlan::from_graph(graph)
     }
 }
 
