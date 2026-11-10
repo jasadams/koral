@@ -2,8 +2,8 @@ mod support;
 
 use arrow_schema::DataType;
 use koral_plan::{
-    BindingRegistry, ColumnProjection, ConnectorDefinition, OperatorBinding, OperatorGraph,
-    PlanError, SinkNode, SourceNode,
+    BindingRegistry, CalcNode, ConnectorDefinition, Expr, OperatorBinding, OperatorGraph,
+    PlanError, ProjectedColumn, SinkNode, SourceNode,
 };
 use koral_table_factory::ChangelogMode;
 use support::{Connector, V1, fields, freeze, people, table};
@@ -34,31 +34,44 @@ fn id_name_sink() -> std::sync::Arc<koral_types::BoundSchema> {
     fields(&[("k", DataType::Int64, false), ("v", DataType::Utf8, true)])
 }
 
-/// Source, projection, sink: the graph of the SQL front end.
-fn linear(
-    source: SourceNode,
-    projection: ColumnProjection,
-    sink: SinkNode,
-) -> Result<OperatorGraph, PlanError> {
+/// A Calc that selects the named columns of `input`.
+fn select(input: &std::sync::Arc<koral_types::BoundSchema>, names: &[&str]) -> CalcNode {
+    let columns = names
+        .iter()
+        .map(|name| {
+            let index = input
+                .arrow()
+                .fields()
+                .iter()
+                .position(|field| field.name() == name)
+                .unwrap();
+            ProjectedColumn::new(*name, Expr::column(input, index).unwrap())
+        })
+        .collect();
+    CalcNode::new(input.clone(), columns, None).unwrap()
+}
+
+/// Source, calc, sink: the graph of the SQL front end.
+fn linear(source: SourceNode, calc: CalcNode, sink: SinkNode) -> Result<OperatorGraph, PlanError> {
     let mut builder = OperatorGraph::builder();
     let source = builder.add_source(source);
-    let projection = builder.add_projection(source, projection)?;
-    builder.add_sink(projection, sink)?;
+    let calc = builder.add_calc(source, calc)?;
+    builder.add_sink(calc, sink)?;
     builder.build()
 }
 
 #[test]
-fn a_graph_joins_source_projection_and_sink_in_data_flow_order() {
+fn a_graph_joins_source_calc_and_sink_in_data_flow_order() {
     let registry = registry(ChangelogMode::insert_only(), ChangelogMode::insert_only());
     let (source, sink) = nodes(&registry, id_name_sink());
-    let projection = ColumnProjection::by_names(source.schema().clone(), &["id", "name"]).unwrap();
-    let graph = linear(source, projection, sink).unwrap();
+    let calc = select(source.schema(), &["id", "name"]);
+    let graph = linear(source, calc, sink).unwrap();
     let [a, b, c] = graph.nodes() else {
         panic!("three nodes")
     };
     assert!(matches!(a.binding(), OperatorBinding::Source(n) if n.binding().component == "c"));
     assert!(
-        matches!(b.binding(), OperatorBinding::Projection(n) if n.output().arrow().fields().len() == 2)
+        matches!(b.binding(), OperatorBinding::Calc(n) if n.output().arrow().fields().len() == 2)
     );
     assert!(matches!(c.binding(), OperatorBinding::Sink(n) if n.binding().component == "c"));
     assert_eq!(
@@ -72,7 +85,7 @@ fn a_graph_joins_source_projection_and_sink_in_data_flow_order() {
     );
 }
 
-/// More than the three nodes of a SQL job: projections chain, and one node may feed several.
+/// More than the three nodes of a SQL job: calcs chain, and one node may feed several.
 #[test]
 fn a_graph_has_as_many_operators_as_are_bound() {
     let registry = registry(ChangelogMode::insert_only(), ChangelogMode::insert_only());
@@ -82,29 +95,14 @@ fn a_graph_has_as_many_operators_as_are_bound() {
     let sink = |schema| registry.resolve_sink(&table("c", schema).unwrap()).unwrap();
     let mut builder = OperatorGraph::builder();
     let s = builder.add_source(source.clone());
-    let first = builder
-        .add_projection(
-            s,
-            ColumnProjection::by_names(source.schema().clone(), &["id", "name"]).unwrap(),
-        )
-        .unwrap();
-    let second = builder
-        .add_projection(
-            first,
-            ColumnProjection::by_names(
-                ColumnProjection::by_names(source.schema().clone(), &["id", "name"])
-                    .unwrap()
-                    .output()
-                    .clone(),
-                &["name"],
-            )
-            .unwrap(),
-        )
-        .unwrap();
+    let first_calc = select(source.schema(), &["id", "name"]);
+    let second_calc = select(first_calc.output(), &["name"]);
+    let first = builder.add_calc(s, first_calc).unwrap();
+    let second = builder.add_calc(first, second_calc).unwrap();
     builder
         .add_sink(second, sink(fields(&[("v", DataType::Utf8, true)])))
         .unwrap();
-    // The second branch reads the first projection too.
+    // The second branch reads the first calc too.
     builder.add_sink(first, sink(id_name_sink())).unwrap();
     let graph = builder.build().unwrap();
     assert_eq!(graph.nodes().len(), 5);
@@ -119,12 +117,12 @@ fn a_graph_needs_a_source_a_sink_and_every_operator_read() {
         OperatorGraph::builder().build().unwrap_err(),
         PlanError::InvalidGraph(m) if m.contains("source and a sink")
     ));
-    // A projection nobody reads.
+    // A calc nobody reads.
     let mut builder = OperatorGraph::builder();
     let s = builder.add_source(source.clone());
-    let all = ColumnProjection::by_names(source.schema().clone(), &["id", "name"]).unwrap();
-    builder.add_projection(s, all.clone()).unwrap();
-    let kept = builder.add_projection(s, all).unwrap();
+    let all = select(source.schema(), &["id", "name"]);
+    builder.add_calc(s, all.clone()).unwrap();
+    let kept = builder.add_calc(s, all).unwrap();
     builder.add_sink(kept, sink.clone()).unwrap();
     assert!(matches!(
         builder.build().unwrap_err(),
@@ -133,11 +131,11 @@ fn a_graph_needs_a_source_a_sink_and_every_operator_read() {
     // A sink cannot be read.
     let mut builder = OperatorGraph::builder();
     let s = builder.add_source(source.clone());
-    let projection = ColumnProjection::by_names(source.schema().clone(), &["id", "name"]).unwrap();
-    let p = builder.add_projection(s, projection.clone()).unwrap();
+    let calc = select(source.schema(), &["id", "name"]);
+    let p = builder.add_calc(s, calc.clone()).unwrap();
     let written = builder.add_sink(p, sink).unwrap();
     assert!(matches!(
-        builder.add_projection(written, projection).unwrap_err(),
+        builder.add_calc(written, calc).unwrap_err(),
         PlanError::InvalidGraph(m) if m.contains("is a sink")
     ));
 }
@@ -161,32 +159,24 @@ fn a_uid_is_not_empty_and_belongs_to_one_operator() {
 }
 
 #[test]
-fn the_projection_must_read_the_source_schema() {
+fn the_calc_must_read_the_source_schema() {
     let registry = registry(ChangelogMode::insert_only(), ChangelogMode::insert_only());
     let (source, sink) = nodes(&registry, id_name_sink());
     // Same columns, different ids: not the source's schema.
-    let renumbered = fields(&[
-        ("id", DataType::Int64, false),
-        ("name", DataType::Utf8, true),
-        ("amount", DataType::Float64, true),
-    ]);
-    let other = ColumnProjection::by_names(
-        std::sync::Arc::new(
-            koral_types::BoundSchema::new(
-                renumbered.arrow().clone(),
-                vec![
-                    koral_types::FieldId(7),
-                    koral_types::FieldId(8),
-                    koral_types::FieldId(9),
-                ],
-            )
-            .unwrap(),
-        ),
-        &["id", "name"],
-    )
-    .unwrap();
+    let renumbered = std::sync::Arc::new(
+        koral_types::BoundSchema::new(
+            people().arrow().clone(),
+            vec![
+                koral_types::FieldId(7),
+                koral_types::FieldId(8),
+                koral_types::FieldId(9),
+            ],
+        )
+        .unwrap(),
+    );
+    let other = select(&renumbered, &["id", "name"]);
     let err = linear(source.clone(), other, sink.clone()).unwrap_err();
-    assert!(matches!(err, PlanError::SchemaMismatch(m) if m.contains("source schema")));
+    assert!(matches!(err, PlanError::SchemaMismatch(m) if m.contains("schema of the operator")));
 
     // Different types.
     let different = fields(&[
@@ -194,20 +184,20 @@ fn the_projection_must_read_the_source_schema() {
         ("name", DataType::Utf8, true),
         ("amount", DataType::Float64, true),
     ]);
-    let other = ColumnProjection::by_names(different, &["id", "name"]).unwrap();
+    let other = select(&different, &["id", "name"]);
     assert!(matches!(
         linear(source, other, sink).unwrap_err(),
-        PlanError::SchemaMismatch(m) if m.contains("source schema")
+        PlanError::SchemaMismatch(m) if m.contains("schema of the operator")
     ));
 }
 
 #[test]
-fn sink_columns_must_take_the_projected_columns_by_position() {
+fn sink_columns_must_take_the_calcs_columns_by_position() {
     let registry = registry(ChangelogMode::insert_only(), ChangelogMode::insert_only());
     let project = |names: &[&str], sink_schema| {
         let (source, sink) = nodes(&registry, sink_schema);
-        let projection = ColumnProjection::by_names(source.schema().clone(), names).unwrap();
-        linear(source, projection, sink)
+        let calc = select(source.schema(), names);
+        linear(source, calc, sink)
     };
     // Count.
     let err = project(&["id"], id_name_sink()).unwrap_err();

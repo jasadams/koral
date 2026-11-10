@@ -1,9 +1,10 @@
+use crate::bind::{Scope, bind};
 use crate::catalog::{Catalog, CatalogTable};
 use crate::error::SqlError;
 use crate::job_plan::JobPlan;
 use crate::script::{InsertSelect, Statement, parse_script};
 use koral_plan::{
-    BindingRegistry, ColumnProjection, OperatorGraph, SchemaMapping, TableDeclaration,
+    BindingRegistry, CalcNode, OperatorGraph, ProjectedColumn, SchemaMapping, TableDeclaration,
 };
 use std::sync::Arc;
 
@@ -61,31 +62,33 @@ impl Session {
         let sink = table(catalog, &insert.target)?;
         // Without an alias the table's own name qualifies its columns.
         let qualifier = insert.source_alias.as_deref().unwrap_or(&insert.source);
-        let fields = source.schema.arrow().fields();
-        let mut indices = Vec::with_capacity(insert.columns.len());
-        for column in &insert.columns {
-            if let Some(used) = &column.qualifier
-                && used != qualifier
-            {
-                return Err(SqlError::UnknownQualifier {
-                    qualifier: used.clone(),
-                });
-            }
-            let index = fields
-                .iter()
-                .position(|field| field.name() == &column.column)
-                .ok_or_else(|| SqlError::UnknownColumn {
-                    column: column.column.clone(),
-                })?;
-            indices.push(index);
+        let scope = Scope {
+            schema: &source.schema,
+            qualifier,
+        };
+        let mut projection = Vec::with_capacity(insert.items.len());
+        for (position, item) in insert.items.iter().enumerate() {
+            let expr = bind(&item.expr, &scope)?;
+            // Flink names an unnamed expression `EXPR$<position>`; a column keeps its name.
+            let name = match (&item.alias, expr.as_column()) {
+                (Some(alias), _) => alias.clone(),
+                (None, Some(index)) => source.schema.arrow().field(index).name().clone(),
+                (None, None) => format!("EXPR${position}"),
+            };
+            projection.push(ProjectedColumn::new(name, expr));
         }
+        let condition = insert
+            .selection
+            .as_ref()
+            .map(|selection| bind(selection, &scope))
+            .transpose()?;
         let source = self.registry.resolve_source(&declaration(source)?)?;
         let sink = self.registry.resolve_sink(&declaration(sink)?)?;
-        let projection = ColumnProjection::by_indices(source.schema().clone(), &indices)?;
+        let calc = CalcNode::new(source.schema().clone(), projection, condition)?;
         let mut graph = OperatorGraph::builder();
         let source = graph.add_source(source);
-        let projection = graph.add_projection(source, projection)?;
-        graph.add_sink(projection, sink)?;
+        let calc = graph.add_calc(source, calc)?;
+        graph.add_sink(calc, sink)?;
         let graph = graph.build()?;
         JobPlan::from_graph(graph)
     }

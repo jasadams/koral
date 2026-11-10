@@ -407,6 +407,7 @@ dependencies = [
  "koral-runtime",
  "koral-sql",
  "koral-table-factory",
+ "koral-table-runtime",
  "koral-types",
  "signal-hook",
  "tempfile",
@@ -533,6 +534,18 @@ dependencies = [
  "arrow-schema",
  "koral-connector-api",
  "koral-table-factory",
+ "koral-types",
+]
+
+[[package]]
+name = "koral-table-runtime"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "koral-connector-api",
+ "koral-plan",
+ "koral-runtime",
  "koral-types",
 ]
 

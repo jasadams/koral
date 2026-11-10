@@ -1,7 +1,7 @@
 //! Changelog-mode inference: Flink's `FlinkChangelogModeInferenceProgram`.
 //!
 //! A source produces the mode it answers (`ScanTableSource.getChangelogMode`); an operator that
-//! passes changes through (a projection, a watermark assigner) produces what it reads; a Calc with
+//! passes changes through (a Calc without a filter, a watermark assigner) produces what it reads; a Calc with
 //! a filter produces what it reads plus what the filter turns an update into (see [`filtered`]);
 //! a sink is asked what it accepts
 //! for the mode it is offered (`DynamicTableSink.getChangelogMode(requestedMode)`), and the job
@@ -42,7 +42,6 @@ pub fn infer_changelog_modes(
         let input = node.input().and_then(|input| modes.get(&input)).cloned();
         let mode = match node.binding() {
             OperatorBinding::Source(source) => source.changelog_mode().clone(),
-            OperatorBinding::Projection(_) => input.expect("a projection reads an earlier node"),
             OperatorBinding::WatermarkAssigner(_) => {
                 input.expect("a watermark assigner reads an earlier node")
             }

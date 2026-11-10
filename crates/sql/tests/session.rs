@@ -33,7 +33,7 @@ fn plan_error(script: &str) -> PlanError {
 // ---- the happy path ----------------------------------------------------------
 
 #[test]
-fn a_script_becomes_a_source_projection_sink_plan() {
+fn a_script_becomes_a_source_calc_sink_plan() {
     let plan = plan(&format!(
         "{SRC}{SINK} INSERT INTO snk SELECT id, name FROM src;"
     ))
@@ -42,9 +42,9 @@ fn a_script_becomes_a_source_projection_sink_plan() {
         panic!("three nodes")
     };
     assert!(matches!(a.binding(), OperatorBinding::Source(_)));
-    assert!(matches!(b.binding(), OperatorBinding::Projection(_)));
+    assert!(matches!(b.binding(), OperatorBinding::Calc(_)));
     assert!(matches!(c.binding(), OperatorBinding::Sink(_)));
-    assert_eq!(plan.projection().indices(), [0, 1]);
+    assert_eq!(plan.calc().pass_through(), Some(vec![0, 1]));
     assert_eq!(plan.source().schema().arrow().fields().len(), 3);
     assert_eq!(plan.sink().schema().arrow().fields().len(), 2);
     assert_eq!(plan.source().binding().component, "c");
@@ -70,16 +70,16 @@ fn the_select_list_orders_and_subsets_the_source_columns() {
         "{SRC}{SINK} INSERT INTO snk SELECT id, name FROM src;"
     ))
     .unwrap();
-    assert_eq!(plan.projection().indices(), [0, 1]);
+    assert_eq!(plan.calc().pass_through(), Some(vec![0, 1]));
     let sink = "CREATE TEMPORARY TABLE two (a STRING, b BIGINT NOT NULL) WITH ('connector'='c','path'='/o');";
     let plan = session()
         .plan_job(&format!(
             "{SRC}{sink} INSERT INTO two SELECT name, id FROM src;"
         ))
         .unwrap();
-    assert_eq!(plan.projection().indices(), [1, 0]);
-    // The projection keeps the source's ids and names: the same column on both sides.
-    let ids: Vec<_> = plan.projection().output().fields().to_vec();
+    assert_eq!(plan.calc().pass_through(), Some(vec![1, 0]));
+    // A selected column keeps the source's id and name: the same column on both sides.
+    let ids: Vec<_> = plan.calc().output().fields().to_vec();
     assert_eq!(
         ids,
         [
@@ -88,7 +88,7 @@ fn the_select_list_orders_and_subsets_the_source_columns() {
         ]
     );
     let names: Vec<_> = plan
-        .projection()
+        .calc()
         .output()
         .arrow()
         .fields()
@@ -104,7 +104,7 @@ fn aliases_do_not_change_what_is_read_and_sink_names_do_not_have_to_match() {
         "{SRC}{SINK} INSERT INTO snk SELECT s.id AS whatever, s.name AS `other name` FROM src AS s;"
     ))
     .unwrap();
-    assert_eq!(plan.projection().indices(), [0, 1]);
+    assert_eq!(plan.calc().pass_through(), Some(vec![0, 1]));
 }
 
 #[test]
@@ -222,15 +222,17 @@ fn a_different_column_count_is_a_schema_mismatch() {
 }
 
 #[test]
-fn a_column_selected_twice_is_refused_by_the_projection() {
+fn a_column_selected_twice_is_two_columns() {
     let sink = "CREATE TEMPORARY TABLE snk (a BIGINT NOT NULL, b BIGINT NOT NULL) WITH ('connector'='c','path'='/o');";
-    let error = plan_error(&format!(
+    let plan = plan(&format!(
         "{SRC}{sink} INSERT INTO snk SELECT id, id FROM src;"
-    ));
-    assert!(
-        matches!(error, PlanError::DuplicateColumn(ref name) if name == "id"),
-        "{error}"
-    );
+    ))
+    .unwrap();
+    // The first selection keeps the source's id; the second is a new column with a new id.
+    let ids = plan.calc().output().fields();
+    assert_eq!(ids[0], plan.source().schema().fields()[0]);
+    assert_ne!(ids[0], ids[1]);
+    assert!(!plan.source().schema().fields().contains(&ids[1]));
 }
 
 #[test]
@@ -573,7 +575,7 @@ fn syntax_errors_and_unsupported_statements_surface_through_the_session() {
     assert!(matches!(plan("INSERT INTO"), Err(SqlError::Syntax { .. })));
     assert!(matches!(
         plan(&format!(
-            "{SRC}{SINK} INSERT INTO snk SELECT id + 1, name FROM src;"
+            "{SRC}{SINK} INSERT INTO snk SELECT CAST(id AS BIGINT), name FROM src;"
         )),
         Err(SqlError::Unsupported(_))
     ));

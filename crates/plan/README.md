@@ -8,7 +8,7 @@ and `ChangelogMode`).
 
 | Module | Contents |
 |---|---|
-| `schema` | `ColumnProjection` (ordered selection keeping each column's `FieldId`), `SchemaMapping` (column to external field name, every column once) |
+| `schema` | `SchemaMapping` (column to external field name, every column once) |
 | `expr` | `Expr`, the typed scalar expression (`Function`, `Literal`): Flink's result types and its refusals (`SqlValidatorException`), checked when the node is built |
 | `calc` | `CalcNode` (Flink `StreamExecCalc`: projected columns from expressions and an optional condition) and `WatermarkAssignerNode` (`StreamExecWatermarkAssigner`: a rowtime column, the watermark expression, the idle timeout) |
 | `binding` | `ConnectorDefinition`, `BindingRegistryBuilder` and `BindingRegistry`, `TableDeclaration`, `BindingIdentity`, `SourceNode`, `SinkNode` |
@@ -27,8 +27,8 @@ and `ChangelogMode`).
    find the definition by the `connector` option, create the source or sink with the
    table factory (`create_dynamic_table_source`/`sink`, which validates the options). A
    source node records the change mode its created source answers.
-4. `OperatorGraph::builder()` adds the nodes in data-flow order (`add_source`, `add_projection`,
-   `add_sink`), checks each edge as it is added (the schema across it), and `build` checks that
+4. `OperatorGraph::builder()` adds the nodes in data-flow order (`add_source`, `add_calc`,
+   `add_watermark_assigner`, `add_sink`), checks each edge as it is added (the schema across it), and `build` checks that
    the graph has a source and a sink and that every operator but a sink is read. A graph of any
    number of operators is valid, and one node may feed several. A node may carry a `uid`
    (`set_uid`), the identity its state is stored under. After this nothing is looked up by name.
@@ -49,8 +49,9 @@ and `ChangelogMode`).
   where acceptance is checked.
 - **Sink columns.** Positional, same Arrow type; a nullable column cannot feed a NOT NULL
   column. Names do not need to match.
-- **Projection.** A column can be selected once, since a selected column keeps its
-  `FieldId`.
+- **Calc columns.** A plain column reference keeps its `FieldId` the first time it is selected;
+  a computed column, or a column selected again, gets a new one (a `FieldId` identifies a column
+  within one schema).
 
 ## Expressions
 

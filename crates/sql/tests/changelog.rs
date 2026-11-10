@@ -76,7 +76,7 @@ fn a_sink_accepts_what_it_contains() {
 }
 
 #[test]
-fn the_source_mode_flows_through_the_projection_to_the_sink() {
+fn the_source_mode_flows_through_the_calc_to_the_sink() {
     let plan = Session::new(registry(ChangelogMode::all(), ChangelogMode::all()))
         .plan_job(JOB)
         .unwrap();

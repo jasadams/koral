@@ -625,11 +625,12 @@ fn a_checkpoint_is_committed_before_the_source_is_told_it_completed() {
 }
 
 #[test]
-fn record_timestamps_reach_the_sink_writer_and_watermarks_do_not_yet() {
-    // Each record carries its own timestamp from the source to the sink writer (Flink's
-    // `StreamRecord` and `SinkWriterOperator.processElement`). Watermarks are dropped at the
-    // source output until watermarks are carried end to end (docs/flink-port.md, next steps),
-    // so the writer's current watermark stays at its initial value.
+fn a_calc_emits_records_without_a_timestamp_and_watermarks_do_not_yet_flow() {
+    // The source stamps each record (`SourceOperator`, `StreamRecord`), and the generated Calc
+    // emits `outElement.replace(row)` on a `StreamRecord(null)`: the record reaches the sink writer
+    // without a timestamp (a rowtime is a column; the accepted clock stays in the change). No
+    // watermark is generated yet (the source has no `WatermarkStrategy`: the watermark assigner
+    // operator is the next slice), so the writer's current watermark stays at its initial value.
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2], true);
     world.set_event_time(true);
@@ -638,10 +639,7 @@ fn record_timestamps_reach_the_sink_writer_and_watermarks_do_not_yet() {
         .unwrap();
 
     assert_eq!(world.published(), [1, 2]);
-    assert_eq!(
-        world.sink_contexts(),
-        [(Some(42), i64::MIN), (Some(42), i64::MIN)]
-    );
+    assert_eq!(world.sink_contexts(), [(None, i64::MIN), (None, i64::MIN)]);
 }
 
 #[test]
@@ -893,7 +891,7 @@ fn the_operator_ids_of_the_standard_job_are_pinned() {
     );
     assert_eq!(
         vertex.name(),
-        "Source: ModelSource -> Projection -> ModelSink: Writer -> ModelSink: Committer"
+        "Source: ModelSource -> Calc -> ModelSink: Writer -> ModelSink: Committer"
     );
 }
 
@@ -905,7 +903,7 @@ const PINNED_OPERATORS: [&str; 4] = [
     "cbc357ccb763df2852fee8c4fc7d55f2",
 ];
 
-/// More than the three nodes of a SQL job, bound, translated and run: a source, two projections
+/// More than the three nodes of a SQL job, bound, translated and run: a source, two calcs
 /// and a sink (which expands into a writer and a committer) are five operators of one chain.
 #[test]
 fn a_graph_of_more_than_three_nodes_is_translated_and_run() {
@@ -914,32 +912,44 @@ fn a_graph_of_more_than_three_nodes_is_translated_and_run() {
     let engine = engine(model("m", &world));
     // The nodes of the SQL job, rebuilt into a longer graph.
     let sql = engine.plan(&script("m")).unwrap();
-    let [source, projection, sink] = sql.graph().nodes() else {
+    let [source, calc, sink] = sql.graph().nodes() else {
         panic!("three nodes")
     };
     let (
         koral_plan::OperatorBinding::Source(source),
-        koral_plan::OperatorBinding::Projection(projection),
+        koral_plan::OperatorBinding::Calc(calc),
         koral_plan::OperatorBinding::Sink(sink),
-    ) = (source.binding(), projection.binding(), sink.binding())
+    ) = (source.binding(), calc.binding(), sink.binding())
     else {
-        panic!("source, projection, sink")
+        panic!("source, calc, sink")
     };
     // Both columns of the source, then the id column of those.
-    let widen = koral_plan::ColumnProjection::by_indices(source.schema().clone(), &[1, 0]).unwrap();
-    let narrow = koral_plan::ColumnProjection::by_indices(widen.output().clone(), &[0]).unwrap();
-    assert_eq!(projection.indices(), [1]);
+    let select = |schema: &std::sync::Arc<koral_types::BoundSchema>, indices: &[usize]| {
+        let columns = indices
+            .iter()
+            .map(|&index| {
+                koral_plan::ProjectedColumn::new(
+                    schema.arrow().field(index).name().clone(),
+                    koral_plan::Expr::column(schema, index).unwrap(),
+                )
+            })
+            .collect();
+        koral_plan::CalcNode::new(schema.clone(), columns, None).unwrap()
+    };
+    let widen = select(source.schema(), &[1, 0]);
+    let narrow = select(widen.output(), &[0]);
+    assert_eq!(calc.pass_through(), Some(vec![1]));
     let mut graph = koral_plan::OperatorGraph::builder();
     let source = graph.add_source(source.clone());
-    let widen = graph.add_projection(source, widen).unwrap();
-    let narrow = graph.add_projection(widen, narrow).unwrap();
+    let widen = graph.add_calc(source, widen).unwrap();
+    let narrow = graph.add_calc(widen, narrow).unwrap();
     graph.add_sink(narrow, sink.clone()).unwrap();
     let plan = koral_sql::JobPlan::from_graph(graph.build().unwrap()).unwrap();
 
     let job_graph = koral::build_job_graph(&plan).unwrap();
     assert_eq!(
         job_graph.vertices()[0].name(),
-        "Source: ModelSource -> Projection -> Projection -> ModelSink: Writer -> ModelSink: Committer"
+        "Source: ModelSource -> Calc -> Calc -> ModelSink: Writer -> ModelSink: Committer"
     );
     assert_eq!(job_graph.vertices()[0].operator_ids().len(), 5);
 
@@ -948,4 +958,105 @@ fn a_graph_of_more_than_three_nodes_is_translated_and_run() {
     assert_eq!(report.outcome, koral::Outcome::Finished);
     assert_eq!(report.records, 3);
     assert_eq!(world.published(), vec![1, 2, 3]);
+}
+
+// ---- the Calc operator in a job ------------------------------------------------------------
+
+/// The model's script with a `WHERE` on the rows it reads (`name` is `row-<id>`).
+fn filtered(id: &str, condition: &str) -> String {
+    script(id).replace("FROM src;", &format!("FROM src WHERE {condition};"))
+}
+
+#[test]
+fn a_where_lets_only_the_matching_rows_reach_the_sink() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new((1..=10).collect(), true);
+    let engine = engine(model("m", &world));
+
+    let report = engine
+        .run_script(
+            &filtered(
+                "m",
+                "id > 2 AND id <= 8 AND name <> 'row-5' AND NOT (id = 7)",
+            ),
+            &config(dir.path()),
+            &StopHandle::new(),
+        )
+        .unwrap();
+
+    // The source emitted all ten rows; the Calc let [3, 4, 6, 8] through.
+    assert_eq!(report.outcome, Outcome::Finished);
+    assert_eq!(report.records, 10);
+    assert_eq!(world.published(), [3, 4, 6, 8]);
+}
+
+#[test]
+fn a_where_that_matches_nothing_publishes_nothing_and_still_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new((1..=4).collect(), true);
+    let engine = engine(model("m", &world));
+
+    let report = engine
+        .run_script(
+            &filtered("m", "id > 100"),
+            &config(dir.path()),
+            &StopHandle::new(),
+        )
+        .unwrap();
+
+    assert_eq!(report.outcome, Outcome::Finished);
+    assert_eq!(report.records, 4);
+    assert_eq!(world.published(), Vec::<i64>::new());
+    assert_eq!(report.checkpoints, [1]);
+}
+
+/// The checkpoint completes and is durable, then the committer fails; the restore commits what
+/// the checkpoint prepared before it takes input, and the matching rows come out once, in order.
+#[test]
+fn a_filtered_job_loses_and_duplicates_nothing_across_a_kill_and_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new((1..=10).collect(), true);
+    let mut connector = model("m", &world);
+    connector.pace = Duration::from_millis(5);
+    let engine = engine(connector);
+    let script = filtered("m", "id > 3 AND id <> 7");
+    let mut first = config(dir.path());
+    first.checkpoint_interval = Duration::from_millis(10);
+
+    world.set_fail_commit(true);
+    let error = engine
+        .run_script(&script, &first, &StopHandle::new())
+        .unwrap_err();
+    assert!(matches!(error, RunError::Failed(_)), "{error}");
+    assert_eq!(world.published(), Vec::<i64>::new());
+    let pointer = latest_checkpoint(&first.job_directory).expect("a durable checkpoint");
+
+    world.set_fail_commit(false);
+    world.clear_events();
+    let mut second = config(dir.path());
+    second.restore_from = Some(pointer);
+    let report = engine
+        .run_script(&script, &second, &StopHandle::new())
+        .unwrap();
+
+    assert_eq!(report.outcome, Outcome::Finished);
+    assert!(report.restored_checkpoint.is_some());
+    assert_eq!(world.published(), [4, 5, 6, 8, 9, 10]);
+}
+
+#[test]
+fn an_expression_the_runtime_cannot_evaluate_yet_is_refused_before_the_job_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1], true);
+    let engine = engine(model("m", &world));
+    // The plan types `id + 1`, and its evaluation is not built yet: translating the plan refuses.
+    let script = script("m").replace("SELECT id FROM", "SELECT id + 1 FROM");
+
+    let error = engine
+        .run_script(&script, &config(dir.path()), &StopHandle::new())
+        .unwrap_err();
+
+    assert!(matches!(error, RunError::Graph(_)), "{error}");
+    assert!(error.to_string().contains('+'), "{error}");
+    assert!(world.events().is_empty());
 }

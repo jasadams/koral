@@ -19,6 +19,7 @@ koral-table-factory.workspace = true
 koral-plan.workspace = true
 koral-sql.workspace = true
 koral-runtime.workspace = true
+koral-table-runtime.workspace = true
 koral-connector-kafka = { path = "../connector-kafka" }
 koral-format-csv = { path = "../format-csv" }
 arrow-array.workspace = true

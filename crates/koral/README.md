@@ -12,7 +12,7 @@ Only this crate knows which connectors exist; the runner has no connector-specif
 | `job_dir` | `JobDirectory`, `JobIdentity`: durable job identity, generation and the exclusive lock |
 | `source_runtime` | `SourceRuntime`: the head operator's coordinator (created by its factory, on the coordinator thread), the event transport to and from the task's mailbox, and the creation of the stream task of the chain on the task thread |
 | `threads` | `ExecutorThread`: one real thread implementing the runtime's executor, timer and scheduled-executor traits; the job starts five of them and joins them |
-| `adapt` | The projection: its operator, its factory and its translator; selected columns presented under the schema of the sink that reads them |
+| `translators` | The translators of the operators the root owns (`CalcTranslator`: the plan's Calc node into a Calc operator factory of `koral-table-runtime`, emitting under the schema of the sink that reads it) |
 | `cli` | Argument parsing and exit codes for `koral run` |
 | `builtin_engine` (`lib.rs`) | The connectors this build links: Kafka with the CSV format |
 
@@ -109,10 +109,10 @@ joins; a supervisor thread starts the periodic checkpoints and answers a stop re
    prepared fails the job.
 4. With `restore_from`, the coordinator restores that checkpoint on its thread (`NoClaim`: the run
    never deletes it) and hands the task its state. The source coordinator starts, then the task
-   runs: it creates the chain from the head's `StreamConfig` (by default source, projection, writer,
+   runs: it creates the chain from the head's `StreamConfig` (by default source, calc, writer,
    committer), initializes
    and opens the operators from the last to the first, in Flink's order: **the committer commits
-   everything up to the restored checkpoint**, then the writer, the projection and the source
+   everything up to the restored checkpoint**, then the writer, the calc and the source
    operator; only then does input flow.
 5. The task's mailbox loop reads the source; what it emits goes through the chain in the same call.
    Checkpoints, completion notifications, timers and the coordinator's events are mails.
@@ -271,7 +271,7 @@ gave 32 100 to 35 600 records/s (5.6 to 6.2 s), read-uncommitted p50 63 to 329 m
 p99 1.7 to 2.7 s, and read-committed p50 1.36 to 1.87 s, p90 2.4 to 3.4 s, p99 3.0 to 4.0 s. Throughput is
 not lower than the baseline above; latency overlaps it.
 
-Through the operator chain (records flow source, projection, writer, committer by chaining outputs
+Through the operator chain (records flow source, calc, writer, committer by chaining outputs
 in one call), two runs of the defaults gave 32 291 and 30 692 records/s (6.2 and 6.5 s),
 read-uncommitted p50 52 to 81 ms, p90 1.2 to 1.6 s, p99 1.7 to 2.2 s, and read-committed p50 1.27 to
 1.64 s, p90 2.5 to 2.8 s, p99 3.0 to 3.4 s: inside the ranges above, at their lower end for
@@ -287,5 +287,5 @@ throughput. Two runs on a shared machine do not show a difference from the earli
 - **Retention and readiness.** Retention across generations and readiness reporting are not
   implemented.
 - **Parallelism, state backends, operators.** Parallelism one; no RocksDB state; the only
-  operators are source, projection and sink.
+  operators are source, calc and sink.
 - **Periodic discovery** by a source's enumerator runs from the loop, not on a timer thread.

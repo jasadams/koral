@@ -5,15 +5,16 @@
 //! identifiers keep their case. This module accepts only the shapes named below. Each
 //! unsupported construct that is known is refused by name; a last check renders the
 //! accepted pieces and compares them with the parsed statement, so a clause the parser
-//! knows and this module does not look at cannot be dropped silently.
+//! knows and this module does not look at cannot be dropped silently. The expressions of the
+//! select list and of `WHERE` are kept as the parser's syntax tree and bound to typed plan
+//! expressions by `bind`, which refuses every construct it does not plan.
 
 use crate::error::SqlError;
 use crate::types::arrow_type;
 use arrow_schema::DataType;
 use sqlparser::ast::{
     self, ColumnOption, CreateTable, CreateTableOptions, Expr, GroupByExpr, Ident, Insert,
-    ObjectName, ObjectNamePart, Query, SelectItem, SetExpr, SqlOption, TableFactor, TableObject,
-    Value,
+    ObjectName, ObjectNamePart, Query, SetExpr, SqlOption, TableFactor, TableObject, Value,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -35,24 +36,24 @@ pub struct CreateTemporaryTable {
     pub options: BTreeMap<String, String>,
 }
 
-/// One item of the select list: `[qualifier.]column [AS alias]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SelectColumn {
-    pub qualifier: Option<String>,
-    pub column: String,
+/// One item of the select list: `expression [AS alias]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectItem {
+    pub expr: Expr,
     pub alias: Option<String>,
 }
 
-/// `INSERT INTO target SELECT columns FROM source [AS alias]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `INSERT INTO target SELECT items FROM source [AS alias] [WHERE condition]`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct InsertSelect {
     pub target: String,
-    pub columns: Vec<SelectColumn>,
+    pub items: Vec<SelectItem>,
+    pub selection: Option<Box<Expr>>,
     pub source: String,
     pub source_alias: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     CreateTemporaryTable(CreateTemporaryTable),
     InsertSelect(InsertSelect),
@@ -129,7 +130,7 @@ fn statement(statement: ast::Statement) -> Result<Statement, SqlError> {
 /// delimited name is not empty, and an undelimited name is not a reserved word (the ANSI
 /// list, plus the select modifiers of other dialects the generic dialect would read as
 /// column names).
-fn name(ident: &Ident) -> Result<String, SqlError> {
+pub(crate) fn name(ident: &Ident) -> Result<String, SqlError> {
     match ident.quote_style {
         None => {
             if is_reserved(&ident.value) {
@@ -623,20 +624,21 @@ fn insert_select(insert: Insert) -> Result<InsertSelect, SqlError> {
     let Some(query) = &insert.source else {
         return unsupported("INSERT without a SELECT");
     };
-    let (columns, source, source_alias) = select(query)?;
+    let (items, selection, source, source_alias) = select(query)?;
     // Backstop, as for CREATE: a clause the parser read and was not looked at fails.
     if insert.to_string() != format!("INSERT INTO {object} {query}") {
         return unsupported("an INSERT clause: only INSERT INTO <table> SELECT is planned");
     }
     Ok(InsertSelect {
         target,
-        columns,
+        items,
+        selection,
         source,
         source_alias,
     })
 }
 
-type Selected = (Vec<SelectColumn>, String, Option<String>);
+type Selected = (Vec<SelectItem>, Option<Box<Expr>>, String, Option<String>);
 
 fn select(query: &Query) -> Result<Selected, SqlError> {
     if query.with.is_some() {
@@ -657,9 +659,9 @@ fn select(query: &Query) -> Result<Selected, SqlError> {
         SetExpr::Values(_) => return unsupported("VALUES"),
         _ => return unsupported("a query that is not a plain SELECT"),
     };
-    let mut columns = Vec::with_capacity(select.projection.len());
+    let mut items = Vec::with_capacity(select.projection.len());
     for item in &select.projection {
-        columns.push(select_column(item)?);
+        items.push(select_item(item)?);
     }
     if select.distinct.is_some() {
         return unsupported("DISTINCT");
@@ -689,9 +691,6 @@ fn select(query: &Query) -> Result<Selected, SqlError> {
     if version.is_some() {
         return unsupported("a table version (FOR SYSTEM_TIME AS OF)");
     }
-    if select.selection.is_some() {
-        return unsupported("WHERE");
-    }
     if !matches!(&select.group_by, GroupByExpr::Expressions(expressions, modifiers) if expressions.is_empty() && modifiers.is_empty())
     {
         return unsupported("GROUP BY");
@@ -718,33 +717,32 @@ fn select(query: &Query) -> Result<Selected, SqlError> {
     if let Some(alias) = alias {
         expected.push_str(&format!(" {alias}"));
     }
-    if query.to_string() != expected {
-        return unsupported("a SELECT clause: only a list of columns FROM one table is planned");
+    if let Some(selection) = &select.selection {
+        expected.push_str(&format!(" WHERE {selection}"));
     }
-    Ok((columns, source, source_alias))
+    if query.to_string() != expected {
+        return unsupported(
+            "a SELECT clause: only a list of expressions FROM one table with a WHERE is planned",
+        );
+    }
+    Ok((
+        items,
+        select.selection.clone().map(Box::new),
+        source,
+        source_alias,
+    ))
 }
 
-fn select_column(item: &SelectItem) -> Result<SelectColumn, SqlError> {
-    let (expression, alias) = match item {
-        SelectItem::UnnamedExpr(expression) => (expression, None),
-        SelectItem::ExprWithAlias { expr, alias } => (expr, Some(name(alias)?)),
-        _ => return unsupported("a wildcard (*) in the select list: name the columns"),
-    };
-    let (qualifier, column) = match expression {
-        Expr::Identifier(column) => (None, name(column)?),
-        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-            [qualifier, column] => (Some(name(qualifier)?), name(column)?),
-            _ => return unsupported("a qualified column name with more than two parts"),
-        },
-        _ => {
-            return unsupported(
-                "an expression in the select list: only column references are planned",
-            );
-        }
-    };
-    Ok(SelectColumn {
-        qualifier,
-        column,
-        alias,
-    })
+fn select_item(item: &ast::SelectItem) -> Result<SelectItem, SqlError> {
+    match item {
+        ast::SelectItem::UnnamedExpr(expr) => Ok(SelectItem {
+            expr: expr.clone(),
+            alias: None,
+        }),
+        ast::SelectItem::ExprWithAlias { expr, alias } => Ok(SelectItem {
+            expr: expr.clone(),
+            alias: Some(name(alias)?),
+        }),
+        _ => unsupported("a wildcard (*) in the select list: name the columns"),
+    }
 }

@@ -3,8 +3,9 @@
 //! This crate holds types only: it parses no SQL and links no concrete connector.
 //! It defines
 //!
-//! - the operator graph of a job ([`OperatorGraph`]): bound sources, column projections and
-//!   sinks, with a typed schema on every edge;
+//! - the operator graph of a job ([`OperatorGraph`]): bound sources, Calcs (projection and
+//!   filter over typed scalar expressions), watermark assigners and sinks, with a typed schema on
+//!   every edge;
 //! - the connector binding: a [`ConnectorDefinition`] registered by the composition
 //!   root, frozen once against the [`FactoryRegistry`] into a [`BindingRegistry`], and
 //!   resolved from a [`TableDeclaration`] into a [`SourceNode`] or [`SinkNode`] that
@@ -36,4 +37,4 @@ pub use calc::{CalcNode, ProjectedColumn, WatermarkAssignerNode};
 pub use error::PlanError;
 pub use expr::{Expr, ExprKind, Function, Literal, TrimMode};
 pub use graph::{NodeId, OperatorBinding, OperatorGraph, OperatorGraphBuilder, OperatorNode};
-pub use schema::{ColumnProjection, MappedColumn, SchemaMapping};
+pub use schema::{MappedColumn, SchemaMapping};

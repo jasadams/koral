@@ -7,7 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-mod adapt;
 pub mod cli;
 mod engine;
 mod error;
@@ -15,6 +14,7 @@ mod job_dir;
 mod runner;
 mod source_runtime;
 mod threads;
+mod translators;
 
 pub use engine::{Engine, EngineBuilder};
 pub use error::{OwnershipError, RunError};

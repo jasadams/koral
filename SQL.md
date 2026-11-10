@@ -58,10 +58,18 @@ INSERT INTO sink_table SELECT id, name FROM events;
 ```
 
 Columns have exact types and `NOT NULL`; `WITH` options are string key/value pairs
-interpreted only by the named connector. A script holds exactly one `INSERT INTO ...
-SELECT` whose select list names columns (aliases and quoted identifiers allowed) of one
-table; the sink is bound by position and type. Expressions, wildcards and every other
-clause fail with a clear error until their sections of this contract are implemented.
+interpreted only by the named connector. A script holds exactly one `INSERT INTO ... SELECT`
+over one table: its select list holds scalar expressions (aliases and quoted identifiers
+allowed) and it may have a `WHERE`; the sink is bound by position and type. The expressions are
+typed as Flink types them (the result types, the three-valued logic, integer arithmetic that
+wraps, the decimal result types, `NULL` handling) and evaluate as Flink evaluates them; which of
+them run today is in `docs/support-matrix.md`, and a job that uses one that does not yet run is
+refused when it is translated, before it runs. The first expression set is: comparisons, `AND`,
+`OR`, `NOT`, `IS [NOT] NULL`, `IS [NOT] TRUE/FALSE`, `+ - * / %`, `COALESCE`, `NULLIF`, `CASE`, `LOWER`, `UPPER`, `TRIM`, `||`, `LIKE`, and a
+timestamp plus or minus a day-time interval. Casts, `IN`, `BETWEEN`, other functions, wildcards
+and every other clause fail with a clear error until their sections of this contract are
+implemented. A condition over a changelog filters each image of an update on its own, so an
+update can become a delete or an insert.
 
 ## Relations, changes and native aggregation
 
@@ -92,11 +100,12 @@ it reads state for its driver but does not independently revise earlier outputs.
 An explicit source event-time declaration uses this DDL fragment:
 
 ```sql
-event_time TIMESTAMP NOT NULL,
+event_time TIMESTAMP(3) NOT NULL,
 WATERMARK FOR event_time AS event_time - INTERVAL '5' SECOND
 ```
 
-`FOR` identifies the raw event-time column. `AS` computes progress on that
+`FOR` identifies the raw event-time column, a `TIMESTAMP(p)` with `p` from 0 to 3 as in
+Flink (a bare `TIMESTAMP` is `TIMESTAMP(6)` and is refused). `AS` computes progress on that
 timeline; it may reference another column when the source reports completeness
 explicitly. Raw event time and progress are not interchangeable.
 

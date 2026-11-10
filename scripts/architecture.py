@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tomllib
 
-ROLES = {'types', 'checkpoint', 'connector-api', 'connector-base', 'connector', 'format', 'runtime', 'conformance', 'table-factory', 'plan', 'sql', 'composition'}
+ROLES = {'types', 'checkpoint', 'connector-api', 'connector-base', 'connector', 'format', 'runtime', 'operator', 'conformance', 'table-factory', 'plan', 'sql', 'composition'}
 FORBIDDEN = ('rocksdb', 'rdkafka', 'kafka', 'librocksdb', 'gtk', 'webkit')
 
 
