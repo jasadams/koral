@@ -295,7 +295,7 @@ impl Input<Change> for WatermarkAssignerOperator {
                 }
                 if let Some(value) = millis(&self.generator.eval(&row)?)? {
                     let value = if self.seconds {
-                        value.saturating_mul(1_000)
+                        value.wrapping_mul(1_000)
                     } else {
                         value
                     };

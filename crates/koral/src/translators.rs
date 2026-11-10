@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// The translator of the plan's Calc node: one Calc operator over the node's input.
 ///
 /// The operator emits its changes under the schema of the sink that reads it, when the only reader
-/// is a sink, as the job has always done (a change carries its schema and the sink binds by
+/// is a sink, (a change carries its schema and the sink binds by
 /// position); otherwise under the Calc's own output schema.
 pub struct CalcTranslator;
 

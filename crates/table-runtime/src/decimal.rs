@@ -43,6 +43,8 @@ pub(crate) fn compare(a: i128, sa: i8, b: i128, sb: i8) -> Ordering {
 /// `DecimalData.fromBigDecimal`'s rounding to a new scale: the value `unscaled / 10^from` as
 /// `unscaled' / 10^to`, rounded half up (away from zero on a tie); `None` when the scaled value
 /// does not fit 128 bits.
+/// The same rounding as `decimal_ops::round_to`, on a value that fits 128 bits (a comparison or a
+/// type merge, where no precision check follows).
 pub(crate) fn rescale(unscaled: i128, from: i8, to: i8) -> Option<i128> {
     match to.cmp(&from) {
         Ordering::Equal => Some(unscaled),

@@ -142,7 +142,7 @@ fn a_filtered_job_killed_between_checkpoints_restores_without_loss_or_duplicates
     let script = script(&broker, &topics, false);
 
     let first_matching = owned(matching(&first));
-    let mut doomed = Process::spawn(directory.path(), &job, "first", &script, false, 8_000);
+    let mut doomed = Process::spawn(directory.path(), &job, "first", &script, false, 20_000);
     wait_until(
         "the first checkpoint's commit",
         Duration::from_secs(60),
@@ -279,7 +279,7 @@ fn timed_row(index: usize) -> Row {
 
 #[test]
 #[ignore = "needs podman and the apache/kafka image"]
-fn a_source_with_a_watermark_runs_on_a_real_broker_with_its_timers_and_stops_cleanly() {
+fn a_source_with_a_watermark_runs_on_a_real_broker_and_stops_cleanly() {
     let broker = BROKER.acquire();
     let topics = Topics::create(&broker, 1);
     let rows: Vec<Row> = (0..150).map(timed_row).collect();

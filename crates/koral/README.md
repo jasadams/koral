@@ -274,10 +274,11 @@ p99 1.7 to 2.7 s, and read-committed p50 1.36 to 1.87 s, p90 2.4 to 3.4 s, p99 3
 not lower than the baseline above; latency overlaps it.
 
 Through the operator chain (records flow source, calc, writer, committer by chaining outputs
-in one call), two runs of the defaults gave 32 291 and 30 692 records/s (6.2 and 6.5 s),
-read-uncommitted p50 52 to 81 ms, p90 1.2 to 1.6 s, p99 1.7 to 2.2 s, and read-committed p50 1.27 to
-1.64 s, p90 2.5 to 2.8 s, p99 3.0 to 3.4 s: inside the ranges above, at their lower end for
-throughput. Two runs on a shared machine do not show a difference from the earlier four.
+in one call), the passthrough query measured 38 712 records/s and the same job through a Calc with
+a filter and `UPPER` (`throughput_through_a_calc`) 38 616 records/s, on 200 000 records.
+Read-committed p50 was 1.0 and 1.5 s for the passthrough and 1.2 and 1.2 s for the Calc in two
+runs each (`end_to_end_latency_through_a_calc`): the runs differ more from each other than the
+variants do.
 
 ## Not covered
 

@@ -1,6 +1,6 @@
 //! Flink's `flink-table-runtime`, for the stateless SQL operators: the native Calc operator and the
 //! expression evaluator that replaces the Java `CalcCodeGenerator` and `ExprCodeGenerator` emit,
-//! and (with the watermark slice) the `WatermarkAssignerOperator`.
+//! and the `WatermarkAssignerOperator`.
 //!
 //! The operators implement the runtime's operator contract (`koral-runtime`) and read the typed
 //! plan of `koral-plan` (`Expr`, `CalcNode`); they are created by operator factories that the
