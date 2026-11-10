@@ -80,6 +80,7 @@ use koral_runtime::committer::CommitterOperator;
 use koral_runtime::concurrent::CompletableFuture;
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
 use koral_runtime::core::fs::StdFileSystem;
+use koral_runtime::graph::OperatorIdPair;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::operators::{Input, Output, StreamOperator, StreamOperatorParameters};
 use koral_runtime::processing_time::ProcessingTimeService;
@@ -207,8 +208,11 @@ impl CheckpointJobVertex for RestartVertex {
         "restart"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
         vec![self.operator_id]
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {

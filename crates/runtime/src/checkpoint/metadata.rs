@@ -875,8 +875,11 @@ pub fn load_and_validate_checkpoint(
 
     let mut operator_to_vertex: HashMap<OperatorId, &Arc<dyn CheckpointJobVertex>> = HashMap::new();
     for vertex in tasks {
-        for operator_id in vertex.operator_ids() {
-            operator_to_vertex.insert(operator_id, vertex);
+        for pair in vertex.operator_ids() {
+            operator_to_vertex.insert(pair.generated_operator_id(), vertex);
+            if let Some(user_defined) = pair.user_defined_operator_id() {
+                operator_to_vertex.insert(user_defined, vertex);
+            }
         }
     }
 

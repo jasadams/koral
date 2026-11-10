@@ -33,6 +33,7 @@ use crate::checkpoint::restore::JobManagerTaskRestore;
 use crate::concurrent::CompletableFuture;
 use crate::coordination::ExecutionAttemptId;
 use crate::executor_notifier::Executor;
+use crate::graph::OperatorIdPair;
 use crate::jobgraph::{ExecutionState, JobEdge, JobVertexId, OperatorId};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,8 +44,9 @@ pub trait CheckpointJobVertex: Send + Sync {
 
     fn name(&self) -> &str;
 
-    /// The operators that run in this vertex.
-    fn operator_ids(&self) -> Vec<OperatorId>;
+    /// Flink `ExecutionJobVertex.getOperatorIDs`: one pair for each operator that runs in this
+    /// vertex.
+    fn operator_ids(&self) -> Vec<OperatorIdPair>;
 
     /// Flink's `isInputVertex`: a vertex with no inputs.
     fn is_input_vertex(&self) -> bool;

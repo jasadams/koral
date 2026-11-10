@@ -56,6 +56,7 @@ use koral_runtime::coordination::{
 };
 use koral_runtime::core::fs::StdFileSystem;
 use koral_runtime::executor_notifier::{Executor, ScheduledExecutor};
+use koral_runtime::graph::OperatorIdPair;
 use koral_runtime::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use koral_runtime::operators::{
     OperatorEventHandler, Output, StreamOperator, StreamOperatorParameters,
@@ -329,8 +330,11 @@ impl CheckpointJobVertex for SourceVertex {
         "kafka-source"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
         vec![SOURCE_OP]
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {

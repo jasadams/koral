@@ -50,6 +50,7 @@ use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason, Che
 use crate::concurrent::CompletableFuture;
 use crate::coordination::{ExecutionAttemptId, JobId, OperatorEvent};
 use crate::executor_notifier::Executor;
+use crate::graph::OperatorIdPair;
 use crate::jobgraph::{ExecutionState, JobVertexId, OperatorId};
 use crate::operators::{OperatorError, StreamOperator};
 use crate::state::{CheckpointStorageAccess, TaskStateManagerImpl};
@@ -180,8 +181,9 @@ pub struct TaskConfiguration {
     pub execution_id: ExecutionAttemptId,
     pub vertex_id: JobVertexId,
     pub vertex_name: String,
-    /// The operators of the task's chain: the operator ids of its job vertex.
-    pub operator_ids: Vec<OperatorId>,
+    /// The operators of the task's chain: the operator ids of its job vertex
+    /// (`ExecutionJobVertex.getOperatorIDs`).
+    pub operator_ids: Vec<OperatorIdPair>,
     pub subtask_index: usize,
     pub parallelism: usize,
     pub max_parallelism: i32,
@@ -819,7 +821,7 @@ impl CheckpointJobVertex for TaskVertex {
         &self.task.configuration.vertex_name
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
         self.task.configuration.operator_ids.clone()
     }
 

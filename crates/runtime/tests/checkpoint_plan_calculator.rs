@@ -29,6 +29,7 @@ use koral_runtime::checkpoint::{
 use koral_runtime::concurrent::{CompletableFuture, FutureError};
 use koral_runtime::coordination::{ExecutionAttemptId, JobId};
 use koral_runtime::executor_notifier::Executor;
+use koral_runtime::graph::OperatorIdPair;
 use koral_runtime::jobgraph::{
     DistributionPattern, ExecutionState, JobEdge, JobVertexId, OperatorId,
 };
@@ -80,8 +81,14 @@ impl CheckpointJobVertex for TestVertex {
         &self.name
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
-        self.operators.lock().unwrap().clone()
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
+        self.operators
+            .lock()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {
@@ -510,8 +517,11 @@ impl CheckpointJobVertex for PanicVertex {
         "panic"
     }
 
-    fn operator_ids(&self) -> Vec<OperatorId> {
+    fn operator_ids(&self) -> Vec<OperatorIdPair> {
         Vec::new()
+            .into_iter()
+            .map(OperatorIdPair::generated_id_only)
+            .collect()
     }
 
     fn is_input_vertex(&self) -> bool {

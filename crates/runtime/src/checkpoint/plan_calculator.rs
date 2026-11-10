@@ -42,6 +42,7 @@ use crate::checkpoint::plan::{
 use crate::checkpoint::value::{CheckpointException, CheckpointFailureReason};
 use crate::concurrent::CompletableFuture;
 use crate::coordination::JobId;
+use crate::graph::OperatorIdPair;
 use crate::jobgraph::{DistributionPattern, ExecutionState, JobEdge, JobVertexId, OperatorId};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -104,7 +105,11 @@ impl DefaultCheckpointPlan {
                 .first()
                 .expect("a job vertex reported fully finished has at least one task")
                 .max_parallelism();
-            for operator_id in vertex.operator_ids() {
+            for operator_id in vertex
+                .operator_ids()
+                .iter()
+                .map(OperatorIdPair::generated_operator_id)
+            {
                 if let Some(existing) = operator_states.get(&operator_id)
                     && existing.has_subtask_states()
                 {
@@ -135,7 +140,11 @@ impl DefaultCheckpointPlan {
                 .first()
                 .expect("a job vertex with a finished task has at least one task")
                 .max_parallelism();
-            for operator_id in vertex.operator_ids() {
+            for operator_id in vertex
+                .operator_ids()
+                .iter()
+                .map(OperatorIdPair::generated_operator_id)
+            {
                 if operator_states
                     .get(&operator_id)
                     .is_some_and(OperatorState::is_fully_finished)

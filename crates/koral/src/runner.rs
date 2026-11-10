@@ -512,12 +512,14 @@ impl Run {
                 execution_id: ExecutionAttemptId::new(0, 0),
                 vertex_id: JobVertexId::new_random(),
                 vertex_name: "job".to_owned(),
-                operator_ids: vec![
+                operator_ids: [
                     SOURCE_OPERATOR,
                     PROJECTION_OPERATOR,
                     WRITER_OPERATOR,
                     COMMITTER_OPERATOR,
-                ],
+                ]
+                .map(koral_runtime::graph::OperatorIdPair::generated_id_only)
+                .to_vec(),
                 subtask_index: 0,
                 parallelism: 1,
                 max_parallelism: 128,

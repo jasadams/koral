@@ -410,7 +410,8 @@ impl PendingCheckpoint {
                 .report_task_finished_on_restore(Arc::clone(&task));
         } else {
             let job_vertex = task.job_vertex();
-            for operator_id in job_vertex.operator_ids() {
+            for operator_id_pair in job_vertex.operator_ids() {
+                let operator_id = operator_id_pair.generated_operator_id();
                 let operator_state =
                     state.operator_states.entry(operator_id).or_insert_with(|| {
                         OperatorState::new(
