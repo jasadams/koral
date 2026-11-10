@@ -118,11 +118,13 @@ pub trait OperatorTranslator: Send + Sync {
 }
 
 /// The translators by kind of node. The source and the sink translators are the connector
-/// translators of this crate; the projection's is registered by whoever owns the projection
-/// operator.
+/// translators of this crate; those of the projection, the Calc and the watermark assigner are
+/// registered by whoever owns those operators.
 pub struct OperatorTranslators {
     source: Arc<dyn OperatorTranslator>,
     projection: Option<Arc<dyn OperatorTranslator>>,
+    calc: Option<Arc<dyn OperatorTranslator>>,
+    watermark_assigner: Option<Arc<dyn OperatorTranslator>>,
     sink: Arc<dyn OperatorTranslator>,
 }
 
@@ -131,6 +133,8 @@ impl Default for OperatorTranslators {
         Self {
             source: Arc::new(SourceTranslator),
             projection: None,
+            calc: None,
+            watermark_assigner: None,
             sink: Arc::new(SinkTranslator),
         }
     }
@@ -147,6 +151,18 @@ impl OperatorTranslators {
         self
     }
 
+    /// Registers the translator of the Calc node.
+    pub fn with_calc(mut self, translator: Arc<dyn OperatorTranslator>) -> Self {
+        self.calc = Some(translator);
+        self
+    }
+
+    /// Registers the translator of the watermark assigner node.
+    pub fn with_watermark_assigner(mut self, translator: Arc<dyn OperatorTranslator>) -> Self {
+        self.watermark_assigner = Some(translator);
+        self
+    }
+
     fn of(
         &self,
         binding: &OperatorBinding,
@@ -157,6 +173,14 @@ impl OperatorTranslators {
                 .projection
                 .as_ref()
                 .ok_or(TranslateError::NoTranslator("projection")),
+            OperatorBinding::Calc(_) => self
+                .calc
+                .as_ref()
+                .ok_or(TranslateError::NoTranslator("calc")),
+            OperatorBinding::WatermarkAssigner(_) => self
+                .watermark_assigner
+                .as_ref()
+                .ok_or(TranslateError::NoTranslator("watermark assigner")),
             OperatorBinding::Sink(_) => Ok(&self.sink),
         }
     }

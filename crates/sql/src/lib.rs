@@ -17,7 +17,7 @@ mod translate;
 mod types;
 
 pub use catalog::{Catalog, CatalogTable, DEFAULT_CATALOG, DEFAULT_DATABASE};
-pub use changelog::{infer_changelog_modes, sink_accepts};
+pub use changelog::{filtered, infer_changelog_modes, sink_accepts};
 pub use error::SqlError;
 pub use job_plan::JobPlan;
 pub use script::{

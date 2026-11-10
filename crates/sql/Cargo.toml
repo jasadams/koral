@@ -7,14 +7,12 @@ license = "Apache-2.0"
 
 [dependencies]
 koral-types.workspace = true
+koral-connector-api.workspace = true
 koral-plan.workspace = true
 koral-table-factory.workspace = true
 koral-runtime.workspace = true
 arrow-schema.workspace = true
 sqlparser.workspace = true
-
-[dev-dependencies]
-koral-connector-api.workspace = true
 
 [lints]
 workspace = true

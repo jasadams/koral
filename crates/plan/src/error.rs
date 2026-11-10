@@ -61,6 +61,9 @@ pub enum PlanError {
     IncompleteColumns(String),
     /// Two schemas that must line up across an edge do not.
     SchemaMismatch(String),
+    /// A scalar expression is not well typed, or does not fit the schema it reads (what
+    /// Flink's planner refuses with `SqlValidatorException`).
+    InvalidExpression(String),
 }
 
 impl fmt::Display for PlanError {
@@ -110,6 +113,7 @@ impl fmt::Display for PlanError {
             }
             Self::IncompleteColumns(detail) => f.write_str(detail),
             Self::SchemaMismatch(detail) => write!(f, "schema mismatch: {detail}"),
+            Self::InvalidExpression(detail) => write!(f, "invalid expression: {detail}"),
         }
     }
 }

@@ -21,7 +21,9 @@
 #![forbid(unsafe_code)]
 
 mod binding;
+mod calc;
 mod error;
+mod expr;
 mod graph;
 mod schema;
 
@@ -30,6 +32,8 @@ pub use binding::{
     ConnectorDefinition, ConnectorRole, ConnectorVersions, SchemaFingerprint, SinkNode, SourceNode,
     TableDeclaration, VersionKind,
 };
+pub use calc::{CalcNode, ProjectedColumn, WatermarkAssignerNode};
 pub use error::PlanError;
+pub use expr::{Expr, ExprKind, Function, Literal, TrimMode};
 pub use graph::{NodeId, OperatorBinding, OperatorGraph, OperatorGraphBuilder, OperatorNode};
 pub use schema::{ColumnProjection, MappedColumn, SchemaMapping};
