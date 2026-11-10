@@ -38,6 +38,14 @@ impl OperatorId {
         self.0
     }
 
+    /// Flink `new OperatorID(byte[] bytes)`: the 16 bytes of an operator hash, the first eight
+    /// as the lower part and the last eight as the upper part, each big endian, as
+    /// `AbstractID(byte[])` reads them. This is how an operator's hash is its id.
+    pub fn from_bytes(bytes: [u8; AbstractId::SIZE]) -> Self {
+        let id = AbstractId::from_bytes(bytes);
+        Self::from_parts(id.lower_part() as i64, id.upper_part() as i64)
+    }
+
     /// Flink `AbstractID.getLowerPart`: the low 64 bits of the 128-bit
     /// value. `OperatorId` is a bare `u128`, not built on this crate's own
     /// `AbstractId`, so this is its own packing, not a conversion from that

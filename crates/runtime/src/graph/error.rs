@@ -50,9 +50,13 @@ pub enum GraphError {
     HashCollision { uid: String },
     /// `Transformation.setUidHash`: not 32 hexadecimal digits.
     InvalidUidHash { hash: String },
+    /// `OperatorIDPair`: an empty operator name or uid.
+    EmptyText { what: &'static str },
     /// `OperatorValidationUtils.validateParallelism`: a parallelism that is neither the default
     /// nor positive.
     InvalidParallelism { parallelism: i32 },
+    /// `KeyGroupRangeAssignment.checkParallelismPreconditions`: not within `1..=2^15`.
+    ParallelismNotWithinBounds { parallelism: i32 },
     /// `Transformation.setMaxParallelism`: outside `1..=2^15`.
     InvalidMaxParallelism { max_parallelism: i32 },
     /// A broken invariant of the graph (Flink's `IllegalStateException`).
@@ -93,9 +97,14 @@ impl fmt::Display for GraphError {
                 formatter,
                 "Node hash must be a 32 character String that describes a hex code. Found: {hash}"
             ),
+            Self::EmptyText { what } => write!(formatter, "Empty string {what} is not allowed"),
             Self::InvalidParallelism { parallelism } => write!(
                 formatter,
                 "The parallelism of an operator must be at least 1 (or the default, -1). Found: {parallelism}"
+            ),
+            Self::ParallelismNotWithinBounds { parallelism } => write!(
+                formatter,
+                "Operator parallelism not within bounds: {parallelism}"
             ),
             Self::InvalidMaxParallelism { max_parallelism } => write!(
                 formatter,

@@ -25,7 +25,7 @@
 use koral_runtime::graph::ChainingStrategy;
 use koral_runtime::graph::{
     ElementType, GraphConfig, StreamGraphGenerator, StreamGraphHasher, StreamGraphHasherV2,
-    StreamGraphUserHashHasher, StreamOperatorFactory, Transformation,
+    StreamGraphUserHashHasher, StreamOperatorFactory, StreamingJobGraphGenerator, Transformation,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -111,6 +111,8 @@ fn hashes(scenario: &str, leaves: Vec<Arc<Transformation>>) -> Vec<String> {
             )
         })
         .collect();
+    let job_graph =
+        StreamingJobGraphGenerator::create_job_graph(&graph).expect("the job graph generates");
     lines.extend(user_hashes.iter().map(|(id, hash)| {
         let node = graph.get_stream_node(*id).unwrap();
         format!(
@@ -119,6 +121,38 @@ fn hashes(scenario: &str, leaves: Vec<Arc<Transformation>>) -> Vec<String> {
             hex(hash)
         )
     }));
+    let sorted = job_graph
+        .vertices_sorted_topologically_from_sources()
+        .expect("the job graph is acyclic");
+    for (index, vertex) in sorted.iter().enumerate() {
+        lines.push(format!(
+            "{scenario}\tparallelism\t{index}\t{}\t{}",
+            vertex.parallelism(),
+            vertex.max_parallelism()
+        ));
+        for consumer in vertex.consumers() {
+            let target = sorted
+                .iter()
+                .position(|other| other.id() == *consumer)
+                .unwrap();
+            lines.push(format!("{scenario}\tedge\t{index}\t{target}"));
+        }
+        lines.push(format!(
+            "{scenario}\tvertex\t{index}\t{}\t{}",
+            vertex.id(),
+            vertex.name()
+        ));
+        for pair in vertex.operator_ids() {
+            lines.push(format!(
+                "{scenario}\toperator\t{index}\t{}\t{}\t{}\t{}",
+                pair.generated_operator_id(),
+                pair.user_defined_operator_id()
+                    .map_or("-".to_owned(), |id| id.to_string()),
+                pair.user_defined_operator_name().unwrap_or("-"),
+                pair.user_defined_operator_uid().unwrap_or("-"),
+            ));
+        }
+    }
     lines
 }
 
@@ -185,6 +219,24 @@ fn scenarios() -> Vec<String> {
         lines.extend(hashes("fan_out_uids", vec![a, b]));
     }
     {
+        let c = {
+            let b = Arc::new(operator(&map(&source(), "a"), "b").start_new_chain());
+            map(&b, "c")
+        };
+        let y = {
+            let x = Arc::new(operator(&source(), "x").disable_chaining());
+            map(&x, "y")
+        };
+        lines.extend(hashes("two_sources", vec![c, y]));
+    }
+    {
+        let s = source();
+        let a = Arc::new(operator(&s, "a").start_new_chain());
+        let b = Arc::new(operator(&s, "b").start_new_chain());
+        let c = map(&source(), "c");
+        lines.extend(hashes("two_sources_fan", vec![a, b, c]));
+    }
+    {
         let s = source();
         let a = Arc::new(operator(&s, "a").disable_chaining());
         let x = map(&a, "x");
@@ -198,10 +250,30 @@ fn scenarios() -> Vec<String> {
 fn hashes_equal_flinks_line_for_line() {
     let expected: Vec<&str> = include_str!("fixtures/stream_graph_traces.txt")
         .lines()
-        .filter(|line| matches!(line.split('\t').nth(1), Some("hash" | "userhash")))
+        .filter(|line| {
+            matches!(
+                line.split('\t').nth(1),
+                Some("hash" | "userhash" | "vertex" | "operator" | "parallelism" | "edge")
+            )
+        })
         .collect();
     let actual = scenarios();
-    assert!(!expected.is_empty());
+    // A fixture without these lines could not fail the vertex, operator and edge comparison.
+    for kind in [
+        "hash",
+        "userhash",
+        "vertex",
+        "operator",
+        "parallelism",
+        "edge",
+    ] {
+        assert!(
+            expected
+                .iter()
+                .any(|line| line.split('\t').nth(1) == Some(kind)),
+            "the fixture has no {kind} line"
+        );
+    }
     assert_eq!(actual.len(), expected.len());
     for (actual, expected) in actual.iter().zip(&expected) {
         assert_eq!(actual, expected);

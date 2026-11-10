@@ -14,6 +14,7 @@ uidhash	😀 emoji uid	b174da14a8e2ebeadaa62c1b772e41f7
 linear	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 linear	hash	1	m1	570f707193e0fe32f4d86d067aba243b
 linear	hash	2	m2	b728d985904d42b0fdd945a9e3253fca
+linear	parallelism	0	1	-1
 linear	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> m1 -> m2
 linear	operator	0	b728d985904d42b0fdd945a9e3253fca	-	m2	-
 linear	operator	0	570f707193e0fe32f4d86d067aba243b	-	m1	-
@@ -22,6 +23,7 @@ inserted	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 inserted	hash	1	m0	570f707193e0fe32f4d86d067aba243b
 inserted	hash	2	m1	ba40499bacce995f15693b1735928377
 inserted	hash	3	m2	3d05135cf7d8f1375d8f655ba9d20255
+inserted	parallelism	0	1	-1
 inserted	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> m0 -> m1 -> m2
 inserted	operator	0	3d05135cf7d8f1375d8f655ba9d20255	-	m2	-
 inserted	operator	0	ba40499bacce995f15693b1735928377	-	m1	-
@@ -29,12 +31,14 @@ inserted	operator	0	570f707193e0fe32f4d86d067aba243b	-	m0	-
 inserted	operator	0	cbc357ccb763df2852fee8c4fc7d55f2	-	Source: src	-
 uid	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 uid	hash	1	m1	adf090656b210b1609ad3203d4ee7329
+uid	parallelism	0	1	-1
 uid	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> m1
 uid	operator	0	adf090656b210b1609ad3203d4ee7329	-	m1	first
 uid	operator	0	cbc357ccb763df2852fee8c4fc7d55f2	-	Source: src	-
 uid_first_of_two	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 uid_first_of_two	hash	1	m1	adf090656b210b1609ad3203d4ee7329
 uid_first_of_two	hash	2	m2	4dd73991688cb79400ac1aac4d7168d8
+uid_first_of_two	parallelism	0	1	-1
 uid_first_of_two	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> m1 -> m2
 uid_first_of_two	operator	0	4dd73991688cb79400ac1aac4d7168d8	-	m2	-
 uid_first_of_two	operator	0	adf090656b210b1609ad3203d4ee7329	-	m1	first
@@ -43,6 +47,7 @@ uid_hash	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 uid_hash	hash	1	m1	570f707193e0fe32f4d86d067aba243b
 uid_hash	hash	2	m2	b728d985904d42b0fdd945a9e3253fca
 uid_hash	userhash	m1	00112233445566778899aabbccddeeff
+uid_hash	parallelism	0	1	-1
 uid_hash	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> m1 -> m2
 uid_hash	operator	0	b728d985904d42b0fdd945a9e3253fca	-	m2	-
 uid_hash	operator	0	570f707193e0fe32f4d86d067aba243b	00112233445566778899aabbccddeeff	m1	-
@@ -51,6 +56,7 @@ uid_and_hash	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 uid_and_hash	hash	1	m1	adf090656b210b1609ad3203d4ee7329
 uid_and_hash	hash	2	m2	4dd73991688cb79400ac1aac4d7168d8
 uid_and_hash	userhash	m1	00112233445566778899aabbccddeeff
+uid_and_hash	parallelism	0	1	-1
 uid_and_hash	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> m1 -> m2
 uid_and_hash	operator	0	4dd73991688cb79400ac1aac4d7168d8	-	m2	-
 uid_and_hash	operator	0	adf090656b210b1609ad3203d4ee7329	00112233445566778899aabbccddeeff	m1	first
@@ -59,9 +65,12 @@ new_chain	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 new_chain	hash	1	m1	7df19f87deec5680128845fd9a6ca18d
 new_chain	hash	2	m2	90bea66de1c231edf33913ecd54406c1
 new_chain	hash	3	m3	17fbfcaabad45985bbdf4da0490487e3
+new_chain	parallelism	0	1	-1
+new_chain	edge	0	1
 new_chain	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> m1
 new_chain	operator	0	7df19f87deec5680128845fd9a6ca18d	-	m1	-
 new_chain	operator	0	cbc357ccb763df2852fee8c4fc7d55f2	-	Source: src	-
+new_chain	parallelism	1	1	-1
 new_chain	vertex	1	90bea66de1c231edf33913ecd54406c1	m2 -> m3
 new_chain	operator	1	17fbfcaabad45985bbdf4da0490487e3	-	m3	-
 new_chain	operator	1	90bea66de1c231edf33913ecd54406c1	-	m2	-
@@ -69,17 +78,23 @@ no_chain	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 no_chain	hash	1	m1	7df19f87deec5680128845fd9a6ca18d
 no_chain	hash	2	m2	9dd63673dd41ea021b896d5203f3ba7c
 no_chain	hash	3	m3	1a936cb48657826a536f331e9fb33b5e
+no_chain	parallelism	0	1	-1
+no_chain	edge	0	1
 no_chain	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> m1
 no_chain	operator	0	7df19f87deec5680128845fd9a6ca18d	-	m1	-
 no_chain	operator	0	cbc357ccb763df2852fee8c4fc7d55f2	-	Source: src	-
+no_chain	parallelism	1	1	-1
+no_chain	edge	1	2
 no_chain	vertex	1	9dd63673dd41ea021b896d5203f3ba7c	m2
 no_chain	operator	1	9dd63673dd41ea021b896d5203f3ba7c	-	m2	-
+no_chain	parallelism	2	1	-1
 no_chain	vertex	2	1a936cb48657826a536f331e9fb33b5e	m3
 no_chain	operator	2	1a936cb48657826a536f331e9fb33b5e	-	m3	-
 fan_out	hash	0	Source: src	e3dfc0d7e9ecd8a43f85f0b68ebf3b80
 fan_out	hash	1	a	55ed089c8063510c7ff35d8fe8aecfff
 fan_out	hash	2	b	0e90f93dd6c2bfc9de34a6a7c1979ccc
 fan_out	hash	3	c	89d5a3fa8dd4d7a196d2f8eb5dd71dee
+fan_out	parallelism	0	1	-1
 fan_out	vertex	0	e3dfc0d7e9ecd8a43f85f0b68ebf3b80	Source: src -> (a, b -> c)
 fan_out	operator	0	55ed089c8063510c7ff35d8fe8aecfff	-	a	-
 fan_out	operator	0	89d5a3fa8dd4d7a196d2f8eb5dd71dee	-	c	-
@@ -88,20 +103,73 @@ fan_out	operator	0	e3dfc0d7e9ecd8a43f85f0b68ebf3b80	-	Source: src	-
 fan_out_uids	hash	0	Source: src	e3dfc0d7e9ecd8a43f85f0b68ebf3b80
 fan_out_uids	hash	1	a	1f29ed0d64ee70e10a5f2b840f00fda7
 fan_out_uids	hash	2	b	e6847a4a7e5a58b6221a13e149fbe218
+fan_out_uids	parallelism	0	1	-1
 fan_out_uids	vertex	0	e3dfc0d7e9ecd8a43f85f0b68ebf3b80	Source: src -> (a, b)
 fan_out_uids	operator	0	1f29ed0d64ee70e10a5f2b840f00fda7	-	a	ua
 fan_out_uids	operator	0	e6847a4a7e5a58b6221a13e149fbe218	-	b	ub
 fan_out_uids	operator	0	e3dfc0d7e9ecd8a43f85f0b68ebf3b80	-	Source: src	-
+two_sources	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
+two_sources	hash	1	a	2be4fe38b4ce63aa5bffc06b65e24e03
+two_sources	hash	2	b	e03d9229619566fd5d62dea3a8d25d1e
+two_sources	hash	3	c	98b7e9fd034aa647586fcd3b1c902554
+two_sources	hash	4	Source: src	feca28aff5a3958840bee985ee7de4d3
+two_sources	hash	5	x	798f7268aeb5fde00858b7c9723d65f1
+two_sources	hash	6	y	e2c299c19304b1ac67100b87e205a24c
+two_sources	parallelism	0	1	-1
+two_sources	edge	0	2
+two_sources	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> a
+two_sources	operator	0	2be4fe38b4ce63aa5bffc06b65e24e03	-	a	-
+two_sources	operator	0	cbc357ccb763df2852fee8c4fc7d55f2	-	Source: src	-
+two_sources	parallelism	1	1	-1
+two_sources	edge	1	3
+two_sources	vertex	1	feca28aff5a3958840bee985ee7de4d3	Source: src
+two_sources	operator	1	feca28aff5a3958840bee985ee7de4d3	-	Source: src	-
+two_sources	parallelism	2	1	-1
+two_sources	vertex	2	e03d9229619566fd5d62dea3a8d25d1e	b -> c
+two_sources	operator	2	98b7e9fd034aa647586fcd3b1c902554	-	c	-
+two_sources	operator	2	e03d9229619566fd5d62dea3a8d25d1e	-	b	-
+two_sources	parallelism	3	1	-1
+two_sources	edge	3	4
+two_sources	vertex	3	798f7268aeb5fde00858b7c9723d65f1	x
+two_sources	operator	3	798f7268aeb5fde00858b7c9723d65f1	-	x	-
+two_sources	parallelism	4	1	-1
+two_sources	vertex	4	e2c299c19304b1ac67100b87e205a24c	y
+two_sources	operator	4	e2c299c19304b1ac67100b87e205a24c	-	y	-
+two_sources_fan	hash	0	Source: src	bc764cd8ddf7a0cff126f51c16239658
+two_sources_fan	hash	1	a	5c51e52cde5a1c4df827ddb38fbc8da9
+two_sources_fan	hash	2	b	3b33161f86e1c8a7b9c0ab508a63177a
+two_sources_fan	hash	3	Source: src	6cdc5bb954874d922eaee11a8e7b5dd5
+two_sources_fan	hash	4	c	dc4fb4b4ad2a629edc226b32407222c2
+two_sources_fan	parallelism	0	1	-1
+two_sources_fan	edge	0	2
+two_sources_fan	edge	0	3
+two_sources_fan	vertex	0	bc764cd8ddf7a0cff126f51c16239658	Source: src
+two_sources_fan	operator	0	bc764cd8ddf7a0cff126f51c16239658	-	Source: src	-
+two_sources_fan	parallelism	1	1	-1
+two_sources_fan	vertex	1	6cdc5bb954874d922eaee11a8e7b5dd5	Source: src -> c
+two_sources_fan	operator	1	dc4fb4b4ad2a629edc226b32407222c2	-	c	-
+two_sources_fan	operator	1	6cdc5bb954874d922eaee11a8e7b5dd5	-	Source: src	-
+two_sources_fan	parallelism	2	1	-1
+two_sources_fan	vertex	2	5c51e52cde5a1c4df827ddb38fbc8da9	a
+two_sources_fan	operator	2	5c51e52cde5a1c4df827ddb38fbc8da9	-	a	-
+two_sources_fan	parallelism	3	1	-1
+two_sources_fan	vertex	3	3b33161f86e1c8a7b9c0ab508a63177a	b
+two_sources_fan	operator	3	3b33161f86e1c8a7b9c0ab508a63177a	-	b	-
 fan_out_no_chain	hash	0	Source: src	cbc357ccb763df2852fee8c4fc7d55f2
 fan_out_no_chain	hash	1	a	7df19f87deec5680128845fd9a6ca18d
 fan_out_no_chain	hash	2	x	fab4c54085fa3ee85a6e1bb1062c20af
 fan_out_no_chain	hash	3	b	268c6e26884db845b34fbed5b355f2be
 fan_out_no_chain	hash	4	y	961f812b71e0974941c334fd7d5c8da9
+fan_out_no_chain	parallelism	0	1	-1
+fan_out_no_chain	edge	0	1
 fan_out_no_chain	vertex	0	cbc357ccb763df2852fee8c4fc7d55f2	Source: src -> b -> y
 fan_out_no_chain	operator	0	961f812b71e0974941c334fd7d5c8da9	-	y	-
 fan_out_no_chain	operator	0	268c6e26884db845b34fbed5b355f2be	-	b	-
 fan_out_no_chain	operator	0	cbc357ccb763df2852fee8c4fc7d55f2	-	Source: src	-
+fan_out_no_chain	parallelism	1	1	-1
+fan_out_no_chain	edge	1	2
 fan_out_no_chain	vertex	1	7df19f87deec5680128845fd9a6ca18d	a
 fan_out_no_chain	operator	1	7df19f87deec5680128845fd9a6ca18d	-	a	-
+fan_out_no_chain	parallelism	2	1	-1
 fan_out_no_chain	vertex	2	fab4c54085fa3ee85a6e1bb1062c20af	x
 fan_out_no_chain	operator	2	fab4c54085fa3ee85a6e1bb1062c20af	-	x	-

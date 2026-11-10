@@ -94,8 +94,16 @@ public class StreamGraphDiffGen {
           scenario + "\tuserhash\t" + graph.getStreamNode(id).getOperatorName() + "\t" + hex(userHashes.get(id)));
     }
     JobGraph jobGraph = StreamingJobGraphGenerator.createJobGraph(graph);
+    List<JobVertex> sortedVertices = jobGraph.getVerticesSortedTopologicallyFromSources();
     int vertex = 0;
-    for (JobVertex v : jobGraph.getVerticesSortedTopologicallyFromSources()) {
+    for (JobVertex v : sortedVertices) {
+      System.out.println(
+          scenario + "\tparallelism\t" + vertex + "\t" + v.getParallelism() + "\t" + v.getMaxParallelism());
+      for (org.apache.flink.runtime.jobgraph.IntermediateDataSet ds : v.getProducedDataSets()) {
+        for (org.apache.flink.runtime.jobgraph.JobEdge e : ds.getConsumers()) {
+          System.out.println(scenario + "\tedge\t" + vertex + "\t" + sortedVertices.indexOf(e.getTarget()));
+        }
+      }
       System.out.println(scenario + "\tvertex\t" + vertex + "\t" + v.getID() + "\t" + v.getName());
       for (OperatorIDPair pair : v.getOperatorIDs()) {
         System.out.println(
@@ -180,6 +188,20 @@ public class StreamGraphDiffGen {
       map(s, "a").uid("ua");
       map(s, "b").uid("ub");
       print("fan_out_uids", e);
+    }
+    {
+      StreamExecutionEnvironment e = env();
+      map(map(map(source(e), "a"), "b").startNewChain(), "c");
+      map(map(source(e), "x").disableChaining(), "y");
+      print("two_sources", e);
+    }
+    {
+      StreamExecutionEnvironment e = env();
+      DataStream<Long> s1 = source(e);
+      map(s1, "a").startNewChain();
+      map(s1, "b").startNewChain();
+      map(source(e), "c");
+      print("two_sources_fan", e);
     }
     {
       StreamExecutionEnvironment e = env();
