@@ -539,19 +539,12 @@ fn derive(function: Function, args: &[Expr]) -> Result<(DataType, bool), PlanErr
         }
         Concat => {
             expect_arity(function, args, 2)?;
-            // `||` takes two strings or two byte strings.
-            let data_type = match (args[0].data_type(), args[1].data_type()) {
-                (DataType::Utf8, DataType::Utf8) => DataType::Utf8,
-                (DataType::Binary, DataType::Binary) => DataType::Binary,
-                _ => {
-                    return invalid(format!(
-                        "cannot apply || to arguments of type {}: it takes two STRINGs or two \
-                         BYTES",
-                        names(args)
-                    ));
-                }
-            };
-            Ok((data_type, any_nullable(args)))
+            // `||` takes two strings. Flink's validator also accepts two byte strings, and its code
+            // generator then fails with a `CodeGenException`, so a job that concatenates BYTES
+            // never runs there: it is refused here.
+            require_string(function, &args[0])?;
+            require_string(function, &args[1])?;
+            Ok((DataType::Utf8, any_nullable(args)))
         }
         Like => {
             if args.len() != 2 && args.len() != 3 {
@@ -686,17 +679,39 @@ fn a_type(numeric: Numeric) -> DataType {
     }
 }
 
+/// Flink adds the interval's milliseconds to the timestamp, so a `TIMESTAMP(0)` plus `INTERVAL '1.5'
+/// SECOND` carries half a second although its type has none. A `TIMESTAMP(0)` cannot hold it, so
+/// anything but a whole-seconds interval literal is refused (not in the first expression set).
+fn check_whole_seconds(timestamp: &DataType, interval: &Expr) -> Result<(), PlanError> {
+    if !matches!(timestamp, DataType::Timestamp(TimeUnit::Second, None)) {
+        return Ok(());
+    }
+    // Only an interval literal is known to be whole seconds: another interval expression (a
+    // column, a CASE or COALESCE of literals) could carry milliseconds.
+    match interval.kind() {
+        ExprKind::Literal(Literal::IntervalMillis(ms)) if ms % 1_000 == 0 => Ok(()),
+        _ => invalid(
+            "an interval that is not a whole number of seconds literal added to a TIMESTAMP(0): the \
+             result could carry milliseconds that its type cannot hold, which is not in the first \
+             expression set"
+                .into(),
+        ),
+    }
+}
+
 fn arithmetic_type(function: Function, args: &[Expr]) -> Result<DataType, PlanError> {
     let (left, right) = (args[0].data_type(), args[1].data_type());
     // A timestamp plus or minus a day-time interval keeps the timestamp's precision.
     if matches!(function, Function::Add | Function::Subtract) {
         match (left, right) {
             (DataType::Timestamp(_, None), DataType::Duration(TimeUnit::Millisecond)) => {
+                check_whole_seconds(left, &args[1])?;
                 return Ok(left.clone());
             }
             (DataType::Duration(TimeUnit::Millisecond), DataType::Timestamp(_, None))
                 if function == Function::Add =>
             {
+                check_whole_seconds(right, &args[0])?;
                 return Ok(right.clone());
             }
             _ => {}

@@ -300,13 +300,103 @@ fn the_output_can_be_presented_under_another_schema_of_the_same_types() {
 }
 
 #[test]
-fn an_expression_whose_evaluation_is_not_built_is_refused_when_the_calc_is_compiled() {
-    let sum = call(Function::Add, vec![column(0), Expr::int64(1)]);
-    let node = node(vec![("s", sum)], None);
-    let error = Calc::new(&node, node.output().clone())
-        .err()
-        .expect("refused");
-    assert!(error.to_string().contains('+'), "{error}");
+fn arithmetic_string_and_conditional_columns_are_computed_per_row() {
+    use koral_plan::TrimMode;
+    let name = || column(1);
+    let node = node(
+        vec![
+            ("next", call(Function::Add, vec![column(0), Expr::int64(1)])),
+            ("shout", call(Function::Upper, vec![name()])),
+            (
+                "label",
+                call(
+                    Function::Concat,
+                    vec![
+                        call(
+                            Function::Trim(TrimMode::Both),
+                            vec![Expr::utf8(" "), name()],
+                        ),
+                        Expr::utf8("!"),
+                    ],
+                ),
+            ),
+            (
+                "size",
+                call(
+                    Function::Case,
+                    vec![
+                        call(Function::Equal, vec![column(0), Expr::int64(1)]),
+                        Expr::utf8("one"),
+                        Expr::utf8("many"),
+                    ],
+                ),
+            ),
+            (
+                "money",
+                call(Function::Coalesce, vec![column(2), Expr::float64(0.0)]),
+            ),
+        ],
+        None,
+    );
+    let input = sample(
+        &[
+            R::new(1, Some(" ab "), Some(2.5)),
+            R::new(i64::MAX, None, None),
+        ],
+        &[(None, Some(0)), (None, Some(1))],
+    );
+    let out = calc(&node).apply(&input).unwrap().unwrap();
+    let values = out.values();
+    let next = values
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    // 9223372036854775807 + 1 wraps, as a Java long does.
+    assert_eq!((next.value(0), next.value(1)), (2, i64::MIN));
+    let shout = values
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!((shout.value(0), shout.is_null(1)), (" AB ", true));
+    let label = values
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!((label.value(0), label.is_null(1)), ("ab!", true));
+    let size = values
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!((size.value(0), size.value(1)), ("one", "many"));
+    let money = values
+        .column(4)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!((money.value(0), money.value(1)), (2.5, 0.0));
+}
+
+#[test]
+fn a_division_by_zero_fails_the_row_as_flink_does_and_a_rejected_row_is_not_evaluated() {
+    let divide = call(Function::Divide, vec![Expr::int64(1), column(0)]);
+    let node = node(vec![("q", divide)], Some(id_greater_than(0)));
+    let calc = calc(&node);
+    let zero = sample(&[R::new(0, None, None)], &[(None, Some(0))]);
+    // The filter rejects the row first, so the division is never evaluated.
+    assert!(calc.apply(&zero).unwrap().is_none());
+    // Without a filter the same row fails (`ArithmeticException: / by zero`).
+    let unfiltered = self::node(
+        vec![("q", call(Function::Divide, vec![Expr::int64(1), column(0)]))],
+        None,
+    );
+    assert_eq!(
+        self::calc(&unfiltered).apply(&zero).unwrap_err(),
+        koral_table_runtime::EvalError::DivisionByZero
+    );
 }
 
 #[test]

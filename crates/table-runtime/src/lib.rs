@@ -9,10 +9,14 @@
 //! Flink's classes and for what is not ported.
 #![forbid(unsafe_code)]
 
+mod arith;
 mod builder;
 mod calc;
+mod convert;
 mod decimal;
+mod decimal_ops;
 mod eval;
+mod strings;
 mod value;
 
 pub use calc::{Calc, CalcOperator, CalcOperatorFactory};

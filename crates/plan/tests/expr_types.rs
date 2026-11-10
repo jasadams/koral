@@ -181,6 +181,36 @@ fn a_timestamp_plus_or_minus_an_interval_keeps_its_precision() {
 }
 
 #[test]
+fn a_timestamp_of_whole_seconds_refuses_a_fractional_second_interval() {
+    let seconds = DataType::Timestamp(TimeUnit::Second, None);
+    let millis = DataType::Timestamp(TimeUnit::Millisecond, None);
+    let half = || Expr::interval_millis(1_500);
+    for function in [Function::Add, Function::Subtract] {
+        let refused = Expr::call(function, vec![column(seconds.clone()), half()]);
+        assert!(
+            matches!(&refused, Err(PlanError::InvalidExpression(m)) if m.contains("whole number of seconds")),
+            "{refused:?}"
+        );
+        assert!(Expr::call(function, vec![column(millis.clone()), half()]).is_ok());
+        assert!(
+            Expr::call(
+                function,
+                vec![column(seconds.clone()), Expr::interval_millis(2_000)]
+            )
+            .is_ok()
+        );
+    }
+    assert!(Expr::call(Function::Add, vec![half(), column(seconds.clone())]).is_err());
+    // A non-literal interval could carry milliseconds as well.
+    let either = Expr::call(
+        Function::Case,
+        vec![Expr::boolean(true), half(), Expr::interval_millis(2_000)],
+    )
+    .unwrap();
+    assert!(Expr::call(Function::Add, vec![column(seconds), either]).is_err());
+}
+
+#[test]
 fn string_functions_take_strings_and_are_null_when_an_operand_may_be() {
     let text = || column(DataType::Utf8);
     let maybe = || nullable(DataType::Utf8);

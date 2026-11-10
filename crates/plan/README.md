@@ -60,7 +60,7 @@ follow `LogicalTypeMerging` (`adjustPrecisionScale` at 38 digits), `%` has the d
 `DECIMAL` with a floating-point number is `DOUBLE`, a `TIMESTAMP` plus or minus a day-time interval
 is that `TIMESTAMP`. `tests/flink_expr_types.rs` types every expression of
 `tests/fixtures/expr_types.txt` (26,448 cases made by `ExprTypeDiffGen.java` against Flink's
-planner) and requires the same answer, or a refusal in one of seven classes it counts (a `STRING`
+planner) and requires the same answer, or a refusal in one of nine classes it counts (`BYTES || BYTES`, which Flink's validator accepts and its code generator rejects; an interval that is not a whole-seconds literal added to a `TIMESTAMP(0)`; a `STRING`
 compared with another type, which Flink casts implicitly; timestamps of two precisions compared;
 an interval compared or in arithmetic other than added to or subtracted from a timestamp; and
 `COALESCE`/`CASE` merges of a `DATE` with a `TIMESTAMP`, of an integer or decimal with a `DATE` or

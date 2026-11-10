@@ -212,6 +212,16 @@ pub fn row(type_a: &str, type_b: &str, a: &str, b: &str) -> (Arc<Schema>, Record
     (schema, batch)
 }
 
+/// Java's `uuuu`: the proleptic year with four digits, a minus sign below zero and a plus sign
+/// above 9999.
+fn year(y: i64) -> String {
+    match y {
+        0..=9999 => format!("{y:04}"),
+        10_000.. => format!("+{y}"),
+        _ => format!("-{:04}", -y),
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -261,7 +271,7 @@ pub fn canonical(value: &Value, ty: &DataType) -> String {
         Value::Binary(v) => format!("x:{}", hex(v)),
         Value::Date32(v) => {
             let (y, m, d) = civil_from_days(i64::from(*v));
-            format!("{y:04}-{m:02}-{d:02}")
+            format!("{}-{m:02}-{d:02}", year(y))
         }
         Value::Timestamp(v) => {
             let DataType::Timestamp(unit, _) = ty else {
@@ -279,7 +289,8 @@ pub fn canonical(value: &Value, ty: &DataType) -> String {
             let (y, m, d) = civil_from_days(seconds.div_euclid(86_400));
             let rest = seconds.rem_euclid(86_400);
             format!(
-                "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{nanos:09}",
+                "{}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{nanos:09}",
+                year(y),
                 rest / 3600,
                 rest % 3600 / 60,
                 rest % 60

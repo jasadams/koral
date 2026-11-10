@@ -45,4 +45,30 @@ impl Value<'_> {
             _ => None,
         }
     }
+
+    /// The value as the `float` Java widens or narrows it to (an integer, a `FLOAT`, a `DOUBLE`).
+    pub(crate) fn as_f32(&self) -> Option<f32> {
+        match self {
+            Value::Float32(v) => Some(*v),
+            Value::Float64(v) => Some(*v as f32),
+            other => other.as_i64().map(|v| v as f32),
+        }
+    }
+
+    /// The value as a `double` (an integer, a `FLOAT`, a `DOUBLE`).
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Float64(v) => Some(*v),
+            Value::Float32(v) => Some(f64::from(*v)),
+            other => other.as_i64().map(|v| v as f64),
+        }
+    }
+
+    /// The unscaled value of a decimal, or an integer as one.
+    pub(crate) fn as_i128(&self) -> Option<i128> {
+        match self {
+            Value::Decimal(v) => Some(*v),
+            other => other.as_i64().map(i128::from),
+        }
+    }
 }

@@ -7,25 +7,12 @@
 //! s)` times another has up to 76 digits). `DecimalData.fromBigDecimal` (round half up to the
 //! target scale, then NULL when the digits exceed the precision) is [`round_to`].
 
+use crate::decimal_ops::U256;
 use std::cmp::Ordering;
 
 /// 10^n for n up to 38.
 pub(crate) fn pow10(n: u32) -> u128 {
     10u128.pow(n)
-}
-
-/// `a * b` as a 256-bit number `(high, low)`.
-fn wide_mul(a: u128, b: u128) -> (u128, u128) {
-    let (a0, a1) = (a & u128::from(u64::MAX), a >> 64);
-    let (b0, b1) = (b & u128::from(u64::MAX), b >> 64);
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let middle = (p00 >> 64) + (p01 & u128::from(u64::MAX)) + (p10 & u128::from(u64::MAX));
-    let low = (p00 & u128::from(u64::MAX)) | (middle << 64);
-    let high = p11 + (p01 >> 64) + (p10 >> 64) + (middle >> 64);
-    (high, low)
 }
 
 /// Compares `a / 10^sa` with `b / 10^sb` exactly (`DecimalData.compareTo`, which is
@@ -41,8 +28,10 @@ pub(crate) fn compare(a: i128, sa: i8, b: i128, sb: i8) -> Ordering {
     // Bring both to the larger scale: the one with the smaller scale is multiplied up, in 256 bits.
     let magnitude = match sa.cmp(&sb) {
         Ordering::Equal => a.cmp(&b),
-        Ordering::Less => wide_mul(a, pow10(u32::from((sb - sa) as u8))).cmp(&(0, b)),
-        Ordering::Greater => (0, a).cmp(&wide_mul(b, pow10(u32::from((sa - sb) as u8)))),
+        Ordering::Less => U256::mul(a, pow10(u32::from((sb - sa) as u8))).cmp(&U256::from_u128(b)),
+        Ordering::Greater => {
+            U256::from_u128(a).cmp(&U256::mul(b, pow10(u32::from((sa - sb) as u8))))
+        }
     };
     if negative {
         magnitude.reverse()

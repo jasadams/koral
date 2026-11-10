@@ -39,7 +39,7 @@
 //   8 hexadecimal digits of the float's bits, or `d:` plus the 16 digits of the double's bits;
 //   DECIMAL as `BigDecimal.toPlainString()` (the scale is part of the value); STRING as `s:` plus
 //   the hexadecimal UTF-8 bytes; BYTES as `x:` plus hexadecimal; DATE as `yyyy-MM-dd`; TIMESTAMP as
-//   `yyyy-MM-ddTHH:mm:ss.nnnnnnnnn`. An error is `ERROR <exception class>`.
+//   `uuuu-MM-ddTHH:mm:ss.nnnnnnnnn` (proleptic year: `0000` is 1 BC and `+10000` has a sign). An error is `ERROR <exception class>`.
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
@@ -62,7 +62,7 @@ import org.apache.flink.util.CloseableIterator;
 public class ExprEvalDiffGen {
   static StreamExecutionEnvironment senv;
   static StreamTableEnvironment tenv;
-  static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.nnnnnnnnn");
+  static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.nnnnnnnnn");
 
   // ---- types and their values -----------------------------------------------------------
 
@@ -130,7 +130,7 @@ public class ExprEvalDiffGen {
       case "DECIMAL(38, 0)":
         return new Object[] {null, d("0"), d("1"), d("-1"), d("16777217"), d("9007199254740993"), d("99999999999999999999999999999999999999"), d("-99999999999999999999999999999999999999")};
       case "STRING":
-        return new Object[] {null, "", " ", "a", "A", "abc", "aBc ", " x ", "ß", "İ", "ΑΣ", "日本", "😀", "a%", "_b", "xxaxx", "a\nb"};
+        return new Object[] {null, "", " ", "a", "A", "abc", "aBc ", " x ", "ß", "İ", "ΑΣ", "日本", "😀", "a%", "_b", "xxaxx", "a\nb", "a\\b", "a\"b", "a!b", "a!%b", "a\\%b", "a\rb", "a\u0085b", "a\u2028b", "a\u2029b", "ab", "a_b", "a\\_b"};
       case "BYTES":
         return new Object[] {null, new byte[] {}, new byte[] {0}, new byte[] {1}, new byte[] {(byte) 0xff}, new byte[] {1, 2}, new byte[] {1, 3}};
       case "BOOLEAN": return new Object[] {null, Boolean.TRUE, Boolean.FALSE};
@@ -191,11 +191,31 @@ public class ExprEvalDiffGen {
       Object[] r = runJob(expression, ta, tb, inputs, 0, inputs.size(), results);
       type = (String) r[0];
     } catch (Throwable t) {
-      // One row at a time, so that an error in one row does not hide the others.
+      // The rows whose divisor is zero run one at a time (they fail the whole job), the rest
+      // together, so that an error in one row does not hide the others.
+      List<Integer> single = new ArrayList<>();
+      List<Integer> rest = new ArrayList<>();
       for (int i = 0; i < inputs.size(); i++) {
+        (isZero(inputs.get(i)[1]) ? single : rest).add(i);
+      }
+      List<Object[]> restInputs = new ArrayList<>();
+      for (int i : rest) restInputs.add(inputs.get(i));
+      try {
+        String[] restResults = new String[restInputs.size()];
+        Object[] r = runJob(expression, ta, tb, restInputs, 0, restInputs.size(), restResults);
+        type = (String) r[0];
+        for (int k = 0; k < rest.size(); k++) results[rest.get(k)] = restResults[k];
+      } catch (Throwable u) {
+        // Still failing: one row at a time.
+        single.addAll(rest);
+      }
+      for (int i : single) {
+        if (results[i] != null) continue;
         try {
-          Object[] r = runJob(expression, ta, tb, inputs, i, i + 1, results);
+          String[] one = new String[1];
+          Object[] r = runJob(expression, ta, tb, java.util.Collections.singletonList(inputs.get(i)), 0, 1, one);
           type = (String) r[0];
+          results[i] = one[0];
         } catch (Throwable u) {
           Throwable c = u;
           while (c.getCause() != null && c.getCause() != c) c = c.getCause();
@@ -209,6 +229,15 @@ public class ExprEvalDiffGen {
           + (tb.equals("-") ? "-" : canon(inputs.get(i)[1])) + "\t" + type + "\t" + results[i]);
     }
     return lines;
+  }
+
+  static boolean isZero(Object v) {
+    if (v == null) return false;
+    if (v instanceof Number) {
+      if (v instanceof BigDecimal) return ((BigDecimal) v).signum() == 0;
+      return ((Number) v).doubleValue() == 0.0;
+    }
+    return false;
   }
 
   static int counter = 0;
@@ -238,7 +267,7 @@ public class ExprEvalDiffGen {
 
   // ---- the specifications -----------------------------------------------------------------
 
-  static String[] NUMERIC = {"TINYINT", "INT", "BIGINT", "FLOAT", "DOUBLE", "DECIMAL(5, 2)", "DECIMAL(20, 10)", "DECIMAL(38, 0)"};
+  static String[] NUMERIC = {"TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE", "DECIMAL(5, 2)", "DECIMAL(10, 0)", "DECIMAL(20, 10)", "DECIMAL(38, 10)", "DECIMAL(38, 0)"};
   static String[] COMPARISONS = {"a = b", "a <> b", "a < b", "a <= b", "a > b", "a >= b"};
 
   public static void main(String[] args) throws Exception {
@@ -251,10 +280,15 @@ public class ExprEvalDiffGen {
       case "compare":
         for (String a : NUMERIC) for (String b : NUMERIC) {
           // The six comparisons of numbers of one type, and three of a pair.
-          boolean decimalAndFloat = (a.startsWith("DECIMAL") && (b.equals("FLOAT") || b.equals("DOUBLE")))
-              || (b.startsWith("DECIMAL") && (a.equals("FLOAT") || a.equals("DOUBLE")));
-          String[] ops = (a.equals(b) || decimalAndFloat) ? COMPARISONS : new String[] {"a = b", "a < b", "a >= b"};
-          for (String op : ops) specs.add(new String[] {op, a, b});
+          for (String op : COMPARISONS) specs.add(new String[] {op, a, b});
+        }
+        // A literal operand: the numbers of the first expression set.
+        for (String a : NUMERIC) {
+          for (String lit : new String[] {"1", "100", "1.5", "0.05", "1e0", "9007199254740993", "-1"}) {
+            specs.add(new String[] {"a = " + lit, a, "-"});
+            specs.add(new String[] {"a < " + lit, a, "-"});
+            specs.add(new String[] {"a >= " + lit, a, "-"});
+          }
         }
         for (String t : new String[] {"STRING", "BOOLEAN", "DATE", "TIMESTAMP(0)", "TIMESTAMP(3)", "TIMESTAMP(6)", "BYTES"}) {
           for (String op : COMPARISONS) specs.add(new String[] {op, t, t});
@@ -302,12 +336,57 @@ public class ExprEvalDiffGen {
         specs.add(new String[] {"a LIKE '%a'", "STRING", "-"});
         specs.add(new String[] {"a LIKE '%a%'", "STRING", "-"});
         specs.add(new String[] {"a LIKE 'a_c'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a_b'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a%b'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE '%ß%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE '_ß'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE '[a]%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a.c'", "STRING", "-"});
         specs.add(new String[] {"a LIKE '_'", "STRING", "-"});
         specs.add(new String[] {"a LIKE ''", "STRING", "-"});
         specs.add(new String[] {"a LIKE '%'", "STRING", "-"});
         specs.add(new String[] {"a LIKE 'a!%' ESCAPE '!'", "STRING", "-"});
         specs.add(new String[] {"a LIKE '!_b' ESCAPE '!'", "STRING", "-"});
         specs.add(new String[] {"a LIKE b ESCAPE '!'", "STRING", "STRING"});
+        specs.add(new String[] {"a LIKE 'a\\b_'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\b'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\\\b'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\n%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\_b'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\%b'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\\\_b'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\"b'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\"b%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\\"b%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\sb%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\0b%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\101b%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'aAb%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a%\\\\b%'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE '' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\\\b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\n%' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\%b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\"b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a!%b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a!_b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a!!b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a!' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a!x' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a_b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a%b' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a%b%' ESCAPE '!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\_b' ESCAPE '\\'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\%b' ESCAPE '\\'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a\\\\b' ESCAPE '\\'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a' ESCAPE 'ab'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a' ESCAPE ''", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a' ESCAPE '\\!'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a' ESCAPE '\"'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a_b' ESCAPE '\\'", "STRING", "-"});
+        specs.add(new String[] {"a LIKE 'a!_b%' ESCAPE '!'", "STRING", "-"});
         break;
       case "cond":
         for (String[] pair : new String[][] {{"INT", "BIGINT"}, {"INT", "DOUBLE"}, {"INT", "INT"}, {"DOUBLE", "DOUBLE"}, {"STRING", "STRING"}, {"DECIMAL(5, 2)", "INT"}, {"TIMESTAMP(0)", "TIMESTAMP(3)"}, {"BOOLEAN", "BOOLEAN"}, {"BYTES", "BYTES"}}) {

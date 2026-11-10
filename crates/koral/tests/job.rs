@@ -1045,18 +1045,38 @@ fn a_filtered_job_loses_and_duplicates_nothing_across_a_kill_and_a_restore() {
 }
 
 #[test]
-fn an_expression_the_runtime_cannot_evaluate_yet_is_refused_before_the_job_runs() {
+fn a_computed_column_reaches_the_sink_with_its_values() {
     let dir = tempfile::tempdir().unwrap();
-    let world = World::new(vec![1], true);
+    let world = World::new(vec![1, 2, 3], true);
     let engine = engine(model("m", &world));
-    // The plan types `id + 1`, and its evaluation is not built yet: translating the plan refuses.
-    let script = script("m").replace("SELECT id FROM", "SELECT id + 1 FROM");
+    // The model sink publishes its first column as it receives it.
+    let script = script("m").replace(
+        "SELECT id FROM src;",
+        "SELECT id * 10 + 1 FROM src WHERE name <> 'row-2';",
+    );
+
+    engine
+        .run_script(&script, &config(dir.path()), &StopHandle::new())
+        .unwrap();
+
+    assert_eq!(world.published(), [11, 31]);
+}
+
+#[test]
+fn an_arithmetic_error_fails_the_job_as_flinks_generated_operator_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(vec![1, 0, 3], true);
+    let engine = engine(model("m", &world));
+    let script = script("m").replace("SELECT id FROM src;", "SELECT 6 / id FROM src;");
 
     let error = engine
         .run_script(&script, &config(dir.path()), &StopHandle::new())
         .unwrap_err();
 
-    assert!(matches!(error, RunError::Graph(_)), "{error}");
-    assert!(error.to_string().contains('+'), "{error}");
-    assert!(world.events().is_empty());
+    assert!(
+        matches!(&error, RunError::Failed(cause) if cause.contains("division by zero")),
+        "{error}"
+    );
+    // The row before the failing one was never committed: the checkpoint did not complete.
+    assert_eq!(world.published(), Vec::<i64>::new());
 }

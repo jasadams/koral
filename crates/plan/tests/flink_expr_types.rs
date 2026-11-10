@@ -134,6 +134,11 @@ fn refusal_class(text: &str, a: &DataType, b: &DataType) -> Option<&'static str>
         "a = b" | "a <> b" | "a < b" | "a <= b" | "a > b" | "a >= b"
     ) || text.starts_with("NULLIF");
     let arithmetic = ["a + b", "a - b", "a * b", "a / b", "a % b"].contains(&text);
+    if text == "a || b" && matches!(a, Binary) && matches!(b, Binary) {
+        return Some(
+            "BYTES || BYTES: Flink's validator accepts it and its code generator rejects it",
+        );
+    }
     let merge = text.starts_with("COALESCE") || text.starts_with("CASE");
     if text == "-a" && interval(a) {
         return Some("unary minus of an interval");
@@ -149,6 +154,12 @@ fn refusal_class(text: &str, a: &DataType, b: &DataType) -> Option<&'static str>
     }
     if comparison && timestamp(a) && timestamp(b) && a != b {
         return Some("timestamps of two precisions compared: Flink casts to the higher");
+    }
+    let seconds = |t: &DataType| matches!(t, Timestamp(TimeUnit::Second, None));
+    if ["a + b", "a - b"].contains(&text)
+        && ((seconds(a) && interval(b)) || (interval(a) && seconds(b)))
+    {
+        return Some("an interval that is not a whole-seconds literal added to a TIMESTAMP(0)");
     }
     if merge
         && ((interval(a) && (number(b) || matches!(b, Date32) || timestamp(b)))
@@ -235,11 +246,15 @@ fn the_plans_typing_agrees_with_flinks_planner() {
             "agreed {agreed}, both refused {both_refused}, refused by design {refused_by_design}{report}"
         );
     }
-    assert_eq!(agreed, 7_781);
+    assert_eq!(agreed, 7_769);
     assert_eq!(both_refused, 16_790);
     assert_eq!(
         classes.into_iter().collect::<Vec<_>>(),
         [
+            (
+                "BYTES || BYTES: Flink's validator accepts it and its code generator rejects it",
+                3
+            ),
             (
                 "a STRING compared with another type: Flink casts it implicitly",
                 672
@@ -258,11 +273,15 @@ fn the_plans_typing_agrees_with_flinks_planner() {
                 177
             ),
             (
+                "an interval that is not a whole-seconds literal added to a TIMESTAMP(0)",
+                9
+            ),
+            (
                 "timestamps of two precisions compared: Flink casts to the higher",
                 126
             ),
             ("unary minus of an interval", 2),
         ]
     );
-    assert_eq!(refused_by_design, 1_877);
+    assert_eq!(refused_by_design, 1_889);
 }
