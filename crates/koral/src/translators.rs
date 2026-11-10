@@ -1,6 +1,5 @@
-//! The translators of the operators the composition root owns: the plan's Calc node (and, with
-//! the watermark slice, the watermark assigner) into a transformation over the operator factories
-//! of `koral-table-runtime`.
+//! The translators of the operators the composition root owns: the plan's Calc and watermark
+//! assigner nodes into transformations over the operator factories of `koral-table-runtime`.
 //!
 //! Flink's planner owns the translation of its exec nodes (`CommonExecCalc.translateToPlanInternal`
 //! builds the `CodeGenOperatorFactory` and the one-input transformation); here `koral-sql`
@@ -10,7 +9,9 @@
 use koral_plan::{OperatorBinding, OperatorNode};
 use koral_runtime::graph::Transformation;
 use koral_sql::{OperatorTranslator, TranslateError, TranslationContext};
-use koral_table_runtime::CalcOperatorFactory;
+use koral_table_runtime::{
+    CalcOperatorFactory, DEFAULT_AUTO_WATERMARK_INTERVAL_MILLIS, WatermarkAssignerOperatorFactory,
+};
 use std::sync::Arc;
 
 /// The translator of the plan's Calc node: one Calc operator over the node's input.
@@ -42,6 +43,37 @@ impl OperatorTranslator for CalcTranslator {
         let factory = CalcOperatorFactory::new(calc, output)
             .map_err(|error| TranslateError::Unsupported(error.to_string()))?;
         let transformation = Transformation::one_input(input, "Calc", Box::new(factory))?;
+        Ok(Arc::new(match node.uid() {
+            Some(uid) => transformation.with_uid(uid),
+            None => transformation,
+        }))
+    }
+}
+
+/// The translator of the plan's watermark assigner node: Flink's
+/// `StreamExecWatermarkAssigner.translateToPlanInternal`, a one-input transformation over a
+/// `WatermarkAssignerOperatorFactory`. The watermark interval is `pipeline.auto-watermark-interval`
+/// at its default; the idle timeout is the node's (`table.exec.source.idle-timeout`).
+pub struct WatermarkAssignerTranslator;
+
+impl OperatorTranslator for WatermarkAssignerTranslator {
+    fn translate(
+        &self,
+        node: &OperatorNode,
+        input: Option<Arc<Transformation>>,
+        _context: &TranslationContext<'_>,
+    ) -> Result<Arc<Transformation>, TranslateError> {
+        let OperatorBinding::WatermarkAssigner(assigner) = node.binding() else {
+            return Err(TranslateError::Invalid("not a watermark assigner"));
+        };
+        let input = input.ok_or(TranslateError::Invalid(
+            "a watermark assigner without an input",
+        ))?;
+        let factory =
+            WatermarkAssignerOperatorFactory::new(assigner, DEFAULT_AUTO_WATERMARK_INTERVAL_MILLIS)
+                .map_err(|error| TranslateError::Unsupported(error.to_string()))?;
+        let transformation =
+            Transformation::one_input(input, "WatermarkAssigner", Box::new(factory))?;
         Ok(Arc::new(match node.uid() {
             Some(uid) => transformation.with_uid(uid),
             None => transformation,

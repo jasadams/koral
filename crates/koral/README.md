@@ -197,9 +197,11 @@ fenced by each connector's own protocol.
 - A failed run returns only its error. `JobDirectory::latest_checkpoint` finds the newest
   published checkpoint (highest generation, then id; a checkpoint counts once its `_metadata` is
   published), the CLI prints it on failure, and `--restore latest` resumes from it.
-- Event time: a linear job has no event-time operator. The source output drops watermarks and
-  watermark status, the reader's record timestamps are not forwarded, and the sink writer sees no
-  timestamp and `i64::MIN` as the current watermark (`tests/job.rs`, the seam test records this).
+- Event time: the source output drops watermarks and watermark status and the reader's record
+  timestamps are not forwarded, so a table without a `WATERMARK` gives the sink writer no timestamp
+  and `i64::MIN` as the current watermark (`tests/job.rs`). A table with `WATERMARK FOR` gets a
+  watermark assigner operator after its source (`WatermarkAssignerTranslator`), and the writer sees
+  its watermarks in band; a Calc emits records without a timestamp, as Flink's does.
 - The checkpoint coordinator is shut down when the job closes, which aborts a pending checkpoint
   and disposes its partial files. Generation directories and their retained checkpoints are
   never reclaimed across runs.

@@ -16,6 +16,7 @@ crates.
 | `strings` | `LOWER`, `UPPER`, `TRIM`, `LIKE` (the quick paths and the regular-expression path) | `StringCallGen`, `BinaryStringData`, `BinaryStringDataUtil`, `LikeCallGen`, `SqlLikeChainChecker`, `SqlLikeUtils` |
 | `convert` | The implicit casts of a type merge (integer widening, to float, decimal rescaling, timestamp precision) | `generateCast` for what `LogicalTypeMerging.findCommonType` produces |
 | `decimal`, `decimal_ops` | `DECIMAL` comparison and conversion over the unscaled `i128`; exact `+ - * / %` with 256-bit intermediates and `fromBigDecimal`'s rounding | `DecimalDataUtils` |
+| `wmassigner` | `WatermarkAssignerOperator` and its factory: the watermark of each row from the `WATERMARK FOR` expression, eager and periodic emission, idleness, the end-of-input watermark | `StreamExecWatermarkAssigner`, `WatermarkAssignerOperator`, `WatermarkAssignerOperatorFactory`, `GeneratedWatermarkGenerator` |
 | `builder` | Arrow column builders for the output batch | `BoxedWrapperRowData` (the output row of the generated code) |
 
 ## How a Calc treats a change

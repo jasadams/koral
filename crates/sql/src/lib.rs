@@ -22,7 +22,8 @@ pub use changelog::{filtered, infer_changelog_modes, sink_accepts};
 pub use error::SqlError;
 pub use job_plan::JobPlan;
 pub use script::{
-    ColumnDefinition, CreateTemporaryTable, InsertSelect, SelectItem, Statement, parse_script,
+    ColumnDefinition, CreateTemporaryTable, InsertSelect, SelectItem, Statement, WatermarkClause,
+    parse_script,
 };
 pub use session::Session;
 pub use translate::{

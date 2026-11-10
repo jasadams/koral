@@ -165,6 +165,15 @@ pub(crate) fn sql_name(data_type: &DataType) -> String {
     }
 }
 
+/// A type as Flink prints a `LogicalType`: with `NOT NULL` when it is not nullable.
+pub(crate) fn sql_type(data_type: &DataType, nullable: bool) -> String {
+    match data_type {
+        DataType::Duration(_) => "INTERVAL DAY TO SECOND".into(),
+        other => LogicalType::from_arrow(other, nullable)
+            .map_or_else(|_| format!("{other}"), |logical| logical.summary_string()),
+    }
+}
+
 /// The fractional-second digits of a timestamp unit.
 pub(crate) fn precision_of(unit: TimeUnit) -> u8 {
     match unit {

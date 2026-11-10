@@ -18,7 +18,12 @@ mod decimal_ops;
 mod eval;
 mod strings;
 mod value;
+mod wmassigner;
 
 pub use calc::{Calc, CalcOperator, CalcOperatorFactory};
 pub use eval::{CompileError, EvalError, Evaluator, Row};
 pub use value::Value;
+pub use wmassigner::{
+    DEFAULT_AUTO_WATERMARK_INTERVAL_MILLIS, WatermarkAssignerOperator,
+    WatermarkAssignerOperatorFactory, calculate_processing_time_timer_interval,
+};

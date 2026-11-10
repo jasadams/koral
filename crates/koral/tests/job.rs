@@ -6,7 +6,7 @@ mod support;
 use koral::{JobConfig, JobDirectory, Outcome, RunError, StopHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use support::{Event, Fault, World, engine, model, script};
+use support::{Event, Fault, World, engine, model, script, script_with_watermark};
 
 fn config(dir: &Path) -> JobConfig {
     let mut config = JobConfig::new(dir.join("job"));
@@ -625,12 +625,12 @@ fn a_checkpoint_is_committed_before_the_source_is_told_it_completed() {
 }
 
 #[test]
-fn a_calc_emits_records_without_a_timestamp_and_watermarks_do_not_yet_flow() {
+fn a_calc_emits_records_without_a_timestamp_and_a_table_without_a_watermark_has_none() {
     // The source stamps each record (`SourceOperator`, `StreamRecord`), and the generated Calc
     // emits `outElement.replace(row)` on a `StreamRecord(null)`: the record reaches the sink writer
-    // without a timestamp (a rowtime is a column; the accepted clock stays in the change). No
-    // watermark is generated yet (the source has no `WatermarkStrategy`: the watermark assigner
-    // operator is the next slice), so the writer's current watermark stays at its initial value.
+    // without a timestamp (a rowtime is a column; the accepted clock stays in the change). The
+    // table has no `WATERMARK`, so no watermark is assigned and the writer's current watermark
+    // stays at its initial value.
     let dir = tempfile::tempdir().unwrap();
     let world = World::new(vec![1, 2], true);
     world.set_event_time(true);
@@ -640,6 +640,61 @@ fn a_calc_emits_records_without_a_timestamp_and_watermarks_do_not_yet_flow() {
 
     assert_eq!(world.published(), [1, 2]);
     assert_eq!(world.sink_contexts(), [(None, i64::MIN), (None, i64::MIN)]);
+}
+
+#[test]
+fn a_watermark_declared_in_the_ddl_reaches_the_sink_writer() {
+    // `WATERMARK FOR ts AS ts - INTERVAL '2' SECOND` over rows whose event time is `id` seconds.
+    // The assigner (`WatermarkAssignerOperator`) forwards each record and then, when the watermark
+    // has advanced by more than the 200 ms interval, emits it: the writer sees the watermark of
+    // the rows before the one it is writing. The watermark starts at 0, so the first rows (whose
+    // watermark is not above 0) emit none.
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new((1..=8).collect(), true);
+    let report = engine(model("m", &world))
+        .run_script(
+            &script_with_watermark("m"),
+            &config(dir.path()),
+            &StopHandle::new(),
+        )
+        .unwrap();
+
+    assert_eq!(report.outcome, Outcome::Finished);
+    assert_eq!(world.published(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    let watermarks: Vec<i64> = world.sink_contexts().iter().map(|(_, w)| *w).collect();
+    assert_eq!(
+        watermarks,
+        [
+            i64::MIN,
+            i64::MIN,
+            i64::MIN,
+            1_000,
+            2_000,
+            3_000,
+            4_000,
+            5_000
+        ]
+    );
+}
+
+#[test]
+fn a_watermark_and_a_filter_compose() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new((1..=8).collect(), true);
+    let script =
+        script_with_watermark("m").replace("FROM src;", "FROM src WHERE id <> 4 AND id <> 5;");
+    engine(model("m", &world))
+        .run_script(&script, &config(dir.path()), &StopHandle::new())
+        .unwrap();
+
+    // The assigner sees every row, the filter drops two after it: the watermark still advances
+    // through them (the rows that reach the sink see the watermark of the rows before them).
+    assert_eq!(world.published(), [1, 2, 3, 6, 7, 8]);
+    let watermarks: Vec<i64> = world.sink_contexts().iter().map(|(_, w)| *w).collect();
+    assert_eq!(
+        watermarks,
+        [i64::MIN, i64::MIN, i64::MIN, 3_000, 4_000, 5_000]
+    );
 }
 
 #[test]

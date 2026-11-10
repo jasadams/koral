@@ -109,6 +109,16 @@ Flink (a bare `TIMESTAMP` is `TIMESTAMP(6)` and is refused). `AS` computes progr
 timeline; it may reference another column when the source reports completeness
 explicitly. Raw event time and progress are not interchangeable.
 
+What runs today (`docs/support-matrix.md` TM2): the declaration, with an expression over the
+first expression set that has the type `TIMESTAMP(p)`, `p` from 0 to 3. The assigner follows
+the source in the plan, as Flink plans a source without watermark push-down
+(`StreamExecWatermarkAssigner`, `WatermarkAssignerOperator`): it evaluates the expression on
+every row, emits the highest value as a watermark in band once it has advanced by more than
+the 200 ms watermark interval or the periodic timer finds it advanced, fails a row whose
+rowtime is NULL, ignores upstream watermarks apart from the end of input, and emits the final
+watermark when the input ends. A session may set `table.exec.source.idle-timeout`
+(`Session::with_source_idle_timeout`) to mark a silent source idle.
+
 `EVENT_TIMESTAMP()` returns the current triggering event's timestamp. With
 an explicit `FOR`, that is the designated raw payload value, not the `AS` result.
 `EVENT_DATE()` returns the UTC date of the same timestamp. For an event at

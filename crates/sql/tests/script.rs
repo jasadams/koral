@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 fn create(sql: &str) -> CreateTemporaryTable {
     match parse_script(sql).unwrap().remove(0) {
-        Statement::CreateTemporaryTable(create) => create,
+        Statement::CreateTemporaryTable(create) => *create,
         other => panic!("not a CREATE: {other:?}"),
     }
 }
@@ -281,7 +281,6 @@ fn unsupported_create_forms_fail_with_the_construct_named() {
 fn forms_the_parser_cannot_read_are_refused() {
     for sql in [
         "CREATE TEMPORARY TABLE t (x INT, y AS x + 1)",
-        "CREATE TEMPORARY TABLE t (x INT, WATERMARK FOR x AS x)",
         "CREATE TEMPORARY TABLE t (x INT) LIKE u",
         "CREATE TEMPORARY TABLE t (x INT) WITH ('a'='b') COMMENT 'c'",
         "INSERT INTO k SELECT a FROM s FOR SYSTEM_TIME AS OF t",
@@ -289,6 +288,90 @@ fn forms_the_parser_cannot_read_are_refused() {
     ] {
         assert!(
             matches!(parse_script(sql), Err(SqlError::Syntax { .. })),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_watermark_clause_is_taken_out_of_the_column_list() {
+    for (sql, columns) in [
+        (
+            "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), y INT, WATERMARK FOR x AS x - INTERVAL '5' SECOND)",
+            2,
+        ),
+        (
+            "CREATE TEMPORARY TABLE t (WATERMARK FOR x AS x, x TIMESTAMP(3), y INT)",
+            2,
+        ),
+        (
+            "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), watermark for `x` as x, y INT)",
+            2,
+        ),
+    ] {
+        let table = create(sql);
+        assert_eq!(table.columns.len(), columns, "{sql}");
+        let clause = table.watermark.expect(sql);
+        assert_eq!(clause.column, "x", "{sql}");
+    }
+    assert!(
+        create("CREATE TEMPORARY TABLE t (x INT)")
+            .watermark
+            .is_none()
+    );
+}
+
+#[test]
+fn a_watermark_is_found_in_its_own_statement_among_empty_ones_comments_and_a_nested_expression() {
+    let statements = parse_script(
+        ";; -- a comment\nCREATE TEMPORARY TABLE a (x INT);\n/* b */ ;\n\
+         CREATE TEMPORARY TABLE b (t TIMESTAMP(3), u TIMESTAMP(3), \
+         WATERMARK FOR t AS COALESCE(t, u) - INTERVAL '1' SECOND, v INT) WITH ('k' = 'v, (w)');\n\
+         INSERT INTO b SELECT x FROM a;",
+    )
+    .unwrap();
+    let [
+        Statement::CreateTemporaryTable(a),
+        Statement::CreateTemporaryTable(b),
+        Statement::InsertSelect(_),
+    ] = &statements[..]
+    else {
+        panic!("{statements:?}")
+    };
+    assert!(a.watermark.is_none());
+    let clause = b.watermark.as_ref().expect("the second table's watermark");
+    assert_eq!(clause.column, "t");
+    assert_eq!(
+        clause.expr.to_string(),
+        "COALESCE(t, u) - INTERVAL '1' SECOND"
+    );
+    assert_eq!(b.columns.len(), 3);
+    assert_eq!(b.options.get("k").map(String::as_str), Some("v, (w)"));
+}
+
+#[test]
+fn watermark_is_not_a_clause_of_other_statements_and_a_quoted_name_is_a_column() {
+    // Not a CREATE TABLE: the parser sees an unknown word.
+    assert!(parse_script("INSERT INTO k SELECT a FROM s WATERMARK FOR a AS a").is_err());
+    // A column that is called watermark (quoted) is a column.
+    let table = create("CREATE TEMPORARY TABLE t (`WATERMARK` INT, x INT)");
+    assert!(table.watermark.is_none());
+    assert_eq!(table.columns.len(), 2);
+}
+
+#[test]
+fn a_malformed_or_repeated_watermark_is_refused() {
+    for sql in [
+        "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), WATERMARK x AS x)",
+        "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), WATERMARK FOR x)",
+        "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), WATERMARK FOR x AS x, WATERMARK FOR x AS x)",
+        "CREATE TEMPORARY TABLE t (x TIMESTAMP(3), WATERMARK FOR x AS x x)",
+    ] {
+        assert!(
+            matches!(
+                parse_script(sql),
+                Err(SqlError::Unsupported(_) | SqlError::Syntax { .. } | SqlError::Watermark(_))
+            ),
             "{sql}"
         );
     }

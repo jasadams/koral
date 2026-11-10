@@ -190,16 +190,16 @@ fn the_rowtime_and_the_expression_have_flinks_time_attribute_types() {
     // The rowtime column must be a TIMESTAMP of precision 0 to 3.
     assert!(matches!(
         WatermarkAssignerNode::new(input.clone(), 3, at(3), 0),
-        Err(PlanError::InvalidExpression(m)) if m.contains("precision")
+        Err(PlanError::InvalidWatermark(m)) if m.contains("precision")
     ));
     assert!(matches!(
         WatermarkAssignerNode::new(input.clone(), 0, at(0), 0),
-        Err(PlanError::InvalidExpression(m)) if m.contains("TIMESTAMP")
+        Err(PlanError::InvalidWatermark(m)) if m.contains("TIMESTAMP")
     ));
     // The expression has the type of the rowtime column.
     assert!(matches!(
         WatermarkAssignerNode::new(input.clone(), 1, at(0), 0),
-        Err(PlanError::InvalidExpression(_))
+        Err(PlanError::InvalidWatermark(_))
     ));
     assert!(WatermarkAssignerNode::new(input.clone(), 1, at(2), 0).is_ok());
     // Flink compares the type roots of the time field and the expression: their precisions may
@@ -209,7 +209,7 @@ fn the_rowtime_and_the_expression_have_flinks_time_attribute_types() {
     // An expression that is not a TIMESTAMP(p) with p up to 3 is refused with Flink's text.
     assert!(matches!(
         WatermarkAssignerNode::new(input.clone(), 1, at(3), 0),
-        Err(PlanError::InvalidExpression(m)) if m.contains("watermark expression type is TIMESTAMP(6)")
+        Err(PlanError::InvalidWatermark(m)) if m.contains("watermark expression type is TIMESTAMP(6)")
     ));
     assert!(matches!(
         WatermarkAssignerNode::new(input.clone(), 9, at(1), 0),

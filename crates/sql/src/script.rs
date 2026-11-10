@@ -17,7 +17,9 @@ use sqlparser::ast::{
     ObjectName, ObjectNamePart, Query, SetExpr, SqlOption, TableFactor, TableObject, Value,
 };
 use sqlparser::dialect::GenericDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use std::collections::{BTreeMap, HashSet};
 
 /// One column of a `CREATE TEMPORARY TABLE`.
@@ -28,12 +30,25 @@ pub struct ColumnDefinition {
     pub nullable: bool,
 }
 
-/// `CREATE TEMPORARY TABLE name (columns) WITH (options)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `WATERMARK FOR column AS expression`: Flink's watermark declaration. The expression is kept as
+/// the parser's syntax tree and bound against the table's own columns when the table is created.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatermarkClause {
+    /// The rowtime column.
+    pub column: String,
+    pub expr: Expr,
+    /// The line and column (1-based) of the rowtime column's name, for the message of a column
+    /// that is not defined.
+    pub position: (u64, u64),
+}
+
+/// `CREATE TEMPORARY TABLE name (columns [, WATERMARK FOR column AS expr]) WITH (options)`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateTemporaryTable {
     pub name: String,
     pub columns: Vec<ColumnDefinition>,
     pub options: BTreeMap<String, String>,
+    pub watermark: Option<WatermarkClause>,
 }
 
 /// One item of the select list: `expression [AS alias]`.
@@ -55,15 +70,220 @@ pub struct InsertSelect {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
-    CreateTemporaryTable(CreateTemporaryTable),
+    CreateTemporaryTable(Box<CreateTemporaryTable>),
     InsertSelect(InsertSelect),
 }
 
 /// Splits a script into statements (on semicolons outside strings, quoted names and
 /// comments) and checks each against the supported shapes.
 pub fn parse_script(script: &str) -> Result<Vec<Statement>, SqlError> {
-    let parsed = Parser::parse_sql(&GenericDialect {}, script).map_err(|e| syntax(e, script))?;
-    parsed.into_iter().map(statement).collect()
+    let dialect = GenericDialect {};
+    let tokens = Tokenizer::new(&dialect, script)
+        .tokenize_with_location()
+        .map_err(|e| syntax(e.into(), script))?;
+    // `sqlparser` does not read Flink's `WATERMARK FOR ... AS ...` element of a column list: it is
+    // taken out of the token stream here, and its expression is parsed on its own.
+    let (tokens, watermarks) = extract_watermarks(tokens, script)?;
+    let parsed = Parser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .map_err(|e| syntax(e, script))?;
+    let mut watermarks = watermarks.into_iter();
+    let mut next = watermarks.next();
+    let mut statements = Vec::with_capacity(parsed.len());
+    for (index, parsed) in parsed.into_iter().enumerate() {
+        let mut statement = statement(parsed)?;
+        if let Some((_, clause)) = next.take_if(|(at, _)| *at == index) {
+            match &mut statement {
+                Statement::CreateTemporaryTable(table) => table.watermark = Some(clause),
+                Statement::InsertSelect(_) => {
+                    return unsupported("WATERMARK outside a CREATE TEMPORARY TABLE");
+                }
+            }
+            next = watermarks.next();
+        }
+        statements.push(statement);
+    }
+    Ok(statements)
+}
+
+fn is_significant(token: &Token) -> bool {
+    !matches!(token, Token::Whitespace(_))
+}
+
+fn is_word(token: &Token, keyword: Keyword) -> bool {
+    matches!(token, Token::Word(word) if word.keyword == keyword)
+}
+
+/// Takes the `WATERMARK FOR column AS expr` element out of the column list of every `CREATE ...
+/// TABLE` of the token stream. Returns the remaining tokens, and for each watermark the index of
+/// its statement (statements are counted as the parser counts them: empty ones are not) and the
+/// clause. Anything that looks like a watermark and is not exactly one clause is refused.
+type Extracted = (Vec<TokenWithSpan>, Vec<(usize, WatermarkClause)>);
+
+fn extract_watermarks(tokens: Vec<TokenWithSpan>, script: &str) -> Result<Extracted, SqlError> {
+    let mut cleaned = Vec::with_capacity(tokens.len());
+    let mut found = Vec::new();
+    let mut statement_index = 0usize;
+    let mut start = 0usize;
+    while start < tokens.len() {
+        // The statement is the tokens up to the next semicolon.
+        let mut end = start;
+        while end < tokens.len() && tokens[end].token != Token::SemiColon {
+            end += 1;
+        }
+        let statement = &tokens[start..end];
+        let has_content = statement.iter().any(|t| is_significant(&t.token));
+        match watermark_element(statement)? {
+            Some((from, to)) => {
+                let element = &statement[from..to];
+                let clause = watermark_clause(element, script)?;
+                found.push((statement_index, clause));
+                // Remove the element and one neighbouring comma, so the list stays well formed.
+                let (cut_from, cut_to) = comma_around(statement, from, to);
+                cleaned.extend_from_slice(&statement[..cut_from]);
+                cleaned.extend_from_slice(&statement[cut_to..]);
+            }
+            None => cleaned.extend_from_slice(statement),
+        }
+        if has_content {
+            statement_index += 1;
+        }
+        if end < tokens.len() {
+            cleaned.push(tokens[end].clone());
+        }
+        start = end + 1;
+    }
+    Ok((cleaned, found))
+}
+
+/// The token range of the `WATERMARK FOR ...` element of the column list of a `CREATE ... TABLE`
+/// statement, if it has one. `None` for any other statement or a column list without one.
+fn watermark_element(statement: &[TokenWithSpan]) -> Result<Option<(usize, usize)>, SqlError> {
+    let significant: Vec<usize> = (0..statement.len())
+        .filter(|&i| is_significant(&statement[i].token))
+        .collect();
+    let Some(&first) = significant.first() else {
+        return Ok(None);
+    };
+    if !is_word(&statement[first].token, Keyword::CREATE) {
+        return Ok(None);
+    }
+    // CREATE [TEMPORARY] TABLE name (
+    let creates_table = significant
+        .iter()
+        .take(4)
+        .any(|&i| is_word(&statement[i].token, Keyword::TABLE));
+    if !creates_table {
+        return Ok(None);
+    }
+    let Some(open) = (0..statement.len()).find(|&i| statement[i].token == Token::LParen) else {
+        return Ok(None);
+    };
+    // The elements of the list: split at the commas of depth one, up to the matching `)`.
+    let mut depth = 0usize;
+    let mut element_start = open + 1;
+    let mut element = None;
+    for i in open..statement.len() {
+        match &statement[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    consider(statement, element_start, i, &mut element)?;
+                    break;
+                }
+            }
+            Token::Comma if depth == 1 => {
+                consider(statement, element_start, i, &mut element)?;
+                element_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(element)
+}
+
+/// Records `statement[from..to]` as the watermark element if it is one; a second one is refused.
+fn consider(
+    statement: &[TokenWithSpan],
+    from: usize,
+    to: usize,
+    element: &mut Option<(usize, usize)>,
+) -> Result<(), SqlError> {
+    let mut words = statement[from..to]
+        .iter()
+        .filter(|t| is_significant(&t.token));
+    let starts_watermark = words
+        .next()
+        .is_some_and(|t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("WATERMARK")));
+    if starts_watermark {
+        if element.is_some() {
+            return Err(SqlError::Watermark(
+                "Multiple WATERMARK statements is not supported yet.".to_owned(),
+            ));
+        }
+        *element = Some((from, to));
+    }
+    Ok(())
+}
+
+/// The range to cut for the element `from..to`: with the comma before it if there is one, else the
+/// one after it.
+fn comma_around(statement: &[TokenWithSpan], from: usize, to: usize) -> (usize, usize) {
+    let before = (0..from)
+        .rev()
+        .find(|&i| is_significant(&statement[i].token));
+    if let Some(i) = before.filter(|&i| statement[i].token == Token::Comma) {
+        return (i, to);
+    }
+    let after = (to..statement.len()).find(|&i| is_significant(&statement[i].token));
+    match after.filter(|&i| statement[i].token == Token::Comma) {
+        Some(i) => (from, i + 1),
+        None => (from, to),
+    }
+}
+
+/// Parses `WATERMARK FOR column AS expression`.
+fn watermark_clause(element: &[TokenWithSpan], script: &str) -> Result<WatermarkClause, SqlError> {
+    let tokens: Vec<&TokenWithSpan> = element
+        .iter()
+        .filter(|t| is_significant(&t.token))
+        .collect();
+    let bad = || {
+        SqlError::Unsupported(
+            "a WATERMARK that is not WATERMARK FOR <column> AS <expression>".to_owned(),
+        )
+    };
+    let [_, for_token, column, as_token, expression @ ..] = tokens.as_slice() else {
+        return Err(bad());
+    };
+    if !is_word(&for_token.token, Keyword::FOR) || !is_word(&as_token.token, Keyword::AS) {
+        return Err(bad());
+    }
+    let Token::Word(word) = &column.token else {
+        return Err(bad());
+    };
+    let position = (column.span.start.line, column.span.start.column);
+    let column = name(&Ident {
+        value: word.value.clone(),
+        quote_style: word.quote_style,
+        span: column.span,
+    })?;
+    if expression.is_empty() {
+        return Err(bad());
+    }
+    let mut parser = Parser::new(&GenericDialect {})
+        .with_tokens_with_locations(expression.iter().map(|t| (*t).clone()).collect());
+    let expr = parser.parse_expr().map_err(|e| syntax(e, script))?;
+    if parser.peek_token().token != Token::EOF {
+        return unsupported("a WATERMARK expression followed by more text");
+    }
+    Ok(WatermarkClause {
+        column,
+        expr,
+        position,
+    })
 }
 
 fn unsupported<T>(what: impl Into<String>) -> Result<T, SqlError> {
@@ -113,7 +333,7 @@ fn syntax(error: ParserError, script: &str) -> SqlError {
 fn statement(statement: ast::Statement) -> Result<Statement, SqlError> {
     match statement {
         ast::Statement::CreateTable(create) => {
-            create_table(create).map(Statement::CreateTemporaryTable)
+            create_table(create).map(|t| Statement::CreateTemporaryTable(Box::new(t)))
         }
         ast::Statement::Insert(insert) => insert_select(insert).map(Statement::InsertSelect),
         other => {
@@ -538,6 +758,7 @@ fn create_table(create: CreateTable) -> Result<CreateTemporaryTable, SqlError> {
         name: table,
         columns,
         options,
+        watermark: None,
     })
 }
 

@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use koral::{Engine, EngineBuilder};
 use koral_connector_api::config::{ConfigOption, ConfigOptions};
 use koral_connector_api::eventtime::Watermark;
@@ -567,6 +567,7 @@ pub fn source_schema() -> Arc<BoundSchema> {
     schema(&[
         ("name", DataType::Utf8, true),
         ("id", DataType::Int64, false),
+        ("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true),
     ])
 }
 
@@ -585,7 +586,7 @@ fn schema(columns: &[(&str, DataType, bool)]) -> Arc<BoundSchema> {
     Arc::new(BoundSchema::new(Arc::new(arrow), ids).unwrap())
 }
 
-/// One insert of `("row-<row>", row)`.
+/// One insert of `("row-<row>", row, row seconds)`.
 fn source_change(row: i64, ordinal: u128) -> Change {
     let schema = source_schema();
     let values = RecordBatch::try_new(
@@ -593,6 +594,10 @@ fn source_change(row: i64, ordinal: u128) -> Change {
         vec![
             Arc::new(StringArray::from(vec![format!("row-{row}")])),
             Arc::new(Int64Array::from(vec![row])),
+            // The event time of a row is `row` seconds.
+            Arc::new(arrow_array::TimestampMillisecondArray::from(vec![
+                row * 1_000,
+            ])),
         ],
     )
     .unwrap();
@@ -948,10 +953,18 @@ pub fn model(id: &'static str, world: &Arc<World>) -> ModelConnector {
 /// A script copying `id` from the source table to the sink table.
 pub fn script(id: &str) -> String {
     format!(
-        "CREATE TEMPORARY TABLE src (name STRING, id BIGINT NOT NULL) \
+        "CREATE TEMPORARY TABLE src (name STRING, id BIGINT NOT NULL, ts TIMESTAMP(3)) \
          WITH ('connector' = '{id}', 'path' = '/in'); \
          CREATE TEMPORARY TABLE snk (k BIGINT NOT NULL) \
          WITH ('connector' = '{id}', 'path' = '/out'); \
          INSERT INTO snk SELECT id FROM src;"
+    )
+}
+
+/// The model's script with a `WATERMARK` on the event time of its rows: a bounded delay of 2 s.
+pub fn script_with_watermark(id: &str) -> String {
+    script(id).replace(
+        "ts TIMESTAMP(3))",
+        "ts TIMESTAMP(3), WATERMARK FOR ts AS ts - INTERVAL '2' SECOND)",
     )
 }

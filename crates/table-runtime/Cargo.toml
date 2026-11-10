@@ -13,5 +13,8 @@ koral-runtime.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 
+[dev-dependencies]
+koral-runtime = { workspace = true, features = ["test-utils"] }
+
 [lints]
 workspace = true

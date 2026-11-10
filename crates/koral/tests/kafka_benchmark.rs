@@ -40,13 +40,41 @@ fn env_number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn script(broker: &Broker, source: &str, sink: &str, bounded: bool) -> String {
-    kafka_support::script(
+/// The job measured: the passthrough, or the same job through a Calc with a filter and a
+/// computed column (`UPPER` and a comparison over the id and a NULL test per row).
+#[derive(Clone, Copy)]
+enum Variant {
+    Passthrough,
+    Calc,
+}
+
+impl Variant {
+    fn query(self) -> &'static str {
+        match self {
+            Variant::Passthrough => "SELECT attr_1, attr_2 FROM source",
+            Variant::Calc => {
+                "SELECT UPPER(attr_1), attr_2 FROM source WHERE id >= 0 AND attr_3 IS NOT NULL"
+            }
+        }
+    }
+
+    /// The first output column of the record produced for `i`.
+    fn first(self, i: usize) -> String {
+        match self {
+            Variant::Passthrough => format!("a1-{i}"),
+            Variant::Calc => format!("A1-{i}"),
+        }
+    }
+}
+
+fn script(broker: &Broker, source: &str, sink: &str, bounded: bool, variant: Variant) -> String {
+    kafka_support::script_with_query(
         &broker.bootstrap_servers(),
         source,
         sink,
         &format!("bench-{sink}"),
         bounded,
+        variant.query(),
     )
 }
 
@@ -87,6 +115,16 @@ fn report(label: &str, mut latencies: Vec<Duration>) {
 #[test]
 #[ignore = "a benchmark: needs podman and the apache/kafka image"]
 fn throughput() {
+    throughput_of(Variant::Passthrough);
+}
+
+#[test]
+#[ignore = "a benchmark: needs podman and the apache/kafka image"]
+fn throughput_through_a_calc() {
+    throughput_of(Variant::Calc);
+}
+
+fn throughput_of(variant: Variant) {
     let records = env_number("KORAL_BENCH_RECORDS", 200_000) as usize;
     let broker = Broker::start_for_throughput();
     let (source, sink) = ("bench-in", "bench-out");
@@ -103,7 +141,7 @@ fn throughput() {
     broker.flush(&producer);
 
     let directory = tempfile::tempdir().unwrap();
-    let script = script(&broker, source, sink, true);
+    let script = script(&broker, source, sink, true, variant);
     let started = Instant::now();
     let job = builtin_engine()
         .run_script(
@@ -120,13 +158,17 @@ fn throughput() {
     for (i, record) in written.iter().enumerate() {
         assert_eq!(
             record.value.as_deref(),
-            Some(format!("a1-{i},a2-{i}").as_bytes()),
+            Some(format!("{},a2-{i}", variant.first(i)).as_bytes()),
             "record {i}"
         );
     }
     println!(
-        "throughput: {records} records ({:.1} MB of source payload) in {:.2}s = {:.0} records/s, \
+        "throughput ({}): {records} records ({:.1} MB of source payload) in {:.2}s = {:.0} records/s, \
          {:.1} MB/s; {} checkpoints, {} records",
+        match variant {
+            Variant::Passthrough => "passthrough",
+            Variant::Calc => "calc",
+        },
         payload_bytes as f64 / 1e6,
         elapsed.as_secs_f64(),
         records as f64 / elapsed.as_secs_f64(),
@@ -139,6 +181,16 @@ fn throughput() {
 #[test]
 #[ignore = "a benchmark: needs podman and the apache/kafka image"]
 fn end_to_end_latency() {
+    latency_of(Variant::Passthrough);
+}
+
+#[test]
+#[ignore = "a benchmark: needs podman and the apache/kafka image"]
+fn end_to_end_latency_through_a_calc() {
+    latency_of(Variant::Calc);
+}
+
+fn latency_of(variant: Variant) {
     let records = env_number("KORAL_BENCH_LATENCY_RECORDS", 3_000) as usize;
     let rate = env_number("KORAL_BENCH_LATENCY_RATE", 500);
     let checkpoint = Duration::from_millis(env_number("KORAL_BENCH_CHECKPOINT_MS", 1_000));
@@ -148,7 +200,7 @@ fn end_to_end_latency() {
     broker.create_topic(sink, 1);
 
     let directory = tempfile::tempdir().unwrap();
-    let script = script(&broker, source, sink, false);
+    let script = script(&broker, source, sink, false, variant);
     let stop = StopHandle::new();
     let job = {
         let stop = stop.clone();
@@ -174,7 +226,7 @@ fn end_to_end_latency() {
                     let arrived = micros_now();
                     let value = String::from_utf8(record.value.unwrap()).unwrap();
                     let (index, produced) = value.split_once(',').unwrap();
-                    assert_eq!(index, format!("a1-{}", latencies.len()), "in order, once");
+                    assert_eq!(index, variant.first(latencies.len()), "in order, once");
                     let produced: u128 = produced.parse().unwrap();
                     latencies.push(Duration::from_micros((arrived - produced) as u64));
                 }

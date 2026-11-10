@@ -3,7 +3,7 @@
 //! expression over a rowtime column).
 
 use crate::error::PlanError;
-use crate::expr::{Expr, sql_name};
+use crate::expr::{Expr, sql_name, sql_type};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use koral_types::{BoundSchema, FieldId};
 use std::sync::Arc;
@@ -164,19 +164,19 @@ impl WatermarkAssignerNode {
             .get(rowtime_index)
             .ok_or(PlanError::ColumnOutOfRange(rowtime_index))?;
         if !is_time_attribute_type(field.data_type()) {
-            return Err(PlanError::InvalidExpression(format!(
-                "invalid data type of time field for watermark definition: the field must be of \
+            return Err(PlanError::InvalidWatermark(format!(
+                "Invalid data type of time field for watermark definition. The field must be of \
                  type TIMESTAMP(p) or TIMESTAMP_LTZ(p), the supported precision 'p' is from 0 to \
                  3, but the time field type is {}",
-                sql_name(field.data_type())
+                sql_type(field.data_type(), field.is_nullable())
             )));
         }
         if !is_time_attribute_type(expression.data_type()) {
-            return Err(PlanError::InvalidExpression(format!(
-                "invalid data type of expression for watermark definition: the field must be of \
+            return Err(PlanError::InvalidWatermark(format!(
+                "Invalid data type of expression for watermark definition. The field must be of \
                  type TIMESTAMP(p) or TIMESTAMP_LTZ(p), the supported precision 'p' is from 0 to \
                  3, but the watermark expression type is {}",
-                sql_name(expression.data_type())
+                sql_type(expression.data_type(), expression.is_nullable())
             )));
         }
         expression.check_against(&input)?;
