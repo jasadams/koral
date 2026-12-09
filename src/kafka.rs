@@ -130,12 +130,35 @@ impl Client {
     }
 
     async fn send_to<R: Request>(&self, address: &str, version: i16, request: &R) -> Result<R::Response> {
-        let connection = self.connection(address).await?;
+        let connection = self.connection(address).await.map_err(retriable_if_io)?;
         let result = connection.lock().await.send(version, request).await;
         if result.is_err() {
             self.drop_connection(address).await;
         }
-        result
+        // A dropped or refused connection (for example a broker restart) is worth
+        // retrying; a malformed response or a refused request is not.
+        result.map_err(retriable_if_io)
+    }
+
+    /// Run a partition request, retrying for a while when the partition's leader is not
+    /// ready or has moved, or the connection dropped, as Kafka clients do. Between tries
+    /// the leader is looked up again. Any other error is returned at once.
+    async fn retrying<T, F, Fut>(&self, topic: &str, partition: i32, request: F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let deadline = std::time::Instant::now() + RETRY_FOR;
+        loop {
+            match request().await {
+                Err(e) if e.is::<Retriable>() && std::time::Instant::now() < deadline => {
+                    tracing::debug!(topic, partition, "retrying: {e:#}");
+                    self.leaders.lock().await.remove(&(topic.to_string(), partition));
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Partition count of a topic. Refreshes broker and leader information.
@@ -202,18 +225,21 @@ impl Client {
         Err(last_error)
     }
 
+    /// The address of a partition's leader. Failing to find it is retriable: requests
+    /// only go to partitions already seen, so metadata that does not know the topic or
+    /// leader yet (just after creation, or during a leader change) is lagging.
     async fn leader(&self, topic: &str, partition: i32) -> Result<String> {
         let known = self.leaders.lock().await.get(&(topic.to_string(), partition)).copied();
         let node = match known {
             Some(n) => n,
             None => {
-                self.partitions(topic, false).await?;
+                self.partitions(topic, false).await.map_err(Retriable::wrap)?;
                 *self
                     .leaders
                     .lock()
                     .await
                     .get(&(topic.to_string(), partition))
-                    .ok_or_else(|| anyhow!("{topic}-{partition} has no leader"))?
+                    .ok_or_else(|| Retriable::wrap(anyhow!("{topic}-{partition} has no leader")))?
             }
         };
         self.brokers
@@ -221,11 +247,16 @@ impl Client {
             .await
             .get(&node)
             .cloned()
-            .ok_or_else(|| anyhow!("unknown broker {node}"))
+            .ok_or_else(|| Retriable::wrap(anyhow!("unknown broker {node}")))
     }
 
     /// Resolve a start position to a concrete offset.
     pub async fn resolve_offset(&self, topic: &str, partition: i32, start: StartOffset) -> Result<i64> {
+        self.retrying(topic, partition, || self.resolve_offset_once(topic, partition, start))
+            .await
+    }
+
+    async fn resolve_offset_once(&self, topic: &str, partition: i32, start: StartOffset) -> Result<i64> {
         let timestamp = match start {
             StartOffset::At(offset) => return Ok(offset),
             StartOffset::Earliest => -2,
@@ -250,16 +281,30 @@ impl Client {
             .and_then(|t| t.partitions.first())
             .ok_or_else(|| anyhow!("empty ListOffsets response"))?;
         if p.error_code != 0 {
-            bail!("list offsets {topic}-{partition}: {}", error_name(p.error_code));
+            return Err(partition_error(
+                format!("list offsets {topic}-{partition}"),
+                p.error_code,
+            ));
         }
         Ok(p.offset)
     }
 
     /// Read committed records at or after `offset`, waiting up to `max_wait` for data.
-    ///
-    /// Known shortcoming: a transient error such as a leader change is returned to the
-    /// caller rather than retried, so a job stops and must be restarted.
     pub async fn fetch(
+        &self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        max_bytes: i32,
+        max_wait: Duration,
+    ) -> Result<Fetched> {
+        self.retrying(topic, partition, || {
+            self.fetch_once(topic, partition, offset, max_bytes, max_wait)
+        })
+        .await
+    }
+
+    async fn fetch_once(
         &self,
         topic: &str,
         partition: i32,
@@ -295,10 +340,7 @@ impl Client {
             .and_then(|t| t.partitions.first())
             .ok_or_else(|| anyhow!("empty fetch response"))?;
         if data.error_code != 0 {
-            if data.error_code == kafka_protocol::ResponseError::NotLeaderOrFollower.code() {
-                self.leaders.lock().await.remove(&(topic.to_string(), partition));
-            }
-            bail!("fetch {topic}-{partition}: {}", error_name(data.error_code));
+            return Err(partition_error(format!("fetch {topic}-{partition}"), data.error_code));
         }
         let aborted: Vec<(i64, i64)> = data
             .aborted_transactions
@@ -310,8 +352,14 @@ impl Client {
     }
 
     /// Write records to one partition as a single batch, waiting for all replicas.
-    /// Returns the offset of the first record.
+    /// Returns the offset of the first record. A retried write may be written twice
+    /// (at-least-once), as with any Kafka producer without idempotence.
     pub async fn produce(&self, topic: &str, partition: i32, records: &[Record]) -> Result<i64> {
+        self.retrying(topic, partition, || self.produce_once(topic, partition, records))
+            .await
+    }
+
+    async fn produce_once(&self, topic: &str, partition: i32, records: &[Record]) -> Result<i64> {
         if records.is_empty() {
             return Ok(-1);
         }
@@ -358,13 +406,51 @@ impl Client {
             .and_then(|t| t.partition_responses.first())
             .ok_or_else(|| anyhow!("empty produce response"))?;
         if p.error_code != 0 {
-            if p.error_code == kafka_protocol::ResponseError::NotLeaderOrFollower.code() {
-                self.leaders.lock().await.remove(&(topic.to_string(), partition));
-            }
-            bail!("produce to {topic}-{partition}: {}", error_name(p.error_code));
+            return Err(partition_error(format!("produce to {topic}-{partition}"), p.error_code));
         }
         Ok(p.base_offset)
     }
+}
+
+/// How long a partition request is retried while its leader is unavailable.
+const RETRY_FOR: Duration = Duration::from_secs(30);
+
+/// An error worth retrying: the partition's leader is not ready or has moved, or the
+/// connection dropped.
+#[derive(Debug)]
+struct Retriable(anyhow::Error);
+
+impl std::fmt::Display for Retriable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Retriable {}
+
+impl Retriable {
+    fn wrap(e: anyhow::Error) -> anyhow::Error {
+        anyhow::Error::new(Retriable(e))
+    }
+}
+
+/// Mark an error retriable when it was caused by an I/O failure on the connection.
+fn retriable_if_io(e: anyhow::Error) -> anyhow::Error {
+    if e.chain().any(|cause| cause.is::<std::io::Error>()) {
+        Retriable::wrap(e)
+    } else {
+        e
+    }
+}
+
+/// A partition-level error code as an error, retriable when the leader is the problem.
+fn partition_error(what: String, code: i16) -> anyhow::Error {
+    let e = anyhow!("{what}: {}", error_name(code));
+    let leader = [
+        kafka_protocol::ResponseError::LeaderNotAvailable.code(),
+        kafka_protocol::ResponseError::NotLeaderOrFollower.code(),
+    ];
+    if leader.contains(&code) { Retriable::wrap(e) } else { e }
 }
 
 fn error_name(code: i16) -> String {
@@ -484,6 +570,17 @@ mod tests {
 
     fn join(batches: &[Bytes]) -> Bytes {
         Bytes::from(batches.concat())
+    }
+
+    #[test]
+    fn only_connection_failures_and_leader_errors_are_retriable() {
+        let io = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).context("send");
+        assert!(retriable_if_io(io).is::<Retriable>());
+        assert!(!retriable_if_io(anyhow!("Kafka response out of order")).is::<Retriable>());
+        let not_leader = kafka_protocol::ResponseError::NotLeaderOrFollower.code();
+        assert!(partition_error("fetch".into(), not_leader).is::<Retriable>());
+        let unknown = kafka_protocol::ResponseError::UnknownTopicOrPartition.code();
+        assert!(!partition_error("fetch".into(), unknown).is::<Retriable>());
     }
 
     #[test]

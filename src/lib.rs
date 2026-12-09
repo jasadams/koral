@@ -7,8 +7,13 @@
 pub mod connector;
 pub mod job;
 pub mod kafka;
+pub mod merge;
 pub mod pipeline;
 pub mod sql;
+pub mod state;
 
 pub use job::{JobConfig, JobReport, run};
 pub use sql::plan;
+
+/// The result type used throughout Koral.
+pub type Result<T> = anyhow::Result<T>;

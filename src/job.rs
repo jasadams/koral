@@ -10,10 +10,10 @@
 use crate::connector::{Clients, KafkaSink, KafkaSource};
 use crate::pipeline::Pipeline;
 use crate::sql::Job;
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use crate::state::{Offsets, StateStore};
+use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -33,50 +33,37 @@ pub struct JobReport {
     pub checkpoints: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-struct Checkpoint {
-    /// Next offset per source table and partition.
-    sources: BTreeMap<String, BTreeMap<i32, i64>>,
-}
-
-impl Checkpoint {
-    fn path(dir: &Path) -> PathBuf {
-        dir.join("checkpoint.json")
-    }
-
-    fn load(dir: &Path) -> Result<Option<Self>> {
-        match std::fs::read(Self::path(dir)) {
-            Ok(data) => Ok(Some(serde_json::from_slice(&data).context("read checkpoint")?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Write the checkpoint atomically: a temporary file, fsync, rename, directory fsync.
-    fn save(&self, dir: &Path) -> Result<()> {
-        use std::io::Write;
-        let path = Self::path(dir);
-        let tmp = path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(self)?)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
-    }
-}
-
 /// Run a job until every source is finished (bounded sources) or `stop` is set.
 pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) -> Result<JobReport> {
     std::fs::create_dir_all(&config.state_dir)
         .with_context(|| format!("create state directory {}", config.state_dir.display()))?;
-    let restored = Checkpoint::load(&config.state_dir)?.unwrap_or_default();
+    let mut store = StateStore::open(&config.state_dir)?;
+    let restored = store.offsets()?;
     let state = job.context.state();
     let mut clients = Clients::default();
 
     let mut pipelines = Vec::new();
+    let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for insert in &job.inserts {
-        pipelines.push(Pipeline::build(&state, &insert.plan, &job.tables[&insert.sink])?);
+        let (pipeline, used) = Pipeline::build(&state, &job, &insert.plan, &job.tables[&insert.sink])?;
+        // Each state table and MERGE view belongs to one INSERT for now, so writes
+        // happen in one order. Sharing them between INSERTs comes in a later milestone.
+        for name in used {
+            if let Some(other) = owners.insert(name.clone(), insert.sink.clone()) {
+                bail!(
+                    "{name} is used by both INSERT INTO {other} and INSERT INTO {}; one INSERT per state table is supported for now",
+                    insert.sink
+                );
+            }
+        }
+        pipelines.push(pipeline);
+    }
+    for (name, table) in &job.tables {
+        if let Some(key) = &table.primary_key
+            && owners.contains_key(name)
+        {
+            store.check_layout(name, &table.schema, key)?;
+        }
     }
     let mut sources = Vec::new();
     for name in pipelines
@@ -85,7 +72,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         .collect::<std::collections::BTreeSet<_>>()
     {
         let table = &job.tables[&name];
-        sources.push(KafkaSource::open(table, &mut clients, restored.sources.get(&name)).await?);
+        sources.push(KafkaSource::open(table, &mut clients, restored.get(&name)).await?);
     }
     let mut sinks = BTreeMap::new();
     for name in pipelines.iter().map(|p| p.sink.clone()) {
@@ -112,7 +99,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             report.rows_read += batch.num_rows() as u64;
             for pipeline in pipelines.iter().filter(|p| p.source == source.table) {
                 let out = pipeline
-                    .process(&batch)
+                    .process(&batch, &mut store)
                     .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
                 sinks.get_mut(&pipeline.sink).unwrap().write(&out).await?;
                 report.rows_written += out.num_rows() as u64;
@@ -121,7 +108,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             dirty = true;
         }
         if dirty && last_checkpoint.elapsed() >= config.checkpoint_interval {
-            checkpoint(&sources, &config.state_dir)?;
+            checkpoint(&sources, &mut store)?;
             report.checkpoints += 1;
             last_checkpoint = Instant::now();
             dirty = false;
@@ -131,16 +118,15 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         }
     }
     if dirty {
-        checkpoint(&sources, &config.state_dir)?;
+        checkpoint(&sources, &mut store)?;
         report.checkpoints += 1;
     }
     tracing::info!(?report, "job stopped");
     Ok(report)
 }
 
-fn checkpoint(sources: &[KafkaSource], dir: &Path) -> Result<()> {
-    let checkpoint = Checkpoint {
-        sources: sources.iter().map(|s| (s.table.clone(), s.offsets.clone())).collect(),
-    };
-    checkpoint.save(dir)
+/// Commit state and source offsets together.
+fn checkpoint(sources: &[KafkaSource], store: &mut StateStore) -> Result<()> {
+    let offsets: Offsets = sources.iter().map(|s| (s.table.clone(), s.offsets.clone())).collect();
+    store.checkpoint(&offsets)
 }

@@ -1,0 +1,286 @@
+//! Arcstream's identity job (examples/arcstream/identity.sql, queries unchanged)
+//! against an independent copy of the Flink job's logic (IdentityResolutionFunction).
+//!
+//! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
+
+use bytes::Bytes;
+use koral::kafka::{Client, Record, StartOffset};
+use std::collections::HashMap;
+use std::time::Duration;
+
+fn broker() -> String {
+    std::env::var("KORAL_TEST_BROKER").expect("set KORAL_TEST_BROKER to a Kafka-compatible broker")
+}
+
+#[derive(Clone, Debug)]
+struct Event {
+    id: String,
+    tenant: String,
+    anon: String,
+    user: Option<String>,
+}
+
+/// The Flink job: per tenant, anonymous ID -> canonical and user ID -> canonical.
+/// Returns (canonical ID, merge as (loser, winner)) per event.
+fn flink_oracle(events: &[Event]) -> Vec<(String, Option<(String, String)>)> {
+    let mut anon: HashMap<(String, String), String> = HashMap::new();
+    let mut user: HashMap<(String, String), String> = HashMap::new();
+    let mut next = 0;
+    let mut fresh = || {
+        next += 1;
+        format!("oracle-{next}")
+    };
+    let mut out = Vec::new();
+    for e in events {
+        let a = (e.tenant.clone(), e.anon.clone());
+        let anon_canonical = anon.get(&a).cloned();
+        let user_id = e.user.clone().filter(|u| !u.is_empty());
+        let mut merge = None;
+        let canonical = match user_id {
+            Some(u) => {
+                let k = (e.tenant.clone(), u);
+                match (anon_canonical, user.get(&k).cloned()) {
+                    (Some(ac), Some(uc)) if ac != uc => {
+                        anon.insert(a, uc.clone());
+                        merge = Some((ac, uc.clone()));
+                        uc
+                    }
+                    (Some(ac), Some(_)) => ac,
+                    (Some(ac), None) => {
+                        user.insert(k, ac.clone());
+                        ac
+                    }
+                    (None, Some(uc)) => {
+                        anon.insert(a, uc.clone());
+                        uc
+                    }
+                    (None, None) => {
+                        let c = fresh();
+                        anon.insert(a, c.clone());
+                        user.insert(k, c.clone());
+                        c
+                    }
+                }
+            }
+            None => match anon_canonical {
+                Some(ac) => ac,
+                None => {
+                    let c = fresh();
+                    anon.insert(a, c.clone());
+                    c
+                }
+            },
+        };
+        out.push((canonical, merge));
+    }
+    out
+}
+
+fn raw(e: &Event) -> serde_json::Value {
+    serde_json::json!({
+        "event_id": e.id, "event_type": "page_view", "tenant_id": e.tenant,
+        "event_time": "2026-12-09T10:00:00Z", "anonymous_id": e.anon, "user_id": e.user,
+        "session_id": "s", "page_url": "/", "referrer": null, "element_id": null, "feature_name": null,
+        "device_type": "desktop", "browser": "firefox", "os": "linux", "country": "AU", "properties": "{}"
+    })
+}
+
+async fn produce(client: &Client, topic: &str, events: &[Event]) {
+    client.partitions(topic, true).await.unwrap();
+    for chunk in events.chunks(500) {
+        let records: Vec<Record> = chunk
+            .iter()
+            .map(|e| Record {
+                offset: 0,
+                timestamp: 0,
+                key: None,
+                value: Some(Bytes::from(raw(e).to_string())),
+            })
+            .collect();
+        client.produce(topic, 0, &records).await.unwrap();
+    }
+}
+
+async fn read_all(client: &Client, topic: &str) -> Vec<serde_json::Value> {
+    client.partitions(topic, true).await.unwrap();
+    let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
+    let (mut out, mut offset) = (Vec::new(), 0);
+    while offset < end {
+        let fetched = client
+            .fetch(topic, 0, offset, 8 << 20, Duration::from_millis(200))
+            .await
+            .unwrap();
+        if let Some(next) = fetched.next_offset {
+            offset = next;
+        }
+        out.extend(
+            fetched
+                .records
+                .iter()
+                .map(|r| serde_json::from_slice(r.value.as_ref().unwrap()).unwrap()),
+        );
+    }
+    out
+}
+
+fn job(input: &str, output: &str, bounded: bool) -> String {
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    std::fs::read_to_string("examples/arcstream/identity.sql")
+        .unwrap()
+        .replace("redpanda:9092", &broker())
+        .replace("'raw-events'", &format!("'{input}'"))
+        .replace("'identity-capture'", &format!("'{output}'"))
+        .replace("'earliest-offset'", &format!("'earliest-offset'{bounded}"))
+}
+
+fn config(dir: &std::path::Path) -> koral::JobConfig {
+    koral::JobConfig {
+        state_dir: dir.to_path_buf(),
+        checkpoint_interval: Duration::from_millis(200),
+    }
+}
+
+async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::JobReport {
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(script).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(120), koral::run(job, &config(dir), stopped))
+        .await
+        .expect("bounded job should finish")
+        .unwrap()
+}
+
+/// Koral's output must equal the oracle's up to renaming generated IDs.
+fn assert_matches_oracle(events: &[Event], output: &[serde_json::Value]) {
+    let expected = flink_oracle(events);
+    assert_eq!(output.len(), events.len(), "one output row per input event");
+    let mut rename: HashMap<String, String> = HashMap::new();
+    let mut rename_back: HashMap<String, String> = HashMap::new();
+    let mut same = |koral: &str, oracle: &str| {
+        let a = rename
+            .entry(koral.to_string())
+            .or_insert_with(|| oracle.to_string())
+            .clone();
+        let b = rename_back
+            .entry(oracle.to_string())
+            .or_insert_with(|| koral.to_string())
+            .clone();
+        a == oracle && b == koral
+    };
+    for ((event, row), (canonical, merge)) in events.iter().zip(output).zip(&expected) {
+        assert_eq!(row["event_id"], event.id.as_str());
+        let got = row["canonical_id"].as_str().unwrap();
+        assert!(
+            same(got, canonical),
+            "event {}: canonical {got} vs oracle {canonical}",
+            event.id
+        );
+        match (merge, row["merge_old"].as_str()) {
+            (None, None) => {}
+            (Some((loser, winner)), Some(old)) => {
+                assert!(
+                    same(old, loser) && same(got, winner),
+                    "event {}: merge differs",
+                    event.id
+                );
+            }
+            (m, got) => panic!("event {}: merge {m:?} vs merge_old {got:?}", event.id),
+        }
+    }
+}
+
+fn scenario() -> Vec<Event> {
+    let e = |id: &str, tenant: &str, anon: &str, user: Option<&str>| Event {
+        id: id.into(),
+        tenant: tenant.into(),
+        anon: anon.into(),
+        user: user.map(Into::into),
+    };
+    vec![
+        e("1", "acme", "a1", None),          // new visitor
+        e("2", "acme", "a1", None),          // return visit
+        e("3", "acme", "a1", Some("u1")),    // first sign-in links u1 to a1's identity
+        e("4", "acme", "a2", Some("u1")),    // new device for a known user
+        e("5", "acme", "a3", None),          // another visitor
+        e("6", "acme", "a3", Some("u1")),    // a3 signs in as u1: merge a3's identity into u1's
+        e("7", "acme", "a3", None),          // a3 now resolves to u1's identity
+        e("8", "acme", "a4", Some("")),      // empty user ID is anonymous
+        e("9", "globex", "a1", None),        // same anonymous ID, other tenant: a new identity
+        e("10", "globex", "a5", Some("u1")), // same user ID, other tenant: new
+        e("11", "acme", "a6", Some("u2")),   // brand-new signed-in visitor
+        e("12", "acme", "a6", Some("u2")),
+    ]
+}
+
+/// Random events over a few IDs, so identities collide and merge often.
+fn random_events(n: usize, seed: u64) -> Vec<Event> {
+    let mut state = seed;
+    let mut next = |m: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % m
+    };
+    (0..n)
+        .map(|i| Event {
+            id: format!("r{i}"),
+            tenant: format!("t{}", next(2)),
+            anon: format!("a{}", next(40)),
+            user: match next(3) {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!("u{}", next(15))),
+            },
+        })
+        .collect()
+}
+
+fn topic(name: &str) -> String {
+    format!("{name}-{}", uuid::Uuid::new_v4().simple())
+}
+
+#[tokio::test]
+async fn identity_job_matches_flink_on_every_case() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("raw"), topic("capture"));
+    let events = scenario();
+    produce(&client, &input, &events).await;
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(&job(&input, &output, true), dir.path()).await;
+    assert_matches_oracle(&events, &read_all(&client, &output).await);
+}
+
+#[tokio::test]
+async fn identity_job_matches_flink_on_random_events() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("raw"), topic("capture"));
+    let events = random_events(3000, 7);
+    produce(&client, &input, &events).await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let report = run_bounded(&job(&input, &output, true), dir.path()).await;
+    eprintln!(
+        "identity: {} events in {:?} ({:.0} events/s)",
+        report.rows_read,
+        started.elapsed(),
+        report.rows_read as f64 / started.elapsed().as_secs_f64()
+    );
+    assert_matches_oracle(&events, &read_all(&client, &output).await);
+}
+
+#[tokio::test]
+async fn identity_state_survives_a_restart() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("raw"), topic("capture"));
+    let events = random_events(1000, 11);
+    let dir = tempfile::tempdir().unwrap();
+    // First half, then a clean stop; second half on a fresh job with the same state directory.
+    produce(&client, &input, &events[..500]).await;
+    run_bounded(&job(&input, &output, true), dir.path()).await;
+    produce(&client, &input, &events[500..]).await;
+    run_bounded(&job(&input, &output, true), dir.path()).await;
+    assert_matches_oracle(&events, &read_all(&client, &output).await);
+}

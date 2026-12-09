@@ -379,11 +379,10 @@ async fn create_topic(name: &str, partitions: i32) {
     ResponseHeader::decode(&mut body, CreateTopicsResponse::header_version(5)).unwrap();
     let response = CreateTopicsResponse::decode(&mut body, 5).unwrap();
     assert_eq!(response.topics[0].error_code, 0, "create topic {name}");
-    // Wait until every partition has a leader.
-    assert_eq!(
-        Client::new(&broker()).partitions(name, false).await.unwrap(),
-        partitions
-    );
+    // Kafka creates topics asynchronously: wait until every partition has a leader.
+    // (The topic exists now, so allowing creation only makes the client wait for it.)
+    let client = Client::new(&broker());
+    assert_eq!(client.partitions(name, true).await.unwrap(), partitions);
 }
 
 async fn read_partition(client: &Client, topic: &str, partition: i32) -> Vec<serde_json::Value> {
@@ -506,12 +505,65 @@ async fn a_partition_missing_from_the_checkpoint_is_read_from_the_start() {
     }
     // A checkpoint written before partition 1 existed: partition 0 fully read.
     let dir = tempfile::tempdir().unwrap();
-    let checkpoint = serde_json::json!({ "sources": { "events": { "0": 3 } } });
-    std::fs::write(dir.path().join("checkpoint.json"), checkpoint.to_string()).unwrap();
+    let mut store = koral::state::StateStore::open(dir.path()).unwrap();
+    let offsets = koral::state::Offsets::from([("events".to_string(), std::collections::BTreeMap::from([(0, 3)]))]);
+    store.checkpoint(&offsets).unwrap();
+    drop(store);
     let job = script(&input, &output, true).replace("'earliest-offset'", "'latest-offset'");
     let report = run_bounded(&job, dir.path()).await;
     assert_eq!(
         report.rows_written, 2,
         "partition 1 is read from its start despite latest-offset"
     );
+}
+
+/// Write to freshly created topics straight away. On Apache Kafka a new partition's
+/// leader is often named before it serves requests, so the client must retry.
+#[tokio::test]
+async fn writes_to_brand_new_topics_succeed() {
+    let client = Client::new(&broker());
+    for _ in 0..10 {
+        let name = topic("fresh");
+        create_topic_without_waiting(&name, 3).await;
+        for partition in 0..3 {
+            let record = Record {
+                offset: 0,
+                timestamp: 0,
+                key: None,
+                value: Some(Bytes::from_static(b"{}")),
+            };
+            client.produce(&name, partition, &[record]).await.unwrap();
+        }
+    }
+}
+
+async fn create_topic_without_waiting(name: &str, partitions: i32) {
+    use kafka_protocol::messages::create_topics_request::CreatableTopic;
+    use kafka_protocol::messages::*;
+    use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut t = CreatableTopic::default();
+    t.name = TopicName(StrBytes::from_string(name.to_string()));
+    t.num_partitions = partitions;
+    t.replication_factor = 1;
+    let mut request = CreateTopicsRequest::default();
+    request.topics.push(t);
+    request.timeout_ms = 10_000;
+    let mut header = RequestHeader::default();
+    header.request_api_key = CreateTopicsRequest::KEY;
+    header.request_api_version = 5;
+    header.correlation_id = 1;
+    let mut buf = BytesMut::new();
+    header.encode(&mut buf, CreateTopicsRequest::header_version(5)).unwrap();
+    request.encode(&mut buf, 5).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(broker()).await.unwrap();
+    stream.write_i32(buf.len() as i32).await.unwrap();
+    stream.write_all(&buf).await.unwrap();
+    let len = stream.read_i32().await.unwrap();
+    let mut body = vec![0u8; len as usize];
+    stream.read_exact(&mut body).await.unwrap();
+    let mut body = Bytes::from(body);
+    ResponseHeader::decode(&mut body, CreateTopicsResponse::header_version(5)).unwrap();
+    let response = CreateTopicsResponse::decode(&mut body, 5).unwrap();
+    assert_eq!(response.topics[0].error_code, 0, "create topic {name}");
 }
