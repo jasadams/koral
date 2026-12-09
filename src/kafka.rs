@@ -1,0 +1,521 @@
+//! A small Kafka client: just what a streaming job needs.
+//!
+//! Koral assigns partitions itself and keeps source offsets in its own
+//! checkpoints (as Flink does), so the client needs no consumer groups: only
+//! metadata, offset lookup, fetch and produce. It is pure Rust, built on the
+//! `kafka-protocol` crate, and decodes every compression codec Kafka uses.
+
+use anyhow::{Context, Result, anyhow, bail};
+use bytes::{Buf, Bytes, BytesMut};
+use kafka_protocol::compression::{Decompressor, Gzip, Snappy};
+use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
+use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+use kafka_protocol::messages::*;
+use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
+use kafka_protocol::records::{
+    Compression, Record as KafkaRecord, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+};
+use std::collections::HashMap;
+use std::io::Read;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+
+const METADATA_VERSION: i16 = 9;
+const LIST_OFFSETS_VERSION: i16 = 5;
+const FETCH_VERSION: i16 = 11;
+const PRODUCE_VERSION: i16 = 8;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// One record read from or written to Kafka.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub offset: i64,
+    pub timestamp: i64,
+    pub key: Option<Bytes>,
+    pub value: Option<Bytes>,
+}
+
+/// The result of a fetch: committed data records and where the next fetch starts.
+#[derive(Debug, Default)]
+pub struct Fetched {
+    pub records: Vec<Record>,
+    /// The offset after the last batch returned, or `None` if nothing complete was returned.
+    /// Control markers and aborted records advance it even though they are not data.
+    pub next_offset: Option<i64>,
+}
+
+/// Where the next fetch of a partition starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartOffset {
+    Earliest,
+    Latest,
+    At(i64),
+}
+
+struct Connection {
+    stream: TcpStream,
+    correlation: i32,
+}
+
+impl Connection {
+    async fn open(address: &str) -> Result<Self> {
+        let stream = TcpStream::connect(address)
+            .await
+            .with_context(|| format!("connect to Kafka at {address}"))?;
+        stream.set_nodelay(true)?;
+        Ok(Connection { stream, correlation: 0 })
+    }
+
+    async fn send<R: Request>(&mut self, version: i16, request: &R) -> Result<R::Response> {
+        self.correlation += 1;
+        let mut header = RequestHeader::default();
+        header.request_api_key = R::KEY;
+        header.request_api_version = version;
+        header.correlation_id = self.correlation;
+        header.client_id = Some(StrBytes::from_static_str("koral"));
+        let mut buf = BytesMut::new();
+        header.encode(&mut buf, R::header_version(version))?;
+        request.encode(&mut buf, version)?;
+        self.stream.write_i32(buf.len() as i32).await?;
+        self.stream.write_all(&buf).await?;
+        let len = self.stream.read_i32().await? as usize;
+        if len > MAX_RESPONSE_BYTES {
+            bail!("Kafka response of {len} bytes is too large");
+        }
+        let mut body = vec![0u8; len];
+        self.stream.read_exact(&mut body).await?;
+        let mut body = Bytes::from(body);
+        let response_header = ResponseHeader::decode(&mut body, R::Response::header_version(version))?;
+        if response_header.correlation_id != self.correlation {
+            bail!("Kafka response out of order");
+        }
+        R::Response::decode(&mut body, version)
+    }
+}
+
+/// A Kafka client for one cluster. Requests to a partition go to its leader.
+pub struct Client {
+    bootstrap: Vec<String>,
+    brokers: Mutex<HashMap<i32, String>>,
+    leaders: Mutex<HashMap<(String, i32), i32>>,
+    connections: Mutex<HashMap<String, std::sync::Arc<Mutex<Connection>>>>,
+}
+
+impl Client {
+    pub fn new(bootstrap_servers: &str) -> Self {
+        Client {
+            bootstrap: bootstrap_servers.split(',').map(|s| s.trim().to_string()).collect(),
+            brokers: Mutex::new(HashMap::new()),
+            leaders: Mutex::new(HashMap::new()),
+            connections: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn connection(&self, address: &str) -> Result<std::sync::Arc<Mutex<Connection>>> {
+        let mut connections = self.connections.lock().await;
+        if let Some(c) = connections.get(address) {
+            return Ok(c.clone());
+        }
+        let c = std::sync::Arc::new(Mutex::new(Connection::open(address).await?));
+        connections.insert(address.to_string(), c.clone());
+        Ok(c)
+    }
+
+    /// Forget a connection after an I/O error so the next request reconnects.
+    async fn drop_connection(&self, address: &str) {
+        self.connections.lock().await.remove(address);
+    }
+
+    async fn send_to<R: Request>(&self, address: &str, version: i16, request: &R) -> Result<R::Response> {
+        let connection = self.connection(address).await?;
+        let result = connection.lock().await.send(version, request).await;
+        if result.is_err() {
+            self.drop_connection(address).await;
+        }
+        result
+    }
+
+    /// Partition count of a topic. Refreshes broker and leader information.
+    /// With `create`, the broker may create a missing topic (as a producer would);
+    /// a source passes `false` so a missing topic is an error, as in Flink.
+    pub async fn partitions(&self, topic: &str, create: bool) -> Result<i32> {
+        // A topic being created, or a partition without a leader yet, is retried
+        // for a while, as Kafka clients do.
+        let retriable = [
+            kafka_protocol::ResponseError::LeaderNotAvailable.code(),
+            kafka_protocol::ResponseError::UnknownTopicOrPartition.code(),
+        ];
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let (code, partitions) = self.metadata(topic, create).await?;
+            let waiting = code != 0 || partitions.is_none();
+            if !waiting {
+                return Ok(partitions.unwrap());
+            }
+            let may_retry = retriable.contains(&code) || code == 0;
+            let creating = create || code != kafka_protocol::ResponseError::UnknownTopicOrPartition.code();
+            if !(may_retry && creating) || std::time::Instant::now() >= deadline {
+                bail!("topic {topic}: {}", error_name(code));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// One metadata request. Returns the topic error and, once every partition
+    /// has a leader, the partition count.
+    async fn metadata(&self, topic: &str, create: bool) -> Result<(i16, Option<i32>)> {
+        let mut request = MetadataRequest::default();
+        let mut t = kafka_protocol::messages::metadata_request::MetadataRequestTopic::default();
+        t.name = Some(TopicName(StrBytes::from_string(topic.to_string())));
+        request.topics = Some(vec![t]);
+        request.allow_auto_topic_creation = create;
+        let mut last_error = anyhow!("no bootstrap servers");
+        for address in &self.bootstrap {
+            match self.send_to(address, METADATA_VERSION, &request).await {
+                Ok(response) => {
+                    let mut brokers = self.brokers.lock().await;
+                    for b in &response.brokers {
+                        brokers.insert(b.node_id.0, format!("{}:{}", b.host, b.port));
+                    }
+                    let t = response
+                        .topics
+                        .first()
+                        .ok_or_else(|| anyhow!("no metadata for topic {topic}"))?;
+                    if t.error_code != 0 {
+                        return Ok((t.error_code, None));
+                    }
+                    if t.partitions.is_empty() || t.partitions.iter().any(|p| p.leader_id.0 < 0) {
+                        return Ok((0, None));
+                    }
+                    let mut leaders = self.leaders.lock().await;
+                    for p in &t.partitions {
+                        leaders.insert((topic.to_string(), p.partition_index), p.leader_id.0);
+                    }
+                    return Ok((0, Some(t.partitions.len() as i32)));
+                }
+                Err(e) => last_error = e,
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn leader(&self, topic: &str, partition: i32) -> Result<String> {
+        let known = self.leaders.lock().await.get(&(topic.to_string(), partition)).copied();
+        let node = match known {
+            Some(n) => n,
+            None => {
+                self.partitions(topic, false).await?;
+                *self
+                    .leaders
+                    .lock()
+                    .await
+                    .get(&(topic.to_string(), partition))
+                    .ok_or_else(|| anyhow!("{topic}-{partition} has no leader"))?
+            }
+        };
+        self.brokers
+            .lock()
+            .await
+            .get(&node)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown broker {node}"))
+    }
+
+    /// Resolve a start position to a concrete offset.
+    pub async fn resolve_offset(&self, topic: &str, partition: i32, start: StartOffset) -> Result<i64> {
+        let timestamp = match start {
+            StartOffset::At(offset) => return Ok(offset),
+            StartOffset::Earliest => -2,
+            StartOffset::Latest => -1,
+        };
+        let mut p = ListOffsetsPartition::default();
+        p.partition_index = partition;
+        p.timestamp = timestamp;
+        p.current_leader_epoch = -1;
+        let mut t = ListOffsetsTopic::default();
+        t.name = TopicName(StrBytes::from_string(topic.to_string()));
+        t.partitions.push(p);
+        let mut request = ListOffsetsRequest::default();
+        request.replica_id = BrokerId(-1);
+        request.isolation_level = 1;
+        request.topics.push(t);
+        let leader = self.leader(topic, partition).await?;
+        let response = self.send_to(&leader, LIST_OFFSETS_VERSION, &request).await?;
+        let p = response
+            .topics
+            .first()
+            .and_then(|t| t.partitions.first())
+            .ok_or_else(|| anyhow!("empty ListOffsets response"))?;
+        if p.error_code != 0 {
+            bail!("list offsets {topic}-{partition}: {}", error_name(p.error_code));
+        }
+        Ok(p.offset)
+    }
+
+    /// Read committed records at or after `offset`, waiting up to `max_wait` for data.
+    ///
+    /// Known shortcoming: a transient error such as a leader change is returned to the
+    /// caller rather than retried, so a job stops and must be restarted.
+    pub async fn fetch(
+        &self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        max_bytes: i32,
+        max_wait: Duration,
+    ) -> Result<Fetched> {
+        let mut p = FetchPartition::default();
+        p.partition = partition;
+        p.fetch_offset = offset;
+        p.current_leader_epoch = -1;
+        p.log_start_offset = -1;
+        p.partition_max_bytes = max_bytes;
+        let mut t = FetchTopic::default();
+        t.topic = TopicName(StrBytes::from_string(topic.to_string()));
+        t.partitions.push(p);
+        let mut request = FetchRequest::default();
+        request.replica_id = BrokerId(-1);
+        request.max_wait_ms = max_wait.as_millis() as i32;
+        request.min_bytes = 1;
+        request.max_bytes = max_bytes;
+        request.isolation_level = 1;
+        request.session_epoch = -1;
+        request.topics.push(t);
+        let leader = self.leader(topic, partition).await?;
+        let response = self.send_to(&leader, FETCH_VERSION, &request).await?;
+        if response.error_code != 0 {
+            bail!("fetch {topic}-{partition}: {}", error_name(response.error_code));
+        }
+        let data = response
+            .responses
+            .first()
+            .and_then(|t| t.partitions.first())
+            .ok_or_else(|| anyhow!("empty fetch response"))?;
+        if data.error_code != 0 {
+            if data.error_code == kafka_protocol::ResponseError::NotLeaderOrFollower.code() {
+                self.leaders.lock().await.remove(&(topic.to_string(), partition));
+            }
+            bail!("fetch {topic}-{partition}: {}", error_name(data.error_code));
+        }
+        let aborted: Vec<(i64, i64)> = data
+            .aborted_transactions
+            .iter()
+            .flatten()
+            .map(|a| (a.producer_id.0, a.first_offset))
+            .collect();
+        decode_records(data.records.clone().unwrap_or_default(), offset, aborted)
+    }
+
+    /// Write records to one partition as a single batch, waiting for all replicas.
+    /// Returns the offset of the first record.
+    pub async fn produce(&self, topic: &str, partition: i32, records: &[Record]) -> Result<i64> {
+        if records.is_empty() {
+            return Ok(-1);
+        }
+        let encoded: Vec<KafkaRecord> = records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| KafkaRecord {
+                transactional: false,
+                control: false,
+                partition_leader_epoch: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                timestamp_type: TimestampType::Creation,
+                offset: i as i64,
+                sequence: i as i32,
+                timestamp: r.timestamp,
+                key: r.key.clone(),
+                value: r.value.clone(),
+                headers: Default::default(),
+                delete_horizon: false,
+            })
+            .collect();
+        let mut batch = BytesMut::new();
+        let options = RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        };
+        RecordBatchEncoder::encode(&mut batch, encoded.iter(), &options)?;
+        let mut p = PartitionProduceData::default();
+        p.index = partition;
+        p.records = Some(batch.freeze());
+        let mut t = TopicProduceData::default();
+        t.name = TopicName(StrBytes::from_string(topic.to_string()));
+        t.partition_data.push(p);
+        let mut request = ProduceRequest::default();
+        request.acks = -1;
+        request.timeout_ms = 30_000;
+        request.topic_data.push(t);
+        let leader = self.leader(topic, partition).await?;
+        let response = self.send_to(&leader, PRODUCE_VERSION, &request).await?;
+        let p = response
+            .responses
+            .first()
+            .and_then(|t| t.partition_responses.first())
+            .ok_or_else(|| anyhow!("empty produce response"))?;
+        if p.error_code != 0 {
+            if p.error_code == kafka_protocol::ResponseError::NotLeaderOrFollower.code() {
+                self.leaders.lock().await.remove(&(topic.to_string(), partition));
+            }
+            bail!("produce to {topic}-{partition}: {}", error_name(p.error_code));
+        }
+        Ok(p.base_offset)
+    }
+}
+
+fn error_name(code: i16) -> String {
+    match kafka_protocol::ResponseError::try_from_code(code) {
+        Some(e) => format!("{e:?} ({code})"),
+        None => "no error".into(),
+    }
+}
+
+/// Decode the record batches of a fetch response, as a read_committed consumer.
+///
+/// Control records and records before `from_offset` are skipped. Records of aborted
+/// transactions are dropped: the broker lists each aborted transaction's producer and
+/// first offset, and its records are dropped until that producer's abort marker, as
+/// Kafka's own consumer does. A trailing partial batch is ignored.
+fn decode_records(mut data: Bytes, from_offset: i64, mut aborted: Vec<(i64, i64)>) -> Result<Fetched> {
+    aborted.sort_by_key(|(_, first)| *first);
+    let mut aborted = aborted.into_iter().peekable();
+    let mut aborting = std::collections::HashSet::new();
+    let mut out = Fetched::default();
+    while data.remaining() >= 12 {
+        let batch_len = i32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
+        if data.remaining() < 12 + batch_len {
+            break;
+        }
+        let mut batch = data.split_to(12 + batch_len);
+        // The batch header's last offset covers compacted-away records too.
+        let base = i64::from_be_bytes(batch[0..8].try_into().unwrap());
+        let last_delta = i32::from_be_bytes(batch[23..27].try_into().unwrap());
+        out.next_offset = Some(base + last_delta as i64 + 1);
+        let set = RecordBatchDecoder::decode_with_custom_compression(&mut batch, Some(decompress))?;
+        for r in set.records {
+            while let Some((pid, _)) = aborted.next_if(|(_, first)| *first <= r.offset) {
+                aborting.insert(pid);
+            }
+            if r.control {
+                // Control record key: version (i16) then type (i16); type 0 is ABORT.
+                let is_abort = r.key.as_ref().is_some_and(|k| k.len() >= 4 && k[2..4] == [0, 0]);
+                if is_abort {
+                    aborting.remove(&r.producer_id);
+                }
+                continue;
+            }
+            if r.offset < from_offset || (r.transactional && aborting.contains(&r.producer_id)) {
+                continue;
+            }
+            out.records.push(Record {
+                offset: r.offset,
+                timestamp: r.timestamp,
+                key: r.key,
+                value: r.value,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn decompress(compressed: &mut Bytes, compression: Compression) -> Result<Bytes> {
+    let take = |b: &mut Bytes| Ok(b.copy_to_bytes(b.remaining()));
+    match compression {
+        Compression::None => take(compressed),
+        Compression::Gzip => Gzip::decompress(compressed, take),
+        Compression::Snappy => Snappy::decompress(compressed, take),
+        Compression::Lz4 => {
+            let mut out = Vec::new();
+            lz4_flex::frame::FrameDecoder::new(compressed.as_ref())
+                .read_to_end(&mut out)
+                .context("decompress LZ4 batch")?;
+            Ok(Bytes::from(out))
+        }
+        Compression::Zstd => {
+            let mut out = Vec::new();
+            let mut input: &[u8] = compressed.as_ref();
+            while !input.is_empty() {
+                let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut input)
+                    .map_err(|e| anyhow!("decompress zstd batch: {e}"))?;
+                decoder.read_to_end(&mut out).context("decompress zstd batch")?;
+            }
+            Ok(Bytes::from(out))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encode one batch of records with the given flags, starting at `offset`.
+    fn batch(offset: i64, n: i64, producer_id: i64, transactional: bool, control: Option<u8>) -> Bytes {
+        let records: Vec<KafkaRecord> = (0..n)
+            .map(|i| KafkaRecord {
+                transactional,
+                control: control.is_some(),
+                partition_leader_epoch: 0,
+                producer_id,
+                producer_epoch: 0,
+                timestamp_type: TimestampType::Creation,
+                offset: offset + i,
+                // The encoder keeps records in one batch while offset - sequence is constant.
+                sequence: (offset + i) as i32,
+                timestamp: 0,
+                // A control record's key is its version and type: 0 = ABORT, 1 = COMMIT.
+                key: control.map(|t| Bytes::from(vec![0, 0, 0, t])),
+                value: Some(Bytes::from(format!("v{}", offset + i))),
+                headers: Default::default(),
+                delete_horizon: false,
+            })
+            .collect();
+        let mut buf = BytesMut::new();
+        let options = RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        };
+        RecordBatchEncoder::encode(&mut buf, records.iter(), &options).unwrap();
+        buf.freeze()
+    }
+
+    fn join(batches: &[Bytes]) -> Bytes {
+        Bytes::from(batches.concat())
+    }
+
+    #[test]
+    fn a_fetch_of_only_a_marker_still_advances() {
+        let data = join(&[batch(10, 1, 7, true, Some(1))]);
+        let fetched = decode_records(data, 10, vec![]).unwrap();
+        assert!(fetched.records.is_empty());
+        assert_eq!(fetched.next_offset, Some(11));
+    }
+
+    #[test]
+    fn aborted_transactions_are_dropped_and_committed_ones_kept() {
+        let data = join(&[
+            batch(0, 3, 7, true, None),    // producer 7, aborted
+            batch(3, 2, 8, true, None),    // producer 8, committed
+            batch(5, 1, 7, true, Some(0)), // ABORT marker for 7
+            batch(6, 1, 8, true, Some(1)), // COMMIT marker for 8
+            batch(7, 2, 7, true, None),    // producer 7 again, a new transaction that commits
+            batch(9, 1, -1, false, None),  // plain record
+        ]);
+        let fetched = decode_records(data, 0, vec![(7, 0)]).unwrap();
+        let offsets: Vec<i64> = fetched.records.iter().map(|r| r.offset).collect();
+        assert_eq!(offsets, vec![3, 4, 7, 8, 9]);
+        assert_eq!(fetched.next_offset, Some(10));
+    }
+
+    #[test]
+    fn records_before_the_fetch_offset_and_partial_batches_are_skipped() {
+        let whole = join(&[batch(0, 4, -1, false, None), batch(4, 2, -1, false, None)]);
+        let partial = whole.slice(..whole.len() - 3);
+        let fetched = decode_records(partial, 2, vec![]).unwrap();
+        assert_eq!(fetched.records.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(fetched.next_offset, Some(4));
+    }
+}

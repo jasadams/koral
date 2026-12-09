@@ -1,0 +1,517 @@
+//! End-to-end tests against a real broker (Kascada or Apache Kafka).
+//!
+//! Set KORAL_TEST_BROKER to its address, for example `localhost:9092`.
+
+use bytes::{Bytes, BytesMut};
+use koral::kafka::{Client, Record, StartOffset};
+use std::time::Duration;
+
+fn broker() -> String {
+    std::env::var("KORAL_TEST_BROKER")
+        .expect("set KORAL_TEST_BROKER to a Kafka-compatible broker, for example localhost:9092")
+}
+
+fn topic(name: &str) -> String {
+    format!("{name}-{}", uuid::Uuid::new_v4().simple())
+}
+
+async fn produce_json(client: &Client, topic: &str, values: &[serde_json::Value]) {
+    client.partitions(topic, true).await.unwrap();
+    let records: Vec<Record> = values
+        .iter()
+        .map(|v| Record {
+            offset: 0,
+            timestamp: 1_000,
+            key: None,
+            value: Some(Bytes::from(v.to_string())),
+        })
+        .collect();
+    client.produce(topic, 0, &records).await.unwrap();
+}
+
+async fn read_all(client: &Client, topic: &str) -> Vec<serde_json::Value> {
+    // Tests may poll an output topic before the job's sink has created it.
+    client.partitions(topic, true).await.unwrap();
+    let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset < end {
+        let fetched = client
+            .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
+            .await
+            .unwrap();
+        if let Some(next) = fetched.next_offset {
+            offset = next;
+        }
+        for r in fetched.records {
+            out.push(serde_json::from_slice(&r.value.unwrap()).unwrap());
+        }
+    }
+    out
+}
+
+fn event(i: u64, kind: &str) -> serde_json::Value {
+    serde_json::json!({
+        "event_id": format!("e{i}"), "tenant_id": format!("t{}", i % 3), "event_type": kind,
+        "user_id": if i.is_multiple_of(2) { serde_json::Value::Null } else { format!("u{i}").into() },
+        "unused_field": "ignored"
+    })
+}
+
+fn script(input: &str, output: &str, bounded: bool) -> String {
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    format!(
+        "CREATE TEMPORARY TABLE events (
+           event_id STRING NOT NULL, tenant_id STRING NOT NULL, event_type STRING NOT NULL, user_id STRING
+         ) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+         CREATE TEMPORARY TABLE clicks (event_id STRING NOT NULL, tenant STRING NOT NULL, user_id STRING)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO clicks SELECT event_id, UPPER(tenant_id), user_id FROM events WHERE event_type = 'click';",
+        b = broker()
+    )
+}
+
+fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfig {
+    koral::JobConfig {
+        state_dir: dir.to_path_buf(),
+        checkpoint_interval: Duration::from_millis(interval_ms),
+    }
+}
+
+async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::JobReport {
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(script).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), koral::run(job, &config(dir, 100), stopped))
+        .await
+        .expect("bounded job should finish")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn filters_and_projects_json_events() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    let events: Vec<_> = (0..20)
+        .map(|i| event(i, if i % 4 == 0 { "view" } else { "click" }))
+        .collect();
+    produce_json(&client, &input, &events).await;
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bounded(&script(&input, &output, true), dir.path()).await;
+    assert_eq!(report.rows_read, 20);
+    assert_eq!(report.rows_written, 15);
+    let out = read_all(&client, &output).await;
+    let expected: Vec<_> = (0..20u64)
+        .filter(|i| i % 4 != 0)
+        .map(|i| {
+            serde_json::json!({
+                "event_id": format!("e{i}"),
+                "tenant": format!("T{}", i % 3),
+                "user_id": if i.is_multiple_of(2) { serde_json::Value::Null } else { format!("u{i}").into() },
+            })
+        })
+        .collect();
+    assert_eq!(out, expected);
+}
+
+#[tokio::test]
+async fn a_restarted_job_resumes_from_its_checkpoint() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    produce_json(&client, &input, &(0..10).map(|i| event(i, "click")).collect::<Vec<_>>()).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // An unbounded job, stopped cleanly once it has written everything so far.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&input, &output, false)).await.unwrap();
+    let config = config(dir.path(), 60_000);
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    while read_all(&client, &output).await.len() < 10 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.send(true).unwrap();
+    let first = running.await.unwrap().unwrap();
+    assert_eq!(first.rows_written, 10);
+
+    // New input, then the job again: it continues where it stopped.
+    produce_json(
+        &client,
+        &input,
+        &(10..15).map(|i| event(i, "click")).collect::<Vec<_>>(),
+    )
+    .await;
+    let second = run_bounded(&script(&input, &output, true), dir.path()).await;
+    assert_eq!(second.rows_read, 5);
+    let ids: Vec<_> = read_all(&client, &output)
+        .await
+        .iter()
+        .map(|v| v["event_id"].clone())
+        .collect();
+    let expected: Vec<serde_json::Value> = (0..15).map(|i| format!("e{i}").into()).collect();
+    assert_eq!(ids, expected, "every row exactly once after a clean stop");
+}
+
+#[tokio::test]
+async fn a_crashed_job_loses_nothing() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    produce_json(&client, &input, &(0..10).map(|i| event(i, "click")).collect::<Vec<_>>()).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Run until the output is written, then abort without the final checkpoint.
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&input, &output, false)).await.unwrap();
+    let config = config(dir.path(), 3_600_000);
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    while read_all(&client, &output).await.len() < 10 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    running.abort();
+    let _ = running.await;
+
+    produce_json(
+        &client,
+        &input,
+        &(10..12).map(|i| event(i, "click")).collect::<Vec<_>>(),
+    )
+    .await;
+    run_bounded(&script(&input, &output, true), dir.path()).await;
+    let ids: Vec<String> = read_all(&client, &output)
+        .await
+        .iter()
+        .map(|v| v["event_id"].as_str().unwrap().to_string())
+        .collect();
+    for i in 0..12 {
+        assert!(ids.contains(&format!("e{i}")), "e{i} was lost");
+    }
+    // No checkpoint was taken, so the replay repeats the first ten rows: at-least-once.
+    assert_eq!(ids.len(), 22);
+}
+
+#[tokio::test]
+async fn reads_lz4_compressed_batches() {
+    use kafka_protocol::records::*;
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    client.partitions(&input, true).await.unwrap();
+    // Encode an LZ4 batch the way Arcstream's producer sends them.
+    let records: Vec<_> = (0..5)
+        .map(|i| kafka_protocol::records::Record {
+            transactional: false,
+            control: false,
+            partition_leader_epoch: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            timestamp_type: TimestampType::Creation,
+            offset: i,
+            sequence: i as i32,
+            timestamp: 1_000,
+            key: None,
+            value: Some(Bytes::from(event(i as u64, "click").to_string())),
+            headers: Default::default(),
+            delete_horizon: false,
+        })
+        .collect();
+    let mut batch = BytesMut::new();
+    let compress = |input: &mut BytesMut, out: &mut BytesMut, _c: Compression| -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut e = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        e.write_all(input)?;
+        out.extend_from_slice(&e.finish()?);
+        Ok(())
+    };
+    let options = RecordEncodeOptions {
+        version: 2,
+        compression: Compression::Lz4,
+    };
+    RecordBatchEncoder::encode_with_custom_compression(&mut batch, records.iter(), &options, Some(compress)).unwrap();
+    produce_raw(&input, batch.freeze()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bounded(&script(&input, &output, true), dir.path()).await;
+    assert_eq!((report.rows_read, report.rows_written), (5, 5));
+}
+
+/// Produce an already-encoded record batch, bypassing the client's encoder.
+async fn produce_raw(topic: &str, batch: Bytes) {
+    use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+    use kafka_protocol::messages::*;
+    use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut p = PartitionProduceData::default();
+    p.index = 0;
+    p.records = Some(batch);
+    let mut t = TopicProduceData::default();
+    t.name = TopicName(StrBytes::from_string(topic.to_string()));
+    t.partition_data.push(p);
+    let mut request = ProduceRequest::default();
+    request.acks = -1;
+    request.timeout_ms = 5_000;
+    request.topic_data.push(t);
+    let mut header = RequestHeader::default();
+    header.request_api_key = ProduceRequest::KEY;
+    header.request_api_version = 8;
+    header.correlation_id = 1;
+    let mut buf = BytesMut::new();
+    header.encode(&mut buf, ProduceRequest::header_version(8)).unwrap();
+    request.encode(&mut buf, 8).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(broker()).await.unwrap();
+    stream.write_i32(buf.len() as i32).await.unwrap();
+    stream.write_all(&buf).await.unwrap();
+    let len = stream.read_i32().await.unwrap();
+    let mut body = vec![0u8; len as usize];
+    stream.read_exact(&mut body).await.unwrap();
+    let mut body = Bytes::from(body);
+    ResponseHeader::decode(&mut body, ProduceResponse::header_version(8)).unwrap();
+    let response = ProduceResponse::decode(&mut body, 8).unwrap();
+    assert_eq!(response.responses[0].partition_responses[0].error_code, 0);
+}
+
+#[tokio::test]
+async fn a_null_in_a_not_null_column_fails_clearly() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    produce_json(&client, &input, &[event(1, "click")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    // event_id is NOT NULL in the sink; feed it user_id, which is NULL for even events.
+    let bad = script(&input, &output, true).replace("SELECT event_id, UPPER", "SELECT user_id AS id, UPPER");
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&bad).await.unwrap();
+    // e1 has a user ID, so produce one without.
+    produce_json(&client, &input, &[event(2, "click")]).await;
+    let err = koral::run(job, &config(dir.path(), 100), stopped).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("'event_id' of clicks is NOT NULL"),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_source_on_a_missing_topic_fails_clearly() {
+    let (input, output) = (topic("missing"), topic("clicks"));
+    let dir = tempfile::tempdir().unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&input, &output, true)).await.unwrap();
+    let err = koral::run(job, &config(dir.path(), 100), stopped).await.unwrap_err();
+    assert!(format!("{err:#}").contains("UnknownTopicOrPartition"), "{err:#}");
+}
+
+/// Arcstream's unified and merges jobs, run on rows shaped like the identity job's output.
+#[tokio::test]
+async fn arcstream_unified_and_merges_jobs() {
+    let client = Client::new(&broker());
+    let capture = topic("identity-capture");
+    let (unified, merges) = (topic("unified-events"), topic("identity-merges"));
+    let rows: Vec<_> = (0..6)
+        .map(|i| {
+            serde_json::json!({
+                "event_id": format!("e{i}"), "event_type": "page_view", "tenant_id": "acme",
+                "event_time": format!("2026-12-09T10:00:0{i}Z"), "canonical_id": format!("c{}", i / 2),
+                "anonymous_id": format!("a{i}"), "user_id": null, "session_id": "s1",
+                "page_url": "/home", "referrer": null, "element_id": null, "feature_name": null,
+                "device_type": "desktop", "browser": "firefox", "os": "linux", "country": "AU",
+                "properties": "{}", "user_binding": null,
+                "merge_old": if i == 3 { serde_json::Value::from("a3") } else { serde_json::Value::Null },
+            })
+        })
+        .collect();
+    produce_json(&client, &capture, &rows).await;
+    let load = |file: &str, out: &str, out_topic: &str| {
+        std::fs::read_to_string(format!("examples/arcstream/{file}"))
+            .unwrap()
+            .replace("redpanda:9092", &broker())
+            .replace("'identity-capture'", &format!("'{capture}'"))
+            .replace(&format!("'{out}'"), &format!("'{out_topic}'"))
+            .replace(
+                "'earliest-offset'",
+                "'earliest-offset', 'scan.bounded.mode' = 'latest-offset'",
+            )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(&load("unified.sql", "unified-events", &unified), &dir.path().join("u")).await;
+    run_bounded(&load("merges.sql", "identity-merges", &merges), &dir.path().join("m")).await;
+
+    let unified_rows = read_all(&client, &unified).await;
+    assert_eq!(unified_rows.len(), 6);
+    let mut expected = rows[2].clone();
+    let fields = expected.as_object_mut().unwrap();
+    fields.remove("merge_old");
+    fields.remove("user_binding");
+    assert_eq!(unified_rows[2], expected);
+    assert_eq!(
+        read_all(&client, &merges).await,
+        vec![serde_json::json!({
+            "old_canonical_id": "a3", "canonical_id": "c1", "tenant_id": "acme", "merged_at": "2026-12-09T10:00:03Z"
+        })]
+    );
+}
+
+/// Create a topic with several partitions.
+async fn create_topic(name: &str, partitions: i32) {
+    use kafka_protocol::messages::create_topics_request::CreatableTopic;
+    use kafka_protocol::messages::*;
+    use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut t = CreatableTopic::default();
+    t.name = TopicName(StrBytes::from_string(name.to_string()));
+    t.num_partitions = partitions;
+    t.replication_factor = 1;
+    let mut request = CreateTopicsRequest::default();
+    request.topics.push(t);
+    request.timeout_ms = 10_000;
+    let mut header = RequestHeader::default();
+    header.request_api_key = CreateTopicsRequest::KEY;
+    header.request_api_version = 5;
+    header.correlation_id = 1;
+    let mut buf = BytesMut::new();
+    header.encode(&mut buf, CreateTopicsRequest::header_version(5)).unwrap();
+    request.encode(&mut buf, 5).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(broker()).await.unwrap();
+    stream.write_i32(buf.len() as i32).await.unwrap();
+    stream.write_all(&buf).await.unwrap();
+    let len = stream.read_i32().await.unwrap();
+    let mut body = vec![0u8; len as usize];
+    stream.read_exact(&mut body).await.unwrap();
+    let mut body = Bytes::from(body);
+    ResponseHeader::decode(&mut body, CreateTopicsResponse::header_version(5)).unwrap();
+    let response = CreateTopicsResponse::decode(&mut body, 5).unwrap();
+    assert_eq!(response.topics[0].error_code, 0, "create topic {name}");
+    // Wait until every partition has a leader.
+    assert_eq!(
+        Client::new(&broker()).partitions(name, false).await.unwrap(),
+        partitions
+    );
+}
+
+async fn read_partition(client: &Client, topic: &str, partition: i32) -> Vec<serde_json::Value> {
+    let end = client
+        .resolve_offset(topic, partition, StartOffset::Latest)
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset < end {
+        let fetched = client
+            .fetch(topic, partition, offset, 1 << 20, Duration::from_millis(200))
+            .await
+            .unwrap();
+        if let Some(next) = fetched.next_offset {
+            offset = next;
+        }
+        for r in fetched.records {
+            out.push(serde_json::from_slice(&r.value.unwrap()).unwrap());
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_large_fetch_is_read_in_full() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    // Small records, so one fetch holds far more than the JSON decoder's default batch of 1024.
+    let events: Vec<_> = (0..3000).map(|i| event(i, "click")).collect();
+    for chunk in events.chunks(1000) {
+        produce_json(&client, &input, chunk).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bounded(&script(&input, &output, true), dir.path()).await;
+    assert_eq!((report.rows_read, report.rows_written), (3000, 3000));
+    assert_eq!(read_all(&client, &output).await.len(), 3000);
+}
+
+#[tokio::test]
+async fn a_record_that_is_not_exactly_one_json_object_fails() {
+    for bad in [
+        "",
+        "   ",
+        "{\"event_id\":\"a\",\"tenant_id\":\"t\",\"event_type\":\"click\"}{\"event_id\":\"b\",\"tenant_id\":\"t\",\"event_type\":\"click\"}",
+    ] {
+        let client = Client::new(&broker());
+        let (input, output) = (topic("events"), topic("clicks"));
+        client.partitions(&input, true).await.unwrap();
+        let record = Record {
+            offset: 0,
+            timestamp: 0,
+            key: None,
+            value: Some(Bytes::from(bad)),
+        };
+        client.produce(&input, 0, &[record]).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let job = koral::plan(&script(&input, &output, true)).await.unwrap();
+        let err = koral::run(job, &config(dir.path(), 100), stopped).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not exactly one JSON object"),
+            "{bad:?}: {err:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn table_names_are_case_insensitive_unless_quoted() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    produce_json(&client, &input, &[event(1, "click")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mixed = script(&input, &output, true)
+        .replace("TABLE events", "TABLE Events")
+        .replace("FROM events", "FROM EVENTS")
+        .replace("INSERT INTO clicks", "INSERT INTO Clicks");
+    let report = run_bounded(&mixed, dir.path()).await;
+    assert_eq!(report.rows_written, 1);
+}
+
+#[tokio::test]
+async fn round_robin_spreads_rows_one_at_a_time() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    create_topic(&output, 3).await;
+    produce_json(&client, &input, &(0..7).map(|i| event(i, "click")).collect::<Vec<_>>()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let job = script(&input, &output, true).replace(
+        "'format' = 'json', 'properties.bootstrap.servers'",
+        "'format' = 'json', 'sink.partitioner' = 'round-robin', 'properties.bootstrap.servers'",
+    );
+    assert!(job.contains("round-robin"));
+    run_bounded(&job, dir.path()).await;
+    let ids = |rows: Vec<serde_json::Value>| {
+        rows.iter()
+            .map(|r| r["event_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(read_partition(&client, &output, 0).await), ["e0", "e3", "e6"]);
+    assert_eq!(ids(read_partition(&client, &output, 1).await), ["e1", "e4"]);
+    assert_eq!(ids(read_partition(&client, &output, 2).await), ["e2", "e5"]);
+}
+
+#[tokio::test]
+async fn a_partition_missing_from_the_checkpoint_is_read_from_the_start() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    create_topic(&input, 2).await;
+    for (partition, ids) in [(0, 0..3), (1, 3..5)] {
+        let records: Vec<Record> = ids
+            .map(|i| Record {
+                offset: 0,
+                timestamp: 0,
+                key: None,
+                value: Some(Bytes::from(event(i, "click").to_string())),
+            })
+            .collect();
+        client.produce(&input, partition, &records).await.unwrap();
+    }
+    // A checkpoint written before partition 1 existed: partition 0 fully read.
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = serde_json::json!({ "sources": { "events": { "0": 3 } } });
+    std::fs::write(dir.path().join("checkpoint.json"), checkpoint.to_string()).unwrap();
+    let job = script(&input, &output, true).replace("'earliest-offset'", "'latest-offset'");
+    let report = run_bounded(&job, dir.path()).await;
+    assert_eq!(
+        report.rows_written, 2,
+        "partition 1 is read from its start despite latest-offset"
+    );
+}
