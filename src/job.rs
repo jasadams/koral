@@ -58,6 +58,13 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         }
         pipelines.push(pipeline);
     }
+    for (name, table) in &job.tables {
+        if let Some(key) = &table.primary_key
+            && owners.contains_key(name)
+        {
+            store.check_layout(name, &table.schema, key)?;
+        }
+    }
     let mut sources = Vec::new();
     for name in pipelines
         .iter()

@@ -43,6 +43,8 @@ proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s p
   - `CREATE VIEW v AS MERGE INTO state_table ... RETURNING source, old, new, action` updates the table once per event. It supports `WHEN MATCHED`/`WHEN NOT MATCHED` with conditions, `INSERT`, `UPDATE SET`, `DELETE` and `DO NOTHING`. `ON` must equate the whole primary key with source values.
   - The view returns one row per event: `action` is `insert`, `update`, `delete` or `none`, and `old` and `new` are the stored row before and after. With no action they are both the unchanged row, or both NULL.
   - Events pass through lookups and MERGEs one at a time, in order, so each event sees the writes of the events before it.
+  - A NULL key matches no stored row, as `=` with NULL is never true. An `INSERT` of a row with a NULL key fails the job, because key columns are NOT NULL; guard the clause (for example `WHEN NOT MATCHED AND source.k IS NOT NULL`) when the input may hold NULL keys.
+  - A state table's columns are recorded with its state. Declaring it differently later is refused, as the stored rows would be misread.
 - **Delivery and recovery:**
   - Koral reads every compression codec Kafka uses.
   - **At-least-once delivery:** source offsets are checkpointed only after the rows they produced have been acknowledged by Kafka. A job restarted after a crash may write some rows again.
@@ -62,6 +64,7 @@ they differ from Flink's (documented in `src/pipeline.rs`):
 
 - Integer overflow raises an error instead of wrapping as in Flink.
 - A select list may not repeat a column name; alias one of them.
+- **Float keys:** in state-table keys, `-0.0` and `0.0` are different keys, and `NaN` matches `NaN`.
 
 ## Running a job
 

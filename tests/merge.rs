@@ -156,18 +156,22 @@ async fn a_merge_that_breaks_not_null_fails() {
 
 #[tokio::test]
 async fn refuses_state_and_merge_forms_it_cannot_run() {
+    // (tables, body, the reason the error must give)
     let refused = [
-        // A state table needs a primary key.
-        (TABLES.replace(", PRIMARY KEY (k)", ""), MERGE.to_string()),
-        // Unsupported column types.
         (
-            TABLES.replace("v STRING NOT NULL", "v INT ARRAY NOT NULL"),
+            TABLES.replace(", PRIMARY KEY (k)", ""),
             MERGE.to_string(),
+            "PRIMARY KEY",
         ),
-        // ON must cover the whole primary key and only it.
+        (
+            TABLES.replace("v STRING NOT NULL", "v DECIMAL(10, 2) NOT NULL"),
+            MERGE.to_string(),
+            "do not support",
+        ),
         (
             TABLES.to_string(),
             MERGE.replace("ON target.k = source.k", "ON target.v = source.v"),
+            "primary-key columns",
         ),
         (
             TABLES.to_string(),
@@ -175,18 +179,20 @@ async fn refuses_state_and_merge_forms_it_cannot_run() {
                 "ON target.k = source.k",
                 "ON target.k = source.k AND target.v = source.v",
             ),
+            "primary-key columns",
         ),
-        // Clauses that are not supported.
         (
             TABLES.to_string(),
             MERGE.replace(
                 "WHEN MATCHED AND source.op = 'del' THEN DELETE",
                 "WHEN NOT MATCHED BY SOURCE THEN DELETE",
             ),
+            "NOT MATCHED BY SOURCE",
         ),
         (
             TABLES.to_string(),
             MERGE.replace("UPDATE SET v = source.v", "UPDATE SET k = source.k"),
+            "primary-key column",
         ),
         (
             TABLES.to_string(),
@@ -194,26 +200,36 @@ async fn refuses_state_and_merge_forms_it_cannot_run() {
                 "RETURNING source AS source, old AS old",
                 "RETURNING source.k AS k, old AS old",
             ),
-        ),
-        // A state table is not a source and not an INSERT target.
-        (
-            TABLES.to_string(),
-            "INSERT INTO out SELECT k, v, v, v FROM kv;".to_string(),
-        ),
-        (TABLES.to_string(), "INSERT INTO kv SELECT k, v FROM ops;".to_string()),
-        // A join on a state table must use its whole primary key.
-        (
-            TABLES.to_string(),
-            "INSERT INTO out SELECT o.k, o.op, kv.v, kv.v FROM ops o LEFT JOIN kv ON kv.v = o.v;".to_string(),
+            "RETURNING",
         ),
         (
             TABLES.to_string(),
-            "INSERT INTO out SELECT o.k, o.op, kv.v, kv.v FROM ops o RIGHT JOIN kv ON kv.k = o.k;".to_string(),
+            "INSERT INTO out SELECT k, v, v AS v2, v AS v3 FROM kv;".to_string(),
+            "key lookup",
+        ),
+        (
+            TABLES.to_string(),
+            "INSERT INTO kv SELECT k, v FROM ops;".to_string(),
+            "written with MERGE",
+        ),
+        (
+            TABLES.to_string(),
+            "INSERT INTO out SELECT o.k, o.op, kv.v, kv.v AS v2 FROM ops o LEFT JOIN kv ON kv.v = o.v;".to_string(),
+            "whole primary key",
+        ),
+        (
+            TABLES.to_string(),
+            "INSERT INTO out SELECT o.k, o.op, kv.v, kv.v AS v2 FROM ops o RIGHT JOIN kv ON kv.k = o.k;".to_string(),
+            "whole primary key",
         ),
     ];
-    for (tables, body) in refused {
+    for (tables, body, reason) in refused {
         let script = format!("{tables}{body}");
-        assert!(pipeline(&script).await.is_err(), "should be refused:\n{script}");
+        let err = match pipeline(&script).await {
+            Ok(_) => panic!("should be refused:\n{script}"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains(reason), "refused for the wrong reason ({err}):\n{script}");
     }
 }
 
@@ -230,4 +246,98 @@ async fn a_state_table_shared_by_two_inserts_is_refused() {
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let err = koral::run(job, &config, stopped).await.unwrap_err();
     assert!(format!("{err:#}").contains("one INSERT per state table"), "{err:#}");
+}
+
+#[tokio::test]
+async fn a_key_of_a_narrower_type_matches_the_primary_key() {
+    // The stream's key is a string; the stored key is the same string. Use a BIGINT key
+    // fed by an INT expression to check that keys are cast to the primary key's type.
+    let script = "
+        CREATE TABLE ops (k STRING NOT NULL, v STRING, op STRING NOT NULL)
+          WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE TABLE out (k STRING, action STRING, old_v STRING, new_v STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE STATE TABLE nums (id BIGINT, v STRING NOT NULL, PRIMARY KEY (id));
+        CREATE VIEW src AS SELECT CAST(LENGTH(k) AS INT) AS id, v, op FROM ops;
+        CREATE VIEW looked AS SELECT s.id, s.v, nums.v AS stored FROM src s LEFT JOIN nums ON nums.id = s.id;
+        CREATE VIEW applied AS MERGE INTO nums AS t USING looked AS s ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET v = s.v
+        WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT CAST(r.source.id AS STRING), r.action, r.source.stored, r.new.v FROM applied r;";
+    let pipeline = pipeline(script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let out = pipeline
+        .process(&rows(&[("aa", Some("1"), "x"), ("bb", Some("2"), "x")]), &mut store)
+        .unwrap();
+    assert_eq!(text(&out, 1), [s("insert"), s("update")]);
+    assert_eq!(
+        text(&out, 2),
+        [None, s("1")],
+        "the lookup finds the row the MERGE inserted"
+    );
+}
+
+#[tokio::test]
+async fn names_resolve_like_datafusion_and_tokens_not_text_decide_extensions() {
+    // Upper-case names for lower-case columns, an upper-case alias, and a view whose
+    // name contains "merge".
+    let script = format!(
+        "{}
+        CREATE VIEW account_merge AS MERGE INTO kv AS T USING ops AS S ON T.K = S.K
+        WHEN MATCHED THEN UPDATE SET T.V = S.V
+        WHEN NOT MATCHED THEN INSERT (K, V) VALUES (S.K, S.V)
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM account_merge r;",
+        TABLES.replace("PRIMARY KEY (k)) PARTITION BY k", "PRIMARY KEY (K)) PARTITION BY K")
+    );
+    let pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let out = pipeline
+        .process(&rows(&[("a", Some("1"), "x"), ("a", Some("2"), "x")]), &mut store)
+        .unwrap();
+    assert_eq!(text(&out, 3), [s("1"), s("2")]);
+}
+
+#[tokio::test]
+async fn a_lookup_with_a_condition_on_its_key_is_correct() {
+    // DataFusion infers `kv.k = 'a'` from the WHERE and pushes it onto the state table.
+    let script = format!(
+        "{TABLES}
+        CREATE VIEW applied AS MERGE INTO kv AS target USING ops AS source ON target.k = source.k
+        WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, source.v)
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM applied r;"
+    );
+    let writer = pipeline(&script).await.unwrap();
+    let reader = pipeline(&format!(
+        "{TABLES} INSERT INTO out SELECT o.k, o.op, kv.v, kv.v AS v2 FROM ops o LEFT JOIN kv ON kv.k = o.k WHERE o.k = 'a';"
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    writer
+        .process(&rows(&[("a", Some("1"), "x"), ("b", Some("2"), "x")]), &mut store)
+        .unwrap();
+    let out = reader
+        .process(&rows(&[("a", None, "x"), ("b", None, "x")]), &mut store)
+        .unwrap();
+    assert_eq!(text(&out, 0), [s("a")]);
+    assert_eq!(text(&out, 2), [s("1")]);
+}
+
+#[tokio::test]
+async fn refuses_aliases_and_qualifiers_it_would_misread() {
+    for body in [
+        // A column alias list on the source would rename columns; it is refused, not ignored.
+        MERGE.replace("USING ops AS source", "USING ops AS source(k2, v2, op2)"),
+        // UPDATE SET may only name target columns.
+        MERGE.replace("UPDATE SET v = source.v", "UPDATE SET source.v = source.v"),
+    ] {
+        let script = format!("{TABLES}{body}");
+        assert!(pipeline(&script).await.is_err(), "should be refused:\n{script}");
+    }
 }

@@ -5,7 +5,7 @@
 //! so after a crash the state always matches the offsets the job resumes from.
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::common::ScalarValue;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::collections::{BTreeMap, HashMap};
@@ -15,11 +15,15 @@ use std::path::Path;
 pub type Offsets = BTreeMap<String, BTreeMap<i32, i64>>;
 
 const OFFSETS: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/offsets");
+/// Each state table's column layout, so a changed declaration is caught, not misread.
+const LAYOUTS: TableDefinition<&str, &str> = TableDefinition::new("koral/layouts");
 
 pub struct StateStore {
     db: Database,
     /// Rows written since the last checkpoint: `None` is a delete.
     overlay: HashMap<(String, Vec<u8>), Option<Vec<u8>>>,
+    /// Layouts of state tables seen for the first time, stored at the next checkpoint.
+    new_layouts: HashMap<String, String>,
 }
 
 fn table_name(table: &str) -> String {
@@ -33,6 +37,7 @@ impl StateStore {
         Ok(StateStore {
             db,
             overlay: HashMap::new(),
+            new_layouts: HashMap::new(),
         })
     }
 
@@ -50,6 +55,36 @@ impl StateStore {
             offsets.insert(source.value().to_string(), serde_json::from_slice(value.value())?);
         }
         Ok(offsets)
+    }
+
+    /// Check a state table's declared layout against the one its stored rows were written
+    /// with. Rows are stored by position, so any change would misread them.
+    pub fn check_layout(&mut self, table: &str, schema: &Schema, primary_key: &[usize]) -> Result<()> {
+        let layout = serde_json::to_string(&(
+            schema
+                .fields()
+                .iter()
+                .map(|f| (f.name(), f.data_type().to_string(), f.is_nullable()))
+                .collect::<Vec<_>>(),
+            primary_key,
+        ))?;
+        let txn = self.db.begin_read()?;
+        let stored = match txn.open_table(LAYOUTS) {
+            Ok(t) => t.get(table)?.map(|v| v.value().to_string()),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        match stored {
+            Some(stored) if stored != layout => bail!(
+                "state table {table} is declared differently from when its state was stored \
+                 (stored: {stored}; declared: {layout}). Changing a state table's columns needs a new state directory"
+            ),
+            Some(_) => {}
+            None => {
+                self.new_layouts.insert(table.to_string(), layout);
+            }
+        }
+        Ok(())
     }
 
     pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -87,9 +122,14 @@ impl StateStore {
             for (source, partitions) in offsets {
                 t.insert(source.as_str(), serde_json::to_vec(partitions)?.as_slice())?;
             }
+            let mut t = txn.open_table(LAYOUTS)?;
+            for (table, layout) in &self.new_layouts {
+                t.insert(table.as_str(), layout.as_str())?;
+            }
         }
         txn.commit()?;
         self.overlay.clear();
+        self.new_layouts.clear();
         Ok(())
     }
 }
@@ -271,5 +311,33 @@ mod tests {
         assert_eq!(store.get("t", b"k").unwrap(), Some(b"v1".to_vec()));
         assert_eq!(store.get("t", b"other").unwrap(), None);
         assert_eq!(store.offsets().unwrap(), offsets);
+    }
+
+    #[test]
+    fn a_changed_layout_is_refused() {
+        use datafusion::arrow::datatypes::Field;
+        let dir = tempfile::tempdir().unwrap();
+        let original = Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.check_layout("t", &original, &[0]).unwrap();
+        store.checkpoint(&Offsets::new()).unwrap();
+        drop(store);
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.check_layout("t", &original, &[0]).unwrap();
+        let swapped = Schema::new(vec![
+            original.field(0).clone(),
+            original.field(2).clone(),
+            original.field(1).clone(),
+        ]);
+        let err = store.check_layout("t", &swapped, &[0]).unwrap_err();
+        assert!(err.to_string().contains("declared differently"), "{err}");
+        assert!(
+            store.check_layout("t", &original, &[0, 1]).is_err(),
+            "a changed key is refused too"
+        );
     }
 }

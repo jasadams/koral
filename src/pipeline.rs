@@ -30,6 +30,10 @@ struct Lookup {
     key: Vec<Arc<dyn PhysicalExpr>>,
     /// The state-table columns the join emits, in order.
     columns: Vec<usize>,
+    /// Conditions DataFusion pushed onto the state-table side, over those columns.
+    /// A stored row that fails them counts as no match.
+    filters: Vec<Arc<dyn PhysicalExpr>>,
+    filter_schema: SchemaRef,
     inner: bool,
     schema: SchemaRef,
 }
@@ -198,11 +202,6 @@ impl Pipeline {
 impl Lookup {
     /// Join one row with the stored row of its key.
     fn run(&self, batch: &RecordBatch, store: &StateStore) -> Result<RecordBatch> {
-        let key = self
-            .key
-            .iter()
-            .map(|e| ScalarValue::try_from_array(&e.evaluate(batch)?.into_array(1)?, 0))
-            .collect::<datafusion::common::Result<Vec<_>>>()?;
         let types: Vec<DataType> = self
             .table
             .schema
@@ -210,6 +209,14 @@ impl Lookup {
             .iter()
             .map(|f| f.data_type().clone())
             .collect();
+        // The key as the primary key's types, so an INT stream column matches a BIGINT key.
+        let pk = self.table.primary_key.as_ref().unwrap();
+        let key = self
+            .key
+            .iter()
+            .zip(pk)
+            .map(|(e, i)| ScalarValue::try_from_array(&e.evaluate(batch)?.into_array(1)?, 0)?.cast_to(&types[*i]))
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
         // A NULL key matches nothing, as in an SQL join.
         let stored = if key.iter().any(ScalarValue::is_null) {
             None
@@ -218,6 +225,24 @@ impl Lookup {
                 .get(&self.table.name, &state::encode(&key)?)?
                 .map(|bytes| state::decode(&bytes, &types))
                 .transpose()?
+        };
+        let stored = match stored {
+            Some(row) if !self.filters.is_empty() => {
+                let columns = self
+                    .columns
+                    .iter()
+                    .map(|&i| row[i].to_array_of_size(1))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                let options = RecordBatchOptions::new().with_row_count(Some(1));
+                let projected = RecordBatch::try_new_with_options(self.filter_schema.clone(), columns, &options)?;
+                let mut keep = true;
+                for filter in &self.filters {
+                    let value = ScalarValue::try_from_array(&filter.evaluate(&projected)?.into_array(1)?, 0)?;
+                    keep &= value == ScalarValue::Boolean(Some(true));
+                }
+                keep.then_some(row)
+            }
+            other => other,
         };
         if stored.is_none() && self.inner {
             return Ok(RecordBatch::new_empty(self.schema.clone()));
@@ -305,13 +330,21 @@ impl Builder<'_> {
         if join.filter.is_some() || !matches!(join.join_type, JoinType::Left | JoinType::Inner) {
             return Err(refuse());
         }
-        // The right side is the state table, possibly aliased, possibly projected.
+        // The right side is the state table, possibly aliased, possibly projected, possibly
+        // with conditions DataFusion pushed onto it (for example `WHERE stream.k = 'a'`
+        // implies `table.k = 'a'`).
         let mut right = join.right.as_ref();
-        while let LogicalPlan::SubqueryAlias(alias) = right {
-            right = &alias.input;
-        }
-        let LogicalPlan::TableScan(scan) = right else {
-            return Err(refuse());
+        let mut pushed = Vec::new();
+        let scan = loop {
+            match right {
+                LogicalPlan::SubqueryAlias(alias) => right = &alias.input,
+                LogicalPlan::Filter(filter) => {
+                    pushed.push((filter.predicate.clone(), filter.input.schema().clone()));
+                    right = &filter.input;
+                }
+                LogicalPlan::TableScan(scan) => break scan,
+                _ => return Err(refuse()),
+            }
         };
         let name = scan.table_name.table().to_string();
         let table = self
@@ -328,6 +361,16 @@ impl Builder<'_> {
             Some(p) => p.clone(),
             None => (0..table.schema.fields().len()).collect(),
         };
+        let filter_schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|&i| table.schema.field(i).clone())
+                .collect::<Vec<_>>(),
+        ));
+        let filters = pushed
+            .iter()
+            .map(|(predicate, schema)| self.compile(predicate, schema))
+            .collect::<Result<Vec<_>>>()?;
         let source = self.build(&join.left, ops)?;
         let pk = table.primary_key.clone().unwrap();
         let mut key: Vec<Option<Arc<dyn PhysicalExpr>>> = vec![None; pk.len()];
@@ -348,6 +391,8 @@ impl Builder<'_> {
             table,
             key,
             columns,
+            filters,
+            filter_schema,
             inner: join.join_type == JoinType::Inner,
             schema: Arc::new(join.schema.as_arrow().clone()),
         }));
@@ -361,6 +406,7 @@ impl Builder<'_> {
     /// - Integer overflow raises an error; Flink wraps around.
     /// - A select list may not repeat an output name (`SELECT a, a`); alias one of them.
     ///   Flink renames the duplicate.
+    /// - In state-table keys `-0.0` and `0.0` differ and `NaN` equals `NaN`, as DataFusion compares them.
     fn compile(&self, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
         Ok(self.state.create_physical_expr(expr.clone(), schema)?)
     }

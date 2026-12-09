@@ -237,17 +237,27 @@ async fn create_kafka_table(context: &SessionContext, mut create: CreateTable) -
 /// in one process with one owner, so it is checked but has no other effect.
 async fn create_state_table(context: &SessionContext, text: &str) -> Result<TableDef> {
     use datafusion::sql::sqlparser::ast::TableConstraint;
-    // Parse as a plain CREATE TABLE once the STATE keyword and PARTITION BY are removed.
-    let mut sql = text.trim().to_string();
-    let state_at = sql.to_uppercase().find("STATE").unwrap();
-    sql.replace_range(state_at..state_at + 5, "");
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    // Parse as a plain CREATE TABLE once the STATE keyword and a trailing
+    // PARTITION BY column are removed, working on tokens so names cannot match.
+    let mut tokens = tokenize(text)?;
+    let positions = non_space(&tokens);
+    tokens.remove(positions[1]); // STATE
+    let positions = non_space(&tokens);
     let mut partition_by = None;
-    if let Some(at) = sql.to_uppercase().rfind("PARTITION BY")
-        && sql[..at].trim_end().ends_with(')')
+    if let [.., p, b, c] = positions.as_slice()
+        && is_keyword(&tokens[*p], "PARTITION")
+        && is_keyword(&tokens[*b], "BY")
+        && let Token::Word(column) = &tokens[*c]
     {
-        partition_by = Some(sql[at + "PARTITION BY".len()..].trim().to_string());
-        sql.truncate(at);
+        partition_by = Some(if column.quote_style.is_some() {
+            column.value.clone()
+        } else {
+            column.value.to_lowercase()
+        });
+        tokens.truncate(*p);
     }
+    let sql: String = tokens.iter().map(|t| t.to_string()).collect();
     let mut statements = Parser::parse_sql(&GenericDialect {}, &sql).context("parse CREATE STATE TABLE")?;
     let Some(Statement::CreateTable(mut create)) = statements.pop() else {
         bail!("CREATE STATE TABLE could not be parsed");
@@ -266,7 +276,10 @@ async fn create_state_table(context: &SessionContext, text: &str) -> Result<Tabl
     let schema = register_columns(context, &name, create).await?;
     let mut key = Vec::new();
     for column in &primary_key.columns {
-        let column = column.column.expr.to_string();
+        let Expr::Identifier(column) = &column.column.expr else {
+            bail!("state table {name}: primary-key entries must be column names");
+        };
+        let column = ident(column);
         let index = schema
             .index_of(&column)
             .map_err(|_| anyhow!("state table {name}: primary-key column {column} does not exist"))?;
@@ -312,31 +325,45 @@ async fn create_merge_view(
     tables: &BTreeMap<String, TableDef>,
 ) -> Result<crate::merge::MergeDef> {
     use datafusion::sql::sqlparser::ast::TableFactor;
-    let upper = text.to_uppercase();
-    let merge_at = upper.find("MERGE").unwrap();
-    let mut header = Parser::new(&GenericDialect {}).try_with_sql(&text[..merge_at])?;
+    // Split `CREATE VIEW name AS` from the MERGE on tokens, so a name containing
+    // "merge" cannot be mistaken for the keyword.
+    let tokens = tokenize(text)?;
+    let words = non_space(&tokens);
+    let (as_at, merge_at) = words
+        .windows(2)
+        .find(|w| is_keyword(&tokens[w[0]], "AS") && is_keyword(&tokens[w[1]], "MERGE"))
+        .map(|w| (w[0], w[1]))
+        .ok_or_else(|| anyhow!("CREATE VIEW ... AS MERGE could not be parsed"))?;
+    let header: String = tokens[..as_at].iter().map(|t| t.to_string()).collect();
+    let body: String = tokens[merge_at..].iter().map(|t| t.to_string()).collect();
+    let mut header = Parser::new(&GenericDialect {}).try_with_sql(&header)?;
     header.expect_keyword(datafusion::sql::sqlparser::keywords::Keyword::CREATE)?;
     header.expect_keyword(datafusion::sql::sqlparser::keywords::Keyword::VIEW)?;
     let view = table_name(&header.parse_object_name(false)?)?;
-    let mut statements =
-        Parser::parse_sql(&GenericDialect {}, &text[merge_at..]).with_context(|| format!("MERGE view {view}"))?;
+    let mut statements = Parser::parse_sql(&GenericDialect {}, &body).with_context(|| format!("MERGE view {view}"))?;
     let Some(Statement::Merge(merge)) = statements.pop() else {
         bail!("MERGE view {view}: could not parse the MERGE");
     };
     let (source_sql, source_alias) = match &merge.source {
-        TableFactor::Table { name, alias, .. } => (
-            format!("SELECT * FROM {name}"),
-            alias.as_ref().map_or(table_name(name)?, |a| a.name.value.clone()),
-        ),
-        TableFactor::Derived { subquery, alias, .. } => (
-            subquery.to_string(),
-            alias
+        TableFactor::Table { name, alias, .. } => {
+            plain_factor(&view, &merge.source, &name.to_string(), alias)?;
+            (
+                format!("SELECT * FROM {name}"),
+                alias.as_ref().map_or(table_name(name)?, |a| ident(&a.name)),
+            )
+        }
+        TableFactor::Derived { subquery, alias, .. } => {
+            let alias = alias
                 .as_ref()
-                .map(|a| a.name.value.clone())
-                .ok_or_else(|| anyhow!("MERGE view {view}: a subquery source needs an alias"))?,
-        ),
+                .ok_or_else(|| anyhow!("MERGE view {view}: a subquery source needs an alias"))?;
+            plain_factor(&view, &merge.source, &format!("({subquery})"), &Some(alias.clone()))?;
+            (subquery.to_string(), ident(&alias.name))
+        }
         other => bail!("MERGE view {view}: unsupported source {other}"),
     };
+    if let TableFactor::Table { name, alias, .. } = &merge.table {
+        plain_factor(&view, &merge.table, &name.to_string(), alias)?;
+    }
     let source_plan = context
         .sql(&source_sql)
         .await
@@ -385,13 +412,58 @@ pub(crate) fn table_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> 
     let [part] = name.0.as_slice() else {
         bail!("table {name}: qualified names are not supported");
     };
-    let ident = part
+    let id = part
         .as_ident()
         .ok_or_else(|| anyhow!("table {name}: unsupported name"))?;
-    Ok(match ident.quote_style {
+    Ok(ident(id))
+}
+
+/// The script as tokens.
+fn tokenize(text: &str) -> Result<Vec<datafusion::sql::sqlparser::tokenizer::Token>> {
+    use datafusion::sql::sqlparser::tokenizer::Tokenizer;
+    Tokenizer::new(&GenericDialect {}, text).tokenize().context("parse SQL")
+}
+
+/// Positions of the tokens that are not whitespace or comments.
+fn non_space(tokens: &[datafusion::sql::sqlparser::tokenizer::Token]) -> Vec<usize> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matches!(t, Token::Whitespace(_)))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn is_keyword(token: &datafusion::sql::sqlparser::tokenizer::Token, keyword: &str) -> bool {
+    matches!(token, datafusion::sql::sqlparser::tokenizer::Token::Word(w)
+        if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
+}
+
+/// An identifier as DataFusion resolves it: unquoted identifiers are lower case.
+pub(crate) fn ident(ident: &datafusion::sql::sqlparser::ast::Ident) -> String {
+    match ident.quote_style {
         Some(_) => ident.value.clone(),
         None => ident.value.to_lowercase(),
-    })
+    }
+}
+
+/// A MERGE target or source must be just a name or subquery with an optional alias:
+/// column aliases, hints, versions and the like would be ignored, so they are refused.
+fn plain_factor(
+    view: &str,
+    factor: &datafusion::sql::sqlparser::ast::TableFactor,
+    base: &str,
+    alias: &Option<datafusion::sql::sqlparser::ast::TableAlias>,
+) -> Result<()> {
+    let expected = match alias {
+        Some(a) => format!("{base} AS {}", a.name),
+        None => base.to_string(),
+    };
+    if factor.to_string() != expected {
+        bail!("MERGE view {view}: '{factor}' is not supported; use a table name or subquery with a plain alias");
+    }
+    Ok(())
 }
 
 fn options_map(table: &str, options: Vec<SqlOption>) -> Result<BTreeMap<String, String>> {

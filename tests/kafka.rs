@@ -381,10 +381,7 @@ async fn create_topic(name: &str, partitions: i32) {
     assert_eq!(response.topics[0].error_code, 0, "create topic {name}");
     // Kafka creates topics asynchronously: wait until every partition has a leader.
     // (The topic exists now, so allowing creation only makes the client wait for it.)
-    assert_eq!(
-        Client::new(&broker()).partitions(name, true).await.unwrap(),
-        partitions
-    );
+    assert_eq!(Client::new(&broker()).partitions(name, true).await.unwrap(), partitions);
 }
 
 async fn read_partition(client: &Client, topic: &str, partition: i32) -> Vec<serde_json::Value> {

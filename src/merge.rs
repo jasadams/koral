@@ -93,7 +93,9 @@ impl MergeDef {
             .filter(|t| t.primary_key.is_some())
             .ok_or_else(|| anyhow!("{}", context(&format!("{target_key} is not a state table"))))?
             .clone();
-        let target_alias = alias.as_ref().map_or(target_key.clone(), |a| a.name.value.clone());
+        let target_alias = alias
+            .as_ref()
+            .map_or(target_key.clone(), |a| crate::sql::ident(&a.name));
 
         let source_schema = Arc::new(source_plan.schema().as_arrow().clone());
         let target_schema = target.schema.clone();
@@ -173,7 +175,12 @@ impl MergeDef {
                     let columns: Vec<String> = if insert.columns.is_empty() {
                         target_schema.fields().iter().map(|f| f.name().clone()).collect()
                     } else {
-                        insert.columns.iter().map(|c| c.to_string()).collect()
+                        insert
+                            .columns
+                            .iter()
+                            .map(|c| column_name(c, &target_alias))
+                            .collect::<Option<_>>()
+                            .ok_or_else(|| anyhow!("{}", context("INSERT columns must be target columns")))?
                     };
                     if columns.len() != row.content.len() {
                         bail!("{}", context("INSERT has a different number of columns and values"));
@@ -199,7 +206,9 @@ impl MergeDef {
                         let AssignmentTarget::ColumnName(column) = &assignment.target else {
                             bail!("{}", context("UPDATE SET must assign single columns"));
                         };
-                        let column = column.0.last().map(|p| p.to_string()).unwrap_or_default();
+                        let column = column_name(column, &target_alias).ok_or_else(|| {
+                            anyhow!("{}", context(&format!("UPDATE SET {column}: not a target column")))
+                        })?;
                         let index = target_schema.index_of(&column).map_err(|_| {
                             anyhow!("{}", context(&format!("{column} is not a column of {target_key}")))
                         })?;
@@ -275,10 +284,15 @@ impl MergeDef {
             .iter()
             .map(|f| f.data_type().clone())
             .collect();
+        // The key as the primary key's types, so an INT source matches a BIGINT key.
+        let pk = self.target.primary_key.as_ref().unwrap();
         let key = self
             .key
             .iter()
-            .map(|e| ScalarValue::try_from_array(&e.evaluate(source)?.into_array(1)?, 0))
+            .zip(pk)
+            .map(|(e, i)| {
+                ScalarValue::try_from_array(&e.evaluate(source)?.into_array(1)?, 0)?.cast_to(&target_types[*i])
+            })
             .collect::<datafusion::common::Result<Vec<_>>>()?;
         // A NULL key matches no row, as `=` with NULL is never true.
         let stored = if key.iter().any(ScalarValue::is_null) {
@@ -427,9 +441,25 @@ fn conjuncts(expr: &Expr) -> Vec<&Expr> {
 }
 
 /// `alias.column` naming a target column.
+/// A column name that is bare or qualified by the target alias.
+fn column_name(name: &datafusion::sql::sqlparser::ast::ObjectName, alias: &str) -> Option<String> {
+    let parts: Vec<String> = name
+        .0
+        .iter()
+        .map(|p| p.as_ident().map(crate::sql::ident))
+        .collect::<Option<_>>()?;
+    match parts.as_slice() {
+        [column] => Some(column.clone()),
+        [qualifier, column] if qualifier == alias => Some(column.clone()),
+        _ => None,
+    }
+}
+
 fn target_column(expr: &Expr, alias: &str) -> Option<String> {
     match expr {
-        Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == alias => Some(parts[1].value.clone()),
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 && crate::sql::ident(&parts[0]) == alias => {
+            Some(crate::sql::ident(&parts[1]))
+        }
         _ => None,
     }
 }
