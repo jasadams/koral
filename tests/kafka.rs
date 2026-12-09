@@ -381,7 +381,20 @@ async fn create_topic(name: &str, partitions: i32) {
     assert_eq!(response.topics[0].error_code, 0, "create topic {name}");
     // Kafka creates topics asynchronously: wait until every partition has a leader.
     // (The topic exists now, so allowing creation only makes the client wait for it.)
-    assert_eq!(Client::new(&broker()).partitions(name, true).await.unwrap(), partitions);
+    let client = Client::new(&broker());
+    assert_eq!(client.partitions(name, true).await.unwrap(), partitions);
+    // Metadata can name a leader before that broker serves the partition; wait until
+    // each partition answers an offset query, which needs a ready leader.
+    for partition in 0..partitions {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while let Err(e) = client.resolve_offset(name, partition, StartOffset::Latest).await {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name}-{partition} never became ready: {e}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 async fn read_partition(client: &Client, topic: &str, partition: i32) -> Vec<serde_json::Value> {
