@@ -21,7 +21,7 @@ async fn produce_json(client: &Client, topic: &str, values: &[serde_json::Value]
         .iter()
         .map(|v| Record {
             offset: 0,
-            timestamp: 1_000,
+            timestamp: crate::now_ms(),
             key: None,
             value: Some(Bytes::from(v.to_string())),
         })
@@ -209,7 +209,7 @@ async fn reads_lz4_compressed_batches() {
             timestamp_type: TimestampType::Creation,
             offset: i,
             sequence: i as i32,
-            timestamp: 1_000,
+            timestamp: crate::now_ms(),
             key: None,
             value: Some(Bytes::from(event(i as u64, "click").to_string())),
             headers: Default::default(),
@@ -434,7 +434,7 @@ async fn a_record_that_is_not_exactly_one_json_object_fails() {
         client.partitions(&input, true).await.unwrap();
         let record = Record {
             offset: 0,
-            timestamp: 0,
+            timestamp: crate::now_ms(),
             key: None,
             value: Some(Bytes::from(bad)),
         };
@@ -496,7 +496,7 @@ async fn a_partition_missing_from_the_checkpoint_is_read_from_the_start() {
         let records: Vec<Record> = ids
             .map(|i| Record {
                 offset: 0,
-                timestamp: 0,
+                timestamp: crate::now_ms(),
                 key: None,
                 value: Some(Bytes::from(event(i, "click").to_string())),
             })
@@ -528,7 +528,7 @@ async fn writes_to_brand_new_topics_succeed() {
         for partition in 0..3 {
             let record = Record {
                 offset: 0,
-                timestamp: 0,
+                timestamp: crate::now_ms(),
                 key: None,
                 value: Some(Bytes::from_static(b"{}")),
             };
@@ -572,7 +572,18 @@ async fn create_topic_without_waiting(name: &str, partitions: i32) {
 async fn reads_record_metadata_and_generated_columns() {
     let client = Client::new(&broker());
     let (input, output) = (topic("events"), topic("meta"));
-    produce_json(&client, &input, &[event(1, "click"), event(2, "view")]).await;
+    let written = crate::now_ms();
+    client.partitions(&input, true).await.unwrap();
+    let records: Vec<Record> = [event(1, "click"), event(2, "view")]
+        .iter()
+        .map(|v| Record {
+            offset: 0,
+            timestamp: written,
+            key: None,
+            value: Some(Bytes::from(v.to_string())),
+        })
+        .collect();
+    client.produce(&input, 0, &records).await.unwrap();
     let b = broker();
     let script = format!(
         "CREATE TABLE events (
@@ -584,17 +595,17 @@ async fn reads_record_metadata_and_generated_columns() {
          ) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
                  'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
                  'scan.bounded.mode' = 'latest-offset');
-         CREATE TABLE out (event_id STRING, shouting STRING, seq BIGINT, part INT, written STRING)
+         CREATE TABLE out (event_id STRING, shouting STRING, seq BIGINT, part INT, written BIGINT)
            WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
-         INSERT INTO out SELECT event_id, shouting, seq, part, CAST(written AS STRING) FROM events;"
+         INSERT INTO out SELECT event_id, shouting, seq, part, CAST(written AS BIGINT) FROM events;"
     );
     let dir = tempfile::tempdir().unwrap();
     run_bounded(&script, dir.path()).await;
     assert_eq!(
         read_all(&client, &output).await,
         [
-            serde_json::json!({"event_id": "e1", "shouting": "T1", "seq": 0, "part": 0, "written": "1970-01-01T00:00:01"}),
-            serde_json::json!({"event_id": "e2", "shouting": "T2", "seq": 1, "part": 0, "written": "1970-01-01T00:00:01"}),
+            serde_json::json!({"event_id": "e1", "shouting": "T1", "seq": 0, "part": 0, "written": written}),
+            serde_json::json!({"event_id": "e2", "shouting": "T2", "seq": 1, "part": 0, "written": written}),
         ]
     );
 }
@@ -604,7 +615,7 @@ async fn produce_to(client: &Client, topic: &str, partition: i32, values: &[serd
         .iter()
         .map(|v| Record {
             offset: 0,
-            timestamp: 1_000,
+            timestamp: crate::now_ms(),
             key: None,
             value: Some(Bytes::from(v.to_string())),
         })

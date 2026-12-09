@@ -92,7 +92,7 @@ async fn produce(client: &Client, topic: &str, events: &[Event]) {
             .iter()
             .map(|e| Record {
                 offset: 0,
-                timestamp: 0,
+                timestamp: crate::now_ms(),
                 key: None,
                 value: Some(Bytes::from(raw(e).to_string())),
             })

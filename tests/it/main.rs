@@ -7,3 +7,12 @@ mod kafka;
 mod merge;
 mod sessions;
 mod windows;
+
+/// The current time in milliseconds, for produced records. Records stamped long ago
+/// would be deleted by the broker's time-based retention while a test runs.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
