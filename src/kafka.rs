@@ -130,16 +130,14 @@ impl Client {
     }
 
     async fn send_to<R: Request>(&self, address: &str, version: i16, request: &R) -> Result<R::Response> {
-        let connection = self
-            .connection(address)
-            .await
-            .map_err(|e| Retriable::wrap(e.context("connect")))?;
+        let connection = self.connection(address).await.map_err(retriable_if_io)?;
         let result = connection.lock().await.send(version, request).await;
         if result.is_err() {
             self.drop_connection(address).await;
         }
-        // A dropped connection (for example a broker restart) is worth retrying.
-        result.map_err(Retriable::wrap)
+        // A dropped or refused connection (for example a broker restart) is worth
+        // retrying; a malformed response or a refused request is not.
+        result.map_err(retriable_if_io)
     }
 
     /// Run a partition request, retrying for a while when the partition's leader is not
@@ -436,6 +434,15 @@ impl Retriable {
     }
 }
 
+/// Mark an error retriable when it was caused by an I/O failure on the connection.
+fn retriable_if_io(e: anyhow::Error) -> anyhow::Error {
+    if e.chain().any(|cause| cause.is::<std::io::Error>()) {
+        Retriable::wrap(e)
+    } else {
+        e
+    }
+}
+
 /// A partition-level error code as an error, retriable when the leader is the problem.
 fn partition_error(what: String, code: i16) -> anyhow::Error {
     let e = anyhow!("{what}: {}", error_name(code));
@@ -563,6 +570,17 @@ mod tests {
 
     fn join(batches: &[Bytes]) -> Bytes {
         Bytes::from(batches.concat())
+    }
+
+    #[test]
+    fn only_connection_failures_and_leader_errors_are_retriable() {
+        let io = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).context("send");
+        assert!(retriable_if_io(io).is::<Retriable>());
+        assert!(!retriable_if_io(anyhow!("Kafka response out of order")).is::<Retriable>());
+        let not_leader = kafka_protocol::ResponseError::NotLeaderOrFollower.code();
+        assert!(partition_error("fetch".into(), not_leader).is::<Retriable>());
+        let unknown = kafka_protocol::ResponseError::UnknownTopicOrPartition.code();
+        assert!(!partition_error("fetch".into(), unknown).is::<Retriable>());
     }
 
     #[test]
