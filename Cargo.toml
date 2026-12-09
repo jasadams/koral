@@ -15,6 +15,7 @@ datafusion = { version = "56", default-features = false, features = ["sql", "nes
 futures = "0.3.34"
 kafka-protocol = { version = "0.18", default-features = false, features = ["broker", "client", "messages_enums", "gzip", "snappy"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
+redb = "5"
 ruzstd = "0.9"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

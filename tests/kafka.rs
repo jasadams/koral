@@ -379,9 +379,10 @@ async fn create_topic(name: &str, partitions: i32) {
     ResponseHeader::decode(&mut body, CreateTopicsResponse::header_version(5)).unwrap();
     let response = CreateTopicsResponse::decode(&mut body, 5).unwrap();
     assert_eq!(response.topics[0].error_code, 0, "create topic {name}");
-    // Wait until every partition has a leader.
+    // Kafka creates topics asynchronously: wait until every partition has a leader.
+    // (The topic exists now, so allowing creation only makes the client wait for it.)
     assert_eq!(
-        Client::new(&broker()).partitions(name, false).await.unwrap(),
+        Client::new(&broker()).partitions(name, true).await.unwrap(),
         partitions
     );
 }
@@ -506,8 +507,10 @@ async fn a_partition_missing_from_the_checkpoint_is_read_from_the_start() {
     }
     // A checkpoint written before partition 1 existed: partition 0 fully read.
     let dir = tempfile::tempdir().unwrap();
-    let checkpoint = serde_json::json!({ "sources": { "events": { "0": 3 } } });
-    std::fs::write(dir.path().join("checkpoint.json"), checkpoint.to_string()).unwrap();
+    let mut store = koral::state::StateStore::open(dir.path()).unwrap();
+    let offsets = koral::state::Offsets::from([("events".to_string(), std::collections::BTreeMap::from([(0, 3)]))]);
+    store.checkpoint(&offsets).unwrap();
+    drop(store);
     let job = script(&input, &output, true).replace("'earliest-offset'", "'latest-offset'");
     let report = run_bounded(&job, dir.path()).await;
     assert_eq!(

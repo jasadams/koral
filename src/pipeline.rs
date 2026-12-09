@@ -1,20 +1,38 @@
 //! Turning a DataFusion logical plan into Koral's streaming operators.
 //!
 //! DataFusion plans the SQL and evaluates expressions over Arrow batches. Koral
-//! walks the plan and runs it continuously, one batch at a time. A plan node
-//! that has no streaming operator yet is refused when the job is built.
+//! walks the plan and runs it continuously. A plan node that has no streaming
+//! operator yet is refused when the job is built.
+//!
+//! Stateless operators run on whole batches. From the first operator that reads
+//! or writes a state table onwards, rows run one at a time, so each event sees the
+//! state written by the events before it (the serial state owner of SQL.md).
 
-use crate::sql::TableDef;
-use anyhow::{Result, bail};
-use datafusion::arrow::array::{Array, BooleanArray, RecordBatch, RecordBatchOptions};
-use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
-use datafusion::common::DFSchema;
+use crate::merge::MergeDef;
+use crate::sql::{Job, TableDef};
+use crate::state::{self, StateStore};
+use anyhow::{Result, anyhow, bail};
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, new_null_array};
+use datafusion::arrow::compute::{concat_batches, filter_record_batch};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
+use std::collections::BTreeSet;
 use std::sync::Arc;
+
+/// A stream joined with a state table on the table's whole primary key.
+struct Lookup {
+    table: TableDef,
+    /// Values of the primary-key columns, evaluated on the stream row.
+    key: Vec<Arc<dyn PhysicalExpr>>,
+    /// The state-table columns the join emits, in order.
+    columns: Vec<usize>,
+    inner: bool,
+    schema: SchemaRef,
+}
 
 enum Op {
     Filter(Arc<dyn PhysicalExpr>),
@@ -22,6 +40,14 @@ enum Op {
         exprs: Vec<Arc<dyn PhysicalExpr>>,
         schema: SchemaRef,
     },
+    Lookup(Lookup),
+    Merge(Arc<MergeDef>),
+}
+
+impl Op {
+    fn stateful(&self) -> bool {
+        matches!(self, Op::Lookup(_) | Op::Merge(_))
+    }
 }
 
 /// The operators between one source table and one sink table.
@@ -32,11 +58,30 @@ pub struct Pipeline {
     not_null: Vec<(usize, String)>,
 }
 
+/// What a pipeline reads from the job's tables while being built.
+struct Builder<'a> {
+    state: &'a SessionState,
+    job: &'a Job,
+    /// State tables and MERGE views the pipeline uses.
+    used: BTreeSet<String>,
+}
+
 impl Pipeline {
-    /// Build the pipeline for `INSERT INTO sink <plan>`.
-    pub fn build(state: &SessionState, plan: &LogicalPlan, sink: &TableDef) -> Result<Self> {
+    /// Build the pipeline for `INSERT INTO sink <plan>`. Returns it with the names of
+    /// the state tables and MERGE views it uses.
+    pub fn build(
+        state: &SessionState,
+        job: &Job,
+        plan: &LogicalPlan,
+        sink: &TableDef,
+    ) -> Result<(Self, BTreeSet<String>)> {
+        let mut builder = Builder {
+            state,
+            job,
+            used: BTreeSet::new(),
+        };
         let mut ops = Vec::new();
-        let source = build(state, plan, &mut ops)?;
+        let source = builder.build(plan, &mut ops)?;
         // Bind to the sink by position, casting to its column types as Flink does.
         let produced = plan.schema();
         let mut exprs: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
@@ -68,106 +113,255 @@ impl Pipeline {
             .filter(|(_, f)| !f.is_nullable())
             .map(|(i, f)| (i, f.name().clone()))
             .collect();
-        Ok(Pipeline {
+        let pipeline = Pipeline {
             source,
             sink: sink.name.clone(),
             ops,
             not_null,
-        })
+        };
+        Ok((pipeline, builder.used))
     }
 
     /// Run one input batch through the pipeline.
-    pub fn process(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+    pub fn process(&self, batch: &RecordBatch, store: &mut StateStore) -> Result<RecordBatch> {
+        let split = self.ops.iter().position(Op::stateful).unwrap_or(self.ops.len());
         let mut batch = batch.clone();
         let last = self.ops.len() - 1;
-        for (n, op) in self.ops.iter().enumerate() {
-            batch = match op {
-                Op::Filter(predicate) => {
-                    let value = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
-                    let Some(mask) = value.as_any().downcast_ref::<BooleanArray>() else {
-                        bail!("WHERE condition is not a boolean");
-                    };
-                    // A NULL condition does not keep the row (three-valued logic).
-                    filter_record_batch(&batch, mask)?
+        for (i, op) in self.ops[..split].iter().enumerate() {
+            batch = self.run(op, batch, store, i == last)?;
+        }
+        if split == self.ops.len() {
+            return Ok(batch);
+        }
+        // One row at a time through the stateful part, in input order. Known shortcoming:
+        // this costs throughput (Arcstream's identity job runs about 10,000 events/s);
+        // batching rows whose keys do not collide would be the next step if it matters.
+        let schema = self.output_schema();
+        let mut out = Vec::with_capacity(batch.num_rows());
+        for row in 0..batch.num_rows() {
+            let mut one = batch.slice(row, 1);
+            for (i, op) in self.ops.iter().enumerate().skip(split) {
+                one = self.run(op, one, store, i == last)?;
+                if one.num_rows() == 0 {
+                    break;
                 }
-                Op::Project { exprs, schema } => {
-                    let columns = exprs
-                        .iter()
-                        .map(|e| e.evaluate(&batch)?.into_array(batch.num_rows()))
-                        .collect::<datafusion::common::Result<Vec<_>>>()?;
-                    if n == last {
-                        for (i, name) in &self.not_null {
-                            if columns[*i].null_count() > 0 {
-                                bail!(
-                                    "column '{name}' of {} is NOT NULL but the query produced NULL",
-                                    self.sink
-                                );
-                            }
+            }
+            if one.num_rows() > 0 {
+                out.push(one);
+            }
+        }
+        Ok(concat_batches(&schema, &out)?)
+    }
+
+    fn output_schema(&self) -> SchemaRef {
+        match self.ops.last() {
+            Some(Op::Project { schema, .. }) => schema.clone(),
+            _ => unreachable!("a pipeline ends with the sink projection"),
+        }
+    }
+
+    /// Run one operator. `last` marks the sink projection, where NOT NULL is checked.
+    fn run(&self, op: &Op, batch: RecordBatch, store: &mut StateStore, last: bool) -> Result<RecordBatch> {
+        Ok(match op {
+            Op::Filter(predicate) => {
+                let value = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+                let Some(mask) = value.as_any().downcast_ref::<BooleanArray>() else {
+                    bail!("WHERE condition is not a boolean");
+                };
+                // A NULL condition does not keep the row (three-valued logic).
+                filter_record_batch(&batch, mask)?
+            }
+            Op::Project { exprs, schema } => {
+                let columns = exprs
+                    .iter()
+                    .map(|e| e.evaluate(&batch)?.into_array(batch.num_rows()))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                if last {
+                    for (i, name) in &self.not_null {
+                        if columns[*i].null_count() > 0 {
+                            bail!(
+                                "column '{name}' of {} is NOT NULL but the query produced NULL",
+                                self.sink
+                            );
                         }
                     }
-                    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-                    RecordBatch::try_new_with_options(schema.clone(), columns, &options)?
                 }
-            };
-        }
-        Ok(batch)
+                let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+                RecordBatch::try_new_with_options(schema.clone(), columns, &options)?
+            }
+            Op::Lookup(lookup) => lookup.run(&batch, store)?,
+            Op::Merge(merge) => merge.apply(&batch, store)?,
+        })
     }
 }
 
-/// Add the operators for `plan` to `ops` and return the source table it reads.
-fn build(state: &SessionState, plan: &LogicalPlan, ops: &mut Vec<Op>) -> Result<String> {
-    match plan {
-        LogicalPlan::TableScan(scan) => {
-            let source = scan.table_name.table().to_string();
-            let full = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?;
-            for filter in &scan.filters {
-                ops.push(Op::Filter(compile(state, filter, &full)?));
-            }
-            if let Some(projection) = &scan.projection {
-                let schema = Arc::new(Schema::new(
-                    projection
-                        .iter()
-                        .map(|i| full.field(*i).as_ref().clone())
-                        .collect::<Vec<_>>(),
-                ));
-                let exprs = projection
-                    .iter()
-                    .map(|i| Arc::new(Column::new(full.field(*i).name(), *i)) as Arc<dyn PhysicalExpr>)
-                    .collect();
-                ops.push(Op::Project { exprs, schema });
-            }
-            Ok(source)
+impl Lookup {
+    /// Join one row with the stored row of its key.
+    fn run(&self, batch: &RecordBatch, store: &StateStore) -> Result<RecordBatch> {
+        let key = self
+            .key
+            .iter()
+            .map(|e| ScalarValue::try_from_array(&e.evaluate(batch)?.into_array(1)?, 0))
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        let types: Vec<DataType> = self
+            .table
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        // A NULL key matches nothing, as in an SQL join.
+        let stored = if key.iter().any(ScalarValue::is_null) {
+            None
+        } else {
+            store
+                .get(&self.table.name, &state::encode(&key)?)?
+                .map(|bytes| state::decode(&bytes, &types))
+                .transpose()?
+        };
+        if stored.is_none() && self.inner {
+            return Ok(RecordBatch::new_empty(self.schema.clone()));
         }
-        LogicalPlan::Filter(filter) => {
-            let source = build(state, &filter.input, ops)?;
-            ops.push(Op::Filter(compile(state, &filter.predicate, filter.input.schema())?));
-            Ok(source)
-        }
-        LogicalPlan::Projection(projection) => {
-            let source = build(state, &projection.input, ops)?;
-            let exprs = projection
-                .expr
-                .iter()
-                .map(|e| compile(state, e, projection.input.schema()))
-                .collect::<Result<Vec<_>>>()?;
-            ops.push(Op::Project {
-                exprs,
-                schema: Arc::new(projection.schema.as_arrow().clone()),
+        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+        for &i in &self.columns {
+            columns.push(match &stored {
+                Some(row) => row[i].to_array_of_size(1)?,
+                None => new_null_array(&types[i], 1),
             });
-            Ok(source)
         }
-        LogicalPlan::SubqueryAlias(alias) => build(state, &alias.input, ops),
-        other => bail!("not supported yet: {}", other.display()),
+        let options = RecordBatchOptions::new().with_row_count(Some(1));
+        Ok(RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &options,
+        )?)
     }
 }
 
-/// Compile a SQL expression with DataFusion.
-///
-/// Expressions follow DataFusion's semantics. Known differences from SQL.md, which asks
-/// for Flink's semantics, kept deliberately to stay simple:
-/// - Integer overflow raises an error; Flink wraps around.
-/// - A select list may not repeat an output name (`SELECT a, a`); alias one of them.
-///   Flink renames the duplicate.
-fn compile(state: &SessionState, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
-    Ok(state.create_physical_expr(expr.clone(), schema)?)
+impl Builder<'_> {
+    /// Add the operators for `plan` to `ops` and return the source table it reads.
+    fn build(&mut self, plan: &LogicalPlan, ops: &mut Vec<Op>) -> Result<String> {
+        match plan {
+            LogicalPlan::TableScan(scan) => {
+                let name = scan.table_name.table().to_string();
+                let full = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?;
+                let source = if let Some(merge) = self.job.merges.get(&name) {
+                    // A MERGE view: its source relation, then the MERGE itself.
+                    self.used.insert(name.clone());
+                    self.used.insert(merge.target.name.clone());
+                    let source = self.build(&merge.source_plan, ops)?;
+                    ops.push(Op::Merge(merge.clone()));
+                    source
+                } else if self.job.tables.get(&name).is_some_and(|t| t.primary_key.is_some()) {
+                    bail!("state table {name} can only be read by a key lookup join or written by MERGE");
+                } else {
+                    name
+                };
+                for filter in &scan.filters {
+                    ops.push(Op::Filter(self.compile(filter, &full)?));
+                }
+                if let Some(projection) = &scan.projection {
+                    let schema = Arc::new(Schema::new(
+                        projection
+                            .iter()
+                            .map(|i| full.field(*i).as_ref().clone())
+                            .collect::<Vec<_>>(),
+                    ));
+                    let exprs = projection
+                        .iter()
+                        .map(|i| Arc::new(Column::new(full.field(*i).name(), *i)) as Arc<dyn PhysicalExpr>)
+                        .collect();
+                    ops.push(Op::Project { exprs, schema });
+                }
+                Ok(source)
+            }
+            LogicalPlan::Filter(filter) => {
+                let source = self.build(&filter.input, ops)?;
+                ops.push(Op::Filter(self.compile(&filter.predicate, filter.input.schema())?));
+                Ok(source)
+            }
+            LogicalPlan::Projection(projection) => {
+                let source = self.build(&projection.input, ops)?;
+                let exprs = projection
+                    .expr
+                    .iter()
+                    .map(|e| self.compile(e, projection.input.schema()))
+                    .collect::<Result<Vec<_>>>()?;
+                ops.push(Op::Project {
+                    exprs,
+                    schema: Arc::new(projection.schema.as_arrow().clone()),
+                });
+                Ok(source)
+            }
+            LogicalPlan::SubqueryAlias(alias) => self.build(&alias.input, ops),
+            LogicalPlan::Join(join) => self.lookup(join, ops),
+            other => bail!("not supported yet: {}", other.display()),
+        }
+    }
+
+    /// A stream LEFT or INNER JOIN a state table on its whole primary key.
+    fn lookup(&mut self, join: &datafusion::logical_expr::Join, ops: &mut Vec<Op>) -> Result<String> {
+        let refuse = || anyhow!("a join must be a stream LEFT or INNER JOIN a state table on its whole primary key");
+        if join.filter.is_some() || !matches!(join.join_type, JoinType::Left | JoinType::Inner) {
+            return Err(refuse());
+        }
+        // The right side is the state table, possibly aliased, possibly projected.
+        let mut right = join.right.as_ref();
+        while let LogicalPlan::SubqueryAlias(alias) = right {
+            right = &alias.input;
+        }
+        let LogicalPlan::TableScan(scan) = right else {
+            return Err(refuse());
+        };
+        let name = scan.table_name.table().to_string();
+        let table = self
+            .job
+            .tables
+            .get(&name)
+            .filter(|t| t.primary_key.is_some())
+            .ok_or_else(refuse)?
+            .clone();
+        if !scan.filters.is_empty() {
+            return Err(refuse());
+        }
+        let columns: Vec<usize> = match &scan.projection {
+            Some(p) => p.clone(),
+            None => (0..table.schema.fields().len()).collect(),
+        };
+        let source = self.build(&join.left, ops)?;
+        let pk = table.primary_key.clone().unwrap();
+        let mut key: Vec<Option<Arc<dyn PhysicalExpr>>> = vec![None; pk.len()];
+        for (left, right) in &join.on {
+            let Expr::Column(column) = right else {
+                return Err(refuse());
+            };
+            let index = table.schema.index_of(&column.name).map_err(|_| refuse())?;
+            let slot = pk.iter().position(|p| *p == index).ok_or_else(refuse)?;
+            if key[slot].is_some() {
+                return Err(refuse());
+            }
+            key[slot] = Some(self.compile(left, join.left.schema())?);
+        }
+        let key = key.into_iter().collect::<Option<Vec<_>>>().ok_or_else(refuse)?;
+        self.used.insert(name);
+        ops.push(Op::Lookup(Lookup {
+            table,
+            key,
+            columns,
+            inner: join.join_type == JoinType::Inner,
+            schema: Arc::new(join.schema.as_arrow().clone()),
+        }));
+        Ok(source)
+    }
+
+    /// Compile a SQL expression with DataFusion.
+    ///
+    /// Expressions follow DataFusion's semantics. Known differences from SQL.md, which asks
+    /// for Flink's semantics, kept deliberately to stay simple:
+    /// - Integer overflow raises an error; Flink wraps around.
+    /// - A select list may not repeat an output name (`SELECT a, a`); alias one of them.
+    ///   Flink renames the duplicate.
+    fn compile(&self, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(self.state.create_physical_expr(expr.clone(), schema)?)
+    }
 }

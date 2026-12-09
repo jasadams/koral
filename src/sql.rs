@@ -11,19 +11,22 @@ use datafusion::datasource::empty::EmptyTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    ColumnOption, CreateTableOptions, Expr, SqlOption, Statement, TableObject, Value,
+    ColumnOption, CreateTable, CreateTableOptions, Expr, SqlOption, Statement, TableObject, Value,
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// A table declared with `CREATE TABLE ... WITH (...)`.
+/// A table: a Kafka topic declared with `CREATE TABLE ... WITH (...)`, or a
+/// state table declared with `CREATE STATE TABLE ... PRIMARY KEY (...)`.
 #[derive(Debug, Clone)]
 pub struct TableDef {
     pub name: String,
     pub schema: SchemaRef,
     pub options: BTreeMap<String, String>,
+    /// Column indexes of a state table's primary key; `None` for a Kafka table.
+    pub primary_key: Option<Vec<usize>>,
 }
 
 impl TableDef {
@@ -45,6 +48,7 @@ pub struct InsertDef {
 /// A parsed and planned job script.
 pub struct Job {
     pub tables: BTreeMap<String, TableDef>,
+    pub merges: BTreeMap<String, Arc<crate::merge::MergeDef>>,
     pub inserts: Vec<InsertDef>,
     pub context: SessionContext,
 }
@@ -52,50 +56,31 @@ pub struct Job {
 /// Parse and plan a job script.
 pub async fn plan(script: &str) -> Result<Job> {
     reject_unsupported_extensions(script)?;
-    let statements = Parser::parse_sql(&GenericDialect {}, script).context("parse SQL")?;
     let context = SessionContext::new();
     let mut tables = BTreeMap::new();
+    let mut merges = BTreeMap::new();
     let mut inserts = Vec::new();
-    for statement in statements {
+    for text in split_statements(script)? {
+        let words = leading_words(&text, 5);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        if words.starts_with(&["CREATE", "STATE", "TABLE"]) {
+            let def = create_state_table(&context, &text).await?;
+            tables.insert(def.name.clone(), def);
+            continue;
+        }
+        if matches!(words.as_slice(), ["CREATE", "VIEW", _, "AS", "MERGE"]) {
+            let merge = create_merge_view(&context, &text, &tables).await?;
+            merges.insert(merge.name.clone(), Arc::new(merge));
+            continue;
+        }
+        let mut statements = Parser::parse_sql(&GenericDialect {}, &text).context("parse SQL")?;
+        let Some(statement) = statements.pop() else {
+            continue;
+        };
         match statement {
-            Statement::CreateTable(mut create) => {
-                let name = table_name(&create.name)?;
-                let options = match std::mem::take(&mut create.table_options) {
-                    CreateTableOptions::With(options) => options_map(&name, options)?,
-                    CreateTableOptions::None => BTreeMap::new(),
-                    other => bail!("table {name}: unsupported options form {other}"),
-                };
-                // Only a name, columns and WITH options: anything else would be ignored.
-                create.temporary = false;
-                let columns: Vec<String> = create.columns.iter().map(|c| c.to_string()).collect();
-                let plain = format!("CREATE TABLE {} ({})", create.name, columns.join(", "));
-                if Statement::CreateTable(create.clone()).to_string() != plain {
-                    bail!(
-                        "table {name}: only columns and WITH options are supported (no constraints, AS, LIKE or other clauses)"
-                    );
-                }
-                for column in &create.columns {
-                    for option in &column.options {
-                        if !matches!(option.option, ColumnOption::Null | ColumnOption::NotNull) {
-                            bail!(
-                                "table {name}: column {}: '{}' is not supported",
-                                column.name,
-                                option.option
-                            );
-                        }
-                    }
-                }
-                // Let DataFusion map the SQL column types to an Arrow schema.
-                context
-                    .sql(&Statement::CreateTable(create).to_string())
-                    .await
-                    .with_context(|| format!("table {name}"))?;
-                // A bare reference keeps a quoted name's case.
-                let reference = TableReference::bare(name.clone());
-                let schema = context.table_provider(reference.clone()).await?.schema();
-                context.deregister_table(reference.clone())?;
-                context.register_table(reference, Arc::new(EmptyTable::new(schema.clone())))?;
-                tables.insert(name.clone(), TableDef { name, schema, options });
+            Statement::CreateTable(create) => {
+                let def = create_kafka_table(&context, create).await?;
+                tables.insert(def.name.clone(), def);
             }
             statement @ Statement::CreateView { .. } => {
                 context.sql(&statement.to_string()).await.context("view")?;
@@ -116,14 +101,17 @@ pub async fn plan(script: &str) -> Result<Job> {
                 if Statement::Insert(insert.clone()).to_string() != format!("INSERT INTO {target} {query}") {
                     bail!("INSERT INTO {sink}: only a plain INSERT INTO ... SELECT is supported");
                 }
+                let def = tables
+                    .get(&sink)
+                    .ok_or_else(|| anyhow!("INSERT INTO unknown table {sink}"))?;
+                if def.primary_key.is_some() {
+                    bail!("INSERT INTO {sink}: state tables are written with MERGE");
+                }
                 let plan = context
                     .sql(&query.to_string())
                     .await
                     .with_context(|| format!("INSERT INTO {sink}"))?
                     .into_optimized_plan()?;
-                let def = tables
-                    .get(&sink)
-                    .ok_or_else(|| anyhow!("INSERT INTO unknown table {sink}"))?;
                 check_sink_shape(def, &plan)?;
                 inserts.push(InsertDef { sink, plan });
             }
@@ -135,9 +123,231 @@ pub async fn plan(script: &str) -> Result<Job> {
     }
     Ok(Job {
         tables,
+        merges,
         inserts,
         context,
     })
+}
+
+/// Split a script into statement texts at top-level semicolons.
+fn split_statements(script: &str) -> Result<Vec<String>> {
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+    let tokens = Tokenizer::new(&GenericDialect {}, script)
+        .tokenize()
+        .context("parse SQL")?;
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut has_content = false;
+    for token in tokens {
+        match token {
+            Token::SemiColon => {
+                if has_content {
+                    statements.push(std::mem::take(&mut current));
+                }
+                current.clear();
+                has_content = false;
+            }
+            Token::Whitespace(Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)) => {
+                current.push(' ');
+            }
+            other => {
+                has_content |= !matches!(other, Token::Whitespace(_));
+                current.push_str(&other.to_string());
+            }
+        }
+    }
+    if has_content {
+        statements.push(current);
+    }
+    Ok(statements)
+}
+
+/// The first `n` words of a statement, upper-cased (quoted words keep their text).
+fn leading_words(text: &str, n: usize) -> Vec<String> {
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    Tokenizer::new(&GenericDialect {}, text)
+        .tokenize()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| match t {
+            Token::Word(w) => Some(if w.quote_style.is_none() {
+                w.value.to_uppercase()
+            } else {
+                w.value
+            }),
+            Token::Whitespace(_) => None,
+            other => Some(other.to_string()),
+        })
+        .take(n)
+        .collect()
+}
+
+/// Register a table's columns with DataFusion and return its Arrow schema.
+async fn register_columns(context: &SessionContext, name: &str, create: CreateTable) -> Result<SchemaRef> {
+    for column in &create.columns {
+        for option in &column.options {
+            if !matches!(option.option, ColumnOption::Null | ColumnOption::NotNull) {
+                bail!(
+                    "table {name}: column {}: '{}' is not supported",
+                    column.name,
+                    option.option
+                );
+            }
+        }
+    }
+    // Let DataFusion map the SQL column types to an Arrow schema.
+    context
+        .sql(&Statement::CreateTable(create).to_string())
+        .await
+        .with_context(|| format!("table {name}"))?;
+    // A bare reference keeps a quoted name's case.
+    let reference = TableReference::bare(name.to_string());
+    let schema = context.table_provider(reference.clone()).await?.schema();
+    context.deregister_table(reference.clone())?;
+    context.register_table(reference, Arc::new(EmptyTable::new(schema.clone())))?;
+    Ok(schema)
+}
+
+async fn create_kafka_table(context: &SessionContext, mut create: CreateTable) -> Result<TableDef> {
+    let name = table_name(&create.name)?;
+    let options = match std::mem::take(&mut create.table_options) {
+        CreateTableOptions::With(options) => options_map(&name, options)?,
+        CreateTableOptions::None => BTreeMap::new(),
+        other => bail!("table {name}: unsupported options form {other}"),
+    };
+    // Only a name, columns and WITH options: anything else would be ignored.
+    create.temporary = false;
+    let columns: Vec<String> = create.columns.iter().map(|c| c.to_string()).collect();
+    let plain = format!("CREATE TABLE {} ({})", create.name, columns.join(", "));
+    if Statement::CreateTable(create.clone()).to_string() != plain {
+        bail!("table {name}: only columns and WITH options are supported (no constraints, AS, LIKE or other clauses)");
+    }
+    let schema = register_columns(context, &name, create).await?;
+    Ok(TableDef {
+        name,
+        schema,
+        options,
+        primary_key: None,
+    })
+}
+
+/// `CREATE STATE TABLE name (columns, PRIMARY KEY (...)) [PARTITION BY column]`.
+///
+/// The partitioning column declares which state accesses share an owner. A job runs
+/// in one process with one owner, so it is checked but has no other effect.
+async fn create_state_table(context: &SessionContext, text: &str) -> Result<TableDef> {
+    use datafusion::sql::sqlparser::ast::TableConstraint;
+    // Parse as a plain CREATE TABLE once the STATE keyword and PARTITION BY are removed.
+    let mut sql = text.trim().to_string();
+    let state_at = sql.to_uppercase().find("STATE").unwrap();
+    sql.replace_range(state_at..state_at + 5, "");
+    let mut partition_by = None;
+    if let Some(at) = sql.to_uppercase().rfind("PARTITION BY")
+        && sql[..at].trim_end().ends_with(')')
+    {
+        partition_by = Some(sql[at + "PARTITION BY".len()..].trim().to_string());
+        sql.truncate(at);
+    }
+    let mut statements = Parser::parse_sql(&GenericDialect {}, &sql).context("parse CREATE STATE TABLE")?;
+    let Some(Statement::CreateTable(mut create)) = statements.pop() else {
+        bail!("CREATE STATE TABLE could not be parsed");
+    };
+    let name = table_name(&create.name)?;
+    let constraints = std::mem::take(&mut create.constraints);
+    let [TableConstraint::PrimaryKey(primary_key)] = constraints.as_slice() else {
+        bail!("state table {name} needs exactly one PRIMARY KEY (...) and no other constraints");
+    };
+    let columns: Vec<String> = create.columns.iter().map(|c| c.to_string()).collect();
+    if Statement::CreateTable(create.clone()).to_string()
+        != format!("CREATE TABLE {} ({})", create.name, columns.join(", "))
+    {
+        bail!("state table {name}: only columns, PRIMARY KEY and PARTITION BY are supported");
+    }
+    let schema = register_columns(context, &name, create).await?;
+    let mut key = Vec::new();
+    for column in &primary_key.columns {
+        let column = column.column.expr.to_string();
+        let index = schema
+            .index_of(&column)
+            .map_err(|_| anyhow!("state table {name}: primary-key column {column} does not exist"))?;
+        key.push(index);
+    }
+    if let Some(column) = &partition_by
+        && schema.index_of(column).is_err()
+    {
+        bail!("state table {name}: PARTITION BY column {column} does not exist");
+    }
+    // Primary-key columns are never NULL.
+    let fields: Vec<_> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| f.as_ref().clone().with_nullable(f.is_nullable() && !key.contains(&i)))
+        .collect();
+    for field in &fields {
+        if !crate::state::supported_type(field.data_type()) {
+            bail!(
+                "state table {name}: column {} has type {}, which state tables do not support yet",
+                field.name(),
+                field.data_type()
+            );
+        }
+    }
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+    let reference = TableReference::bare(name.clone());
+    context.deregister_table(reference.clone())?;
+    context.register_table(reference, Arc::new(EmptyTable::new(schema.clone())))?;
+    Ok(TableDef {
+        name,
+        schema,
+        options: BTreeMap::new(),
+        primary_key: Some(key),
+    })
+}
+
+/// `CREATE VIEW name AS MERGE INTO state_table ... RETURNING ...`.
+async fn create_merge_view(
+    context: &SessionContext,
+    text: &str,
+    tables: &BTreeMap<String, TableDef>,
+) -> Result<crate::merge::MergeDef> {
+    use datafusion::sql::sqlparser::ast::TableFactor;
+    let upper = text.to_uppercase();
+    let merge_at = upper.find("MERGE").unwrap();
+    let mut header = Parser::new(&GenericDialect {}).try_with_sql(&text[..merge_at])?;
+    header.expect_keyword(datafusion::sql::sqlparser::keywords::Keyword::CREATE)?;
+    header.expect_keyword(datafusion::sql::sqlparser::keywords::Keyword::VIEW)?;
+    let view = table_name(&header.parse_object_name(false)?)?;
+    let mut statements =
+        Parser::parse_sql(&GenericDialect {}, &text[merge_at..]).with_context(|| format!("MERGE view {view}"))?;
+    let Some(Statement::Merge(merge)) = statements.pop() else {
+        bail!("MERGE view {view}: could not parse the MERGE");
+    };
+    let (source_sql, source_alias) = match &merge.source {
+        TableFactor::Table { name, alias, .. } => (
+            format!("SELECT * FROM {name}"),
+            alias.as_ref().map_or(table_name(name)?, |a| a.name.value.clone()),
+        ),
+        TableFactor::Derived { subquery, alias, .. } => (
+            subquery.to_string(),
+            alias
+                .as_ref()
+                .map(|a| a.name.value.clone())
+                .ok_or_else(|| anyhow!("MERGE view {view}: a subquery source needs an alias"))?,
+        ),
+        other => bail!("MERGE view {view}: unsupported source {other}"),
+    };
+    let source_plan = context
+        .sql(&source_sql)
+        .await
+        .with_context(|| format!("MERGE view {view}: source"))?
+        .into_optimized_plan()?;
+    let def = crate::merge::MergeDef::compile(&view, &merge, tables, source_plan, &source_alias, &context.state())?;
+    context.register_table(
+        TableReference::bare(view.clone()),
+        Arc::new(EmptyTable::new(def.schema.clone())),
+    )?;
+    Ok(def)
 }
 
 /// Koral extensions whose execution has not been built yet, and Flink SQL hints,
@@ -162,11 +372,7 @@ fn reject_unsupported_extensions(script: &str) -> Result<()> {
             _ => Some(String::new()),
         })
         .collect();
-    for (sequence, feature) in [
-        (&["WATERMARK", "FOR"][..], "event time (WATERMARK FOR)"),
-        (&["CREATE", "STATE", "TABLE"][..], "state tables (CREATE STATE TABLE)"),
-        (&["AS", "MERGE", "INTO"][..], "MERGE ... RETURNING views"),
-    ] {
+    for (sequence, feature) in [(&["WATERMARK", "FOR"][..], "event time (WATERMARK FOR)")] {
         if words.windows(sequence.len()).any(|w| w == sequence) {
             bail!("{feature} is not supported yet");
         }
@@ -175,7 +381,7 @@ fn reject_unsupported_extensions(script: &str) -> Result<()> {
 }
 
 /// A table's name as DataFusion resolves it: unquoted identifiers are lower case.
-fn table_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> Result<String> {
+pub(crate) fn table_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> Result<String> {
     let [part] = name.0.as_slice() else {
         bail!("table {name}: qualified names are not supported");
     };
