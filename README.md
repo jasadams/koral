@@ -35,8 +35,8 @@ proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s p
   - `scan.startup.mode` (`earliest-offset` or `latest-offset`);
   - `scan.bounded.mode` (`latest-offset`, for jobs that finish);
   - `sink.partitioner` (`fixed`, Flink's default, or `round-robin`).
-- **Source columns:** besides the JSON fields, a source table may declare
-  - computed columns: `name TYPE GENERATED ALWAYS AS (expression) STORED`;
+- **Source columns:** besides the JSON fields, a table that is read may declare
+  - computed columns: `name TYPE GENERATED ALWAYS AS (expression) STORED`, computed from the record's fields and metadata;
   - record metadata: `name TYPE METADATA FROM 'offset' | 'partition' | 'timestamp' [VIRTUAL]`;
   - event time: `WATERMARK FOR column AS expression`, on a `TIMESTAMP(p)` column with `p` from 0 to 3, as in Flink. The watermark is the highest value of the expression seen per partition, and the lowest of those across partitions; a bounded source moves it to the end of time when it finishes.
 - **Views:** `CREATE VIEW`.
@@ -67,10 +67,10 @@ proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s p
 
 **Known shortcomings**, documented next to the code:
 
-- **Throughput:** events run through lookups, MERGEs and windows one at a time. In a release build Arcstream's identity job manages about 10,000 events a second and its sessions job about 18,000.
+- **Throughput:** events run through lookups, MERGEs and windows one at a time: roughly 10,000 events a second through a chain of lookups and MERGEs, and 18,000 through session windows, in a release build on a laptop.
 - **One `INSERT` per state table:** a state table or MERGE view may be used by only one `INSERT` for now.
 - **Partitions:** they are discovered only when a job starts.
-- **Idle partitions:** a partition that has had no data does not hold the watermark back, and one that stops receiving data does. Flink has the same second behaviour unless idleness is configured; idleness is not supported yet.
+- **Idle partitions:** every partition holds the watermark back until it has data, and one that stops receiving data holds it where it stopped, as in Flink without an idle timeout. Marking a silent partition idle (`table.exec.source.idle-timeout`) is not supported yet.
 - **Window state** is written whole at each checkpoint, so very many open windows make checkpoints slower.
 
 **Known differences from the contract.** Koral follows DataFusion's SQL semantics where
@@ -79,7 +79,6 @@ they differ from Flink's (documented in `src/pipeline.rs`):
 - Integer overflow raises an error instead of wrapping as in Flink.
 - A select list may not repeat a column name; alias one of them.
 - **Float keys:** in state-table keys, `-0.0` and `0.0` are different keys, and `NaN` matches `NaN`.
-- Arcstream's Flink sessions job takes a session's first and last events by arrival; the SQL takes them by event time. They agree on traffic that arrives in time order (`tests/sessions.rs` lists every difference).
 
 ## Running a job
 

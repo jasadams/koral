@@ -113,6 +113,8 @@ fn int64(array: ArrayRef) -> Int64Array {
 pub struct Pipeline {
     pub source: String,
     pub sink: String,
+    /// The position of its INSERT in the script, which names its stored window state.
+    pub insert: usize,
     ops: Vec<Op>,
     not_null: Vec<(usize, String)>,
     /// Describes each window operator's query, stored with its state.
@@ -189,6 +191,7 @@ impl Pipeline {
         let pipeline = Pipeline {
             source,
             sink: sink.name.clone(),
+            insert: 0,
             ops,
             not_null,
             definitions,
@@ -235,11 +238,6 @@ impl Pipeline {
         Ok(out)
     }
 
-    /// The watermark a restarted pipeline resumes with.
-    pub fn set_watermark(&mut self, watermark: i64) {
-        self.watermark = watermark;
-    }
-
     fn run_from(&mut self, start: usize, mut rows: Rows, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
         let last = self.ops.len() - 1;
         let mut i = start;
@@ -252,8 +250,9 @@ impl Pipeline {
             }
             if self.ops[i].row_wise() {
                 // One row at a time through the stateful run, in input order. Known
-                // shortcoming: this costs throughput (Arcstream's identity job runs about
-                // 10,000 events/s); batching rows whose keys do not collide would be next.
+                // shortcoming: this costs throughput (roughly 10,000 events/s through a
+                // chain of lookups and MERGEs); batching rows whose keys do not collide
+                // would be next.
                 let end = (i..self.ops.len())
                     .find(|&j| self.ops[j].buffers())
                     .unwrap_or(self.ops.len());
@@ -361,7 +360,7 @@ impl Pipeline {
                 Op::GroupBy(g) => (g.snapshot()?, g.next_arrival()),
                 _ => unreachable!(),
             };
-            let key = format!("window/{}/{i}", self.sink);
+            let key = format!("window/{}/{i}", self.insert);
             out.push((format!("{key}/definition"), definition.into_bytes()));
             out.push((format!("{key}/arrivals"), next_arrival.to_le_bytes().to_vec()));
             out.push((key, window::encode_rows(&rows)?));
@@ -373,7 +372,7 @@ impl Pipeline {
     /// as its stored state would be misread.
     pub fn restore(&mut self, store: &StateStore) -> Result<()> {
         for (i, definition) in self.definitions.clone() {
-            let key = format!("window/{}/{i}", self.sink);
+            let key = format!("window/{}/{i}", self.insert);
             let Some(stored) = store.meta(&format!("{key}/definition"))? else {
                 continue;
             };

@@ -45,8 +45,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
 
     let mut pipelines = Vec::new();
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
-    for insert in &job.inserts {
-        let (pipeline, used) = Pipeline::build(&state, &job, &insert.plan, &job.tables[&insert.sink])?;
+    for (i, insert) in job.inserts.iter().enumerate() {
+        let (mut pipeline, used) = Pipeline::build(&state, &job, &insert.plan, &job.tables[&insert.sink])?;
+        pipeline.insert = i;
         // Each state table and MERGE view belongs to one INSERT for now, so writes
         // happen in one order. Sharing them between INSERTs comes in a later milestone.
         for name in used {
@@ -79,12 +80,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             .transpose()?;
         sources.push(KafkaSource::open(table, &mut clients, restored.get(&name), watermarks.as_ref(), &state).await?);
     }
+    // Restored windows resume under the restored watermarks: the first pass advances
+    // each pipeline to its source's watermark, emitting what that closes.
     for pipeline in &mut pipelines {
         pipeline.restore(&store)?;
-        let source = sources.iter().find(|s| s.table == pipeline.source).unwrap();
-        if let Some(watermark) = source.watermark() {
-            pipeline.set_watermark(watermark);
-        }
     }
     let mut sinks = BTreeMap::new();
     for name in pipelines.iter().map(|p| p.sink.clone()) {

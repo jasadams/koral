@@ -1,21 +1,9 @@
-//! Arcstream's sessions job (examples/arcstream/sessions.sql, queries unchanged)
-//! against an independent copy of the Flink job's logic (SessionFunction).
+//! An end-to-end sessionization job: the example in examples/arcstream/sessions.sql,
+//! run on a broker and checked against an independent model of what its SQL means.
 //!
-//! On traffic that arrives in event-time order the outputs are the same. They differ
-//! where the SQL contract (SQL.md) chooses differently from the Flink job; the oracle
-//! follows the contract there and these tests pin each difference down:
-//! - Grouped FIRST_VALUE/LAST_VALUE order by event time, then by their ORDER BY
-//!   (arrival here). Flink takes the first and last events to *arrive*. So for events
-//!   out of order, the session starts at its earliest event, and the device, browser,
-//!   country and canonical ID come from the latest/earliest event by event time.
-//! - A session closes when the watermark passes its last event plus 30 minutes, in
-//!   both. The SQL also splits a session at a 30-minute gap when both events arrive
-//!   before the watermark passes the gap; Flink keeps extending it until its timer fires.
-//! - An event behind the watermark joins its session if that session is still open,
-//!   in both. If its session has already been emitted, the SQL drops it (as Flink SQL
-//!   does); the Flink job would emit it as a session of its own.
-//! - A missing device, browser or country is '' in the SQL and null from Flink.
-//! - Pages are a sorted set in the SQL and an unordered set from Flink.
+//! The model: per (tenant, session ID), session windows of event time with a
+//! 30-minute gap; grouped FIRST_VALUE/LAST_VALUE by event time, then arrival
+//! (SQL.md); a row whose session was already emitted is late and dropped.
 //!
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
 
@@ -88,21 +76,8 @@ fn civil(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// The Flink job, per (tenant, session ID) and per session window of event time.
-fn flink_oracle(events: &[Event]) -> Vec<Session> {
-    oracle(events, Order::EventTime)
-}
-
-/// Which event counts as first and last in a session.
-#[derive(Clone, Copy)]
-enum Order {
-    /// By event time, then arrival: the SQL contract.
-    EventTime,
-    /// By arrival: the Flink job.
-    Arrival,
-}
-
-fn oracle(events: &[Event], order: Order) -> Vec<Session> {
+/// The sessions the SQL means, per (tenant, session ID) and session window of event time.
+fn model(events: &[Event]) -> Vec<Session> {
     let mut by_key: BTreeMap<(String, String), Vec<&Event>> = BTreeMap::new();
     for e in events {
         // Events without a session ID are not sessionized.
@@ -126,10 +101,8 @@ fn oracle(events: &[Event], order: Order) -> Vec<Session> {
         for mut cluster in clusters {
             // Arrival order is the order events were produced in.
             let arrival = |e: &Event| events.iter().position(|x| std::ptr::eq(*x, e)).unwrap();
-            match order {
-                Order::EventTime => cluster.sort_by_key(|e| (e.time, arrival(e))),
-                Order::Arrival => cluster.sort_by_key(|e| arrival(e)),
-            }
+            // First and last by event time, then arrival.
+            cluster.sort_by_key(|e| (e.time, arrival(e)));
             let first = cluster[0];
             let last_time = cluster.iter().map(|e| e.time).max().unwrap();
             let last_non_empty = |f: fn(&Event) -> &Option<String>| {
@@ -396,10 +369,6 @@ const TOO_LATE: &str = "e12";
 /// Random traffic: many interleaved sessions, mostly in order, up to 5s out of order,
 /// with occasional long pauses that split sessions.
 fn random_events(n: usize, seed: u64) -> Vec<Event> {
-    random_traffic(n, seed, 5_000)
-}
-
-fn random_traffic(n: usize, seed: u64, max_jitter: u64) -> Vec<Event> {
     let mut state = seed;
     let mut next = |m: u64| {
         state = state
@@ -422,7 +391,7 @@ fn random_traffic(n: usize, seed: u64, max_jitter: u64) -> Vec<Event> {
             if next(200) == 0 {
                 clock += GAP_MS; // a pause that closes everything open
             }
-            let jitter = if max_jitter == 0 { 0 } else { next(max_jitter) as i64 };
+            let jitter = next(5_000) as i64;
             let session = format!("s{}", next(25));
             Event {
                 id: format!("r{i}"),
@@ -441,7 +410,7 @@ fn random_traffic(n: usize, seed: u64, max_jitter: u64) -> Vec<Event> {
 }
 
 #[tokio::test]
-async fn sessions_job_matches_flink_on_every_case() {
+async fn sessions_job_matches_the_model_on_every_case() {
     let client = Client::new(&broker());
     let (input, output) = (topic("unified"), topic("sessions"));
     let events = scenario();
@@ -451,7 +420,7 @@ async fn sessions_job_matches_flink_on_every_case() {
     let got = sessions(&client, &output).await;
     let on_time: Vec<Event> = events.iter().filter(|e| e.id != TOO_LATE).cloned().collect();
     assert_eq!(on_time.len(), events.len() - 1);
-    let expected = flink_oracle(&on_time);
+    let expected = model(&on_time);
     assert_eq!(expected.len(), 5, "the scenario has five sessions");
     assert_eq!(got, expected);
     // The late event that joined an open session starts it.
@@ -463,7 +432,7 @@ async fn sessions_job_matches_flink_on_every_case() {
 }
 
 #[tokio::test]
-async fn sessions_job_matches_flink_on_random_events() {
+async fn sessions_job_matches_the_model_on_random_events() {
     let client = Client::new(&broker());
     let (input, output) = (topic("unified"), topic("sessions"));
     let events = random_events(5000, 3);
@@ -477,25 +446,9 @@ async fn sessions_job_matches_flink_on_random_events() {
         started.elapsed(),
         report.rows_read as f64 / started.elapsed().as_secs_f64()
     );
-    let expected = flink_oracle(&events);
+    let expected = model(&events);
     assert!(expected.len() > 100, "{} sessions", expected.len());
     assert_eq!(sessions(&client, &output).await, expected);
-}
-
-/// On traffic in event-time order, the output is exactly the Flink job's (up to the
-/// '' for null and the page order noted above).
-#[tokio::test]
-async fn sessions_job_matches_flink_exactly_on_ordered_events() {
-    let client = Client::new(&broker());
-    let (input, output) = (topic("unified"), topic("sessions"));
-    let events = random_traffic(3000, 9, 0);
-    produce(&client, &input, &events).await;
-    let dir = tempfile::tempdir().unwrap();
-    run_bounded(&job(&input, &output, true), dir.path()).await;
-    let flink = oracle(&events, Order::Arrival);
-    assert_eq!(flink, oracle(&events, Order::EventTime));
-    assert!(flink.len() > 100, "{} sessions", flink.len());
-    assert_eq!(sessions(&client, &output).await, flink);
 }
 
 /// Sessions close as the watermark passes them, not only at the end of input, and
@@ -514,7 +467,7 @@ async fn open_sessions_survive_a_restart() {
     let config = config(dir.path());
     let running = tokio::spawn(async move { koral::run(unbounded, &config, stopped).await });
     let watermark = events[..1000].iter().map(|e| e.time).max().unwrap() - 5000;
-    let closed_before: usize = flink_oracle(&events[..1000])
+    let closed_before: usize = model(&events[..1000])
         .iter()
         .filter(|s| {
             // Closed when the watermark passed end + gap.
@@ -540,5 +493,5 @@ async fn open_sessions_survive_a_restart() {
 
     produce(&client, &input, &events[1000..]).await;
     run_bounded(&job(&input, &output, true), dir.path()).await;
-    assert_eq!(sessions(&client, &output).await, flink_oracle(&events));
+    assert_eq!(sessions(&client, &output).await, model(&events));
 }

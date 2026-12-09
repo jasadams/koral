@@ -185,15 +185,29 @@ impl KafkaSource {
     }
 
     /// The source's watermark: the lowest of its partitions' watermarks, so a partition
-    /// that is behind holds it back, as in Flink. Partitions that have had no data yet
-    /// do not hold it back (known shortcoming: Flink waits for them unless idleness is
-    /// configured). A finished bounded source has a watermark at the end of time.
+    /// that is behind, or has had no data yet, holds it back, as in Flink. (Flink can
+    /// mark a silent partition idle; Koral cannot yet.) A partition read to its bounded
+    /// end has a watermark at the end of time.
     pub fn watermark(&self) -> Option<i64> {
         self.event_time.as_ref()?;
-        if self.finished() {
-            return Some(i64::MAX);
+        Some(
+            self.offsets
+                .keys()
+                .map(|&p| self.partition_watermark(p))
+                .min()
+                .unwrap_or(i64::MIN),
+        )
+    }
+
+    fn partition_watermark(&self, partition: i32) -> i64 {
+        if self
+            .end
+            .as_ref()
+            .is_some_and(|end| self.offsets[&partition] >= end[&partition])
+        {
+            return i64::MAX;
         }
-        self.watermarks.values().min().copied()
+        self.watermarks.get(&partition).copied().unwrap_or(i64::MIN)
     }
 
     /// Fetch the next batch from one partition, round-robin.
@@ -240,18 +254,16 @@ impl KafkaSource {
                 // As with a watermark after every row: each row is judged against the
                 // watermark the rows before it established, whatever the fetch size.
                 let others = self
-                    .watermarks
-                    .iter()
-                    .filter(|(p, _)| **p != partition)
-                    .map(|(_, w)| *w)
-                    .min();
+                    .offsets
+                    .keys()
+                    .filter(|&&p| p != partition)
+                    .map(|&p| self.partition_watermark(p))
+                    .min()
+                    .unwrap_or(i64::MAX);
                 let mut mine = self.watermarks.get(&partition).copied();
                 let mut before = Vec::with_capacity(marks.len());
                 for mark in marks.iter() {
-                    before.push(match (others, mine) {
-                        (Some(a), Some(b)) => a.min(b),
-                        (a, b) => a.or(b).unwrap_or(i64::MIN),
-                    });
+                    before.push(others.min(mine.unwrap_or(i64::MIN)));
                     if let Some(mark) = mark {
                         mine = Some(mine.map_or(mark, |m| m.max(mark)));
                     }
@@ -375,6 +387,13 @@ impl KafkaSink {
                     table.name
                 );
             }
+        }
+        // These describe how rows are read; writing them is not supported yet.
+        if table.event_time.is_some() || table.columns.iter().any(|c| !matches!(c, ColumnSource::Value)) {
+            bail!(
+                "table {}: WATERMARK, METADATA and GENERATED columns apply to sources, but this table is written to",
+                table.name
+            );
         }
         let client = clients.get(table)?;
         let topic = table.option("topic")?.to_string();

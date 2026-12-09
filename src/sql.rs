@@ -426,6 +426,17 @@ async fn create_kafka_table(
         let expr = state
             .create_logical_expr(sql, &df_schema)
             .with_context(|| format!("table {name}: generated column {column}"))?;
+        // Generated columns are computed from the record's own fields and metadata.
+        if let Some(other) = expr.column_refs().into_iter().find(|c| {
+            generated
+                .iter()
+                .any(|(g, _)| index(g).ok() == schema.index_of(&c.name).ok())
+        }) {
+            bail!(
+                "table {name}: generated column {column} refers to generated column {}; refer to the columns it is computed from",
+                other.name
+            );
+        }
         columns[i] = ColumnSource::Generated(expr);
     }
     let event_time = match &source.watermark {
@@ -802,6 +813,14 @@ mod tests {
         for (columns, reason) in [
             ("seq BIGINT METADATA FROM 'headers'", "'headers' is not supported"),
             ("seq ARRAY<STRING> METADATA FROM 'offset'", "cannot hold metadata"),
+            (
+                "a BIGINT GENERATED ALWAYS AS (b + 1) STORED, b BIGINT GENERATED ALWAYS AS (id) STORED",
+                "refers to generated column b",
+            ),
+            (
+                "a BIGINT GENERATED ALWAYS AS (a + 1) STORED",
+                "refers to generated column a",
+            ),
             ("ts STRING, WATERMARK FOR ts AS ts", "TIMESTAMP"),
             ("ts TIMESTAMP, WATERMARK FOR ts AS ts", "TIMESTAMP(p)"),
             ("ts TIMESTAMP(3), WATERMARK FOR other AS ts", "other"),
