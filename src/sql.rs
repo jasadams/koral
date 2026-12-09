@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::TableReference;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
@@ -89,9 +90,11 @@ pub async fn plan(script: &str) -> Result<Job> {
                     .sql(&Statement::CreateTable(create).to_string())
                     .await
                     .with_context(|| format!("table {name}"))?;
-                let schema = context.table_provider(name.as_str()).await?.schema();
-                context.deregister_table(name.as_str())?;
-                context.register_table(name.as_str(), Arc::new(EmptyTable::new(schema.clone())))?;
+                // A bare reference keeps a quoted name's case.
+                let reference = TableReference::bare(name.clone());
+                let schema = context.table_provider(reference.clone()).await?.schema();
+                context.deregister_table(reference.clone())?;
+                context.register_table(reference, Arc::new(EmptyTable::new(schema.clone())))?;
                 tables.insert(name.clone(), TableDef { name, schema, options });
             }
             statement @ Statement::CreateView { .. } => {
@@ -289,6 +292,14 @@ mod tests {
             .replace("FROM events", "FROM EVENTS");
         let job = plan(&script).await.unwrap();
         assert!(job.tables.contains_key("events"));
+        let quoted = SCRIPT
+            .replace("TABLE events", "TABLE \"Events\"")
+            .replace("FROM events", "FROM \"Events\"")
+            .replace("TABLE out", "TABLE \"Out\"")
+            .replace("INSERT INTO out", "INSERT INTO \"Out\"");
+        let job = plan(&quoted).await.unwrap();
+        assert!(job.tables.contains_key("Events") && job.tables.contains_key("Out"));
+        assert_eq!(job.inserts[0].sink, "Out");
     }
 
     #[tokio::test]
