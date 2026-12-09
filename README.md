@@ -47,6 +47,7 @@ proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s p
   - A state table's columns are recorded with its state. Declaring it differently later is refused, as the stored rows would be misread.
 - **Delivery and recovery:**
   - Koral reads every compression codec Kafka uses.
+  - When a partition's leader is not ready or moves, or a connection drops (for example during a broker restart), requests are retried for up to 30 seconds. A retried write may appear twice, which at-least-once allows.
   - **At-least-once delivery:** source offsets are checkpointed only after the rows they produced have been acknowledged by Kafka. A job restarted after a crash may write some rows again.
   - State-table rows and source offsets are committed together in one transaction in `state.redb`, so after a crash the state always matches the position the job resumes from.
   - After a clean stop it resumes exactly where it stopped.
@@ -57,7 +58,6 @@ proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s p
 - **Throughput:** events run through lookups and MERGEs one at a time. Arcstream's identity job manages about 10,000 events a second in a release build.
 - **One `INSERT` per state table:** a state table or MERGE view may be used by only one `INSERT` for now.
 - **Partitions:** they are discovered only when a job starts.
-- **No retry when a leader moves:** a transient broker error such as a leader change stops the job rather than being retried.
 
 **Known differences from the contract.** Koral follows DataFusion's SQL semantics where
 they differ from Flink's (documented in `src/pipeline.rs`):
