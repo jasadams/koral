@@ -78,11 +78,18 @@ impl KafkaSource {
             Some("latest-offset") => StartOffset::Latest,
             Some(other) => bail!("table {}: scan.startup.mode '{other}' is not supported", table.name),
         };
+        // Known shortcoming: partitions are discovered when the job starts. Partitions added
+        // while it runs are read only after a restart.
         let partitions = client.partitions(&topic, false).await?;
         let mut offsets = BTreeMap::new();
         for p in 0..partitions {
-            let offset = match restored.and_then(|r| r.get(&p)) {
-                Some(o) => *o,
+            let offset = match restored {
+                // A partition missing from the checkpoint was added while the job was down:
+                // read it from the start so its rows are not skipped, as Flink does.
+                Some(restored) => match restored.get(&p) {
+                    Some(o) => *o,
+                    None => client.resolve_offset(&topic, p, StartOffset::Earliest).await?,
+                },
                 None => client.resolve_offset(&topic, p, start).await?,
             };
             offsets.insert(p, offset);
@@ -132,33 +139,42 @@ impl KafkaSource {
         let partition = partitions[self.next_partition % partitions.len()];
         self.next_partition += 1;
         let offset = self.offsets[&partition];
-        let mut records = self
+        let fetched = self
             .client
             .fetch(&self.topic, partition, offset, FETCH_MAX_BYTES, max_wait)
             .await?;
-        if let Some(end) = &self.end {
-            records.retain(|r| r.offset < end[&partition]);
-        }
-        let Some(last) = records.last() else {
+        let Some(mut next) = fetched.next_offset else {
             return Ok(None);
         };
-        let next = last.offset + 1;
+        let mut records = fetched.records;
+        if let Some(end) = &self.end {
+            records.retain(|r| r.offset < end[&partition]);
+            next = next.min(end[&partition]);
+        }
         let batch = decode_json(&self.schema, &records)
             .with_context(|| format!("decode {}-{partition} at offset {offset}", self.topic))?;
         Ok(Some((batch, partition, next)))
     }
 }
 
-/// Decode JSON record values into rows. A value that is not valid JSON for the
-/// table fails the job, as Flink's JSON format does by default.
+/// Decode JSON record values into rows, one row per record. A value that is not
+/// exactly one JSON object for the table fails the job, as Flink's JSON format
+/// does by default.
 fn decode_json(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
-    let mut decoder = arrow_json::ReaderBuilder::new(schema.clone()).build_decoder()?;
+    // One batch holds every record of the fetch, so the decoder never stops early.
+    let mut decoder = arrow_json::ReaderBuilder::new(schema.clone())
+        .with_batch_size(records.len().max(1))
+        .build_decoder()?;
     for r in records {
         let Some(value) = &r.value else {
             bail!("record at offset {} has no value", r.offset);
         };
-        decoder.decode(value)?;
-        decoder.decode(b"\n")?;
+        let before = decoder.len();
+        let mut consumed = decoder.decode(value)?;
+        consumed += decoder.decode(b"\n")?;
+        if consumed != value.len() + 1 || decoder.has_partial_record() || decoder.len() != before + 1 {
+            bail!("record at offset {} is not exactly one JSON object", r.offset);
+        }
     }
     Ok(decoder
         .flush()?
@@ -190,7 +206,7 @@ impl KafkaSink {
         let topic = table.option("topic")?.to_string();
         let partitions = client.partitions(&topic, true).await?;
         // Flink's default partitioner sends each sink subtask to one fixed partition;
-        // with one subtask that is partition 0.
+        // with one subtask that is partition 0. Round-robin spreads rows one at a time.
         let round_robin = match table.options.get("sink.partitioner").map(String::as_str) {
             None | Some("fixed") => false,
             Some("round-robin") => true,
@@ -232,25 +248,29 @@ impl KafkaSink {
                 value: Some(Bytes::copy_from_slice(line)),
             })
             .collect();
-        let partition = if self.round_robin {
-            self.next_partition = (self.next_partition + 1) % self.partitions;
-            self.next_partition
-        } else {
-            0
-        };
-        // Stay well under the broker's default 1 MB message size limit.
-        let mut start = 0;
-        let mut size = 0;
-        for (i, r) in records.iter().enumerate() {
-            let len = r.value.as_ref().map_or(0, |v| v.len()) + 32;
-            if size + len > PRODUCE_BATCH_BYTES && i > start {
-                self.client.produce(&self.topic, partition, &records[start..i]).await?;
-                start = i;
-                size = 0;
+        let mut by_partition: BTreeMap<i32, Vec<Record>> = BTreeMap::new();
+        for record in records {
+            let partition = self.next_partition;
+            if self.round_robin {
+                self.next_partition = (self.next_partition + 1) % self.partitions;
             }
-            size += len;
+            by_partition.entry(partition).or_default().push(record);
         }
-        self.client.produce(&self.topic, partition, &records[start..]).await?;
+        for (partition, records) in by_partition {
+            // Stay well under the broker's default 1 MB message size limit.
+            let mut start = 0;
+            let mut size = 0;
+            for (i, r) in records.iter().enumerate() {
+                let len = r.value.as_ref().map_or(0, |v| v.len()) + 32;
+                if size + len > PRODUCE_BATCH_BYTES && i > start {
+                    self.client.produce(&self.topic, partition, &records[start..i]).await?;
+                    start = i;
+                    size = 0;
+                }
+                size += len;
+            }
+            self.client.produce(&self.topic, partition, &records[start..]).await?;
+        }
         Ok(())
     }
 }

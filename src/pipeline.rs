@@ -161,6 +161,13 @@ fn build(state: &SessionState, plan: &LogicalPlan, ops: &mut Vec<Op>) -> Result<
     }
 }
 
+/// Compile a SQL expression with DataFusion.
+///
+/// Expressions follow DataFusion's semantics. Known differences from SQL.md, which asks
+/// for Flink's semantics, kept deliberately to stay simple:
+/// - Integer overflow raises an error; Flink wraps around.
+/// - A select list may not repeat an output name (`SELECT a, a`); alias one of them.
+///   Flink renames the duplicate.
 fn compile(state: &SessionState, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
     Ok(state.create_physical_expr(expr.clone(), schema)?)
 }

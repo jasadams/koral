@@ -43,7 +43,8 @@ proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s p
   - After a clean stop it resumes exactly where it stopped.
 - **Refused clearly rather than run wrongly:** anything not built yet, for example joins, aggregates, `WATERMARK FOR`, state tables and `MERGE`.
 
-**Known differences from the contract**, to be resolved:
+**Known differences from the contract.** Koral follows DataFusion's SQL semantics where
+they differ from Flink's (documented in `src/pipeline.rs`):
 
 - Integer overflow raises an error instead of wrapping as in Flink.
 - A select list may not repeat a column name; alias one of them.

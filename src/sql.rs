@@ -9,7 +9,9 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::ast::{CreateTableOptions, Expr, SqlOption, Statement, TableObject, Value};
+use datafusion::sql::sqlparser::ast::{
+    ColumnOption, CreateTableOptions, Expr, SqlOption, Statement, TableObject, Value,
+};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use std::collections::BTreeMap;
@@ -56,14 +58,33 @@ pub async fn plan(script: &str) -> Result<Job> {
     for statement in statements {
         match statement {
             Statement::CreateTable(mut create) => {
-                let name = create.name.to_string();
+                let name = table_name(&create.name)?;
                 let options = match std::mem::take(&mut create.table_options) {
                     CreateTableOptions::With(options) => options_map(&name, options)?,
                     CreateTableOptions::None => BTreeMap::new(),
                     other => bail!("table {name}: unsupported options form {other}"),
                 };
-                // Let DataFusion map the SQL column types to an Arrow schema.
+                // Only a name, columns and WITH options: anything else would be ignored.
                 create.temporary = false;
+                let columns: Vec<String> = create.columns.iter().map(|c| c.to_string()).collect();
+                let plain = format!("CREATE TABLE {} ({})", create.name, columns.join(", "));
+                if Statement::CreateTable(create.clone()).to_string() != plain {
+                    bail!(
+                        "table {name}: only columns and WITH options are supported (no constraints, AS, LIKE or other clauses)"
+                    );
+                }
+                for column in &create.columns {
+                    for option in &column.options {
+                        if !matches!(option.option, ColumnOption::Null | ColumnOption::NotNull) {
+                            bail!(
+                                "table {name}: column {}: '{}' is not supported",
+                                column.name,
+                                option.option
+                            );
+                        }
+                    }
+                }
+                // Let DataFusion map the SQL column types to an Arrow schema.
                 context
                     .sql(&Statement::CreateTable(create).to_string())
                     .await
@@ -77,10 +98,10 @@ pub async fn plan(script: &str) -> Result<Job> {
                 context.sql(&statement.to_string()).await.context("view")?;
             }
             Statement::Insert(insert) => {
-                let TableObject::TableName(sink) = &insert.table else {
+                let TableObject::TableName(target) = &insert.table else {
                     bail!("INSERT target must be a table name");
                 };
-                let sink = sink.to_string();
+                let sink = table_name(target)?;
                 if !insert.columns.is_empty() {
                     bail!("INSERT INTO {sink}: a column list is not supported; columns bind by position");
                 }
@@ -88,6 +109,10 @@ pub async fn plan(script: &str) -> Result<Job> {
                     .source
                     .as_ref()
                     .ok_or_else(|| anyhow!("INSERT INTO {sink} needs a query"))?;
+                // Plain INSERT INTO only: OVERWRITE, ON CONFLICT, RETURNING and the like would be ignored.
+                if Statement::Insert(insert.clone()).to_string() != format!("INSERT INTO {target} {query}") {
+                    bail!("INSERT INTO {sink}: only a plain INSERT INTO ... SELECT is supported");
+                }
                 let plan = context
                     .sql(&query.to_string())
                     .await
@@ -112,13 +137,21 @@ pub async fn plan(script: &str) -> Result<Job> {
     })
 }
 
-/// Koral extensions whose execution has not been built yet.
+/// Koral extensions whose execution has not been built yet, and Flink SQL hints,
+/// which would otherwise be dropped as comments.
 fn reject_unsupported_extensions(script: &str) -> Result<()> {
-    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
-    // Compare keyword sequences, so names, strings and comments cannot match.
-    let words: Vec<String> = Tokenizer::new(&GenericDialect {}, script)
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+    let tokens = Tokenizer::new(&GenericDialect {}, script)
         .tokenize()
-        .context("parse SQL")?
+        .context("parse SQL")?;
+    if tokens
+        .iter()
+        .any(|t| matches!(t, Token::Whitespace(Whitespace::MultiLineComment(c)) if c.starts_with('+')))
+    {
+        bail!("SQL hints (/*+ ... */) are not supported");
+    }
+    // Compare keyword sequences, so names, strings and comments cannot match.
+    let words: Vec<String> = tokens
         .into_iter()
         .filter_map(|t| match t {
             Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_uppercase()),
@@ -127,15 +160,29 @@ fn reject_unsupported_extensions(script: &str) -> Result<()> {
         })
         .collect();
     for (sequence, feature) in [
-        (["WATERMARK", "FOR"], "event time (WATERMARK FOR)"),
-        (["STATE", "TABLE"], "state tables (CREATE STATE TABLE)"),
-        (["AS", "MERGE"], "MERGE ... RETURNING views"),
+        (&["WATERMARK", "FOR"][..], "event time (WATERMARK FOR)"),
+        (&["CREATE", "STATE", "TABLE"][..], "state tables (CREATE STATE TABLE)"),
+        (&["AS", "MERGE", "INTO"][..], "MERGE ... RETURNING views"),
     ] {
-        if words.windows(2).any(|w| w[0] == sequence[0] && w[1] == sequence[1]) {
+        if words.windows(sequence.len()).any(|w| w == sequence) {
             bail!("{feature} is not supported yet");
         }
     }
     Ok(())
+}
+
+/// A table's name as DataFusion resolves it: unquoted identifiers are lower case.
+fn table_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> Result<String> {
+    let [part] = name.0.as_slice() else {
+        bail!("table {name}: qualified names are not supported");
+    };
+    let ident = part
+        .as_ident()
+        .ok_or_else(|| anyhow!("table {name}: unsupported name"))?;
+    Ok(match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_lowercase(),
+    })
 }
 
 fn options_map(table: &str, options: Vec<SqlOption>) -> Result<BTreeMap<String, String>> {
@@ -218,12 +265,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_clauses_it_would_otherwise_ignore() {
+        for (from, to) in [
+            ("INSERT INTO out", "INSERT OVERWRITE out"),
+            ("WHERE kind = 'a';", "WHERE kind = 'a' RETURNING name;"),
+            ("id BIGINT NOT NULL,", "id BIGINT NOT NULL, PRIMARY KEY (id),"),
+            ("id BIGINT NOT NULL,", "id BIGINT NOT NULL DEFAULT 1,"),
+            (
+                "FROM events",
+                "FROM events /*+ OPTIONS('scan.startup.mode' = 'latest-offset') */",
+            ),
+        ] {
+            let script = SCRIPT.replace(from, to);
+            assert_ne!(script, SCRIPT, "{to}");
+            assert!(plan(&script).await.is_err(), "{to} should be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn table_names_resolve_like_datafusion() {
+        let script = SCRIPT
+            .replace("TABLE events", "TABLE Events")
+            .replace("FROM events", "FROM EVENTS");
+        let job = plan(&script).await.unwrap();
+        assert!(job.tables.contains_key("events"));
+    }
+
+    #[tokio::test]
     async fn extension_keywords_only_match_as_keywords() {
         // `AS merged_at`, a string and a comment must not look like extensions.
         let script = SCRIPT
             .replace(
                 "SELECT name, UPPER(name)",
-                "SELECT name AS merged_at, UPPER('watermark for')",
+                "SELECT name AS merge, UPPER('watermark for')",
             )
             .replace("INSERT", "-- state table\nINSERT");
         plan(&script).await.unwrap();
