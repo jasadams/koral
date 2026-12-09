@@ -507,7 +507,7 @@ async fn a_partition_missing_from_the_checkpoint_is_read_from_the_start() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = koral::state::StateStore::open(dir.path()).unwrap();
     let offsets = koral::state::Offsets::from([("events".to_string(), std::collections::BTreeMap::from([(0, 3)]))]);
-    store.checkpoint(&offsets).unwrap();
+    store.checkpoint(&offsets, &[]).unwrap();
     drop(store);
     let job = script(&input, &output, true).replace("'earliest-offset'", "'latest-offset'");
     let report = run_bounded(&job, dir.path()).await;
@@ -566,4 +566,35 @@ async fn create_topic_without_waiting(name: &str, partitions: i32) {
     ResponseHeader::decode(&mut body, CreateTopicsResponse::header_version(5)).unwrap();
     let response = CreateTopicsResponse::decode(&mut body, 5).unwrap();
     assert_eq!(response.topics[0].error_code, 0, "create topic {name}");
+}
+
+#[tokio::test]
+async fn reads_record_metadata_and_generated_columns() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("meta"));
+    produce_json(&client, &input, &[event(1, "click"), event(2, "view")]).await;
+    let b = broker();
+    let script = format!(
+        "CREATE TABLE events (
+           event_id STRING NOT NULL, tenant_id STRING NOT NULL,
+           shouting STRING GENERATED ALWAYS AS (UPPER(tenant_id)) STORED,
+           seq BIGINT METADATA FROM 'offset',
+           part INT METADATA FROM 'partition' VIRTUAL,
+           written TIMESTAMP(3) METADATA FROM 'timestamp'
+         ) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TABLE out (event_id STRING, shouting STRING, seq BIGINT, part INT, written STRING)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO out SELECT event_id, shouting, seq, part, CAST(written AS STRING) FROM events;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(&script, dir.path()).await;
+    assert_eq!(
+        read_all(&client, &output).await,
+        [
+            serde_json::json!({"event_id": "e1", "shouting": "T1", "seq": 0, "part": 0, "written": "1970-01-01T00:00:01"}),
+            serde_json::json!({"event_id": "e2", "shouting": "T2", "seq": 1, "part": 0, "written": "1970-01-01T00:00:01"}),
+        ]
+    );
 }

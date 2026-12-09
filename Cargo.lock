@@ -1846,6 +1846,7 @@ dependencies = [
  "clap",
  "datafusion",
  "futures",
+ "indexmap",
  "kafka-protocol",
  "lz4_flex",
  "redb",

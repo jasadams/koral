@@ -1,11 +1,20 @@
 //! Kafka sources and sinks with the JSON format, configured with Flink's option names.
 
 use crate::kafka::{Client, Record, StartOffset};
+use crate::sql::ColumnSource;
 use crate::sql::TableDef;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, TimestampMillisecondArray,
+    new_null_array,
+};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, TimeUnit};
+use datafusion::common::{DFSchema, TableReference};
+use datafusion::execution::SessionState;
+use datafusion::physical_expr::PhysicalExpr;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,22 +63,50 @@ impl Clients {
     }
 }
 
+/// One batch read from a source.
+pub struct SourceBatch {
+    /// Rows with every column of the table.
+    pub batch: RecordBatch,
+    /// Each row's event time in milliseconds, when the table declares a WATERMARK.
+    pub times: Option<Int64Array>,
+    /// The source's watermark before each row: what the rows before it established.
+    pub watermarks: Option<Int64Array>,
+    pub partition: i32,
+    /// The partition's next offset; the caller commits it once the rows are processed.
+    pub next: i64,
+}
+
 /// Reads one Kafka topic, all partitions, from a position Koral keeps itself.
 pub struct KafkaSource {
     pub table: String,
     client: Arc<Client>,
     topic: String,
     schema: SchemaRef,
+    /// The columns read from the JSON value.
+    value_schema: SchemaRef,
+    value_columns: Vec<usize>,
+    metadata: Vec<(usize, String)>,
+    generated: Vec<(usize, Arc<dyn PhysicalExpr>)>,
+    /// (event-time column, watermark expression)
+    event_time: Option<(usize, Arc<dyn PhysicalExpr>)>,
     /// Next offset to read, per partition.
     pub offsets: BTreeMap<i32, i64>,
+    /// The highest watermark seen per partition, in milliseconds.
+    pub watermarks: BTreeMap<i32, i64>,
     /// With `scan.bounded.mode = latest-offset`: where each partition ends.
     end: Option<BTreeMap<i32, i64>>,
     next_partition: usize,
 }
 
 impl KafkaSource {
-    /// Open the source, resuming from `restored` offsets when a checkpoint has them.
-    pub async fn open(table: &TableDef, clients: &mut Clients, restored: Option<&BTreeMap<i32, i64>>) -> Result<Self> {
+    /// Open the source, resuming from `restored` offsets and watermarks when a checkpoint has them.
+    pub async fn open(
+        table: &TableDef,
+        clients: &mut Clients,
+        restored: Option<&BTreeMap<i32, i64>>,
+        restored_watermarks: Option<&BTreeMap<i32, i64>>,
+        state: &SessionState,
+    ) -> Result<Self> {
         validate(table)?;
         let client = clients.get(table)?;
         let topic = table.option("topic")?.to_string();
@@ -105,12 +142,36 @@ impl KafkaSource {
             }
             Some(other) => bail!("table {}: scan.bounded.mode '{other}' is not supported", table.name),
         };
+        let df_schema = DFSchema::try_from_qualified_schema(TableReference::bare(table.name.clone()), &table.schema)?;
+        let mut value_columns = Vec::new();
+        let mut metadata = Vec::new();
+        let mut generated = Vec::new();
+        for (i, column) in table.columns.iter().enumerate() {
+            match column {
+                ColumnSource::Value => value_columns.push(i),
+                ColumnSource::Metadata(key) => metadata.push((i, key.clone())),
+                ColumnSource::Generated(expr) => {
+                    generated.push((i, state.create_physical_expr(expr.clone(), &df_schema)?))
+                }
+            }
+        }
+        let value_schema = Arc::new(table.schema.project(&value_columns)?);
+        let event_time = match &table.event_time {
+            Some(e) => Some((e.column, state.create_physical_expr(e.watermark.clone(), &df_schema)?)),
+            None => None,
+        };
         Ok(KafkaSource {
             table: table.name.clone(),
             client,
             topic,
             schema: table.schema.clone(),
+            value_schema,
+            value_columns,
+            metadata,
+            generated,
+            event_time,
             offsets,
+            watermarks: restored_watermarks.cloned().unwrap_or_default(),
             end,
             next_partition: 0,
         })
@@ -123,10 +184,20 @@ impl KafkaSource {
             .is_some_and(|end| end.iter().all(|(p, e)| self.offsets[p] >= *e))
     }
 
-    /// Fetch the next batch from one partition, round-robin. Returns the decoded
-    /// rows and the partition's next offset; the caller commits that offset once
-    /// the rows have been fully processed.
-    pub async fn poll(&mut self, max_wait: Duration) -> Result<Option<(RecordBatch, i32, i64)>> {
+    /// The source's watermark: the lowest of its partitions' watermarks, so a partition
+    /// that is behind holds it back, as in Flink. Partitions that have had no data yet
+    /// do not hold it back (known shortcoming: Flink waits for them unless idleness is
+    /// configured). A finished bounded source has a watermark at the end of time.
+    pub fn watermark(&self) -> Option<i64> {
+        self.event_time.as_ref()?;
+        if self.finished() {
+            return Some(i64::MAX);
+        }
+        self.watermarks.values().min().copied()
+    }
+
+    /// Fetch the next batch from one partition, round-robin.
+    pub async fn poll(&mut self, max_wait: Duration) -> Result<Option<SourceBatch>> {
         let partitions: Vec<i32> = self
             .offsets
             .keys()
@@ -151,10 +222,103 @@ impl KafkaSource {
             records.retain(|r| r.offset < end[&partition]);
             next = next.min(end[&partition]);
         }
-        let batch = decode_json(&self.schema, &records)
-            .with_context(|| format!("decode {}-{partition} at offset {offset}", self.topic))?;
-        Ok(Some((batch, partition, next)))
+        let context = || format!("decode {}-{partition} at offset {offset}", self.topic);
+        let values = decode_json(&self.value_schema, &records).with_context(context)?;
+        let batch = self.complete(values, &records, partition).with_context(context)?;
+        let (times, watermarks) = match &self.event_time {
+            None => (None, None),
+            Some((column, watermark)) => {
+                let times = as_millis(batch.column(*column))?;
+                if times.null_count() > 0 {
+                    bail!(
+                        "{}: a row has a NULL event time ({})",
+                        context(),
+                        self.schema.field(*column).name()
+                    );
+                }
+                let marks = as_millis(&watermark.evaluate(&batch)?.into_array(batch.num_rows())?)?;
+                // As with a watermark after every row: each row is judged against the
+                // watermark the rows before it established, whatever the fetch size.
+                let others = self
+                    .watermarks
+                    .iter()
+                    .filter(|(p, _)| **p != partition)
+                    .map(|(_, w)| *w)
+                    .min();
+                let mut mine = self.watermarks.get(&partition).copied();
+                let mut before = Vec::with_capacity(marks.len());
+                for mark in marks.iter() {
+                    before.push(match (others, mine) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (a, b) => a.or(b).unwrap_or(i64::MIN),
+                    });
+                    if let Some(mark) = mark {
+                        mine = Some(mine.map_or(mark, |m| m.max(mark)));
+                    }
+                }
+                if let Some(mine) = mine {
+                    self.watermarks.insert(partition, mine);
+                }
+                (Some(times), Some(Int64Array::from(before)))
+            }
+        };
+        Ok(Some(SourceBatch {
+            batch,
+            times,
+            watermarks,
+            partition,
+            next,
+        }))
     }
+
+    /// Add metadata and generated columns to the decoded JSON values.
+    fn complete(&self, values: RecordBatch, records: &[Record], partition: i32) -> Result<RecordBatch> {
+        let rows = values.num_rows();
+        let mut columns: Vec<ArrayRef> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|f| new_null_array(f.data_type(), rows))
+            .collect();
+        for (from, &to) in self.value_columns.iter().enumerate() {
+            columns[to] = values.column(from).clone();
+        }
+        for (i, key) in &self.metadata {
+            let value: ArrayRef = match key.as_str() {
+                "offset" => Arc::new(Int64Array::from_iter_values(records.iter().map(|r| r.offset))),
+                "partition" => Arc::new(Int32Array::from(vec![partition; rows])),
+                _ => Arc::new(TimestampMillisecondArray::from_iter_values(
+                    records.iter().map(|r| r.timestamp),
+                )),
+            };
+            columns[*i] = cast(&value, self.schema.field(*i).data_type())?;
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        // Generated columns in declaration order; each may use the columns before it.
+        let nullable = Arc::new(Schema::new(
+            self.schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+        for (i, expr) in &self.generated {
+            let partial = RecordBatch::try_new_with_options(nullable.clone(), columns.clone(), &options)?;
+            let value = expr.evaluate(&partial)?.into_array(rows)?;
+            columns[*i] = cast(&value, self.schema.field(*i).data_type())?;
+        }
+        Ok(RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &options,
+        )?)
+    }
+}
+
+/// Timestamps as milliseconds since the epoch.
+fn as_millis(array: &ArrayRef) -> Result<Int64Array> {
+    let millis = cast(array, &DataType::Timestamp(TimeUnit::Millisecond, None))?;
+    Ok(cast(&millis, &DataType::Int64)?.as_primitive::<Int64Type>().clone())
 }
 
 /// Decode JSON record values into rows, one row per record. A value that is not
@@ -176,9 +340,19 @@ fn decode_json(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
             bail!("record at offset {} is not exactly one JSON object", r.offset);
         }
     }
-    Ok(decoder
-        .flush()?
-        .unwrap_or_else(|| RecordBatch::new_empty(schema.clone())))
+    let rows = records.len();
+    Ok(match decoder.flush()? {
+        Some(batch) => batch,
+        None => RecordBatch::try_new_with_options(
+            schema.clone(),
+            schema
+                .fields()
+                .iter()
+                .map(|f| new_null_array(f.data_type(), 0))
+                .collect(),
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?,
+    })
 }
 
 /// Writes rows to one Kafka topic as JSON values.

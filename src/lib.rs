@@ -11,6 +11,7 @@ pub mod merge;
 pub mod pipeline;
 pub mod sql;
 pub mod state;
+pub mod window;
 
 pub use job::{JobConfig, JobReport, run};
 pub use sql::plan;

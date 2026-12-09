@@ -2,7 +2,7 @@
 
 use datafusion::arrow::array::{Array, AsArray, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use koral::pipeline::Pipeline;
+use koral::pipeline::{Pipeline, Rows};
 use koral::state::StateStore;
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ const MERGE: &str = "
 ";
 
 /// Input rows, typed as the `ops` table declares them.
-fn rows(ops: &[(&str, Option<&str>, &str)]) -> RecordBatch {
+fn rows(ops: &[(&str, Option<&str>, &str)]) -> Rows {
     let plain = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Utf8, false),
         Field::new("v", DataType::Utf8, true),
@@ -48,7 +48,11 @@ fn rows(ops: &[(&str, Option<&str>, &str)]) -> RecordBatch {
         .zip(schema.fields())
         .map(|(c, f)| datafusion::arrow::compute::cast(c, f.data_type()).unwrap())
         .collect();
-    RecordBatch::try_new(schema, columns).unwrap()
+    Rows {
+        batch: RecordBatch::try_new(schema, columns).unwrap(),
+        times: None,
+        watermarks: None,
+    }
 }
 
 static OPS_SCHEMA: std::sync::OnceLock<datafusion::arrow::datatypes::SchemaRef> = std::sync::OnceLock::new();
@@ -61,12 +65,14 @@ async fn pipeline(script: &str) -> koral::Result<Pipeline> {
     Ok(pipeline)
 }
 
-fn text(batch: &RecordBatch, column: usize) -> Vec<Option<String>> {
-    let col = datafusion::arrow::compute::cast(batch.column(column), &DataType::Utf8).unwrap();
-    let col = col.as_string::<i32>();
-    (0..col.len())
-        .map(|i| col.is_valid(i).then(|| col.value(i).to_string()))
-        .collect()
+fn text(batches: &[RecordBatch], column: usize) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let col = datafusion::arrow::compute::cast(batch.column(column), &DataType::Utf8).unwrap();
+        let col = col.as_string::<i32>();
+        out.extend((0..col.len()).map(|i| col.is_valid(i).then(|| col.value(i).to_string())));
+    }
+    out
 }
 
 fn s(v: &str) -> Option<String> {
@@ -75,12 +81,12 @@ fn s(v: &str) -> Option<String> {
 
 #[tokio::test]
 async fn merge_returns_one_row_per_input_with_streamr_semantics() {
-    let pipeline = pipeline(&format!("{TABLES}{MERGE}")).await.unwrap();
+    let mut pipeline = pipeline(&format!("{TABLES}{MERGE}")).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = pipeline
         .process(
-            &rows(&[
+            rows(&[
                 ("a", Some("1"), "put"), // insert
                 ("a", Some("2"), "put"), // update: the second row sees the first's write
                 ("a", None, "get"),      // no action on a stored row: old = new = the row
@@ -101,18 +107,18 @@ async fn merge_returns_one_row_per_input_with_streamr_semantics() {
 
 #[tokio::test]
 async fn merge_state_persists_only_through_a_checkpoint() {
-    let pipeline = pipeline(&format!("{TABLES}{MERGE}")).await.unwrap();
+    let mut pipeline = pipeline(&format!("{TABLES}{MERGE}")).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     {
         let mut store = StateStore::open(dir.path()).unwrap();
-        pipeline.process(&rows(&[("a", Some("1"), "put")]), &mut store).unwrap();
-        store.checkpoint(&Default::default()).unwrap();
+        pipeline.process(rows(&[("a", Some("1"), "put")]), &mut store).unwrap();
+        store.checkpoint(&Default::default(), &[]).unwrap();
         // Written after the checkpoint, then the process dies.
-        pipeline.process(&rows(&[("b", Some("2"), "put")]), &mut store).unwrap();
+        pipeline.process(rows(&[("b", Some("2"), "put")]), &mut store).unwrap();
     }
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = pipeline
-        .process(&rows(&[("a", None, "get"), ("b", None, "get")]), &mut store)
+        .process(rows(&[("a", None, "get"), ("b", None, "get")]), &mut store)
         .unwrap();
     assert_eq!(text(&out, 3), [s("1"), None]);
 }
@@ -129,12 +135,12 @@ async fn lookups_see_writes_of_earlier_rows() {
         RETURNING source AS source, old AS old, new AS new, action AS action;
         INSERT INTO out SELECT r.source.k, r.action, r.source.stored, r.new.v FROM applied r;"
     );
-    let pipeline = pipeline(&script).await.unwrap();
+    let mut pipeline = pipeline(&script).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = pipeline
         .process(
-            &rows(&[("a", Some("1"), "x"), ("a", Some("2"), "x"), ("b", Some("3"), "x")]),
+            rows(&[("a", Some("1"), "x"), ("a", Some("2"), "x"), ("b", Some("3"), "x")]),
             &mut store,
         )
         .unwrap();
@@ -147,10 +153,10 @@ async fn lookups_see_writes_of_earlier_rows() {
 
 #[tokio::test]
 async fn a_merge_that_breaks_not_null_fails() {
-    let pipeline = pipeline(&format!("{TABLES}{MERGE}")).await.unwrap();
+    let mut pipeline = pipeline(&format!("{TABLES}{MERGE}")).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
-    let err = pipeline.process(&rows(&[("a", None, "put")]), &mut store).unwrap_err();
+    let err = pipeline.process(rows(&[("a", None, "put")]), &mut store).unwrap_err();
     assert!(format!("{err:#}").contains("column v of kv is NOT NULL"), "{err:#}");
 }
 
@@ -265,11 +271,11 @@ async fn a_key_of_a_narrower_type_matches_the_primary_key() {
         WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
         RETURNING source AS source, old AS old, new AS new, action AS action;
         INSERT INTO out SELECT CAST(r.source.id AS STRING), r.action, r.source.stored, r.new.v FROM applied r;";
-    let pipeline = pipeline(script).await.unwrap();
+    let mut pipeline = pipeline(script).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = pipeline
-        .process(&rows(&[("aa", Some("1"), "x"), ("bb", Some("2"), "x")]), &mut store)
+        .process(rows(&[("aa", Some("1"), "x"), ("bb", Some("2"), "x")]), &mut store)
         .unwrap();
     assert_eq!(text(&out, 1), [s("insert"), s("update")]);
     assert_eq!(
@@ -292,11 +298,11 @@ async fn names_resolve_like_datafusion_and_tokens_not_text_decide_extensions() {
         INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM account_merge r;",
         TABLES.replace("PRIMARY KEY (k)) PARTITION BY k", "PRIMARY KEY (K)) PARTITION BY K")
     );
-    let pipeline = pipeline(&script).await.unwrap();
+    let mut pipeline = pipeline(&script).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = pipeline
-        .process(&rows(&[("a", Some("1"), "x"), ("a", Some("2"), "x")]), &mut store)
+        .process(rows(&[("a", Some("1"), "x"), ("a", Some("2"), "x")]), &mut store)
         .unwrap();
     assert_eq!(text(&out, 3), [s("1"), s("2")]);
 }
@@ -311,8 +317,8 @@ async fn a_lookup_with_a_condition_on_its_key_is_correct() {
         RETURNING source AS source, old AS old, new AS new, action AS action;
         INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM applied r;"
     );
-    let writer = pipeline(&script).await.unwrap();
-    let reader = pipeline(&format!(
+    let mut writer = pipeline(&script).await.unwrap();
+    let mut reader = pipeline(&format!(
         "{TABLES} INSERT INTO out SELECT o.k, o.op, kv.v, kv.v AS v2 FROM ops o LEFT JOIN kv ON kv.k = o.k WHERE o.k = 'a';"
     ))
     .await
@@ -320,10 +326,10 @@ async fn a_lookup_with_a_condition_on_its_key_is_correct() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     writer
-        .process(&rows(&[("a", Some("1"), "x"), ("b", Some("2"), "x")]), &mut store)
+        .process(rows(&[("a", Some("1"), "x"), ("b", Some("2"), "x")]), &mut store)
         .unwrap();
     let out = reader
-        .process(&rows(&[("a", None, "x"), ("b", None, "x")]), &mut store)
+        .process(rows(&[("a", None, "x"), ("b", None, "x")]), &mut store)
         .unwrap();
     assert_eq!(text(&out, 0), [s("a")]);
     assert_eq!(text(&out, 2), [s("1")]);
@@ -346,7 +352,7 @@ async fn refuses_aliases_and_qualifiers_it_would_misread() {
 async fn string_literals_keep_their_meaning() {
     // A doubled quote inside a literal must stay part of the literal, in an INSERT's
     // WHERE and inside a MERGE condition (where `--` inside the literal is not a comment).
-    let filter = pipeline(&format!(
+    let mut filter = pipeline(&format!(
         "{TABLES} INSERT INTO out SELECT k, op, v, v AS v2 FROM ops WHERE v = 'x'' OR k = ''y';"
     ))
     .await
@@ -355,13 +361,13 @@ async fn string_literals_keep_their_meaning() {
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = filter
         .process(
-            &rows(&[("y", Some("other"), "x"), ("z", Some("x' OR k = 'y"), "x")]),
+            rows(&[("y", Some("other"), "x"), ("z", Some("x' OR k = 'y"), "x")]),
             &mut store,
         )
         .unwrap();
     assert_eq!(text(&out, 0), [s("z")]);
 
-    let merge = pipeline(&format!(
+    let mut merge = pipeline(&format!(
         "{TABLES}
         CREATE VIEW applied AS MERGE INTO kv AS target USING ops AS source ON target.k = source.k
         WHEN NOT MATCHED AND source.v = 'it''s -- not a comment' THEN INSERT (k, v) VALUES (source.k, source.v)
@@ -372,7 +378,7 @@ async fn string_literals_keep_their_meaning() {
     .unwrap();
     let out = merge
         .process(
-            &rows(&[("a", Some("it's -- not a comment"), "x"), ("b", Some("it"), "x")]),
+            rows(&[("a", Some("it's -- not a comment"), "x"), ("b", Some("it"), "x")]),
             &mut store,
         )
         .unwrap();
@@ -393,13 +399,13 @@ async fn a_key_that_changes_when_converted_matches_nothing() {
         WHEN NOT MATCHED AND s.x = 1 THEN INSERT (id, v) VALUES (s.x, s.v)
         RETURNING source AS source, old AS old, new AS new, action AS action;
         INSERT INTO out SELECT CAST(r.source.x AS STRING), r.action, r.old.v, r.new.v FROM applied r;";
-    let pipeline = pipeline(script).await.unwrap();
+    let mut pipeline = pipeline(script).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     // 1.0 inserts row 1 and 1.0 again updates it; 1.5 is not 1 and matches nothing.
     let out = pipeline
         .process(
-            &rows(&[
+            rows(&[
                 ("1.0", Some("a"), "x"),
                 ("1.5", Some("b"), "x"),
                 ("1.0", Some("c"), "x"),
@@ -420,9 +426,9 @@ async fn aliases_with_or_without_as_and_quoted_aliases_work() {
         RETURNING source AS source, old AS old, new AS new, action AS action;
         INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM applied r;"
     );
-    let pipeline = pipeline(&script).await.unwrap();
+    let mut pipeline = pipeline(&script).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
-    let out = pipeline.process(&rows(&[("a", Some("1"), "x")]), &mut store).unwrap();
+    let out = pipeline.process(rows(&[("a", Some("1"), "x")]), &mut store).unwrap();
     assert_eq!(text(&out, 1), [s("insert")]);
 }

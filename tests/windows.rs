@@ -1,0 +1,275 @@
+//! Event-time windows, driven through a pipeline without a broker.
+
+use datafusion::arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+use datafusion::arrow::datatypes::DataType;
+use koral::pipeline::{Pipeline, Rows};
+use koral::state::StateStore;
+use std::sync::Arc;
+
+const SOURCE: &str = "
+    CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+      WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json');
+";
+
+const MIN: i64 = 60_000;
+
+async fn pipeline(script: &str) -> koral::Result<Pipeline> {
+    let job = koral::plan(script).await?;
+    let insert = &job.inserts[0];
+    let (pipeline, _) = Pipeline::build(&job.context.state(), &job, &insert.plan, &job.tables[&insert.sink])?;
+    Ok(pipeline)
+}
+
+/// Rows of (key, value, event time in ms).
+fn rows(rows: &[(&str, i64, i64)]) -> Rows {
+    let job_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+        datafusion::arrow::datatypes::Field::new("k", DataType::Utf8View, false),
+        datafusion::arrow::datatypes::Field::new("v", DataType::Int64, true),
+        datafusion::arrow::datatypes::Field::new(
+            "ts",
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None),
+            false,
+        ),
+    ]));
+    let keys = StringArray::from(rows.iter().map(|r| r.0).collect::<Vec<_>>());
+    let keys = datafusion::arrow::compute::cast(&keys, &DataType::Utf8View).unwrap();
+    let batch = RecordBatch::try_new(
+        job_schema,
+        vec![
+            keys,
+            Arc::new(Int64Array::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+            Arc::new(TimestampMillisecondArray::from(
+                rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    Rows {
+        batch,
+        times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
+        watermarks: None,
+    }
+}
+
+/// Each output row as text, columns joined by '|'.
+fn text(batches: &[RecordBatch]) -> Vec<String> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let columns: Vec<_> = batch
+            .columns()
+            .iter()
+            .map(|c| datafusion::arrow::compute::cast(c, &DataType::Utf8).unwrap())
+            .collect();
+        for row in 0..batch.num_rows() {
+            out.push(
+                columns
+                    .iter()
+                    .map(|c| {
+                        let c = c.as_string::<i32>();
+                        if c.is_null(row) {
+                            "NULL".to_string()
+                        } else {
+                            c.value(row).to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            );
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn sessions_close_when_the_watermark_passes_their_end() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT, total BIGINT, first_v BIGINT, s TIMESTAMP(3), e TIMESTAMP(3))
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n, SUM(v) AS total,
+          FIRST_VALUE(v ORDER BY ts) AS first_v FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n, total, first_v, w.start, w.end FROM sessions;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    // a: 0 and 20 min (one session); b: 5 min. Nothing closes yet.
+    let out = pipeline
+        .process(rows(&[("a", 1, 0), ("b", 10, 5 * MIN), ("a", 2, 20 * MIN)]), &mut store)
+        .unwrap();
+    assert!(text(&out).is_empty());
+    // b's session ends at 35 min: closed when the watermark reaches 35 min - 1 ms.
+    assert!(text(&pipeline.advance(35 * MIN - 2, &mut store).unwrap()).is_empty());
+    assert_eq!(
+        text(&pipeline.advance(35 * MIN - 1, &mut store).unwrap()),
+        ["b|1|10|10|1970-01-01T00:05:00|1970-01-01T00:35:00"]
+    );
+    // a ends at 50 min.
+    assert_eq!(
+        text(&pipeline.advance(50 * MIN, &mut store).unwrap()),
+        ["a|2|3|1|1970-01-01T00:00:00|1970-01-01T00:50:00"]
+    );
+}
+
+#[tokio::test]
+async fn a_row_between_two_sessions_merges_them_and_only_rows_of_closed_windows_are_late() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT, total BIGINT, s TIMESTAMP(3), e TIMESTAMP(3))
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n, SUM(v) AS total
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n, total, w.start, w.end FROM sessions;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    // Two sessions 40 minutes apart, then a row 20 minutes in that bridges them.
+    pipeline
+        .process(
+            rows(&[("a", 1, 0), ("a", 2, 40 * MIN), ("a", 4, 20 * MIN), ("b", 1000, 0)]),
+            &mut store,
+        )
+        .unwrap();
+    // b's session (0 to 30 min) closes; a's (0 to 70 min) stays open.
+    assert_eq!(
+        text(&pipeline.advance(40 * MIN, &mut store).unwrap()),
+        ["b|1|1000|1970-01-01T00:00:00|1970-01-01T00:30:00"]
+    );
+    // Both rows are behind the watermark. a's joins its open session, as in Flink; b's
+    // session has been emitted, so b's row is late and dropped.
+    pipeline
+        .process(rows(&[("a", 100, 5 * MIN), ("b", 2000, 2 * MIN)]), &mut store)
+        .unwrap();
+    assert_eq!(
+        text(&pipeline.advance(i64::MAX, &mut store).unwrap()),
+        ["a|4|107|1970-01-01T00:00:00|1970-01-01T01:10:00"]
+    );
+}
+
+#[tokio::test]
+async fn tumbling_windows_and_a_second_group_by_on_the_window() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), keys BIGINT, total BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, SUM(v) AS total
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT 'all', w.start, COUNT(*), SUM(total) FROM per_key GROUP BY w;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    pipeline
+        .process(
+            rows(&[("a", 1, 0), ("b", 2, 9 * MIN), ("a", 4, 10 * MIN), ("a", 8, 3 * MIN)]),
+            &mut store,
+        )
+        .unwrap();
+    assert_eq!(
+        text(&pipeline.advance(10 * MIN, &mut store).unwrap()),
+        ["all|1970-01-01T00:00:00|2|11"]
+    );
+    assert_eq!(
+        text(&pipeline.advance(i64::MAX, &mut store).unwrap()),
+        ["all|1970-01-01T00:10:00|1|4"]
+    );
+}
+
+#[tokio::test]
+async fn window_state_is_restored_and_a_changed_query_is_refused() {
+    let script = |gap: &str| {
+        format!(
+            "{SOURCE}
+            CREATE TABLE out (k STRING, n BIGINT)
+              WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+            CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '{gap}') AS w, COUNT(*) AS n
+              FROM events GROUP BY k, w;
+            INSERT INTO out SELECT k, n FROM sessions;"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut pipeline = pipeline(&script("30 minutes")).await.unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline
+            .process(rows(&[("a", 1, 0), ("a", 1, MIN)]), &mut store)
+            .unwrap();
+        let meta = pipeline.snapshot().unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+    let store = StateStore::open(dir.path()).unwrap();
+    let mut restored = pipeline(&script("30 minutes")).await.unwrap();
+    restored.restore(&store).unwrap();
+    let mut store = store;
+    restored.process(rows(&[("a", 1, 2 * MIN)]), &mut store).unwrap();
+    assert_eq!(text(&restored.advance(i64::MAX, &mut store).unwrap()), ["a|3"]);
+
+    let mut changed = pipeline(&script("20 minutes")).await.unwrap();
+    let err = changed.restore(&store).unwrap_err().to_string();
+    assert!(err.contains("query changed"), "{err}");
+}
+
+#[tokio::test]
+async fn refuses_windows_it_cannot_run() {
+    let no_watermark = "
+        CREATE TABLE events (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL)
+          WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json');
+        CREATE TABLE out (k STRING, n BIGINT) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW s AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n FROM s;";
+    let err = pipeline(no_watermark).await.err().unwrap().to_string();
+    assert!(err.contains("WATERMARK"), "{err}");
+
+    let unwindowed = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        INSERT INTO out SELECT k, COUNT(*) FROM events GROUP BY k;"
+    );
+    let err = pipeline(&unwindowed).await.err().unwrap().to_string();
+    assert!(err.contains("needs a window"), "{err}");
+
+    let months = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW s AS SELECT k, TUMBLE(INTERVAL '1 month') AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n FROM s;"
+    );
+    assert!(pipeline(&months).await.is_err());
+}
+
+/// SQL.md "Grouped first and last values": event time orders first, the function's own
+/// ORDER BY breaks ties, then FIRST keeps the first arrival and LAST the latest, across
+/// a restart too.
+#[tokio::test]
+async fn grouped_first_and_last_values_order_by_event_time_then_arrival() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, first_v BIGINT, last_v BIGINT, first_by_v_desc BIGINT, arrived_first BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW s AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, FIRST_VALUE(v) AS first_v,
+          LAST_VALUE(v) AS last_v, FIRST_VALUE(v ORDER BY v DESC) AS first_by_v_desc,
+          ARRAY_AGG(v)[1] AS arrived_first
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, first_v, last_v, first_by_v_desc, arrived_first FROM s;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut pipeline = pipeline(&script).await.unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline
+            .process(rows(&[("a", 1, 10 * MIN), ("a", 2, 5 * MIN)]), &mut store)
+            .unwrap();
+        let meta = pipeline.snapshot().unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut pipeline = pipeline(&script).await.unwrap();
+    pipeline.restore(&store).unwrap();
+    pipeline
+        .process(rows(&[("a", 3, 10 * MIN), ("a", 4, 5 * MIN)]), &mut store)
+        .unwrap();
+    // Earliest event time 5 min: rows 2 and 4, first arrival 2. Latest 10 min: rows 1 and
+    // 3, latest arrival 3. Among rows 2 and 4, v DESC picks 4. ARRAY_AGG keeps arrival order.
+    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|2|3|4|1"]);
+}
