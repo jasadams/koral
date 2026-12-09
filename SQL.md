@@ -1,9 +1,7 @@
 # Koral SQL contract
 
 This is the approved language and semantic target, not an implementation claim.
-Koral currently implements shared contracts and test-only connector models, not
-SQL execution. Actual executable support
-and acceptance evidence belong in `docs/support-matrix.md`.
+What Koral runs today is listed in [README.md](README.md#status).
 
 ## Language scope
 
@@ -58,17 +56,11 @@ INSERT INTO sink_table SELECT id, name FROM events;
 ```
 
 Columns have exact types and `NOT NULL`; `WITH` options are string key/value pairs
-interpreted only by the named connector. A script holds exactly one `INSERT INTO ... SELECT`
-over one table: its select list holds scalar expressions (aliases and quoted identifiers
-allowed) and it may have a `WHERE`; the sink is bound by position and type. The expressions are
-typed as Flink types them (the result types, the three-valued logic, integer arithmetic that
-wraps, the decimal result types, `NULL` handling) and evaluate as Flink evaluates them; which of
-them run today is in `docs/support-matrix.md`, and a job that uses one that does not yet run is
-refused when it is translated, before it runs. The first expression set is: comparisons, `AND`,
-`OR`, `NOT`, `IS [NOT] NULL`, `IS [NOT] TRUE/FALSE`, `+ - * / %`, `COALESCE`, `NULLIF`, `CASE`, `LOWER`, `UPPER`, `TRIM`, `||`, `LIKE`, and a
-timestamp plus or minus a day-time interval. Casts, `IN`, `BETWEEN`, other functions, wildcards
-and every other clause fail with a clear error until their sections of this contract are
-implemented. A condition over a changelog filters each image of an update on its own, so an
+interpreted only by the named connector. Each `INSERT INTO ... SELECT` binds its sink by
+position and type. The expressions are typed as Flink types them (the result types, the
+three-valued logic, integer arithmetic that wraps, the decimal result types, `NULL` handling)
+and evaluate as Flink evaluates them. A job that uses something not yet implemented is refused
+before it runs. A condition over a changelog filters each image of an update on its own, so an
 update can become a delete or an insert.
 
 ## Relations, changes and native aggregation
@@ -109,15 +101,10 @@ Flink (a bare `TIMESTAMP` is `TIMESTAMP(6)` and is refused). `AS` computes progr
 timeline; it may reference another column when the source reports completeness
 explicitly. Raw event time and progress are not interchangeable.
 
-What runs today (`docs/support-matrix.md` TM2): the declaration, with an expression over the
-first expression set that has the type `TIMESTAMP(p)`, `p` from 0 to 3. The assigner follows
-the source in the plan, as Flink plans a source without watermark push-down
-(`StreamExecWatermarkAssigner`, `WatermarkAssignerOperator`): it evaluates the expression on
-every row, emits the highest value as a watermark in band once it has advanced by more than
-the 200 ms watermark interval or the periodic timer finds it advanced, fails a row whose
-rowtime is NULL, ignores upstream watermarks apart from the end of input, and emits the final
-watermark when the input ends. A session may set `table.exec.source.idle-timeout`
-(`Session::with_source_idle_timeout`) to mark a silent source idle.
+Watermarks follow Flink: the watermark is the highest value of the `AS` expression seen
+so far, a row whose rowtime is NULL fails the job, and the final watermark is emitted when a
+bounded input ends. A session may set `table.exec.source.idle-timeout` to mark a silent
+source idle.
 
 `EVENT_TIMESTAMP()` returns the current triggering event's timestamp. With
 an explicit `FOR`, that is the designated raw payload value, not the `AS` result.
@@ -291,7 +278,7 @@ maintained joins and object aggregation, not application-specific map rules.
 `CREATE STATE TABLE` declares typed retained rows with nonnull primitive single
 or composite primary keys and explicit ownership. ARRAY-valued columns are part
 of the target. Initial execution has one headless process per job and one subtask
-per graph node, as specified in `ARCHITECTURE.md`. Operators may run concurrently;
+per graph node. Operators may run concurrently;
 these declarations do not promise distributed scheduling or rescaling.
 
 PK-driven INNER/LEFT lookups and ordinary `MERGE` target/source aliases expose
