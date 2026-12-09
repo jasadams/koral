@@ -131,33 +131,27 @@ pub async fn plan(script: &str) -> Result<Job> {
 
 /// Split a script into statement texts at top-level semicolons.
 fn split_statements(script: &str) -> Result<Vec<String>> {
-    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
-    let tokens = Tokenizer::new(&GenericDialect {}, script)
-        .tokenize()
-        .context("parse SQL")?;
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    // Slice the original text, so literals and comments are passed on exactly as written.
+    let tokens = tokenize(script)?;
     let mut statements = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
     let mut has_content = false;
-    for token in tokens {
+    for (token, at) in &tokens {
         match token {
             Token::SemiColon => {
                 if has_content {
-                    statements.push(std::mem::take(&mut current));
+                    statements.push(script[start..*at].to_string());
                 }
-                current.clear();
+                start = at + 1;
                 has_content = false;
             }
-            Token::Whitespace(Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)) => {
-                current.push(' ');
-            }
-            other => {
-                has_content |= !matches!(other, Token::Whitespace(_));
-                current.push_str(&other.to_string());
-            }
+            Token::Whitespace(_) => {}
+            _ => has_content = true,
         }
     }
     if has_content {
-        statements.push(current);
+        statements.push(script[start..].to_string());
     }
     Ok(statements)
 }
@@ -240,24 +234,25 @@ async fn create_state_table(context: &SessionContext, text: &str) -> Result<Tabl
     use datafusion::sql::sqlparser::tokenizer::Token;
     // Parse as a plain CREATE TABLE once the STATE keyword and a trailing
     // PARTITION BY column are removed, working on tokens so names cannot match.
-    let mut tokens = tokenize(text)?;
+    let tokens = tokenize(text)?;
     let positions = non_space(&tokens);
-    tokens.remove(positions[1]); // STATE
-    let positions = non_space(&tokens);
+    // Remove the STATE keyword by slicing the original text around it.
+    let (state, after_state) = (tokens[positions[1]].1, tokens[positions[2]].1);
+    let mut end = text.len();
     let mut partition_by = None;
     if let [.., p, b, c] = positions.as_slice()
-        && is_keyword(&tokens[*p], "PARTITION")
-        && is_keyword(&tokens[*b], "BY")
-        && let Token::Word(column) = &tokens[*c]
+        && is_keyword(&tokens[*p].0, "PARTITION")
+        && is_keyword(&tokens[*b].0, "BY")
+        && let Token::Word(column) = &tokens[*c].0
     {
         partition_by = Some(if column.quote_style.is_some() {
             column.value.clone()
         } else {
             column.value.to_lowercase()
         });
-        tokens.truncate(*p);
+        end = tokens[*p].1;
     }
-    let sql: String = tokens.iter().map(|t| t.to_string()).collect();
+    let sql = format!("{}{}", &text[..state], &text[after_state..end]);
     let mut statements = Parser::parse_sql(&GenericDialect {}, &sql).context("parse CREATE STATE TABLE")?;
     let Some(Statement::CreateTable(mut create)) = statements.pop() else {
         bail!("CREATE STATE TABLE could not be parsed");
@@ -331,16 +326,17 @@ async fn create_merge_view(
     let words = non_space(&tokens);
     let (as_at, merge_at) = words
         .windows(2)
-        .find(|w| is_keyword(&tokens[w[0]], "AS") && is_keyword(&tokens[w[1]], "MERGE"))
-        .map(|w| (w[0], w[1]))
+        .find(|w| is_keyword(&tokens[w[0]].0, "AS") && is_keyword(&tokens[w[1]].0, "MERGE"))
+        .map(|w| (tokens[w[0]].1, tokens[w[1]].1))
         .ok_or_else(|| anyhow!("CREATE VIEW ... AS MERGE could not be parsed"))?;
-    let header: String = tokens[..as_at].iter().map(|t| t.to_string()).collect();
-    let body: String = tokens[merge_at..].iter().map(|t| t.to_string()).collect();
-    let mut header = Parser::new(&GenericDialect {}).try_with_sql(&header)?;
+    // Slices of the original text, so literals and comments stay exactly as written.
+    let header = &text[..as_at];
+    let body = &text[merge_at..];
+    let mut header = Parser::new(&GenericDialect {}).try_with_sql(header)?;
     header.expect_keyword(datafusion::sql::sqlparser::keywords::Keyword::CREATE)?;
     header.expect_keyword(datafusion::sql::sqlparser::keywords::Keyword::VIEW)?;
     let view = table_name(&header.parse_object_name(false)?)?;
-    let mut statements = Parser::parse_sql(&GenericDialect {}, &body).with_context(|| format!("MERGE view {view}"))?;
+    let mut statements = Parser::parse_sql(&GenericDialect {}, body).with_context(|| format!("MERGE view {view}"))?;
     let Some(Statement::Merge(merge)) = statements.pop() else {
         bail!("MERGE view {view}: could not parse the MERGE");
     };
@@ -418,19 +414,41 @@ pub(crate) fn table_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> 
     Ok(ident(id))
 }
 
-/// The script as tokens.
-fn tokenize(text: &str) -> Result<Vec<datafusion::sql::sqlparser::tokenizer::Token>> {
+/// The script as tokens, each with the byte offset where it starts in `text`.
+fn tokenize(text: &str) -> Result<Vec<(datafusion::sql::sqlparser::tokenizer::Token, usize)>> {
     use datafusion::sql::sqlparser::tokenizer::Tokenizer;
-    Tokenizer::new(&GenericDialect {}, text).tokenize().context("parse SQL")
+    let tokens = Tokenizer::new(&GenericDialect {}, text)
+        .tokenize_with_location()
+        .context("parse SQL")?;
+    // Locations are 1-based lines and character columns; turn them into byte offsets.
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    tokens
+        .into_iter()
+        .map(|t| {
+            let location = t.span.start;
+            let line = line_starts
+                .get(location.line.saturating_sub(1) as usize)
+                .copied()
+                .ok_or_else(|| anyhow!("token outside the script"))?;
+            let column = location.column.saturating_sub(1) as usize;
+            let offset = text[line..]
+                .char_indices()
+                .nth(column)
+                .map_or(text.len(), |(i, _)| line + i);
+            Ok((t.token, offset))
+        })
+        .collect()
 }
 
 /// Positions of the tokens that are not whitespace or comments.
-fn non_space(tokens: &[datafusion::sql::sqlparser::tokenizer::Token]) -> Vec<usize> {
+fn non_space(tokens: &[(datafusion::sql::sqlparser::tokenizer::Token, usize)]) -> Vec<usize> {
     use datafusion::sql::sqlparser::tokenizer::Token;
     tokens
         .iter()
         .enumerate()
-        .filter(|(_, t)| !matches!(t, Token::Whitespace(_)))
+        .filter(|(_, (t, _))| !matches!(t, Token::Whitespace(_)))
         .map(|(i, _)| i)
         .collect()
 }
@@ -456,11 +474,12 @@ fn plain_factor(
     base: &str,
     alias: &Option<datafusion::sql::sqlparser::ast::TableAlias>,
 ) -> Result<()> {
-    let expected = match alias {
-        Some(a) => format!("{base} AS {}", a.name),
-        None => base.to_string(),
+    let printed = factor.to_string();
+    let plain = match alias {
+        Some(a) => printed == format!("{base} AS {}", a.name) || printed == format!("{base} {}", a.name),
+        None => printed == base,
     };
-    if factor.to_string() != expected {
+    if !plain {
         bail!("MERGE view {view}: '{factor}' is not supported; use a table name or subquery with a plain alias");
     }
     Ok(())

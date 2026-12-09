@@ -341,3 +341,88 @@ async fn refuses_aliases_and_qualifiers_it_would_misread() {
         assert!(pipeline(&script).await.is_err(), "should be refused:\n{script}");
     }
 }
+
+#[tokio::test]
+async fn string_literals_keep_their_meaning() {
+    // A doubled quote inside a literal must stay part of the literal, in an INSERT's
+    // WHERE and inside a MERGE condition (where `--` inside the literal is not a comment).
+    let filter = pipeline(&format!(
+        "{TABLES} INSERT INTO out SELECT k, op, v, v AS v2 FROM ops WHERE v = 'x'' OR k = ''y';"
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let out = filter
+        .process(
+            &rows(&[("y", Some("other"), "x"), ("z", Some("x' OR k = 'y"), "x")]),
+            &mut store,
+        )
+        .unwrap();
+    assert_eq!(text(&out, 0), [s("z")]);
+
+    let merge = pipeline(&format!(
+        "{TABLES}
+        CREATE VIEW applied AS MERGE INTO kv AS target USING ops AS source ON target.k = source.k
+        WHEN NOT MATCHED AND source.v = 'it''s -- not a comment' THEN INSERT (k, v) VALUES (source.k, source.v)
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM applied r;"
+    ))
+    .await
+    .unwrap();
+    let out = merge
+        .process(
+            &rows(&[("a", Some("it's -- not a comment"), "x"), ("b", Some("it"), "x")]),
+            &mut store,
+        )
+        .unwrap();
+    assert_eq!(text(&out, 1), [s("insert"), s("none")]);
+}
+
+#[tokio::test]
+async fn a_key_that_changes_when_converted_matches_nothing() {
+    let script = "
+        CREATE TABLE ops (k STRING NOT NULL, v STRING, op STRING NOT NULL)
+          WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE TABLE out (k STRING, action STRING, old_v STRING, new_v STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE STATE TABLE nums (id BIGINT, v STRING NOT NULL, PRIMARY KEY (id));
+        CREATE VIEW src AS SELECT CAST(k AS DOUBLE) AS x, v FROM ops;
+        CREATE VIEW applied AS MERGE INTO nums t USING src s ON t.id = s.x
+        WHEN MATCHED THEN UPDATE SET v = s.v
+        WHEN NOT MATCHED AND s.x = 1 THEN INSERT (id, v) VALUES (s.x, s.v)
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT CAST(r.source.x AS STRING), r.action, r.old.v, r.new.v FROM applied r;";
+    let pipeline = pipeline(script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    // 1.0 inserts row 1 and 1.0 again updates it; 1.5 is not 1 and matches nothing.
+    let out = pipeline
+        .process(
+            &rows(&[
+                ("1.0", Some("a"), "x"),
+                ("1.5", Some("b"), "x"),
+                ("1.0", Some("c"), "x"),
+            ]),
+            &mut store,
+        )
+        .unwrap();
+    assert_eq!(text(&out, 1), [s("insert"), s("none"), s("update")]);
+    assert_eq!(text(&out, 3), [s("a"), None, s("c")]);
+}
+
+#[tokio::test]
+async fn aliases_with_or_without_as_and_quoted_aliases_work() {
+    let script = format!(
+        "{TABLES}
+        CREATE VIEW applied AS MERGE INTO kv t USING ops \"S\" ON t.k = \"S\".k
+        WHEN NOT MATCHED THEN INSERT (k, v) VALUES (\"S\".k, \"S\".v)
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM applied r;"
+    );
+    let pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let out = pipeline.process(&rows(&[("a", Some("1"), "x")]), &mut store).unwrap();
+    assert_eq!(text(&out, 1), [s("insert")]);
+}

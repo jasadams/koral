@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use datafusion::arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, StringArray, StructArray, new_null_array};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
-use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::common::{DFSchema, ScalarValue, TableReference};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_expr::PhysicalExpr;
@@ -101,9 +101,11 @@ impl MergeDef {
         let target_schema = target.schema.clone();
         // Target columns are NULL when no row matches.
         let target_fields = nullable(target_schema.fields());
-        let source_df = DFSchema::try_from_qualified_schema(source_alias, &source_schema)?;
+        // Bare references keep a quoted alias exactly as written, as DataFusion resolves it.
+        let source_df =
+            DFSchema::try_from_qualified_schema(TableReference::bare(source_alias.to_string()), &source_schema)?;
         let combined = source_df.join(&DFSchema::try_from_qualified_schema(
-            target_alias.as_str(),
+            TableReference::bare(target_alias.clone()),
             &Schema::new(target_fields.clone()),
         )?)?;
         let eval_schema = Arc::new(combined.as_arrow().clone());
@@ -286,16 +288,18 @@ impl MergeDef {
             .collect();
         // The key as the primary key's types, so an INT source matches a BIGINT key.
         let pk = self.target.primary_key.as_ref().unwrap();
-        let key = self
-            .key
-            .iter()
-            .zip(pk)
-            .map(|(e, i)| {
-                ScalarValue::try_from_array(&e.evaluate(source)?.into_array(1)?, 0)?.cast_to(&target_types[*i])
-            })
-            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        // A value that changes when converted (1.5 into a BIGINT key) equals no stored key,
+        // just as `1.5 = 1` is false; it must not be truncated onto another row.
+        let mut exact = true;
+        let mut key = Vec::with_capacity(pk.len());
+        for (e, i) in self.key.iter().zip(pk) {
+            let value = ScalarValue::try_from_array(&e.evaluate(source)?.into_array(1)?, 0)?;
+            let converted = value.cast_to(&target_types[*i])?;
+            exact &= converted.cast_to(&value.data_type()).ok().as_ref() == Some(&value);
+            key.push(converted);
+        }
         // A NULL key matches no row, as `=` with NULL is never true.
-        let stored = if key.iter().any(ScalarValue::is_null) {
+        let stored = if !exact || key.iter().any(ScalarValue::is_null) {
             None
         } else {
             store
@@ -378,7 +382,7 @@ impl MergeDef {
                         .iter()
                         .map(|i| row[*i].clone())
                         .collect();
-                    if action == "insert" && pk != key {
+                    if action == "insert" && (pk != key || !exact) {
                         bail!(
                             "MERGE view {}: an inserted row's primary key must equal the ON key",
                             self.name
