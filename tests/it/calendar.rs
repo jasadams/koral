@@ -94,6 +94,41 @@ async fn keys_out_of_memory_keep_their_scheduled_changes() {
     assert!(text(&pipeline.advance(D0 + DAY + HOUR, &mut store).unwrap()).is_empty());
 }
 
+/// The scheduled changes the store holds, over every GROUP BY of the job.
+fn stored_changes(store: &StateStore) -> usize {
+    (0..8)
+        .map(|i| store.scan(&format!("group/0.0/{i}/due")).unwrap().len())
+        .sum()
+}
+
+/// A change that comes due while its key is out of memory leaves the store's schedule
+/// too, so the schedule holds only changes still to come.
+#[tokio::test]
+async fn changes_taken_for_keys_out_of_memory_leave_the_stored_schedule() {
+    let mut pipeline = pipeline(&days()).await.unwrap();
+    pipeline.set_group_cache(0);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let checkpoint = |pipeline: &mut koral::pipeline::Pipeline, store: &mut StateStore| {
+        let meta = pipeline.snapshot(store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    };
+    pipeline.process(rows(&[("a", 1, D0 + HOUR)]), &mut store).unwrap();
+    checkpoint(&mut pipeline, &mut store);
+    assert_eq!(stored_changes(&store), 1);
+    // Today ends: the next change is when the week ends.
+    pipeline.advance(D0 + DAY + HOUR, &mut store).unwrap();
+    checkpoint(&mut pipeline, &mut store);
+    assert_eq!(stored_changes(&store), 1);
+    // The week ends: nothing is left to change.
+    assert_eq!(
+        text(&pipeline.advance(D0 + 8 * DAY, &mut store).unwrap()),
+        ["a|1|0|0|NULL"]
+    );
+    checkpoint(&mut pipeline, &mut store);
+    assert_eq!(stored_changes(&store), 0);
+}
+
 fn activity() -> String {
     format!(
         "{SOURCE}

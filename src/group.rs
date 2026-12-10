@@ -664,25 +664,27 @@ impl GroupAggregate {
     }
 
     /// Whether `key` is due at `time` (an index entry left behind by a rescheduled key
-    /// is not); if so, it is no longer scheduled.
-    fn take_due(&mut self, key: &[u8], time: i64) -> bool {
+    /// is not); if so, it is no longer scheduled. `Some(held)` when due: `held` is true
+    /// for a key out of memory, whose time the store still holds until the key's group,
+    /// loaded to be evaluated, is checkpointed.
+    fn take_due(&mut self, key: &[u8], time: i64) -> Option<bool> {
         let current = match self.groups.get(key) {
             Some(&id) => &mut self.slots[id as usize].as_mut().expect("in memory").due,
             None => match self.due_of.get_mut(key) {
                 Some(due) if *due == time => {
                     self.due_of.remove(key);
                     self.scheduled -= 1;
-                    return true;
+                    return Some(true);
                 }
-                _ => return false,
+                _ => return None,
             },
         };
         if *current != Some(time) {
-            return false;
+            return None;
         }
         *current = None;
         self.scheduled -= 1;
-        true
+        Some(false)
     }
 
     /// Mark group `id` as changed since the last checkpoint.
@@ -857,6 +859,11 @@ impl GroupAggregate {
                                 .map(|&m| self.rolling[m].as_ref().expect("rolling").range(&at))
                                 .collect();
                             // Empty, or over before any later trigger, for every member.
+                            // (A pane kept for some members also takes rows when other
+                            // members' ranges are over. Those members never count them:
+                            // every later trigger is at or after `watermark`, since a
+                            // source's watermarks only rise and each row's trigger is at
+                            // least its own watermark.)
                             if ranges.iter().all(|range| over(range, watermark)) {
                                 continue;
                             }
@@ -918,6 +925,7 @@ impl GroupAggregate {
     pub fn maintain(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<Option<Evaluated>> {
         self.watermark = self.watermark.max(watermark);
         let mut due: Vec<Key> = Vec::new();
+        let mut stored: Vec<Option<i64>> = Vec::new();
         while let Some(entry) = self.index.first_entry() {
             if *entry.key() > watermark {
                 break;
@@ -925,8 +933,9 @@ impl GroupAggregate {
             let (time, keys) = entry.remove_entry();
             self.entries -= keys.len();
             for key in keys {
-                if self.take_due(&key, time) {
+                if let Some(held) = self.take_due(&key, time) {
                     due.push(key);
+                    stored.push(held.then_some(time));
                 }
             }
         }
@@ -944,6 +953,12 @@ impl GroupAggregate {
             .collect::<Result<Vec<_>>>()?;
         let due_rows: Vec<&[u8]> = due.iter().map(|k| k.as_ref()).collect();
         let ids = self.resolve(&due_rows, &key_columns, store, table)?;
+        // A group loaded for a change the store holds: its checkpoint removes it.
+        for (&id, held) in ids.iter().zip(&stored) {
+            if held.is_some() {
+                self.slot(id).saved_due = *held;
+            }
+        }
         // In the order the groups are held, so memory is read ahead of use.
         let mut order: Vec<u32> = (0..ids.len() as u32).collect();
         order.sort_unstable_by_key(|&i| ids[i as usize]);
