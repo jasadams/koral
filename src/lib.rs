@@ -9,6 +9,7 @@ pub mod connector;
 pub mod event_time;
 pub mod group;
 pub mod job;
+pub mod join;
 pub mod json;
 pub mod kafka;
 pub mod merge;

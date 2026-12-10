@@ -51,6 +51,37 @@ pub(crate) fn rows(rows: &[(&str, i64, i64)]) -> Rows {
     }
 }
 
+/// Rows of (key or NULL, value, event time in ms), for a source whose key may be NULL.
+pub(crate) fn rows_with_null_key(rows: &[(Option<&str>, i64, i64)]) -> Rows {
+    let job_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+        datafusion::arrow::datatypes::Field::new("k", DataType::Utf8View, true),
+        datafusion::arrow::datatypes::Field::new("v", DataType::Int64, true),
+        datafusion::arrow::datatypes::Field::new(
+            "ts",
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None),
+            false,
+        ),
+    ]));
+    let keys = StringArray::from(rows.iter().map(|r| r.0).collect::<Vec<_>>());
+    let keys = datafusion::arrow::compute::cast(&keys, &DataType::Utf8View).unwrap();
+    let batch = RecordBatch::try_new(
+        job_schema,
+        vec![
+            keys,
+            Arc::new(Int64Array::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+            Arc::new(TimestampMillisecondArray::from(
+                rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    Rows {
+        batch,
+        times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
+        watermarks: None,
+    }
+}
+
 /// Each output row as text, columns joined by '|'.
 /// Each output row as text, columns joined by '|'; a deleted key's row starts with "-".
 pub(crate) fn text(changes: &[Changes]) -> Vec<String> {
