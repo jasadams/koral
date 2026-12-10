@@ -65,6 +65,14 @@ pub struct RangeTerm {
     pub term: Term,
 }
 
+/// An aggregate counting rows during a range of trigger times: its FILTER's comparisons
+/// with the clock, and what its state is (the aggregate without them, as SQL), which
+/// tells which aggregates can share their per-value states.
+pub struct Rolling {
+    pub terms: Vec<RangeTerm>,
+    pub state: String,
+}
+
 /// A comparison with the clock in the select list or HAVING: `value` is over the GROUP
 /// BY's output (keys, then aggregates).
 pub struct Watch {
@@ -194,123 +202,151 @@ impl Aggs {
 enum AggState {
     /// Every row counts, whenever the key is evaluated.
     Total(Acc),
-    /// Rows count during a range of trigger times.
-    Ranged(Ranged),
+    /// Rows count during a range of trigger times: the state is in its family's panes.
+    Ranged(Option<Current>),
 }
 
-#[derive(Default)]
-struct Ranged {
-    /// One state per range, ordered by range (a key holds a few: a vector is quicker
-    /// to search and walk than a tree).
-    buckets: Vec<(Range, Acc)>,
-    /// The combination of the buckets in range at the last evaluation.
-    current: Option<Current>,
-}
-
+/// The combination of the panes in range for one rolling aggregate, as of its last
+/// evaluation.
 struct Current {
     combined: Acc,
-    /// For trigger times in `[from, until)`, the buckets in range (among those that
+    /// For trigger times in `[from, until)`, the panes in range (among those that
     /// existed when it was built) do not change: evaluating there costs nothing, and
     /// `until` is the next change.
     from: i64,
     until: i64,
 }
 
-impl Ranged {
-    /// Append the value as of trigger time `t` to `column`.
-    fn evaluate(&mut self, aggregates: &Aggs, a: usize, t: i64, column: &mut Column) -> Result<()> {
-        let valid = self.current.as_ref().is_some_and(|c| holds(&(c.from, c.until), t));
-        if !valid {
-            // Combine the buckets in range, and find the times around `t` where that
-            // set changes.
-            let mut combined = aggregates.create(a)?;
-            let (mut from, mut until) = (i64::MIN, i64::MAX);
-            for (range, bucket) in self.buckets.iter_mut() {
-                for boundary in [range.0, range.1].into_iter().filter(finite) {
-                    if boundary <= t {
-                        from = from.max(boundary);
-                    } else {
-                        until = until.min(boundary);
-                    }
-                }
-                if holds(range, t) {
-                    aggregates.merge(a, &mut combined, bucket)?;
-                }
-            }
-            self.current = Some(Current { combined, from, until });
-        }
-        aggregates.append(a, &mut self.current.as_mut().expect("set above").combined, column)
-    }
+/// Rolling aggregates that keep the same state over the same clock values share one
+/// state per distinct value (a pane: for a day, the day's rows); each sees a pane only
+/// during its own range of trigger times, which it derives from the pane's values. A
+/// "today", "last 7 days" and "last 30 days" count share their days.
+struct Family {
+    /// The aggregate whose state the panes hold (the members' states are alike).
+    owner: usize,
+    members: Vec<usize>,
+    /// The clock values the panes are keyed by (indexes into the GROUP BY's clocks).
+    values: Vec<usize>,
+}
 
-    /// Add rows `offset..offset + len` of `input` to the bucket for `range`, for a key
-    /// about to be evaluated as of `at`. While the combination is valid at `at`, it is
-    /// kept so: rows in range there are added to it too, and a new bucket narrows the
-    /// times it is valid for, so no merge is needed.
-    #[allow(clippy::too_many_arguments)]
-    fn update(
-        &mut self,
-        aggregates: &Aggs,
-        a: usize,
-        range: Range,
-        at: i64,
-        input: &Inputs,
-        offset: usize,
-        len: usize,
-    ) -> Result<()> {
-        let (i, new) = match self.buckets.binary_search_by(|(r, _)| r.cmp(&range)) {
-            Ok(i) => (i, false),
-            Err(i) => {
-                self.buckets.insert(i, (range, aggregates.create(a)?));
-                (i, true)
-            }
-        };
-        let bucket = &mut self.buckets[i].1;
-        aggregates.update(a, bucket, input, offset, len)?;
-        let Some(current) = &mut self.current else {
-            return Ok(());
-        };
-        if !holds(&(current.from, current.until), at) {
-            // Rebuilt when evaluated.
-            self.current = None;
-            return Ok(());
-        }
-        let in_range = holds(&range, at);
-        if new {
-            if in_range {
-                current.from = current.from.max(range.0);
-                if finite(&range.1) {
-                    current.until = current.until.min(range.1);
-                }
-            } else if range.0 > at {
-                current.until = current.until.min(range.0);
-            } else if finite(&range.1) {
-                current.from = current.from.max(range.1);
-            }
-        }
+impl Family {
+    /// Whether no member counts the pane with these values at or after `watermark`.
+    fn over(&self, rolling: &[Option<RollingAgg>], values: &[i64], watermark: i64) -> bool {
+        self.members.iter().all(|&m| {
+            over(
+                &rolling[m].as_ref().expect("a rolling aggregate").range(values),
+                watermark,
+            )
+        })
+    }
+}
+
+/// A rolling aggregate's family, and its comparisons with the clock, each reading one of
+/// the family's values.
+struct RollingAgg {
+    family: usize,
+    terms: Vec<(usize, Term)>,
+}
+
+impl RollingAgg {
+    /// The trigger times during which it counts the pane with these values.
+    fn range(&self, values: &[i64]) -> Range {
+        self.terms.iter().fold((i64::MIN, i64::MAX), |range, (i, term)| {
+            clock::intersect(range, term.holds(values[*i]))
+        })
+    }
+}
+
+/// Whether a range counts nothing at or after `watermark`: empty, or ended by it.
+fn over(range: &Range, watermark: i64) -> bool {
+    range.0 >= range.1 || (range.1 <= watermark && range.1 != i64::MAX)
+}
+
+struct Pane {
+    values: Box<[i64]>,
+    state: Acc,
+}
+
+/// Keep a rolling aggregate's combination current for a key about to be evaluated as
+/// of `at`, as rows `offset..offset + len` of `input` reach a pane whose range is
+/// `range` (`new`: the pane was just made). While the combination is valid at `at` it
+/// stays so: rows in range there are added to it too, and a new pane narrows the times
+/// it is valid for, so no merge is needed.
+#[allow(clippy::too_many_arguments)]
+fn keep_current(
+    current: &mut Option<Current>,
+    aggregates: &Aggs,
+    a: usize,
+    range: Range,
+    new: bool,
+    at: i64,
+    input: &Inputs,
+    offset: usize,
+    len: usize,
+) -> Result<()> {
+    let Some(c) = current else {
+        return Ok(());
+    };
+    if !holds(&(c.from, c.until), at) {
+        // Rebuilt when evaluated.
+        *current = None;
+        return Ok(());
+    }
+    let in_range = holds(&range, at);
+    if new {
         if in_range {
-            aggregates.update(a, &mut current.combined, input, offset, len)?;
+            c.from = c.from.max(range.0);
+            if finite(&range.1) {
+                c.until = c.until.min(range.1);
+            }
+        } else if range.0 > at {
+            c.until = c.until.min(range.0);
+        } else if finite(&range.1) {
+            c.from = c.from.max(range.1);
         }
-        Ok(())
     }
+    if in_range {
+        aggregates.update(a, &mut c.combined, input, offset, len)?;
+    }
+    Ok(())
+}
 
-    /// Drop every bucket whose range ended by `watermark` (at checkpoints: the hot path
-    /// uses [`Self::prune`]). The combination stays valid: for the times it covers, a
-    /// bucket it holds is in range, whether or not the bucket is still kept.
-    fn prune_all(&mut self, watermark: i64) {
-        self.buckets
-            .retain(|(range, _)| range.1 > watermark || range.1 == i64::MAX);
+/// Append rolling aggregate `a`'s value as of trigger time `t` to `column`, combining
+/// the panes in range unless the last combination still holds there.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rolling(
+    current: &mut Option<Current>,
+    panes: &mut [Pane],
+    rolling: &RollingAgg,
+    aggregates: &Aggs,
+    a: usize,
+    t: i64,
+    column: &mut Column,
+) -> Result<()> {
+    if !current.as_ref().is_some_and(|c| holds(&(c.from, c.until), t)) {
+        // Combine the panes in range, and find the times around `t` where that set
+        // changes.
+        let mut combined = aggregates.create(a)?;
+        let (mut from, mut until) = (i64::MIN, i64::MAX);
+        for pane in panes.iter_mut() {
+            let range = rolling.range(&pane.values);
+            if range.0 >= range.1 {
+                continue;
+            }
+            for boundary in [range.0, range.1].into_iter().filter(finite) {
+                if boundary <= t {
+                    from = from.max(boundary);
+                } else {
+                    until = until.min(boundary);
+                }
+            }
+            if holds(&range, t) {
+                aggregates.merge(a, &mut combined, &mut pane.state)?;
+            }
+        }
+        *current = Some(Current { combined, from, until });
     }
-
-    /// Drop buckets whose range ended by `watermark`, oldest first (a bucket left behind
-    /// a live one is never counted again, so it only waits for [`Self::prune_all`]).
-    fn prune(&mut self, watermark: i64) {
-        let ended = self
-            .buckets
-            .iter()
-            .take_while(|(range, _)| range.1 <= watermark && range.1 != i64::MAX)
-            .count();
-        self.buckets.drain(..ended);
-    }
+    aggregates.append(a, &mut current.as_mut().expect("set above").combined, column)
 }
 
 /// A group's key in Arrow's row format (or as stored), shared, not copied, between the
@@ -322,6 +358,8 @@ type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 
 struct Slot {
     aggs: Vec<AggState>,
+    /// Per family of rolling aggregates, its panes, ordered by their values.
+    panes: Vec<Vec<Pane>>,
     /// The key in Arrow's row format.
     key: Key,
     /// The key as stored in the state store.
@@ -341,14 +379,18 @@ struct Slot {
 }
 
 impl Slot {
-    /// The last time by `by` after the last evaluation at which a bucket's range starts
-    /// or ends.
-    fn last_bucket_change(&self, by: i64) -> Option<i64> {
+    /// The last time by `by` after the last evaluation at which a pane's range starts or
+    /// ends, for some rolling aggregate.
+    fn last_pane_change(&self, families: &[Family], rolling: &[Option<RollingAgg>], by: i64) -> Option<i64> {
         let mut last = None;
-        for a in &self.aggs {
-            if let AggState::Ranged(r) = a {
-                for &((lo, hi), _) in &r.buckets {
-                    for t in [lo, hi] {
+        for (family, panes) in families.iter().zip(&self.panes) {
+            for pane in panes {
+                for &m in &family.members {
+                    let range = rolling[m].as_ref().expect("a rolling aggregate").range(&pane.values);
+                    if range.0 >= range.1 {
+                        continue;
+                    }
+                    for t in [range.0, range.1] {
                         if finite(&t) && t > self.as_of && t <= by && last.is_none_or(|l| t > l) {
                             last = Some(t);
                         }
@@ -365,7 +407,7 @@ impl Slot {
             .iter()
             .filter_map(|a| match a {
                 AggState::Total(_) => None,
-                AggState::Ranged(r) => r.current.as_ref().map(|c| c.until),
+                AggState::Ranged(current) => current.as_ref().map(|c| c.until),
             })
             .filter(finite)
             .min()
@@ -373,18 +415,27 @@ impl Slot {
 
     /// Nothing is left that any future evaluation could count.
     fn empty(&self) -> bool {
-        self.aggs.iter().all(|a| match a {
-            AggState::Total(_) => false,
-            AggState::Ranged(r) => r.buckets.is_empty(),
-        })
+        self.aggs.iter().all(|a| matches!(a, AggState::Ranged(_))) && self.panes.iter().all(Vec::is_empty)
     }
 
-    /// Drop the buckets no evaluation from `watermark` on can count.
-    fn prune(&mut self, watermark: i64) {
-        for a in &mut self.aggs {
-            if let AggState::Ranged(r) = a {
-                r.prune(watermark);
-            }
+    /// Drop the panes no evaluation from `watermark` on can count, oldest first (a pane
+    /// left behind a live one is never counted again, so it only waits for
+    /// [`Self::prune_all`]). A combination stays valid: for the times it covers, a pane
+    /// it holds is in range, whether or not the pane is still kept.
+    fn prune(&mut self, families: &[Family], rolling: &[Option<RollingAgg>], watermark: i64) {
+        for (family, panes) in families.iter().zip(&mut self.panes) {
+            let ended = panes
+                .iter()
+                .take_while(|pane| family.over(rolling, &pane.values, watermark))
+                .count();
+            panes.drain(..ended);
+        }
+    }
+
+    /// Drop every pane no evaluation from `watermark` on can count (at checkpoints).
+    fn prune_all(&mut self, families: &[Family], rolling: &[Option<RollingAgg>], watermark: i64) {
+        for (family, panes) in families.iter().zip(&mut self.panes) {
+            panes.retain(|pane| !family.over(rolling, &pane.values, watermark));
         }
     }
 }
@@ -400,8 +451,12 @@ pub struct GroupAggregate {
     keys: Vec<Arc<dyn PhysicalExpr>>,
     key_types: Vec<DataType>,
     aggregates: Aggs,
-    /// Per aggregate: its FILTER's comparisons with the clock, when it has some.
-    ranges: Vec<Option<Vec<RangeTerm>>>,
+    /// The clock values rolling aggregates read: (value over the input row, whether in
+    /// days), each once.
+    clocks: Vec<(Arc<dyn PhysicalExpr>, bool)>,
+    families: Vec<Family>,
+    /// Per aggregate: its family and comparisons with the clock, when it is rolling.
+    rolling: Vec<Option<RollingAgg>>,
     watches: Vec<Watch>,
     /// The output: the keys, then the aggregates.
     schema: SchemaRef,
@@ -437,7 +492,7 @@ impl GroupAggregate {
         keys: Vec<Arc<dyn PhysicalExpr>>,
         key_types: Vec<DataType>,
         aggregates: Aggregates,
-        ranges: Vec<Option<Vec<RangeTerm>>>,
+        ranges: Vec<Option<Rolling>>,
         schema: SchemaRef,
         capacity: usize,
     ) -> Result<Self> {
@@ -452,12 +507,64 @@ impl GroupAggregate {
                 bail!("an aggregate whose state is {t} cannot be stored yet");
             }
         }
+        // The clock values read, each once; families of aggregates keeping the same state
+        // over the same values.
+        let mut clocks: Vec<(Arc<dyn PhysicalExpr>, bool)> = Vec::new();
+        let mut clock_names: Vec<String> = Vec::new();
+        let mut families: Vec<Family> = Vec::new();
+        let mut family_names: Vec<(Vec<usize>, String)> = Vec::new();
+        let mut rolling = Vec::with_capacity(ranges.len());
+        for (a, ranged) in ranges.into_iter().enumerate() {
+            let Some(Rolling { terms, state }) = ranged else {
+                rolling.push(None);
+                continue;
+            };
+            let mut read = Vec::with_capacity(terms.len());
+            for t in &terms {
+                let name = format!("{}|{}", t.value, t.term.clock.in_days());
+                let i = match clock_names.iter().position(|n| *n == name) {
+                    Some(i) => i,
+                    None => {
+                        clock_names.push(name);
+                        clocks.push((t.value.clone(), t.term.clock.in_days()));
+                        clocks.len() - 1
+                    }
+                };
+                read.push(i);
+            }
+            let mut values = read.clone();
+            values.sort_unstable();
+            values.dedup();
+            let family = match family_names.iter().position(|(v, s)| *v == values && *s == state) {
+                Some(f) => {
+                    families[f].members.push(a);
+                    f
+                }
+                None => {
+                    family_names.push((values.clone(), state));
+                    families.push(Family {
+                        owner: a,
+                        members: vec![a],
+                        values: values.clone(),
+                    });
+                    families.len() - 1
+                }
+            };
+            let terms = terms
+                .into_iter()
+                .zip(read)
+                .map(|(t, i)| (values.binary_search(&i).expect("listed above"), t.term))
+                .collect();
+            rolling.push(Some(RollingAgg { family, terms }));
+        }
         Ok(GroupAggregate {
             keys,
             converter: RowConverter::new(key_types.iter().cloned().map(SortField::new).collect())?,
             key_types,
             aggregates,
-            ranges,
+            clocks,
+            families,
+            rolling,
             watches: Vec::new(),
             schema,
             slots: Vec::new(),
@@ -496,14 +603,15 @@ impl GroupAggregate {
     fn new_slot(&self, key: Key, stored_key: Key) -> Result<Slot> {
         let aggs = (0..self.aggregates.len())
             .map(|a| {
-                Ok(match self.ranges[a] {
-                    Some(_) => AggState::Ranged(Ranged::default()),
+                Ok(match self.rolling[a] {
+                    Some(_) => AggState::Ranged(None),
                     None => AggState::Total(self.aggregates.create(a)?),
                 })
             })
             .collect::<Result<_>>()?;
         Ok(Slot {
             aggs,
+            panes: self.families.iter().map(|_| Vec::new()).collect(),
             key,
             stored_key,
             dirty: false,
@@ -683,7 +791,7 @@ impl GroupAggregate {
 
         // Lifetime aggregates: each group's rows in one call.
         for (a, input) in inputs.iter().enumerate() {
-            if self.ranges[a].is_some() {
+            if self.rolling[a].is_some() {
                 continue;
             }
             let input = Aggregates::take_input(input, &order)?;
@@ -696,28 +804,24 @@ impl GroupAggregate {
                     .update(a, acc, &input, offsets[g], offsets[g + 1] - offsets[g])?;
             }
         }
-        // Rolling aggregates: each group's rows grouped again by the values their ranges
-        // come from, so aggregates reading the same values share one sort.
-        let mut signatures: Vec<(String, Vec<usize>)> = Vec::new();
-        for a in 0..self.aggregates.len() {
-            if let Some(terms) = &self.ranges[a] {
-                let signature = terms
-                    .iter()
-                    .map(|t| format!("{}|{}", t.value, t.term.clock.in_days()))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                match signatures.iter_mut().find(|(s, _)| *s == signature) {
-                    Some((_, aggs)) => aggs.push(a),
-                    None => signatures.push((signature, vec![a])),
-                }
+        // Rolling aggregates: each group's rows grouped again by the clock values their
+        // panes are keyed by; families reading the same values share one sort.
+        let clocks = self
+            .clocks
+            .iter()
+            .map(|(value, days)| clock_values(value, *days, eval))
+            .collect::<Result<Vec<_>>>()?;
+        let mut sets: Vec<(&[usize], Vec<usize>)> = Vec::new();
+        for (f, family) in self.families.iter().enumerate() {
+            match sets.iter_mut().find(|(v, _)| *v == family.values.as_slice()) {
+                Some((_, fs)) => fs.push(f),
+                None => sets.push((&family.values, vec![f])),
             }
         }
-        for (_, aggs) in &signatures {
-            let terms = self.ranges[aggs[0]].as_ref().expect("ranged");
-            let values = terms
-                .iter()
-                .map(|t| clock_values(&t.value, &t.term, eval))
-                .collect::<Result<Vec<_>>>()?;
+        let mut ranges: Vec<Range> = Vec::new();
+        let mut at: Vec<i64> = Vec::new();
+        for (read, fs) in &sets {
+            let values: Vec<&Vec<Option<i64>>> = read.iter().map(|&i| &clocks[i]).collect();
             // Rows whose values are all known, by group (already in that order), then by
             // values: each group's few rows sorted on their own.
             let known = |r: &u32| values.iter().all(|v| v[*r as usize].is_some());
@@ -744,25 +848,55 @@ impl GroupAggregate {
                 start = end;
             }
             let indices = UInt32Array::from(sorted);
-            let taken = aggs
+            let taken = fs
                 .iter()
-                .map(|&a| Aggregates::take_input(&inputs[a], &indices))
+                .map(|&f| Aggregates::take_input(&inputs[self.families[f].owner], &indices))
                 .collect::<Result<Vec<_>>>()?;
-            // Run by run, every aggregate of the group at once.
+            // Run by run, every family of the group at once.
             for &(g, offset, len) in &runs {
                 let r = indices.value(offset) as usize;
+                at.clear();
+                at.extend(values.iter().map(|v| v[r].expect("known")));
+                let trigger = trigger[g as usize];
                 let slot = self.slots[ids[g as usize] as usize].as_mut().expect("resolved above");
-                for (&a, input) in aggs.iter().zip(&taken) {
-                    let terms = self.ranges[a].as_ref().expect("ranged");
-                    let range = terms.iter().zip(&values).fold((i64::MIN, i64::MAX), |range, (t, v)| {
-                        clock::intersect(range, t.term.holds(v[r].expect("known")))
-                    });
-                    // Empty, or over before any later trigger.
-                    if range.0 < range.1 && (range.1 > watermark || range.1 == i64::MAX) {
-                        let AggState::Ranged(ranged) = &mut slot.aggs[a] else {
+                for (&f, input) in fs.iter().zip(&taken) {
+                    let family = &self.families[f];
+                    ranges.clear();
+                    ranges.extend(
+                        family
+                            .members
+                            .iter()
+                            .map(|&m| self.rolling[m].as_ref().expect("rolling").range(&at)),
+                    );
+                    // Empty, or over before any later trigger, for every member.
+                    if ranges.iter().all(|range| over(range, watermark)) {
+                        continue;
+                    }
+                    let panes = &mut slot.panes[f];
+                    let (p, new) = match panes.binary_search_by(|pane| pane.values.as_ref().cmp(&at)) {
+                        Ok(p) => (p, false),
+                        Err(p) => {
+                            let state = self.aggregates.create(family.owner)?;
+                            panes.insert(
+                                p,
+                                Pane {
+                                    values: at.as_slice().into(),
+                                    state,
+                                },
+                            );
+                            (p, true)
+                        }
+                    };
+                    self.aggregates
+                        .update(family.owner, &mut panes[p].state, input, offset, len)?;
+                    for (&m, &range) in family.members.iter().zip(&ranges) {
+                        if over(&range, watermark) {
+                            continue;
+                        }
+                        let AggState::Ranged(current) = &mut slot.aggs[m] else {
                             unreachable!()
                         };
-                        ranged.update(&self.aggregates, a, range, trigger[g as usize], input, offset, len)?;
+                        keep_current(current, &self.aggregates, m, range, new, trigger, input, offset, len)?;
                     }
                 }
             }
@@ -776,9 +910,9 @@ impl GroupAggregate {
         let mut next_change = Vec::with_capacity(groups);
         for (g, &id) in ids.iter().enumerate() {
             let slot = self.slots[id as usize].as_mut().expect("resolved above");
-            evaluate(&self.aggregates, slot, trigger[g], &mut values)?;
+            evaluate(&self.aggregates, &self.rolling, slot, trigger[g], &mut values)?;
             next_change.push(slot.next_bucket_change());
-            slot.prune(watermark);
+            slot.prune(&self.families, &self.rolling, watermark);
         }
         let out = self.output(key_columns, values)?;
         let watched = self.watch_changes(&out)?;
@@ -839,10 +973,12 @@ impl GroupAggregate {
         let mut next_change = Vec::with_capacity(due.len());
         for &id in &ids {
             let slot = self.slots[id as usize].as_mut().expect("resolved above");
-            let t = slot.last_bucket_change(watermark).unwrap_or(slot.as_of);
-            evaluate(&self.aggregates, slot, t, &mut values)?;
+            let t = slot
+                .last_pane_change(&self.families, &self.rolling, watermark)
+                .unwrap_or(slot.as_of);
+            evaluate(&self.aggregates, &self.rolling, slot, t, &mut values)?;
             next_change.push(slot.next_bucket_change());
-            slot.prune(watermark);
+            slot.prune(&self.families, &self.rolling, watermark);
             at.push(t);
         }
         let out = self.output(key_columns, values)?;
@@ -912,7 +1048,7 @@ impl GroupAggregate {
         self.watches
             .iter()
             .map(|w| {
-                Ok(clock_values(&w.value, &w.term, out)?
+                Ok(clock_values(&w.value, w.term.clock.in_days(), out)?
                     .into_iter()
                     .map(|v| v.map(|v| w.term.changes(v)))
                     .collect())
@@ -1049,11 +1185,7 @@ impl GroupAggregate {
                 continue;
             };
             slot.dirty = false;
-            for a in &mut slot.aggs {
-                if let AggState::Ranged(r) = a {
-                    r.prune_all(self.watermark);
-                }
-            }
+            slot.prune_all(&self.families, &self.rolling, self.watermark);
             // A key still in the result keeps its record of the row the sink holds.
             let due = Self::due_table(table);
             if slot.due != slot.saved_due {
@@ -1074,7 +1206,7 @@ impl GroupAggregate {
                 self.free.push(id);
                 continue;
             }
-            let bytes = encode_slot(&self.aggregates, slot)?;
+            let bytes = encode_slot(&self.aggregates, &self.families, slot)?;
             store.put(table, slot.stored_key.to_vec(), Some(bytes));
         }
         if self.capacity == 0 {
@@ -1126,37 +1258,45 @@ impl GroupAggregate {
             let read = |rest: &mut &[u8]| -> Result<Vec<ScalarValue>> {
                 types.iter().map(|t| state::decode_one(rest, t)).collect()
             };
-            aggs.push(match self.ranges[a] {
+            aggs.push(match self.rolling[a] {
                 None => AggState::Total(self.aggregates.restore(a, &read(&mut rest)?)?),
-                Some(_) => {
-                    let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
-                        bail!("damaged group");
-                    };
-                    let mut buckets = Vec::with_capacity(n as usize);
-                    for _ in 0..n {
-                        let (ScalarValue::Int64(Some(lo)), ScalarValue::Int64(Some(hi))) = (
-                            state::decode_one(&mut rest, &DataType::Int64)?,
-                            state::decode_one(&mut rest, &DataType::Int64)?,
-                        ) else {
-                            bail!("damaged group");
-                        };
-                        buckets.push(((lo, hi), self.aggregates.restore(a, &read(&mut rest)?)?));
-                    }
-                    if !buckets.is_sorted_by(|x, y| x.0 < y.0) {
-                        bail!("damaged group");
-                    }
-                    AggState::Ranged(Ranged {
-                        buckets,
-                        ..Ranged::default()
-                    })
-                }
+                Some(_) => AggState::Ranged(None),
             });
+        }
+        let mut families = Vec::with_capacity(self.families.len());
+        for family in &self.families {
+            let types = self.aggregates.state_types(family.owner)?;
+            let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
+                bail!("damaged group");
+            };
+            let mut panes = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let values = (0..family.values.len())
+                    .map(|_| match state::decode_one(&mut rest, &DataType::Int64)? {
+                        ScalarValue::Int64(Some(v)) => Ok(v),
+                        _ => bail!("damaged group"),
+                    })
+                    .collect::<Result<Box<[i64]>>>()?;
+                let state = types
+                    .iter()
+                    .map(|t| state::decode_one(&mut rest, t))
+                    .collect::<Result<Vec<_>>>()?;
+                panes.push(Pane {
+                    values,
+                    state: self.aggregates.restore(family.owner, &state)?,
+                });
+            }
+            if !panes.is_sorted_by(|x, y| x.values < y.values) {
+                bail!("damaged group");
+            }
+            families.push(panes);
         }
         if !rest.is_empty() {
             bail!("damaged group");
         }
         Ok(Slot {
             aggs,
+            panes: families,
             key,
             stored_key,
             dirty: false,
@@ -1185,17 +1325,34 @@ impl GroupAggregate {
 }
 
 /// Append a group's aggregates, as of trigger time `t`, to `columns`.
-fn evaluate(aggregates: &Aggs, slot: &mut Slot, t: i64, columns: &mut [Column]) -> Result<()> {
+fn evaluate(
+    aggregates: &Aggs,
+    rolling: &[Option<RollingAgg>],
+    slot: &mut Slot,
+    t: i64,
+    columns: &mut [Column],
+) -> Result<()> {
     for ((a, state), column) in slot.aggs.iter_mut().enumerate().zip(columns) {
         match state {
             AggState::Total(acc) => aggregates.append(a, acc, column)?,
-            AggState::Ranged(r) => r.evaluate(aggregates, a, t, column)?,
+            AggState::Ranged(current) => {
+                let rolling = rolling[a].as_ref().expect("rolling");
+                evaluate_rolling(
+                    current,
+                    &mut slot.panes[rolling.family],
+                    rolling,
+                    aggregates,
+                    a,
+                    t,
+                    column,
+                )?
+            }
         }
     }
     Ok(())
 }
 
-fn encode_slot(aggregates: &Aggs, slot: &mut Slot) -> Result<Vec<u8>> {
+fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     state::encode_one(&mut out, &ScalarValue::Int64(Some(slot.as_of)))?;
     state::encode_one(&mut out, &ScalarValue::Binary(slot.emitted.clone()))?;
@@ -1206,15 +1363,17 @@ fn encode_slot(aggregates: &Aggs, slot: &mut Slot) -> Result<Vec<u8>> {
                     state::encode_one(&mut out, &v)?;
                 }
             }
-            AggState::Ranged(r) => {
-                state::encode_one(&mut out, &ScalarValue::UInt64(Some(r.buckets.len() as u64)))?;
-                for ((lo, hi), acc) in r.buckets.iter_mut() {
-                    state::encode_one(&mut out, &ScalarValue::Int64(Some(*lo)))?;
-                    state::encode_one(&mut out, &ScalarValue::Int64(Some(*hi)))?;
-                    for v in aggregates.state(a, acc)? {
-                        state::encode_one(&mut out, &v)?;
-                    }
-                }
+            AggState::Ranged(_) => {}
+        }
+    }
+    for (family, panes) in families.iter().zip(&mut slot.panes) {
+        state::encode_one(&mut out, &ScalarValue::UInt64(Some(panes.len() as u64)))?;
+        for pane in panes.iter_mut() {
+            for v in pane.values.iter() {
+                state::encode_one(&mut out, &ScalarValue::Int64(Some(*v)))?;
+            }
+            for v in aggregates.state(family.owner, &mut pane.state)? {
+                state::encode_one(&mut out, &v)?;
             }
         }
     }
@@ -1223,9 +1382,9 @@ fn encode_slot(aggregates: &Aggs, slot: &mut Slot) -> Result<Vec<u8>> {
 
 /// A comparison's value side for each row of `batch`, in the clock's unit (days for a
 /// DATE, milliseconds for a timestamp); `None` where it is NULL.
-fn clock_values(value: &Arc<dyn PhysicalExpr>, term: &Term, batch: &RecordBatch) -> Result<Vec<Option<i64>>> {
+fn clock_values(value: &Arc<dyn PhysicalExpr>, in_days: bool, batch: &RecordBatch) -> Result<Vec<Option<i64>>> {
     let array = value.evaluate(batch)?.into_array(batch.num_rows())?;
-    Ok(if term.clock.in_days() {
+    Ok(if in_days {
         let days = cast(&array, &DataType::Date32)?;
         days.as_primitive::<Date32Type>()
             .iter()
