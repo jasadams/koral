@@ -421,7 +421,31 @@ impl Pipeline {
             changed: BTreeMap::new(),
         };
         pipeline.set_insert("0.0".to_string());
+        // A GROUP BY's stored state is read through everything after it (its last-sent
+        // rows are in the format of the operators that follow), and a join's through the
+        // join's shape, so its definition covers the whole query.
+        let query = plan.display_indent_schema().to_string();
+        pipeline.seal(&query, None);
+        if let Some(join) = &mut pipeline.join {
+            for (s, side) in join.sides.iter_mut().enumerate() {
+                side.seal(&query, Some(s));
+            }
+        }
         Ok((pipeline, builder.used))
+    }
+
+    /// Add the whole query (and, for a side of a join, which side) to the definition of
+    /// each continuously updated GROUP BY, so a change anywhere in the query is refused
+    /// when its stored state is restored.
+    fn seal(&mut self, query: &str, side: Option<usize>) {
+        for (i, definition) in &mut self.definitions {
+            if matches!(self.ops[*i], Op::Group(_)) {
+                definition.push_str(&format!("\nquery:\n{query}"));
+                if let Some(s) = side {
+                    definition.push_str(&format!("\nside {s}"));
+                }
+            }
+        }
     }
 
     /// Name the INSERT (and branch of its `UNION ALL`s) the pipeline belongs to, which

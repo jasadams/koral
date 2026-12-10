@@ -419,6 +419,115 @@ async fn what_a_join_of_changing_results_cannot_do_is_refused() {
     }
 }
 
+/// Run `before`, checkpoint, and restore a pipeline built from `after`: it is refused,
+/// as its stored state would be misread.
+async fn assert_refused_at_restore(before: &str, after: &str, what: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut first = pipeline(before).await.unwrap();
+    first
+        .process(rows(&[("a", 1, MIN), ("b", 5, MIN), ("b", 7, 2 * MIN)]), &mut store)
+        .unwrap();
+    let meta = first.snapshot(&mut store).unwrap();
+    store.checkpoint(&Default::default(), &meta).unwrap();
+    let mut changed = pipeline(after).await.unwrap();
+    let err = changed.restore(&store).expect_err(what).to_string();
+    assert!(err.contains("changed since its state was stored"), "{what}: {err}");
+}
+
+fn edited(sums: &str, join: &str, total: &str) -> String {
+    format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, n BIGINT, total {total}, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW core AS SELECT k, COUNT(*) AS n FROM events GROUP BY k;
+         CREATE VIEW sums AS {sums};
+         INSERT INTO out SELECT c.k, c.n, s.total FROM core c {join} sums s ON s.k = c.k;"
+    )
+}
+
+#[tokio::test]
+async fn a_join_changed_after_its_state_was_stored_is_refused() {
+    let sums = "SELECT k, SUM(v) AS total FROM events GROUP BY k";
+    let base = edited(sums, "LEFT JOIN", "BIGINT");
+    for (after, what) in [
+        (
+            edited(
+                "SELECT k, SUM(v) + 1000 AS total FROM events GROUP BY k",
+                "LEFT JOIN",
+                "BIGINT",
+            ),
+            "a side's projection",
+        ),
+        (
+            edited(
+                "SELECT k, SUM(v) AS total FROM events GROUP BY k HAVING SUM(v) > 1000",
+                "LEFT JOIN",
+                "BIGINT",
+            ),
+            "a side's HAVING",
+        ),
+        (
+            edited(
+                "SELECT k, CAST(SUM(v) AS DOUBLE) AS total FROM events GROUP BY k",
+                "LEFT JOIN",
+                "DOUBLE",
+            ),
+            "a side's type to DOUBLE",
+        ),
+        (
+            edited(
+                "SELECT k, CAST(SUM(v) AS STRING) AS total FROM events GROUP BY k",
+                "LEFT JOIN",
+                "STRING",
+            ),
+            "a side's type to STRING",
+        ),
+        (edited(sums, "INNER JOIN", "BIGINT"), "LEFT to INNER"),
+    ] {
+        assert_refused_at_restore(&base, &after, what).await;
+    }
+    // The unchanged script restores.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut first = pipeline(&base).await.unwrap();
+    first.process(rows(&[("a", 1, MIN)]), &mut store).unwrap();
+    let meta = first.snapshot(&mut store).unwrap();
+    store.checkpoint(&Default::default(), &meta).unwrap();
+    pipeline(&base).await.unwrap().restore(&store).unwrap();
+}
+
+/// Two sides with the same GROUP BY, told apart only by what follows it.
+#[tokio::test]
+async fn sides_swapped_after_their_state_was_stored_are_refused() {
+    let script = |first: &str, second: &str| {
+        format!(
+            "{SOURCE}
+             CREATE TABLE out (k STRING, n BIGINT, a BIGINT, b BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             CREATE VIEW core AS SELECT k, COUNT(*) AS n FROM events GROUP BY k;
+             CREATE VIEW one AS SELECT k, COUNT(*) AS n FROM events GROUP BY k;
+             CREATE VIEW two AS SELECT k, COUNT(*) + 1000 AS n FROM events GROUP BY k;
+             INSERT INTO out SELECT c.k, c.n, one.n, two.n FROM core c
+               LEFT JOIN {first} ON {first}.k = c.k LEFT JOIN {second} ON {second}.k = c.k;"
+        )
+    };
+    assert_refused_at_restore(&script("one", "two"), &script("two", "one"), "swapped sides").await;
+}
+
+#[tokio::test]
+async fn a_group_by_changed_after_its_state_was_stored_is_refused() {
+    let script = |having: &str| {
+        format!(
+            "{SOURCE}
+             CREATE TABLE out (k STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             INSERT INTO out SELECT k, COUNT(*) AS n FROM events GROUP BY k {having};"
+        )
+    };
+    assert_refused_at_restore(&script(""), &script("HAVING COUNT(*) > 1"), "a changed HAVING").await;
+}
+
 /// A profile per user, as Arcstream's query API wants it: core figures LEFT JOINed with
 /// the user's top pages (a GROUP BY over another GROUP BY's changes) and the average length
 /// of their closed sessions (a GROUP BY over SESSION windows), all from one source.
@@ -818,12 +927,12 @@ mod changed_jobs {
             .to_string();
         assert!(err.contains("query changed"), "{err}");
 
-        // A side added: it would miss the events before.
+        // A side added: the stored sides were joined differently.
         let err = run(&format!("{tables}{}", joined("COUNT(*)", true)), dir.path())
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("would miss the events before"), "{err}");
+        assert!(err.contains("changed since its state was stored"), "{err}");
 
         // The join replaced by one GROUP BY: the sides' state is no longer claimed.
         let err = run(
