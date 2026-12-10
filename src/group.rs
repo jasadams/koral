@@ -27,6 +27,15 @@
 //! row is emitted only if it changed. Buckets no later trigger can count are dropped, and
 //! a key left with nothing is dropped, unless it has lifetime aggregates.
 //!
+//! **Over changes.** A GROUP BY may also read another GROUP BY's result, which changes
+//! as its keys do (`GroupAggregate::over_changes`). Each change names the upstream key,
+//! the row it had in the result (its old image, if any) and the row it has now (its new
+//! image, if any). A group keeps its *members*, the current row of each upstream key in
+//! it, instead of aggregate states: a change moves its key from the group of its old
+//! image to the group of its new one, and every group a batch touched is evaluated again
+//! from its members with fresh accumulators. That is exact for every aggregate, with no
+//! retraction support. A group left with no members leaves the result.
+//!
 //! **Memory.** Groups are kept in memory while in use and in the state store otherwise. A
 //! group not in memory is loaded on first use (all of a batch's misses in one read).
 //! Changed groups are written back at each checkpoint, and then, beyond the cache's size
@@ -43,7 +52,7 @@ use anyhow::{Result, anyhow, bail};
 use datafusion::arrow::array::{
     Array, ArrayBuilder, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
 };
-use datafusion::arrow::compute::{cast, take};
+use datafusion::arrow::compute::{cast, concat, take, take_record_batch};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Int64Type, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::ScalarValue;
@@ -372,6 +381,9 @@ struct Slot {
     /// The row last sent for it (in Arrow's row format), or `None` while it is not in
     /// the result.
     emitted: Option<Vec<u8>>,
+    /// In a GROUP BY over changes: the current row (in Arrow's row format) of each
+    /// upstream key in the group. Empty otherwise.
+    members: BTreeMap<Key, Vec<u8>>,
     /// Its next change point, if one is scheduled, and the one the store holds.
     due: Option<i64>,
     saved_due: Option<i64>,
@@ -404,7 +416,9 @@ impl Slot {
 
     /// Nothing is left that any future evaluation could count.
     fn empty(&self) -> bool {
-        self.aggs.iter().all(|a| matches!(a, AggState::Ranged(_))) && self.panes.iter().all(Vec::is_empty)
+        self.members.is_empty()
+            && self.aggs.iter().all(|a| matches!(a, AggState::Ranged(_)))
+            && self.panes.iter().all(Vec::is_empty)
     }
 
     /// Drop the panes no evaluation from `watermark` on can count, oldest first (a pane
@@ -431,6 +445,37 @@ impl Slot {
 pub struct Evaluated {
     pub batch: RecordBatch,
     pub times: Int64Array,
+    /// Where a row is not in the result (a group over changes left with no members).
+    /// `None` when every row is.
+    pub present: Option<BooleanArray>,
+}
+
+/// The rows [`GroupAggregate::settle`] decided to write, and, when a GROUP BY over
+/// changes reads them ([`GroupAggregate::feed_changes`]), what each replaced.
+pub struct Settled {
+    /// The rows to write (indexes into the rows settled) and whether each is a delete.
+    pub indexes: UInt32Array,
+    pub deletes: BooleanArray,
+    /// For each written row, its key (in Arrow's row format) and the row it had in the
+    /// result before (`None` if it was not in it, in the row format of the rows sent).
+    /// Empty unless a GROUP BY over changes reads them.
+    keys: Vec<Key>,
+    old: Vec<Option<Vec<u8>>>,
+}
+
+/// Changes to a GROUP BY's result, as the GROUP BY over them reads them: one entry per
+/// upstream key written.
+pub struct Updates {
+    keys: Vec<Key>,
+    /// The new rows, where `deleted` is false (a deleted key has no new row, whatever
+    /// its entry holds).
+    new: RecordBatch,
+    deleted: BooleanArray,
+    /// The old rows, where `had_old` is true.
+    old: RecordBatch,
+    had_old: BooleanArray,
+    /// The time each was evaluated as of.
+    times: Int64Array,
 }
 
 pub struct GroupAggregate {
@@ -471,6 +516,12 @@ pub struct GroupAggregate {
     sent: Option<RowConverter>,
     /// The watermark last seen: no later trigger falls before it.
     watermark: i64,
+    /// It reads another GROUP BY's changes: groups keep members, not aggregate states.
+    over_changes: bool,
+    /// Another GROUP BY reads its changes: [`Self::settle`] keeps what each replaced.
+    feeds: bool,
+    /// Converts the rows it reads (over changes), to keep them as members.
+    input: Option<RowConverter>,
 }
 
 impl GroupAggregate {
@@ -482,6 +533,31 @@ impl GroupAggregate {
         schema: SchemaRef,
         capacity: usize,
     ) -> Result<Self> {
+        Self::create(keys, key_types, aggregates, ranges, schema, capacity, false)
+    }
+
+    /// A GROUP BY over another GROUP BY's changes. Its aggregates are evaluated from the
+    /// members of each group, so their state is never stored and may be of any type.
+    pub fn over_changes(
+        keys: Vec<Arc<dyn PhysicalExpr>>,
+        key_types: Vec<DataType>,
+        aggregates: Aggregates,
+        schema: SchemaRef,
+        capacity: usize,
+    ) -> Result<Self> {
+        let ranges = (0..aggregates.len()).map(|_| None).collect();
+        Self::create(keys, key_types, aggregates, ranges, schema, capacity, true)
+    }
+
+    fn create(
+        keys: Vec<Arc<dyn PhysicalExpr>>,
+        key_types: Vec<DataType>,
+        aggregates: Aggregates,
+        ranges: Vec<Option<Rolling>>,
+        schema: SchemaRef,
+        capacity: usize,
+        over_changes: bool,
+    ) -> Result<Self> {
         for t in &key_types {
             if !state::supported_type(t) {
                 bail!("a GROUP BY key of type {t} cannot be stored yet");
@@ -489,6 +565,9 @@ impl GroupAggregate {
         }
         let aggregates = Aggs::new(aggregates)?;
         for a in 0..aggregates.len() {
+            if over_changes {
+                break;
+            }
             if let Some(t) = aggregates.state_types(a)?.iter().find(|t| !state::encodable(t)) {
                 bail!("an aggregate whose state is {t} cannot be stored yet");
             }
@@ -567,7 +646,20 @@ impl GroupAggregate {
             pending: Vec::new(),
             sent: None,
             watermark: i64::MIN,
+            over_changes,
+            feeds: false,
+            input: None,
         })
+    }
+
+    /// Another GROUP BY reads this one's changes: [`Self::settle`] keeps each written
+    /// key's old row for it.
+    pub fn feed_changes(&mut self) {
+        self.feeds = true;
+    }
+
+    pub fn reads_changes(&self) -> bool {
+        self.over_changes
     }
 
     /// A comparison with the clock in the select list or HAVING.
@@ -588,7 +680,9 @@ impl GroupAggregate {
     }
 
     fn new_slot(&self, key: Key, stored_key: Key) -> Result<Slot> {
-        let aggs = (0..self.aggregates.len())
+        // A group over changes keeps members, not aggregate states.
+        let aggregates = if self.over_changes { 0 } else { self.aggregates.len() };
+        let aggs = (0..aggregates)
             .map(|a| {
                 Ok(match self.rolling[a] {
                     Some(_) => AggState::Ranged(None),
@@ -605,6 +699,7 @@ impl GroupAggregate {
             used: 0,
             as_of: i64::MIN,
             emitted: None,
+            members: BTreeMap::new(),
             due: None,
             saved_due: None,
         })
@@ -917,6 +1012,7 @@ impl GroupAggregate {
         Ok(Evaluated {
             batch: out,
             times: Int64Array::from(trigger),
+            present: None,
         })
     }
 
@@ -1003,6 +1099,7 @@ impl GroupAggregate {
         Ok(Some(Evaluated {
             batch: out,
             times: Int64Array::from(at),
+            present: None,
         }))
     }
 
@@ -1090,15 +1187,11 @@ impl GroupAggregate {
     }
 
     /// Settle the rows last returned, once the operators after the GROUP BY have made
-    /// them `sent` (the sink's rows), with `present` false where HAVING left the key out.
-    /// Returns the rows to write: (row indexes, whether each is a delete). A row the
+    /// them `sent` (the rows leaving it), with `present` false where HAVING left the key
+    /// out. Returns the rows to write: (row indexes, whether each is a delete). A row the
     /// sink already holds unchanged is not written again; a key leaving the result is a
     /// delete; a key not in the result and still out is nothing.
-    pub fn settle(
-        &mut self,
-        sent: &RecordBatch,
-        present: Option<&BooleanArray>,
-    ) -> Result<(UInt32Array, BooleanArray)> {
+    pub fn settle(&mut self, sent: &RecordBatch, present: Option<&BooleanArray>) -> Result<Settled> {
         let converter = match &self.sent {
             Some(c) => c,
             None => {
@@ -1111,9 +1204,12 @@ impl GroupAggregate {
                 self.sent.insert(RowConverter::new(fields)?)
             }
         };
+        let feeds = self.feeds;
         let encoded = converter.convert_columns(sent.columns())?;
         let mut indexes = Vec::new();
         let mut deletes = Vec::new();
+        let mut keys = Vec::new();
+        let mut old = Vec::new();
         for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             let slot = self.slots[id as usize]
                 .as_mut()
@@ -1124,6 +1220,10 @@ impl GroupAggregate {
                 (Some(before), true) if before.as_slice() == row.as_ref() => continue,
                 (None, false) => continue,
                 (_, true) => {
+                    if feeds {
+                        keys.push(slot.key.clone());
+                        old.push(slot.emitted.clone());
+                    }
                     match &mut slot.emitted {
                         Some(before) => {
                             before.clear();
@@ -1135,6 +1235,10 @@ impl GroupAggregate {
                     deletes.push(false);
                 }
                 (Some(_), false) => {
+                    if feeds {
+                        keys.push(slot.key.clone());
+                        old.push(slot.emitted.take());
+                    }
                     slot.emitted = None;
                     indexes.push(i as u32);
                     deletes.push(true);
@@ -1142,7 +1246,177 @@ impl GroupAggregate {
             }
             self.touch(id);
         }
-        Ok((UInt32Array::from(indexes), BooleanArray::from(deletes)))
+        Ok(Settled {
+            indexes: UInt32Array::from(indexes),
+            deletes: BooleanArray::from(deletes),
+            keys,
+            old,
+        })
+    }
+
+    /// What `settled` (from [`Self::settle`], over the rows `sent` with these `times`)
+    /// changed, for the GROUP BY over changes that reads it.
+    pub fn updates(&self, settled: Settled, sent: &RecordBatch, times: &Int64Array) -> Result<Updates> {
+        let converter = self.sent.as_ref().expect("rows were settled");
+        let parser = converter.parser();
+        let decoded = converter.convert_rows(settled.old.iter().flatten().map(|row| parser.parse(row)))?;
+        // One row per change: the old rows decoded, and NULLs where there was none.
+        let mut next = 0u32;
+        let at = UInt32Array::from_iter(settled.old.iter().map(|row| {
+            row.as_ref().map(|_| {
+                next += 1;
+                next - 1
+            })
+        }));
+        let columns = decoded
+            .iter()
+            .map(|c| Ok(take(c, &at, None)?))
+            .collect::<Result<Vec<_>>>()?;
+        let options = RecordBatchOptions::new().with_row_count(Some(settled.old.len()));
+        let old = RecordBatch::try_new_with_options(nullable(&sent.schema()), columns, &options)?;
+        Ok(Updates {
+            keys: settled.keys,
+            new: take_record_batch(sent, &settled.indexes)?,
+            deleted: settled.deletes,
+            old,
+            had_old: BooleanArray::from_iter(settled.old.iter().map(|row| Some(row.is_some()))),
+            times: take(times, &settled.indexes, None)?.as_primitive::<Int64Type>().clone(),
+        })
+    }
+
+    /// Add changes to the GROUP BY's input: move each upstream key from the group of its
+    /// old row to the group of its new one, then evaluate every group touched again from
+    /// its members, as of the latest change that touched it. A group left with no
+    /// members is not in the result.
+    pub fn process_changes(&mut self, updates: &Updates, store: &StateStore, table: &str) -> Result<Evaluated> {
+        assert!(self.over_changes, "only a GROUP BY over changes reads changes");
+        self.batches += 1;
+        let changes = updates.keys.len();
+        let schema = nullable(&updates.new.schema());
+        if self.input.is_none() {
+            let fields = schema.fields().iter().map(|f| SortField::new(f.data_type().clone()));
+            self.input = Some(RowConverter::new(fields.collect())?);
+        }
+        // The changes with a new row, and those with an old one: each row's group.
+        let with_new: Vec<usize> = (0..changes).filter(|&c| !updates.deleted.value(c)).collect();
+        let with_old: Vec<usize> = (0..changes).filter(|&c| updates.had_old.value(c)).collect();
+        let rows_of = |batch: &RecordBatch, of: &[usize]| -> Result<RecordBatch> {
+            let at = UInt32Array::from_iter_values(of.iter().map(|&c| c as u32));
+            let columns = take_record_batch(batch, &at)?.columns().to_vec();
+            let options = RecordBatchOptions::new().with_row_count(Some(of.len()));
+            Ok(RecordBatch::try_new_with_options(schema.clone(), columns, &options)?)
+        };
+        let new = rows_of(&updates.new, &with_new)?;
+        let old = rows_of(&updates.old, &with_old)?;
+        let keys_of = |batch: &RecordBatch| -> Result<Vec<ArrayRef>> {
+            Ok(self
+                .keys
+                .iter()
+                .map(|k| k.evaluate(batch)?.into_array(batch.num_rows()))
+                .collect::<datafusion::common::Result<_>>()?)
+        };
+        let (new_keys, old_keys) = (keys_of(&new)?, keys_of(&old)?);
+        // The new rows' keys, then the old rows', as columns and in row format.
+        let key_columns = new_keys
+            .iter()
+            .zip(&old_keys)
+            .map(|(n, o)| Ok(concat(&[n.as_ref(), o.as_ref()])?))
+            .collect::<Result<Vec<ArrayRef>>>()?;
+        let key_rows = self.converter.convert_columns(&key_columns)?;
+        let mut numbers: HashMap<&[u8], usize, foldhash::fast::RandomState> = HashMap::default();
+        let mut first = Vec::new();
+        let mut group_of = Vec::with_capacity(key_rows.num_rows());
+        for r in 0..key_rows.num_rows() {
+            let next = numbers.len();
+            let g = *numbers.entry(key_rows.row(r).data()).or_insert_with(|| {
+                first.push(r as u32);
+                next
+            });
+            group_of.push(g);
+        }
+        drop(numbers);
+        let groups = first.len();
+        let firsts = UInt32Array::from(first.clone());
+        let key_columns = key_columns
+            .iter()
+            .map(|c| Ok(take(c, &firsts, None)?))
+            .collect::<Result<Vec<_>>>()?;
+        let group_rows: Vec<&[u8]> = first.iter().map(|&r| key_rows.row(r as usize).data()).collect();
+        let ids = self.resolve(&group_rows, &key_columns, store, table)?;
+
+        // Move each key between the groups of its old and new rows.
+        let members = self
+            .input
+            .as_ref()
+            .expect("made above")
+            .convert_columns(new.columns())?;
+        let mut new_group = vec![None; changes];
+        let mut old_group = vec![None; changes];
+        for (r, &c) in with_new.iter().enumerate() {
+            new_group[c] = Some((group_of[r], r));
+        }
+        for (r, &c) in with_old.iter().enumerate() {
+            old_group[c] = Some(group_of[with_new.len() + r]);
+        }
+        let mut times = vec![i64::MIN; groups];
+        for c in 0..changes {
+            let key = &updates.keys[c];
+            let at = updates.times.value(c);
+            if let Some(g) = old_group[c]
+                && new_group[c].is_none_or(|(n, _)| n != g)
+            {
+                let slot = self.slots[ids[g] as usize].as_mut().expect("resolved above");
+                slot.members
+                    .remove(key)
+                    .ok_or_else(|| anyhow!("damaged group: a key is not among the members of its old group"))?;
+                times[g] = times[g].max(at);
+            }
+            if let Some((g, r)) = new_group[c] {
+                let slot = self.slots[ids[g] as usize].as_mut().expect("resolved above");
+                slot.members.insert(key.clone(), members.row(r).as_ref().to_vec());
+                times[g] = times[g].max(at);
+            }
+        }
+        for &id in &ids {
+            self.touch(id);
+        }
+
+        // Evaluate the groups touched: their members in one batch, each group's rows
+        // contiguous, into fresh accumulators.
+        let input = self.input.as_ref().expect("made above");
+        let parser = input.parser();
+        let mut offsets = vec![0usize];
+        let mut rows = Vec::new();
+        for &id in &ids {
+            let slot = self.slots[id as usize].as_ref().expect("resolved above");
+            rows.extend(slot.members.values().map(|row| parser.parse(row)));
+            offsets.push(rows.len());
+        }
+        let total = rows.len();
+        let columns = input.convert_rows(rows)?;
+        let options = RecordBatchOptions::new().with_row_count(Some(total));
+        let batch = RecordBatch::try_new_with_options(schema, columns, &options)?;
+        let inputs = self.aggregates.inputs(&batch, None)?;
+        let mut values: Vec<Column> = (0..self.aggregates.len())
+            .map(|a| self.aggregates.column(a, groups))
+            .collect();
+        for (a, input) in inputs.iter().enumerate() {
+            for g in 0..groups {
+                let mut acc = self.aggregates.create(a)?;
+                let len = offsets[g + 1] - offsets[g];
+                if len > 0 {
+                    self.aggregates.update(a, &mut acc, input, offsets[g], len)?;
+                }
+                self.aggregates.append(a, &mut acc, &mut values[a])?;
+            }
+        }
+        let out = self.output(key_columns, values)?;
+        self.pending = ids;
+        Ok(Evaluated {
+            batch: out,
+            times: Int64Array::from(times),
+            present: Some(BooleanArray::from_iter(offsets.windows(2).map(|w| Some(w[1] > w[0])))),
+        })
     }
 
     /// The table holding the scheduled changes of the groups in `table`.
@@ -1210,7 +1484,7 @@ impl GroupAggregate {
                 self.free.push(id);
                 continue;
             }
-            let bytes = encode_slot(&self.aggregates, &self.families, slot)?;
+            let bytes = encode_slot(&self.aggregates, &self.families, slot, self.over_changes)?;
             store.put(table, slot.stored_key.to_vec(), Some(bytes));
         }
         if self.capacity == 0 {
@@ -1256,8 +1530,10 @@ impl GroupAggregate {
             ScalarValue::Binary(b) => b,
             _ => bail!("damaged group"),
         };
-        let mut aggs = Vec::with_capacity(self.aggregates.len());
-        for a in 0..self.aggregates.len() {
+        // A group over changes stores members, not aggregate states.
+        let stored = if self.over_changes { 0 } else { self.aggregates.len() };
+        let mut aggs = Vec::with_capacity(stored);
+        for a in 0..stored {
             let types = self.aggregates.state_types(a)?;
             let read = |rest: &mut &[u8]| -> Result<Vec<ScalarValue>> {
                 types.iter().map(|t| state::decode_one(rest, t)).collect()
@@ -1301,6 +1577,21 @@ impl GroupAggregate {
             }
             families.push(panes);
         }
+        let mut members = BTreeMap::new();
+        if self.over_changes {
+            let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
+                bail!("damaged group");
+            };
+            for _ in 0..n {
+                let (ScalarValue::Binary(Some(member)), ScalarValue::Binary(Some(row))) = (
+                    state::decode_one(&mut rest, &DataType::Binary)?,
+                    state::decode_one(&mut rest, &DataType::Binary)?,
+                ) else {
+                    bail!("damaged group");
+                };
+                members.insert(Key::from(member), row);
+            }
+        }
         if !rest.is_empty() {
             bail!("damaged group");
         }
@@ -1313,6 +1604,7 @@ impl GroupAggregate {
             used: self.batches,
             as_of,
             emitted,
+            members,
             due: None,
             saved_due: None,
         })
@@ -1332,6 +1624,17 @@ impl GroupAggregate {
     pub fn in_memory(&self) -> usize {
         self.groups.len()
     }
+}
+
+/// `schema` with every field nullable.
+fn nullable(schema: &Schema) -> SchemaRef {
+    Arc::new(Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_nullable(true))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// Append a group's aggregates, as of trigger time `t`, to `columns`.
@@ -1362,7 +1665,7 @@ fn evaluate(
     Ok(())
 }
 
-fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot) -> Result<Vec<u8>> {
+fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot, over_changes: bool) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     state::encode_one(&mut out, &ScalarValue::Int64(Some(slot.as_of)))?;
     state::encode_one(&mut out, &ScalarValue::Binary(slot.emitted.clone()))?;
@@ -1385,6 +1688,14 @@ fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot) -> Resul
             for v in aggregates.state(family.owner, &mut pane.state)? {
                 state::encode_one(&mut out, &v)?;
             }
+        }
+    }
+    // A group over changes: its members (key, row), after nothing else.
+    if over_changes {
+        state::encode_one(&mut out, &ScalarValue::UInt64(Some(slot.members.len() as u64)))?;
+        for (key, row) in &slot.members {
+            state::encode_one(&mut out, &ScalarValue::Binary(Some(key.to_vec())))?;
+            state::encode_one(&mut out, &ScalarValue::Binary(Some(row.clone())))?;
         }
     }
     Ok(out)
