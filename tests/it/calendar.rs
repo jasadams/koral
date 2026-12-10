@@ -465,3 +465,107 @@ mod broker {
         );
     }
 }
+
+mod review {
+    use super::{D0, DAY};
+    use crate::windows::{SOURCE, pipeline, rows, text};
+    use koral::state::StateStore;
+
+    fn sink(columns: &str) -> String {
+        format!(
+            "CREATE TABLE out ({columns}, PRIMARY KEY (k) NOT ENFORCED) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');"
+        )
+    }
+
+    /// A key HAVING removes is a delete, even when its values break the sink's NOT NULL.
+    #[tokio::test]
+    async fn a_deleted_key_is_not_checked_against_not_null() {
+        let script = format!(
+            "{SOURCE}{}
+             INSERT INTO out SELECT k, SUM(v) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) FROM events GROUP BY k
+               HAVING COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) > 0;",
+            sink("k STRING, today_sum BIGINT NOT NULL")
+        );
+        let mut pipeline = pipeline(&script).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(
+            text(&pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap()),
+            ["a|1"]
+        );
+        assert_eq!(text(&pipeline.advance(D0 + DAY, &mut store).unwrap()), ["-a|NULL"]);
+
+        // A key still in the result with a NULL there fails clearly.
+        let kept = script.replace(
+            "HAVING COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) > 0",
+            "HAVING COUNT(*) >= 0",
+        );
+        let mut pipeline = crate::windows::pipeline(&kept).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap();
+        let err = pipeline.advance(D0 + DAY, &mut store).unwrap_err().to_string();
+        assert!(err.contains("NOT NULL"), "{err}");
+    }
+
+    /// The event time after a GROUP BY is only kept current inside comparisons Koral
+    /// can analyse; anything else would go stale, so it is refused.
+    #[tokio::test]
+    async fn uses_of_the_event_time_it_cannot_keep_current_are_refused_after_a_group_by() {
+        for select in [
+            "MAX(CAST(ts AS DATE)) <> EVENT_DATE()",
+            "CASE MAX(CAST(ts AS DATE)) WHEN EVENT_DATE() THEN 'today' ELSE 'earlier' END",
+            "CAST(EVENT_DATE() - MAX(CAST(ts AS DATE)) AS STRING)",
+        ] {
+            let script = format!(
+                "{SOURCE}{}INSERT INTO out SELECT k, {select} FROM events GROUP BY k;",
+                sink("k STRING, x STRING")
+            );
+            let err = pipeline(&script).await.err().map(|e| format!("{e:#}"));
+            let err = err.unwrap_or_else(|| panic!("{select} should be refused"));
+            assert!(err.contains("kept current"), "{select}: {err}");
+        }
+    }
+
+    /// A key with no contributions left is forgotten only once it is out of the result:
+    /// otherwise a later HAVING exit would leave its row in the sink.
+    #[tokio::test]
+    async fn a_key_in_the_result_is_not_forgotten() {
+        let script = format!(
+            "{SOURCE}{}
+             INSERT INTO out SELECT k, SUM(v) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) FROM events GROUP BY k
+               HAVING COALESCE(SUM(v) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()), 0) < 100;",
+            sink("k STRING, today_sum BIGINT")
+        );
+        let mut pipeline = pipeline(&script).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap();
+        assert_eq!(text(&pipeline.advance(D0 + DAY, &mut store).unwrap()), ["a|NULL"]);
+        let meta = pipeline.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        assert_eq!(
+            text(&pipeline.process(rows(&[("a", 500, D0 + DAY)]), &mut store).unwrap()),
+            ["-a|500"]
+        );
+    }
+
+    /// At the end of bounded input (the watermark at its end), ranges with no end still count.
+    #[tokio::test]
+    async fn open_ended_ranges_count_at_the_end_of_input() {
+        let script = format!(
+            "{SOURCE}{}
+             INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) <= EVENT_DATE()),
+               COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) FROM events GROUP BY k;",
+            sink("k STRING, so_far BIGINT, today BIGINT")
+        );
+        let mut pipeline = pipeline(&script).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(
+            text(&pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap()),
+            ["a|1|1"]
+        );
+        assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|1|0"]);
+    }
+}

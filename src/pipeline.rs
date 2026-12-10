@@ -333,10 +333,20 @@ impl Pipeline {
                 );
             }
         }
-        ops.push(Op::Project {
-            exprs,
-            schema: sink.schema.clone(),
-        });
+        // After a continuously updated GROUP BY, rows HAVING leaves out are deletes,
+        // which carry only the key: NOT NULL is checked on the rest (in finish_group),
+        // so the columns themselves may hold NULL.
+        let schema = match builder.updated {
+            Some(_) => Arc::new(Schema::new(
+                sink.schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone().with_nullable(true))
+                    .collect::<Vec<_>>(),
+            )),
+            None => sink.schema.clone(),
+        };
+        ops.push(Op::Project { exprs, schema });
         let not_null = sink
             .schema
             .fields()
@@ -420,7 +430,6 @@ impl Pipeline {
     /// Run a continuously updated GROUP BY's rows (operator `i`'s) through the operators
     /// after it (projections and HAVING), then keep only what changes the sink.
     fn finish_group(&mut self, i: usize, evaluated: Evaluated, store: &mut StateStore) -> Result<Option<Changes>> {
-        let last = self.ops.len() - 1;
         let mut rows = Rows {
             batch: evaluated.batch,
             times: Some(evaluated.times),
@@ -445,7 +454,20 @@ impl Pipeline {
                 });
                 continue;
             }
-            rows = self.run(j, rows, store, j == last)?;
+            // NOT NULL is checked below, on the keys still in the result: a delete
+            // carries only the key.
+            rows = self.run(j, rows, store, false)?;
+        }
+        for (c, name) in &self.not_null {
+            let column = rows.batch.column(*c);
+            let violated = (0..column.len())
+                .any(|r| column.is_null(r) && present.as_ref().is_none_or(|p| p.is_valid(r) && p.value(r)));
+            if violated {
+                bail!(
+                    "column '{name}' of {} is NOT NULL but the query produced NULL",
+                    self.sink
+                );
+            }
         }
         let Op::Group(group) = &mut self.ops[i] else {
             unreachable!()

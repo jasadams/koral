@@ -67,6 +67,17 @@ pub struct Watch {
 
 type Range = (i64, i64);
 
+/// Whether trigger time `t` is in `range`. `i64::MIN` and `i64::MAX` are open ends, so a
+/// range with no end holds even at the end of input (the watermark at `i64::MAX`).
+fn holds(range: &Range, t: i64) -> bool {
+    range.0 <= t && (t < range.1 || range.1 == i64::MAX)
+}
+
+/// Whether `t` is a real change point (not an open end).
+fn finite(t: &i64) -> bool {
+    *t != i64::MIN && *t != i64::MAX
+}
+
 enum AggState {
     /// Every row counts, whenever the key is evaluated.
     Total(Box<dyn Accumulator>),
@@ -96,7 +107,7 @@ struct Current {
 impl Ranged {
     /// The value as of trigger time `t`.
     fn evaluate(&mut self, aggregates: &Aggregates, a: usize, t: i64) -> Result<ScalarValue> {
-        let valid = self.current.as_ref().is_some_and(|c| c.from <= t && t < c.until);
+        let valid = self.current.as_ref().is_some_and(|c| holds(&(c.from, c.until), t));
         if !valid {
             // Combine the buckets in range, and find the times around `t` where that
             // set changes.
@@ -104,14 +115,14 @@ impl Ranged {
             let mut combined = aggregates.create(a)?;
             let (mut from, mut until) = (i64::MIN, i64::MAX);
             for (range, bucket) in self.buckets.iter_mut() {
-                for boundary in [range.0, range.1] {
+                for boundary in [range.0, range.1].into_iter().filter(finite) {
                     if boundary <= t {
                         from = from.max(boundary);
                     } else {
                         until = until.min(boundary);
                     }
                 }
-                if range.0 <= t && t < range.1 {
+                if holds(range, t) {
                     aggregates.merge_one(a, &mut combined, bucket)?;
                     set.push(*range);
                 }
@@ -149,20 +160,22 @@ impl Ranged {
         let Some(current) = &mut self.current else {
             return Ok(());
         };
-        if !(current.from <= at && at < current.until) {
+        if !holds(&(current.from, current.until), at) {
             // Rebuilt when evaluated.
             self.current = None;
             return Ok(());
         }
-        let in_range = range.0 <= at && at < range.1;
+        let in_range = holds(&range, at);
         if new {
             if in_range {
                 current.set.push(range);
                 current.from = current.from.max(range.0);
-                current.until = current.until.min(range.1);
+                if finite(&range.1) {
+                    current.until = current.until.min(range.1);
+                }
             } else if range.0 > at {
                 current.until = current.until.min(range.0);
-            } else {
+            } else if finite(&range.1) {
                 current.from = current.from.max(range.1);
             }
         }
@@ -172,11 +185,27 @@ impl Ranged {
         Ok(())
     }
 
+    /// Drop every bucket whose range ended by `watermark` (at checkpoints: the hot path
+    /// uses [`Self::prune`]).
+    fn prune_all(&mut self, watermark: i64) {
+        let before = self.buckets.len();
+        self.buckets
+            .retain(|range, _| range.1 > watermark || range.1 == i64::MAX);
+        if self.buckets.len() != before
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.set.iter().any(|r| !self.buckets.contains_key(r)))
+        {
+            self.current = None;
+        }
+    }
+
     /// Drop buckets whose range ended by `watermark`, oldest first (a bucket left behind
-    /// a live one is never counted again, so it only waits).
+    /// a live one is never counted again, so it only waits for [`Self::prune_all`]).
     fn prune(&mut self, watermark: i64) {
         while let Some((range, _)) = self.buckets.first_key_value() {
-            if range.1 > watermark {
+            if range.1 > watermark || range.1 == i64::MAX {
                 break;
             }
             let range = *range;
@@ -213,6 +242,7 @@ impl Slot {
                 AggState::Ranged(r) => Some(r.buckets.keys().flat_map(|(lo, hi)| [*lo, *hi])),
             })
             .flatten()
+            .filter(finite)
     }
 
     /// The next time a bucket enters or leaves a range, after the last evaluation.
@@ -223,6 +253,7 @@ impl Slot {
                 AggState::Total(_) => None,
                 AggState::Ranged(r) => r.current.as_ref().map(|c| c.until),
             })
+            .filter(finite)
             .min()
     }
 
@@ -276,6 +307,8 @@ pub struct GroupAggregate {
     pending: Vec<Vec<u8>>,
     /// Converts the rows sent to the sink, to compare them with what was sent before.
     sent: Option<RowConverter>,
+    /// The watermark last seen: no later trigger falls before it.
+    watermark: i64,
 }
 
 impl GroupAggregate {
@@ -312,6 +345,7 @@ impl GroupAggregate {
             index_changes: HashMap::new(),
             pending: Vec::new(),
             sent: None,
+            watermark: i64::MIN,
         })
     }
 
@@ -385,6 +419,7 @@ impl GroupAggregate {
     ) -> Result<Evaluated> {
         let n = batch.num_rows();
         self.batches += 1;
+        self.watermark = self.watermark.max(watermark);
         let keys = self
             .keys
             .iter()
@@ -522,7 +557,7 @@ impl GroupAggregate {
                         clock::intersect(range, t.term.holds(v[r as usize].expect("known")))
                     });
                     // Empty, or over before any later trigger.
-                    if range.0 < range.1 && range.1 > watermark {
+                    if range.0 < range.1 && (range.1 > watermark || range.1 == i64::MAX) {
                         let slot = self
                             .groups
                             .get_mut(rows.row(first[g as usize] as usize).as_ref())
@@ -581,6 +616,7 @@ impl GroupAggregate {
     /// Re-evaluate the keys whose result changes by `watermark`, each as of its last change
     /// point, and return their rows.
     pub fn maintain(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<Option<Evaluated>> {
+        self.watermark = self.watermark.max(watermark);
         let mut due = Vec::new();
         while let Some(first) = self.index.first() {
             if first.0 > watermark {
@@ -811,7 +847,13 @@ impl GroupAggregate {
                 continue;
             };
             slot.dirty = false;
-            if slot.empty() && !self.due_of.contains_key(&slot.stored_key) {
+            for a in &mut slot.aggs {
+                if let AggState::Ranged(r) = a {
+                    r.prune_all(self.watermark);
+                }
+            }
+            // A key still in the result keeps its record of the row the sink holds.
+            if slot.empty() && slot.emitted.is_none() && !self.due_of.contains_key(&slot.stored_key) {
                 // Nothing left to count: the key is forgotten. Should it come back, it
                 // starts again from nothing, as its result would be.
                 store.put(table, slot.stored_key.clone(), None);

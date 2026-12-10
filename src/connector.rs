@@ -590,6 +590,16 @@ impl KafkaSink {
     }
 }
 
+impl Drop for KafkaSink {
+    /// A send still running when the job stops (by an error, or stopped in-process) is
+    /// abandoned: it was not acknowledged, so its input is read again on restart.
+    fn drop(&mut self) {
+        if let Some(sending) = self.in_flight.take() {
+            sending.abort();
+        }
+    }
+}
+
 /// One JSON object per row.
 fn encode_json(batch: &RecordBatch) -> Result<Vec<Option<Bytes>>> {
     let mut buf = Vec::new();

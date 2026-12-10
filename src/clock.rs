@@ -12,7 +12,7 @@
 use anyhow::{Result, bail};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::{Between, BinaryExpr, Cast, Expr, Operator};
 
 pub const DAY: i64 = 86_400_000;
@@ -312,10 +312,40 @@ pub fn comparisons(expr: &Expr) -> Result<Vec<Term>> {
             }
         }
     })?;
-    match error {
-        Some(e) => Err(e),
-        None => Ok(out),
+    if let Some(e) = error {
+        return Err(e);
     }
+    // Anything else would read the event's time once and go stale: refuse it.
+    let rest = expr
+        .clone()
+        .transform_down(|e| {
+            let covered = match &e {
+                Expr::BinaryExpr(BinaryExpr { left, op, right }) if uses_clock(&e) => {
+                    matches!(term(left, op, right), Ok(Some(_)))
+                }
+                Expr::Between(Between { expr: v, low, high, .. }) if uses_clock(&e) => {
+                    matches!(term(v, &Operator::GtEq, low), Ok(Some(_)))
+                        && matches!(term(v, &Operator::LtEq, high), Ok(Some(_)))
+                }
+                _ => false,
+            };
+            Ok(if covered {
+                Transformed::new(
+                    Expr::Literal(ScalarValue::Boolean(Some(true)), None),
+                    true,
+                    TreeNodeRecursion::Jump,
+                )
+            } else {
+                Transformed::no(e)
+            })
+        })?
+        .data;
+    if uses_clock(&rest) {
+        bail!(
+            "after a GROUP BY, EVENT_DATE() and EVENT_TIMESTAMP() are kept current only in comparisons `value <op> EVENT_DATE()` or `EVENT_TIMESTAMP()` plus or minus a constant (=, <, <=, >, >=, BETWEEN); {expr} uses them otherwise"
+        );
+    }
+    Ok(out)
 }
 
 /// The intersection of half-lines and segments `[lo, hi)`.
