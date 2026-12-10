@@ -46,19 +46,21 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     let mut pipelines = Vec::new();
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for (i, insert) in job.inserts.iter().enumerate() {
-        let (mut pipeline, used) = Pipeline::build(&state, &job, &insert.plan, &job.tables[&insert.sink])?;
-        pipeline.insert = i;
-        // Each state table and MERGE view belongs to one INSERT for now, so writes
-        // happen in one order. Sharing them between INSERTs comes in a later milestone.
-        for name in used {
-            if let Some(other) = owners.insert(name.clone(), insert.sink.clone()) {
-                bail!(
-                    "{name} is used by both INSERT INTO {other} and INSERT INTO {}; one INSERT per state table is supported for now",
-                    insert.sink
-                );
+        for (b, branch) in crate::pipeline::branches(&insert.plan)?.iter().enumerate() {
+            let (mut pipeline, used) = Pipeline::build(&state, &job, branch, &job.tables[&insert.sink])?;
+            pipeline.insert = format!("{i}.{b}");
+            // Each state table and MERGE view belongs to one INSERT for now, so writes
+            // happen in one order. Sharing them between INSERTs comes in a later milestone.
+            for name in used {
+                if let Some(other) = owners.insert(name.clone(), insert.sink.clone()) {
+                    bail!(
+                        "{name} is used by both INSERT INTO {other} and INSERT INTO {}; one INSERT per state table is supported for now",
+                        insert.sink
+                    );
+                }
             }
+            pipelines.push(pipeline);
         }
-        pipelines.push(pipeline);
     }
     for (name, table) in &job.tables {
         if let Some(key) = &table.primary_key

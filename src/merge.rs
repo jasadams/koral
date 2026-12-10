@@ -62,6 +62,8 @@ pub struct MergeDef {
     returning: Vec<Returned>,
     /// The view's output schema.
     pub schema: SchemaRef,
+    /// It calls `EVENT_TIMESTAMP()` or `EVENT_DATE()`.
+    pub uses_event_time: bool,
 }
 
 fn nullable(fields: &Fields) -> Fields {
@@ -109,8 +111,12 @@ impl MergeDef {
             &Schema::new(target_fields.clone()),
         )?)?;
         let eval_schema = Arc::new(combined.as_arrow().clone());
+        let uses_event_time = std::cell::Cell::new(false);
         let compile = |expr: &Expr, schema: &DFSchema| -> Result<Arc<dyn PhysicalExpr>> {
             let logical = state.create_logical_expr(&expr.to_string(), schema)?;
+            if crate::event_time::uses(&logical) {
+                uses_event_time.set(true);
+            }
             Ok(state.create_physical_expr(logical, schema)?)
         };
 
@@ -272,6 +278,7 @@ impl MergeDef {
             clauses,
             returning,
             schema: Arc::new(Schema::new(fields)),
+            uses_event_time: uses_event_time.get(),
         })
     }
 

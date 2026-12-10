@@ -2,6 +2,9 @@
 //!
 //! The broker tests need KORAL_TEST_BROKER set to a Kafka-compatible broker.
 
+mod event_time;
+mod formats;
+mod functions;
 mod identity;
 mod kafka;
 mod merge;

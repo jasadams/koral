@@ -6,14 +6,14 @@ use koral::pipeline::{Pipeline, Rows};
 use koral::state::StateStore;
 use std::sync::Arc;
 
-const SOURCE: &str = "
+pub(crate) const SOURCE: &str = "
     CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
       WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json');
 ";
 
-const MIN: i64 = 60_000;
+pub(crate) const MIN: i64 = 60_000;
 
-async fn pipeline(script: &str) -> koral::Result<Pipeline> {
+pub(crate) async fn pipeline(script: &str) -> koral::Result<Pipeline> {
     let job = koral::plan(script).await?;
     let insert = &job.inserts[0];
     let (pipeline, _) = Pipeline::build(&job.context.state(), &job, &insert.plan, &job.tables[&insert.sink])?;
@@ -21,7 +21,7 @@ async fn pipeline(script: &str) -> koral::Result<Pipeline> {
 }
 
 /// Rows of (key, value, event time in ms).
-fn rows(rows: &[(&str, i64, i64)]) -> Rows {
+pub(crate) fn rows(rows: &[(&str, i64, i64)]) -> Rows {
     let job_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
         datafusion::arrow::datatypes::Field::new("k", DataType::Utf8View, false),
         datafusion::arrow::datatypes::Field::new("v", DataType::Int64, true),
@@ -52,7 +52,7 @@ fn rows(rows: &[(&str, i64, i64)]) -> Rows {
 }
 
 /// Each output row as text, columns joined by '|'.
-fn text(batches: &[RecordBatch]) -> Vec<String> {
+pub(crate) fn text(batches: &[RecordBatch]) -> Vec<String> {
     let mut out = Vec::new();
     for batch in batches {
         let columns: Vec<_> = batch

@@ -10,6 +10,7 @@
 //! and emit closed windows when the watermark advances (see [`crate::window`]).
 //! Rows carry their event times alongside them.
 
+use crate::event_time;
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
@@ -113,14 +114,59 @@ fn int64(array: ArrayRef) -> Int64Array {
 pub struct Pipeline {
     pub source: String,
     pub sink: String,
-    /// The position of its INSERT in the script, which names its stored window state.
-    pub insert: usize,
+    /// The position of its INSERT in the script and of its branch in that INSERT's
+    /// `UNION ALL`s ("2.0"), which names its stored window state.
+    pub insert: String,
     ops: Vec<Op>,
     not_null: Vec<(usize, String)>,
     /// Describes each window operator's query, stored with its state.
     definitions: Vec<(usize, String)>,
     /// The watermark the pipeline has seen; rows behind it are late for windows.
     watermark: i64,
+}
+
+/// Split a plan at each `UNION ALL` into one plan per branch, each run by a pipeline of
+/// its own. A branch is renamed to the union's output columns, so the operators above
+/// the union apply to it unchanged.
+pub fn branches(plan: &LogicalPlan) -> Result<Vec<LogicalPlan>> {
+    if let LogicalPlan::Union(union) = plan {
+        let mut out = Vec::new();
+        for input in &union.inputs {
+            for branch in branches(input)? {
+                let columns = branch.schema().columns().into_iter().map(Expr::Column).collect();
+                out.push(LogicalPlan::Projection(
+                    datafusion::logical_expr::Projection::try_new_with_schema(
+                        columns,
+                        Arc::new(branch),
+                        union.schema.clone(),
+                    )?,
+                ));
+            }
+        }
+        return Ok(out);
+    }
+    let inputs = plan.inputs();
+    let mut combinations: Vec<Vec<LogicalPlan>> = vec![Vec::new()];
+    for input in inputs {
+        let split = branches(input)?;
+        combinations = combinations
+            .into_iter()
+            .flat_map(|prefix| {
+                split.iter().map(move |b| {
+                    let mut c = prefix.clone();
+                    c.push(b.clone());
+                    c
+                })
+            })
+            .collect();
+    }
+    if combinations.len() == 1 && combinations[0].iter().zip(plan.inputs()).all(|(a, b)| a == b) {
+        return Ok(vec![plan.clone()]);
+    }
+    combinations
+        .into_iter()
+        .map(|inputs| Ok(plan.with_new_exprs(plan.expressions(), inputs)?))
+        .collect()
 }
 
 /// What a pipeline reads from the job's tables while being built.
@@ -131,6 +177,10 @@ struct Builder<'a> {
     used: BTreeSet<String>,
     /// (operator index, description) of each window operator.
     definitions: Vec<(usize, String)>,
+    /// The source declares event time (`WATERMARK FOR`).
+    event_time: bool,
+    /// A window operator is upstream of what is being built: its rows are aggregates.
+    windowed: bool,
 }
 
 impl Pipeline {
@@ -147,6 +197,8 @@ impl Pipeline {
             job,
             used: BTreeSet::new(),
             definitions: Vec::new(),
+            event_time: false,
+            windowed: false,
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -191,7 +243,7 @@ impl Pipeline {
         let pipeline = Pipeline {
             source,
             sink: sink.name.clone(),
-            insert: 0,
+            insert: "0.0".to_string(),
             ops,
             not_null,
             definitions,
@@ -302,11 +354,11 @@ impl Pipeline {
             .times
             .as_ref()
             .ok_or_else(|| anyhow!("a window needs event time"))?;
-        let prepared = match &mut self.ops[i] {
-            Op::Window(w) => w.prepare(&rows.batch, times)?,
-            Op::GroupBy(g) => g.prepare(&rows.batch, times)?,
+        let prepared = event_time::with_times(Some(times), || match &mut self.ops[i] {
+            Op::Window(w) => w.prepare(&rows.batch, times),
+            Op::GroupBy(g) => g.prepare(&rows.batch, times),
             _ => unreachable!(),
-        };
+        })?;
         let mut out = Vec::new();
         let mut late = 0;
         for row in 0..rows.batch.num_rows() {
@@ -409,6 +461,10 @@ impl Pipeline {
     /// Run one operator (not a window). `last` marks the sink projection, where NOT NULL
     /// is checked.
     fn run(&self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
+        event_time::with_times(rows.times.as_ref(), || self.run_op(i, &rows, store, last))
+    }
+
+    fn run_op(&self, i: usize, rows: &Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
         let batch = &rows.batch;
         Ok(match &self.ops[i] {
             Op::Filter(predicate) => {
@@ -445,7 +501,7 @@ impl Pipeline {
                 rows.map(looked_up, |t| Ok(t.slice(0, n)))?
             }
             Op::Merge(merge) => rows.map(merge.apply(batch, store)?, |t| Ok(t.clone()))?,
-            Op::Unnest(unnest) => unnest.run(&rows)?,
+            Op::Unnest(unnest) => unnest.run(rows)?,
             Op::Window(_) | Op::GroupBy(_) => unreachable!("windows buffer rows"),
         })
     }
@@ -584,11 +640,15 @@ impl Builder<'_> {
                     self.used.insert(name.clone());
                     self.used.insert(merge.target.name.clone());
                     let source = self.build(&merge.source_plan, ops)?;
+                    if merge.uses_event_time {
+                        self.check_event_time()?;
+                    }
                     ops.push(Op::Merge(merge.clone()));
                     source
                 } else if self.job.tables.get(&name).is_some_and(|t| t.primary_key.is_some()) {
                     bail!("state table {name} can only be read by a key lookup join or written by MERGE");
                 } else {
+                    self.event_time = self.job.tables[&name].event_time.is_some();
                     name
                 };
                 for filter in &scan.filters {
@@ -677,6 +737,9 @@ impl Builder<'_> {
             }
             keys.push(self.compile(group, input)?);
         }
+        if aggregate.aggr_expr.iter().any(event_time::uses) {
+            self.check_event_time()?;
+        }
         let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input)?;
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
         let op = match (kind, window_key) {
@@ -689,6 +752,7 @@ impl Builder<'_> {
         let description = format!("{}", LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema());
         self.definitions.push((ops.len(), description));
         ops.push(op);
+        self.windowed = true;
         Ok(source)
     }
 
@@ -776,6 +840,22 @@ impl Builder<'_> {
     ///   Flink renames the duplicate.
     /// - In state-table keys `-0.0` and `0.0` differ and `NaN` equals `NaN`, as DataFusion compares them.
     fn compile(&self, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
+        if event_time::uses(expr) {
+            self.check_event_time()?;
+        }
         Ok(self.state.create_physical_expr(expr.clone(), schema)?)
+    }
+
+    /// `EVENT_TIMESTAMP()` and `EVENT_DATE()` need a triggering event with an event time.
+    fn check_event_time(&self) -> Result<()> {
+        if !self.event_time {
+            bail!("EVENT_TIMESTAMP() and EVENT_DATE() need the source to declare WATERMARK FOR");
+        }
+        if self.windowed {
+            bail!(
+                "EVENT_TIMESTAMP() and EVENT_DATE() are not available on a window's output, whose rows are not events; select the window's start or end instead"
+            );
+        }
+        Ok(())
     }
 }

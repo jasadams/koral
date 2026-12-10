@@ -24,25 +24,28 @@ realistic example workloads along the way:
 | 1 | Kafka in and out, JSON, `WHERE` and projections with any DataFusion function, checkpointed offsets | Arcstream's `unified` and `merges` jobs | **Done** |
 | 2 | `CREATE STATE TABLE`, key lookups, `MERGE ... RETURNING`, durable state | Arcstream's `identity` job | **Done** |
 | 3 | Event time (`WATERMARK FOR`), session windows, grouped `FIRST_VALUE`/`LAST_VALUE`, `ARRAY_AGG`, `UNNEST` | Arcstream's `sessions` job | **Done** |
-| 4 | Registered Rust functions, timer windows | Arcstream's `profiles` jobs | Next |
+| 4 | Registered Rust functions, timer windows | Arcstream's `profiles` jobs | **Done** |
 | 5 | A complete multi-job application running on Koral | Arcstream end to end | |
 
 **What runs today:**
 
 - **Tables:** `CREATE [TEMPORARY] TABLE` with Flink's DDL and options:
   - `connector` = `kafka`;
-  - `format` = `json`;
+  - `format` = `json` (one JSON object per record) or `raw` (the whole record value is the table's one STRING or BYTES column; a record without a value is NULL);
   - `topic`;
   - `properties.bootstrap.servers`;
   - `scan.startup.mode` (`earliest-offset` or `latest-offset`);
   - `scan.bounded.mode` (`latest-offset`, for jobs that finish);
   - `sink.partitioner` (`fixed`, Flink's default, or `round-robin`).
-- **Source columns:** besides the JSON fields, a table that is read may declare
+- **Source columns:** besides the columns its records hold, a table that is read may declare
   - computed columns: `name TYPE GENERATED ALWAYS AS (expression) STORED`, computed from the record's fields and metadata;
   - record metadata: `name TYPE METADATA FROM 'offset' | 'partition' | 'timestamp' [VIRTUAL]`;
   - event time: `WATERMARK FOR column AS expression`, on a `TIMESTAMP(p)` column with `p` from 0 to 3, as in Flink. The watermark is the highest value of the expression seen per partition, and the lowest of those across partitions; a bounded source moves it to the end of time when it finishes.
 - **Views:** `CREATE VIEW`.
-- **Queries:** any number of `INSERT INTO sink SELECT ... FROM source [WHERE ...]`. Every scalar function DataFusion provides works, the select list binds to the sink by position, and a value is cast to the sink's column type where needed.
+- **Queries:** any number of `INSERT INTO sink SELECT ... FROM source [WHERE ...]`. Every scalar function DataFusion provides works, the select list binds to the sink by position, and a value is cast to the sink's column type where needed. `UNION ALL` combines queries into one sink; each branch runs on its own.
+- **SQL/JSON:** `JSON_VALUE(json, path)` and `JSON_QUERY(json, path)` with their default behaviour (NULL when the path finds nothing or the input is not JSON). Paths are lax mode with member and array-element accessors (`$.a.b`, `$.items[0]`, `$['a b']`); wildcards, filters, `strict`, `RETURNING` and `ON EMPTY`/`ON ERROR` are refused. Cast the result for another type.
+- **Event time in expressions:** `EVENT_TIMESTAMP()` is the triggering event's `WATERMARK FOR` column value, and `EVENT_DATE()` its UTC date. They work in queries, MERGEs and window aggregates, and are refused on a source without `WATERMARK FOR` and on a window's output.
+- **Application functions:** an application can add its own typed Rust scalar functions and call them from any expression, MERGEs included. It builds its own binary around Koral's command line ([examples/custom_function.rs](examples/custom_function.rs)) or calls `koral::plan_with`. Delivery is at-least-once, so after a crash a function runs again on the rows read since the last checkpoint.
 - **Windows:** `GROUP BY keys, SESSION(INTERVAL ...) AS w` or `TUMBLE(INTERVAL ...)` on a source with `WATERMARK FOR`.
   - Every DataFusion aggregate works, with `ORDER BY`, `FILTER (WHERE ...)` and `DISTINCT`, for example `FIRST_VALUE(x ORDER BY seq)`, `LAST_VALUE`, `ARRAY_AGG`, `COUNT`, `MAX`.
   - Grouped `FIRST_VALUE` and `LAST_VALUE` order by event time first (SQL.md); their own `ORDER BY` only breaks ties, and when everything ties `FIRST_VALUE` keeps the first row to arrive and `LAST_VALUE` the latest.
@@ -65,7 +68,7 @@ realistic example workloads along the way:
   - **At-least-once delivery:** source offsets are checkpointed only after the rows they produced have been acknowledged by Kafka. A job restarted after a crash may write some rows again.
   - State-table rows, open windows, watermarks and source offsets are committed together in one transaction in `state.redb`, so after a crash the state always matches the position the job resumes from. A window query changed since its state was stored is refused.
   - After a clean stop it resumes exactly where it stopped.
-- **Refused clearly rather than run wrongly:** anything not built yet, for example `GROUP BY` without a window, windows sized in months, joins other than state-table lookups, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
+- **Refused clearly rather than run wrongly:** anything not built yet, for example `GROUP BY` without a window, windows sized in months, `JSON_TABLE`, `JSON_OBJECT`/`JSON_OBJECTAGG`, joins other than state-table lookups, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
 
 **Known shortcomings**, documented next to the code:
 
@@ -98,14 +101,17 @@ writes a final checkpoint, and the next run with the same `--state-dir` resumes 
 
 ```
 src/
-  main.rs        command line
+  main.rs        the koral binary
+  cli.rs         command line, also for applications' own binaries
   sql.rs         script -> table definitions and DataFusion logical plans
   pipeline.rs    logical plan -> streaming operators (expressions compiled by DataFusion)
   merge.rs       MERGE ... RETURNING views
   window.rs      event-time windows and their aggregates
+  event_time.rs  EVENT_TIMESTAMP() and EVENT_DATE()
+  json.rs        JSON_VALUE and JSON_QUERY
   state.rs       state tables and offsets in redb, committed together at checkpoints
   job.rs         the run loop and checkpoints
-  connector.rs   Kafka sources and sinks, JSON format
+  connector.rs   Kafka sources and sinks, JSON and raw formats
   kafka.rs       a small pure-Rust Kafka client (metadata, offsets, fetch, produce)
 ```
 

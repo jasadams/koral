@@ -1,13 +1,13 @@
-//! Kafka sources and sinks with the JSON format, configured with Flink's option names.
+//! Kafka sources and sinks with the JSON and raw formats, configured with Flink's option names.
 
 use crate::kafka::{Client, Record, StartOffset};
 use crate::sql::ColumnSource;
 use crate::sql::TableDef;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, TimestampMillisecondArray,
-    new_null_array,
+    Array, ArrayRef, AsArray, BinaryArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
+    TimestampMillisecondArray, new_null_array,
 };
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -33,19 +33,56 @@ const KAFKA_OPTIONS: &[&str] = &[
     "sink.partitioner",
 ];
 
-fn validate(table: &TableDef) -> Result<()> {
+/// How a record value holds a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// One JSON object, its fields named as the columns.
+    Json,
+    /// The whole value is the row's one column, as in Flink's `raw` format: a STRING
+    /// (UTF-8) or BYTES column, NULL for a record without a value.
+    Raw,
+}
+
+/// Check a table's options, and that its `value_columns` (the columns its record
+/// values hold) suit its format.
+fn validate(table: &TableDef, value_columns: &[usize]) -> Result<Format> {
     if table.option("connector")? != "kafka" {
         bail!("table {}: only the 'kafka' connector is supported", table.name);
-    }
-    if table.option("format")? != "json" {
-        bail!("table {}: only the 'json' format is supported", table.name);
     }
     for key in table.options.keys() {
         if !KAFKA_OPTIONS.contains(&key.as_str()) {
             bail!("table {}: option '{key}' is not supported", table.name);
         }
     }
-    Ok(())
+    match table.option("format")? {
+        "json" => Ok(Format::Json),
+        "raw" => {
+            let [column] = value_columns else {
+                bail!(
+                    "table {}: the 'raw' format holds exactly one column, not {}",
+                    table.name,
+                    value_columns.len()
+                );
+            };
+            let field = table.schema.field(*column);
+            if !matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Binary | DataType::BinaryView
+            ) {
+                bail!(
+                    "table {}: the 'raw' format's column {} must be STRING or BYTES, not {}",
+                    table.name,
+                    field.name(),
+                    field.data_type()
+                );
+            }
+            Ok(Format::Raw)
+        }
+        other => bail!(
+            "table {}: format '{other}' is not supported; use 'json' or 'raw'",
+            table.name
+        ),
+    }
 }
 
 /// Shared Kafka clients, one per bootstrap address.
@@ -82,7 +119,8 @@ pub struct KafkaSource {
     client: Arc<Client>,
     topic: String,
     schema: SchemaRef,
-    /// The columns read from the JSON value.
+    format: Format,
+    /// The columns read from the record value.
     value_schema: SchemaRef,
     value_columns: Vec<usize>,
     metadata: Vec<(usize, String)>,
@@ -107,7 +145,6 @@ impl KafkaSource {
         restored_watermarks: Option<&BTreeMap<i32, i64>>,
         state: &SessionState,
     ) -> Result<Self> {
-        validate(table)?;
         let client = clients.get(table)?;
         let topic = table.option("topic")?.to_string();
         let start = match table.options.get("scan.startup.mode").map(String::as_str) {
@@ -155,6 +192,7 @@ impl KafkaSource {
                 }
             }
         }
+        let format = validate(table, &value_columns)?;
         let value_schema = Arc::new(table.schema.project(&value_columns)?);
         let event_time = match &table.event_time {
             Some(e) => Some((e.column, state.create_physical_expr(e.watermark.clone(), &df_schema)?)),
@@ -165,6 +203,7 @@ impl KafkaSource {
             client,
             topic,
             schema: table.schema.clone(),
+            format,
             value_schema,
             value_columns,
             metadata,
@@ -237,7 +276,11 @@ impl KafkaSource {
             next = next.min(end[&partition]);
         }
         let context = || format!("decode {}-{partition} at offset {offset}", self.topic);
-        let values = decode_json(&self.value_schema, &records).with_context(context)?;
+        let values = match self.format {
+            Format::Json => decode_json(&self.value_schema, &records),
+            Format::Raw => decode_raw(&self.value_schema, &records),
+        }
+        .with_context(context)?;
         let batch = self.complete(values, &records, partition).with_context(context)?;
         let (times, watermarks) = match &self.event_time {
             None => (None, None),
@@ -367,9 +410,40 @@ fn decode_json(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
     })
 }
 
-/// Writes rows to one Kafka topic as JSON values.
+/// Decode record values as one raw column each. A STRING column needs valid UTF-8.
+fn decode_raw(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
+    let field = schema.field(0);
+    let values: ArrayRef = match field.data_type() {
+        DataType::Binary | DataType::BinaryView => {
+            let binary: BinaryArray = records.iter().map(|r| r.value.as_deref()).collect();
+            cast(&binary, field.data_type())?
+        }
+        _ => {
+            let text = records
+                .iter()
+                .map(|r| {
+                    r.value
+                        .as_deref()
+                        .map(|v| {
+                            std::str::from_utf8(v)
+                                .map_err(|_| anyhow!("record at offset {} is not valid UTF-8", r.offset))
+                        })
+                        .transpose()
+                })
+                .collect::<Result<StringArray>>()?;
+            cast(&text, field.data_type())?
+        }
+    };
+    if !field.is_nullable() && values.null_count() > 0 {
+        bail!("a record without a value, but column {} is NOT NULL", field.name());
+    }
+    Ok(RecordBatch::try_new(schema.clone(), vec![values])?)
+}
+
+/// Writes rows to one Kafka topic as JSON or raw values.
 pub struct KafkaSink {
     pub table: String,
+    format: Format,
     client: Arc<Client>,
     topic: String,
     partitions: i32,
@@ -379,7 +453,7 @@ pub struct KafkaSink {
 
 impl KafkaSink {
     pub async fn open(table: &TableDef, clients: &mut Clients) -> Result<Self> {
-        validate(table)?;
+        let format = validate(table, &(0..table.schema.fields().len()).collect::<Vec<_>>())?;
         for key in ["scan.startup.mode", "scan.bounded.mode"] {
             if table.options.contains_key(key) {
                 bail!(
@@ -407,6 +481,7 @@ impl KafkaSink {
         };
         Ok(KafkaSink {
             table: table.name.clone(),
+            format,
             client,
             topic,
             partitions,
@@ -420,25 +495,20 @@ impl KafkaSink {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        let mut buf = Vec::new();
-        {
-            let mut writer = arrow_json::WriterBuilder::new()
-                .with_explicit_nulls(true)
-                .build::<_, arrow_json::writer::LineDelimited>(&mut buf);
-            writer.write(batch)?;
-            writer.finish()?;
-        }
+        let values = match self.format {
+            Format::Json => encode_json(batch)?,
+            Format::Raw => encode_raw(batch)?,
+        };
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as i64;
-        let records: Vec<Record> = buf
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| Record {
+        let records: Vec<Record> = values
+            .into_iter()
+            .map(|value| Record {
                 offset: 0,
                 timestamp,
                 key: None,
-                value: Some(Bytes::copy_from_slice(line)),
+                value,
             })
             .collect();
         let mut by_partition: BTreeMap<i32, Vec<Record>> = BTreeMap::new();
@@ -466,4 +536,43 @@ impl KafkaSink {
         }
         Ok(())
     }
+}
+
+/// One JSON object per row.
+fn encode_json(batch: &RecordBatch) -> Result<Vec<Option<Bytes>>> {
+    let mut buf = Vec::new();
+    {
+        let mut writer = arrow_json::WriterBuilder::new()
+            .with_explicit_nulls(true)
+            .build::<_, arrow_json::writer::LineDelimited>(&mut buf);
+        writer.write(batch)?;
+        writer.finish()?;
+    }
+    Ok(buf
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| Some(Bytes::copy_from_slice(line)))
+        .collect())
+}
+
+/// The row's one column as the value; NULL is a record without a value.
+fn encode_raw(batch: &RecordBatch) -> Result<Vec<Option<Bytes>>> {
+    let column = batch.column(0);
+    Ok(match column.data_type() {
+        DataType::Binary | DataType::BinaryView => {
+            let binary = cast(column, &DataType::Binary)?;
+            binary
+                .as_binary::<i32>()
+                .iter()
+                .map(|v| v.map(Bytes::copy_from_slice))
+                .collect()
+        }
+        _ => {
+            let text = cast(column, &DataType::Utf8)?;
+            text.as_string::<i32>()
+                .iter()
+                .map(|v| v.map(|v| Bytes::copy_from_slice(v.as_bytes())))
+                .collect()
+        }
+    })
 }
