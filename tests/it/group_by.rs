@@ -794,7 +794,7 @@ mod random {
 /// (count each page per user, then rank each user's pages), against a model computed from
 /// the events.
 mod ranking {
-    use crate::kafka::{broker, config, create_topic, run_bounded, topic};
+    use crate::kafka::{broker, config, create_topic, topic};
     use bytes::Bytes;
     use koral::kafka::{Client, Record, StartOffset};
     use std::collections::BTreeMap;
@@ -975,6 +975,13 @@ mod ranking {
     /// crash between checkpoints: the events after the last one are read again.
     #[tokio::test]
     async fn rankings_match_the_model_across_a_crash() {
+        // With the default cache, and with none: every group is read back from the store.
+        for cache in [koral::group::CACHE_GROUPS, 0] {
+            across_a_crash(cache).await;
+        }
+    }
+
+    async fn across_a_crash(cache: usize) {
         let client = Client::new(&broker());
         let input = topic("events");
         let (tops, cappeds) = (topic("top"), topic("capped"));
@@ -990,7 +997,8 @@ mod ranking {
 
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let plan = koral::plan(&job(&input, &tops, &cappeds, false)).await.unwrap();
-        let checkpointing = config(dir.path(), 300);
+        let mut checkpointing = config(dir.path(), 300);
+        checkpointing.group_cache = cache;
         let running = tokio::spawn(async move { koral::run(plan, &checkpointing, stopped).await });
         while results(&client, &tops, &cappeds).await != model(&first) {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1003,7 +1011,8 @@ mod ranking {
         produce(&client, &input, &second).await;
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         let plan = koral::plan(&job(&input, &tops, &cappeds, false)).await.unwrap();
-        let never = config(dir.path(), 3_600_000);
+        let mut never = config(dir.path(), 3_600_000);
+        never.group_cache = cache;
         let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
         while results(&client, &tops, &cappeds).await == model(&first) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1012,7 +1021,14 @@ mod ranking {
         let _ = running.await;
 
         // The restart reads the new events again from the last checkpoint.
-        run_bounded(&job(&input, &tops, &cappeds, true), dir.path()).await;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&job(&input, &tops, &cappeds, true)).await.unwrap();
+        let mut finishing = config(dir.path(), 100);
+        finishing.group_cache = cache;
+        tokio::time::timeout(Duration::from_secs(30), koral::run(plan, &finishing, stopped))
+            .await
+            .expect("bounded job should finish")
+            .unwrap();
         let all: Vec<Event> = first.iter().chain(&second).cloned().collect();
         assert_eq!(results(&client, &tops, &cappeds).await, model(&all));
     }
