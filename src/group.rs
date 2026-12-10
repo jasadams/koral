@@ -378,25 +378,16 @@ struct Slot {
 }
 
 impl Slot {
-    /// The last time by `by` after the last evaluation at which a pane's range starts or
-    /// ends, for some rolling aggregate.
-    fn last_pane_change(&self, by: i64) -> Option<i64> {
-        let mut last = None;
-        for panes in &self.panes {
-            for pane in panes {
-                for range in pane.ranges.iter() {
-                    if range.0 >= range.1 {
-                        continue;
-                    }
-                    for t in [range.0, range.1] {
-                        if finite(&t) && t > self.as_of && t <= by && last.is_none_or(|l| t > l) {
-                            last = Some(t);
-                        }
-                    }
-                }
-            }
-        }
-        last
+    /// The last time a pane's range started or ended, after the last evaluation, as the
+    /// combinations just built (or still valid) show: each holds from its last change.
+    fn last_pane_change(&self) -> i64 {
+        self.aggs
+            .iter()
+            .filter_map(|a| match a {
+                AggState::Ranged(Some(c)) => Some(c.from),
+                _ => None,
+            })
+            .fold(self.as_of, i64::max)
     }
 
     /// The next time a bucket enters or leaves a range, after the last evaluation.
@@ -963,7 +954,7 @@ impl GroupAggregate {
             .map(|c| Ok(take(c, &order, None)?))
             .collect::<Result<Vec<_>>>()?;
 
-        // Evaluate each as of its last bucket change by `watermark`.
+        // Evaluate each as of its last change point by `watermark`.
         let mut values: Vec<Column> = (0..self.aggregates.len())
             .map(|a| self.aggregates.column(a, due.len()))
             .collect();
@@ -971,8 +962,10 @@ impl GroupAggregate {
         let mut next_change = Vec::with_capacity(due.len());
         for &id in &ids {
             let slot = self.slots[id as usize].as_mut().expect("resolved above");
-            let t = slot.last_pane_change(watermark).unwrap_or(slot.as_of);
-            evaluate(&self.aggregates, &self.rolling, slot, t, &mut values)?;
+            // Nothing changes between the last change point and the watermark, so the
+            // values there are the same; the time is that point.
+            evaluate(&self.aggregates, &self.rolling, slot, watermark, &mut values)?;
+            let t = slot.last_pane_change();
             next_change.push(slot.next_bucket_change());
             slot.prune(watermark);
             at.push(t);
