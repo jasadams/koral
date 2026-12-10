@@ -462,8 +462,6 @@ pub struct Settled {
     /// Empty unless a GROUP BY over changes reads them.
     keys: Vec<Key>,
     old: Vec<Option<Vec<u8>>>,
-    /// Where each fell among the writes of the batch (their arrival order).
-    order: Vec<u64>,
 }
 
 /// Changes to a GROUP BY's result, as the GROUP BY over them reads them: one entry per
@@ -479,8 +477,6 @@ pub struct Updates {
     had_old: BooleanArray,
     /// The time each was evaluated as of.
     times: Int64Array,
-    /// Where each fell among the writes of the batch: changes are applied in this order.
-    order: Vec<u64>,
 }
 
 pub struct GroupAggregate {
@@ -517,9 +513,6 @@ pub struct GroupAggregate {
     due_of: Map<Key, i64>,
     /// The groups of the last rows returned, in order, until they are settled.
     pending: Vec<u32>,
-    /// For each pending group, where its change falls among the batch's writes: a group
-    /// over changes applies changes in this order, which is their arrival.
-    pending_order: Vec<u64>,
     /// Converts the rows sent to the sink, to compare them with what was sent before.
     sent: Option<RowConverter>,
     /// The watermark last seen: no later trigger falls before it.
@@ -656,7 +649,6 @@ impl GroupAggregate {
             scheduled: 0,
             due_of: Map::default(),
             pending: Vec::new(),
-            pending_order: Vec::new(),
             sent: None,
             watermark: i64::MIN,
             over_changes,
@@ -1029,8 +1021,6 @@ impl GroupAggregate {
         let out = self.output(key_columns, values)?;
         let watched = self.watch_changes(&out)?;
         self.schedule(&ids, &next_change, &watched, &trigger);
-        // A key's write is its last row in the batch, as when rows arrive one at a time.
-        self.pending_order = (0..groups).map(|g| order.value(offsets[g + 1] - 1) as u64).collect();
         self.pending = ids;
         Ok(Evaluated {
             batch: out,
@@ -1082,7 +1072,6 @@ impl GroupAggregate {
         let mut order: Vec<u32> = (0..ids.len() as u32).collect();
         order.sort_unstable_by_key(|&i| ids[i as usize]);
         let ids: Vec<u32> = order.iter().map(|&i| ids[i as usize]).collect();
-        let held_keys: Vec<Key> = order.iter().map(|&i| due[i as usize].clone()).collect();
         let order = UInt32Array::from(order);
         let key_columns = key_columns
             .iter()
@@ -1119,15 +1108,6 @@ impl GroupAggregate {
             }
         }
         self.schedule(&ids, &next_change, &watched, &at);
-        // Writes fall in the order of the time each key was evaluated as of, then of its
-        // key: not of where the groups happen to be held.
-        let mut written: Vec<usize> = (0..ids.len()).collect();
-        written.sort_unstable_by(|&x, &y| (at[x], &held_keys[x]).cmp(&(at[y], &held_keys[y])));
-        let mut ranks = vec![0u64; ids.len()];
-        for (rank, row) in written.into_iter().enumerate() {
-            ranks[row] = rank as u64;
-        }
-        self.pending_order = ranks;
         self.pending = ids;
         Ok(Some(Evaluated {
             batch: out,
@@ -1243,8 +1223,6 @@ impl GroupAggregate {
         let mut deletes = Vec::new();
         let mut keys = Vec::new();
         let mut old = Vec::new();
-        let mut order = Vec::new();
-        let written = std::mem::take(&mut self.pending_order);
         for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             let slot = self.slots[id as usize]
                 .as_mut()
@@ -1258,7 +1236,6 @@ impl GroupAggregate {
                     if feeds {
                         keys.push(slot.key.clone());
                         old.push(slot.emitted.clone());
-                        order.push(written[i]);
                     }
                     match &mut slot.emitted {
                         Some(before) => {
@@ -1274,7 +1251,6 @@ impl GroupAggregate {
                     if feeds {
                         keys.push(slot.key.clone());
                         old.push(slot.emitted.take());
-                        order.push(written[i]);
                     }
                     slot.emitted = None;
                     indexes.push(i as u32);
@@ -1288,7 +1264,6 @@ impl GroupAggregate {
             deletes: BooleanArray::from(deletes),
             keys,
             old,
-            order,
         })
     }
 
@@ -1319,7 +1294,6 @@ impl GroupAggregate {
             old,
             had_old: BooleanArray::from_iter(settled.old.iter().map(|row| Some(row.is_some()))),
             times: take(times, &settled.indexes, None)?.as_primitive::<Int64Type>().clone(),
-            order: settled.order,
         })
     }
 
@@ -1337,12 +1311,8 @@ impl GroupAggregate {
             self.input = Some(RowConverter::new(fields.collect())?);
         }
         // The changes with a new row, and those with an old one: each row's group.
-        // In the order the changes were written, so members take their write sequence as
-        // they would if the rows had arrived one at a time.
-        let mut written: Vec<usize> = (0..changes).collect();
-        written.sort_unstable_by_key(|&c| updates.order[c]);
-        let with_new: Vec<usize> = written.iter().copied().filter(|&c| !updates.deleted.value(c)).collect();
-        let with_old: Vec<usize> = written.iter().copied().filter(|&c| updates.had_old.value(c)).collect();
+        let with_new: Vec<usize> = (0..changes).filter(|&c| !updates.deleted.value(c)).collect();
+        let with_old: Vec<usize> = (0..changes).filter(|&c| updates.had_old.value(c)).collect();
         let rows_of = |batch: &RecordBatch, of: &[usize]| -> Result<RecordBatch> {
             let at = UInt32Array::from_iter_values(of.iter().map(|&c| c as u32));
             let columns = take_record_batch(batch, &at)?.columns().to_vec();
@@ -1402,7 +1372,7 @@ impl GroupAggregate {
             old_group[c] = Some(group_of[with_new.len() + r]);
         }
         let mut times = vec![i64::MIN; groups];
-        for c in written {
+        for c in 0..changes {
             let key = &updates.keys[c];
             let at = updates.times.value(c);
             if let Some(g) = old_group[c]
@@ -1459,8 +1429,6 @@ impl GroupAggregate {
             }
         }
         let out = self.output(key_columns, values)?;
-        // Its groups are numbered in the order of the changes, which is deterministic.
-        self.pending_order = (0..groups as u64).collect();
         self.pending = ids;
         Ok(Evaluated {
             batch: out,
