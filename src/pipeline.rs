@@ -189,10 +189,10 @@ fn check_upsert_key(plan: &LogicalPlan, sink: &TableDef, keys: usize) -> Result<
     for &c in sink_key {
         let produced = plan.schema().field(c).data_type();
         let declared = sink.schema.field(c).data_type();
-        // A cast could merge keys (1.2 and 1.7 into 1), so the types must match.
-        if produced != declared {
+        // A cast that can change a value could merge keys (1.2 and 1.7 into 1).
+        if !keeps_values_distinct(produced, declared) {
             bail!(
-                "INSERT INTO {}: key column {} is {declared} but the GROUP BY key is {produced}; declare the same type",
+                "INSERT INTO {}: key column {} is {declared}, but the GROUP BY key is {produced}, and converting it could merge keys; declare a type that holds every value",
                 sink.name,
                 sink.schema.field(c).name()
             );
@@ -212,6 +212,32 @@ fn check_upsert_key(plan: &LogicalPlan, sink: &TableDef, keys: usize) -> Result<
         );
     }
     Ok(())
+}
+
+/// Whether every value of `from` converts to a distinct value of `to`: the same type,
+/// one string type to another, or a wider integer.
+fn keeps_values_distinct(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    let rank = |t: &DataType| match t {
+        Int8 => Some((true, 1)),
+        Int16 => Some((true, 2)),
+        Int32 => Some((true, 4)),
+        Int64 => Some((true, 8)),
+        UInt8 => Some((false, 1)),
+        UInt16 => Some((false, 2)),
+        UInt32 => Some((false, 4)),
+        UInt64 => Some((false, 8)),
+        _ => None,
+    };
+    let string = |t: &DataType| matches!(t, Utf8 | LargeUtf8 | Utf8View);
+    if from == to || (string(from) && string(to)) {
+        return true;
+    }
+    match (rank(from), rank(to)) {
+        // Signed to signed or unsigned to unsigned no narrower; unsigned to a wider signed.
+        (Some((fs, fw)), Some((ts, tw))) => (fs == ts && tw >= fw) || (!fs && ts && tw > fw),
+        _ => false,
+    }
 }
 
 /// For each output column of `plan`, the GROUP BY key it passes through unchanged, if any.

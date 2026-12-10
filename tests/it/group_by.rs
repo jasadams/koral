@@ -106,7 +106,12 @@ async fn refuses_what_an_upsert_stream_cannot_do_yet() {
         (
             "v BIGINT, n BIGINT, PRIMARY KEY (v) NOT ENFORCED",
             "SELECT v, n FROM (SELECT CAST(v AS DOUBLE) / 2 AS v, COUNT(*) AS n FROM events GROUP BY CAST(v AS DOUBLE) / 2)",
-            "declare the same type",
+            "could merge keys",
+        ),
+        (
+            "v INT, n BIGINT, PRIMARY KEY (v) NOT ENFORCED",
+            "SELECT v, COUNT(*) FROM events GROUP BY v",
+            "could merge keys",
         ),
         (
             "k STRING, t TIMESTAMP(3), PRIMARY KEY (k) NOT ENFORCED",
@@ -118,6 +123,21 @@ async fn refuses_what_an_upsert_stream_cannot_do_yet() {
         let err = pipeline(&script).await.err().map(|e| format!("{e:#}"));
         let err = err.unwrap_or_else(|| panic!("{insert} should be refused"));
         assert!(err.contains(reason), "{insert}: {err}");
+    }
+    // Conversions that keep every key distinct are accepted: a string function's result
+    // into a STRING key, an INT key into a BIGINT one.
+    for (columns, insert) in [
+        (
+            "k STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED",
+            "SELECT JSON_VALUE(k, '$.a'), COUNT(*) FROM events GROUP BY JSON_VALUE(k, '$.a')",
+        ),
+        (
+            "v BIGINT, n BIGINT, PRIMARY KEY (v) NOT ENFORCED",
+            "SELECT CAST(v AS INT), COUNT(*) FROM events GROUP BY CAST(v AS INT)",
+        ),
+    ] {
+        let script = format!("{SOURCE}{}INSERT INTO out {insert};", sink(columns));
+        pipeline(&script).await.map_err(|e| format!("{insert}: {e:#}")).unwrap();
     }
     // A key must be NOT ENFORCED, as Flink requires.
     let enforced = format!(
@@ -404,8 +424,11 @@ mod random {
         }
     }
 
+    /// The latest row per key, checking each record's key is its row's key and that a
+    /// key's updates all go to one partition.
     async fn latest(client: &Client, topic: &str) -> BTreeMap<String, Row> {
         let mut out = BTreeMap::new();
+        let mut partition_of: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
         for p in 0..2 {
             let end = client.resolve_offset(topic, p, StartOffset::Latest).await.unwrap();
             let mut offset = 0;
@@ -419,8 +442,16 @@ mod random {
                 }
                 for r in fetched.records {
                     let row: serde_json::Value = serde_json::from_slice(r.value.as_ref().unwrap()).unwrap();
+                    let k = row["k"].as_str().unwrap().to_string();
+                    let key: serde_json::Value = serde_json::from_slice(r.key.as_ref().unwrap()).unwrap();
+                    assert_eq!(key, serde_json::json!({"k": k}));
+                    assert_eq!(
+                        *partition_of.entry(k.clone()).or_insert(p),
+                        p,
+                        "{k} is in one partition"
+                    );
                     out.insert(
-                        row["k"].as_str().unwrap().to_string(),
+                        k,
                         Row {
                             n: row["n"].as_i64().unwrap(),
                             big_sum: row["big_sum"].as_i64(),
@@ -471,22 +502,31 @@ mod random {
         produce(&client, &input, &first).await;
         let dir = tempfile::tempdir().unwrap();
 
-        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        // A first run processes the first events and stops cleanly, checkpointing them.
+        let (stop, stopped) = tokio::sync::watch::channel(false);
         let plan = koral::plan(&job(&input, &output, false)).await.unwrap();
-        let config = config(dir.path(), 300);
-        let running = tokio::spawn(async move { koral::run(plan, &config, stopped).await });
-        // Everything so far is processed and checkpointed...
+        let checkpointing = config(dir.path(), 300);
+        let running = tokio::spawn(async move { koral::run(plan, &checkpointing, stopped).await });
         while latest(&client, &output).await != model(&first) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        // ...then more arrives, and the job dies before its next checkpoint.
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+
+        // A second run, which never checkpoints, writes results for new events and dies.
         let second = events(6000, 3000, 2);
         produce(&client, &input, &second).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&job(&input, &output, false)).await.unwrap();
+        let never = config(dir.path(), 3_600_000);
+        let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
+        while latest(&client, &output).await == model(&first) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         running.abort();
         let _ = running.await;
 
+        // The restart reads the new events again from the last checkpoint.
         run_bounded(&job(&input, &output, true), dir.path()).await;
         let all: Vec<Event> = first.iter().chain(&second).cloned().collect();
         assert_eq!(latest(&client, &output).await, model(&all));
