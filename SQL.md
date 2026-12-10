@@ -21,7 +21,6 @@ The deliberate nonstandard boundaries in this contract are:
 - Named `CREATE VIEW ... AS MERGE ... RETURNING` results and change capture.
 - Grouped `FIRST_VALUE` / `LAST_VALUE`, including implicit event-time ordering.
 - `WATERMARK FOR ... AS ...`, `EVENT_TIMESTAMP()` and `EVENT_DATE()`.
-- Updating-aggregate retention configuration, including `SET updating_ttl = NULL`.
 
 Standard `FILTER`, null modifiers, analytic `OVER`, arrays and SQL/JSON retain
 their meanings; composing them with a Koral extension does not redefine them.
@@ -197,15 +196,17 @@ the declared progress/lateness contract. Quiet-key maintenance does not turn
 silence into progress. Progress, scheduled expiry work and pending changes must
 continue correctly from the selected checkpoint.
 
-Lifetime aggregates require indefinite logical retention:
+Retention needs no configuration. A query keeps the state it can still need, for as
+long as it runs: lifetime aggregates keep theirs indefinitely, and a contribution that
+no time-dependent filter can count any more is discarded, without changing any result.
+Expiry, when wanted, is part of the query, for example:
 
 ```sql
-SET updating_ttl = NULL;
+HAVING MAX(event_time) > EVENT_TIMESTAMP() - INTERVAL '365' DAY
 ```
 
-This is a nonstandard configuration statement, not unlimited resources. Lifetime
-state must not disappear under a default finite aggregate TTL. State-table rows
-do not inherit aggregate TTL. Resource limits still apply, including for state
+A key that no longer satisfies it leaves the result, and the sink deletes it; it
+returns if it satisfies it again. Resource limits still apply, including for state
 larger than RAM; limits must not silently discard retained contributions.
 
 ## Typed arrays and bounded local queries

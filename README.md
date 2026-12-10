@@ -26,7 +26,7 @@ realistic example workloads along the way:
 | 3 | Event time (`WATERMARK FOR`), session windows, grouped `FIRST_VALUE`/`LAST_VALUE`, `ARRAY_AGG`, `UNNEST` | Arcstream's `sessions` job | **Done** |
 | 4 | `raw` format, `JSON_VALUE`/`JSON_QUERY`, `EVENT_TIMESTAMP()`/`EVENT_DATE()`, `UNION ALL`, long windows | Arcstream's `profiles` jobs (in part) | **Done** |
 | 5 | Continuously updated `GROUP BY` with upsert sinks | Per-key totals at high throughput | **Done** |
-| 6 | Calendar maintenance: rolling N-day ranges kept current for quiet keys | Profile figures such as events in the last 7 days | Next |
+| 6 | Calendar maintenance: rolling time ranges kept current for quiet keys, time-dependent `HAVING` | Profile figures such as events in the last 7 days | **Done** |
 | 7 | A complete multi-job application running on Koral | Arcstream end to end | |
 
 **What runs today:**
@@ -53,7 +53,12 @@ realistic example workloads along the way:
   - Each input batch is aggregated as a whole, and each key it changed is written once, as in Flink's mini-batch mode; the final result is the same as writing per event.
   - Keys stay in memory while in use and in the state store otherwise, read back when needed; changed keys are saved at each checkpoint. `--group-cache` (default 1,000,000 keys) bounds memory: when a batch takes a GROUP BY past it, the job checkpoints at once, saving its keys and dropping the least recently used.
   - Its stored state belongs to the job's script: changing the job's INSERTs, or adding a stateful one to a job that has already run, is refused at start rather than losing or misreading state.
-  - Only projections may follow it for now: `HAVING`, joins, MERGE and further grouping of its output are refused.
+  - Projections and `HAVING` may follow it; joins, MERGE and further grouping of its output are refused for now. A key that stops satisfying `HAVING` is deleted from the sink (a record with its key and no value), and returns if it satisfies it again.
+  - A row the sink already holds unchanged is not written again.
+- **Calendar maintenance:** results that depend on the event time stay current as time passes, also for keys with no new events, with no timers and nothing to configure (SQL.md "Calendar maintenance, expiry and retention").
+  - In an aggregate's `FILTER`, a comparison of the row's own date or time with `EVENT_DATE()` or `EVENT_TIMESTAMP()` plus or minus a constant (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, joined by `AND`) makes a rolling range, for example `COUNT(*) FILTER (WHERE CAST(ts AS DATE) BETWEEN EVENT_DATE() - INTERVAL '6' DAY AND EVENT_DATE())`. Comparisons with the event time in the select list and `HAVING` (`MAX(ts) > EVENT_TIMESTAMP() - INTERVAL '30' MINUTE`) are kept current too. Other uses of the event time in a `FILTER` are refused.
+  - A key is evaluated as of its triggering event's time; an event behind the watermark counts in its own day, but is evaluated as of the watermark. When the watermark passes the point where a key's result changes, the key is evaluated again as of that point and the change is written.
+  - Contributions no range can count any more are discarded; a key left with nothing (and no lifetime aggregates) is forgotten. Expiry of whole keys is written in the query, for example `HAVING MAX(ts) > EVENT_TIMESTAMP() - INTERVAL '365' DAY`.
 - **Windows:** `GROUP BY keys, SESSION(INTERVAL ...) AS w` or `TUMBLE(INTERVAL ...)` on a source with `WATERMARK FOR`.
   - Every DataFusion aggregate works, with `ORDER BY`, `FILTER (WHERE ...)` and `DISTINCT`, for example `FIRST_VALUE(x ORDER BY seq)`, `LAST_VALUE`, `ARRAY_AGG`, `COUNT`, `MAX`.
   - Grouped `FIRST_VALUE` and `LAST_VALUE` order by event time first (SQL.md); their own `ORDER BY` only breaks ties, and when everything ties `FIRST_VALUE` keeps the first row to arrive and `LAST_VALUE` the latest.
@@ -76,11 +81,11 @@ realistic example workloads along the way:
   - **At-least-once delivery:** source offsets are checkpointed only after the rows they produced have been acknowledged by Kafka. A job restarted after a crash may write some rows again.
   - State-table rows, open windows, watermarks and source offsets are committed together in one transaction in `state.redb`, so after a crash the state always matches the position the job resumes from. A window query changed since its state was stored is refused.
   - After a clean stop it resumes exactly where it stopped.
-- **Refused clearly rather than run wrongly:** anything not built yet, for example operators after a continuously updated `GROUP BY` other than projections, windows sized in months, `JSON_TABLE`, `JSON_OBJECT`/`JSON_OBJECTAGG`, joins other than state-table lookups, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
+- **Refused clearly rather than run wrongly:** anything not built yet, for example joins or MERGE after a continuously updated `GROUP BY`, windows sized in months, `JSON_TABLE`, `JSON_OBJECT`/`JSON_OBJECTAGG`, joins other than state-table lookups, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
 
 **Known shortcomings**, documented next to the code:
 
-- **Throughput:** events run through lookups, MERGEs and windows one at a time: roughly 10,000 events a second through a chain of lookups and MERGEs, and 18,000 through session windows. A continuously updated `GROUP BY` works on whole batches: about 720,000 events a second over 100,000 keys with every key in memory, and 390,000 with a 10,000-key cache, so most keys are read back from the state store (1,000,000 events read in large batches, release build on an otherwise idle laptop, Kascada or Apache Kafka on the same machine; `cargo test --release --test it throughput -- --ignored --nocapture`). With other work on the machine, runs against Apache Kafka have measured as low as 250,000 and 140,000.
+- **Throughput:** events run through lookups, MERGEs and windows one at a time: roughly 10,000 events a second through a chain of lookups and MERGEs, and 18,000 through session windows. A continuously updated `GROUP BY` works on whole batches: about 720,000 events a second over 100,000 keys with every key in memory, and 390,000 with a 10,000-key cache, so most keys are read back from the state store (1,000,000 events read in large batches, release build on an otherwise idle laptop, Kascada or Apache Kafka on the same machine; `cargo test --release --test it throughput -- --ignored --nocapture`). With other work on the machine, runs against Apache Kafka have measured as low as 250,000 and 140,000. With calendar maintenance, a profile-style query (a lifetime count, 1-, 7-, 30- and 90-day counts, last seen and an "active in the last 30 minutes" flag) runs at about 95,000 events a second over 100,000 keys and 90 days of events, including every key's daily changes as time passes (`cargo test --release --test it calendar_throughput -- --ignored --nocapture`).
 - **One `INSERT` per state table:** a state table or MERGE view may be used by only one `INSERT` for now.
 - **Partitions:** they are discovered only when a job starts.
 - **Idle partitions:** every partition holds the watermark back until it has data, and one that stops receiving data holds it where it stopped, as in Flink without an idle timeout. Marking a silent partition idle (`table.exec.source.idle-timeout`) is not supported yet.
@@ -115,7 +120,8 @@ src/
   pipeline.rs    logical plan -> streaming operators (expressions compiled by DataFusion)
   merge.rs       MERGE ... RETURNING views
   window.rs      event-time windows and their aggregates
-  group.rs       continuously updated GROUP BY
+  group.rs       continuously updated GROUP BY and calendar maintenance
+  clock.rs       conditions on the event time, as exact ranges of trigger times
   event_time.rs  EVENT_TIMESTAMP() and EVENT_DATE()
   json.rs        JSON_VALUE and JSON_QUERY
   state.rs       state tables and offsets in redb, committed together at checkpoints
