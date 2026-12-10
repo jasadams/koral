@@ -150,6 +150,12 @@ When every ordering key ties, FIRST retains the first arrival and LAST chooses
 the later write. Preserve that distinction, including its durable ordering
 identity, across batching, retractions and fresh recovery.
 
+A grouped selector over a continuously updated result (a `GROUP BY` over another
+`GROUP BY`'s changing rows) has no arrival order, since its rows are updates, not
+events: when every ordering key ties, and for collections such as `ARRAY_AGG` and
+`STRING_AGG` without `ORDER BY`, the rows are taken in the order of the upstream
+`GROUP BY`'s keys.
+
 Selectors support `FILTER` and standard NULL modifiers. Skipping blank strings
 can be expressed using `NULLIF(value, '')` with `IGNORE NULLS`. Null treatment
 does not introduce a null-clear priority; any such priority is explicit SQL.

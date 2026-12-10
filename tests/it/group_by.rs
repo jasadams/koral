@@ -364,6 +364,125 @@ mod over_changes {
         assert_eq!(text(&pipeline.advance(3 * DAY, &mut store).unwrap()), ["a|0"]);
     }
 
+    /// The results of `select` over `counts` for each key, after each way of feeding the
+    /// same events: one at a time, in one batch, and one at a time with no cache and a
+    /// restart after every checkpoint. All must agree (ties go by the upstream keys).
+    async fn same_whichever_way(
+        select: &str,
+        events: &[(&str, i64, i64)],
+    ) -> std::collections::BTreeMap<String, String> {
+        let script = format!(
+            "{SOURCE}{COUNTS}
+             CREATE TABLE out (k STRING, x STRING, y STRING, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             INSERT INTO out SELECT {select} FROM counts GROUP BY k;"
+        );
+        let latest = |out: Vec<Vec<String>>| {
+            let mut latest = std::collections::BTreeMap::new();
+            for row in out.into_iter().flatten() {
+                latest.insert(row.trim_start_matches('-').split('|').next().unwrap().to_string(), row);
+            }
+            latest
+        };
+        let singly: Vec<&[(&str, i64, i64)]> = events.chunks(1).collect();
+        let expected = latest(run(&script, &singly).await);
+        assert_eq!(latest(run(&script, &[events]).await), expected, "one batch");
+        for cache in [koral::group::CACHE_GROUPS, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut pipeline = pipeline(&script).await.unwrap();
+            pipeline.set_group_cache(cache);
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let mut out = Vec::new();
+            for event in events {
+                out.push(text(&pipeline.process(rows(&[*event]), &mut store).unwrap()));
+                let meta = pipeline.snapshot(&mut store).unwrap();
+                store.checkpoint(&Default::default(), &meta).unwrap();
+                drop(store);
+                pipeline = super::pipeline(&script).await.unwrap();
+                pipeline.set_group_cache(cache);
+                store = StateStore::open(dir.path()).unwrap();
+                pipeline.restore(&store).unwrap();
+            }
+            assert_eq!(latest(out), expected, "cache {cache}, restarted after every event");
+        }
+        expected
+    }
+
+    /// Ties in FIRST_VALUE/LAST_VALUE go by the upstream keys, however the events arrive.
+    #[tokio::test]
+    async fn ties_go_by_the_upstream_keys_whatever_the_batching() {
+        let got = same_whichever_way(
+            "k, CAST(FIRST_VALUE(v ORDER BY 1) AS STRING), CAST(LAST_VALUE(v ORDER BY 1) AS STRING)",
+            &[("a", 1, MIN), ("a", 2, 2 * MIN), ("a", 1, 3 * MIN)],
+        )
+        .await;
+        // The upstream keys are (a, 1) and (a, 2): first is 1, last is 2.
+        assert_eq!(got["a"], "a|1|2");
+    }
+
+    /// A third GROUP BY over the second's changes, with ARRAY_AGG and no ORDER BY.
+    #[tokio::test]
+    async fn collections_without_order_by_follow_the_upstream_keys_at_three_levels() {
+        let script = format!(
+            "{SOURCE}{COUNTS}
+             CREATE TABLE out (n BIGINT, ks STRING, PRIMARY KEY (n) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             CREATE VIEW per_key AS SELECT k, COUNT(*) AS values_used FROM counts GROUP BY k;
+             INSERT INTO out SELECT values_used, ARRAY_TO_STRING(ARRAY_AGG(k), ',') FROM per_key GROUP BY values_used;"
+        );
+        let events = [("a", 1, MIN), ("b", 1, 2 * MIN), ("a", 2, 3 * MIN)];
+        let singly: Vec<&[(&str, i64, i64)]> = events.chunks(1).collect();
+        // Each count's latest row (a deleted one starts with "-").
+        let latest = |out: Vec<Vec<String>>| {
+            let mut latest = std::collections::BTreeMap::new();
+            for row in out.into_iter().flatten() {
+                latest.insert(row.trim_start_matches('-').split('|').next().unwrap().to_string(), row);
+            }
+            latest
+        };
+        let expected = latest(run(&script, &singly).await);
+        // After the third event a has two values and b one: 1 -> b, 2 -> a.
+        assert_eq!(expected["1"], "1|b");
+        assert_eq!(expected["2"], "2|a");
+        assert_eq!(latest(run(&script, &[&events]).await), expected);
+        // Both keys with one value each: the keys in order, whichever arrived first.
+        let both = run(&script, &[&[("b", 1, MIN)], &[("a", 1, 2 * MIN)]]).await;
+        assert_eq!(both.last().unwrap(), &["1|a,b"]);
+        assert_eq!(run(&script, &[&[("b", 1, MIN), ("a", 1, 2 * MIN)]]).await[0], ["1|a,b"]);
+    }
+
+    /// Tied keys re-evaluated at one watermark are taken in key order, with any cache.
+    #[tokio::test]
+    async fn maintained_keys_tie_by_upstream_key_with_any_cache() {
+        const DAY: i64 = 86_400_000;
+        let script = format!(
+            "{SOURCE}
+             CREATE TABLE out (k STRING, first_v BIGINT, last_v BIGINT, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             CREATE VIEW recent AS SELECT k, v, COUNT(*) FILTER (WHERE CAST(ts AS DATE)
+               BETWEEN EVENT_DATE() - INTERVAL '1' DAY AND EVENT_DATE()) AS days FROM events GROUP BY k, v;
+             INSERT INTO out SELECT k, FIRST_VALUE(v ORDER BY 1), LAST_VALUE(v ORDER BY 1), SUM(days)
+               FROM recent GROUP BY k;"
+        );
+        for cache in [koral::group::CACHE_GROUPS, 0] {
+            let mut pipeline = pipeline(&script).await.unwrap();
+            pipeline.set_group_cache(cache);
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let out = pipeline
+                .process(rows(&[("a", 2, DAY), ("a", 1, DAY)]), &mut store)
+                .unwrap();
+            assert_eq!(text(&out), ["a|1|2|2"], "cache {cache}");
+            let meta = pipeline.snapshot(&mut store).unwrap();
+            store.checkpoint(&Default::default(), &meta).unwrap();
+            assert_eq!(
+                text(&pipeline.advance(3 * DAY, &mut store).unwrap()),
+                ["a|1|2|0"],
+                "cache {cache}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn members_survive_eviction_and_restart() {
         let dir = tempfile::tempdir().unwrap();
