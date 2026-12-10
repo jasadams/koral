@@ -747,3 +747,103 @@ async fn a_key_written_in_many_steps_is_logged_once_per_checkpoint() {
     assert_eq!(step(&mut pipeline, &mut store, &[("a", 1, 5 * MIN)]), 1);
     assert_eq!(store.written("0.0").unwrap().len(), 1);
 }
+
+/// Run a one-key GROUP BY job on `dir` (never checkpointing unless `clean`) until the sink
+/// holds a=10, then abort it, or stop it cleanly. Returns the path of its log.
+async fn run_to_a_row(input: &str, output: &str, dir: &std::path::Path, clean: bool) -> std::path::PathBuf {
+    let client = Client::new(&broker());
+    let plan = koral::plan(&script(
+        input,
+        output,
+        false,
+        "k STRING, total BIGINT",
+        "",
+        "SELECT k, SUM(v) AS total FROM events GROUP BY k",
+    ))
+    .await
+    .unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let config = config(dir, 3_600_000);
+    let running = tokio::spawn(async move { koral::run(plan, &config, stopped).await });
+    until(&client, output, &state(&[("a", json!({"k": "a", "total": 10}))])).await;
+    let log = dir.join("written").join("0.0.log");
+    if clean {
+        // The log, as a crash just before the checkpoint's clearing would leave it.
+        let kept = dir.join("kept.log");
+        std::fs::copy(&log, &kept).unwrap();
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+        assert!(!log.exists(), "a checkpoint removes the log");
+        std::fs::create_dir_all(dir.join("written")).unwrap();
+        std::fs::rename(&kept, &log).unwrap();
+    } else {
+        running.abort();
+        let _ = running.await;
+    }
+    log
+}
+
+/// A last record cut short (the process died writing it, before its sync and so before its
+/// rows were sent) is ignored: the restart still sets the keys before it.
+#[tokio::test]
+async fn a_torn_trailing_record_in_the_log_is_ignored() {
+    let (input, output) = topics().await;
+    let client = Client::new(&broker());
+    produce_json(&client, &input, &[event("a", "p", 10)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = run_to_a_row(&input, &output, dir.path(), false).await;
+    // A record that says it is 100 bytes long, with 3 of them.
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    std::io::Write::write_all(&mut file, &[100, 0, 0, 0, 1, 2, 3]).unwrap();
+    drop(file);
+    // Before its first checkpoint, the crashed job's rows are all taken back (a's is
+    // deleted), then the replay writes a's row again.
+    let report = run_bounded(
+        &script(
+            &input,
+            &output,
+            true,
+            "k STRING, total BIGINT",
+            "",
+            "SELECT k, SUM(v) AS total FROM events GROUP BY k",
+        ),
+        dir.path(),
+    )
+    .await;
+    assert_eq!(report.rows_written, 2);
+    assert_eq!(
+        sink_state(&client, &output).await,
+        state(&[("a", json!({"k": "a", "total": 10}))])
+    );
+    assert!(!log.exists(), "the restart removes the log");
+}
+
+/// A crash between a checkpoint's store commit and the removal of the log leaves keys
+/// whose checkpoint rows are what the sink holds: re-emitting them changes nothing.
+#[tokio::test]
+async fn a_log_left_after_a_checkpoint_re_emits_only_the_checkpoints_rows() {
+    let (input, output) = topics().await;
+    let client = Client::new(&broker());
+    produce_json(&client, &input, &[event("a", "p", 10)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    run_to_a_row(&input, &output, dir.path(), true).await;
+    let report = run_bounded(
+        &script(
+            &input,
+            &output,
+            true,
+            "k STRING, total BIGINT",
+            "",
+            "SELECT k, SUM(v) AS total FROM events GROUP BY k",
+        ),
+        dir.path(),
+    )
+    .await;
+    // Only a's checkpoint row again, and nothing is read.
+    assert_eq!(report.rows_written, 1);
+    assert_eq!(report.rows_read, 0);
+    assert_eq!(
+        sink_state(&client, &output).await,
+        state(&[("a", json!({"k": "a", "total": 10}))])
+    );
+}

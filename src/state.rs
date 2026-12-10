@@ -11,7 +11,9 @@ use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::common::ScalarValue;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Next offset per source table and partition.
 pub type Offsets = BTreeMap<String, BTreeMap<i32, i64>>;
@@ -22,13 +24,6 @@ const LAYOUTS: TableDefinition<&str, &str> = TableDefinition::new("koral/layouts
 /// Whole values replaced at each checkpoint: window state and source watermarks.
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/meta");
 
-/// The keys each INSERT is about to write to its sink, per INSERT, since the last
-/// checkpoint (see [`StateStore::log_written`]): `insert \0 key`.
-const WRITTEN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("koral/written");
-
-/// The query each INSERT's logged keys belong to, by INSERT.
-const WRITTEN_QUERIES: TableDefinition<&str, &str> = TableDefinition::new("koral/written_queries");
-
 pub struct StateStore {
     db: Database,
     /// Rows written since the last checkpoint: `None` is a delete.
@@ -36,6 +31,10 @@ pub struct StateStore {
     overlay: HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>,
     /// Layouts of state tables seen for the first time, stored at the next checkpoint.
     new_layouts: HashMap<String, String>,
+    /// The state directory, which holds the logs of written keys.
+    dir: PathBuf,
+    /// The open log of each INSERT that has logged keys since the last checkpoint.
+    logs: HashMap<String, File>,
 }
 
 fn table_name(table: &str) -> String {
@@ -50,6 +49,8 @@ impl StateStore {
             db,
             overlay: HashMap::new(),
             new_layouts: HashMap::new(),
+            dir: dir.to_path_buf(),
+            logs: HashMap::new(),
         })
     }
 
@@ -197,77 +198,113 @@ impl StateStore {
         }
     }
 
+    fn log_dir(&self) -> PathBuf {
+        self.dir.join("written")
+    }
+
+    fn log_path(&self, insert: &str) -> PathBuf {
+        self.log_dir().join(format!("{insert}.log"))
+    }
+
     /// Record, durably and at once, the keys of `insert` the sink is about to be sent. A
     /// checkpoint forgets them (what the sink holds is then what the checkpoint holds);
     /// after a crash they are the keys whose rows in the sink may differ from the
     /// checkpoint's.
     ///
-    /// `query` describes the INSERT's query, stored with its keys in the same commit, so
-    /// that keys are never read back under a query they do not belong to.
+    /// The keys go to a file of their own, `written/<insert>.log`: a header record
+    /// holding `query` (the INSERT's query, so that keys are never read back under a
+    /// query they do not belong to), then one record per key, each a 4-byte length and
+    /// the bytes. It is appended to in one write and synced before this returns. An
+    /// append-only list that is cleared wholesale needs no index.
     pub fn log_written(&mut self, insert: &str, query: &str, keys: &[Vec<u8>]) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            txn.open_table(WRITTEN_QUERIES)?.insert(insert, query)?;
-            let mut t = txn.open_table(WRITTEN)?;
-            for key in keys {
-                t.insert(Self::written_key(insert, key).as_slice(), [].as_slice())?;
+        let mut bytes = Vec::new();
+        let created = !self.logs.contains_key(insert);
+        if created {
+            std::fs::create_dir_all(self.log_dir())?;
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.log_path(insert))
+                .with_context(|| format!("open the log of written keys of INSERT {insert}"))?;
+            // A log left by a run that crashed between its checkpoint and clearing it is
+            // cleared at start, so a file here is new or empty.
+            if file.metadata()?.len() == 0 {
+                push_record(&mut bytes, query.as_bytes());
             }
+            self.logs.insert(insert.to_string(), file);
         }
-        txn.commit()?;
+        for key in keys {
+            push_record(&mut bytes, key);
+        }
+        let file = self.logs.get_mut(insert).expect("opened above");
+        file.write_all(&bytes)?;
+        file.sync_data()?;
+        if created {
+            // The file itself must survive a crash too.
+            File::open(self.log_dir())?.sync_all()?;
+        }
         Ok(())
-    }
-
-    fn written_key(insert: &str, key: &[u8]) -> Vec<u8> {
-        let mut out = insert.as_bytes().to_vec();
-        out.push(0);
-        out.extend_from_slice(key);
-        out
     }
 
     /// The INSERTs that have logged keys since the last checkpoint, each with the query its
     /// keys belong to.
     pub fn written_queries(&self) -> Result<BTreeMap<String, String>> {
-        let txn = self.db.begin_read()?;
-        let t = match txn.open_table(WRITTEN_QUERIES) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut out = BTreeMap::new();
-        for entry in t.iter()? {
-            let (insert, query) = entry?;
-            out.insert(insert.value().to_string(), query.value().to_string());
-        }
-        Ok(out)
+        Ok(self
+            .read_logs()?
+            .into_iter()
+            .map(|(insert, (query, _))| (insert, query))
+            .collect())
     }
 
-    /// The keys logged for `insert` since the last checkpoint, in key order.
+    /// The keys logged for `insert` since the last checkpoint, each once, in key order.
     pub fn written(&self, insert: &str) -> Result<Vec<Vec<u8>>> {
-        let txn = self.db.begin_read()?;
-        let t = match txn.open_table(WRITTEN) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Ok(match read_log(&self.log_path(insert))? {
+            Some((_, keys)) => keys,
+            None => Vec::new(),
+        })
+    }
+
+    /// Every log in the directory: INSERT -> (query, keys).
+    fn read_logs(&self) -> Result<BTreeMap<String, Log>> {
+        let mut out = BTreeMap::new();
+        let entries = match std::fs::read_dir(self.log_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
             Err(e) => return Err(e.into()),
         };
-        let prefix = Self::written_key(insert, &[]);
-        let mut out = Vec::new();
-        for entry in t.range(prefix.as_slice()..)? {
-            let (key, _) = entry?;
-            let key = key.value();
-            if !key.starts_with(&prefix) {
-                break;
+        for entry in entries {
+            let path = entry?.path();
+            let Some(insert) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".log"))
+            else {
+                continue;
+            };
+            if let Some(log) = read_log(&path)? {
+                out.insert(insert.to_string(), log);
             }
-            out.push(key[prefix.len()..].to_vec());
         }
         Ok(out)
     }
 
-    /// Forget every logged key, durably (a checkpoint does so too, in its transaction).
+    /// Forget every logged key, durably: each log is truncated to empty, removed, and the
+    /// directory synced. A checkpoint does so after its commit. A crash between the commit
+    /// and this leaves keys whose re-emit sends the checkpoint's own rows, which is
+    /// harmless and correct.
     pub fn clear_written(&mut self) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        txn.delete_table(WRITTEN)?;
-        txn.delete_table(WRITTEN_QUERIES)?;
-        txn.commit()?;
+        self.logs.clear();
+        let entries = match std::fs::read_dir(self.log_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            OpenOptions::new().write(true).open(&path)?.set_len(0)?;
+            std::fs::remove_file(&path)?;
+        }
+        File::open(self.log_dir())?.sync_all()?;
         Ok(())
     }
 
@@ -295,8 +332,6 @@ impl StateStore {
             for (table, layout) in &self.new_layouts {
                 t.insert(table.as_str(), layout.as_str())?;
             }
-            txn.delete_table(WRITTEN)?;
-            txn.delete_table(WRITTEN_QUERIES)?;
             let mut t = txn.open_table(META)?;
             for (key, value) in meta {
                 t.insert(key.as_str(), value.as_slice())?;
@@ -305,7 +340,7 @@ impl StateStore {
         txn.commit()?;
         self.overlay.clear();
         self.new_layouts.clear();
-        Ok(())
+        self.clear_written()
     }
 }
 
@@ -576,6 +611,42 @@ impl WithString for ScalarValue {
             other => bail!("state row holds a string where {} was expected", other.data_type()),
         })
     }
+}
+
+/// A log's query and its keys.
+type Log = (String, Vec<Vec<u8>>);
+
+fn push_record(out: &mut Vec<u8>, record: &[u8]) {
+    out.extend_from_slice(&(record.len() as u32).to_le_bytes());
+    out.extend_from_slice(record);
+}
+
+/// A log's query and its keys, each once and in key order. `None` if it holds no complete
+/// header. A last record cut short is ignored: the process died while writing it, before
+/// the sync that precedes the send, so its rows were never sent.
+fn read_log(path: &Path) -> Result<Option<Log>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut rest = bytes.as_slice();
+    let mut next = || -> Option<&[u8]> {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        let record = tail.get(..len)?;
+        rest = &tail[len..];
+        Some(record)
+    };
+    let Some(header) = next() else {
+        return Ok(None);
+    };
+    let query = String::from_utf8(header.to_vec()).context("a log of written keys is damaged")?;
+    let mut keys = std::collections::BTreeSet::new();
+    while let Some(key) = next() {
+        keys.insert(key.to_vec());
+    }
+    Ok(Some((query, keys.into_iter().collect())))
 }
 
 #[cfg(test)]
