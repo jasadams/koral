@@ -10,6 +10,7 @@ mod identity;
 mod join;
 mod kafka;
 mod merge;
+mod merge_changes;
 mod sessions;
 mod windows;
 

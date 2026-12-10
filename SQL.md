@@ -293,6 +293,11 @@ stored and proposed values. Named `CREATE VIEW ... AS MERGE ... RETURNING`
 is a Koral extension that captures source, old row, new row and action. Do not
 infer additional syntax from these contract descriptions.
 
+A MERGE may read a continuously updated result (a GROUP BY, a GROUP BY over changes
+or a join of them) as well as a stream. MERGE from a continuously updated result
+applies each changed row; a key leaving the result does not delete the target row.
+Its `ON` must equate the target's primary key with the result's whole key.
+
 Related reads, bounded update expressions, accepted writes and dependent access
 belong to the serial state owner and its atomic write scope. The same expression
 semantics apply there as in projections, including native scalar/local queries.

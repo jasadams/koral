@@ -69,6 +69,9 @@ pub struct MergeDef {
     pub uses_event_time: bool,
     /// Its rows come from a source that declares event time, so they carry it.
     pub timed: bool,
+    /// The MERGE as written, and the plan of the relation it reads. A pipeline stores
+    /// them with its state, so a MERGE changed since is refused at restore.
+    pub definition: String,
 }
 
 fn nullable(fields: &Fields) -> Fields {
@@ -288,6 +291,7 @@ impl MergeDef {
             returning.push(kind);
         }
 
+        let definition = format!("{merge}\n{}", source_plan.display_indent_schema());
         Ok(MergeDef {
             name: name.to_string(),
             target,
@@ -300,7 +304,18 @@ impl MergeDef {
             schema: Arc::new(Schema::new(fields)),
             uses_event_time: uses_event_time.get(),
             timed,
+            definition,
         })
+    }
+
+    /// For each primary-key column of the target, the column of the source relation that
+    /// its `ON` equality names, when the value is a plain column (not an expression).
+    pub fn key_columns(&self) -> Vec<Option<usize>> {
+        use datafusion::physical_expr::expressions::Column;
+        self.key
+            .iter()
+            .map(|e| e.downcast_ref::<Column>().map(Column::index))
+            .collect()
     }
 
     /// Apply the MERGE to one input row (a one-row batch of the source relation)
