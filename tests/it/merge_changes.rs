@@ -375,3 +375,350 @@ async fn a_merge_changed_after_its_state_was_stored_is_refused() {
     store.checkpoint(&Default::default(), &meta).unwrap();
     pipeline(&base).await.unwrap().restore(&store).unwrap();
 }
+
+/// Arcstream's profile snapshot, end to end: a join of changing results (each user's
+/// score, and their top pages, a GROUP BY over another GROUP BY's changes) MERGEd into a
+/// snapshot table, and what the MERGE returns written to a sink as "create" or "update".
+mod profiles {
+    use crate::kafka::{broker, config, create_topic, produce_json, read_all, topic};
+    use koral::kafka::Client;
+    use koral::state::{self, StateStore};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    /// A user whose scores add up to this or more leaves the result, and returns if they
+    /// fall under it again.
+    const LIMIT: i64 = 10;
+    const MARKER: &str = "marker";
+
+    #[derive(Clone)]
+    struct Event {
+        u: String,
+        page: String,
+        v: i64,
+    }
+
+    /// A profile as the snapshot holds it: the score and the top two pages.
+    type Row = (i64, String);
+
+    /// What one change did to a user's snapshot row: the action, the row before, the row
+    /// after.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Transition {
+        action: String,
+        old: Option<Row>,
+        new: Row,
+    }
+
+    /// Waves of events, each with at most one event a user, the marker last. A wave is read
+    /// before the next is written, so every wave is one step of the job whatever its
+    /// batching. The marker's score rises every wave, so every wave writes a row.
+    fn waves() -> Vec<Vec<Event>> {
+        let mut state = 5u64;
+        let mut next = |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        (0..9)
+            .map(|_| {
+                let mut wave = Vec::new();
+                for u in 0..10 {
+                    if next(10) < 6 {
+                        wave.push(Event {
+                            u: format!("u{u}"),
+                            page: format!("/p{}", next(4)),
+                            v: [0, 0, 3, 1, -2, 5, -1, 4, 2][next(9) as usize],
+                        });
+                    }
+                }
+                wave.push(Event {
+                    u: MARKER.to_string(),
+                    page: "/p0".to_string(),
+                    v: 1,
+                });
+                wave
+            })
+            .collect()
+    }
+
+    /// The job as an independent model runs it, wave by wave.
+    #[derive(Default)]
+    struct Model {
+        scores: BTreeMap<String, i64>,
+        uses: BTreeMap<String, BTreeMap<String, i64>>,
+        /// The profile each user last sent to the MERGE (None once they left the result).
+        sent: BTreeMap<String, Option<Row>>,
+        /// The snapshot table.
+        table: BTreeMap<String, Row>,
+        transitions: BTreeMap<String, Vec<Transition>>,
+        /// How often each case happened.
+        creates: usize,
+        updates: usize,
+        unchanged: usize,
+        left: usize,
+        returned: usize,
+    }
+
+    impl Model {
+        fn wave(&mut self, wave: &[Event]) {
+            let mut touched = std::collections::BTreeSet::new();
+            for e in wave {
+                *self.scores.entry(e.u.clone()).or_default() += e.v;
+                *self
+                    .uses
+                    .entry(e.u.clone())
+                    .or_default()
+                    .entry(e.page.clone())
+                    .or_default() += 1;
+                touched.insert(e.u.clone());
+            }
+            for u in touched {
+                let score = self.scores[&u];
+                let current = (score < LIMIT).then(|| {
+                    let mut pages: Vec<_> = self.uses[&u].iter().collect();
+                    pages.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                    (
+                        score,
+                        pages.iter().take(2).map(|p| p.0.as_str()).collect::<Vec<_>>().join(","),
+                    )
+                });
+                let before = self.sent.insert(u.clone(), current.clone()).flatten();
+                let Some(row) = current else {
+                    self.left += usize::from(before.is_some());
+                    continue;
+                };
+                if before.as_ref() == Some(&row) {
+                    self.unchanged += 1;
+                    continue;
+                }
+                let old = self.table.insert(u.clone(), row.clone());
+                self.returned += usize::from(before.is_none() && old.is_some());
+                let action = if old.is_none() { "create" } else { "update" };
+                *(if old.is_none() {
+                    &mut self.creates
+                } else {
+                    &mut self.updates
+                }) += 1;
+                self.transitions.entry(u).or_default().push(Transition {
+                    action: action.to_string(),
+                    old,
+                    new: row,
+                });
+            }
+        }
+    }
+
+    fn job(input: &str, output: &str) -> String {
+        let b = broker();
+        format!(
+            "CREATE TABLE events (u STRING NOT NULL, page STRING NOT NULL, v BIGINT NOT NULL)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset');
+             CREATE TABLE profile_updates (u STRING, action STRING, old_score BIGINT, old_top STRING,
+                 new_score BIGINT, new_top STRING)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE STATE TABLE profile_snapshot (u STRING, score BIGINT, top_pages STRING, PRIMARY KEY (u));
+             CREATE VIEW core AS SELECT u, SUM(v) AS score FROM events GROUP BY u HAVING SUM(v) < {LIMIT};
+             CREATE VIEW page_counts AS SELECT u, page, COUNT(*) AS uses FROM events GROUP BY u, page;
+             CREATE VIEW top_pages AS SELECT u, ARRAY_SLICE(ARRAY_AGG(page ORDER BY uses DESC, page), 1, 2) AS pages
+               FROM page_counts GROUP BY u;
+             CREATE VIEW profile_current AS
+               SELECT c.u, c.score, COALESCE(ARRAY_TO_STRING(p.pages, ','), '') AS top_pages
+               FROM core c LEFT JOIN top_pages p ON p.u = c.u;
+             CREATE VIEW applied AS MERGE INTO profile_snapshot AS previous
+               USING profile_current AS next_profile
+               ON previous.u = next_profile.u
+               WHEN MATCHED THEN UPDATE SET score = next_profile.score, top_pages = next_profile.top_pages
+               WHEN NOT MATCHED THEN INSERT (u, score, top_pages)
+                 VALUES (next_profile.u, next_profile.score, next_profile.top_pages)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO profile_updates
+               SELECT r.source.u, CASE r.action WHEN 'insert' THEN 'create' ELSE 'update' END,
+                 r.old.score, r.old.top_pages, r.new.score, r.new.top_pages
+               FROM applied r;"
+        )
+    }
+
+    async fn produce(client: &Client, input: &str, wave: &[Event]) {
+        let values: Vec<_> = wave
+            .iter()
+            .map(|e| serde_json::json!({"u": e.u, "page": e.page, "v": e.v}))
+            .collect();
+        produce_json(client, input, &values).await;
+    }
+
+    /// The rows the sink holds, per user, in order.
+    async fn written(client: &Client, output: &str) -> BTreeMap<String, Vec<Transition>> {
+        let mut out: BTreeMap<String, Vec<Transition>> = BTreeMap::new();
+        for row in read_all(client, output).await {
+            let pair = |score: &str, top: &str| Some((row[score].as_i64()?, row[top].as_str()?.to_string()));
+            out.entry(row["u"].as_str().unwrap().to_string())
+                .or_default()
+                .push(Transition {
+                    action: row["action"].as_str().unwrap().to_string(),
+                    old: pair("old_score", "old_top"),
+                    new: pair("new_score", "new_top").expect("a row always has a new profile"),
+                });
+        }
+        out
+    }
+
+    /// Wait until the sink holds `rows` rows for the marker, which every wave writes one of.
+    async fn until_marker(client: &Client, output: &str, rows: usize) {
+        for _ in 0..600 {
+            if written(client, output).await.get(MARKER).map_or(0, Vec::len) >= rows {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the marker never reached {rows} rows");
+    }
+
+    /// The snapshot table in the state directory of a job that has stopped.
+    fn snapshot(dir: &std::path::Path) -> BTreeMap<String, Row> {
+        use datafusion::arrow::datatypes::DataType;
+        let store = StateStore::open(dir).unwrap();
+        store
+            .scan("profile_snapshot")
+            .unwrap()
+            .into_iter()
+            .map(|(_, row)| {
+                let row = state::decode(&row, &[DataType::Utf8, DataType::Int64, DataType::Utf8]).unwrap();
+                let text = |i: usize| row[i].to_string();
+                (text(0), (text(1).parse().unwrap(), text(2)))
+            })
+            .collect()
+    }
+
+    async fn start(
+        script: &str,
+        dir: &std::path::Path,
+        interval_ms: u64,
+        cache: usize,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<koral::Result<koral::JobReport>>,
+    ) {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(script).await.unwrap();
+        let mut config = config(dir, interval_ms);
+        config.group_cache = cache;
+        let running = tokio::spawn(async move { koral::run(plan, &config, stopped).await });
+        (stop, running)
+    }
+
+    /// The model after every wave, with every case this test is about.
+    fn model(waves: &[Vec<Event>]) -> Model {
+        let mut model = Model::default();
+        for wave in waves {
+            model.wave(wave);
+        }
+        assert!(model.creates >= 8, "creates: {}", model.creates);
+        assert!(model.updates >= 20, "updates: {}", model.updates);
+        assert!(model.unchanged >= 1, "no event leaves a row as it was");
+        assert!(model.left >= 1, "no user leaves the result");
+        assert!(model.returned >= 1, "no user leaves and returns");
+        // The sequences below are compared once replays are removed, which is exact only
+        // if a user never makes the same change twice.
+        for (u, transitions) in &model.transitions {
+            for (i, t) in transitions.iter().enumerate() {
+                assert!(!transitions[..i].contains(t), "{u} repeats {t:?}");
+            }
+        }
+        model
+    }
+
+    /// Each user's rows with a replayed row (one already seen for the user) left out.
+    fn without_replays(written: BTreeMap<String, Vec<Transition>>) -> BTreeMap<String, Vec<Transition>> {
+        written
+            .into_iter()
+            .map(|(u, rows)| {
+                let mut seen: Vec<Transition> = Vec::new();
+                for row in rows {
+                    if !seen.contains(&row) {
+                        seen.push(row);
+                    }
+                }
+                (u, seen)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_and_its_creates_and_updates_match_the_model() {
+        let waves = waves();
+        let model = model(&waves);
+        // With the default cache, and with none: every group is read back from the store.
+        for cache in [koral::group::CACHE_GROUPS, 0] {
+            let client = Client::new(&broker());
+            let (input, output) = (topic("events"), topic("profile-updates"));
+            create_topic(&input, 1).await;
+            create_topic(&output, 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (stop, running) = start(&job(&input, &output), dir.path(), 300, cache).await;
+            for (w, wave) in waves.iter().enumerate() {
+                produce(&client, &input, wave).await;
+                until_marker(&client, &output, w + 1).await;
+            }
+            stop.send(true).unwrap();
+            running.await.unwrap().unwrap();
+            assert_eq!(written(&client, &output).await, model.transitions, "cache {cache}");
+            assert_eq!(snapshot(dir.path()), model.table, "cache {cache}");
+        }
+    }
+
+    /// Delivery is at-least-once: rows written after the last checkpoint are written again
+    /// by the restart, with the same action, and the snapshot and each user's changes end
+    /// as the model has them.
+    #[tokio::test]
+    async fn the_snapshot_and_its_changes_match_the_model_across_a_crash() {
+        let waves = waves();
+        let model = model(&waves);
+        // With the default cache only: a run with no cache checkpoints whenever it holds a
+        // group, so the run that dies would have checkpointed its fifth wave and nothing
+        // would be replayed. (No cache with restarts is covered in the tests above.)
+        let cache = koral::group::CACHE_GROUPS;
+        {
+            let client = Client::new(&broker());
+            let (input, output) = (topic("events"), topic("profile-updates"));
+            create_topic(&input, 1).await;
+            create_topic(&output, 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let script = job(&input, &output);
+
+            // Four waves, then a clean stop with a checkpoint.
+            let (stop, running) = start(&script, dir.path(), 300, cache).await;
+            for (w, wave) in waves[..4].iter().enumerate() {
+                produce(&client, &input, wave).await;
+                until_marker(&client, &output, w + 1).await;
+            }
+            stop.send(true).unwrap();
+            running.await.unwrap().unwrap();
+
+            // The fifth is written by a run that never checkpoints, which then dies.
+            let (_stop, running) = start(&script, dir.path(), 3_600_000, cache).await;
+            produce(&client, &input, &waves[4]).await;
+            until_marker(&client, &output, 5).await;
+            running.abort();
+            let _ = running.await;
+
+            // The restart reads the fifth again (the marker's row is written twice), then
+            // the rest, a wave at a time.
+            let (stop, running) = start(&script, dir.path(), 300, cache).await;
+            until_marker(&client, &output, 6).await;
+            for (w, wave) in waves[5..].iter().enumerate() {
+                produce(&client, &input, wave).await;
+                until_marker(&client, &output, 7 + w).await;
+            }
+            stop.send(true).unwrap();
+            running.await.unwrap().unwrap();
+
+            let rows = written(&client, &output).await;
+            assert_eq!(rows[MARKER].len(), waves.len() + 1, "only the fifth wave is replayed");
+            assert_eq!(without_replays(rows), model.transitions, "cache {cache}");
+            assert_eq!(snapshot(dir.path()), model.table, "cache {cache}");
+        }
+    }
+}
