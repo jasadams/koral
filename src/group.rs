@@ -358,6 +358,9 @@ struct Slot {
     /// The row last sent for it (in Arrow's row format), or `None` while it is not in
     /// the result.
     emitted: Option<Vec<u8>>,
+    /// Its next change point, if one is scheduled, and the one the store holds.
+    due: Option<i64>,
+    saved_due: Option<i64>,
 }
 
 impl Slot {
@@ -437,13 +440,13 @@ pub struct GroupAggregate {
     batches: u64,
     capacity: usize,
     /// Scheduled changes, by time: the keys (row format) due then. A key rescheduled
-    /// leaves its old entry behind, which `due_of` (each key's one current time) tells
-    /// apart; the index is rebuilt when such entries outnumber the current ones.
+    /// leaves its old entry behind, which its one current time (in its group, or in
+    /// `due_of` for a group not in memory) tells apart; the index is rebuilt when such
+    /// entries outnumber the current ones (`scheduled`).
     index: BTreeMap<i64, Vec<Key>>,
     entries: usize,
+    scheduled: usize,
     due_of: Map<Key, i64>,
-    /// Scheduled changes made since the last checkpoint, by stored key (`None`: removed).
-    index_changes: Map<Key, Option<i64>>,
     /// The groups of the last rows returned, in order, until they are settled.
     pending: Vec<u32>,
     /// Converts the rows sent to the sink, to compare them with what was sent before.
@@ -488,8 +491,8 @@ impl GroupAggregate {
             capacity,
             index: BTreeMap::new(),
             entries: 0,
+            scheduled: 0,
             due_of: Map::default(),
-            index_changes: Map::default(),
             pending: Vec::new(),
             sent: None,
             watermark: i64::MIN,
@@ -530,6 +533,8 @@ impl GroupAggregate {
             used: 0,
             as_of: i64::MIN,
             emitted: None,
+            due: None,
+            saved_due: None,
         })
     }
 
@@ -564,10 +569,12 @@ impl GroupAggregate {
         for ((i, stored_key), bytes) in missing.into_iter().zip(stored_keys).zip(stored) {
             let key: Key = rows[i].into();
             let stored_key: Key = stored_key.into();
-            let slot = match bytes {
+            let mut slot = match bytes {
                 Some(bytes) => self.decode_slot(&bytes, key.clone(), stored_key)?,
                 None => self.new_slot(key.clone(), stored_key)?,
             };
+            slot.due = self.due_of.remove(&key);
+            slot.saved_due = slot.due;
             let id = match self.free.pop() {
                 Some(id) => {
                     self.slots[id as usize] = Some(slot);
@@ -582,6 +589,28 @@ impl GroupAggregate {
             ids[i] = id;
         }
         Ok(ids)
+    }
+
+    /// Whether `key` is due at `time` (an index entry left behind by a rescheduled key
+    /// is not); if so, it is no longer scheduled.
+    fn take_due(&mut self, key: &[u8], time: i64) -> bool {
+        let current = match self.groups.get(key) {
+            Some(&id) => &mut self.slots[id as usize].as_mut().expect("in memory").due,
+            None => match self.due_of.get_mut(key) {
+                Some(due) if *due == time => {
+                    self.due_of.remove(key);
+                    self.scheduled -= 1;
+                    return true;
+                }
+                _ => return false,
+            },
+        };
+        if *current != Some(time) {
+            return false;
+        }
+        *current = None;
+        self.scheduled -= 1;
+        true
     }
 
     /// Mark group `id` as changed since the last checkpoint.
@@ -792,9 +821,7 @@ impl GroupAggregate {
             let (time, keys) = entry.remove_entry();
             self.entries -= keys.len();
             for key in keys {
-                // Only the entry for its current time counts (and only once).
-                if self.due_of.get(&key) == Some(&time) {
-                    self.due_of.remove(&key);
+                if self.take_due(&key, time) {
                     due.push(key);
                 }
             }
@@ -821,8 +848,6 @@ impl GroupAggregate {
         let mut at = Vec::with_capacity(due.len());
         for &id in &ids {
             let slot = self.slots[id as usize].as_mut().expect("resolved above");
-            // Its stored schedule entry is gone until it is scheduled again.
-            self.index_changes.insert(slot.stored_key.clone(), None);
             let t = slot.last_bucket_change(watermark).unwrap_or(slot.as_of);
             evaluate(&self.aggregates, slot, t, &mut values)?;
             at.push(t);
@@ -860,7 +885,7 @@ impl GroupAggregate {
         let watched = self.watch_changes(out)?;
         for (row, &id) in ids.iter().enumerate() {
             let t = at[row];
-            let slot = self.slots[id as usize].as_ref().expect("in memory");
+            let slot = self.slots[id as usize].as_mut().expect("in memory");
             let watch = watched.iter().flat_map(|w| w[row].iter().flatten().copied());
             let next = slot
                 .next_bucket_change()
@@ -868,28 +893,28 @@ impl GroupAggregate {
                 .chain(watch)
                 .filter(|c| *c > t && *c < i64::MAX)
                 .min();
-            if self.due_of.get(&slot.key).copied() == next {
+            if slot.due == next {
                 continue;
             }
-            match next {
-                Some(next) => {
-                    self.due_of.insert(slot.key.clone(), next);
-                    self.index.entry(next).or_default().push(slot.key.clone());
-                    self.entries += 1;
-                }
-                None => {
-                    self.due_of.remove(&slot.key);
-                }
+            match (slot.due, next) {
+                (None, Some(_)) => self.scheduled += 1,
+                (Some(_), None) => self.scheduled -= 1,
+                _ => {}
             }
-            self.index_changes.insert(slot.stored_key.clone(), next);
+            slot.due = next;
+            if let Some(next) = next {
+                self.index.entry(next).or_default().push(slot.key.clone());
+                self.entries += 1;
+            }
         }
         // Entries left behind by rescheduled keys: rebuilt when they are the majority.
-        if self.entries > 2 * self.due_of.len() + 1024 {
+        if self.entries > 2 * self.scheduled + 1024 {
             self.index.clear();
-            for (key, &time) in &self.due_of {
+            let in_memory = self.slots.iter().flatten().filter_map(|s| Some((&s.key, s.due?)));
+            for (key, time) in in_memory.chain(self.due_of.iter().map(|(k, t)| (k, *t))) {
                 self.index.entry(time).or_default().push(key.clone());
             }
-            self.entries = self.due_of.len();
+            self.entries = self.scheduled;
         }
         Ok(())
     }
@@ -1019,6 +1044,7 @@ impl GroupAggregate {
             self.index.entry(time).or_default().push(key.clone());
             self.due_of.insert(key, time);
             self.entries += 1;
+            self.scheduled += 1;
         }
         Ok(())
     }
@@ -1037,7 +1063,16 @@ impl GroupAggregate {
                 }
             }
             // A key still in the result keeps its record of the row the sink holds.
-            if slot.empty() && slot.emitted.is_none() && !self.due_of.contains_key(&slot.key) {
+            let due = Self::due_table(table);
+            if slot.due != slot.saved_due {
+                store.put(
+                    &due,
+                    slot.stored_key.to_vec(),
+                    slot.due.map(|t| t.to_be_bytes().to_vec()),
+                );
+                slot.saved_due = slot.due;
+            }
+            if slot.empty() && slot.emitted.is_none() && slot.due.is_none() {
                 // Nothing left to count: the key is forgotten. Should it come back, it
                 // starts again from nothing, as its result would be.
                 store.put(table, slot.stored_key.to_vec(), None);
@@ -1050,12 +1085,12 @@ impl GroupAggregate {
             let bytes = encode_slot(&self.aggregates, slot)?;
             store.put(table, slot.stored_key.to_vec(), Some(bytes));
         }
-        let due = Self::due_table(table);
-        for (key, time) in std::mem::take(&mut self.index_changes) {
-            store.put(&due, key.to_vec(), time.map(|t| t.to_be_bytes().to_vec()));
-        }
         if self.capacity == 0 {
-            self.slots.clear();
+            for slot in self.slots.drain(..).flatten() {
+                if let Some(due) = slot.due {
+                    self.due_of.insert(slot.key, due);
+                }
+            }
             self.free.clear();
             self.groups.clear();
         } else if self.groups.len() > self.capacity {
@@ -1072,6 +1107,9 @@ impl GroupAggregate {
                 if self.slots[id].as_ref().is_some_and(|s| s.used <= threshold) {
                     let slot = self.slots[id].take().expect("checked");
                     self.groups.remove(&slot.key);
+                    if let Some(due) = slot.due {
+                        self.due_of.insert(slot.key, due);
+                    }
                     self.free.push(id as u32);
                     over -= 1;
                 }
@@ -1133,6 +1171,8 @@ impl GroupAggregate {
             used: self.batches,
             as_of,
             emitted,
+            due: None,
+            saved_due: None,
         })
     }
 
