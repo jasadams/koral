@@ -610,11 +610,17 @@ fn encode_json(batch: &RecordBatch) -> Result<Vec<Option<Bytes>>> {
         writer.write(batch)?;
         writer.finish()?;
     }
-    Ok(buf
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| Some(Bytes::copy_from_slice(line)))
-        .collect())
+    // One line per row, each a view of the one buffer (JSON escapes newlines in text).
+    let buf = Bytes::from(buf);
+    let mut rows = Vec::with_capacity(batch.num_rows());
+    let mut start = 0;
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            rows.push(Some(buf.slice(start..i)));
+            start = i + 1;
+        }
+    }
+    Ok(rows)
 }
 
 /// The row's one column as the value; NULL is a record without a value.
