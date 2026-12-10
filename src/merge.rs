@@ -67,6 +67,8 @@ pub struct MergeDef {
     pub schema: SchemaRef,
     /// It calls `EVENT_TIMESTAMP()` or `EVENT_DATE()`.
     pub uses_event_time: bool,
+    /// Its rows come from a source that declares event time, so they carry it.
+    pub timed: bool,
 }
 
 fn nullable(fields: &Fields) -> Fields {
@@ -79,6 +81,7 @@ impl MergeDef {
         name: &str,
         merge: &Merge,
         tables: &std::collections::BTreeMap<String, TableDef>,
+        merges: &std::collections::BTreeMap<String, Arc<MergeDef>>,
         source_plan: LogicalPlan,
         source_alias: &str,
         state: &SessionState,
@@ -110,7 +113,7 @@ impl MergeDef {
         let source_df =
             DFSchema::try_from_qualified_schema(TableReference::bare(source_alias.to_string()), &source_schema)?;
         // With event time, the source row carries its event time (`EVENT_TIMESTAMP()`).
-        let timed = source_has_event_time(&source_plan, tables);
+        let timed = source_has_event_time(&source_plan, tables, merges);
         let source_df = if timed {
             crate::event_time::schema_with(&source_df)?
         } else {
@@ -296,6 +299,7 @@ impl MergeDef {
             returning,
             schema: Arc::new(Schema::new(fields)),
             uses_event_time: uses_event_time.get(),
+            timed,
         })
     }
 
@@ -308,13 +312,13 @@ impl MergeDef {
         times: Option<&Int64Array>,
         store: &mut StateStore,
     ) -> Result<RecordBatch> {
-        let timed;
+        let with_time;
         let source = match times {
-            Some(times) => {
-                timed = crate::event_time::batch_with(source, times)?;
-                &timed
+            Some(times) if self.timed => {
+                with_time = crate::event_time::batch_with(source, times)?;
+                &with_time
             }
-            None => source,
+            _ => source,
         };
         let table = &self.target.name;
         let target_types: Vec<DataType> = self
@@ -507,16 +511,19 @@ fn target_column(expr: &Expr, alias: &str) -> Option<String> {
     }
 }
 
-/// Whether the relation a MERGE reads comes from a source that declares event time.
-fn source_has_event_time(plan: &LogicalPlan, tables: &std::collections::BTreeMap<String, TableDef>) -> bool {
+/// Whether the relation a MERGE reads comes from a source that declares event time,
+/// directly or through another MERGE view.
+fn source_has_event_time(
+    plan: &LogicalPlan,
+    tables: &std::collections::BTreeMap<String, TableDef>,
+    merges: &std::collections::BTreeMap<String, Arc<MergeDef>>,
+) -> bool {
     let mut timed = false;
     plan.apply(|node| {
-        if let LogicalPlan::TableScan(scan) = node
-            && tables
-                .get(scan.table_name.table())
-                .is_some_and(|t| t.event_time.is_some())
-        {
-            timed = true;
+        if let LogicalPlan::TableScan(scan) = node {
+            let name = scan.table_name.table();
+            timed |=
+                tables.get(name).is_some_and(|t| t.event_time.is_some()) || merges.get(name).is_some_and(|m| m.timed);
         }
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     })

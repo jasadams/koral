@@ -138,7 +138,7 @@ pub async fn plan_with(script: &str, functions: &[ScalarUDF]) -> Result<Job> {
             continue;
         }
         if matches!(words.as_slice(), ["CREATE", "VIEW", _, "AS", "MERGE"]) {
-            let merge = create_merge_view(&context, &text, &tables).await?;
+            let merge = create_merge_view(&context, &text, &tables, &merges).await?;
             merges.insert(merge.name.clone(), Arc::new(merge));
             continue;
         }
@@ -443,6 +443,12 @@ async fn create_kafka_table(
     let df_schema =
         datafusion::common::DFSchema::try_from_qualified_schema(TableReference::bare(name.clone()), &schema)?;
     let state = context.state();
+    if schema.index_of(crate::event_time::COLUMN).is_ok() {
+        bail!(
+            "table {name}: the column name {} is reserved by Koral",
+            crate::event_time::COLUMN
+        );
+    }
     let mut columns = vec![ColumnSource::Value; schema.fields().len()];
     let index = |column: &str| {
         schema
@@ -610,6 +616,7 @@ async fn create_merge_view(
     context: &SessionContext,
     text: &str,
     tables: &BTreeMap<String, TableDef>,
+    merges: &BTreeMap<String, Arc<crate::merge::MergeDef>>,
 ) -> Result<crate::merge::MergeDef> {
     use datafusion::sql::sqlparser::ast::TableFactor;
     // Split `CREATE VIEW name AS` from the MERGE on tokens, so a name containing
@@ -657,7 +664,15 @@ async fn create_merge_view(
         .await
         .with_context(|| format!("MERGE view {view}: source"))?
         .into_optimized_plan()?;
-    let def = crate::merge::MergeDef::compile(&view, &merge, tables, source_plan, &source_alias, &context.state())?;
+    let def = crate::merge::MergeDef::compile(
+        &view,
+        &merge,
+        tables,
+        merges,
+        source_plan,
+        &source_alias,
+        &context.state(),
+    )?;
     context.register_table(
         TableReference::bare(view.clone()),
         Arc::new(EmptyTable::new(def.schema.clone())),
