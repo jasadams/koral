@@ -256,6 +256,98 @@ async fn refusal(script: &str) -> String {
     }
 }
 
+/// The tables and views every refusal below starts from, then `rest`.
+fn head(rest: &str) -> String {
+    format!(
+        "{SOURCE}{OUT}{VIEWS}
+         CREATE STATE TABLE snap2 (k STRING, n BIGINT, total BIGINT, PRIMARY KEY (k));
+         {rest}"
+    )
+}
+
+/// `MERGE INTO snap USING {view}`, returning what `SELECT` of `applied` needs.
+fn merge_into_snap(view: &str) -> String {
+    format!(
+        "CREATE VIEW applied AS MERGE INTO snap AS previous USING {view} AS latest ON previous.k = latest.k
+           WHEN MATCHED THEN UPDATE SET n = latest.n, total = latest.total
+           WHEN NOT MATCHED THEN INSERT (k, n, total) VALUES (latest.k, latest.n, latest.total)
+           RETURNING source AS source, old AS old, new AS new, action AS action;"
+    )
+}
+
+/// A MERGE target that its own source reads or writes would see its own earlier writes
+/// only as the batches fall, so the result would depend on the batching.
+#[tokio::test]
+async fn a_merge_target_cannot_feed_its_own_source() {
+    // A lookup of the target before the GROUP BY.
+    let lookup = head(&format!(
+        "CREATE VIEW cur AS SELECT e.k, COUNT(*) AS n, SUM(COALESCE(s.n, 0)) AS total
+           FROM events e LEFT JOIN snap s ON s.k = e.k GROUP BY e.k;
+         {}
+         INSERT INTO out {SELECT} FROM applied r;",
+        merge_into_snap("cur")
+    ));
+    // Another MERGE into the target upstream of the GROUP BY.
+    let writer = head(&format!(
+        "CREATE VIEW first AS MERGE INTO snap AS p USING events AS e ON p.k = e.k
+           WHEN NOT MATCHED THEN INSERT (k, n, total) VALUES (e.k, 1, 0)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         CREATE VIEW cur AS SELECT f.source.k AS k, COUNT(*) AS n, SUM(f.new.n) AS total
+           FROM first f GROUP BY f.source.k;
+         {}
+         INSERT INTO out {SELECT} FROM applied r;",
+        merge_into_snap("cur")
+    ));
+    for script in [lookup, writer] {
+        let error = refusal(&script).await;
+        assert!(
+            error.contains(
+                "is read or written before the result that MERGEs into it; a MERGE target cannot feed its own source"
+            ),
+            "{error}"
+        );
+    }
+}
+
+/// What may not follow a MERGE of a changing result, or be built from one.
+#[tokio::test]
+async fn a_lookup_a_second_merge_and_a_join_side_over_a_merge_of_a_changing_result_are_refused() {
+    let merged = merge_into_snap("low");
+    let lookup = head(&format!(
+        "{merged}
+         INSERT INTO out SELECT r.source.k, r.action, r.old.n, s.n, s.total
+           FROM applied r LEFT JOIN snap2 s ON s.k = r.source.k;"
+    ));
+    let second = head(&format!(
+        "{merged}
+         CREATE VIEW again AS MERGE INTO snap2 AS p USING applied AS r2 ON p.k = r2.source.k
+           WHEN NOT MATCHED THEN INSERT (k, n, total) VALUES (r2.source.k, r2.new.n, r2.new.total)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         INSERT INTO out SELECT a.source.source.k, a.action, a.old.n, a.new.n, a.new.total FROM again a;"
+    ));
+    let side = head(&format!(
+        "{merged}
+         CREATE VIEW counted AS SELECT r.source.k AS k, COUNT(*) AS n FROM applied r GROUP BY r.source.k;
+         CREATE TABLE joined (k STRING, n BIGINT, c BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'joined', 'format' = 'json');
+         INSERT INTO joined SELECT l.k, l.n, c.n FROM low l LEFT JOIN counted c ON c.k = l.k;"
+    ));
+    for (script, expected) in [
+        (
+            lookup,
+            "a JOIN after a MERGE of a continuously updated result is not supported yet",
+        ),
+        (
+            second,
+            "a MERGE after a MERGE of a continuously updated result is not supported yet",
+        ),
+        (side, "inside a side of a join is not supported"),
+    ] {
+        let error = refusal(&script).await;
+        assert!(error.contains(expected), "expected {expected:?}, got {error}");
+    }
+}
+
 #[tokio::test]
 async fn what_a_merge_of_a_changing_result_cannot_do_is_refused() {
     let with = |cur: &str, on: &str, select: &str, after: &str| script_with(cur, on, SET, select, after);

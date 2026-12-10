@@ -1251,7 +1251,6 @@ impl Builder<'_> {
                 let source = if let Some(merge) = self.job.merges.get(&name) {
                     // A MERGE view: its source relation, then the MERGE itself.
                     self.used.insert(name.clone());
-                    self.used.insert(merge.target.name.clone());
                     let source = self.build(&merge.source_plan, ops)?;
                     if let Some(keys) = self.updated {
                         self.merge_changes(merge, keys, ops.len())?;
@@ -1261,6 +1260,7 @@ impl Builder<'_> {
                             self.check_event_time()?;
                         }
                     }
+                    self.used.insert(merge.target.name.clone());
                     ops.push(Op::Merge(merge.clone()));
                     source
                 } else if self.job.tables.get(&name).is_some_and(|t| t.primary_key.is_some()) {
@@ -2018,6 +2018,12 @@ impl Builder<'_> {
         if merge.uses_event_time {
             bail!(
                 "MERGE view {name}: EVENT_TIMESTAMP() and EVENT_DATE() cannot be used in a MERGE of a continuously updated result: its rows are changes of earlier rows, not events"
+            );
+        }
+        if self.used.contains(&merge.target.name) {
+            bail!(
+                "MERGE view {name}: {} is read or written before the result that MERGEs into it; a MERGE target cannot feed its own source",
+                merge.target.name
             );
         }
         let lineage = key_lineage(&merge.source_plan);
