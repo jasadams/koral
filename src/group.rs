@@ -195,12 +195,11 @@ enum AggState {
     /// Every row counts, whenever the key is evaluated.
     Total(Acc),
     /// Rows count during a range of trigger times.
-    Ranged(Box<Ranged>),
+    Ranged(Ranged),
 }
 
 #[derive(Default)]
 struct Ranged {
-    /// One accumulator per range, ordered by range.
     /// One state per range, ordered by range (a key holds a few: a vector is quicker
     /// to search and walk than a tree).
     buckets: Vec<(Range, Acc)>,
@@ -209,12 +208,10 @@ struct Ranged {
 }
 
 struct Current {
-    /// The buckets combined.
-    set: Vec<Range>,
     combined: Acc,
     /// For trigger times in `[from, until)`, the buckets in range (among those that
-    /// existed when it was built) are exactly `set`: evaluating there costs nothing,
-    /// and `until` is the next change.
+    /// existed when it was built) do not change: evaluating there costs nothing, and
+    /// `until` is the next change.
     from: i64,
     until: i64,
 }
@@ -226,7 +223,6 @@ impl Ranged {
         if !valid {
             // Combine the buckets in range, and find the times around `t` where that
             // set changes.
-            let mut set = Vec::new();
             let mut combined = aggregates.create(a)?;
             let (mut from, mut until) = (i64::MIN, i64::MAX);
             for (range, bucket) in self.buckets.iter_mut() {
@@ -239,15 +235,9 @@ impl Ranged {
                 }
                 if holds(range, t) {
                     aggregates.merge(a, &mut combined, bucket)?;
-                    set.push(*range);
                 }
             }
-            self.current = Some(Current {
-                set,
-                combined,
-                from,
-                until,
-            });
+            self.current = Some(Current { combined, from, until });
         }
         aggregates.append(a, &mut self.current.as_mut().expect("set above").combined, column)
     }
@@ -287,7 +277,6 @@ impl Ranged {
         let in_range = holds(&range, at);
         if new {
             if in_range {
-                current.set.push(range);
                 current.from = current.from.max(range.0);
                 if finite(&range.1) {
                     current.until = current.until.min(range.1);
@@ -305,13 +294,11 @@ impl Ranged {
     }
 
     /// Drop every bucket whose range ended by `watermark` (at checkpoints: the hot path
-    /// uses [`Self::prune`]).
+    /// uses [`Self::prune`]). The combination stays valid: for the times it covers, a
+    /// bucket it holds is in range, whether or not the bucket is still kept.
     fn prune_all(&mut self, watermark: i64) {
-        let live = |range: &Range| range.1 > watermark || range.1 == i64::MAX;
-        if self.current.as_ref().is_some_and(|c| c.set.iter().any(|r| !live(r))) {
-            self.current = None;
-        }
-        self.buckets.retain(|(range, _)| live(range));
+        self.buckets
+            .retain(|(range, _)| range.1 > watermark || range.1 == i64::MAX);
     }
 
     /// Drop buckets whose range ended by `watermark`, oldest first (a bucket left behind
@@ -322,16 +309,6 @@ impl Ranged {
             .iter()
             .take_while(|(range, _)| range.1 <= watermark && range.1 != i64::MAX)
             .count();
-        if ended == 0 {
-            return;
-        }
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|c| self.buckets[..ended].iter().any(|(r, _)| c.set.contains(r)))
-        {
-            self.current = None;
-        }
         self.buckets.drain(..ended);
     }
 }
@@ -520,7 +497,7 @@ impl GroupAggregate {
         let aggs = (0..self.aggregates.len())
             .map(|a| {
                 Ok(match self.ranges[a] {
-                    Some(_) => AggState::Ranged(Box::default()),
+                    Some(_) => AggState::Ranged(Ranged::default()),
                     None => AggState::Total(self.aggregates.create(a)?),
                 })
             })
@@ -562,7 +539,7 @@ impl GroupAggregate {
                     .iter()
                     .map(|c| ScalarValue::try_from_array(c, i))
                     .collect::<datafusion::common::Result<Vec<_>>>()?;
-                Ok(state::encode(&values)?)
+                state::encode(&values)
             })
             .collect::<Result<Vec<Vec<u8>>>>()?;
         let stored = store.get_many(table, &stored_keys)?;
@@ -844,6 +821,15 @@ impl GroupAggregate {
             .collect::<Result<Vec<_>>>()?;
         let due_rows: Vec<&[u8]> = due.iter().map(|k| k.as_ref()).collect();
         let ids = self.resolve(&due_rows, &key_columns, store, table)?;
+        // In the order the groups are held, so memory is read ahead of use.
+        let mut order: Vec<u32> = (0..ids.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| ids[i as usize]);
+        let ids: Vec<u32> = order.iter().map(|&i| ids[i as usize]).collect();
+        let order = UInt32Array::from(order);
+        let key_columns = key_columns
+            .iter()
+            .map(|c| Ok(take(c, &order, None)?))
+            .collect::<Result<Vec<_>>>()?;
 
         // Evaluate each as of its last bucket change by `watermark`.
         let mut values: Vec<Column> = (0..self.aggregates.len())
@@ -1159,10 +1145,10 @@ impl GroupAggregate {
                     if !buckets.is_sorted_by(|x, y| x.0 < y.0) {
                         bail!("damaged group");
                     }
-                    AggState::Ranged(Box::new(Ranged {
+                    AggState::Ranged(Ranged {
                         buckets,
                         ..Ranged::default()
-                    }))
+                    })
                 }
             });
         }

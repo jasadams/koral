@@ -74,7 +74,7 @@ async fn keys_out_of_memory_keep_their_scheduled_changes() {
     pipeline.set_group_cache(0);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
-    let mut checkpoint = |pipeline: &mut koral::pipeline::Pipeline, store: &mut StateStore| {
+    let checkpoint = |pipeline: &mut koral::pipeline::Pipeline, store: &mut StateStore| {
         let meta = pipeline.snapshot(store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
     };
