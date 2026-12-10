@@ -9,6 +9,7 @@ use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::TableReference;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::ScalarUDF;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
     ColumnOption, CreateTable, CreateTableOptions, Expr, SqlOption, Statement, TableObject, Value,
@@ -77,11 +78,54 @@ pub struct Job {
     pub context: SessionContext,
 }
 
+/// Checks for an expression over a source record's own columns.
+fn check_source_expr(expr: &datafusion::logical_expr::Expr) -> Result<()> {
+    if crate::event_time::uses(expr) {
+        bail!("EVENT_TIMESTAMP() and EVENT_DATE() refer to the event time this table defines; use the column itself");
+    }
+    crate::json::check(expr)
+}
+
 /// Parse and plan a job script.
 pub async fn plan(script: &str) -> Result<Job> {
+    plan_with(script, &[]).await
+}
+
+/// Parse and plan a job script that may call the application's own scalar functions.
+///
+/// Each function is a DataFusion [`ScalarUDF`]: its signature declares its argument
+/// and result types and its volatility. Delivery is at-least-once, so after a crash a
+/// function runs again on the rows read since the last checkpoint; a function that
+/// is not deterministic may then give different results for them. A function may
+/// not take the name of a function Koral already provides.
+pub async fn plan_with(script: &str, functions: &[ScalarUDF]) -> Result<Job> {
     reject_unsupported_extensions(script)?;
     let context = SessionContext::new();
+    // This rewrite moves a DISTINCT aggregate's argument into the GROUP BY. With a
+    // SESSION window that splits sessions per value, so DISTINCT is left to the
+    // aggregate's own accumulator.
+    assert!(context.remove_optimizer_rule("single_distinct_aggregation_to_group_by"));
     crate::window::register(&context);
+    crate::json::register(&context);
+    crate::event_time::register(&context);
+    let mut added = std::collections::BTreeSet::new();
+    for function in functions {
+        let state = context.state();
+        // SQL names are case-insensitive unless quoted, so compare them lowercased.
+        for name in std::iter::once(function.name()).chain(function.aliases().iter().map(String::as_str)) {
+            let lower = name.to_lowercase();
+            if !added.insert(lower.clone()) {
+                bail!("the application's functions use the name {name} more than once");
+            }
+            if state.scalar_functions().contains_key(&lower)
+                || state.aggregate_functions().contains_key(&lower)
+                || state.window_functions().contains_key(&lower)
+            {
+                bail!("function {name} is already provided by Koral; give the application's function another name");
+            }
+        }
+        context.register_udf(function.clone());
+    }
     let mut tables = BTreeMap::new();
     let mut merges = BTreeMap::new();
     let mut inserts = Vec::new();
@@ -94,7 +138,7 @@ pub async fn plan(script: &str) -> Result<Job> {
             continue;
         }
         if matches!(words.as_slice(), ["CREATE", "VIEW", _, "AS", "MERGE"]) {
-            let merge = create_merge_view(&context, &text, &tables).await?;
+            let merge = create_merge_view(&context, &text, &tables, &merges).await?;
             merges.insert(merge.name.clone(), Arc::new(merge));
             continue;
         }
@@ -211,6 +255,12 @@ fn leading_words(text: &str, n: usize) -> Vec<String> {
 /// Register a table's columns with DataFusion and return its Arrow schema.
 async fn register_columns(context: &SessionContext, name: &str, create: CreateTable) -> Result<SchemaRef> {
     for column in &create.columns {
+        if ident(&column.name) == crate::event_time::COLUMN {
+            bail!(
+                "table {name}: the column name {} is reserved by Koral",
+                crate::event_time::COLUMN
+            );
+        }
         for option in &column.options {
             if !matches!(option.option, ColumnOption::Null | ColumnOption::NotNull) {
                 bail!(
@@ -426,6 +476,7 @@ async fn create_kafka_table(
         let expr = state
             .create_logical_expr(sql, &df_schema)
             .with_context(|| format!("table {name}: generated column {column}"))?;
+        check_source_expr(&expr).with_context(|| format!("table {name}: generated column {column}"))?;
         // Generated columns are computed from the record's own fields and metadata.
         if let Some(other) = expr.column_refs().into_iter().find(|c| {
             generated
@@ -456,6 +507,7 @@ async fn create_kafka_table(
             let watermark = state
                 .create_logical_expr(sql, &df_schema)
                 .with_context(|| format!("table {name}: WATERMARK expression"))?;
+            check_source_expr(&watermark).with_context(|| format!("table {name}: WATERMARK expression"))?;
             Some(EventTime { column: i, watermark })
         }
     };
@@ -564,6 +616,7 @@ async fn create_merge_view(
     context: &SessionContext,
     text: &str,
     tables: &BTreeMap<String, TableDef>,
+    merges: &BTreeMap<String, Arc<crate::merge::MergeDef>>,
 ) -> Result<crate::merge::MergeDef> {
     use datafusion::sql::sqlparser::ast::TableFactor;
     // Split `CREATE VIEW name AS` from the MERGE on tokens, so a name containing
@@ -611,7 +664,15 @@ async fn create_merge_view(
         .await
         .with_context(|| format!("MERGE view {view}: source"))?
         .into_optimized_plan()?;
-    let def = crate::merge::MergeDef::compile(&view, &merge, tables, source_plan, &source_alias, &context.state())?;
+    let def = crate::merge::MergeDef::compile(
+        &view,
+        &merge,
+        tables,
+        merges,
+        source_plan,
+        &source_alias,
+        &context.state(),
+    )?;
     context.register_table(
         TableReference::bare(view.clone()),
         Arc::new(EmptyTable::new(def.schema.clone())),

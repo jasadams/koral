@@ -6,16 +6,16 @@ use bytes::{Bytes, BytesMut};
 use koral::kafka::{Client, Record, StartOffset};
 use std::time::Duration;
 
-fn broker() -> String {
+pub(crate) fn broker() -> String {
     std::env::var("KORAL_TEST_BROKER")
         .expect("set KORAL_TEST_BROKER to a Kafka-compatible broker, for example localhost:9092")
 }
 
-fn topic(name: &str) -> String {
+pub(crate) fn topic(name: &str) -> String {
     format!("{name}-{}", uuid::Uuid::new_v4().simple())
 }
 
-async fn produce_json(client: &Client, topic: &str, values: &[serde_json::Value]) {
+pub(crate) async fn produce_json(client: &Client, topic: &str, values: &[serde_json::Value]) {
     client.partitions(topic, true).await.unwrap();
     let records: Vec<Record> = values
         .iter()
@@ -29,7 +29,7 @@ async fn produce_json(client: &Client, topic: &str, values: &[serde_json::Value]
     client.produce(topic, 0, &records).await.unwrap();
 }
 
-async fn read_all(client: &Client, topic: &str) -> Vec<serde_json::Value> {
+pub(crate) async fn read_all(client: &Client, topic: &str) -> Vec<serde_json::Value> {
     // Tests may poll an output topic before the job's sink has created it.
     client.partitions(topic, true).await.unwrap();
     let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
@@ -76,14 +76,14 @@ fn script(input: &str, output: &str, bounded: bool) -> String {
     )
 }
 
-fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfig {
+pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfig {
     koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(interval_ms),
     }
 }
 
-async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::JobReport {
+pub(crate) async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::JobReport {
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let job = koral::plan(script).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), koral::run(job, &config(dir, 100), stopped))
@@ -788,4 +788,119 @@ async fn a_written_table_may_not_declare_source_columns() {
     let dir = tempfile::tempdir().unwrap();
     let err = koral::run(job, &config(dir.path(), 100), stopped).await.unwrap_err();
     assert!(err.to_string().contains("apply to sources"), "{err}");
+}
+
+/// Each branch of a UNION ALL runs as its own pipeline into the one sink.
+#[tokio::test]
+async fn union_all_branches_feed_one_sink() {
+    let client = Client::new(&broker());
+    let (events, other, output) = (topic("events"), topic("other"), topic("union"));
+    produce_json(&client, &events, &[at("a", 0), at("a", 5), at("b", 50)]).await;
+    produce_json(&client, &other, &[at("z", 1)]).await;
+    let b = broker();
+    let source = |name: &str, topic: &str| {
+        format!(
+            "CREATE TABLE {name} (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{topic}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                     'scan.bounded.mode' = 'latest-offset');"
+        )
+    };
+    let script = format!(
+        "{}{}
+         CREATE TABLE out (what STRING, k STRING, n BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         CREATE VIEW short AS SELECT k, SESSION(INTERVAL '1 minute') AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+         CREATE VIEW long AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+         CREATE VIEW flattened AS
+           SELECT 'short' AS what, k, n FROM short
+           UNION ALL SELECT 'long', k, n FROM long
+           UNION ALL SELECT 'plain', k, 1 FROM other;
+         INSERT INTO out SELECT what, UPPER(k), n FROM flattened WHERE k <> 'b';",
+        source("events", &events),
+        source("other", &other)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(&script, dir.path()).await;
+    let row = |what: &str, k: &str, n: i64| serde_json::json!({"what": what, "k": k, "n": n});
+    assert_eq!(
+        sorted(read_all(&client, &output).await),
+        sorted(vec![
+            row("short", "A", 1),
+            row("short", "A", 1),
+            row("long", "A", 2),
+            row("plain", "Z", 1)
+        ])
+    );
+}
+
+/// Windowed branches of one INSERT keep their own state across a restart.
+#[tokio::test]
+async fn union_all_window_state_survives_a_restart() {
+    let client = Client::new(&broker());
+    let (events, output) = (topic("events"), topic("union"));
+    let b = broker();
+    let script = |bounded: bool| {
+        let bounded = if bounded {
+            ", 'scan.bounded.mode' = 'latest-offset'"
+        } else {
+            ""
+        };
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{events}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE out (what STRING, k STRING, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW day AS SELECT k, SESSION(INTERVAL '1 day') AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+             CREATE VIEW week AS SELECT k, SESSION(INTERVAL '7 days') AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+             INSERT INTO out SELECT 'day', k, n FROM day UNION ALL SELECT 'week', k, n FROM week;"
+        )
+    };
+    produce_json(&client, &events, &[at("a", 0), at("a", 30)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    run_then_stop(&script(false), dir.path(), 2).await;
+    assert!(
+        read_all(&client, &output).await.is_empty(),
+        "multi-day sessions are still open"
+    );
+    produce_json(&client, &events, &[at("a", 60)]).await;
+    run_bounded(&script(true), dir.path()).await;
+    let row = |what: &str, n: i64| serde_json::json!({"what": what, "k": "a", "n": n});
+    assert_eq!(
+        sorted(read_all(&client, &output).await),
+        sorted(vec![row("day", 3), row("week", 3)])
+    );
+}
+
+#[tokio::test]
+async fn union_all_is_refused_where_splitting_it_would_be_wrong() {
+    let tables = "CREATE TABLE a (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = 'a', 'format' = 'json');
+         CREATE TABLE b (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = 'b', 'format' = 'json');
+         CREATE TABLE out (k STRING, n BIGINT) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE STATE TABLE names (k STRING, name STRING NOT NULL, PRIMARY KEY (k));
+         CREATE VIEW u AS SELECT k, ts FROM a UNION ALL SELECT k, ts FROM b;";
+    let refused = |insert: &str| {
+        let script = format!("{tables}{insert}");
+        async move {
+            let job = koral::plan(&script).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            koral::run(job, &config(dir.path(), 100), stopped)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+    };
+    // One window over both sources: splitting would count each source on its own.
+    let err = refused(
+        "CREATE VIEW w AS SELECT 'all' AS k, TUMBLE(INTERVAL '1 hour') AS w, COUNT(*) AS n FROM u GROUP BY w;
+         INSERT INTO out SELECT k, n FROM w;",
+    )
+    .await;
+    assert!(err.contains("GROUP BY over a UNION ALL"), "{err}");
+    let err = refused("INSERT INTO out SELECT u.k, LENGTH(n.name) FROM u LEFT JOIN names n ON n.k = u.k;").await;
+    assert!(err.contains("more than one branch of a UNION ALL"), "{err}");
 }

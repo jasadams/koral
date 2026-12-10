@@ -115,7 +115,7 @@ pub fn window_kind(expr: &Expr) -> Result<Option<WindowKind>> {
 /// Columns appended to an aggregate's input: each row's event time and its arrival
 /// sequence, the ordering keys grouped `FIRST_VALUE`/`LAST_VALUE` add (SQL.md "Grouped
 /// first and last values").
-const EVENT_TIME: &str = "__koral_event_time";
+const EVENT_TIME: &str = crate::event_time::COLUMN;
 const ARRIVAL: &str = "__koral_arrival";
 
 /// The aggregates of one GROUP BY, as DataFusion accumulators.
@@ -155,7 +155,7 @@ impl Aggregates {
             next_arrival: 0,
         };
         for expr in exprs {
-            let expr = order_by_event_time(expr);
+            let expr = crate::event_time::bind(order_by_event_time(expr))?;
             let lowered = LoweredAggregateBuilder::new(
                 &expr,
                 &input,
@@ -328,7 +328,8 @@ fn prepare(
     times: &Int64Array,
 ) -> Result<Prepared> {
     Ok(Prepared {
-        keys: evaluate_keys(keys, batch)?,
+        // Keys are compiled with the event times appended (see the pipeline's compile).
+        keys: evaluate_keys(keys, &crate::event_time::batch_with(batch, times)?)?,
         inputs: aggregates.evaluate_inputs(batch, times)?,
         times: times.clone(),
     })

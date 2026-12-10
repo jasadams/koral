@@ -10,6 +10,7 @@
 //! and emit closed windows when the watermark advances (see [`crate::window`]).
 //! Rows carry their event times alongside them.
 
+use crate::event_time;
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
@@ -113,14 +114,63 @@ fn int64(array: ArrayRef) -> Int64Array {
 pub struct Pipeline {
     pub source: String,
     pub sink: String,
-    /// The position of its INSERT in the script, which names its stored window state.
-    pub insert: usize,
+    /// The position of its INSERT in the script and of its branch in that INSERT's
+    /// `UNION ALL`s ("2.0"), which names its stored window state.
+    pub insert: String,
     ops: Vec<Op>,
     not_null: Vec<(usize, String)>,
     /// Describes each window operator's query, stored with its state.
     definitions: Vec<(usize, String)>,
     /// The watermark the pipeline has seen; rows behind it are late for windows.
     watermark: i64,
+}
+
+/// Split a plan at each `UNION ALL` into one plan per branch, each run by a pipeline of
+/// its own. A branch is renamed to the union's output columns, so the operators above
+/// the union apply to it unchanged.
+pub fn branches(plan: &LogicalPlan) -> Result<Vec<LogicalPlan>> {
+    if let LogicalPlan::Union(union) = plan {
+        let mut out = Vec::new();
+        for input in &union.inputs {
+            for branch in branches(input)? {
+                let columns = branch.schema().columns().into_iter().map(Expr::Column).collect();
+                out.push(LogicalPlan::Projection(
+                    datafusion::logical_expr::Projection::try_new_with_schema(
+                        columns,
+                        Arc::new(branch),
+                        union.schema.clone(),
+                    )?,
+                ));
+            }
+        }
+        return Ok(out);
+    }
+    let inputs = plan.inputs();
+    let mut combinations: Vec<Vec<LogicalPlan>> = vec![Vec::new()];
+    for input in inputs {
+        let split = branches(input)?;
+        combinations = combinations
+            .into_iter()
+            .flat_map(|prefix| {
+                split.iter().map(move |b| {
+                    let mut c = prefix.clone();
+                    c.push(b.clone());
+                    c
+                })
+            })
+            .collect();
+    }
+    if combinations.len() == 1 && combinations[0].iter().zip(plan.inputs()).all(|(a, b)| a == b) {
+        return Ok(vec![plan.clone()]);
+    }
+    // Splitting is right only for operators that handle each row on its own.
+    if let LogicalPlan::Aggregate(_) = plan {
+        bail!("a GROUP BY over a UNION ALL is not supported yet; group each branch, then UNION ALL the results");
+    }
+    combinations
+        .into_iter()
+        .map(|inputs| Ok(plan.with_new_exprs(plan.expressions(), inputs)?))
+        .collect()
 }
 
 /// What a pipeline reads from the job's tables while being built.
@@ -131,6 +181,10 @@ struct Builder<'a> {
     used: BTreeSet<String>,
     /// (operator index, description) of each window operator.
     definitions: Vec<(usize, String)>,
+    /// The source declares event time (`WATERMARK FOR`).
+    event_time: bool,
+    /// A window operator is upstream of what is being built: its rows are aggregates.
+    windowed: bool,
 }
 
 impl Pipeline {
@@ -147,6 +201,8 @@ impl Pipeline {
             job,
             used: BTreeSet::new(),
             definitions: Vec::new(),
+            event_time: false,
+            windowed: false,
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -191,7 +247,7 @@ impl Pipeline {
         let pipeline = Pipeline {
             source,
             sink: sink.name.clone(),
-            insert: 0,
+            insert: "0.0".to_string(),
             ops,
             not_null,
             definitions,
@@ -410,9 +466,14 @@ impl Pipeline {
     /// is checked.
     fn run(&self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
         let batch = &rows.batch;
+        // Expressions see the rows with their event times appended, when they have them.
+        let eval = match &rows.times {
+            Some(times) => event_time::batch_with(batch, times)?,
+            None => batch.clone(),
+        };
         Ok(match &self.ops[i] {
             Op::Filter(predicate) => {
-                let value = predicate.evaluate(batch)?.into_array(batch.num_rows())?;
+                let value = predicate.evaluate(&eval)?.into_array(batch.num_rows())?;
                 let Some(mask) = value.as_any().downcast_ref::<BooleanArray>() else {
                     bail!("WHERE condition is not a boolean");
                 };
@@ -422,7 +483,7 @@ impl Pipeline {
             Op::Project { exprs, schema } => {
                 let columns = exprs
                     .iter()
-                    .map(|e| e.evaluate(batch)?.into_array(batch.num_rows()))
+                    .map(|e| e.evaluate(&eval)?.into_array(batch.num_rows()))
                     .collect::<datafusion::common::Result<Vec<_>>>()?;
                 if last {
                     for (i, name) in &self.not_null {
@@ -440,11 +501,11 @@ impl Pipeline {
             }
             Op::Lookup(lookup) => {
                 // One row in; an INNER JOIN without a match leaves none.
-                let looked_up = lookup.run(batch, store)?;
+                let looked_up = lookup.run(batch, &eval, store)?;
                 let n = looked_up.num_rows();
                 rows.map(looked_up, |t| Ok(t.slice(0, n)))?
             }
-            Op::Merge(merge) => rows.map(merge.apply(batch, store)?, |t| Ok(t.clone()))?,
+            Op::Merge(merge) => rows.map(merge.apply(batch, rows.times.as_ref(), store)?, |t| Ok(t.clone()))?,
             Op::Unnest(unnest) => unnest.run(&rows)?,
             Op::Window(_) | Op::GroupBy(_) => unreachable!("windows buffer rows"),
         })
@@ -509,8 +570,9 @@ impl Unnest {
 }
 
 impl Lookup {
-    /// Join one row with the stored row of its key.
-    fn run(&self, batch: &RecordBatch, store: &StateStore) -> Result<RecordBatch> {
+    /// Join one row with the stored row of its key. `eval` is the row as the key
+    /// expressions see it (with its event time, when it has one).
+    fn run(&self, batch: &RecordBatch, eval: &RecordBatch, store: &StateStore) -> Result<RecordBatch> {
         let types: Vec<DataType> = self
             .table
             .schema
@@ -524,7 +586,7 @@ impl Lookup {
             .key
             .iter()
             .zip(pk)
-            .map(|(e, i)| ScalarValue::try_from_array(&e.evaluate(batch)?.into_array(1)?, 0)?.cast_to(&types[*i]))
+            .map(|(e, i)| ScalarValue::try_from_array(&e.evaluate(eval)?.into_array(1)?, 0)?.cast_to(&types[*i]))
             .collect::<datafusion::common::Result<Vec<_>>>()?;
         // A NULL key matches nothing, as in an SQL join.
         let stored = if key.iter().any(ScalarValue::is_null) {
@@ -584,11 +646,15 @@ impl Builder<'_> {
                     self.used.insert(name.clone());
                     self.used.insert(merge.target.name.clone());
                     let source = self.build(&merge.source_plan, ops)?;
+                    if merge.uses_event_time {
+                        self.check_event_time()?;
+                    }
                     ops.push(Op::Merge(merge.clone()));
                     source
                 } else if self.job.tables.get(&name).is_some_and(|t| t.primary_key.is_some()) {
                     bail!("state table {name} can only be read by a key lookup join or written by MERGE");
                 } else {
+                    self.event_time = self.job.tables[&name].event_time.is_some();
                     name
                 };
                 for filter in &scan.filters {
@@ -677,6 +743,12 @@ impl Builder<'_> {
             }
             keys.push(self.compile(group, input)?);
         }
+        for expr in &aggregate.aggr_expr {
+            if event_time::uses(expr) {
+                self.check_event_time()?;
+            }
+            crate::json::check(expr)?;
+        }
         let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input)?;
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
         let op = match (kind, window_key) {
@@ -689,6 +761,7 @@ impl Builder<'_> {
         let description = format!("{}", LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema());
         self.definitions.push((ops.len(), description));
         ops.push(op);
+        self.windowed = true;
         Ok(source)
     }
 
@@ -735,9 +808,18 @@ impl Builder<'_> {
                 .map(|&i| table.schema.field(i).clone())
                 .collect::<Vec<_>>(),
         ));
+        // Over the stored row alone, which has no event time.
         let filters = pushed
             .iter()
-            .map(|(predicate, schema)| self.compile(predicate, schema))
+            .map(|(predicate, schema)| {
+                if event_time::uses(predicate) {
+                    bail!(
+                        "EVENT_TIMESTAMP() and EVENT_DATE() cannot be used in a condition on a state table's columns"
+                    );
+                }
+                crate::json::check(predicate)?;
+                Ok(self.state.create_physical_expr(predicate.clone(), schema)?)
+            })
             .collect::<Result<Vec<_>>>()?;
         let source = self.build(&join.left, ops)?;
         let pk = table.primary_key.clone().unwrap();
@@ -775,7 +857,32 @@ impl Builder<'_> {
     /// - A select list may not repeat an output name (`SELECT a, a`); alias one of them.
     ///   Flink renames the duplicate.
     /// - In state-table keys `-0.0` and `0.0` differ and `NaN` equals `NaN`, as DataFusion compares them.
+    ///
+    /// When the source declares event time, the expression is compiled against its input
+    /// with [`event_time::COLUMN`] appended, as operators evaluate it.
     fn compile(&self, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(self.state.create_physical_expr(expr.clone(), schema)?)
+        if event_time::uses(expr) {
+            self.check_event_time()?;
+        }
+        crate::json::check(expr)?;
+        if !self.event_time {
+            return Ok(self.state.create_physical_expr(expr.clone(), schema)?);
+        }
+        Ok(self
+            .state
+            .create_physical_expr(event_time::bind(expr.clone())?, &event_time::schema_with(schema)?)?)
+    }
+
+    /// `EVENT_TIMESTAMP()` and `EVENT_DATE()` need a triggering event with an event time.
+    fn check_event_time(&self) -> Result<()> {
+        if !self.event_time {
+            bail!("EVENT_TIMESTAMP() and EVENT_DATE() need the source to declare WATERMARK FOR");
+        }
+        if self.windowed {
+            bail!(
+                "EVENT_TIMESTAMP() and EVENT_DATE() are not available on a window's output, whose rows are not events; select the window's start or end instead"
+            );
+        }
+        Ok(())
     }
 }

@@ -4,8 +4,11 @@
 //! statements. DataFusion parses and plans the SQL; Koral runs the plans
 //! continuously over Kafka, keeping its source positions in checkpoints.
 
+pub mod cli;
 pub mod connector;
+pub mod event_time;
 pub mod job;
+pub mod json;
 pub mod kafka;
 pub mod merge;
 pub mod pipeline;
@@ -14,7 +17,7 @@ pub mod state;
 pub mod window;
 
 pub use job::{JobConfig, JobReport, run};
-pub use sql::plan;
+pub use sql::{plan, plan_with};
 
 /// The result type used throughout Koral.
 pub type Result<T> = anyhow::Result<T>;
