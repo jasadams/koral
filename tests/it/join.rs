@@ -836,3 +836,27 @@ mod changed_jobs {
         assert!(err.contains("INSERTs changed"), "{err}");
     }
 }
+
+/// Sides may list the same key columns in another order, and the key may have several.
+#[tokio::test]
+async fn keys_of_several_columns_join_whatever_their_order() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, v BIGINT, n BIGINT, m BIGINT, PRIMARY KEY (k, v) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW core AS SELECT k, v, COUNT(*) AS n FROM events GROUP BY k, v;
+         CREATE VIEW flipped AS SELECT v, k, MAX(ts) AS last FROM events GROUP BY v, k HAVING COUNT(*) > 1;
+         INSERT INTO out SELECT c.k, c.v, c.n, CAST(f.last AS BIGINT) FROM core c
+           LEFT JOIN flipped f ON f.k = c.k AND f.v = c.v;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let out = pipeline
+        .process(rows(&[("a", 1, MIN), ("b", 1, MIN), ("a", 2, MIN)]), &mut store)
+        .unwrap();
+    assert_eq!(text(&out), ["a|1|1|NULL", "a|2|1|NULL", "b|1|1|NULL"]);
+    // Only a's (1) has a second event: its other side's row appears, and b's stays.
+    let out = pipeline.process(rows(&[("a", 1, 2 * MIN)]), &mut store).unwrap();
+    assert_eq!(text(&out), ["a|1|2|120000"]);
+}
