@@ -767,41 +767,45 @@ impl GroupAggregate {
                 start = end;
             }
             let indices = UInt32Array::from(sorted);
-            for &a in aggs {
-                let terms = self.ranges[a].as_ref().expect("ranged");
-                let input = Aggregates::take_input(&inputs[a], &indices)?;
-                for &(g, offset, len) in &runs {
-                    let r = indices.value(offset) as usize;
+            let taken = aggs
+                .iter()
+                .map(|&a| Aggregates::take_input(&inputs[a], &indices))
+                .collect::<Result<Vec<_>>>()?;
+            // Run by run, every aggregate of the group at once.
+            for &(g, offset, len) in &runs {
+                let r = indices.value(offset) as usize;
+                let slot = self.slots[ids[g as usize] as usize].as_mut().expect("resolved above");
+                for (&a, input) in aggs.iter().zip(&taken) {
+                    let terms = self.ranges[a].as_ref().expect("ranged");
                     let range = terms.iter().zip(&values).fold((i64::MIN, i64::MAX), |range, (t, v)| {
                         clock::intersect(range, t.term.holds(v[r].expect("known")))
                     });
                     // Empty, or over before any later trigger.
                     if range.0 < range.1 && (range.1 > watermark || range.1 == i64::MAX) {
-                        let slot = self.slots[ids[g as usize] as usize].as_mut().expect("resolved above");
-                        let AggState::Ranged(r) = &mut slot.aggs[a] else {
+                        let AggState::Ranged(ranged) = &mut slot.aggs[a] else {
                             unreachable!()
                         };
-                        r.update(&self.aggregates, a, range, trigger[g as usize], &input, offset, len)?;
+                        ranged.update(&self.aggregates, a, range, trigger[g as usize], input, offset, len)?;
                     }
                 }
             }
         }
 
-        // Evaluate each group as of its trigger.
+        // Evaluate each group as of its trigger (in one pass: its next bucket change, then
+        // the buckets no later trigger counts dropped).
         let mut values: Vec<Column> = (0..self.aggregates.len())
             .map(|a| self.aggregates.column(a, groups))
             .collect();
+        let mut next_change = Vec::with_capacity(groups);
         for (g, &id) in ids.iter().enumerate() {
             let slot = self.slots[id as usize].as_mut().expect("resolved above");
-            slot.as_of = trigger[g];
             evaluate(&self.aggregates, slot, trigger[g], &mut values)?;
-            self.touch(id);
+            next_change.push(slot.next_bucket_change());
+            slot.prune(watermark);
         }
         let out = self.output(key_columns, values)?;
-        self.schedule(&ids, &out, &trigger)?;
-        for &id in &ids {
-            self.slot(id).prune(watermark);
-        }
+        let watched = self.watch_changes(&out)?;
+        self.schedule(&ids, &next_change, &watched, &trigger);
         self.pending = ids;
         Ok(Evaluated {
             batch: out,
@@ -846,10 +850,13 @@ impl GroupAggregate {
             .map(|a| self.aggregates.column(a, due.len()))
             .collect();
         let mut at = Vec::with_capacity(due.len());
+        let mut next_change = Vec::with_capacity(due.len());
         for &id in &ids {
             let slot = self.slots[id as usize].as_mut().expect("resolved above");
             let t = slot.last_bucket_change(watermark).unwrap_or(slot.as_of);
             evaluate(&self.aggregates, slot, t, &mut values)?;
+            next_change.push(slot.next_bucket_change());
+            slot.prune(watermark);
             at.push(t);
         }
         let out = self.output(key_columns, values)?;
@@ -865,14 +872,7 @@ impl GroupAggregate {
                 }
             }
         }
-        for (&id, &t) in ids.iter().zip(&at) {
-            self.slot(id).as_of = t;
-            self.touch(id);
-        }
-        self.schedule(&ids, &out, &at)?;
-        for &id in &ids {
-            self.slot(id).prune(watermark);
-        }
+        self.schedule(&ids, &next_change, &watched, &at);
         self.pending = ids;
         Ok(Some(Evaluated {
             batch: out,
@@ -880,15 +880,16 @@ impl GroupAggregate {
         }))
     }
 
-    /// Record, for each group just evaluated, its next change point after its trigger.
-    fn schedule(&mut self, ids: &[u32], out: &RecordBatch, at: &[i64]) -> Result<()> {
-        let watched = self.watch_changes(out)?;
+    /// Record, for each group just evaluated as of `at`, that time and its next change
+    /// point: the next bucket change (`next_change`) or flip of a comparison (`watched`).
+    fn schedule(&mut self, ids: &[u32], next_change: &[Option<i64>], watched: &[Vec<Option<[i64; 2]>>], at: &[i64]) {
         for (row, &id) in ids.iter().enumerate() {
             let t = at[row];
+            self.touch(id);
             let slot = self.slots[id as usize].as_mut().expect("in memory");
+            slot.as_of = t;
             let watch = watched.iter().flat_map(|w| w[row].iter().flatten().copied());
-            let next = slot
-                .next_bucket_change()
+            let next = next_change[row]
                 .into_iter()
                 .chain(watch)
                 .filter(|c| *c > t && *c < i64::MAX)
@@ -916,7 +917,6 @@ impl GroupAggregate {
             }
             self.entries = self.scheduled;
         }
-        Ok(())
     }
 
     /// For each comparison in the select list or HAVING, and each output row, the times
@@ -998,7 +998,13 @@ impl GroupAggregate {
                 (Some(before), true) if before.as_slice() == row.as_ref() => continue,
                 (None, false) => continue,
                 (_, true) => {
-                    slot.emitted = Some(row.as_ref().to_vec());
+                    match &mut slot.emitted {
+                        Some(before) => {
+                            before.clear();
+                            before.extend_from_slice(row.as_ref());
+                        }
+                        None => slot.emitted = Some(row.as_ref().to_vec()),
+                    }
                     indexes.push(i as u32);
                     deletes.push(false);
                 }
