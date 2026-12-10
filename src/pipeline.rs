@@ -11,7 +11,7 @@
 //! Rows carry their event times alongside them.
 
 use crate::event_time;
-use crate::group::{CACHE_GROUPS, Evaluated, GroupAggregate, RangeTerm, Watch};
+use crate::group::{self, CACHE_GROUPS, Evaluated, GroupAggregate, RangeTerm, Watch};
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
@@ -657,6 +657,7 @@ impl Pipeline {
                 Op::GroupBy(g) => (Some(g.snapshot()?), g.next_arrival()),
                 Op::Group(g) => {
                     g.checkpoint(store, &table)?;
+                    out.push((format!("{key}/format"), group::STATE_FORMAT.as_bytes().to_vec()));
                     (None, g.next_arrival())
                 }
                 _ => unreachable!(),
@@ -686,6 +687,14 @@ impl Pipeline {
             if stored != definition.as_bytes() {
                 bail!(
                     "INSERT INTO {}: a window's query changed since its state was stored; it needs a new state directory",
+                    self.sink
+                );
+            }
+            if matches!(self.ops[i], Op::Group(_))
+                && store.meta(&format!("{key}/format"))?.as_deref() != Some(group::STATE_FORMAT.as_bytes())
+            {
+                bail!(
+                    "INSERT INTO {}: its GROUP BY state was stored by an earlier version of Koral, in a format this version does not read; it needs a new state directory",
                     self.sink
                 );
             }

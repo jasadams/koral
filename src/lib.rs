@@ -12,6 +12,7 @@ pub mod job;
 pub mod json;
 pub mod kafka;
 pub mod merge;
+pub mod native;
 pub mod pipeline;
 pub mod sql;
 pub mod state;

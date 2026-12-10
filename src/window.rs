@@ -134,8 +134,8 @@ pub struct Aggregates {
 
 /// One aggregate's evaluated inputs for a batch.
 pub(crate) struct Inputs {
-    values: Vec<ArrayRef>,
-    filter: Option<BooleanArray>,
+    pub(crate) values: Vec<ArrayRef>,
+    pub(crate) filter: Option<BooleanArray>,
 }
 
 impl Aggregates {
@@ -286,6 +286,26 @@ impl Aggregates {
         self.funcs.len()
     }
 
+    /// Aggregate `a`'s Koral-native form, if it has one ([`crate::native`]).
+    pub(crate) fn native(&self, a: usize) -> Result<Option<crate::native::Native>> {
+        let func = &self.funcs[a];
+        let [input] = self.inputs[a].as_slice() else {
+            return Ok(None);
+        };
+        Ok(crate::native::Native::of(
+            func.fun().name(),
+            func.is_distinct(),
+            &input.data_type(&self.schema)?,
+            func.field().data_type(),
+        ))
+    }
+
+    /// Aggregate `a`'s result type.
+    #[cfg(test)]
+    pub(crate) fn output_type(&self, a: usize) -> DataType {
+        self.funcs[a].field().data_type().clone()
+    }
+
     /// A new accumulator for aggregate `a`.
     pub(crate) fn create(&self, a: usize) -> Result<Box<dyn Accumulator>> {
         Ok(self.funcs[a].create_accumulator()?)
@@ -338,15 +358,6 @@ impl Aggregates {
         let mut acc = self.create(a)?;
         acc.merge_batch(&arrays)?;
         Ok(acc)
-    }
-
-    /// The type of each value [`Self::state`] returns, in order.
-    pub(crate) fn state_types(&self) -> Result<Vec<DataType>> {
-        let mut out = Vec::new();
-        for func in &self.funcs {
-            out.extend(func.state_fields()?.iter().map(|f| f.data_type().clone()));
-        }
-        Ok(out)
     }
 
     pub(crate) fn next_arrival(&self) -> i64 {

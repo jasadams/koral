@@ -5,7 +5,9 @@
 //! - the key columns are converted to Arrow's row format and the rows are grouped in
 //!   one pass, then every aggregate input is reordered so each group's rows are
 //!   contiguous;
-//! - each group's DataFusion accumulators are updated once, with its slice;
+//! - each group's aggregates are updated once, with its slice: `COUNT`, `SUM`, `MIN`,
+//!   `MAX` and `AVG` with Koral's own state ([`crate::native`], two numbers updated in
+//!   place), the others with DataFusion's accumulators;
 //! - each group the batch changed emits one row: its key and current aggregates. As
 //!   in Flink's mini-batch mode, a group changed by several rows of one batch emits
 //!   once; the final result is the same as emitting per row.
@@ -34,11 +36,12 @@
 //! the index of scheduled changes, one entry per key with a change to come).
 
 use crate::clock::{self, Term};
+use crate::native::{self, Native};
 use crate::state::{self, StateStore};
-use crate::window::Aggregates;
+use crate::window::{Aggregates, Inputs};
 use anyhow::{Result, anyhow, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
+    Array, ArrayBuilder, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Int64Type, Schema, SchemaRef, TimeUnit};
@@ -48,6 +51,10 @@ use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+
+/// The version of the stored group format, kept with the checkpoint: state in another
+/// format is refused, not misread. 2: Koral's own state for the common aggregates.
+pub const STATE_FORMAT: &str = "2";
 
 /// Groups kept in memory, by default.
 pub const CACHE_GROUPS: usize = 1_000_000;
@@ -78,9 +85,115 @@ fn finite(t: &i64) -> bool {
     *t != i64::MIN && *t != i64::MAX
 }
 
+/// One aggregate's state: Koral's own for the common aggregates ([`crate::native`]),
+/// DataFusion's accumulator for the rest.
+enum Acc {
+    Native(native::State),
+    Df(Box<dyn Accumulator>),
+}
+
+/// A column of results being built.
+enum Column {
+    Native(Box<dyn ArrayBuilder>),
+    Scalars(Vec<ScalarValue>),
+}
+
+/// The GROUP BY's aggregates, each Koral-native or DataFusion's.
+struct Aggs {
+    inner: Aggregates,
+    natives: Vec<Option<Native>>,
+}
+
+impl Aggs {
+    fn new(inner: Aggregates) -> Result<Self> {
+        let natives = (0..inner.len()).map(|a| inner.native(a)).collect::<Result<_>>()?;
+        Ok(Aggs { inner, natives })
+    }
+
+    fn len(&self) -> usize {
+        self.natives.len()
+    }
+
+    /// The batch's inputs, with native aggregates' cast to the type they compute in.
+    fn inputs(&mut self, batch: &RecordBatch, times: Option<&Int64Array>) -> Result<Vec<Inputs>> {
+        let mut inputs = self.inner.evaluate_inputs(batch, times)?;
+        for (input, native) in inputs.iter_mut().zip(&self.natives) {
+            if let Some(native) = native {
+                input.values[0] = native.prepare(&input.values[0])?;
+            }
+        }
+        Ok(inputs)
+    }
+
+    fn create(&self, a: usize) -> Result<Acc> {
+        Ok(match self.natives[a] {
+            Some(_) => Acc::Native(native::State::default()),
+            None => Acc::Df(self.inner.create(a)?),
+        })
+    }
+
+    /// Add rows `offset..offset + len` of `input` (from [`Self::inputs`]).
+    fn update(&self, a: usize, acc: &mut Acc, input: &Inputs, offset: usize, len: usize) -> Result<()> {
+        match (acc, self.natives[a]) {
+            (Acc::Native(s), Some(native)) => native.update(s, &input.values[0], input.filter.as_ref(), offset, len),
+            (Acc::Df(acc), None) => Aggregates::update_one(acc, input, offset, len),
+            _ => unreachable!("an aggregate's state is always of its kind"),
+        }
+    }
+
+    fn merge(&self, a: usize, into: &mut Acc, from: &mut Acc) -> Result<()> {
+        match (into, from, self.natives[a]) {
+            (Acc::Native(into), Acc::Native(from), Some(native)) => {
+                native.merge(into, from);
+                Ok(())
+            }
+            (Acc::Df(into), Acc::Df(from), None) => self.inner.merge_one(a, into, from),
+            _ => unreachable!("an aggregate's state is always of its kind"),
+        }
+    }
+
+    fn column(&self, a: usize, capacity: usize) -> Column {
+        match self.natives[a] {
+            Some(native) => Column::Native(native.column(capacity)),
+            None => Column::Scalars(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// Append the current result to a column from [`Self::column`].
+    fn append(&self, a: usize, acc: &mut Acc, column: &mut Column) -> Result<()> {
+        match (acc, column, self.natives[a]) {
+            (Acc::Native(s), Column::Native(c), Some(native)) => native.append(s, c.as_mut()),
+            (Acc::Df(acc), Column::Scalars(c), None) => c.push(acc.evaluate()?),
+            _ => unreachable!("an aggregate's state is always of its kind"),
+        }
+        Ok(())
+    }
+
+    fn state_types(&self, a: usize) -> Result<Vec<DataType>> {
+        Ok(match self.natives[a] {
+            Some(_) => native::State::TYPES.to_vec(),
+            None => self.inner.state_types_of(a)?,
+        })
+    }
+
+    fn state(&self, a: usize, acc: &mut Acc) -> Result<Vec<ScalarValue>> {
+        Ok(match acc {
+            Acc::Native(s) => s.to_scalars().to_vec(),
+            Acc::Df(acc) => self.inner.state_one(a, acc)?,
+        })
+    }
+
+    fn restore(&self, a: usize, state: &[ScalarValue]) -> Result<Acc> {
+        Ok(match self.natives[a] {
+            Some(_) => Acc::Native(native::State::from_scalars(state).ok_or_else(|| anyhow!("damaged group"))?),
+            None => Acc::Df(self.inner.restore_one(a, state)?),
+        })
+    }
+}
+
 enum AggState {
     /// Every row counts, whenever the key is evaluated.
-    Total(Box<dyn Accumulator>),
+    Total(Acc),
     /// Rows count during a range of trigger times.
     Ranged(Box<Ranged>),
 }
@@ -88,7 +201,7 @@ enum AggState {
 #[derive(Default)]
 struct Ranged {
     /// One accumulator per range, ordered by range.
-    buckets: BTreeMap<Range, Box<dyn Accumulator>>,
+    buckets: BTreeMap<Range, Acc>,
     /// The combination of the buckets in range at the last evaluation.
     current: Option<Current>,
 }
@@ -96,7 +209,7 @@ struct Ranged {
 struct Current {
     /// The buckets combined.
     set: Vec<Range>,
-    combined: Box<dyn Accumulator>,
+    combined: Acc,
     /// For trigger times in `[from, until)`, the buckets in range (among those that
     /// existed when it was built) are exactly `set`: evaluating there costs nothing,
     /// and `until` is the next change.
@@ -105,8 +218,8 @@ struct Current {
 }
 
 impl Ranged {
-    /// The value as of trigger time `t`.
-    fn evaluate(&mut self, aggregates: &Aggregates, a: usize, t: i64) -> Result<ScalarValue> {
+    /// Append the value as of trigger time `t` to `column`.
+    fn evaluate(&mut self, aggregates: &Aggs, a: usize, t: i64, column: &mut Column) -> Result<()> {
         let valid = self.current.as_ref().is_some_and(|c| holds(&(c.from, c.until), t));
         if !valid {
             // Combine the buckets in range, and find the times around `t` where that
@@ -123,7 +236,7 @@ impl Ranged {
                     }
                 }
                 if holds(range, t) {
-                    aggregates.merge_one(a, &mut combined, bucket)?;
+                    aggregates.merge(a, &mut combined, bucket)?;
                     set.push(*range);
                 }
             }
@@ -134,7 +247,7 @@ impl Ranged {
                 until,
             });
         }
-        Ok(self.current.as_mut().expect("set above").combined.evaluate()?)
+        aggregates.append(a, &mut self.current.as_mut().expect("set above").combined, column)
     }
 
     /// Add rows `offset..offset + len` of `input` to the bucket for `range`, for a key
@@ -144,11 +257,11 @@ impl Ranged {
     #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
-        aggregates: &Aggregates,
+        aggregates: &Aggs,
         a: usize,
         range: Range,
         at: i64,
-        input: &crate::window::Inputs,
+        input: &Inputs,
         offset: usize,
         len: usize,
     ) -> Result<()> {
@@ -156,7 +269,7 @@ impl Ranged {
             std::collections::btree_map::Entry::Occupied(e) => (e.into_mut(), false),
             std::collections::btree_map::Entry::Vacant(e) => (e.insert(aggregates.create(a)?), true),
         };
-        Aggregates::update_one(bucket, input, offset, len)?;
+        aggregates.update(a, bucket, input, offset, len)?;
         let Some(current) = &mut self.current else {
             return Ok(());
         };
@@ -180,7 +293,7 @@ impl Ranged {
             }
         }
         if in_range {
-            Aggregates::update_one(&mut current.combined, input, offset, len)?;
+            aggregates.update(a, &mut current.combined, input, offset, len)?;
         }
         Ok(())
     }
@@ -285,7 +398,7 @@ pub struct Evaluated {
 pub struct GroupAggregate {
     keys: Vec<Arc<dyn PhysicalExpr>>,
     key_types: Vec<DataType>,
-    aggregates: Aggregates,
+    aggregates: Aggs,
     /// Per aggregate: its FILTER's comparisons with the clock, when it has some.
     ranges: Vec<Option<Vec<RangeTerm>>>,
     watches: Vec<Watch>,
@@ -325,8 +438,11 @@ impl GroupAggregate {
                 bail!("a GROUP BY key of type {t} cannot be stored yet");
             }
         }
-        if let Some(t) = aggregates.state_types()?.iter().find(|t| !state::encodable(t)) {
-            bail!("an aggregate whose state is {t} cannot be stored yet");
+        let aggregates = Aggs::new(aggregates)?;
+        for a in 0..aggregates.len() {
+            if let Some(t) = aggregates.state_types(a)?.iter().find(|t| !state::encodable(t)) {
+                bail!("an aggregate whose state is {t} cannot be stored yet");
+            }
         }
         Ok(GroupAggregate {
             keys,
@@ -355,11 +471,11 @@ impl GroupAggregate {
     }
 
     pub fn next_arrival(&self) -> i64 {
-        self.aggregates.next_arrival()
+        self.aggregates.inner.next_arrival()
     }
 
     pub fn resume_arrivals(&mut self, next: i64) {
-        self.aggregates.resume_arrivals(next);
+        self.aggregates.inner.resume_arrivals(next);
     }
 
     fn new_slot(&self, stored_key: Vec<u8>) -> Result<Slot> {
@@ -455,7 +571,7 @@ impl GroupAggregate {
             fill[g as usize] += 1;
         }
         let order = UInt32Array::from(order);
-        let inputs = self.aggregates.evaluate_inputs(batch, times)?;
+        let inputs = self.aggregates.inputs(batch, times)?;
 
         // Each group's trigger: its last row's event time, or the watermark before that
         // row if the row is behind it (owner decision: late events evaluate as of the
@@ -500,7 +616,8 @@ impl GroupAggregate {
                 let AggState::Total(acc) = &mut slot.aggs[a] else {
                     unreachable!()
                 };
-                Aggregates::update_one(acc, &input, offsets[g], offsets[g + 1] - offsets[g])?;
+                self.aggregates
+                    .update(a, acc, &input, offsets[g], offsets[g + 1] - offsets[g])?;
             }
         }
         // Rolling aggregates: each group's rows grouped again by the values their ranges
@@ -581,15 +698,15 @@ impl GroupAggregate {
         }
 
         // Evaluate each group as of its trigger.
-        let mut values: Vec<Vec<ScalarValue>> = vec![Vec::with_capacity(groups); self.aggregates.len()];
+        let mut values: Vec<Column> = (0..self.aggregates.len())
+            .map(|a| self.aggregates.column(a, groups))
+            .collect();
         for (g, &r) in first.iter().enumerate() {
             let key = rows.row(r as usize);
             let slot = self.groups.get_mut(key.as_ref()).expect("loaded above");
             slot.as_of = trigger[g];
             slot.used = self.batches;
-            for (a, v) in evaluate(&self.aggregates, slot, trigger[g])?.into_iter().enumerate() {
-                values[a].push(v);
-            }
+            evaluate(&self.aggregates, slot, trigger[g], &mut values)?;
             if !slot.dirty {
                 slot.dirty = true;
                 self.dirty.push(key.as_ref().to_vec());
@@ -650,7 +767,9 @@ impl GroupAggregate {
         )?;
 
         // Evaluate each as of its last bucket change by `watermark`.
-        let mut values: Vec<Vec<ScalarValue>> = vec![Vec::with_capacity(due.len()); self.aggregates.len()];
+        let mut values: Vec<Column> = (0..self.aggregates.len())
+            .map(|a| self.aggregates.column(a, due.len()))
+            .collect();
         let mut at = Vec::with_capacity(due.len());
         for key in &row_keys {
             let slot = self.groups.get_mut(key).expect("loaded above");
@@ -660,9 +779,7 @@ impl GroupAggregate {
                 .filter(|c| *c > as_of && *c <= watermark)
                 .max()
                 .unwrap_or(as_of);
-            for (a, v) in evaluate(&self.aggregates, slot, t)?.into_iter().enumerate() {
-                values[a].push(v);
-            }
+            evaluate(&self.aggregates, slot, t, &mut values)?;
             at.push(t);
         }
         let out = self.output(key_columns, values)?;
@@ -744,14 +861,16 @@ impl GroupAggregate {
     }
 
     /// Build the output batch: keys, then aggregates.
-    fn output(&self, key_columns: Vec<ArrayRef>, values: Vec<Vec<ScalarValue>>) -> Result<RecordBatch> {
+    fn output(&self, key_columns: Vec<ArrayRef>, values: Vec<Column>) -> Result<RecordBatch> {
         let rows = key_columns.first().map_or(0, |c| c.len());
         let mut columns = key_columns;
-        for (a, v) in values.into_iter().enumerate() {
-            columns.push(if v.is_empty() {
-                datafusion::arrow::array::new_empty_array(self.schema.field(self.keys.len() + a).data_type())
-            } else {
-                ScalarValue::iter_to_array(v)?
+        for (a, column) in values.into_iter().enumerate() {
+            columns.push(match column {
+                Column::Native(mut c) => c.finish(),
+                Column::Scalars(v) if v.is_empty() => {
+                    datafusion::arrow::array::new_empty_array(self.schema.field(self.keys.len() + a).data_type())
+                }
+                Column::Scalars(v) => ScalarValue::iter_to_array(v)?,
             });
         }
         let columns = columns
@@ -900,12 +1019,12 @@ impl GroupAggregate {
         };
         let mut aggs = Vec::with_capacity(self.aggregates.len());
         for a in 0..self.aggregates.len() {
-            let types = self.aggregates.state_types_of(a)?;
+            let types = self.aggregates.state_types(a)?;
             let read = |rest: &mut &[u8]| -> Result<Vec<ScalarValue>> {
                 types.iter().map(|t| state::decode_one(rest, t)).collect()
             };
             aggs.push(match self.ranges[a] {
-                None => AggState::Total(self.aggregates.restore_one(a, &read(&mut rest)?)?),
+                None => AggState::Total(self.aggregates.restore(a, &read(&mut rest)?)?),
                 Some(_) => {
                     let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
                         bail!("damaged group");
@@ -918,7 +1037,7 @@ impl GroupAggregate {
                         ) else {
                             bail!("damaged group");
                         };
-                        buckets.insert((lo, hi), self.aggregates.restore_one(a, &read(&mut rest)?)?);
+                        buckets.insert((lo, hi), self.aggregates.restore(a, &read(&mut rest)?)?);
                     }
                     AggState::Ranged(Box::new(Ranged {
                         buckets,
@@ -956,26 +1075,25 @@ impl GroupAggregate {
     }
 }
 
-/// Evaluate a group's aggregates as of trigger time `t`.
-fn evaluate(aggregates: &Aggregates, slot: &mut Slot, t: i64) -> Result<Vec<ScalarValue>> {
-    let mut out = Vec::with_capacity(slot.aggs.len());
-    for (a, state) in slot.aggs.iter_mut().enumerate() {
-        out.push(match state {
-            AggState::Total(acc) => acc.evaluate()?,
-            AggState::Ranged(r) => r.evaluate(aggregates, a, t)?,
-        });
+/// Append a group's aggregates, as of trigger time `t`, to `columns`.
+fn evaluate(aggregates: &Aggs, slot: &mut Slot, t: i64, columns: &mut [Column]) -> Result<()> {
+    for ((a, state), column) in slot.aggs.iter_mut().enumerate().zip(columns) {
+        match state {
+            AggState::Total(acc) => aggregates.append(a, acc, column)?,
+            AggState::Ranged(r) => r.evaluate(aggregates, a, t, column)?,
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
-fn encode_slot(aggregates: &Aggregates, slot: &mut Slot) -> Result<Vec<u8>> {
+fn encode_slot(aggregates: &Aggs, slot: &mut Slot) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     state::encode_one(&mut out, &ScalarValue::Int64(Some(slot.as_of)))?;
     state::encode_one(&mut out, &ScalarValue::Binary(slot.emitted.clone()))?;
     for (a, state) in slot.aggs.iter_mut().enumerate() {
         match state {
             AggState::Total(acc) => {
-                for v in aggregates.state_one(a, acc)? {
+                for v in aggregates.state(a, acc)? {
                     state::encode_one(&mut out, &v)?;
                 }
             }
@@ -984,7 +1102,7 @@ fn encode_slot(aggregates: &Aggregates, slot: &mut Slot) -> Result<Vec<u8>> {
                 for ((lo, hi), acc) in r.buckets.iter_mut() {
                     state::encode_one(&mut out, &ScalarValue::Int64(Some(*lo)))?;
                     state::encode_one(&mut out, &ScalarValue::Int64(Some(*hi)))?;
-                    for v in aggregates.state_one(a, acc)? {
+                    for v in aggregates.state(a, acc)? {
                         state::encode_one(&mut out, &v)?;
                     }
                 }
@@ -1009,4 +1127,281 @@ fn clock_values(value: &Arc<dyn PhysicalExpr>, term: &Term, batch: &RecordBatch)
         let ms = cast(&ms, &DataType::Int64)?;
         ms.as_primitive::<Int64Type>().iter().collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Koral's own aggregates against DataFusion's accumulators, on random inputs.
+    use super::*;
+    use datafusion::arrow::array::{
+        BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, TimestampMillisecondArray,
+        UInt32Array, UInt64Array,
+    };
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::datasource::MemTable;
+    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::prelude::SessionContext;
+
+    /// A small deterministic generator (xorshift).
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        /// NULL about one time in five.
+        fn some<T>(&mut self, value: T) -> Option<T> {
+            (self.below(5) != 0).then_some(value)
+        }
+
+        fn i64(&mut self) -> i64 {
+            match self.below(6) {
+                0 => i64::MAX - self.below(3) as i64,
+                1 => i64::MIN + self.below(3) as i64,
+                _ => self.below(2001) as i64 - 1000,
+            }
+        }
+
+        fn f64(&mut self) -> f64 {
+            match self.below(12) {
+                0 => f64::NAN,
+                1 => -f64::NAN,
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                4 => 0.0,
+                5 => -0.0,
+                6 => 1e300,
+                _ => (self.next() as i64 as f64) / 1e9,
+            }
+        }
+    }
+
+    fn batch(random: &mut Random, rows: usize) -> RecordBatch {
+        let mut column = |f: &mut dyn FnMut(&mut Random) -> ArrayRef| f(random);
+        let columns: Vec<ArrayRef> = vec![
+            column(&mut |r| {
+                Arc::new(Int32Array::from_iter((0..rows).map(|_| {
+                    let v = r.below(2001) as i32 - 1000;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(Int64Array::from_iter((0..rows).map(|_| {
+                    let v = r.i64();
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(UInt32Array::from_iter((0..rows).map(|_| {
+                    let v = r.next() as u32;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(UInt64Array::from_iter((0..rows).map(|_| {
+                    let v = r.next();
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(Float64Array::from_iter((0..rows).map(|_| {
+                    let v = r.f64();
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(Float32Array::from_iter((0..rows).map(|_| {
+                    let v = r.f64() as f32;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(Date32Array::from_iter((0..rows).map(|_| {
+                    let v = r.below(40000) as i32 - 20000;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(TimestampMillisecondArray::from_iter((0..rows).map(|_| {
+                    let v = r.next() as i64 / 4;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(BooleanArray::from_iter((0..rows).map(|_| {
+                    let v = r.below(2) == 0;
+                    r.some(v)
+                })))
+            }),
+        ];
+        let schema = Schema::new(
+            [
+                ("i", DataType::Int32),
+                ("b", DataType::Int64),
+                ("u", DataType::UInt32),
+                ("w", DataType::UInt64),
+                ("f", DataType::Float64),
+                ("g", DataType::Float32),
+                ("d", DataType::Date32),
+                ("ts", DataType::Timestamp(TimeUnit::Millisecond, None)),
+                ("m", DataType::Boolean),
+            ]
+            .map(|(n, t)| Field::new(n, t, true))
+            .to_vec(),
+        );
+        RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+    }
+
+    /// The aggregates of `SELECT ... FROM t GROUP BY i`, compiled as a GROUP BY compiles them.
+    async fn compile(select: &[&str], sample: &RecordBatch) -> Aggs {
+        let context = SessionContext::new();
+        let table = MemTable::try_new(sample.schema(), vec![vec![sample.clone()]]).unwrap();
+        context.register_table("t", Arc::new(table)).unwrap();
+        let sql = format!("SELECT {} FROM t GROUP BY i", select.join(", "));
+        let mut plan = context.sql(&sql).await.unwrap().into_optimized_plan().unwrap();
+        let aggregate = loop {
+            match plan {
+                LogicalPlan::Aggregate(a) => break a,
+                other => plan = other.inputs()[0].clone(),
+            }
+        };
+        let aggregates =
+            Aggregates::compile(&context.state(), &aggregate.aggr_expr, aggregate.input.schema(), false).unwrap();
+        Aggs::new(aggregates).unwrap()
+    }
+
+    const NATIVE: &[&str] = &[
+        "count(*)",
+        "count(f)",
+        "count(ts) FILTER (WHERE m)",
+        "sum(i)",
+        "sum(b)",
+        "sum(u)",
+        "sum(w)",
+        "sum(f)",
+        "sum(g)",
+        "sum(b) FILTER (WHERE m)",
+        "sum(f) FILTER (WHERE m)",
+        "avg(i)",
+        "avg(f)",
+        "avg(b) FILTER (WHERE m)",
+        "min(i)",
+        "max(b)",
+        "min(u)",
+        "max(w)",
+        "min(f)",
+        "max(f)",
+        "min(d)",
+        "max(ts)",
+        "min(f) FILTER (WHERE m)",
+        "max(i) FILTER (WHERE m)",
+    ];
+
+    /// The current result, cast to the aggregate's output type as the GROUP BY's output is.
+    fn result(aggs: &Aggs, a: usize, acc: &mut Acc) -> String {
+        let mut column = aggs.column(a, 1);
+        aggs.append(a, acc, &mut column).unwrap();
+        let array = match column {
+            Column::Native(mut c) => c.finish(),
+            Column::Scalars(v) => ScalarValue::iter_to_array(v).unwrap(),
+        };
+        let output = aggs.inner.output_type(a);
+        let value = ScalarValue::try_from_array(&cast(&array, &output).unwrap(), 0).unwrap();
+        format!("{value:?}")
+    }
+
+    #[tokio::test]
+    async fn native_aggregates_match_datafusion() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let sample = batch(&mut random, 1);
+        let mut aggs = compile(NATIVE, &sample).await;
+        for (a, sql) in NATIVE.iter().enumerate() {
+            assert!(aggs.natives[a].is_some(), "{sql} is not native");
+        }
+        for trial in 0..200 {
+            let rows = 1 + random.below(300) as usize;
+            let batch = batch(&mut random, rows);
+            let native_inputs = aggs.inputs(&batch, None).unwrap();
+            let df_inputs = aggs.inner.evaluate_inputs(&batch, None).unwrap();
+            // Contiguous slices of random length, as a batch's groups are.
+            let mut slices = Vec::new();
+            let mut start = 0;
+            while start < rows {
+                let len = (1 + random.below(40) as usize).min(rows - start);
+                slices.push((start, len));
+                start += len;
+            }
+            for a in 0..aggs.len() {
+                let context = format!("{} (trial {trial})", NATIVE[a]);
+                let df = |acc: Box<dyn Accumulator>| Acc::Df(acc);
+                // Two buckets, each updated slice by slice, sometimes stored and restored.
+                let mut native = [aggs.create(a).unwrap(), aggs.create(a).unwrap()];
+                let mut reference = [df(aggs.inner.create(a).unwrap()), df(aggs.inner.create(a).unwrap())];
+                for &(offset, len) in &slices {
+                    let b = random.below(2) as usize;
+                    aggs.update(a, &mut native[b], &native_inputs[a], offset, len).unwrap();
+                    let Acc::Df(acc) = &mut reference[b] else {
+                        unreachable!()
+                    };
+                    Aggregates::update_one(acc, &df_inputs[a], offset, len).unwrap();
+                    if random.below(4) == 0 {
+                        let state = aggs.state(a, &mut native[b]).unwrap();
+                        native[b] = aggs.restore(a, &state).unwrap();
+                        let Acc::Df(acc) = &mut reference[b] else {
+                            unreachable!()
+                        };
+                        let state = aggs.inner.state_one(a, acc).unwrap();
+                        reference[b] = df(aggs.inner.restore_one(a, &state).unwrap());
+                    }
+                    let mine = result(&aggs, a, &mut native[b]);
+                    let Acc::Df(acc) = &mut reference[b] else {
+                        unreachable!()
+                    };
+                    assert_eq!(mine, format!("{:?}", acc.evaluate().unwrap()), "{context}");
+                }
+                // The buckets combined, as a rolling range combines them.
+                let mut combined = aggs.create(a).unwrap();
+                let mut expected = aggs.inner.create(a).unwrap();
+                for b in 0..2 {
+                    aggs.merge(a, &mut combined, &mut native[b]).unwrap();
+                    let Acc::Df(acc) = &mut reference[b] else {
+                        unreachable!()
+                    };
+                    aggs.inner.merge_one(a, &mut expected, acc).unwrap();
+                }
+                assert_eq!(
+                    result(&aggs, a, &mut combined),
+                    format!("{:?}", expected.evaluate().unwrap()),
+                    "{context} combined"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_aggregates_stay_with_datafusion() {
+        let sample = batch(&mut Random(7), 1);
+        let others = [
+            "count(DISTINCT b)",
+            "sum(DISTINCT b)",
+            "min(g)",
+            "max(CAST(b AS DECIMAL(20, 2)))",
+            "sum(CAST(b AS DECIMAL(20, 2)))",
+            "min(CAST(b AS VARCHAR))",
+            "first_value(b ORDER BY f)",
+            "string_agg(CAST(b AS VARCHAR), ',')",
+        ];
+        let aggs = compile(&others, &sample).await;
+        for (a, sql) in others.iter().enumerate() {
+            assert!(aggs.natives[a].is_none(), "{sql} should stay with DataFusion");
+        }
+    }
 }
