@@ -101,6 +101,37 @@ async fn a_merge_of_a_plain_group_by_keeps_the_last_row_of_a_key_that_left_and_r
     assert!(step(&[("a", 3, 2 * MIN)]).is_empty());
 }
 
+/// The rows a MERGE applies are in key order, so the rows it returns do not depend on the
+/// order the events came in: for a plain GROUP BY, a GROUP BY over changes and a join.
+#[tokio::test]
+async fn rows_are_merged_in_key_order_whatever_the_order_of_the_events() {
+    let over_changes = "SELECT k, SUM(v * c) AS n, SUM(v * c) * 2 AS total FROM
+        (SELECT k, v, COUNT(*) AS c FROM events GROUP BY k, v) g GROUP BY k";
+    let joined = "SELECT c.k, c.n, s.total FROM low c LEFT JOIN sums s ON s.k = c.k";
+    for cur in [PLAIN, over_changes, joined] {
+        let events = [
+            ("c", 1, MIN),
+            ("a", 2, MIN),
+            ("b", 3, MIN),
+            ("a", 4, MIN),
+            ("d", 5, MIN),
+        ];
+        let mut reversed = events;
+        reversed.reverse();
+        let mut returned = Vec::new();
+        for order in [events, reversed] {
+            let mut pipeline = pipeline(&script(cur)).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            returned.push(text(&pipeline.process(rows(&order), &mut store).unwrap()));
+        }
+        assert_eq!(returned[0].len(), 4, "{cur}");
+        assert_eq!(returned[0], returned[1], "{cur}");
+        let keys: Vec<_> = returned[0].iter().map(|r| r.split('|').next().unwrap()).collect();
+        assert_eq!(keys, ["a", "b", "c", "d"], "{cur}");
+    }
+}
+
 /// What the target table holds, as text rows of its columns.
 fn target(store: &StateStore) -> BTreeMap<String, Vec<String>> {
     use datafusion::arrow::datatypes::DataType;

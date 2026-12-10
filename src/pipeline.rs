@@ -160,6 +160,8 @@ pub struct Pipeline {
 /// projections and filters only) runs as it would after a MERGE of a stream.
 struct Merged {
     merge: Arc<MergeDef>,
+    /// The columns of the result's rows that hold its GROUP BY keys, in key order.
+    order: Vec<usize>,
     tail: Vec<Op>,
 }
 
@@ -347,6 +349,9 @@ struct Builder<'a> {
     /// A MERGE of a continuously updated result is upstream, at this operator index: what
     /// is built after it runs on the MERGE's rows, a stream.
     merged: Option<usize>,
+    /// With `merged`: the columns of the result that hold its GROUP BY keys, in the order
+    /// of the keys, which orders the rows the MERGE applies.
+    merge_order: Vec<usize>,
 }
 
 impl Pipeline {
@@ -371,6 +376,7 @@ impl Pipeline {
             in_side: false,
             sink: sink.name.clone(),
             merged: None,
+            merge_order: Vec::new(),
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -414,7 +420,11 @@ impl Pipeline {
             let Some(Op::Merge(merge)) = ops.pop() else {
                 unreachable!("the MERGE is where the builder left it")
             };
-            Merged { merge, tail }
+            Merged {
+                merge,
+                tail,
+                order: std::mem::take(&mut builder.merge_order),
+            }
         });
         let not_null = sink
             .schema
@@ -529,11 +539,16 @@ impl Pipeline {
         };
         let mut out = Vec::new();
         for change in changes {
+            // In key order, whatever order the events came in (a join's rows already are).
+            let columns: Vec<ArrayRef> = merged.order.iter().map(|&c| change.batch.column(c).clone()).collect();
+            let converter = RowConverter::new(columns.iter().map(|c| SortField::new(c.data_type().clone())).collect())?;
+            let keys = converter.convert_columns(&columns)?;
+            let mut written: Vec<usize> = (0..change.batch.num_rows())
+                .filter(|&row| !change.deleted.as_ref().is_some_and(|d| d.value(row)))
+                .collect();
+            written.sort_by(|&a, &b| keys.row(a).cmp(&keys.row(b)));
             let mut applied = Vec::new();
-            for row in 0..change.batch.num_rows() {
-                if change.deleted.as_ref().is_some_and(|d| d.value(row)) {
-                    continue;
-                }
+            for row in written {
                 let no_time = Int64Array::from(vec![0]);
                 applied.push(merged.merge.apply(&change.batch.slice(row, 1), Some(&no_time), store)?);
             }
@@ -1798,6 +1813,7 @@ impl Builder<'_> {
             in_side: true,
             sink: self.sink.clone(),
             merged: None,
+            merge_order: Vec::new(),
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -2056,6 +2072,18 @@ impl Builder<'_> {
             );
         }
         self.merged = Some(at);
+        // The columns holding the keys, in the order of the keys.
+        let mut order: Vec<(usize, usize)> = merge
+            .key_columns()
+            .into_iter()
+            .map(|c| {
+                let c = c.expect("checked above");
+                (lineage[c].expect("checked above"), c)
+            })
+            .collect();
+        order.sort_unstable();
+        order.dedup_by_key(|(from, _)| *from);
+        self.merge_order = order.into_iter().map(|(_, c)| c).collect();
         self.updated = None;
         self.post_group = None;
         // The MERGE's rows are not events.
