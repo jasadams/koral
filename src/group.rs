@@ -381,9 +381,10 @@ struct Slot {
     /// The row last sent for it (in Arrow's row format), or `None` while it is not in
     /// the result.
     emitted: Option<Vec<u8>>,
-    /// In a GROUP BY over changes: the current row (in Arrow's row format) of each
-    /// upstream key in the group. Empty otherwise.
-    members: BTreeMap<Key, Vec<u8>>,
+    /// In a GROUP BY over changes: each upstream key in the group, with the write
+    /// sequence of its current row (when it last entered or changed in the group) and
+    /// the row (in Arrow's row format). Empty otherwise.
+    members: BTreeMap<Key, (u64, Vec<u8>)>,
     /// Its next change point, if one is scheduled, and the one the store holds.
     due: Option<i64>,
     saved_due: Option<i64>,
@@ -522,6 +523,10 @@ pub struct GroupAggregate {
     feeds: bool,
     /// Converts the rows it reads (over changes), to keep them as members.
     input: Option<RowConverter>,
+    /// Over changes: the write sequence of the next change applied to a member. It
+    /// orders each group's members as their arrival, and is checkpointed with the
+    /// operator (as the arrival count is).
+    writes: u64,
 }
 
 impl GroupAggregate {
@@ -649,6 +654,7 @@ impl GroupAggregate {
             over_changes,
             feeds: false,
             input: None,
+            writes: 0,
         })
     }
 
@@ -668,11 +674,18 @@ impl GroupAggregate {
     }
 
     pub fn next_arrival(&self) -> i64 {
+        if self.over_changes {
+            return self.writes as i64;
+        }
         self.aggregates.inner.next_arrival()
     }
 
     pub fn resume_arrivals(&mut self, next: i64) {
-        self.aggregates.inner.resume_arrivals(next);
+        if self.over_changes {
+            self.writes = next as u64;
+        } else {
+            self.aggregates.inner.resume_arrivals(next);
+        }
     }
 
     fn slot(&mut self, id: u32) -> &mut Slot {
@@ -1373,7 +1386,9 @@ impl GroupAggregate {
             }
             if let Some((g, r)) = new_group[c] {
                 let slot = self.slots[ids[g] as usize].as_mut().expect("resolved above");
-                slot.members.insert(key.clone(), members.row(r).as_ref().to_vec());
+                slot.members
+                    .insert(key.clone(), (self.writes, members.row(r).as_ref().to_vec()));
+                self.writes += 1;
                 times[g] = times[g].max(at);
             }
         }
@@ -1389,7 +1404,10 @@ impl GroupAggregate {
         let mut rows = Vec::new();
         for &id in &ids {
             let slot = self.slots[id as usize].as_ref().expect("resolved above");
-            rows.extend(slot.members.values().map(|row| parser.parse(row)));
+            // In the order the members were written: their arrival.
+            let mut written: Vec<&(u64, Vec<u8>)> = slot.members.values().collect();
+            written.sort_unstable_by_key(|(sequence, _)| *sequence);
+            rows.extend(written.into_iter().map(|(_, row)| parser.parse(row)));
             offsets.push(rows.len());
         }
         let total = rows.len();
@@ -1583,13 +1601,19 @@ impl GroupAggregate {
                 bail!("damaged group");
             };
             for _ in 0..n {
-                let (ScalarValue::Binary(Some(member)), ScalarValue::Binary(Some(row))) = (
+                let (
+                    ScalarValue::UInt64(Some(sequence)),
+                    ScalarValue::Binary(Some(member)),
+                    ScalarValue::Binary(Some(row)),
+                ) = (
+                    state::decode_one(&mut rest, &DataType::UInt64)?,
                     state::decode_one(&mut rest, &DataType::Binary)?,
                     state::decode_one(&mut rest, &DataType::Binary)?,
-                ) else {
+                )
+                else {
                     bail!("damaged group");
                 };
-                members.insert(Key::from(member), row);
+                members.insert(Key::from(member), (sequence, row));
             }
         }
         if !rest.is_empty() {
@@ -1693,7 +1717,8 @@ fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot, over_cha
     // A group over changes: its members (key, row), after nothing else.
     if over_changes {
         state::encode_one(&mut out, &ScalarValue::UInt64(Some(slot.members.len() as u64)))?;
-        for (key, row) in &slot.members {
+        for (key, (sequence, row)) in &slot.members {
+            state::encode_one(&mut out, &ScalarValue::UInt64(Some(*sequence)))?;
             state::encode_one(&mut out, &ScalarValue::Binary(Some(key.to_vec())))?;
             state::encode_one(&mut out, &ScalarValue::Binary(Some(row.clone())))?;
         }

@@ -364,6 +364,48 @@ mod over_changes {
         assert_eq!(text(&pipeline.advance(3 * DAY, &mut store).unwrap()), ["a|0"]);
     }
 
+    /// When every ordering key ties, FIRST_VALUE keeps the member written first and
+    /// LAST_VALUE the one written last (SQL.md), whatever the upstream keys' byte order,
+    /// and a member that changes becomes the latest write. Also across eviction and restart.
+    #[tokio::test]
+    async fn ties_go_by_the_order_members_were_written() {
+        // The ordering key is constant, so everything ties.
+        let script = format!(
+            "{SOURCE}{COUNTS}
+             CREATE TABLE out (k STRING, first_v BIGINT, last_v BIGINT, most BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             INSERT INTO out SELECT k, FIRST_VALUE(v ORDER BY 1), LAST_VALUE(v ORDER BY 1), MAX(uses) FROM counts GROUP BY k;"
+        );
+        // Upstream keys sort by value here (v 1 before 2 before 3 in bytes); written 2, 3, 1.
+        let batches: [&[(&str, i64, i64)]; 4] = [
+            &[("a", 2, MIN)],
+            &[("a", 3, 2 * MIN)],
+            &[("a", 1, 3 * MIN)],
+            // 2 changes (a second use): it is now the latest write.
+            &[("a", 2, 4 * MIN)],
+        ];
+        let expected = ["a|2|2|1", "a|2|3|1", "a|2|1|1", "a|3|2|2"];
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut pipeline = pipeline(&script).await.unwrap();
+            pipeline.set_group_cache(0);
+            let mut store = StateStore::open(dir.path()).unwrap();
+            for (batch, expected) in batches.iter().zip(expected) {
+                let out = pipeline.process(rows(batch), &mut store).unwrap();
+                assert_eq!(text(&out), [expected], "restart {restart}");
+                let meta = pipeline.snapshot(&mut store).unwrap();
+                store.checkpoint(&Default::default(), &meta).unwrap();
+                if restart {
+                    drop(store);
+                    pipeline = super::pipeline(&script).await.unwrap();
+                    pipeline.set_group_cache(0);
+                    store = StateStore::open(dir.path()).unwrap();
+                    pipeline.restore(&store).unwrap();
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn members_survive_eviction_and_restart() {
         let dir = tempfile::tempdir().unwrap();
