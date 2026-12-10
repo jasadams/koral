@@ -464,6 +464,8 @@ pub struct Settled {
     /// For each written row, the row now in the result (`None` for a delete), in the same
     /// format as `old`. Empty unless something reads the changes.
     new: Vec<Option<Vec<u8>>>,
+    /// The key (in Arrow's row format) of each written row, in the same order.
+    written: Vec<Key>,
 }
 
 /// What a GROUP BY's result did to a key over several [`Settled`] writes: the row it
@@ -477,6 +479,11 @@ pub struct KeyChange {
 }
 
 impl Settled {
+    /// The keys of the rows to write (in Arrow's row format), as `indexes` has them.
+    pub fn written(&self) -> &[Key] {
+        &self.written
+    }
+
     /// Add these writes to `changed`, by key (row format). A key written more than once
     /// keeps its first old row and its last new one.
     pub fn record(self, changed: &mut BTreeMap<Key, KeyChange>) {
@@ -1252,6 +1259,26 @@ impl GroupAggregate {
             .collect()
     }
 
+    /// The rows of keys (`key_columns`, of the key types) that have no aggregate values:
+    /// the keys, then NULLs, in the format of the rows the GROUP BY returns. Run through
+    /// the operators after it, they give a delete's row for the sink.
+    pub fn absent_rows(&self, key_columns: Vec<ArrayRef>) -> Result<RecordBatch> {
+        let rows = key_columns.first().map_or(0, |c| c.len());
+        let mut columns = key_columns;
+        for field in self.schema.fields().iter().skip(self.keys.len()) {
+            columns.push(datafusion::arrow::array::new_null_array(field.data_type(), rows));
+        }
+        let nullable = Arc::new(Schema::new(
+            self.schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        Ok(RecordBatch::try_new_with_options(nullable, columns, &options)?)
+    }
+
     /// Build the output batch: keys, then aggregates.
     fn output(&self, key_columns: Vec<ArrayRef>, values: Vec<Column>) -> Result<RecordBatch> {
         let rows = key_columns.first().map_or(0, |c| c.len());
@@ -1306,6 +1333,7 @@ impl GroupAggregate {
         let mut keys = Vec::new();
         let mut old = Vec::new();
         let mut new = Vec::new();
+        let mut written = Vec::new();
         for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             let slot = self.slots[id as usize]
                 .as_mut()
@@ -1316,6 +1344,7 @@ impl GroupAggregate {
                 (Some(before), true) if before.as_slice() == row.as_ref() => continue,
                 (None, false) => continue,
                 (_, true) => {
+                    written.push(slot.key.clone());
                     if feeds {
                         keys.push(slot.key.clone());
                         old.push(slot.emitted.clone());
@@ -1332,6 +1361,7 @@ impl GroupAggregate {
                     deletes.push(false);
                 }
                 (Some(_), false) => {
+                    written.push(slot.key.clone());
                     if feeds {
                         keys.push(slot.key.clone());
                         old.push(slot.emitted.take());
@@ -1350,6 +1380,7 @@ impl GroupAggregate {
             keys,
             old,
             new,
+            written,
         })
     }
 

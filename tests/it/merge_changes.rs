@@ -769,6 +769,34 @@ mod profiles {
             .collect()
     }
 
+    /// Each user's rows with the rewrites of a row left out: after a crash the restart
+    /// sends the MERGE the rows the checkpoint holds for the users the crashed run wrote,
+    /// so a user whose row the target already holds gets an update from a row to itself.
+    /// Returns the users that had one.
+    fn without_rewrites(
+        written: BTreeMap<String, Vec<Transition>>,
+        model: &BTreeMap<String, Vec<Transition>>,
+    ) -> (BTreeMap<String, Vec<Transition>>, Vec<String>) {
+        let mut rewritten = Vec::new();
+        let rows = written
+            .into_iter()
+            .map(|(u, rows)| {
+                let rows = rows
+                    .into_iter()
+                    .filter(|t| {
+                        let rewrite = t.old.as_ref() == Some(&t.new) && !model[&u].contains(t);
+                        if rewrite {
+                            rewritten.push(u.clone());
+                        }
+                        !rewrite
+                    })
+                    .collect();
+                (u, rows)
+            })
+            .collect();
+        (rows, rewritten)
+    }
+
     #[tokio::test]
     async fn the_snapshot_and_its_creates_and_updates_match_the_model() {
         let waves = waves();
@@ -827,8 +855,10 @@ mod profiles {
             running.abort();
             let _ = running.await;
 
-            // The restart reads the fifth again (the marker's row is written twice), then
-            // the rest, a wave at a time.
+            // The restart sets the sink to the checkpoint's rows for what the fifth wave
+            // wrote (the MERGE gets those rows again), then reads the fifth again (the
+            // marker's row is written twice, and once more for the restart), then the
+            // rest, a wave at a time.
             let (stop, running) = start(&script, dir.path(), 300, cache).await;
             until_marker(&client, &output, 6).await;
             for (w, wave) in waves[5..].iter().enumerate() {
@@ -839,9 +869,22 @@ mod profiles {
             running.await.unwrap().unwrap();
 
             let rows = written(&client, &output).await;
-            assert_eq!(rows[MARKER].len(), waves.len() + 1, "only the fifth wave is replayed");
+            assert_eq!(
+                rows[MARKER].len(),
+                waves.len() + 2,
+                "only the fifth wave is replayed, after the marker's checkpoint row"
+            );
+            let (rows, rewritten) = without_rewrites(rows, &model.transitions);
             assert_eq!(without_replays(rows), model.transitions, "cache {cache}");
             assert_eq!(snapshot(dir.path()), model.table, "cache {cache}");
+            // Only users the fifth wave touched are rewritten (a user it removed from the
+            // result is not a transition, but its key was written).
+            for u in &rewritten {
+                assert!(
+                    waves[4].iter().any(|e| &e.u == u),
+                    "{u} was rewritten without being touched by the fifth wave"
+                );
+            }
         }
     }
 }

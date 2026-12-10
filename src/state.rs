@@ -22,6 +22,10 @@ const LAYOUTS: TableDefinition<&str, &str> = TableDefinition::new("koral/layouts
 /// Whole values replaced at each checkpoint: window state and source watermarks.
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/meta");
 
+/// The keys each INSERT is about to write to its sink, per INSERT, since the last
+/// checkpoint (see [`StateStore::log_written`]): `insert \0 key`.
+const WRITTEN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("koral/written");
+
 pub struct StateStore {
     db: Database,
     /// Rows written since the last checkpoint: `None` is a delete.
@@ -190,6 +194,58 @@ impl StateStore {
         }
     }
 
+    /// Record, durably and at once, the keys of `insert` the sink is about to be sent. A
+    /// checkpoint forgets them (what the sink holds is then what the checkpoint holds);
+    /// after a crash they are the keys whose rows in the sink may differ from the
+    /// checkpoint's.
+    pub fn log_written(&mut self, insert: &str, keys: &[Vec<u8>]) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(WRITTEN)?;
+            for key in keys {
+                t.insert(Self::written_key(insert, key).as_slice(), [].as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn written_key(insert: &str, key: &[u8]) -> Vec<u8> {
+        let mut out = insert.as_bytes().to_vec();
+        out.push(0);
+        out.extend_from_slice(key);
+        out
+    }
+
+    /// The keys logged for `insert` since the last checkpoint, in key order.
+    pub fn written(&self, insert: &str) -> Result<Vec<Vec<u8>>> {
+        let txn = self.db.begin_read()?;
+        let t = match txn.open_table(WRITTEN) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let prefix = Self::written_key(insert, &[]);
+        let mut out = Vec::new();
+        for entry in t.range(prefix.as_slice()..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            out.push(key[prefix.len()..].to_vec());
+        }
+        Ok(out)
+    }
+
+    /// Forget every logged key, durably (a checkpoint does so too, in its transaction).
+    pub fn clear_written(&mut self) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        txn.delete_table(WRITTEN)?;
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Commit the pending writes, the source offsets and `meta` values atomically and
     /// durably.
     pub fn checkpoint(&mut self, offsets: &Offsets, meta: &[(String, Vec<u8>)]) -> Result<()> {
@@ -214,6 +270,7 @@ impl StateStore {
             for (table, layout) in &self.new_layouts {
                 t.insert(table.as_str(), layout.as_str())?;
             }
+            txn.delete_table(WRITTEN)?;
             let mut t = txn.open_table(META)?;
             for (key, value) in meta {
                 t.insert(key.as_str(), value.as_slice())?;

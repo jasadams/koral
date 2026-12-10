@@ -107,9 +107,37 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             sinks.insert(name.clone(), KafkaSink::open(&job.tables[&name], &mut clients).await?);
         }
     }
+    // The crashed run may have sent the sink rows after the last checkpoint, for the keys
+    // it logged. Set the sink's rows for them to the checkpoint's before any input is
+    // processed, so the replay starts from what the state says the sink holds.
+    let mut report = JobReport::default();
+    let mut logged = false;
+    for pipeline in &mut pipelines {
+        let keys = store.written(&pipeline.insert)?;
+        if keys.is_empty() {
+            continue;
+        }
+        logged = true;
+        let out = pipeline
+            .reemit(&keys, &mut store)
+            .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
+        if let Some((batch, deleted)) = merged_batch(&out)? {
+            sinks
+                .get_mut(&pipeline.sink)
+                .unwrap()
+                .write(&batch, deleted.as_ref())
+                .await?;
+            report.rows_written += batch.num_rows() as u64;
+        }
+    }
+    if logged {
+        for sink in sinks.values_mut() {
+            sink.flush().await?;
+        }
+        store.clear_written()?;
+    }
     tracing::info!(sources = sources.len(), sinks = sinks.len(), "job started");
 
-    let mut report = JobReport::default();
     let mut last_checkpoint = Instant::now();
     let mut dirty = false;
     // Wait less per fetch when several partitions share the loop.
@@ -150,25 +178,19 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                     );
                 }
                 // One write per poll, however many windows closed.
-                if let Some(first) = out.first() {
-                    let batch = concat_batches(&first.batch.schema(), out.iter().map(|c| &c.batch))?;
-                    let deleted = if out.iter().any(|c| c.deleted.is_some()) {
-                        let all: Vec<bool> = out
-                            .iter()
-                            .flat_map(|c| match &c.deleted {
-                                Some(d) => d.iter().map(|v| v == Some(true)).collect::<Vec<_>>(),
-                                None => vec![false; c.batch.num_rows()],
-                            })
-                            .collect();
-                        Some(BooleanArray::from(all))
-                    } else {
-                        None
-                    };
+                if let Some(batch) = merged_batch(&out)? {
+                    // The keys about to be sent are recorded durably first, so that after
+                    // a crash the sink's rows for them can be set to the checkpoint's.
+                    let written = pipeline.take_written();
+                    if !written.is_empty() {
+                        store.log_written(&pipeline.insert, &written)?;
+                    }
                     sinks
                         .get_mut(&pipeline.sink)
                         .unwrap()
-                        .write(&batch, deleted.as_ref())
+                        .write(&batch.0, batch.1.as_ref())
                         .await?;
+                    let batch = batch.0;
                     report.rows_written += batch.num_rows() as u64;
                     dirty = true;
                 }
@@ -206,6 +228,29 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     }
     tracing::info!(?report, "job stopped");
     Ok(report)
+}
+
+/// The rows of `out` as one batch for a sink, with which of them are deletes.
+fn merged_batch(
+    out: &[crate::pipeline::Changes],
+) -> Result<Option<(datafusion::arrow::array::RecordBatch, Option<BooleanArray>)>> {
+    let Some(first) = out.first() else {
+        return Ok(None);
+    };
+    let batch = concat_batches(&first.batch.schema(), out.iter().map(|c| &c.batch))?;
+    let deleted = if out.iter().any(|c| c.deleted.is_some()) {
+        let all: Vec<bool> = out
+            .iter()
+            .flat_map(|c| match &c.deleted {
+                Some(d) => d.iter().map(|v| v == Some(true)).collect::<Vec<_>>(),
+                None => vec![false; c.batch.num_rows()],
+            })
+            .collect();
+        Some(BooleanArray::from(all))
+    } else {
+        None
+    };
+    Ok(Some((batch, deleted)))
 }
 
 /// Commit state, window state, source offsets and watermarks together.
