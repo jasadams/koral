@@ -940,7 +940,7 @@ impl Pipeline {
             };
             if stored != definition.as_bytes() {
                 bail!(
-                    "INSERT INTO {}: a window's query changed since its state was stored; it needs a new state directory",
+                    "INSERT INTO {}: its query changed since its state was stored; it needs a new state directory",
                     self.sink
                 );
             }
