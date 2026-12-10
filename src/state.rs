@@ -213,14 +213,18 @@ impl StateStore {
     ///
     /// The keys go to a file of their own, `written/<insert>.log`: a header record
     /// holding `query` (the INSERT's query, so that keys are never read back under a
-    /// query they do not belong to), then one record per key, each a 4-byte length and
-    /// the bytes. It is appended to in one write and synced before this returns. An
-    /// append-only list that is cleared wholesale needs no index.
+    /// query they do not belong to), then one record per call holding its keys. Each
+    /// record carries its length and a checksum, so a damaged tail is recognised. It is
+    /// appended to in one write and synced before this returns. An append-only list
+    /// that is cleared wholesale needs no index.
     pub fn log_written(&mut self, insert: &str, query: &str, keys: &[Vec<u8>]) -> Result<()> {
         let mut bytes = Vec::new();
         let created = !self.logs.contains_key(insert);
         if created {
-            let first = !self.log_dir().exists();
+            // The first log since the logs were last removed: make sure the directory
+            // that holds the logs survives a crash, whether or not this process made it
+            // (an earlier one may have died before syncing it).
+            let first = self.logs.is_empty();
             std::fs::create_dir_all(self.log_dir())?;
             let file = OpenOptions::new()
                 .create(true)
