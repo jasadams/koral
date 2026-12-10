@@ -51,7 +51,8 @@ realistic example workloads along the way:
 - **Continuously updated `GROUP BY`:** `INSERT INTO sink SELECT keys, aggregates FROM source GROUP BY keys` keeps each key's aggregates current. Every DataFusion aggregate works, with `FILTER`, `DISTINCT` and `ORDER BY`; grouped `FIRST_VALUE`/`LAST_VALUE` order by event time when the source declares it, and otherwise need an `ORDER BY`.
   - The sink must declare `PRIMARY KEY (...) NOT ENFORCED` over exactly the GROUP BY's keys; it receives each changed key's current row.
   - Each input batch is aggregated as a whole, and each key it changed is written once, as in Flink's mini-batch mode; the final result is the same as writing per event.
-  - Keys stay in memory while in use (`--group-cache`, default 1,000,000 keys) and in the state store otherwise, read back when needed; changed keys are saved at each checkpoint.
+  - Keys stay in memory while in use and in the state store otherwise, read back when needed; changed keys are saved at each checkpoint. `--group-cache` (default 1,000,000 keys) bounds memory: when a batch takes a GROUP BY past it, the job checkpoints at once, saving its keys and dropping the least recently used.
+  - Its stored state belongs to the job's script: changing the job's INSERTs, or adding a stateful one to a job that has already run, is refused at start rather than losing or misreading state.
   - Only projections may follow it for now: `HAVING`, joins, MERGE and further grouping of its output are refused.
 - **Windows:** `GROUP BY keys, SESSION(INTERVAL ...) AS w` or `TUMBLE(INTERVAL ...)` on a source with `WATERMARK FOR`.
   - Every DataFusion aggregate works, with `ORDER BY`, `FILTER (WHERE ...)` and `DISTINCT`, for example `FIRST_VALUE(x ORDER BY seq)`, `LAST_VALUE`, `ARRAY_AGG`, `COUNT`, `MAX`.
@@ -79,7 +80,7 @@ realistic example workloads along the way:
 
 **Known shortcomings**, documented next to the code:
 
-- **Throughput:** events run through lookups, MERGEs and windows one at a time: roughly 10,000 events a second through a chain of lookups and MERGEs, and 18,000 through session windows. A continuously updated `GROUP BY` works on whole batches: about 690,000 events a second over 100,000 keys, and 350,000 when most keys must be read back from the state store (release build on a laptop).
+- **Throughput:** events run through lookups, MERGEs and windows one at a time: roughly 10,000 events a second through a chain of lookups and MERGEs, and 18,000 through session windows. A continuously updated `GROUP BY` works on whole batches: about 720,000 events a second over 100,000 keys with every key in memory, and 390,000 with a 10,000-key cache, so most keys are read back from the state store (1,000,000 events, release build on a laptop, Kascada or Apache Kafka on the same machine; `cargo test --release --test it throughput -- --ignored --nocapture`).
 - **One `INSERT` per state table:** a state table or MERGE view may be used by only one `INSERT` for now.
 - **Partitions:** they are discovered only when a job starts.
 - **Idle partitions:** every partition holds the watermark back until it has data, and one that stops receiving data holds it where it stopped, as in Flink without an idle timeout. Marking a silent partition idle (`table.exec.source.idle-timeout`) is not supported yet.

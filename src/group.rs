@@ -11,8 +11,11 @@
 //!
 //! Groups are kept in memory while in use and in the state store otherwise. A group
 //! not in memory is loaded on first use (all of a batch's misses in one read). Changed
-//! groups are written back at each checkpoint, and then, beyond [`CACHE_GROUPS`], the
-//! least recently used (all of them saved) are dropped from memory.
+//! groups are written back at each checkpoint, and then, beyond the cache's size
+//! ([`CACHE_GROUPS`] by default), the least recently used (all of them saved) are
+//! dropped from memory. When a batch takes the groups in memory past the cache's
+//! size, the job checkpoints early, so memory stays bounded by the cache plus one
+//! batch's groups.
 
 use crate::state::{self, StateStore};
 use crate::window::Aggregates;
@@ -27,8 +30,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Groups kept in memory between checkpoints, at most (beyond the groups changed since
-/// the last checkpoint, which stay until it is written).
+/// Groups kept in memory, by default.
 pub const CACHE_GROUPS: usize = 1_000_000;
 
 struct Slot {
@@ -50,6 +52,8 @@ pub struct GroupAggregate {
     state_types: Vec<DataType>,
     /// Groups in memory, by their key in Arrow's row format.
     groups: HashMap<Vec<u8>, Slot>,
+    /// The groups changed since the last checkpoint.
+    dirty: Vec<Vec<u8>>,
     batches: u64,
     capacity: usize,
 }
@@ -78,6 +82,7 @@ impl GroupAggregate {
             converter: RowConverter::new(key_types.into_iter().map(SortField::new).collect())?,
             state_types,
             groups: HashMap::new(),
+            dirty: Vec::new(),
             batches: 0,
             capacity,
         })
@@ -141,14 +146,14 @@ impl GroupAggregate {
         let inputs = self.aggregates.evaluate_inputs(batch, times)?;
         let inputs = Aggregates::take_inputs(inputs, &UInt32Array::from(order))?;
 
-        // Load the groups not in memory, in one read.
-        let row_keys: Vec<Vec<u8>> = first.iter().map(|&r| rows.row(r as usize).as_ref().to_vec()).collect();
+        // Load the groups not in memory, in one read. Groups in memory are found by
+        // borrowing the row bytes; only a newly loaded group's key is copied.
         let mut missing = Vec::new();
-        for (g, key) in row_keys.iter().enumerate() {
-            if !self.groups.contains_key(key) {
+        for (g, &r) in first.iter().enumerate() {
+            if !self.groups.contains_key(rows.row(r as usize).as_ref()) {
                 let values = keys
                     .iter()
-                    .map(|k| ScalarValue::try_from_array(k, first[g] as usize))
+                    .map(|k| ScalarValue::try_from_array(k, r as usize))
                     .collect::<datafusion::common::Result<Vec<_>>>()?;
                 missing.push((g, state::encode(&values)?));
             }
@@ -161,24 +166,26 @@ impl GroupAggregate {
                     Some(bytes) => self.aggregates.restore(&state::decode(&bytes, &self.state_types)?)?,
                     None => self.aggregates.accumulators()?,
                 };
-                self.groups.insert(
-                    row_keys[g].clone(),
-                    Slot {
-                        accumulators,
-                        stored_key,
-                        dirty: false,
-                        used: 0,
-                    },
-                );
+                let slot = Slot {
+                    accumulators,
+                    stored_key,
+                    dirty: false,
+                    used: 0,
+                };
+                self.groups.insert(rows.row(first[g] as usize).as_ref().to_vec(), slot);
             }
         }
 
         // Update each group once, and read its new values.
         let mut values: Vec<Vec<ScalarValue>> = vec![Vec::with_capacity(groups); self.aggregates_len()];
-        for (g, key) in row_keys.iter().enumerate() {
-            let slot = self.groups.get_mut(key).expect("loaded above");
+        for (g, &r) in first.iter().enumerate() {
+            let key = rows.row(r as usize);
+            let slot = self.groups.get_mut(key.as_ref()).expect("loaded above");
             Aggregates::update_range(&mut slot.accumulators, &inputs, offsets[g], offsets[g + 1] - offsets[g])?;
-            slot.dirty = true;
+            if !slot.dirty {
+                slot.dirty = true;
+                self.dirty.push(key.as_ref().to_vec());
+            }
             slot.used = self.batches;
             for (a, v) in Aggregates::values(&mut slot.accumulators)?.into_iter().enumerate() {
                 values[a].push(v);
@@ -217,12 +224,15 @@ impl GroupAggregate {
     /// Write the groups changed since the last checkpoint into `store`, then trim the
     /// groups kept in memory to the cache's size.
     pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<()> {
-        for slot in self.groups.values_mut().filter(|s| s.dirty) {
+        for key in std::mem::take(&mut self.dirty) {
+            let slot = self.groups.get_mut(&key).expect("dirty groups stay in memory");
             let values = self.aggregates.state(&mut slot.accumulators)?;
             store.put(table, slot.stored_key.clone(), Some(state::encode(&values)?));
             slot.dirty = false;
         }
-        if self.groups.len() > self.capacity {
+        if self.capacity == 0 {
+            self.groups.clear();
+        } else if self.groups.len() > self.capacity {
             // Keep the most recently used; every group is saved at this point.
             let mut used: Vec<u64> = self.groups.values().map(|s| s.used).collect();
             let cut = used.len() - self.capacity;
@@ -243,6 +253,12 @@ impl GroupAggregate {
 
     pub fn set_capacity(&mut self, groups: usize) {
         self.capacity = groups;
+    }
+
+    /// More groups are in memory than the cache holds: a checkpoint (which saves them,
+    /// then trims the cache) is due.
+    pub fn over_capacity(&self) -> bool {
+        self.groups.len() > self.capacity
     }
 
     /// Groups currently in memory.

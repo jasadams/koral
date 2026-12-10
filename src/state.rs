@@ -25,7 +25,8 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/meta");
 pub struct StateStore {
     db: Database,
     /// Rows written since the last checkpoint: `None` is a delete.
-    overlay: HashMap<(String, Vec<u8>), Option<Vec<u8>>>,
+    /// Per table, written key -> value.
+    overlay: HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>,
     /// Layouts of state tables seen for the first time, stored at the next checkpoint.
     new_layouts: HashMap<String, String>,
 }
@@ -101,8 +102,28 @@ impl StateStore {
         }
     }
 
+    /// The keys stored by checkpoints' `meta` that start with `prefix`.
+    pub fn meta_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(META) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for entry in table.range(prefix..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if !key.starts_with(prefix) {
+                break;
+            }
+            out.push(key.to_string());
+        }
+        Ok(out)
+    }
+
     pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self.overlay.get(&(table.to_string(), key.to_vec())) {
+        if let Some(value) = self.overlay.get(table).and_then(|t| t.get(key)) {
             return Ok(value.clone());
         }
         let txn = self.db.begin_read()?;
@@ -125,9 +146,10 @@ impl StateStore {
             Err(redb::TableError::TableDoesNotExist(_)) => None,
             Err(e) => return Err(e.into()),
         };
+        let written = self.overlay.get(table);
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some(value) = self.overlay.get(&(table.to_string(), key.clone())) {
+            if let Some(value) = written.and_then(|t| t.get(key)) {
                 out.push(value.clone());
                 continue;
             }
@@ -140,7 +162,14 @@ impl StateStore {
     }
 
     pub fn put(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
-        self.overlay.insert((table.to_string(), key), value);
+        match self.overlay.get_mut(table) {
+            Some(rows) => {
+                rows.insert(key, value);
+            }
+            None => {
+                self.overlay.insert(table.to_string(), HashMap::from([(key, value)]));
+            }
+        }
     }
 
     /// Commit the pending writes, the source offsets and `meta` values atomically and
@@ -148,14 +177,16 @@ impl StateStore {
     pub fn checkpoint(&mut self, offsets: &Offsets, meta: &[(String, Vec<u8>)]) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
-            for ((table, key), value) in &self.overlay {
+            for (table, rows) in &self.overlay {
                 let name = table_name(table);
                 let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(&name);
                 let mut t = txn.open_table(definition)?;
-                match value {
-                    Some(v) => t.insert(key.as_slice(), v.as_slice())?,
-                    None => t.remove(key.as_slice())?,
-                };
+                for (key, value) in rows {
+                    match value {
+                        Some(v) => t.insert(key.as_slice(), v.as_slice())?,
+                        None => t.remove(key.as_slice())?,
+                    };
+                }
             }
             let mut t = txn.open_table(OFFSETS)?;
             for (source, partitions) in offsets {

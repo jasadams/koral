@@ -102,6 +102,12 @@ async fn refuses_what_an_upsert_stream_cannot_do_yet() {
             "SELECT COUNT(*) FROM events",
             "at least one key",
         ),
+        // A cast into the key would merge groups (v 1 and v 1.5 would both be key 1).
+        (
+            "v BIGINT, n BIGINT, PRIMARY KEY (v) NOT ENFORCED",
+            "SELECT v, n FROM (SELECT CAST(v AS DOUBLE) / 2 AS v, COUNT(*) AS n FROM events GROUP BY CAST(v AS DOUBLE) / 2)",
+            "declare the same type",
+        ),
         (
             "k STRING, t TIMESTAMP(3), PRIMARY KEY (k) NOT ENFORCED",
             "SELECT k, EVENT_TIMESTAMP() FROM (SELECT k, COUNT(*) AS n FROM events GROUP BY k)",
@@ -127,8 +133,61 @@ async fn refuses_what_an_upsert_stream_cannot_do_yet() {
     assert!(err.contains("needs ORDER BY"), "{err}");
 }
 
+#[tokio::test]
+async fn a_group_by_after_a_lookup_still_takes_whole_batches() {
+    let script = format!(
+        "{SOURCE}
+         CREATE STATE TABLE names (k STRING, name STRING NOT NULL, PRIMARY KEY (k));
+         CREATE TABLE out (name STRING, n BIGINT, PRIMARY KEY (name) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         INSERT INTO out SELECT COALESCE(n.name, e.k) AS name, COUNT(*) FROM events e
+           LEFT JOIN names n ON n.k = e.k GROUP BY COALESCE(n.name, e.k);"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    // Rows go through the lookup one at a time, then into the GROUP BY together: one
+    // row per key for the batch, not one per input row.
+    let out = pipeline
+        .process(
+            rows(&[("a", 1, MIN), ("a", 2, MIN), ("b", 3, MIN), ("a", 4, MIN)]),
+            &mut store,
+        )
+        .unwrap();
+    assert_eq!(text(&out), ["a|3", "b|1"]);
+}
+
+#[tokio::test]
+async fn memory_stays_within_the_cache() {
+    for cache in [0, 2] {
+        let mut pipeline = pipeline(&script()).await.unwrap();
+        pipeline.set_group_cache(cache);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline
+            .process(
+                rows(&[("a", 1, MIN), ("b", 2, MIN), ("c", 3, MIN), ("d", 4, MIN)]),
+                &mut store,
+            )
+            .unwrap();
+        // Over the cache: the job checkpoints, which saves the groups and trims it.
+        assert!(pipeline.over_capacity(), "cache {cache}");
+        let meta = pipeline.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        assert!(!pipeline.over_capacity(), "cache {cache}");
+        let out = pipeline
+            .process(rows(&[("a", 10, 2 * MIN), ("d", 20, 2 * MIN)]), &mut store)
+            .unwrap();
+        assert_eq!(
+            text(&out),
+            ["a|2|10|2|1|10|5.5|1,10", "d|2|24|2|4|20|12.0|4,20"],
+            "cache {cache}"
+        );
+    }
+}
+
 mod broker {
-    use crate::kafka::{broker, config, create_topic, run_bounded, run_then_stop, topic};
+    use crate::kafka::{broker, config, topic};
     use bytes::Bytes;
     use koral::kafka::{Client, Record, StartOffset};
     use std::collections::{BTreeMap, HashMap};
@@ -224,20 +283,6 @@ mod broker {
         out
     }
 
-    #[tokio::test]
-    async fn totals_match_the_model_across_a_restart() {
-        let client = Client::new(&broker());
-        let (input, output) = (topic("events"), topic("totals"));
-        create_topic(&output, 3).await;
-        let mut events = produce(&client, &input, 0, 20_000, 500).await;
-        let dir = tempfile::tempdir().unwrap();
-        run_then_stop(&job(&input, &output, false), dir.path(), 20_000).await;
-        assert_eq!(latest(&client, &output, 3).await, model(&events));
-        events.extend(produce(&client, &input, 20_000, 10_000, 700).await);
-        run_bounded(&job(&input, &output, true), dir.path()).await;
-        assert_eq!(latest(&client, &output, 3).await, model(&events));
-    }
-
     /// Throughput, for the PR: `cargo test --release --test it throughput -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
@@ -267,5 +312,267 @@ mod broker {
             );
             assert_eq!(latest(&client, &output, 1).await, model(&events));
         }
+    }
+}
+
+mod random {
+    use crate::kafka::{broker, config, create_topic, run_bounded, topic};
+    use bytes::Bytes;
+    use koral::kafka::{Client, Record, StartOffset};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct Event {
+        k: String,
+        v: i64,
+        page: String,
+        /// Unique, so FIRST_VALUE/LAST_VALUE by event time have one answer.
+        ts: i64,
+    }
+
+    fn events(from: usize, n: usize, seed: u64) -> Vec<Event> {
+        let mut state = seed;
+        let mut next = |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        (from..from + n)
+            .map(|i| Event {
+                k: format!("k{}", next(300)),
+                v: next(100) as i64,
+                page: format!("/p{}", next(20)),
+                // Not in order: up to a minute either side of the event's position.
+                ts: 1_800_000_000_000 + i as i64 * 1000 + next(120_000) as i64 - 60_000 + (i as i64 % 997),
+            })
+            .collect()
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Row {
+        n: i64,
+        big_sum: Option<i64>,
+        pages: i64,
+        first_page: String,
+        last_page: String,
+        all_pages: String,
+    }
+
+    fn model(events: &[Event]) -> BTreeMap<String, Row> {
+        let mut by_key: BTreeMap<String, Vec<&Event>> = BTreeMap::new();
+        for e in events {
+            by_key.entry(e.k.clone()).or_default().push(e);
+        }
+        by_key
+            .into_iter()
+            .map(|(k, mut es)| {
+                es.sort_by_key(|e| e.ts);
+                let big: Vec<i64> = es.iter().map(|e| e.v).filter(|v| *v > 50).collect();
+                let row = Row {
+                    n: es.len() as i64,
+                    big_sum: (!big.is_empty()).then(|| big.iter().sum()),
+                    pages: es.iter().map(|e| &e.page).collect::<BTreeSet<_>>().len() as i64,
+                    first_page: es[0].page.clone(),
+                    last_page: es[es.len() - 1].page.clone(),
+                    all_pages: es.iter().map(|e| e.page.as_str()).collect::<Vec<_>>().join(","),
+                };
+                (k, row)
+            })
+            .collect()
+    }
+
+    async fn produce(client: &Client, topic: &str, events: &[Event]) {
+        for p in 0..3 {
+            let records: Vec<Record> = events
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 3 == p)
+                .map(|(_, e)| Record {
+                    offset: 0,
+                    timestamp: crate::now_ms(),
+                    key: None,
+                    value: Some(Bytes::from(
+                        serde_json::json!({"k": e.k, "v": e.v, "page": e.page, "ts": e.ts}).to_string(),
+                    )),
+                })
+                .collect();
+            for chunk in records.chunks(1000) {
+                client.produce(topic, p as i32, chunk).await.unwrap();
+            }
+        }
+    }
+
+    async fn latest(client: &Client, topic: &str) -> BTreeMap<String, Row> {
+        let mut out = BTreeMap::new();
+        for p in 0..2 {
+            let end = client.resolve_offset(topic, p, StartOffset::Latest).await.unwrap();
+            let mut offset = 0;
+            while offset < end {
+                let fetched = client
+                    .fetch(topic, p, offset, 8 << 20, Duration::from_millis(200))
+                    .await
+                    .unwrap();
+                if let Some(next) = fetched.next_offset {
+                    offset = next;
+                }
+                for r in fetched.records {
+                    let row: serde_json::Value = serde_json::from_slice(r.value.as_ref().unwrap()).unwrap();
+                    out.insert(
+                        row["k"].as_str().unwrap().to_string(),
+                        Row {
+                            n: row["n"].as_i64().unwrap(),
+                            big_sum: row["big_sum"].as_i64(),
+                            pages: row["pages"].as_i64().unwrap(),
+                            first_page: row["first_page"].as_str().unwrap().to_string(),
+                            last_page: row["last_page"].as_str().unwrap().to_string(),
+                            all_pages: row["all_pages"].as_str().unwrap().to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    fn job(input: &str, output: &str, bounded: bool) -> String {
+        let b = broker();
+        let bounded = if bounded {
+            ", 'scan.bounded.mode' = 'latest-offset'"
+        } else {
+            ""
+        };
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, v BIGINT NOT NULL, page STRING NOT NULL,
+                 ts BIGINT NOT NULL, at TIMESTAMP(3) GENERATED ALWAYS AS (CAST(ts AS TIMESTAMP(3))) STORED,
+                 WATERMARK FOR at AS at - INTERVAL '2' MINUTE)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE out (k STRING, n BIGINT, big_sum BIGINT, pages BIGINT, first_page STRING,
+                 last_page STRING, all_pages STRING, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             INSERT INTO out SELECT k, COUNT(*), SUM(v) FILTER (WHERE v > 50), COUNT(DISTINCT page),
+                 FIRST_VALUE(page), LAST_VALUE(page), STRING_AGG(page, ',' ORDER BY at)
+               FROM events GROUP BY k;"
+        )
+    }
+
+    /// Random traffic over three partitions, out of event-time order, with a crash
+    /// between checkpoints (so events after the last one are read again), against an
+    /// independent model of every aggregate.
+    #[tokio::test]
+    async fn every_aggregate_matches_the_model_across_a_crash() {
+        let client = Client::new(&broker());
+        let (input, output) = (topic("events"), topic("totals"));
+        create_topic(&input, 3).await;
+        create_topic(&output, 2).await;
+        let first = events(0, 6000, 1);
+        produce(&client, &input, &first).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&job(&input, &output, false)).await.unwrap();
+        let config = config(dir.path(), 300);
+        let running = tokio::spawn(async move { koral::run(plan, &config, stopped).await });
+        // Everything so far is processed and checkpointed...
+        while latest(&client, &output).await != model(&first) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        // ...then more arrives, and the job dies before its next checkpoint.
+        let second = events(6000, 3000, 2);
+        produce(&client, &input, &second).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        running.abort();
+        let _ = running.await;
+
+        run_bounded(&job(&input, &output, true), dir.path()).await;
+        let all: Vec<Event> = first.iter().chain(&second).cloned().collect();
+        assert_eq!(latest(&client, &output).await, model(&all));
+    }
+}
+
+mod changed_jobs {
+    use crate::kafka::{broker, config, produce_json, topic};
+    use koral::kafka::Client;
+
+    async fn run(script: &str, dir: &std::path::Path) -> koral::Result<koral::JobReport> {
+        let job = koral::plan(script).await?;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        koral::run(job, &config(dir, 100), stopped).await
+    }
+
+    fn tables(input: &str, output: &str, watermark: bool) -> String {
+        let b = broker();
+        let watermark = if watermark { ", WATERMARK FOR at AS at" } else { "" };
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, v BIGINT, at TIMESTAMP(3) NOT NULL{watermark})
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                     'scan.bounded.mode' = 'latest-offset');
+             CREATE TABLE out (k STRING, f BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE TABLE copy (k STRING)
+               WITH ('connector' = 'kafka', 'topic' = '{output}-copy', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');"
+        )
+    }
+
+    const GROUPED: &str = "INSERT INTO out SELECT k, FIRST_VALUE(v ORDER BY v) FROM events GROUP BY k;";
+    const COPY: &str = "INSERT INTO copy SELECT k FROM events;";
+
+    /// A job's stored aggregates are never silently lost when its script changes.
+    #[tokio::test]
+    async fn a_changed_job_is_refused_rather_than_losing_its_aggregates() {
+        let client = Client::new(&broker());
+        let (input, output) = (topic("events"), topic("out"));
+        produce_json(
+            &client,
+            &input,
+            &[serde_json::json!({"k": "a", "v": 1, "at": "2026-12-10T00:00:00"})],
+        )
+        .await;
+
+        // An INSERT moved ahead of the GROUP BY: its state is no longer claimed.
+        let dir = tempfile::tempdir().unwrap();
+        run(
+            &format!("{}{GROUPED}{COPY}", tables(&input, &output, false)),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let err = run(
+            &format!("{}{COPY}{GROUPED}", tables(&input, &output, false)),
+            dir.path(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("INSERTs changed"), "{err}");
+
+        // A GROUP BY added to a job that has already run would miss the events before.
+        let dir = tempfile::tempdir().unwrap();
+        run(&format!("{}{COPY}", tables(&input, &output, false)), dir.path())
+            .await
+            .unwrap();
+        let err = run(
+            &format!("{}{COPY}{GROUPED}", tables(&input, &output, false)),
+            dir.path(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("would miss the events before"), "{err}");
+
+        // Event time changes how FIRST_VALUE stores its state.
+        let dir = tempfile::tempdir().unwrap();
+        run(&format!("{}{GROUPED}", tables(&input, &output, false)), dir.path())
+            .await
+            .unwrap();
+        let err = run(&format!("{}{GROUPED}", tables(&input, &output, true)), dir.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("query changed"), "{err}");
     }
 }

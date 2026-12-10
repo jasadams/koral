@@ -186,6 +186,18 @@ fn check_upsert_key(plan: &LogicalPlan, sink: &TableDef, keys: usize) -> Result<
             sink.name
         );
     };
+    for &c in sink_key {
+        let produced = plan.schema().field(c).data_type();
+        let declared = sink.schema.field(c).data_type();
+        // A cast could merge keys (1.2 and 1.7 into 1), so the types must match.
+        if produced != declared {
+            bail!(
+                "INSERT INTO {}: key column {} is {declared} but the GROUP BY key is {produced}; declare the same type",
+                sink.name,
+                sink.schema.field(c).name()
+            );
+        }
+    }
     let lineage = key_lineage(plan);
     let mut covered: Vec<usize> = sink_key
         .iter()
@@ -368,7 +380,8 @@ impl Pipeline {
                 // chain of lookups and MERGEs); batching rows whose keys do not collide
                 // would be next.
                 let end = (i..self.ops.len())
-                    .find(|&j| self.ops[j].buffers())
+                    // A GROUP BY takes the rows as one batch.
+                    .find(|&j| self.ops[j].buffers() || matches!(self.ops[j], Op::Group(_)))
                     .unwrap_or(self.ops.len());
                 let mut batches = Vec::with_capacity(rows.batch.num_rows());
                 let mut times = Vec::with_capacity(rows.batch.num_rows());
@@ -466,6 +479,21 @@ impl Pipeline {
     }
 
     /// Window state to checkpoint: (key, bytes) per window operator.
+    /// A continuously updated GROUP BY holds more groups than its cache: checkpoint now.
+    pub fn over_capacity(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, Op::Group(g) if g.over_capacity()))
+    }
+
+    /// The `meta` keys of the operator definitions this pipeline stores.
+    pub fn definition_keys(&self) -> Vec<String> {
+        self.definitions
+            .iter()
+            .map(|(i, _)| format!("window/{}/{i}/definition", self.insert))
+            .collect()
+    }
+
     /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.
     pub fn set_group_cache(&mut self, groups: usize) {
         for op in &mut self.ops {
@@ -820,6 +848,7 @@ impl Builder<'_> {
     /// `GROUP BY` with a window (`SESSION`/`TUMBLE`) or a window column.
     fn aggregate(&mut self, aggregate: &datafusion::logical_expr::Aggregate, ops: &mut Vec<Op>) -> Result<String> {
         let source = self.build(&aggregate.input, ops)?;
+        let timed = self.event_time;
         self.only_projections_follow("another GROUP BY")?;
         let input = aggregate.input.schema();
         let mut kind = None;
@@ -870,7 +899,11 @@ impl Builder<'_> {
                 Op::Group(group)
             }
         };
-        let description = format!("{}", LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema());
+        let mut description = format!("{}", LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema());
+        // Event time changes how grouped FIRST_VALUE/LAST_VALUE store their state.
+        if matches!(op, Op::Group(_)) {
+            description.push_str(&format!("\nevent time: {timed}"));
+        }
         self.definitions.push((ops.len(), description));
         ops.push(op);
         self.windowed = true;
