@@ -328,6 +328,9 @@ impl StateStore {
                 let name = table_name(table);
                 let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(&name);
                 let mut t = txn.open_table(definition)?;
+                // In key order, so the tree is built by appending, not by random inserts.
+                let mut rows: Vec<_> = rows.iter().collect();
+                rows.sort_unstable_by(|a, b| a.0.cmp(b.0));
                 for (key, value) in rows {
                     match value {
                         Some(v) => t.insert(key.as_slice(), v.as_slice())?,
