@@ -14,16 +14,18 @@ checkpoints and, as they are built, state tables, windows and aggregates.
 ## Status
 
 Koral is being rebuilt from scratch (the previous engine, a port of Flink's internals,
-is archived as git tag `archive/flink-port-2026-11`). It is built in milestones, each
-proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s pipeline:
+is archived as git tag `archive/flink-port-2026-11`). It is built in milestones. What
+each adds is defined by [SQL.md](SQL.md) and tested on its own terms; jobs from
+[Arcstream](https://github.com/jasadams/arcstream), a demo application, serve as
+realistic example workloads along the way:
 
-| Milestone | What it adds | Proven by | State |
+| Milestone | What it adds | Example workload | State |
 | --- | --- | --- | --- |
 | 1 | Kafka in and out, JSON, `WHERE` and projections with any DataFusion function, checkpointed offsets | Arcstream's `unified` and `merges` jobs | **Done** |
 | 2 | `CREATE STATE TABLE`, key lookups, `MERGE ... RETURNING`, durable state | Arcstream's `identity` job | **Done** |
 | 3 | Event time (`WATERMARK FOR`), session windows, grouped `FIRST_VALUE`/`LAST_VALUE`, `ARRAY_AGG`, `UNNEST` | Arcstream's `sessions` job | **Done** |
 | 4 | Registered Rust functions, timer windows | Arcstream's `profiles` jobs | Next |
-| 5 | Arcstream running on Koral instead of Flink | Data reaching FlareDB and the query API | |
+| 5 | A complete multi-job application running on Koral | Arcstream end to end | |
 
 **What runs today:**
 
@@ -90,7 +92,7 @@ The job runs until its bounded sources are read or it receives Ctrl-C or SIGTERM
 writes a final checkpoint, and the next run with the same `--state-dir` resumes from there.
 `--checkpoint-interval-ms` sets how often it checkpoints while running (default 10 s).
 
-[examples/arcstream](examples/arcstream) holds Arcstream jobs that run on Koral today.
+[examples/arcstream](examples/arcstream) holds example jobs from the Arcstream demo application that run on Koral today.
 
 ## How it is built
 

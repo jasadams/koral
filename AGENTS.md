@@ -14,7 +14,8 @@ is and what runs today, and [SQL.md](SQL.md) for the language contract.
   Never silently ignore an option or a clause.
 - Never lose data: a checkpoint must not record input whose output was not acknowledged.
 - Prove features end to end: every feature has a test that runs a real job against a real
-  broker, and each milestone is proven by an Arcstream job (see the README).
+  broker. Behaviour comes from SQL.md, not from any one application: Arcstream is a demo
+  workload, useful as an example, never the definition of what is correct.
 
 ## Build and test
 
