@@ -68,6 +68,67 @@ async fn scheduled_changes_survive_a_restart() {
     assert_eq!(text(&pipeline.advance(D0 + DAY, &mut store).unwrap()), ["a|1|0|1|1"]);
 }
 
+#[tokio::test]
+async fn keys_out_of_memory_keep_their_scheduled_changes() {
+    let mut pipeline = pipeline(&days()).await.unwrap();
+    pipeline.set_group_cache(0);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let checkpoint = |pipeline: &mut koral::pipeline::Pipeline, store: &mut StateStore| {
+        let meta = pipeline.snapshot(store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    };
+    pipeline
+        .process(rows(&[("a", 1, D0 + HOUR), ("b", 2, D0 + HOUR)]), &mut store)
+        .unwrap();
+    // Both leave memory; b comes back before its change, with its schedule.
+    checkpoint(&mut pipeline, &mut store);
+    pipeline.process(rows(&[("b", 3, D0 + 2 * HOUR)]), &mut store).unwrap();
+    checkpoint(&mut pipeline, &mut store);
+    // Each changes once at midnight: a read back for it, b with the schedule it kept.
+    assert_eq!(
+        text(&pipeline.advance(D0 + DAY, &mut store).unwrap()),
+        ["a|1|0|1|1", "b|2|0|2|5"]
+    );
+    checkpoint(&mut pipeline, &mut store);
+    assert!(text(&pipeline.advance(D0 + DAY + HOUR, &mut store).unwrap()).is_empty());
+}
+
+/// The scheduled changes the store holds, over every GROUP BY of the job.
+fn stored_changes(store: &StateStore) -> usize {
+    (0..8)
+        .map(|i| store.scan(&format!("group/0.0/{i}/due")).unwrap().len())
+        .sum()
+}
+
+/// A change that comes due while its key is out of memory leaves the store's schedule
+/// too, so the schedule holds only changes still to come.
+#[tokio::test]
+async fn changes_taken_for_keys_out_of_memory_leave_the_stored_schedule() {
+    let mut pipeline = pipeline(&days()).await.unwrap();
+    pipeline.set_group_cache(0);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let checkpoint = |pipeline: &mut koral::pipeline::Pipeline, store: &mut StateStore| {
+        let meta = pipeline.snapshot(store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    };
+    pipeline.process(rows(&[("a", 1, D0 + HOUR)]), &mut store).unwrap();
+    checkpoint(&mut pipeline, &mut store);
+    assert_eq!(stored_changes(&store), 1);
+    // Today ends: the next change is when the week ends.
+    pipeline.advance(D0 + DAY + HOUR, &mut store).unwrap();
+    checkpoint(&mut pipeline, &mut store);
+    assert_eq!(stored_changes(&store), 1);
+    // The week ends: nothing is left to change.
+    assert_eq!(
+        text(&pipeline.advance(D0 + 8 * DAY, &mut store).unwrap()),
+        ["a|1|0|0|NULL"]
+    );
+    checkpoint(&mut pipeline, &mut store);
+    assert_eq!(stored_changes(&store), 0);
+}
+
 fn activity() -> String {
     format!(
         "{SOURCE}
@@ -76,6 +137,25 @@ fn activity() -> String {
          INSERT INTO out SELECT k, MAX(ts), MAX(ts) > EVENT_TIMESTAMP() - INTERVAL '30' MINUTE
            FROM events GROUP BY k HAVING MAX(ts) > EVENT_TIMESTAMP() - INTERVAL '1' HOUR;"
     )
+}
+
+/// Keys rescheduled again and again leave entries behind in the schedule; once those
+/// are the majority it is rebuilt, and each key still changes exactly once.
+#[tokio::test]
+async fn a_schedule_rebuilt_keeps_each_change_once() {
+    let mut pipeline = pipeline(&activity()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let keys: Vec<String> = (0..2000).map(|k| format!("k{k}")).collect();
+    for minute in 0..3 {
+        let batch: Vec<(&str, i64, i64)> = keys.iter().map(|k| (k.as_str(), 1, D0 + minute * MIN)).collect();
+        pipeline.process(rows(&batch), &mut store).unwrap();
+    }
+    let out = text(&pipeline.advance(D0 + 45 * MIN, &mut store).unwrap());
+    assert_eq!(out.len(), keys.len());
+    let distinct: std::collections::BTreeSet<&String> = out.iter().collect();
+    assert_eq!(distinct.len(), keys.len());
+    assert!(out.iter().all(|row| row.ends_with("|false")), "{:?}", &out[..3]);
 }
 
 #[tokio::test]

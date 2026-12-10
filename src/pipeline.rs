@@ -11,7 +11,7 @@
 //! Rows carry their event times alongside them.
 
 use crate::event_time;
-use crate::group::{CACHE_GROUPS, Evaluated, GroupAggregate, RangeTerm, Watch};
+use crate::group::{self, CACHE_GROUPS, Evaluated, GroupAggregate, RangeTerm, Rolling, Watch};
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
@@ -67,7 +67,7 @@ enum Op {
     Window(WindowAggregate),
     GroupBy(WindowGroupBy),
     /// A continuously updated GROUP BY.
-    Group(GroupAggregate),
+    Group(Box<GroupAggregate>),
     /// HAVING after a continuously updated GROUP BY: a key that fails it leaves the
     /// result (a delete), rather than its row being dropped.
     Having(Arc<dyn PhysicalExpr>),
@@ -657,6 +657,7 @@ impl Pipeline {
                 Op::GroupBy(g) => (Some(g.snapshot()?), g.next_arrival()),
                 Op::Group(g) => {
                     g.checkpoint(store, &table)?;
+                    out.push((format!("{key}/format"), group::STATE_FORMAT.as_bytes().to_vec()));
                     (None, g.next_arrival())
                 }
                 _ => unreachable!(),
@@ -686,6 +687,14 @@ impl Pipeline {
             if stored != definition.as_bytes() {
                 bail!(
                     "INSERT INTO {}: a window's query changed since its state was stored; it needs a new state directory",
+                    self.sink
+                );
+            }
+            if matches!(self.ops[i], Op::Group(_))
+                && store.meta(&format!("{key}/format"))?.as_deref() != Some(group::STATE_FORMAT.as_bytes())
+            {
+                bail!(
+                    "INSERT INTO {}: its GROUP BY state was stored by an earlier version of Koral, in a format this version does not read; it needs a new state directory",
                     self.sink
                 );
             }
@@ -1028,7 +1037,7 @@ impl Builder<'_> {
         // the FILTER stays with the aggregate.
         let maintained = kind.is_none() && window_key.is_none();
         let mut aggr_exprs = aggregate.aggr_expr.clone();
-        let mut ranges: Vec<Option<Vec<RangeTerm>>> = Vec::with_capacity(aggr_exprs.len());
+        let mut ranges: Vec<Option<Rolling>> = Vec::with_capacity(aggr_exprs.len());
         for expr in &mut aggr_exprs {
             let inner = match expr {
                 Expr::Alias(alias) => alias.expr.as_mut(),
@@ -1050,6 +1059,8 @@ impl Builder<'_> {
             };
             let (plain, terms) = crate::clock::split_filter(f.params.filter.as_ref().expect("checked"))?;
             f.params.filter = plain.map(Box::new);
+            // What its state counts: the aggregate without its clock comparisons.
+            let state = Expr::AggregateFunction(f.clone()).to_string();
             let terms = terms
                 .into_iter()
                 .map(|term| {
@@ -1060,7 +1071,7 @@ impl Builder<'_> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ranges.push(Some(terms));
+            ranges.push(Some(Rolling { terms, state }));
         }
         for expr in &aggr_exprs {
             if event_time::uses(expr) {
@@ -1092,7 +1103,7 @@ impl Builder<'_> {
                     aggregate.schema.clone(),
                     aggregate.schema.columns().into_iter().map(Expr::Column).collect(),
                 ));
-                Op::Group(group)
+                Op::Group(Box::new(group))
             }
         };
         let mut description = format!("{}", LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema());

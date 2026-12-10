@@ -5,7 +5,9 @@
 //! - the key columns are converted to Arrow's row format and the rows are grouped in
 //!   one pass, then every aggregate input is reordered so each group's rows are
 //!   contiguous;
-//! - each group's DataFusion accumulators are updated once, with its slice;
+//! - each group's aggregates are updated once, with its slice: `COUNT`, `SUM`, `MIN`,
+//!   `MAX` and `AVG` with Koral's own state ([`crate::native`], two numbers updated in
+//!   place), the others with DataFusion's accumulators;
 //! - each group the batch changed emits one row: its key and current aggregates. As
 //!   in Flink's mini-batch mode, a group changed by several rows of one batch emits
 //!   once; the final result is the same as emitting per row.
@@ -34,11 +36,12 @@
 //! the index of scheduled changes, one entry per key with a change to come).
 
 use crate::clock::{self, Term};
+use crate::native::{self, Native};
 use crate::state::{self, StateStore};
-use crate::window::Aggregates;
+use crate::window::{Aggregates, Inputs};
 use anyhow::{Result, anyhow, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
+    Array, ArrayBuilder, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Int64Type, Schema, SchemaRef, TimeUnit};
@@ -46,8 +49,12 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+/// The version of the stored group format, kept with the checkpoint: state in another
+/// format is refused, not misread. 2: Koral's own state for the common aggregates.
+pub const STATE_FORMAT: &str = "2";
 
 /// Groups kept in memory, by default.
 pub const CACHE_GROUPS: usize = 1_000_000;
@@ -56,6 +63,14 @@ pub const CACHE_GROUPS: usize = 1_000_000;
 pub struct RangeTerm {
     pub value: Arc<dyn PhysicalExpr>,
     pub term: Term,
+}
+
+/// An aggregate counting rows during a range of trigger times: its FILTER's comparisons
+/// with the clock, and what its state is (the aggregate without them, as SQL), which
+/// tells which aggregates can share their per-value states.
+pub struct Rolling {
+    pub terms: Vec<RangeTerm>,
+    pub state: String,
 }
 
 /// A comparison with the clock in the select list or HAVING: `value` is over the GROUP
@@ -78,149 +93,276 @@ fn finite(t: &i64) -> bool {
     *t != i64::MIN && *t != i64::MAX
 }
 
-enum AggState {
-    /// Every row counts, whenever the key is evaluated.
-    Total(Box<dyn Accumulator>),
-    /// Rows count during a range of trigger times.
-    Ranged(Box<Ranged>),
+/// One aggregate's state: Koral's own for the common aggregates ([`crate::native`]),
+/// DataFusion's accumulator for the rest.
+enum Acc {
+    Native(native::State),
+    Df(Box<dyn Accumulator>),
 }
 
-#[derive(Default)]
-struct Ranged {
-    /// One accumulator per range, ordered by range.
-    buckets: BTreeMap<Range, Box<dyn Accumulator>>,
-    /// The combination of the buckets in range at the last evaluation.
-    current: Option<Current>,
+/// A column of results being built.
+enum Column {
+    Native(Box<dyn ArrayBuilder>),
+    Scalars(Vec<ScalarValue>),
 }
 
-struct Current {
-    /// The buckets combined.
-    set: Vec<Range>,
-    combined: Box<dyn Accumulator>,
-    /// For trigger times in `[from, until)`, the buckets in range (among those that
-    /// existed when it was built) are exactly `set`: evaluating there costs nothing,
-    /// and `until` is the next change.
-    from: i64,
-    until: i64,
+/// The GROUP BY's aggregates, each Koral-native or DataFusion's.
+struct Aggs {
+    inner: Aggregates,
+    natives: Vec<Option<Native>>,
 }
 
-impl Ranged {
-    /// The value as of trigger time `t`.
-    fn evaluate(&mut self, aggregates: &Aggregates, a: usize, t: i64) -> Result<ScalarValue> {
-        let valid = self.current.as_ref().is_some_and(|c| holds(&(c.from, c.until), t));
-        if !valid {
-            // Combine the buckets in range, and find the times around `t` where that
-            // set changes.
-            let mut set = Vec::new();
-            let mut combined = aggregates.create(a)?;
-            let (mut from, mut until) = (i64::MIN, i64::MAX);
-            for (range, bucket) in self.buckets.iter_mut() {
-                for boundary in [range.0, range.1].into_iter().filter(finite) {
-                    if boundary <= t {
-                        from = from.max(boundary);
-                    } else {
-                        until = until.min(boundary);
-                    }
-                }
-                if holds(range, t) {
-                    aggregates.merge_one(a, &mut combined, bucket)?;
-                    set.push(*range);
-                }
-            }
-            self.current = Some(Current {
-                set,
-                combined,
-                from,
-                until,
-            });
-        }
-        Ok(self.current.as_mut().expect("set above").combined.evaluate()?)
+impl Aggs {
+    fn new(inner: Aggregates) -> Result<Self> {
+        let natives = (0..inner.len()).map(|a| inner.native(a)).collect::<Result<_>>()?;
+        Ok(Aggs { inner, natives })
     }
 
-    /// Add rows `offset..offset + len` of `input` to the bucket for `range`, for a key
-    /// about to be evaluated as of `at`. While the combination is valid at `at`, it is
-    /// kept so: rows in range there are added to it too, and a new bucket narrows the
-    /// times it is valid for, so no merge is needed.
-    #[allow(clippy::too_many_arguments)]
-    fn update(
-        &mut self,
-        aggregates: &Aggregates,
-        a: usize,
-        range: Range,
-        at: i64,
-        input: &crate::window::Inputs,
-        offset: usize,
-        len: usize,
-    ) -> Result<()> {
-        let (bucket, new) = match self.buckets.entry(range) {
-            std::collections::btree_map::Entry::Occupied(e) => (e.into_mut(), false),
-            std::collections::btree_map::Entry::Vacant(e) => (e.insert(aggregates.create(a)?), true),
-        };
-        Aggregates::update_one(bucket, input, offset, len)?;
-        let Some(current) = &mut self.current else {
-            return Ok(());
-        };
-        if !holds(&(current.from, current.until), at) {
-            // Rebuilt when evaluated.
-            self.current = None;
-            return Ok(());
-        }
-        let in_range = holds(&range, at);
-        if new {
-            if in_range {
-                current.set.push(range);
-                current.from = current.from.max(range.0);
-                if finite(&range.1) {
-                    current.until = current.until.min(range.1);
-                }
-            } else if range.0 > at {
-                current.until = current.until.min(range.0);
-            } else if finite(&range.1) {
-                current.from = current.from.max(range.1);
+    fn len(&self) -> usize {
+        self.natives.len()
+    }
+
+    /// The batch's inputs, with native aggregates' cast to the type they compute in.
+    fn inputs(&mut self, batch: &RecordBatch, times: Option<&Int64Array>) -> Result<Vec<Inputs>> {
+        let mut inputs = self.inner.evaluate_inputs(batch, times)?;
+        for (input, native) in inputs.iter_mut().zip(&self.natives) {
+            if let Some(native) = native {
+                input.values[0] = native.prepare(&input.values[0])?;
             }
         }
-        if in_range {
-            Aggregates::update_one(&mut current.combined, input, offset, len)?;
+        Ok(inputs)
+    }
+
+    fn create(&self, a: usize) -> Result<Acc> {
+        Ok(match self.natives[a] {
+            Some(_) => Acc::Native(native::State::default()),
+            None => Acc::Df(self.inner.create(a)?),
+        })
+    }
+
+    /// Add rows `offset..offset + len` of `input` (from [`Self::inputs`]).
+    fn update(&self, a: usize, acc: &mut Acc, input: &Inputs, offset: usize, len: usize) -> Result<()> {
+        match (acc, self.natives[a]) {
+            (Acc::Native(s), Some(native)) => native.update(s, &input.values[0], input.filter.as_ref(), offset, len),
+            (Acc::Df(acc), None) => Aggregates::update_one(acc, input, offset, len),
+            _ => unreachable!("an aggregate's state is always of its kind"),
+        }
+    }
+
+    fn merge(&self, a: usize, into: &mut Acc, from: &mut Acc) -> Result<()> {
+        match (into, from, self.natives[a]) {
+            (Acc::Native(into), Acc::Native(from), Some(native)) => {
+                native.merge(into, from);
+                Ok(())
+            }
+            (Acc::Df(into), Acc::Df(from), None) => self.inner.merge_one(a, into, from),
+            _ => unreachable!("an aggregate's state is always of its kind"),
+        }
+    }
+
+    fn column(&self, a: usize, capacity: usize) -> Column {
+        match self.natives[a] {
+            Some(native) => Column::Native(native.column(capacity)),
+            None => Column::Scalars(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// Append the current result to a column from [`Self::column`].
+    fn append(&self, a: usize, acc: &mut Acc, column: &mut Column) -> Result<()> {
+        match (acc, column, self.natives[a]) {
+            (Acc::Native(s), Column::Native(c), Some(native)) => native.append(s, c.as_mut()),
+            (Acc::Df(acc), Column::Scalars(c), None) => c.push(acc.evaluate()?),
+            _ => unreachable!("an aggregate's state is always of its kind"),
         }
         Ok(())
     }
 
-    /// Drop every bucket whose range ended by `watermark` (at checkpoints: the hot path
-    /// uses [`Self::prune`]).
-    fn prune_all(&mut self, watermark: i64) {
-        let before = self.buckets.len();
-        self.buckets
-            .retain(|range, _| range.1 > watermark || range.1 == i64::MAX);
-        if self.buckets.len() != before
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|c| c.set.iter().any(|r| !self.buckets.contains_key(r)))
-        {
-            self.current = None;
-        }
+    fn state_types(&self, a: usize) -> Result<Vec<DataType>> {
+        Ok(match self.natives[a] {
+            Some(_) => native::State::TYPES.to_vec(),
+            None => self.inner.state_types_of(a)?,
+        })
     }
 
-    /// Drop buckets whose range ended by `watermark`, oldest first (a bucket left behind
-    /// a live one is never counted again, so it only waits for [`Self::prune_all`]).
-    fn prune(&mut self, watermark: i64) {
-        while let Some((range, _)) = self.buckets.first_key_value() {
-            if range.1 > watermark || range.1 == i64::MAX {
-                break;
-            }
-            let range = *range;
-            self.buckets.remove(&range);
-            if self.current.as_ref().is_some_and(|c| c.set.contains(&range)) {
-                self.current = None;
-            }
-        }
+    fn state(&self, a: usize, acc: &mut Acc) -> Result<Vec<ScalarValue>> {
+        Ok(match acc {
+            Acc::Native(s) => s.to_scalars().to_vec(),
+            Acc::Df(acc) => self.inner.state_one(a, acc)?,
+        })
+    }
+
+    fn restore(&self, a: usize, state: &[ScalarValue]) -> Result<Acc> {
+        Ok(match self.natives[a] {
+            Some(_) => Acc::Native(native::State::from_scalars(state).ok_or_else(|| anyhow!("damaged group"))?),
+            None => Acc::Df(self.inner.restore_one(a, state)?),
+        })
     }
 }
 
+enum AggState {
+    /// Every row counts, whenever the key is evaluated.
+    Total(Acc),
+    /// Rows count during a range of trigger times: the state is in its family's panes.
+    Ranged(Option<Current>),
+}
+
+/// The combination of the panes in range for one rolling aggregate, as of its last
+/// evaluation.
+struct Current {
+    combined: Acc,
+    /// For trigger times in `[from, until)`, the panes in range (among those that
+    /// existed when it was built) do not change: evaluating there costs nothing, and
+    /// `until` is the next change.
+    from: i64,
+    until: i64,
+}
+
+/// Rolling aggregates that keep the same state over the same clock values share one
+/// state per distinct value (a pane: for a day, the day's rows); each sees a pane only
+/// during its own range of trigger times, which it derives from the pane's values. A
+/// "today", "last 7 days" and "last 30 days" count share their days.
+struct Family {
+    /// The aggregate whose state the panes hold (the members' states are alike).
+    owner: usize,
+    members: Vec<usize>,
+    /// The clock values the panes are keyed by (indexes into the GROUP BY's clocks).
+    values: Vec<usize>,
+}
+
+/// A rolling aggregate's family, and its comparisons with the clock, each reading one of
+/// the family's values.
+struct RollingAgg {
+    family: usize,
+    /// Its place among the family's members.
+    member: usize,
+    terms: Vec<(usize, Term)>,
+}
+
+impl RollingAgg {
+    /// The trigger times during which it counts the pane with these values.
+    fn range(&self, values: &[i64]) -> Range {
+        self.terms.iter().fold((i64::MIN, i64::MAX), |range, (i, term)| {
+            clock::intersect(range, term.holds(values[*i]))
+        })
+    }
+}
+
+/// Whether a range counts nothing at or after `watermark`: empty, or ended by it.
+fn over(range: &Range, watermark: i64) -> bool {
+    range.0 >= range.1 || (range.1 <= watermark && range.1 != i64::MAX)
+}
+
+struct Pane {
+    values: Box<[i64]>,
+    /// Each member's range for these values (fixed by them, so worked out once).
+    ranges: Box<[Range]>,
+    state: Acc,
+}
+
+impl Pane {
+    /// Whether no member counts it at or after `watermark`.
+    fn over(&self, watermark: i64) -> bool {
+        self.ranges.iter().all(|range| over(range, watermark))
+    }
+}
+
+/// Keep a rolling aggregate's combination current for a key about to be evaluated as
+/// of `at`, as rows `offset..offset + len` of `input` reach a pane whose range is
+/// `range` (`new`: the pane was just made). While the combination is valid at `at` it
+/// stays so: rows in range there are added to it too, and a new pane narrows the times
+/// it is valid for, so no merge is needed.
+#[allow(clippy::too_many_arguments)]
+fn keep_current(
+    current: &mut Option<Current>,
+    aggregates: &Aggs,
+    a: usize,
+    range: Range,
+    new: bool,
+    at: i64,
+    input: &Inputs,
+    offset: usize,
+    len: usize,
+) -> Result<()> {
+    let Some(c) = current else {
+        return Ok(());
+    };
+    if !holds(&(c.from, c.until), at) {
+        // Rebuilt when evaluated.
+        *current = None;
+        return Ok(());
+    }
+    let in_range = holds(&range, at);
+    if new {
+        if in_range {
+            c.from = c.from.max(range.0);
+            if finite(&range.1) {
+                c.until = c.until.min(range.1);
+            }
+        } else if range.0 > at {
+            c.until = c.until.min(range.0);
+        } else if finite(&range.1) {
+            c.from = c.from.max(range.1);
+        }
+    }
+    if in_range {
+        aggregates.update(a, &mut c.combined, input, offset, len)?;
+    }
+    Ok(())
+}
+
+/// Append rolling aggregate `a`'s value as of trigger time `t` to `column`, combining
+/// the panes in range unless the last combination still holds there.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rolling(
+    current: &mut Option<Current>,
+    panes: &mut [Pane],
+    rolling: &RollingAgg,
+    aggregates: &Aggs,
+    a: usize,
+    t: i64,
+    column: &mut Column,
+) -> Result<()> {
+    if !current.as_ref().is_some_and(|c| holds(&(c.from, c.until), t)) {
+        // Combine the panes in range, and find the times around `t` where that set
+        // changes.
+        let mut combined = aggregates.create(a)?;
+        let (mut from, mut until) = (i64::MIN, i64::MAX);
+        for pane in panes.iter_mut() {
+            let range = pane.ranges[rolling.member];
+            if range.0 >= range.1 {
+                continue;
+            }
+            for boundary in [range.0, range.1].into_iter().filter(finite) {
+                if boundary <= t {
+                    from = from.max(boundary);
+                } else {
+                    until = until.min(boundary);
+                }
+            }
+            if holds(&range, t) {
+                aggregates.merge(a, &mut combined, &mut pane.state)?;
+            }
+        }
+        *current = Some(Current { combined, from, until });
+    }
+    aggregates.append(a, &mut current.as_mut().expect("set above").combined, column)
+}
+
+/// A group's key in Arrow's row format (or as stored), shared, not copied, between the
+/// group and the schedule.
+type Key = Arc<[u8]>;
+
+/// Hash maps over keys the job itself produced (no untrusted input chooses the hashing).
+type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
 struct Slot {
     aggs: Vec<AggState>,
+    /// Per family of rolling aggregates, its panes, ordered by their values.
+    panes: Vec<Vec<Pane>>,
+    /// The key in Arrow's row format.
+    key: Key,
     /// The key as stored in the state store.
-    stored_key: Vec<u8>,
+    stored_key: Key,
     /// Changed since the last checkpoint.
     dirty: bool,
     /// The batch that last used it, for eviction.
@@ -230,19 +372,22 @@ struct Slot {
     /// The row last sent for it (in Arrow's row format), or `None` while it is not in
     /// the result.
     emitted: Option<Vec<u8>>,
+    /// Its next change point, if one is scheduled, and the one the store holds.
+    due: Option<i64>,
+    saved_due: Option<i64>,
 }
 
 impl Slot {
-    /// The times at which a bucket's range starts or ends.
-    fn bucket_changes(&self) -> impl Iterator<Item = i64> + '_ {
+    /// The last time a pane's range started or ended, after the last evaluation, as the
+    /// combinations just built (or still valid) show: each holds from its last change.
+    fn last_pane_change(&self) -> i64 {
         self.aggs
             .iter()
             .filter_map(|a| match a {
-                AggState::Total(_) => None,
-                AggState::Ranged(r) => Some(r.buckets.keys().flat_map(|(lo, hi)| [*lo, *hi])),
+                AggState::Ranged(Some(c)) => Some(c.from),
+                _ => None,
             })
-            .flatten()
-            .filter(finite)
+            .fold(self.as_of, i64::max)
     }
 
     /// The next time a bucket enters or leaves a range, after the last evaluation.
@@ -251,7 +396,7 @@ impl Slot {
             .iter()
             .filter_map(|a| match a {
                 AggState::Total(_) => None,
-                AggState::Ranged(r) => r.current.as_ref().map(|c| c.until),
+                AggState::Ranged(current) => current.as_ref().map(|c| c.until),
             })
             .filter(finite)
             .min()
@@ -259,18 +404,24 @@ impl Slot {
 
     /// Nothing is left that any future evaluation could count.
     fn empty(&self) -> bool {
-        self.aggs.iter().all(|a| match a {
-            AggState::Total(_) => false,
-            AggState::Ranged(r) => r.buckets.is_empty(),
-        })
+        self.aggs.iter().all(|a| matches!(a, AggState::Ranged(_))) && self.panes.iter().all(Vec::is_empty)
     }
 
-    /// Drop the buckets no evaluation from `watermark` on can count.
+    /// Drop the panes no evaluation from `watermark` on can count, oldest first (a pane
+    /// left behind a live one is never counted again, so it only waits for
+    /// [`Self::prune_all`]). A combination stays valid: for the times it covers, a pane
+    /// it holds is in range, whether or not the pane is still kept.
     fn prune(&mut self, watermark: i64) {
-        for a in &mut self.aggs {
-            if let AggState::Ranged(r) = a {
-                r.prune(watermark);
-            }
+        for panes in &mut self.panes {
+            let ended = panes.iter().take_while(|pane| pane.over(watermark)).count();
+            panes.drain(..ended);
+        }
+    }
+
+    /// Drop every pane no evaluation from `watermark` on can count (at checkpoints).
+    fn prune_all(&mut self, watermark: i64) {
+        for panes in &mut self.panes {
+            panes.retain(|pane| !pane.over(watermark));
         }
     }
 }
@@ -285,26 +436,37 @@ pub struct Evaluated {
 pub struct GroupAggregate {
     keys: Vec<Arc<dyn PhysicalExpr>>,
     key_types: Vec<DataType>,
-    aggregates: Aggregates,
-    /// Per aggregate: its FILTER's comparisons with the clock, when it has some.
-    ranges: Vec<Option<Vec<RangeTerm>>>,
+    aggregates: Aggs,
+    /// The clock values rolling aggregates read: (value over the input row, whether in
+    /// days), each once.
+    clocks: Vec<(Arc<dyn PhysicalExpr>, bool)>,
+    families: Vec<Family>,
+    /// Per aggregate: its family and comparisons with the clock, when it is rolling.
+    rolling: Vec<Option<RollingAgg>>,
     watches: Vec<Watch>,
     /// The output: the keys, then the aggregates.
     schema: SchemaRef,
     converter: RowConverter,
-    /// Groups in memory, by their key in Arrow's row format.
-    groups: HashMap<Vec<u8>, Slot>,
+    /// Groups in memory, numbered (a number is reused once its group leaves memory),
+    /// and each one's number by its key in Arrow's row format. A batch looks each of
+    /// its groups up once.
+    slots: Vec<Option<Slot>>,
+    free: Vec<u32>,
+    groups: Map<Key, u32>,
     /// The groups changed since the last checkpoint.
-    dirty: Vec<Vec<u8>>,
+    dirty: Vec<u32>,
     batches: u64,
     capacity: usize,
-    /// Scheduled changes: (time, stored key), and each stored key's time.
-    index: BTreeSet<(i64, Vec<u8>)>,
-    due_of: HashMap<Vec<u8>, i64>,
-    /// Scheduled changes made since the last checkpoint (`None`: removed).
-    index_changes: HashMap<Vec<u8>, Option<i64>>,
+    /// Scheduled changes, by time: the keys (row format) due then. A key rescheduled
+    /// leaves its old entry behind, which its one current time (in its group, or in
+    /// `due_of` for a group not in memory) tells apart; the index is rebuilt when such
+    /// entries outnumber the current ones (`scheduled`).
+    index: BTreeMap<i64, Vec<Key>>,
+    entries: usize,
+    scheduled: usize,
+    due_of: Map<Key, i64>,
     /// The groups of the last rows returned, in order, until they are settled.
-    pending: Vec<Vec<u8>>,
+    pending: Vec<u32>,
     /// Converts the rows sent to the sink, to compare them with what was sent before.
     sent: Option<RowConverter>,
     /// The watermark last seen: no later trigger falls before it.
@@ -316,7 +478,7 @@ impl GroupAggregate {
         keys: Vec<Arc<dyn PhysicalExpr>>,
         key_types: Vec<DataType>,
         aggregates: Aggregates,
-        ranges: Vec<Option<Vec<RangeTerm>>>,
+        ranges: Vec<Option<Rolling>>,
         schema: SchemaRef,
         capacity: usize,
     ) -> Result<Self> {
@@ -325,24 +487,83 @@ impl GroupAggregate {
                 bail!("a GROUP BY key of type {t} cannot be stored yet");
             }
         }
-        if let Some(t) = aggregates.state_types()?.iter().find(|t| !state::encodable(t)) {
-            bail!("an aggregate whose state is {t} cannot be stored yet");
+        let aggregates = Aggs::new(aggregates)?;
+        for a in 0..aggregates.len() {
+            if let Some(t) = aggregates.state_types(a)?.iter().find(|t| !state::encodable(t)) {
+                bail!("an aggregate whose state is {t} cannot be stored yet");
+            }
+        }
+        // The clock values read, each once; families of aggregates keeping the same state
+        // over the same values.
+        let mut clocks: Vec<(Arc<dyn PhysicalExpr>, bool)> = Vec::new();
+        let mut clock_names: Vec<String> = Vec::new();
+        let mut families: Vec<Family> = Vec::new();
+        let mut family_names: Vec<(Vec<usize>, String)> = Vec::new();
+        let mut rolling = Vec::with_capacity(ranges.len());
+        for (a, ranged) in ranges.into_iter().enumerate() {
+            let Some(Rolling { terms, state }) = ranged else {
+                rolling.push(None);
+                continue;
+            };
+            let mut read = Vec::with_capacity(terms.len());
+            for t in &terms {
+                let name = format!("{}|{}", t.value, t.term.clock.in_days());
+                let i = match clock_names.iter().position(|n| *n == name) {
+                    Some(i) => i,
+                    None => {
+                        clock_names.push(name);
+                        clocks.push((t.value.clone(), t.term.clock.in_days()));
+                        clocks.len() - 1
+                    }
+                };
+                read.push(i);
+            }
+            let mut values = read.clone();
+            values.sort_unstable();
+            values.dedup();
+            let family = match family_names.iter().position(|(v, s)| *v == values && *s == state) {
+                Some(f) => {
+                    families[f].members.push(a);
+                    f
+                }
+                None => {
+                    family_names.push((values.clone(), state));
+                    families.push(Family {
+                        owner: a,
+                        members: vec![a],
+                        values: values.clone(),
+                    });
+                    families.len() - 1
+                }
+            };
+            let terms = terms
+                .into_iter()
+                .zip(read)
+                .map(|(t, i)| (values.binary_search(&i).expect("listed above"), t.term))
+                .collect();
+            let member = families[family].members.len() - 1;
+            rolling.push(Some(RollingAgg { family, member, terms }));
         }
         Ok(GroupAggregate {
             keys,
             converter: RowConverter::new(key_types.iter().cloned().map(SortField::new).collect())?,
             key_types,
             aggregates,
-            ranges,
+            clocks,
+            families,
+            rolling,
             watches: Vec::new(),
             schema,
-            groups: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            groups: Map::default(),
             dirty: Vec::new(),
             batches: 0,
             capacity,
-            index: BTreeSet::new(),
-            due_of: HashMap::new(),
-            index_changes: HashMap::new(),
+            index: BTreeMap::new(),
+            entries: 0,
+            scheduled: 0,
+            due_of: Map::default(),
             pending: Vec::new(),
             sent: None,
             watermark: i64::MIN,
@@ -355,51 +576,126 @@ impl GroupAggregate {
     }
 
     pub fn next_arrival(&self) -> i64 {
-        self.aggregates.next_arrival()
+        self.aggregates.inner.next_arrival()
     }
 
     pub fn resume_arrivals(&mut self, next: i64) {
-        self.aggregates.resume_arrivals(next);
+        self.aggregates.inner.resume_arrivals(next);
     }
 
-    fn new_slot(&self, stored_key: Vec<u8>) -> Result<Slot> {
+    fn slot(&mut self, id: u32) -> &mut Slot {
+        self.slots[id as usize].as_mut().expect("a group in memory")
+    }
+
+    fn new_slot(&self, key: Key, stored_key: Key) -> Result<Slot> {
         let aggs = (0..self.aggregates.len())
             .map(|a| {
-                Ok(match self.ranges[a] {
-                    Some(_) => AggState::Ranged(Box::default()),
+                Ok(match self.rolling[a] {
+                    Some(_) => AggState::Ranged(None),
                     None => AggState::Total(self.aggregates.create(a)?),
                 })
             })
             .collect::<Result<_>>()?;
         Ok(Slot {
             aggs,
+            panes: self.families.iter().map(|_| Vec::new()).collect(),
+            key,
             stored_key,
             dirty: false,
             used: 0,
             as_of: i64::MIN,
             emitted: None,
+            due: None,
+            saved_due: None,
         })
     }
 
-    /// Load the groups `keys` (row format, stored form) not in memory, in one read.
-    fn load(&mut self, keys: Vec<(Vec<u8>, Vec<u8>)>, store: &StateStore, table: &str) -> Result<()> {
-        let missing: Vec<(Vec<u8>, Vec<u8>)> = keys
-            .into_iter()
-            .filter(|(row, _)| !self.groups.contains_key(row))
-            .collect();
+    /// The number of each group `rows` (row format) names, loading those not in memory
+    /// in one read; `columns` holds the same keys as columns, to store new groups by.
+    fn resolve(&mut self, rows: &[&[u8]], columns: &[ArrayRef], store: &StateStore, table: &str) -> Result<Vec<u32>> {
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut missing = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            match self.groups.get(*row) {
+                Some(&id) => ids.push(id),
+                None => {
+                    ids.push(u32::MAX);
+                    missing.push(i);
+                }
+            }
+        }
         if missing.is_empty() {
-            return Ok(());
+            return Ok(ids);
         }
-        let stored_keys: Vec<Vec<u8>> = missing.iter().map(|(_, k)| k.clone()).collect();
+        let stored_keys = missing
+            .iter()
+            .map(|&i| {
+                let values = columns
+                    .iter()
+                    .map(|c| ScalarValue::try_from_array(c, i))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                state::encode(&values)
+            })
+            .collect::<Result<Vec<Vec<u8>>>>()?;
         let stored = store.get_many(table, &stored_keys)?;
-        for ((row, stored_key), bytes) in missing.into_iter().zip(stored) {
-            let slot = match bytes {
-                Some(bytes) => self.decode_slot(&bytes, stored_key)?,
-                None => self.new_slot(stored_key)?,
+        for ((i, stored_key), bytes) in missing.into_iter().zip(stored_keys).zip(stored) {
+            let key: Key = rows[i].into();
+            let stored_key: Key = stored_key.into();
+            let mut slot = match bytes {
+                Some(bytes) => self.decode_slot(&bytes, key.clone(), stored_key)?,
+                None => self.new_slot(key.clone(), stored_key)?,
             };
-            self.groups.insert(row, slot);
+            slot.due = self.due_of.remove(&key);
+            slot.saved_due = slot.due;
+            let id = match self.free.pop() {
+                Some(id) => {
+                    self.slots[id as usize] = Some(slot);
+                    id
+                }
+                None => {
+                    self.slots.push(Some(slot));
+                    (self.slots.len() - 1) as u32
+                }
+            };
+            self.groups.insert(key, id);
+            ids[i] = id;
         }
-        Ok(())
+        Ok(ids)
+    }
+
+    /// Whether `key` is due at `time` (an index entry left behind by a rescheduled key
+    /// is not); if so, it is no longer scheduled. `Some(held)` when due: `held` is true
+    /// for a key out of memory, whose time the store still holds until the key's group,
+    /// loaded to be evaluated, is checkpointed.
+    fn take_due(&mut self, key: &[u8], time: i64) -> Option<bool> {
+        let current = match self.groups.get(key) {
+            Some(&id) => &mut self.slots[id as usize].as_mut().expect("in memory").due,
+            None => match self.due_of.get_mut(key) {
+                Some(due) if *due == time => {
+                    self.due_of.remove(key);
+                    self.scheduled -= 1;
+                    return Some(true);
+                }
+                _ => return None,
+            },
+        };
+        if *current != Some(time) {
+            return None;
+        }
+        *current = None;
+        self.scheduled -= 1;
+        Some(false)
+    }
+
+    /// Mark group `id` as changed since the last checkpoint.
+    fn touch(&mut self, id: u32) {
+        let batches = self.batches;
+        let slot = self.slot(id);
+        slot.used = batches;
+        if !slot.dirty {
+            slot.dirty = true;
+            self.dirty.push(id);
+        }
     }
 
     /// Add a batch and return one row per group it changed, evaluated as of each group's
@@ -428,17 +724,19 @@ impl GroupAggregate {
         let rows = self.converter.convert_columns(&keys)?;
 
         // Number the batch's groups in order of first appearance.
-        let mut ids: HashMap<datafusion::arrow::row::Row<'_>, u32> = HashMap::new();
+        let mut numbers: HashMap<datafusion::arrow::row::Row<'_>, u32, foldhash::fast::RandomState> =
+            HashMap::default();
         let mut group_of = Vec::with_capacity(n);
         let mut first = Vec::new();
         for r in 0..n {
-            let next = ids.len() as u32;
-            let g = *ids.entry(rows.row(r)).or_insert_with(|| {
+            let next = numbers.len() as u32;
+            let g = *numbers.entry(rows.row(r)).or_insert_with(|| {
                 first.push(r as u32);
                 next
             });
             group_of.push(g);
         }
+        drop(numbers);
         let groups = first.len();
         // The rows grouped by group, in arrival order within each (a counting sort).
         let mut offsets = vec![0usize; groups + 1];
@@ -455,7 +753,7 @@ impl GroupAggregate {
             fill[g as usize] += 1;
         }
         let order = UInt32Array::from(order);
-        let inputs = self.aggregates.evaluate_inputs(batch, times)?;
+        let inputs = self.aggregates.inputs(batch, times)?;
 
         // Each group's trigger: its last row's event time, or the watermark before that
         // row if the row is behind it (owner decision: late events evaluate as of the
@@ -471,142 +769,151 @@ impl GroupAggregate {
             })
             .collect();
 
-        // Load the groups not in memory. Groups in memory are found by borrowing the row
-        // bytes; only a newly met group's key is copied.
-        let mut wanted = Vec::new();
-        for &r in &first {
-            let row = rows.row(r as usize);
-            if !self.groups.contains_key(row.as_ref()) {
-                let values = keys
-                    .iter()
-                    .map(|k| ScalarValue::try_from_array(k, r as usize))
-                    .collect::<datafusion::common::Result<Vec<_>>>()?;
-                wanted.push((row.as_ref().to_vec(), state::encode(&values)?));
-            }
-        }
-        self.load(wanted, store, table)?;
-
-        // Lifetime aggregates: each group's rows in one call.
-        for (a, input) in inputs.iter().enumerate() {
-            if self.ranges[a].is_some() {
-                continue;
-            }
-            let input = Aggregates::take_input(input, &order)?;
-            for (g, &r) in first.iter().enumerate() {
-                let slot = self
-                    .groups
-                    .get_mut(rows.row(r as usize).as_ref())
-                    .expect("loaded above");
-                let AggState::Total(acc) = &mut slot.aggs[a] else {
-                    unreachable!()
-                };
-                Aggregates::update_one(acc, &input, offsets[g], offsets[g + 1] - offsets[g])?;
-            }
-        }
-        // Rolling aggregates: each group's rows grouped again by the values their ranges
-        // come from, so aggregates reading the same values share one sort.
-        let mut signatures: Vec<(String, Vec<usize>)> = Vec::new();
-        for a in 0..self.aggregates.len() {
-            if let Some(terms) = &self.ranges[a] {
-                let signature = terms
-                    .iter()
-                    .map(|t| format!("{}|{}", t.value, t.term.clock.in_days()))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                match signatures.iter_mut().find(|(s, _)| *s == signature) {
-                    Some((_, aggs)) => aggs.push(a),
-                    None => signatures.push((signature, vec![a])),
-                }
-            }
-        }
-        for (_, aggs) in &signatures {
-            let terms = self.ranges[aggs[0]].as_ref().expect("ranged");
-            let values = terms
-                .iter()
-                .map(|t| clock_values(&t.value, &t.term, eval))
-                .collect::<Result<Vec<_>>>()?;
-            // Rows whose values are all known, by group, then by values (row indexes,
-            // compared in place).
-            let mut sorted: Vec<u32> = (0..n as u32)
-                .filter(|&r| values.iter().all(|v| v[r as usize].is_some()))
-                .collect();
-            let key = |r: u32| {
-                (
-                    group_of[r as usize],
-                    values.iter().map(move |v| v[r as usize].expect("known")),
-                )
-            };
-            sorted.sort_unstable_by(|&x, &y| {
-                let (gx, vx) = key(x);
-                let (gy, vy) = key(y);
-                gx.cmp(&gy).then_with(|| vx.cmp(vy)).then(x.cmp(&y))
-            });
-            let same = |x: u32, y: u32| {
-                group_of[x as usize] == group_of[y as usize] && values.iter().all(|v| v[x as usize] == v[y as usize])
-            };
-            let indices = UInt32Array::from(sorted.clone());
-            for &a in aggs {
-                let terms = self.ranges[a].as_ref().expect("ranged");
-                let input = Aggregates::take_input(&inputs[a], &indices)?;
-                let mut start = 0;
-                while start < sorted.len() {
-                    let r = sorted[start];
-                    let g = group_of[r as usize];
-                    let end = start + sorted[start..].iter().take_while(|&&x| same(x, r)).count();
-                    let range = terms.iter().zip(&values).fold((i64::MIN, i64::MAX), |range, (t, v)| {
-                        clock::intersect(range, t.term.holds(v[r as usize].expect("known")))
-                    });
-                    // Empty, or over before any later trigger.
-                    if range.0 < range.1 && (range.1 > watermark || range.1 == i64::MAX) {
-                        let slot = self
-                            .groups
-                            .get_mut(rows.row(first[g as usize] as usize).as_ref())
-                            .expect("loaded above");
-                        let AggState::Ranged(r) = &mut slot.aggs[a] else {
-                            unreachable!()
-                        };
-                        r.update(
-                            &self.aggregates,
-                            a,
-                            range,
-                            trigger[g as usize],
-                            &input,
-                            start,
-                            end - start,
-                        )?;
-                    }
-                    start = end;
-                }
-            }
-        }
-
-        // Evaluate each group as of its trigger.
-        let mut values: Vec<Vec<ScalarValue>> = vec![Vec::with_capacity(groups); self.aggregates.len()];
-        for (g, &r) in first.iter().enumerate() {
-            let key = rows.row(r as usize);
-            let slot = self.groups.get_mut(key.as_ref()).expect("loaded above");
-            slot.as_of = trigger[g];
-            slot.used = self.batches;
-            for (a, v) in evaluate(&self.aggregates, slot, trigger[g])?.into_iter().enumerate() {
-                values[a].push(v);
-            }
-            if !slot.dirty {
-                slot.dirty = true;
-                self.dirty.push(key.as_ref().to_vec());
-            }
-        }
+        // Each group's number, loading the groups not in memory.
         let firsts = UInt32Array::from(first.clone());
         let key_columns = keys
             .iter()
             .map(|k| Ok(take(k, &firsts, None)?))
             .collect::<Result<Vec<_>>>()?;
-        let out = self.output(key_columns, values)?;
-        let row_keys: Vec<Vec<u8>> = first.iter().map(|&r| rows.row(r as usize).as_ref().to_vec()).collect();
-        self.schedule(&row_keys, &out, &trigger)?;
-        for key in &row_keys {
-            self.groups.get_mut(key).expect("in memory").prune(watermark);
+        let group_rows: Vec<&[u8]> = first.iter().map(|&r| rows.row(r as usize).data()).collect();
+        let ids = self.resolve(&group_rows, &key_columns, store, table)?;
+
+        // Lifetime aggregates: each group's rows in one call.
+        for (a, input) in inputs.iter().enumerate() {
+            if self.rolling[a].is_some() {
+                continue;
+            }
+            let input = Aggregates::take_input(input, &order)?;
+            for (g, &id) in ids.iter().enumerate() {
+                let slot = self.slots[id as usize].as_mut().expect("resolved above");
+                let AggState::Total(acc) = &mut slot.aggs[a] else {
+                    unreachable!()
+                };
+                self.aggregates
+                    .update(a, acc, &input, offsets[g], offsets[g + 1] - offsets[g])?;
+            }
         }
-        self.pending = row_keys;
+        // Rolling aggregates: each group's rows grouped again by the clock values their
+        // panes are keyed by; families reading the same values share one sort.
+        let clocks = self
+            .clocks
+            .iter()
+            .map(|(value, days)| clock_values(value, *days, eval))
+            .collect::<Result<Vec<_>>>()?;
+        let mut sets: Vec<(&[usize], Vec<usize>)> = Vec::new();
+        for (f, family) in self.families.iter().enumerate() {
+            match sets.iter_mut().find(|(v, _)| *v == family.values.as_slice()) {
+                Some((_, fs)) => fs.push(f),
+                None => sets.push((&family.values, vec![f])),
+            }
+        }
+        let mut at: Vec<i64> = Vec::new();
+        for (read, fs) in &sets {
+            let values: Vec<&Vec<Option<i64>>> = read.iter().map(|&i| &clocks[i]).collect();
+            // Rows whose values are all known, by group (already in that order), then by
+            // values: each group's few rows sorted on their own.
+            let known = |r: &u32| values.iter().all(|v| v[*r as usize].is_some());
+            let mut sorted: Vec<u32> = Vec::with_capacity(n);
+            for g in 0..groups {
+                let start = sorted.len();
+                sorted.extend(order.values()[offsets[g]..offsets[g + 1]].iter().copied().filter(known));
+                sorted[start..].sort_unstable_by(|&x, &y| {
+                    let vx = values.iter().map(|v| v[x as usize].expect("known"));
+                    let vy = values.iter().map(|v| v[y as usize].expect("known"));
+                    vx.cmp(vy).then(x.cmp(&y))
+                });
+            }
+            let same = |x: u32, y: u32| {
+                group_of[x as usize] == group_of[y as usize] && values.iter().all(|v| v[x as usize] == v[y as usize])
+            };
+            // The runs of rows sharing a group and values: (group, start, length).
+            let mut runs = Vec::new();
+            let mut start = 0;
+            while start < sorted.len() {
+                let r = sorted[start];
+                let end = start + sorted[start..].iter().take_while(|&&x| same(x, r)).count();
+                runs.push((group_of[r as usize], start, end - start));
+                start = end;
+            }
+            let indices = UInt32Array::from(sorted);
+            let taken = fs
+                .iter()
+                .map(|&f| Aggregates::take_input(&inputs[self.families[f].owner], &indices))
+                .collect::<Result<Vec<_>>>()?;
+            // Run by run, every family of the group at once.
+            for &(g, offset, len) in &runs {
+                let r = indices.value(offset) as usize;
+                at.clear();
+                at.extend(values.iter().map(|v| v[r].expect("known")));
+                let trigger = trigger[g as usize];
+                let slot = self.slots[ids[g as usize] as usize].as_mut().expect("resolved above");
+                for (&f, input) in fs.iter().zip(&taken) {
+                    let family = &self.families[f];
+                    let panes = &mut slot.panes[f];
+                    let (p, new) = match panes.binary_search_by(|pane| pane.values.as_ref().cmp(&at)) {
+                        Ok(p) => (p, false),
+                        Err(p) => {
+                            let ranges: Box<[Range]> = family
+                                .members
+                                .iter()
+                                .map(|&m| self.rolling[m].as_ref().expect("rolling").range(&at))
+                                .collect();
+                            // Empty, or over before any later trigger, for every member.
+                            // (A pane kept for some members also takes rows when other
+                            // members' ranges are over. Those members never count them:
+                            // every later trigger is at or after `watermark`, since a
+                            // source's watermarks only rise and each row's trigger is at
+                            // least its own watermark.)
+                            if ranges.iter().all(|range| over(range, watermark)) {
+                                continue;
+                            }
+                            let state = self.aggregates.create(family.owner)?;
+                            panes.insert(
+                                p,
+                                Pane {
+                                    values: at.as_slice().into(),
+                                    ranges,
+                                    state,
+                                },
+                            );
+                            (p, true)
+                        }
+                    };
+                    let pane = &mut panes[p];
+                    if pane.over(watermark) {
+                        continue;
+                    }
+                    self.aggregates
+                        .update(family.owner, &mut pane.state, input, offset, len)?;
+                    for (&m, &range) in family.members.iter().zip(pane.ranges.iter()) {
+                        if over(&range, watermark) {
+                            continue;
+                        }
+                        let AggState::Ranged(current) = &mut slot.aggs[m] else {
+                            unreachable!()
+                        };
+                        keep_current(current, &self.aggregates, m, range, new, trigger, input, offset, len)?;
+                    }
+                }
+            }
+        }
+
+        // Evaluate each group as of its trigger (in one pass: its next bucket change, then
+        // the buckets no later trigger counts dropped).
+        let mut values: Vec<Column> = (0..self.aggregates.len())
+            .map(|a| self.aggregates.column(a, groups))
+            .collect();
+        let mut next_change = Vec::with_capacity(groups);
+        for (g, &id) in ids.iter().enumerate() {
+            let slot = self.slots[id as usize].as_mut().expect("resolved above");
+            evaluate(&self.aggregates, &self.rolling, slot, trigger[g], &mut values)?;
+            next_change.push(slot.next_bucket_change());
+            slot.prune(watermark);
+        }
+        let out = self.output(key_columns, values)?;
+        let watched = self.watch_changes(&out)?;
+        self.schedule(&ids, &next_change, &watched, &trigger);
+        self.pending = ids;
         Ok(Evaluated {
             batch: out,
             times: Int64Array::from(trigger),
@@ -617,141 +924,153 @@ impl GroupAggregate {
     /// point, and return their rows.
     pub fn maintain(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<Option<Evaluated>> {
         self.watermark = self.watermark.max(watermark);
-        let mut due = Vec::new();
-        while let Some(first) = self.index.first() {
-            if first.0 > watermark {
+        let mut due: Vec<Key> = Vec::new();
+        let mut stored: Vec<Option<i64>> = Vec::new();
+        while let Some(entry) = self.index.first_entry() {
+            if *entry.key() > watermark {
                 break;
             }
-            let (_, stored_key) = self.index.pop_first().expect("checked");
-            self.due_of.remove(&stored_key);
-            self.index_changes.insert(stored_key.clone(), None);
-            due.push(stored_key);
+            let (time, keys) = entry.remove_entry();
+            self.entries -= keys.len();
+            for key in keys {
+                if let Some(held) = self.take_due(&key, time) {
+                    due.push(key);
+                    stored.push(held.then_some(time));
+                }
+            }
         }
         if due.is_empty() {
             return Ok(None);
         }
-        // The keys' values, their row-format form, then their groups.
-        let key_values = due
+        // The keys as columns, then their groups.
+        let parser = self.converter.parser();
+        let key_columns = self
+            .converter
+            .convert_rows(due.iter().map(|k| parser.parse(k)))?
             .iter()
-            .map(|k| state::decode(k, &self.key_types))
+            .zip(&self.key_types)
+            .map(|(c, t)| Ok(cast(c, t)?))
             .collect::<Result<Vec<_>>>()?;
-        let key_columns = (0..self.key_types.len())
-            .map(|c| {
-                let array = ScalarValue::iter_to_array(key_values.iter().map(|v| v[c].clone()))?;
-                Ok(cast(&array, &self.key_types[c])?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let rows = self.converter.convert_columns(&key_columns)?;
-        let row_keys: Vec<Vec<u8>> = (0..due.len()).map(|i| rows.row(i).as_ref().to_vec()).collect();
-        self.load(
-            row_keys.iter().cloned().zip(due.iter().cloned()).collect(),
-            store,
-            table,
-        )?;
-
-        // Evaluate each as of its last bucket change by `watermark`.
-        let mut values: Vec<Vec<ScalarValue>> = vec![Vec::with_capacity(due.len()); self.aggregates.len()];
-        let mut at = Vec::with_capacity(due.len());
-        for key in &row_keys {
-            let slot = self.groups.get_mut(key).expect("loaded above");
-            let as_of = slot.as_of;
-            let t = slot
-                .bucket_changes()
-                .filter(|c| *c > as_of && *c <= watermark)
-                .max()
-                .unwrap_or(as_of);
-            for (a, v) in evaluate(&self.aggregates, slot, t)?.into_iter().enumerate() {
-                values[a].push(v);
+        let due_rows: Vec<&[u8]> = due.iter().map(|k| k.as_ref()).collect();
+        let ids = self.resolve(&due_rows, &key_columns, store, table)?;
+        // A group loaded for a change the store holds: its checkpoint removes it.
+        for (&id, held) in ids.iter().zip(&stored) {
+            if held.is_some() {
+                self.slot(id).saved_due = *held;
             }
+        }
+        // In the order the groups are held, so memory is read ahead of use.
+        let mut order: Vec<u32> = (0..ids.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| ids[i as usize]);
+        let ids: Vec<u32> = order.iter().map(|&i| ids[i as usize]).collect();
+        let order = UInt32Array::from(order);
+        let key_columns = key_columns
+            .iter()
+            .map(|c| Ok(take(c, &order, None)?))
+            .collect::<Result<Vec<_>>>()?;
+
+        // Evaluate each as of its last change point by `watermark`.
+        let mut values: Vec<Column> = (0..self.aggregates.len())
+            .map(|a| self.aggregates.column(a, due.len()))
+            .collect();
+        let mut at = Vec::with_capacity(due.len());
+        let mut next_change = Vec::with_capacity(due.len());
+        for &id in &ids {
+            let slot = self.slots[id as usize].as_mut().expect("resolved above");
+            // Nothing changes between the last change point and the watermark, so the
+            // values there are the same; the time is that point.
+            evaluate(&self.aggregates, &self.rolling, slot, watermark, &mut values)?;
+            let t = slot.last_pane_change();
+            next_change.push(slot.next_bucket_change());
+            slot.prune(watermark);
             at.push(t);
         }
         let out = self.output(key_columns, values)?;
         // A comparison in the select list or HAVING that flips later, but by the
         // watermark, is the last change point: the values are the same, the time later.
-        for (t, changes) in at.iter_mut().zip(self.watch_changes(&out)?) {
-            for c in changes {
-                if c > *t && c <= watermark {
-                    *t = c;
+        let watched = self.watch_changes(&out)?;
+        for (row, t) in at.iter_mut().enumerate() {
+            for changes in &watched {
+                for &c in changes[row].iter().flatten() {
+                    if c > *t && c <= watermark {
+                        *t = c;
+                    }
                 }
             }
         }
-        for (key, t) in row_keys.iter().zip(&at) {
-            let slot = self.groups.get_mut(key).expect("loaded above");
-            slot.as_of = *t;
-            slot.used = self.batches;
-            if !slot.dirty {
-                slot.dirty = true;
-                self.dirty.push(key.clone());
-            }
-        }
-        self.schedule(&row_keys, &out, &at)?;
-        for key in &row_keys {
-            self.groups.get_mut(key).expect("in memory").prune(watermark);
-        }
-        self.pending = row_keys;
+        self.schedule(&ids, &next_change, &watched, &at);
+        self.pending = ids;
         Ok(Some(Evaluated {
             batch: out,
             times: Int64Array::from(at),
         }))
     }
 
-    /// Record, for each group just evaluated, its next change point after its trigger.
-    fn schedule(&mut self, row_keys: &[Vec<u8>], out: &RecordBatch, at: &[i64]) -> Result<()> {
-        let watched = self.watch_changes(out)?;
-        for (i, key) in row_keys.iter().enumerate() {
-            let t = at[i];
-            let watch = watched[i].iter().copied();
-            let slot = self.groups.get(key).expect("in memory");
-            let next = slot
-                .next_bucket_change()
+    /// Record, for each group just evaluated as of `at`, that time and its next change
+    /// point: the next bucket change (`next_change`) or flip of a comparison (`watched`).
+    fn schedule(&mut self, ids: &[u32], next_change: &[Option<i64>], watched: &[Vec<Option<[i64; 2]>>], at: &[i64]) {
+        for (row, &id) in ids.iter().enumerate() {
+            let t = at[row];
+            self.touch(id);
+            let slot = self.slots[id as usize].as_mut().expect("in memory");
+            slot.as_of = t;
+            let watch = watched.iter().flat_map(|w| w[row].iter().flatten().copied());
+            let next = next_change[row]
                 .into_iter()
                 .chain(watch)
                 .filter(|c| *c > t && *c < i64::MAX)
                 .min();
-            if self.due_of.get(&slot.stored_key) == next.as_ref() {
+            if slot.due == next {
                 continue;
             }
-            let stored_key = slot.stored_key.clone();
-            if let Some(old) = self.due_of.remove(&stored_key) {
-                self.index.remove(&(old, stored_key.clone()));
+            match (slot.due, next) {
+                (None, Some(_)) => self.scheduled += 1,
+                (Some(_), None) => self.scheduled -= 1,
+                _ => {}
             }
-            match next {
-                Some(next) => {
-                    self.index.insert((next, stored_key.clone()));
-                    self.due_of.insert(stored_key.clone(), next);
-                    self.index_changes.insert(stored_key, Some(next));
-                }
-                None => {
-                    self.index_changes.insert(stored_key, None);
-                }
+            slot.due = next;
+            if let Some(next) = next {
+                self.index.entry(next).or_default().push(slot.key.clone());
+                self.entries += 1;
             }
         }
-        Ok(())
+        // Entries left behind by rescheduled keys: rebuilt when they are the majority.
+        if self.entries > 2 * self.scheduled + 1024 {
+            self.index.clear();
+            let in_memory = self.slots.iter().flatten().filter_map(|s| Some((&s.key, s.due?)));
+            for (key, time) in in_memory.chain(self.due_of.iter().map(|(k, t)| (k, *t))) {
+                self.index.entry(time).or_default().push(key.clone());
+            }
+            self.entries = self.scheduled;
+        }
     }
 
-    /// For each output row, the times at which a comparison in the select list or HAVING
-    /// may flip. Each comparison's value is evaluated once for the whole batch.
-    fn watch_changes(&self, out: &RecordBatch) -> Result<Vec<Vec<i64>>> {
-        let mut changes = vec![Vec::new(); out.num_rows()];
-        for w in &self.watches {
-            for (row, v) in clock_values(&w.value, &w.term, out)?.into_iter().enumerate() {
-                if let Some(v) = v {
-                    changes[row].extend(w.term.changes(v));
-                }
-            }
-        }
-        Ok(changes)
+    /// For each comparison in the select list or HAVING, and each output row, the times
+    /// at which it may flip (`None` where its value is NULL). Each comparison's value is
+    /// evaluated once for the whole batch.
+    fn watch_changes(&self, out: &RecordBatch) -> Result<Vec<Vec<Option<[i64; 2]>>>> {
+        self.watches
+            .iter()
+            .map(|w| {
+                Ok(clock_values(&w.value, w.term.clock.in_days(), out)?
+                    .into_iter()
+                    .map(|v| v.map(|v| w.term.changes(v)))
+                    .collect())
+            })
+            .collect()
     }
 
     /// Build the output batch: keys, then aggregates.
-    fn output(&self, key_columns: Vec<ArrayRef>, values: Vec<Vec<ScalarValue>>) -> Result<RecordBatch> {
+    fn output(&self, key_columns: Vec<ArrayRef>, values: Vec<Column>) -> Result<RecordBatch> {
         let rows = key_columns.first().map_or(0, |c| c.len());
         let mut columns = key_columns;
-        for (a, v) in values.into_iter().enumerate() {
-            columns.push(if v.is_empty() {
-                datafusion::arrow::array::new_empty_array(self.schema.field(self.keys.len() + a).data_type())
-            } else {
-                ScalarValue::iter_to_array(v)?
+        for (a, column) in values.into_iter().enumerate() {
+            columns.push(match column {
+                Column::Native(mut c) => c.finish(),
+                Column::Scalars(v) if v.is_empty() => {
+                    datafusion::arrow::array::new_empty_array(self.schema.field(self.keys.len() + a).data_type())
+                }
+                Column::Scalars(v) => ScalarValue::iter_to_array(v)?,
             });
         }
         let columns = columns
@@ -795,10 +1114,9 @@ impl GroupAggregate {
         let encoded = converter.convert_columns(sent.columns())?;
         let mut indexes = Vec::new();
         let mut deletes = Vec::new();
-        for (i, key) in std::mem::take(&mut self.pending).into_iter().enumerate() {
-            let slot = self
-                .groups
-                .get_mut(&key)
+        for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+            let slot = self.slots[id as usize]
+                .as_mut()
                 .ok_or_else(|| anyhow!("a settled group left memory"))?;
             let row = encoded.row(i);
             let now_present = present.is_none_or(|p| p.is_valid(i) && p.value(i));
@@ -806,7 +1124,13 @@ impl GroupAggregate {
                 (Some(before), true) if before.as_slice() == row.as_ref() => continue,
                 (None, false) => continue,
                 (_, true) => {
-                    slot.emitted = Some(row.as_ref().to_vec());
+                    match &mut slot.emitted {
+                        Some(before) => {
+                            before.clear();
+                            before.extend_from_slice(row.as_ref());
+                        }
+                        None => slot.emitted = Some(row.as_ref().to_vec()),
+                    }
                     indexes.push(i as u32);
                     deletes.push(false);
                 }
@@ -816,10 +1140,7 @@ impl GroupAggregate {
                     deletes.push(true);
                 }
             }
-            if !slot.dirty {
-                slot.dirty = true;
-                self.dirty.push(key);
-            }
+            self.touch(id);
         }
         Ok((UInt32Array::from(indexes), BooleanArray::from(deletes)))
     }
@@ -831,10 +1152,31 @@ impl GroupAggregate {
 
     /// Load the scheduled changes stored by the last checkpoint.
     pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        for (key, time) in store.scan(&Self::due_table(table))? {
-            let time = i64::from_be_bytes(time.as_slice().try_into().map_err(|_| anyhow!("damaged schedule"))?);
-            self.index.insert((time, key.clone()));
+        let stored = store.scan(&Self::due_table(table))?;
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let mut times = Vec::with_capacity(stored.len());
+        let mut values = Vec::with_capacity(stored.len());
+        for (key, time) in &stored {
+            times.push(i64::from_be_bytes(
+                time.as_slice().try_into().map_err(|_| anyhow!("damaged schedule"))?,
+            ));
+            values.push(state::decode(key, &self.key_types)?);
+        }
+        let columns = (0..self.key_types.len())
+            .map(|c| {
+                let array = ScalarValue::iter_to_array(values.iter().map(|v| v[c].clone()))?;
+                Ok(cast(&array, &self.key_types[c])?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows = self.converter.convert_columns(&columns)?;
+        for (i, time) in times.into_iter().enumerate() {
+            let key: Key = rows.row(i).data().into();
+            self.index.entry(time).or_default().push(key.clone());
             self.due_of.insert(key, time);
+            self.entries += 1;
+            self.scheduled += 1;
         }
         Ok(())
     }
@@ -842,53 +1184,69 @@ impl GroupAggregate {
     /// Write the groups changed since the last checkpoint and their scheduled changes
     /// into `store`, then trim the groups kept in memory to the cache's size.
     pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<()> {
-        for key in std::mem::take(&mut self.dirty) {
-            let Some(slot) = self.groups.get_mut(&key) else {
+        for id in std::mem::take(&mut self.dirty) {
+            let Some(slot) = self.slots[id as usize].as_mut() else {
                 continue;
             };
             slot.dirty = false;
-            for a in &mut slot.aggs {
-                if let AggState::Ranged(r) = a {
-                    r.prune_all(self.watermark);
-                }
-            }
+            slot.prune_all(self.watermark);
             // A key still in the result keeps its record of the row the sink holds.
-            if slot.empty() && slot.emitted.is_none() && !self.due_of.contains_key(&slot.stored_key) {
+            let due = Self::due_table(table);
+            if slot.due != slot.saved_due {
+                store.put(
+                    &due,
+                    slot.stored_key.to_vec(),
+                    slot.due.map(|t| t.to_be_bytes().to_vec()),
+                );
+                slot.saved_due = slot.due;
+            }
+            if slot.empty() && slot.emitted.is_none() && slot.due.is_none() {
                 // Nothing left to count: the key is forgotten. Should it come back, it
                 // starts again from nothing, as its result would be.
-                store.put(table, slot.stored_key.clone(), None);
+                store.put(table, slot.stored_key.to_vec(), None);
+                let key = slot.key.clone();
                 self.groups.remove(&key);
+                self.slots[id as usize] = None;
+                self.free.push(id);
                 continue;
             }
-            let bytes = encode_slot(&self.aggregates, slot)?;
-            store.put(table, slot.stored_key.clone(), Some(bytes));
-        }
-        let due = Self::due_table(table);
-        for (key, time) in std::mem::take(&mut self.index_changes) {
-            store.put(&due, key, time.map(|t| t.to_be_bytes().to_vec()));
+            let bytes = encode_slot(&self.aggregates, &self.families, slot)?;
+            store.put(table, slot.stored_key.to_vec(), Some(bytes));
         }
         if self.capacity == 0 {
+            for slot in self.slots.drain(..).flatten() {
+                if let Some(due) = slot.due {
+                    self.due_of.insert(slot.key, due);
+                }
+            }
+            self.free.clear();
             self.groups.clear();
         } else if self.groups.len() > self.capacity {
             // Keep the most recently used; every group is saved at this point.
-            let mut used: Vec<u64> = self.groups.values().map(|s| s.used).collect();
+            let mut used: Vec<u64> = self.slots.iter().flatten().map(|s| s.used).collect();
             let cut = used.len() - self.capacity;
             let (_, threshold, _) = used.select_nth_unstable(cut);
             let threshold = *threshold;
             let mut over = self.groups.len() - self.capacity;
-            self.groups.retain(|_, s| {
-                if over > 0 && s.used <= threshold {
-                    over -= 1;
-                    false
-                } else {
-                    true
+            for id in 0..self.slots.len() {
+                if over == 0 {
+                    break;
                 }
-            });
+                if self.slots[id].as_ref().is_some_and(|s| s.used <= threshold) {
+                    let slot = self.slots[id].take().expect("checked");
+                    self.groups.remove(&slot.key);
+                    if let Some(due) = slot.due {
+                        self.due_of.insert(slot.key, due);
+                    }
+                    self.free.push(id as u32);
+                    over -= 1;
+                }
+            }
         }
         Ok(())
     }
 
-    fn decode_slot(&self, bytes: &[u8], stored_key: Vec<u8>) -> Result<Slot> {
+    fn decode_slot(&self, bytes: &[u8], key: Key, stored_key: Key) -> Result<Slot> {
         let mut rest = bytes;
         let as_of = match state::decode_one(&mut rest, &DataType::Int64)? {
             ScalarValue::Int64(Some(t)) => t,
@@ -900,43 +1258,63 @@ impl GroupAggregate {
         };
         let mut aggs = Vec::with_capacity(self.aggregates.len());
         for a in 0..self.aggregates.len() {
-            let types = self.aggregates.state_types_of(a)?;
+            let types = self.aggregates.state_types(a)?;
             let read = |rest: &mut &[u8]| -> Result<Vec<ScalarValue>> {
                 types.iter().map(|t| state::decode_one(rest, t)).collect()
             };
-            aggs.push(match self.ranges[a] {
-                None => AggState::Total(self.aggregates.restore_one(a, &read(&mut rest)?)?),
-                Some(_) => {
-                    let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
-                        bail!("damaged group");
-                    };
-                    let mut buckets = BTreeMap::new();
-                    for _ in 0..n {
-                        let (ScalarValue::Int64(Some(lo)), ScalarValue::Int64(Some(hi))) = (
-                            state::decode_one(&mut rest, &DataType::Int64)?,
-                            state::decode_one(&mut rest, &DataType::Int64)?,
-                        ) else {
-                            bail!("damaged group");
-                        };
-                        buckets.insert((lo, hi), self.aggregates.restore_one(a, &read(&mut rest)?)?);
-                    }
-                    AggState::Ranged(Box::new(Ranged {
-                        buckets,
-                        ..Ranged::default()
-                    }))
-                }
+            aggs.push(match self.rolling[a] {
+                None => AggState::Total(self.aggregates.restore(a, &read(&mut rest)?)?),
+                Some(_) => AggState::Ranged(None),
             });
+        }
+        let mut families = Vec::with_capacity(self.families.len());
+        for family in &self.families {
+            let types = self.aggregates.state_types(family.owner)?;
+            let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
+                bail!("damaged group");
+            };
+            let mut panes = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let values = (0..family.values.len())
+                    .map(|_| match state::decode_one(&mut rest, &DataType::Int64)? {
+                        ScalarValue::Int64(Some(v)) => Ok(v),
+                        _ => bail!("damaged group"),
+                    })
+                    .collect::<Result<Box<[i64]>>>()?;
+                let state = types
+                    .iter()
+                    .map(|t| state::decode_one(&mut rest, t))
+                    .collect::<Result<Vec<_>>>()?;
+                let ranges = family
+                    .members
+                    .iter()
+                    .map(|&m| self.rolling[m].as_ref().expect("rolling").range(&values))
+                    .collect();
+                panes.push(Pane {
+                    values,
+                    ranges,
+                    state: self.aggregates.restore(family.owner, &state)?,
+                });
+            }
+            if !panes.is_sorted_by(|x, y| x.values < y.values) {
+                bail!("damaged group");
+            }
+            families.push(panes);
         }
         if !rest.is_empty() {
             bail!("damaged group");
         }
         Ok(Slot {
             aggs,
+            panes: families,
+            key,
             stored_key,
             dirty: false,
             used: self.batches,
             as_of,
             emitted,
+            due: None,
+            saved_due: None,
         })
     }
 
@@ -956,38 +1334,56 @@ impl GroupAggregate {
     }
 }
 
-/// Evaluate a group's aggregates as of trigger time `t`.
-fn evaluate(aggregates: &Aggregates, slot: &mut Slot, t: i64) -> Result<Vec<ScalarValue>> {
-    let mut out = Vec::with_capacity(slot.aggs.len());
-    for (a, state) in slot.aggs.iter_mut().enumerate() {
-        out.push(match state {
-            AggState::Total(acc) => acc.evaluate()?,
-            AggState::Ranged(r) => r.evaluate(aggregates, a, t)?,
-        });
+/// Append a group's aggregates, as of trigger time `t`, to `columns`.
+fn evaluate(
+    aggregates: &Aggs,
+    rolling: &[Option<RollingAgg>],
+    slot: &mut Slot,
+    t: i64,
+    columns: &mut [Column],
+) -> Result<()> {
+    for ((a, state), column) in slot.aggs.iter_mut().enumerate().zip(columns) {
+        match state {
+            AggState::Total(acc) => aggregates.append(a, acc, column)?,
+            AggState::Ranged(current) => {
+                let rolling = rolling[a].as_ref().expect("rolling");
+                evaluate_rolling(
+                    current,
+                    &mut slot.panes[rolling.family],
+                    rolling,
+                    aggregates,
+                    a,
+                    t,
+                    column,
+                )?
+            }
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
-fn encode_slot(aggregates: &Aggregates, slot: &mut Slot) -> Result<Vec<u8>> {
+fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     state::encode_one(&mut out, &ScalarValue::Int64(Some(slot.as_of)))?;
     state::encode_one(&mut out, &ScalarValue::Binary(slot.emitted.clone()))?;
     for (a, state) in slot.aggs.iter_mut().enumerate() {
         match state {
             AggState::Total(acc) => {
-                for v in aggregates.state_one(a, acc)? {
+                for v in aggregates.state(a, acc)? {
                     state::encode_one(&mut out, &v)?;
                 }
             }
-            AggState::Ranged(r) => {
-                state::encode_one(&mut out, &ScalarValue::UInt64(Some(r.buckets.len() as u64)))?;
-                for ((lo, hi), acc) in r.buckets.iter_mut() {
-                    state::encode_one(&mut out, &ScalarValue::Int64(Some(*lo)))?;
-                    state::encode_one(&mut out, &ScalarValue::Int64(Some(*hi)))?;
-                    for v in aggregates.state_one(a, acc)? {
-                        state::encode_one(&mut out, &v)?;
-                    }
-                }
+            AggState::Ranged(_) => {}
+        }
+    }
+    for (family, panes) in families.iter().zip(&mut slot.panes) {
+        state::encode_one(&mut out, &ScalarValue::UInt64(Some(panes.len() as u64)))?;
+        for pane in panes.iter_mut() {
+            for v in pane.values.iter() {
+                state::encode_one(&mut out, &ScalarValue::Int64(Some(*v)))?;
+            }
+            for v in aggregates.state(family.owner, &mut pane.state)? {
+                state::encode_one(&mut out, &v)?;
             }
         }
     }
@@ -996,9 +1392,9 @@ fn encode_slot(aggregates: &Aggregates, slot: &mut Slot) -> Result<Vec<u8>> {
 
 /// A comparison's value side for each row of `batch`, in the clock's unit (days for a
 /// DATE, milliseconds for a timestamp); `None` where it is NULL.
-fn clock_values(value: &Arc<dyn PhysicalExpr>, term: &Term, batch: &RecordBatch) -> Result<Vec<Option<i64>>> {
+fn clock_values(value: &Arc<dyn PhysicalExpr>, in_days: bool, batch: &RecordBatch) -> Result<Vec<Option<i64>>> {
     let array = value.evaluate(batch)?.into_array(batch.num_rows())?;
-    Ok(if term.clock.in_days() {
+    Ok(if in_days {
         let days = cast(&array, &DataType::Date32)?;
         days.as_primitive::<Date32Type>()
             .iter()
@@ -1009,4 +1405,301 @@ fn clock_values(value: &Arc<dyn PhysicalExpr>, term: &Term, batch: &RecordBatch)
         let ms = cast(&ms, &DataType::Int64)?;
         ms.as_primitive::<Int64Type>().iter().collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Koral's own aggregates against DataFusion's accumulators, on random inputs.
+    use super::*;
+    use datafusion::arrow::array::{
+        BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, TimestampMillisecondArray,
+        UInt32Array, UInt64Array,
+    };
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::datasource::MemTable;
+    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::prelude::SessionContext;
+
+    /// A small deterministic generator (xorshift).
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        /// NULL about one time in five.
+        fn some<T>(&mut self, value: T) -> Option<T> {
+            (self.below(5) != 0).then_some(value)
+        }
+
+        fn i64(&mut self) -> i64 {
+            match self.below(6) {
+                0 => i64::MAX - self.below(3) as i64,
+                1 => i64::MIN + self.below(3) as i64,
+                _ => self.below(2001) as i64 - 1000,
+            }
+        }
+
+        fn f64(&mut self) -> f64 {
+            match self.below(12) {
+                0 => f64::NAN,
+                1 => -f64::NAN,
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                4 => 0.0,
+                5 => -0.0,
+                6 => 1e300,
+                _ => (self.next() as i64 as f64) / 1e9,
+            }
+        }
+    }
+
+    fn batch(random: &mut Random, rows: usize) -> RecordBatch {
+        let mut column = |f: &mut dyn FnMut(&mut Random) -> ArrayRef| f(random);
+        let columns: Vec<ArrayRef> = vec![
+            column(&mut |r| {
+                Arc::new(Int32Array::from_iter((0..rows).map(|_| {
+                    let v = r.below(2001) as i32 - 1000;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(Int64Array::from_iter((0..rows).map(|_| {
+                    let v = r.i64();
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(UInt32Array::from_iter((0..rows).map(|_| {
+                    let v = r.next() as u32;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(UInt64Array::from_iter((0..rows).map(|_| {
+                    let v = r.next();
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(Float64Array::from_iter((0..rows).map(|_| {
+                    let v = r.f64();
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(Float32Array::from_iter((0..rows).map(|_| {
+                    let v = r.f64() as f32;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(Date32Array::from_iter((0..rows).map(|_| {
+                    let v = r.below(40000) as i32 - 20000;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(TimestampMillisecondArray::from_iter((0..rows).map(|_| {
+                    let v = r.next() as i64 / 4;
+                    r.some(v)
+                })))
+            }),
+            column(&mut |r| {
+                Arc::new(BooleanArray::from_iter((0..rows).map(|_| {
+                    let v = r.below(2) == 0;
+                    r.some(v)
+                })))
+            }),
+        ];
+        let schema = Schema::new(
+            [
+                ("i", DataType::Int32),
+                ("b", DataType::Int64),
+                ("u", DataType::UInt32),
+                ("w", DataType::UInt64),
+                ("f", DataType::Float64),
+                ("g", DataType::Float32),
+                ("d", DataType::Date32),
+                ("ts", DataType::Timestamp(TimeUnit::Millisecond, None)),
+                ("m", DataType::Boolean),
+            ]
+            .map(|(n, t)| Field::new(n, t, true))
+            .to_vec(),
+        );
+        RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+    }
+
+    /// The aggregates of `SELECT ... FROM t GROUP BY i`, compiled as a GROUP BY compiles them.
+    async fn compile(select: &[&str], sample: &RecordBatch) -> Aggs {
+        let context = SessionContext::new();
+        let table = MemTable::try_new(sample.schema(), vec![vec![sample.clone()]]).unwrap();
+        context.register_table("t", Arc::new(table)).unwrap();
+        let sql = format!("SELECT {} FROM t GROUP BY i", select.join(", "));
+        let mut plan = context.sql(&sql).await.unwrap().into_optimized_plan().unwrap();
+        let aggregate = loop {
+            match plan {
+                LogicalPlan::Aggregate(a) => break a,
+                other => plan = other.inputs()[0].clone(),
+            }
+        };
+        let aggregates =
+            Aggregates::compile(&context.state(), &aggregate.aggr_expr, aggregate.input.schema(), false).unwrap();
+        Aggs::new(aggregates).unwrap()
+    }
+
+    const NATIVE: &[&str] = &[
+        "count(*)",
+        "count(f)",
+        "count(ts) FILTER (WHERE m)",
+        "sum(i)",
+        "sum(b)",
+        "sum(u)",
+        "sum(w)",
+        "sum(f)",
+        "sum(g)",
+        "sum(b) FILTER (WHERE m)",
+        "sum(f) FILTER (WHERE m)",
+        "avg(i)",
+        "avg(f)",
+        "avg(b) FILTER (WHERE m)",
+        "min(i)",
+        "max(b)",
+        "min(u)",
+        "max(w)",
+        "min(f)",
+        "max(f)",
+        "min(d)",
+        "max(ts)",
+        "min(f) FILTER (WHERE m)",
+        "max(i) FILTER (WHERE m)",
+    ];
+
+    /// The current result, cast to the aggregate's output type as the GROUP BY's output is.
+    fn result(aggs: &Aggs, a: usize, acc: &mut Acc) -> String {
+        let mut column = aggs.column(a, 1);
+        aggs.append(a, acc, &mut column).unwrap();
+        let array = match column {
+            Column::Native(mut c) => c.finish(),
+            Column::Scalars(v) => ScalarValue::iter_to_array(v).unwrap(),
+        };
+        let output = aggs.inner.output_type(a);
+        let value = ScalarValue::try_from_array(&cast(&array, &output).unwrap(), 0).unwrap();
+        exact(&value, computed(a))
+    }
+
+    /// Whether aggregate `a` computes its value with arithmetic (`SUM`, `AVG`), rather
+    /// than choosing one of its inputs (`MIN`, `MAX`).
+    fn computed(a: usize) -> bool {
+        NATIVE[a].starts_with("sum") || NATIVE[a].starts_with("avg")
+    }
+
+    /// A value as text, floats by their exact bits (-0.0 included). A NaN that arithmetic
+    /// produced is any NaN: Rust, like IEEE 754, leaves its sign and payload unspecified
+    /// (the compiler may swap the operands of an addition, and on x86 the result's sign
+    /// follows the operand order), so neither engine has a fixed one. A NaN that `MIN`
+    /// or `MAX` chose is an input, compared bit for bit.
+    fn exact(value: &ScalarValue, computed: bool) -> String {
+        match value {
+            ScalarValue::Float64(Some(f)) if computed && f.is_nan() => "Float64 NaN".to_string(),
+            ScalarValue::Float64(Some(f)) => format!("Float64 bits {:#x}", f.to_bits()),
+            ScalarValue::Float32(Some(f)) => format!("Float32 bits {:#x}", f.to_bits()),
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn native_aggregates_match_datafusion() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let sample = batch(&mut random, 1);
+        let mut aggs = compile(NATIVE, &sample).await;
+        for (a, sql) in NATIVE.iter().enumerate() {
+            assert!(aggs.natives[a].is_some(), "{sql} is not native");
+        }
+        for trial in 0..200 {
+            let rows = 1 + random.below(300) as usize;
+            let batch = batch(&mut random, rows);
+            let native_inputs = aggs.inputs(&batch, None).unwrap();
+            let df_inputs = aggs.inner.evaluate_inputs(&batch, None).unwrap();
+            // Contiguous slices of random length, as a batch's groups are.
+            let mut slices = Vec::new();
+            let mut start = 0;
+            while start < rows {
+                let len = (1 + random.below(100) as usize).min(rows - start);
+                slices.push((start, len));
+                start += len;
+            }
+            for a in 0..aggs.len() {
+                let context = format!("{} (trial {trial})", NATIVE[a]);
+                let df = |acc: Box<dyn Accumulator>| Acc::Df(acc);
+                // Two buckets, each updated slice by slice, sometimes stored and restored.
+                let mut native = [aggs.create(a).unwrap(), aggs.create(a).unwrap()];
+                let mut reference = [df(aggs.inner.create(a).unwrap()), df(aggs.inner.create(a).unwrap())];
+                for &(offset, len) in &slices {
+                    let b = random.below(2) as usize;
+                    aggs.update(a, &mut native[b], &native_inputs[a], offset, len).unwrap();
+                    let Acc::Df(acc) = &mut reference[b] else {
+                        unreachable!()
+                    };
+                    Aggregates::update_one(acc, &df_inputs[a], offset, len).unwrap();
+                    if random.below(4) == 0 {
+                        let state = aggs.state(a, &mut native[b]).unwrap();
+                        native[b] = aggs.restore(a, &state).unwrap();
+                        let Acc::Df(acc) = &mut reference[b] else {
+                            unreachable!()
+                        };
+                        let state = aggs.inner.state_one(a, acc).unwrap();
+                        reference[b] = df(aggs.inner.restore_one(a, &state).unwrap());
+                    }
+                    let mine = result(&aggs, a, &mut native[b]);
+                    let Acc::Df(acc) = &mut reference[b] else {
+                        unreachable!()
+                    };
+                    assert_eq!(mine, exact(&acc.evaluate().unwrap(), computed(a)), "{context}");
+                }
+                // The buckets combined, as a rolling range combines them.
+                let mut combined = aggs.create(a).unwrap();
+                let mut expected = aggs.inner.create(a).unwrap();
+                for b in 0..2 {
+                    aggs.merge(a, &mut combined, &mut native[b]).unwrap();
+                    let Acc::Df(acc) = &mut reference[b] else {
+                        unreachable!()
+                    };
+                    aggs.inner.merge_one(a, &mut expected, acc).unwrap();
+                }
+                assert_eq!(
+                    result(&aggs, a, &mut combined),
+                    exact(&expected.evaluate().unwrap(), computed(a)),
+                    "{context} combined"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_aggregates_stay_with_datafusion() {
+        let sample = batch(&mut Random(7), 1);
+        let others = [
+            "count(DISTINCT b)",
+            "sum(DISTINCT b)",
+            "min(g)",
+            "max(CAST(b AS DECIMAL(20, 2)))",
+            "sum(CAST(b AS DECIMAL(20, 2)))",
+            "min(CAST(b AS VARCHAR))",
+            "first_value(b ORDER BY f)",
+            "string_agg(CAST(b AS VARCHAR), ',')",
+        ];
+        let aggs = compile(&others, &sample).await;
+        for (a, sql) in others.iter().enumerate() {
+            assert!(aggs.natives[a].is_none(), "{sql} should stay with DataFusion");
+        }
+    }
 }

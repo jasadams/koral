@@ -72,6 +72,50 @@ async fn groups_survive_eviction_and_restart() {
 }
 
 #[tokio::test]
+async fn state_stored_in_another_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut pipeline = pipeline(&script()).await.unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline.process(rows(&[("a", 1, MIN)]), &mut store).unwrap();
+        let mut meta = pipeline.snapshot(&mut store).unwrap();
+        // As a Koral that stored its groups in another format would have left it.
+        let format = meta
+            .iter_mut()
+            .find(|(k, _)| k.ends_with("/format"))
+            .expect("a format is stored");
+        format.1 = b"1".to_vec();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+    assert_refused(dir.path()).await;
+}
+
+/// State from before formats were recorded (no format entry at all) is refused too.
+#[tokio::test]
+async fn state_stored_without_a_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut pipeline = pipeline(&script()).await.unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline.process(rows(&[("a", 1, MIN)]), &mut store).unwrap();
+        let mut meta = pipeline.snapshot(&mut store).unwrap();
+        meta.retain(|(k, _)| !k.ends_with("/format"));
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+    assert_refused(dir.path()).await;
+}
+
+async fn assert_refused(dir: &std::path::Path) {
+    let store = StateStore::open(dir).unwrap();
+    let mut pipeline = pipeline(&script()).await.unwrap();
+    let error = pipeline.restore(&store).unwrap_err().to_string();
+    assert!(
+        error.contains("stored by an earlier version of Koral") && error.contains("needs a new state directory"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn refuses_what_an_upsert_stream_cannot_do_yet() {
     let sink = |columns: &str| {
         format!("CREATE TABLE out ({columns}) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');")
