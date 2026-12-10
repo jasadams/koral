@@ -198,4 +198,7 @@ async fn the_hidden_column_name_is_reserved() {
          INSERT INTO out SELECT k FROM events;";
     let err = koral::plan(script).await.err().unwrap().to_string();
     assert!(err.contains("reserved"), "{err}");
+    let state = "CREATE STATE TABLE s (k STRING, __koral_event_time BIGINT, PRIMARY KEY (k));";
+    let err = koral::plan(state).await.err().unwrap().to_string();
+    assert!(err.contains("reserved"), "{err}");
 }

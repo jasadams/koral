@@ -255,6 +255,12 @@ fn leading_words(text: &str, n: usize) -> Vec<String> {
 /// Register a table's columns with DataFusion and return its Arrow schema.
 async fn register_columns(context: &SessionContext, name: &str, create: CreateTable) -> Result<SchemaRef> {
     for column in &create.columns {
+        if ident(&column.name) == crate::event_time::COLUMN {
+            bail!(
+                "table {name}: the column name {} is reserved by Koral",
+                crate::event_time::COLUMN
+            );
+        }
         for option in &column.options {
             if !matches!(option.option, ColumnOption::Null | ColumnOption::NotNull) {
                 bail!(
@@ -443,12 +449,6 @@ async fn create_kafka_table(
     let df_schema =
         datafusion::common::DFSchema::try_from_qualified_schema(TableReference::bare(name.clone()), &schema)?;
     let state = context.state();
-    if schema.index_of(crate::event_time::COLUMN).is_ok() {
-        bail!(
-            "table {name}: the column name {} is reserved by Koral",
-            crate::event_time::COLUMN
-        );
-    }
     let mut columns = vec![ColumnSource::Value; schema.fields().len()];
     let index = |column: &str| {
         schema
