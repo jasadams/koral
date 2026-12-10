@@ -1,0 +1,711 @@
+//! Event-time windows and the aggregates computed over them.
+//!
+//! `GROUP BY keys, SESSION(INTERVAL '30 minutes')` (or `TUMBLE(...)`) groups rows into
+//! windows by their event time. A window's aggregates use DataFusion's own
+//! accumulators, so `FIRST_VALUE(x ORDER BY y) FILTER (WHERE ...)`, `ARRAY_AGG` and the
+//! rest behave exactly as in DataFusion. A window is emitted once the watermark passes
+//! its end. A row behind the watermark still joins a window that is open; a row whose
+//! window has already been emitted is late and is dropped, as in Flink SQL. The window column is a struct `{start, end}` (`window.start`,
+//! `window.end`), and an emitted row's event time is `end - 1 ms`, as in Flink.
+//!
+//! A later `GROUP BY` that includes a window column (for example to aggregate a
+//! window's rows again after `UNNEST`) groups per window and is emitted when that
+//! window is complete.
+
+use anyhow::{Context, Result, anyhow, bail};
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StructArray,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::execution::SessionState;
+use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion::logical_expr::{
+    Accumulator, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr as Sort,
+    Volatility,
+};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
+use datafusion::prelude::SessionContext;
+use indexmap::IndexMap;
+use std::sync::Arc;
+
+/// The type of a window column: `STRUCT<start TIMESTAMP(3), end TIMESTAMP(3)>`.
+pub fn window_type() -> DataType {
+    let ts = DataType::Timestamp(TimeUnit::Millisecond, None);
+    DataType::Struct(Fields::from(vec![
+        Field::new("start", ts.clone(), false),
+        Field::new("end", ts, false),
+    ]))
+}
+
+/// `SESSION(gap)` and `TUMBLE(size)` as placeholders DataFusion can plan; Koral turns a
+/// GROUP BY on them into a window operator. Called anywhere else, they fail.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct WindowFunction {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for WindowFunction {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(window_type())
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        datafusion::common::exec_err!("{}(...) can only be used in GROUP BY", self.name.to_uppercase())
+    }
+}
+
+pub fn register(context: &SessionContext) {
+    for name in ["session", "tumble"] {
+        context.register_udf(ScalarUDF::from(WindowFunction {
+            name,
+            signature: Signature::any(1, Volatility::Volatile),
+        }));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    /// Windows of rows no more than `gap` ms apart.
+    Session { gap: i64 },
+    /// Fixed windows of `size` ms.
+    Tumble { size: i64 },
+}
+
+/// If `expr` is `SESSION(interval)` or `TUMBLE(interval)`, the window it describes.
+pub fn window_kind(expr: &Expr) -> Result<Option<WindowKind>> {
+    let Expr::ScalarFunction(f) = expr else {
+        return Ok(None);
+    };
+    let name = f.func.name();
+    if name != "session" && name != "tumble" {
+        return Ok(None);
+    }
+    let [Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(interval)), _)] = f.args.as_slice() else {
+        bail!("{}(...) takes one constant INTERVAL", name.to_uppercase());
+    };
+    if interval.months != 0 {
+        bail!(
+            "{}: intervals in months have no fixed length; use days",
+            name.to_uppercase()
+        );
+    }
+    let ms = interval.days as i64 * 86_400_000 + interval.nanoseconds / 1_000_000;
+    if ms <= 0 {
+        bail!("{}: the interval must be positive", name.to_uppercase());
+    }
+    Ok(Some(if name == "session" {
+        WindowKind::Session { gap: ms }
+    } else {
+        WindowKind::Tumble { size: ms }
+    }))
+}
+
+/// Columns appended to an aggregate's input: each row's event time and its arrival
+/// sequence, the ordering keys grouped `FIRST_VALUE`/`LAST_VALUE` add (SQL.md "Grouped
+/// first and last values").
+const EVENT_TIME: &str = "__koral_event_time";
+const ARRIVAL: &str = "__koral_arrival";
+
+/// The aggregates of one GROUP BY, as DataFusion accumulators.
+pub struct Aggregates {
+    funcs: Vec<Arc<AggregateFunctionExpr>>,
+    /// Accumulator inputs: the arguments, then the ORDER BY expressions.
+    inputs: Vec<Vec<Arc<dyn PhysicalExpr>>>,
+    filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
+    /// The input schema with the event-time and arrival columns appended.
+    schema: SchemaRef,
+    /// The arrival sequence of the next row, kept with the window state.
+    next_arrival: i64,
+}
+
+/// One aggregate's evaluated inputs for a batch.
+struct Inputs {
+    values: Vec<ArrayRef>,
+    filter: Option<BooleanArray>,
+}
+
+impl Aggregates {
+    /// Compile a GROUP BY's aggregates. Grouped `FIRST_VALUE` and `LAST_VALUE` order by
+    /// event time first; their own `ORDER BY` only breaks ties, and when every key ties,
+    /// `FIRST_VALUE` keeps the first arrival and `LAST_VALUE` the latest one.
+    pub fn compile(state: &SessionState, exprs: &[Expr], input: &DFSchema) -> Result<Self> {
+        let extra = DFSchema::try_from(Schema::new(vec![
+            Field::new(EVENT_TIME, DataType::Int64, false),
+            Field::new(ARRIVAL, DataType::Int64, false),
+        ]))?;
+        let input = input.join(&extra)?;
+        let physical = input.as_arrow();
+        let mut out = Aggregates {
+            funcs: Vec::new(),
+            inputs: Vec::new(),
+            filters: Vec::new(),
+            schema: Arc::new(physical.clone()),
+            next_arrival: 0,
+        };
+        for expr in exprs {
+            let expr = order_by_event_time(expr);
+            let lowered = LoweredAggregateBuilder::new(
+                &expr,
+                &input,
+                physical,
+                state.execution_props(),
+                &PhysicalPlanningContext::default(),
+            )
+            .build()?;
+            let mut inputs = lowered.aggregate.expressions();
+            inputs.extend(lowered.order_bys.iter().map(|o| o.expr.clone()));
+            out.funcs.push(lowered.aggregate);
+            out.inputs.push(inputs);
+            out.filters.push(lowered.filter);
+        }
+        Ok(out)
+    }
+
+    fn accumulators(&self) -> Result<Vec<Box<dyn Accumulator>>> {
+        Ok(self
+            .funcs
+            .iter()
+            .map(|f| f.create_accumulator())
+            .collect::<datafusion::common::Result<_>>()?)
+    }
+
+    /// Evaluate the aggregates' inputs for rows with these event times, numbering the
+    /// rows' arrival.
+    fn evaluate_inputs(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Vec<Inputs>> {
+        let rows = batch.num_rows();
+        let arrivals = Int64Array::from_iter_values(self.next_arrival..self.next_arrival + rows as i64);
+        self.next_arrival += rows as i64;
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(times.clone()));
+        columns.push(Arc::new(arrivals));
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        let batch = &RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)?;
+        self.inputs
+            .iter()
+            .zip(&self.filters)
+            .map(|(inputs, filter)| {
+                let values = inputs
+                    .iter()
+                    .map(|e| e.evaluate(batch)?.into_array(rows))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                let filter = match filter {
+                    Some(f) => Some(
+                        f.evaluate(batch)?
+                            .into_array(rows)?
+                            .as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .ok_or_else(|| anyhow!("FILTER condition is not a boolean"))?
+                            .clone(),
+                    ),
+                    None => None,
+                };
+                Ok(Inputs { values, filter })
+            })
+            .collect()
+    }
+
+    /// Add row `row` of the evaluated inputs. A FILTER admits only rows where it is TRUE.
+    fn update(accumulators: &mut [Box<dyn Accumulator>], inputs: &[Inputs], row: usize) -> Result<()> {
+        for (acc, input) in accumulators.iter_mut().zip(inputs) {
+            if let Some(f) = &input.filter
+                && !(f.is_valid(row) && f.value(row))
+            {
+                continue;
+            }
+            let values: Vec<ArrayRef> = input.values.iter().map(|v| v.slice(row, 1)).collect();
+            acc.update_batch(&values)?;
+        }
+        Ok(())
+    }
+
+    fn merge(into: &mut [Box<dyn Accumulator>], from: &mut [Box<dyn Accumulator>]) -> Result<()> {
+        for (a, b) in into.iter_mut().zip(from.iter_mut()) {
+            let state = b
+                .state()?
+                .iter()
+                .map(|v| v.to_array())
+                .collect::<datafusion::common::Result<Vec<_>>>()?;
+            a.merge_batch(&state)?;
+        }
+        Ok(())
+    }
+
+    fn values(accumulators: &mut [Box<dyn Accumulator>]) -> Result<Vec<ScalarValue>> {
+        Ok(accumulators
+            .iter_mut()
+            .map(|a| a.evaluate())
+            .collect::<datafusion::common::Result<_>>()?)
+    }
+
+    /// The accumulators' states, to checkpoint them.
+    fn state(accumulators: &mut [Box<dyn Accumulator>]) -> Result<Vec<ScalarValue>> {
+        let mut out = Vec::new();
+        for a in accumulators {
+            out.extend(a.state()?);
+        }
+        Ok(out)
+    }
+
+    /// Accumulators restored from states written by [`Self::state`].
+    fn restore(&self, state: &[ScalarValue]) -> Result<Vec<Box<dyn Accumulator>>> {
+        let mut accumulators = self.accumulators()?;
+        let mut at = 0;
+        for (acc, func) in accumulators.iter_mut().zip(&self.funcs) {
+            let n = func.state_fields()?.len();
+            let arrays = state[at..at + n]
+                .iter()
+                .map(|v| v.to_array())
+                .collect::<datafusion::common::Result<Vec<_>>>()?;
+            acc.merge_batch(&arrays)?;
+            at += n;
+        }
+        Ok(accumulators)
+    }
+}
+
+/// Put event time first and arrival last in a grouped `FIRST_VALUE`/`LAST_VALUE`'s order.
+fn order_by_event_time(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Alias(alias) => order_by_event_time(&alias.expr).alias(alias.name.clone()),
+        Expr::AggregateFunction(f) if matches!(f.func.name(), "first_value" | "last_value") => {
+            let mut f = f.clone();
+            let column = |name| Expr::Column(datafusion::common::Column::from_name(name));
+            let mut order = vec![Sort::new(column(EVENT_TIME), true, false)];
+            order.append(&mut f.params.order_by);
+            order.push(Sort::new(column(ARRIVAL), true, false));
+            f.params.order_by = order;
+            Expr::AggregateFunction(f)
+        }
+        other => other.clone(),
+    }
+}
+
+struct Open {
+    start: i64,
+    /// Exclusive end.
+    end: i64,
+    accumulators: Vec<Box<dyn Accumulator>>,
+}
+
+/// `GROUP BY keys, SESSION(...)` or `TUMBLE(...)`.
+pub struct WindowAggregate {
+    kind: WindowKind,
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+    /// Where the window column goes among the GROUP BY outputs.
+    window_at: usize,
+    aggregates: Aggregates,
+    schema: SchemaRef,
+    open: IndexMap<Vec<ScalarValue>, Vec<Open>>,
+    /// No open window ends before this, so a lower watermark closes nothing.
+    earliest_end: i64,
+}
+
+type Accumulators = Vec<Box<dyn Accumulator>>;
+
+/// A batch's evaluated keys and aggregate inputs.
+pub struct Prepared {
+    keys: Vec<ArrayRef>,
+    inputs: Vec<Inputs>,
+    times: Int64Array,
+}
+
+fn prepare(
+    keys: &[Arc<dyn PhysicalExpr>],
+    aggregates: &mut Aggregates,
+    batch: &RecordBatch,
+    times: &Int64Array,
+) -> Result<Prepared> {
+    Ok(Prepared {
+        keys: evaluate_keys(keys, batch)?,
+        inputs: aggregates.evaluate_inputs(batch, times)?,
+        times: times.clone(),
+    })
+}
+
+/// A GROUP BY that includes a window column.
+pub struct WindowGroupBy {
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+    /// Which key is the window column.
+    window_key: usize,
+    aggregates: Aggregates,
+    schema: SchemaRef,
+    /// Per group key: the window's end and the aggregates.
+    groups: IndexMap<Vec<ScalarValue>, (i64, Accumulators)>,
+    /// No group's window ends before this, so a lower watermark closes nothing.
+    earliest_end: i64,
+}
+
+fn key_of(arrays: &[ArrayRef], row: usize) -> Result<Vec<ScalarValue>> {
+    Ok(arrays
+        .iter()
+        .map(|a| ScalarValue::try_from_array(a, row))
+        .collect::<datafusion::common::Result<_>>()?)
+}
+
+fn evaluate_keys(keys: &[Arc<dyn PhysicalExpr>], batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+    Ok(keys
+        .iter()
+        .map(|k| k.evaluate(batch)?.into_array(batch.num_rows()))
+        .collect::<datafusion::common::Result<_>>()?)
+}
+
+fn window_value(start: i64, end: i64) -> ScalarValue {
+    let fields = match window_type() {
+        DataType::Struct(f) => f,
+        _ => unreachable!(),
+    };
+    let arrays: Vec<ArrayRef> = vec![
+        Arc::new(datafusion::arrow::array::TimestampMillisecondArray::from(vec![start])),
+        Arc::new(datafusion::arrow::array::TimestampMillisecondArray::from(vec![end])),
+    ];
+    ScalarValue::Struct(Arc::new(StructArray::new(fields, arrays, None)))
+}
+
+fn window_end(value: &ScalarValue) -> Result<i64> {
+    let ScalarValue::Struct(s) = value else {
+        bail!("window column is not a window");
+    };
+    match ScalarValue::try_from_array(s.column(1), 0)? {
+        ScalarValue::TimestampMillisecond(Some(end), _) => Ok(end),
+        _ => bail!("window has no end"),
+    }
+}
+
+/// Build output rows: one per (group values, aggregate values), with times.
+fn output(schema: &SchemaRef, rows: Vec<Vec<ScalarValue>>, times: Vec<i64>) -> Result<(RecordBatch, Int64Array)> {
+    let columns = (0..schema.fields().len())
+        .map(|c| {
+            let values = rows.iter().map(|r| r[c].clone());
+            let array = ScalarValue::iter_to_array(values)?;
+            // DataFusion's output type may differ in nullability or list field naming.
+            Ok(datafusion::arrow::compute::cast(&array, schema.field(c).data_type())?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+    let nullable = Arc::new(Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_nullable(true))
+            .collect::<Vec<_>>(),
+    ));
+    Ok((
+        RecordBatch::try_new_with_options(nullable, columns, &options)?,
+        Int64Array::from(times),
+    ))
+}
+
+impl WindowAggregate {
+    /// The arrival sequence of the next row, stored with the window state.
+    pub fn next_arrival(&self) -> i64 {
+        self.aggregates.next_arrival
+    }
+
+    pub fn resume_arrivals(&mut self, next: i64) {
+        self.aggregates.next_arrival = next;
+    }
+
+    pub fn new(
+        kind: WindowKind,
+        keys: Vec<Arc<dyn PhysicalExpr>>,
+        window_at: usize,
+        aggregates: Aggregates,
+        schema: SchemaRef,
+    ) -> Self {
+        WindowAggregate {
+            kind,
+            keys,
+            window_at,
+            aggregates,
+            schema,
+            open: IndexMap::new(),
+            earliest_end: i64::MAX,
+        }
+    }
+
+    /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
+    pub fn prepare(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Prepared> {
+        prepare(&self.keys, &mut self.aggregates, batch, times)
+    }
+
+    /// Add one prepared row. Returns false if it is late and was dropped.
+    pub fn add(&mut self, prepared: &Prepared, row: usize, watermark: i64) -> Result<bool> {
+        let time = prepared.times.value(row);
+        let key = key_of(&prepared.keys, row)?;
+        let (start, end) = match self.kind {
+            WindowKind::Session { gap } => (time, time.saturating_add(gap)),
+            WindowKind::Tumble { size } => {
+                let start = time - time.rem_euclid(size);
+                (start, start + size)
+            }
+        };
+        // As in Flink, a row is late only when the window it would belong to has
+        // already closed: its own window has ended and it joins no open window (open
+        // windows have not ended, as closed ones are emitted when the watermark moves).
+        let joins_open = self
+            .open
+            .get(&key)
+            .is_some_and(|windows| windows.iter().any(|w| w.start < end && start < w.end));
+        if end - 1 <= watermark && !joins_open {
+            return Ok(false);
+        }
+        let windows = self.open.entry(key).or_default();
+        // Sessions that overlap the new row's window merge with it.
+        let mut window = Open {
+            start,
+            end,
+            accumulators: self.aggregates.accumulators()?,
+        };
+        let mut i = 0;
+        while i < windows.len() {
+            let w = &windows[i];
+            if w.start < window.end && window.start < w.end {
+                let other = windows.remove(i);
+                // Fold the later window into the earlier one, so rows stay in order for
+                // FIRST_VALUE/LAST_VALUE without ORDER BY.
+                let (mut first, mut second) = if other.start <= window.start {
+                    (other, window)
+                } else {
+                    (window, other)
+                };
+                Aggregates::merge(&mut first.accumulators, &mut second.accumulators)?;
+                first.start = first.start.min(second.start);
+                first.end = first.end.max(second.end);
+                window = first;
+            } else {
+                i += 1;
+            }
+        }
+        Aggregates::update(&mut window.accumulators, &prepared.inputs, row)?;
+        self.earliest_end = self.earliest_end.min(window.end);
+        windows.push(window);
+        windows.sort_by_key(|w| w.start);
+        Ok(true)
+    }
+
+    /// The lowest watermark that may close a window.
+    pub fn next_close(&self) -> i64 {
+        self.earliest_end.saturating_sub(1)
+    }
+
+    /// Emit the windows whose end the watermark has reached.
+    pub fn flush(&mut self, watermark: i64) -> Result<Option<(RecordBatch, Int64Array)>> {
+        if self.earliest_end - 1 > watermark {
+            return Ok(None);
+        }
+        let mut closed: Vec<(i64, Vec<ScalarValue>)> = Vec::new();
+        for (key, windows) in self.open.iter_mut() {
+            let mut keep = Vec::new();
+            for mut w in windows.drain(..) {
+                if w.end - 1 <= watermark {
+                    let mut row = key.clone();
+                    row.insert(self.window_at, window_value(w.start, w.end));
+                    row.extend(Aggregates::values(&mut w.accumulators)?);
+                    closed.push((w.end, row));
+                } else {
+                    keep.push(w);
+                }
+            }
+            *windows = keep;
+        }
+        self.open.retain(|_, w| !w.is_empty());
+        self.earliest_end = self.open.values().flatten().map(|w| w.end).min().unwrap_or(i64::MAX);
+        if closed.is_empty() {
+            return Ok(None);
+        }
+        // Emit in window-end order; ties keep the order keys first appeared.
+        closed.sort_by_key(|(end, _)| *end);
+        let times = closed.iter().map(|(end, _)| end - 1).collect();
+        Ok(Some(output(
+            &self.schema,
+            closed.into_iter().map(|(_, r)| r).collect(),
+            times,
+        )?))
+    }
+
+    /// The open windows, to checkpoint them.
+    pub fn snapshot(&mut self) -> Result<Vec<Vec<ScalarValue>>> {
+        let mut rows = Vec::new();
+        for (key, windows) in self.open.iter_mut() {
+            for w in windows.iter_mut() {
+                let mut row = key.clone();
+                row.push(ScalarValue::Int64(Some(w.start)));
+                row.push(ScalarValue::Int64(Some(w.end)));
+                row.extend(Aggregates::state(&mut w.accumulators)?);
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    pub fn restore(&mut self, rows: Vec<Vec<ScalarValue>>) -> Result<()> {
+        let n = self.keys.len();
+        for row in rows {
+            let key = row[..n].to_vec();
+            let (ScalarValue::Int64(Some(start)), ScalarValue::Int64(Some(end))) = (&row[n], &row[n + 1]) else {
+                bail!("bad window state");
+            };
+            let accumulators = self.aggregates.restore(&row[n + 2..])?;
+            self.earliest_end = self.earliest_end.min(*end);
+            self.open.entry(key).or_default().push(Open {
+                start: *start,
+                end: *end,
+                accumulators,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl WindowGroupBy {
+    /// The arrival sequence of the next row, stored with the window state.
+    pub fn next_arrival(&self) -> i64 {
+        self.aggregates.next_arrival
+    }
+
+    pub fn resume_arrivals(&mut self, next: i64) {
+        self.aggregates.next_arrival = next;
+    }
+
+    pub fn new(keys: Vec<Arc<dyn PhysicalExpr>>, window_key: usize, aggregates: Aggregates, schema: SchemaRef) -> Self {
+        WindowGroupBy {
+            keys,
+            window_key,
+            aggregates,
+            schema,
+            groups: IndexMap::new(),
+            earliest_end: i64::MAX,
+        }
+    }
+
+    /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
+    pub fn prepare(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Prepared> {
+        prepare(&self.keys, &mut self.aggregates, batch, times)
+    }
+
+    /// Add one prepared row.
+    pub fn add(&mut self, prepared: &Prepared, row: usize) -> Result<()> {
+        let key = key_of(&prepared.keys, row)?;
+        if key[self.window_key].is_null() {
+            bail!("a GROUP BY window column is NULL");
+        }
+        if !self.groups.contains_key(&key) {
+            let end = window_end(&key[self.window_key])?;
+            self.earliest_end = self.earliest_end.min(end);
+            self.groups.insert(key.clone(), (end, self.aggregates.accumulators()?));
+        }
+        let (_, accumulators) = self.groups.get_mut(&key).unwrap();
+        Aggregates::update(accumulators, &prepared.inputs, row)
+    }
+
+    /// The lowest watermark that may close a window.
+    pub fn next_close(&self) -> i64 {
+        self.earliest_end.saturating_sub(1)
+    }
+
+    pub fn flush(&mut self, watermark: i64) -> Result<Option<(RecordBatch, Int64Array)>> {
+        if self.earliest_end - 1 > watermark {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        let mut times = Vec::new();
+        let mut keep = IndexMap::new();
+        for (key, (end, mut accumulators)) in std::mem::take(&mut self.groups) {
+            if end - 1 <= watermark {
+                let mut row = key;
+                row.extend(Aggregates::values(&mut accumulators)?);
+                rows.push(row);
+                times.push(end - 1);
+            } else {
+                keep.insert(key, (end, accumulators));
+            }
+        }
+        self.groups = keep;
+        self.earliest_end = self.groups.values().map(|(end, _)| *end).min().unwrap_or(i64::MAX);
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(output(&self.schema, rows, times)?))
+    }
+
+    pub fn snapshot(&mut self) -> Result<Vec<Vec<ScalarValue>>> {
+        let mut rows = Vec::new();
+        for (key, (end, accumulators)) in self.groups.iter_mut() {
+            let mut row = key.clone();
+            row.push(ScalarValue::Int64(Some(*end)));
+            row.extend(Aggregates::state(accumulators)?);
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    pub fn restore(&mut self, rows: Vec<Vec<ScalarValue>>) -> Result<()> {
+        let n = self.keys.len();
+        for row in rows {
+            let ScalarValue::Int64(Some(end)) = &row[n] else {
+                bail!("bad window state");
+            };
+            let accumulators = self.aggregates.restore(&row[n + 1..])?;
+            self.earliest_end = self.earliest_end.min(*end);
+            self.groups.insert(row[..n].to_vec(), (*end, accumulators));
+        }
+        Ok(())
+    }
+}
+
+/// Encode rows of values (all rows the same shape) with Arrow IPC.
+pub fn encode_rows(rows: &[Vec<ScalarValue>]) -> Result<Vec<u8>> {
+    let Some(first) = rows.first() else {
+        return Ok(Vec::new());
+    };
+    let columns = (0..first.len())
+        .map(|c| Ok(ScalarValue::iter_to_array(rows.iter().map(|r| r[c].clone()))?))
+        .collect::<Result<Vec<ArrayRef>>>()?;
+    let schema = Arc::new(Schema::new(
+        columns
+            .iter()
+            .enumerate()
+            .map(|(i, a)| Field::new(format!("c{i}"), a.data_type().clone(), true))
+            .collect::<Vec<_>>(),
+    ));
+    let batch = RecordBatch::try_new(schema.clone(), columns)?;
+    let mut out = Vec::new();
+    let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut out, &schema)?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    drop(writer);
+    Ok(out)
+}
+
+pub fn decode_rows(bytes: &[u8]) -> Result<Vec<Vec<ScalarValue>>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(bytes, None).context("read window state")?;
+    let mut rows = Vec::new();
+    for batch in reader {
+        let batch = batch?;
+        for r in 0..batch.num_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|c| ScalarValue::try_from_array(c, r))
+                    .collect::<datafusion::common::Result<_>>()?,
+            );
+        }
+    }
+    Ok(rows)
+}

@@ -4,19 +4,25 @@
 //! walks the plan and runs it continuously. A plan node that has no streaming
 //! operator yet is refused when the job is built.
 //!
-//! Stateless operators run on whole batches. From the first operator that reads
-//! or writes a state table onwards, rows run one at a time, so each event sees the
-//! state written by the events before it (the serial state owner of SQL.md).
+//! Stateless operators run on whole batches. Through operators that read or write a
+//! state table, rows run one at a time, so each event sees the state written by the
+//! events before it (the serial state owner of SQL.md). Window operators buffer rows
+//! and emit closed windows when the watermark advances (see [`crate::window`]).
+//! Rows carry their event times alongside them.
 
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
+use crate::window::{self, WindowAggregate, WindowGroupBy};
 use anyhow::{Result, anyhow, bail};
-use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, new_null_array};
-use datafusion::arrow::compute::{concat_batches, filter_record_batch};
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
-use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
+};
+use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, take};
+use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
+use datafusion::common::{DFSchema, NullHandling, ScalarValue};
 use datafusion::execution::SessionState;
+use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
@@ -38,6 +44,15 @@ struct Lookup {
     schema: SchemaRef,
 }
 
+/// `UNNEST` of one list column.
+struct Unnest {
+    column: usize,
+    /// For each output column, the input column it comes from.
+    dependencies: Vec<usize>,
+    null_handling: NullHandling,
+    schema: SchemaRef,
+}
+
 enum Op {
     Filter(Arc<dyn PhysicalExpr>),
     Project {
@@ -46,20 +61,66 @@ enum Op {
     },
     Lookup(Lookup),
     Merge(Arc<MergeDef>),
+    Unnest(Unnest),
+    Window(WindowAggregate),
+    GroupBy(WindowGroupBy),
 }
 
 impl Op {
-    fn stateful(&self) -> bool {
+    /// Runs one row at a time, in order.
+    fn row_wise(&self) -> bool {
         matches!(self, Op::Lookup(_) | Op::Merge(_))
     }
+
+    /// Holds rows until the watermark releases them.
+    fn buffers(&self) -> bool {
+        matches!(self, Op::Window(_) | Op::GroupBy(_))
+    }
+}
+
+/// Rows with each row's event time in milliseconds, when the source declares one.
+pub struct Rows {
+    pub batch: RecordBatch,
+    pub times: Option<Int64Array>,
+    /// The watermark before each row, from the source. `None` for rows a window emitted,
+    /// which all follow the watermark that emitted them.
+    pub watermarks: Option<Int64Array>,
+}
+
+impl Rows {
+    fn map(&self, batch: RecordBatch, f: impl Fn(&Int64Array) -> Result<Int64Array>) -> Result<Rows> {
+        Ok(Rows {
+            batch,
+            times: self.times.as_ref().map(&f).transpose()?,
+            watermarks: self.watermarks.as_ref().map(&f).transpose()?,
+        })
+    }
+
+    fn slice(&self, offset: usize, len: usize) -> Rows {
+        Rows {
+            batch: self.batch.slice(offset, len),
+            times: self.times.as_ref().map(|t| t.slice(offset, len)),
+            watermarks: self.watermarks.as_ref().map(|t| t.slice(offset, len)),
+        }
+    }
+}
+
+fn int64(array: ArrayRef) -> Int64Array {
+    array.as_primitive::<Int64Type>().clone()
 }
 
 /// The operators between one source table and one sink table.
 pub struct Pipeline {
     pub source: String,
     pub sink: String,
+    /// The position of its INSERT in the script, which names its stored window state.
+    pub insert: usize,
     ops: Vec<Op>,
     not_null: Vec<(usize, String)>,
+    /// Describes each window operator's query, stored with its state.
+    definitions: Vec<(usize, String)>,
+    /// The watermark the pipeline has seen; rows behind it are late for windows.
+    watermark: i64,
 }
 
 /// What a pipeline reads from the job's tables while being built.
@@ -68,6 +129,8 @@ struct Builder<'a> {
     job: &'a Job,
     /// State tables and MERGE views the pipeline uses.
     used: BTreeSet<String>,
+    /// (operator index, description) of each window operator.
+    definitions: Vec<(usize, String)>,
 }
 
 impl Pipeline {
@@ -83,6 +146,7 @@ impl Pipeline {
             state,
             job,
             used: BTreeSet::new(),
+            definitions: Vec::new(),
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -117,68 +181,248 @@ impl Pipeline {
             .filter(|(_, f)| !f.is_nullable())
             .map(|(i, f)| (i, f.name().clone()))
             .collect();
+        let definitions = builder.definitions;
+        if !definitions.is_empty() && job.tables[&source].event_time.is_none() {
+            bail!(
+                "INSERT INTO {}: a window needs event time; declare WATERMARK FOR on {source}",
+                sink.name
+            );
+        }
         let pipeline = Pipeline {
             source,
             sink: sink.name.clone(),
+            insert: 0,
             ops,
             not_null,
+            definitions,
+            watermark: i64::MIN,
         };
         Ok((pipeline, builder.used))
     }
 
-    /// Run one input batch through the pipeline.
-    pub fn process(&self, batch: &RecordBatch, store: &mut StateStore) -> Result<RecordBatch> {
-        let split = self.ops.iter().position(Op::stateful).unwrap_or(self.ops.len());
-        let mut batch = batch.clone();
+    /// Run input rows through the pipeline. Returns rows for the sink.
+    pub fn process(&mut self, rows: Rows, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+        self.run_from(0, rows, store)
+    }
+
+    /// Advance the watermark: window operators emit what it closes, and their output
+    /// continues through the operators after them. Returns rows for the sink.
+    pub fn advance(&mut self, watermark: i64, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+        self.advance_from(0, watermark, store)
+    }
+
+    /// Advance the watermark for the operators from `start` on. Rows from the source
+    /// reach no buffering operator before the first, so that is where the watermark
+    /// matters.
+    fn advance_from(&mut self, start: usize, watermark: i64, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+        if watermark <= self.watermark {
+            return Ok(Vec::new());
+        }
+        self.watermark = watermark;
+        let mut out = Vec::new();
+        for i in start..self.ops.len() {
+            let emitted = match &mut self.ops[i] {
+                Op::Window(w) => w.flush(watermark)?,
+                Op::GroupBy(g) => g.flush(watermark)?,
+                _ => None,
+            };
+            if let Some((batch, times)) = emitted {
+                let rows = Rows {
+                    batch,
+                    times: Some(times),
+                    watermarks: None,
+                };
+                out.extend(self.run_from(i + 1, rows, store)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn run_from(&mut self, start: usize, mut rows: Rows, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
         let last = self.ops.len() - 1;
-        for (i, op) in self.ops[..split].iter().enumerate() {
-            batch = self.run(op, batch, store, i == last)?;
+        let mut i = start;
+        while i < self.ops.len() {
+            if rows.batch.num_rows() == 0 {
+                return Ok(Vec::new());
+            }
+            if self.ops[i].buffers() {
+                return self.buffer(i, rows, store);
+            }
+            if self.ops[i].row_wise() {
+                // One row at a time through the stateful run, in input order. Known
+                // shortcoming: this costs throughput (roughly 10,000 events/s through a
+                // chain of lookups and MERGEs); batching rows whose keys do not collide
+                // would be next.
+                let end = (i..self.ops.len())
+                    .find(|&j| self.ops[j].buffers())
+                    .unwrap_or(self.ops.len());
+                let mut batches = Vec::with_capacity(rows.batch.num_rows());
+                let mut times = Vec::with_capacity(rows.batch.num_rows());
+                let mut watermarks = Vec::with_capacity(rows.batch.num_rows());
+                for row in 0..rows.batch.num_rows() {
+                    let mut one = rows.slice(row, 1);
+                    for j in i..end {
+                        one = self.run(j, one, store, j == last)?;
+                        if one.batch.num_rows() == 0 {
+                            break;
+                        }
+                    }
+                    if one.batch.num_rows() > 0 {
+                        if let Some(t) = &one.times {
+                            times.extend(t.values().iter().copied());
+                        }
+                        if let Some(w) = &one.watermarks {
+                            watermarks.extend(w.values().iter().copied());
+                        }
+                        batches.push(one.batch);
+                    }
+                }
+                let Some(first) = batches.first() else {
+                    return Ok(Vec::new());
+                };
+                rows = Rows {
+                    batch: concat_batches(&first.schema(), &batches)?,
+                    times: rows.times.as_ref().map(|_| Int64Array::from(times)),
+                    watermarks: rows.watermarks.as_ref().map(|_| Int64Array::from(watermarks)),
+                };
+                i = end;
+                continue;
+            }
+            rows = self.run(i, rows, store, i == last)?;
+            i += 1;
         }
-        if split == self.ops.len() {
-            return Ok(batch);
-        }
-        // One row at a time through the stateful part, in input order. Known shortcoming:
-        // this costs throughput (Arcstream's identity job runs about 10,000 events/s);
-        // batching rows whose keys do not collide would be the next step if it matters.
-        let schema = self.output_schema();
-        let mut out = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
-            let mut one = batch.slice(row, 1);
-            for (i, op) in self.ops.iter().enumerate().skip(split) {
-                one = self.run(op, one, store, i == last)?;
-                if one.num_rows() == 0 {
-                    break;
+        Ok(vec![rows.batch])
+    }
+
+    /// Give rows to buffering operator `i`. Each row is judged against the watermark
+    /// before it, so where that rises far enough to close a window, the windows are
+    /// emitted before the row is added.
+    fn buffer(&mut self, i: usize, rows: Rows, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+        let times = rows
+            .times
+            .as_ref()
+            .ok_or_else(|| anyhow!("a window needs event time"))?;
+        let prepared = match &mut self.ops[i] {
+            Op::Window(w) => w.prepare(&rows.batch, times)?,
+            Op::GroupBy(g) => g.prepare(&rows.batch, times)?,
+            _ => unreachable!(),
+        };
+        let mut out = Vec::new();
+        let mut late = 0;
+        for row in 0..rows.batch.num_rows() {
+            if let Some(watermarks) = &rows.watermarks {
+                let watermark = watermarks.value(row);
+                if watermark >= self.next_close(i) {
+                    out.extend(self.advance_from(i, watermark, store)?);
+                } else {
+                    self.watermark = self.watermark.max(watermark);
                 }
             }
-            if one.num_rows() > 0 {
-                out.push(one);
+            match &mut self.ops[i] {
+                Op::Window(w) => {
+                    if !w.add(&prepared, row, self.watermark)? {
+                        late += 1;
+                    }
+                }
+                Op::GroupBy(g) => g.add(&prepared, row)?,
+                _ => unreachable!(),
             }
         }
-        Ok(concat_batches(&schema, &out)?)
-    }
-
-    fn output_schema(&self) -> SchemaRef {
-        match self.ops.last() {
-            Some(Op::Project { schema, .. }) => schema.clone(),
-            _ => unreachable!("a pipeline ends with the sink projection"),
+        if late > 0 {
+            tracing::warn!(
+                rows = late,
+                sink = self.sink,
+                "dropped rows whose window had already closed"
+            );
         }
+        Ok(out)
     }
 
-    /// Run one operator. `last` marks the sink projection, where NOT NULL is checked.
-    fn run(&self, op: &Op, batch: RecordBatch, store: &mut StateStore, last: bool) -> Result<RecordBatch> {
-        Ok(match op {
+    /// The lowest watermark that closes a window in the operators from `start` on.
+    fn next_close(&self, start: usize) -> i64 {
+        self.ops[start..]
+            .iter()
+            .filter_map(|op| match op {
+                Op::Window(w) => Some(w.next_close()),
+                Op::GroupBy(g) => Some(g.next_close()),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(i64::MAX)
+    }
+
+    /// Window state to checkpoint: (key, bytes) per window operator.
+    pub fn snapshot(&mut self) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for (i, definition) in self.definitions.clone() {
+            let (rows, next_arrival) = match &mut self.ops[i] {
+                Op::Window(w) => (w.snapshot()?, w.next_arrival()),
+                Op::GroupBy(g) => (g.snapshot()?, g.next_arrival()),
+                _ => unreachable!(),
+            };
+            let key = format!("window/{}/{i}", self.insert);
+            out.push((format!("{key}/definition"), definition.into_bytes()));
+            out.push((format!("{key}/arrivals"), next_arrival.to_le_bytes().to_vec()));
+            out.push((key, window::encode_rows(&rows)?));
+        }
+        Ok(out)
+    }
+
+    /// Restore window state written by [`Self::snapshot`]. A changed query is refused,
+    /// as its stored state would be misread.
+    pub fn restore(&mut self, store: &StateStore) -> Result<()> {
+        for (i, definition) in self.definitions.clone() {
+            let key = format!("window/{}/{i}", self.insert);
+            let Some(stored) = store.meta(&format!("{key}/definition"))? else {
+                continue;
+            };
+            if stored != definition.as_bytes() {
+                bail!(
+                    "INSERT INTO {}: a window's query changed since its state was stored; it needs a new state directory",
+                    self.sink
+                );
+            }
+            let rows = window::decode_rows(&store.meta(&key)?.unwrap_or_default())?;
+            let arrivals = store
+                .meta(&format!("{key}/arrivals"))?
+                .ok_or_else(|| anyhow!("window state of INSERT INTO {} is incomplete", self.sink))?;
+            let next_arrival = i64::from_le_bytes(
+                arrivals
+                    .try_into()
+                    .map_err(|_| anyhow!("window state of INSERT INTO {} is damaged", self.sink))?,
+            );
+            match &mut self.ops[i] {
+                Op::Window(w) => {
+                    w.restore(rows)?;
+                    w.resume_arrivals(next_arrival);
+                }
+                Op::GroupBy(g) => {
+                    g.restore(rows)?;
+                    g.resume_arrivals(next_arrival);
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    /// Run one operator (not a window). `last` marks the sink projection, where NOT NULL
+    /// is checked.
+    fn run(&self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
+        let batch = &rows.batch;
+        Ok(match &self.ops[i] {
             Op::Filter(predicate) => {
-                let value = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+                let value = predicate.evaluate(batch)?.into_array(batch.num_rows())?;
                 let Some(mask) = value.as_any().downcast_ref::<BooleanArray>() else {
                     bail!("WHERE condition is not a boolean");
                 };
                 // A NULL condition does not keep the row (three-valued logic).
-                filter_record_batch(&batch, mask)?
+                rows.map(filter_record_batch(batch, mask)?, |t| Ok(int64(filter(t, mask)?)))?
             }
             Op::Project { exprs, schema } => {
                 let columns = exprs
                     .iter()
-                    .map(|e| e.evaluate(&batch)?.into_array(batch.num_rows()))
+                    .map(|e| e.evaluate(batch)?.into_array(batch.num_rows()))
                     .collect::<datafusion::common::Result<Vec<_>>>()?;
                 if last {
                     for (i, name) in &self.not_null {
@@ -191,11 +435,76 @@ impl Pipeline {
                     }
                 }
                 let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-                RecordBatch::try_new_with_options(schema.clone(), columns, &options)?
+                let projected = RecordBatch::try_new_with_options(schema.clone(), columns, &options)?;
+                rows.map(projected, |t| Ok(t.clone()))?
             }
-            Op::Lookup(lookup) => lookup.run(&batch, store)?,
-            Op::Merge(merge) => merge.apply(&batch, store)?,
+            Op::Lookup(lookup) => {
+                // One row in; an INNER JOIN without a match leaves none.
+                let looked_up = lookup.run(batch, store)?;
+                let n = looked_up.num_rows();
+                rows.map(looked_up, |t| Ok(t.slice(0, n)))?
+            }
+            Op::Merge(merge) => rows.map(merge.apply(batch, store)?, |t| Ok(t.clone()))?,
+            Op::Unnest(unnest) => unnest.run(&rows)?,
+            Op::Window(_) | Op::GroupBy(_) => unreachable!("windows buffer rows"),
         })
+    }
+}
+
+impl Unnest {
+    fn run(&self, input: &Rows) -> Result<Rows> {
+        let batch = &input.batch;
+        let list = batch.column(self.column);
+        let list = list
+            .as_list_opt::<i32>()
+            .ok_or_else(|| anyhow!("UNNEST needs a list column"))?;
+        // For each output row: the input row, and the element index (None for a NULL row).
+        let mut rows: Vec<u32> = Vec::new();
+        let mut elements: Vec<Option<u32>> = Vec::new();
+        for r in 0..batch.num_rows() {
+            let (start, end) = (list.value_offsets()[r] as u32, list.value_offsets()[r + 1] as u32);
+            let null = list.is_null(r);
+            let empty = !null && start == end;
+            if null || empty {
+                let keep = match self.null_handling {
+                    NullHandling::Drop => false,
+                    NullHandling::Preserve => null,
+                    NullHandling::PreserveAndExpandEmpty => true,
+                };
+                if keep {
+                    rows.push(r as u32);
+                    elements.push(None);
+                }
+                continue;
+            }
+            for e in start..end {
+                rows.push(r as u32);
+                elements.push(Some(e));
+            }
+        }
+        let rows = UInt32Array::from(rows);
+        let elements = UInt32Array::from(elements);
+        let columns = self
+            .dependencies
+            .iter()
+            .map(|&d| {
+                if d == self.column {
+                    take(list.values(), &elements, None)
+                } else {
+                    take(batch.column(d), &rows, None)
+                }
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+        let nullable = Arc::new(Schema::new(
+            self.schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new_with_options(nullable, columns, &options)?;
+        input.map(batch, |t| Ok(int64(take(t, &rows, None)?)))
     }
 }
 
@@ -320,8 +629,67 @@ impl Builder<'_> {
             }
             LogicalPlan::SubqueryAlias(alias) => self.build(&alias.input, ops),
             LogicalPlan::Join(join) => self.lookup(join, ops),
+            LogicalPlan::Aggregate(aggregate) => self.aggregate(aggregate, ops),
+            LogicalPlan::Unnest(unnest) => {
+                let source = self.build(&unnest.input, ops)?;
+                let [(column, list)] = unnest.list_type_columns.as_slice() else {
+                    bail!("UNNEST of exactly one list column is supported");
+                };
+                if !unnest.struct_type_columns.is_empty()
+                    || list.depth != 1
+                    || unnest.options.recursions.iter().any(|r| r.depth != 1)
+                {
+                    bail!("UNNEST of exactly one list column, one level deep, is supported");
+                }
+                ops.push(Op::Unnest(Unnest {
+                    column: *column,
+                    dependencies: unnest.dependency_indices.clone(),
+                    null_handling: unnest.options.null_handling,
+                    schema: Arc::new(unnest.schema.as_arrow().clone()),
+                }));
+                Ok(source)
+            }
             other => bail!("not supported yet: {}", other.display()),
         }
+    }
+
+    /// `GROUP BY` with a window (`SESSION`/`TUMBLE`) or a window column.
+    fn aggregate(&mut self, aggregate: &datafusion::logical_expr::Aggregate, ops: &mut Vec<Op>) -> Result<String> {
+        let source = self.build(&aggregate.input, ops)?;
+        let input = aggregate.input.schema();
+        let mut kind = None;
+        let mut window_at = 0;
+        let mut window_key = None;
+        let mut keys = Vec::new();
+        for (i, group) in aggregate.group_expr.iter().enumerate() {
+            if let Expr::GroupingSet(_) = group {
+                bail!("GROUPING SETS, ROLLUP and CUBE are not supported");
+            }
+            if let Some(k) = window::window_kind(group)? {
+                if kind.replace(k).is_some() {
+                    bail!("a GROUP BY may have only one window");
+                }
+                window_at = i;
+                continue;
+            }
+            if group.get_type(input.as_ref())? == window::window_type() {
+                window_key = Some(keys.len());
+            }
+            keys.push(self.compile(group, input)?);
+        }
+        let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input)?;
+        let schema = Arc::new(aggregate.schema.as_arrow().clone());
+        let op = match (kind, window_key) {
+            (Some(kind), _) => Op::Window(WindowAggregate::new(kind, keys, window_at, aggregates, schema)),
+            (None, Some(window_key)) => Op::GroupBy(WindowGroupBy::new(keys, window_key, aggregates, schema)),
+            (None, None) => bail!(
+                "GROUP BY needs a window (SESSION or TUMBLE) or a window column; continuously updated aggregates are not supported yet"
+            ),
+        };
+        let description = format!("{}", LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema());
+        self.definitions.push((ops.len(), description));
+        ops.push(op);
+        Ok(source)
     }
 
     /// A stream LEFT or INNER JOIN a state table on its whole primary key.

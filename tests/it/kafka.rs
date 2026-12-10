@@ -21,7 +21,7 @@ async fn produce_json(client: &Client, topic: &str, values: &[serde_json::Value]
         .iter()
         .map(|v| Record {
             offset: 0,
-            timestamp: 1_000,
+            timestamp: crate::now_ms(),
             key: None,
             value: Some(Bytes::from(v.to_string())),
         })
@@ -209,7 +209,7 @@ async fn reads_lz4_compressed_batches() {
             timestamp_type: TimestampType::Creation,
             offset: i,
             sequence: i as i32,
-            timestamp: 1_000,
+            timestamp: crate::now_ms(),
             key: None,
             value: Some(Bytes::from(event(i as u64, "click").to_string())),
             headers: Default::default(),
@@ -434,7 +434,7 @@ async fn a_record_that_is_not_exactly_one_json_object_fails() {
         client.partitions(&input, true).await.unwrap();
         let record = Record {
             offset: 0,
-            timestamp: 0,
+            timestamp: crate::now_ms(),
             key: None,
             value: Some(Bytes::from(bad)),
         };
@@ -496,7 +496,7 @@ async fn a_partition_missing_from_the_checkpoint_is_read_from_the_start() {
         let records: Vec<Record> = ids
             .map(|i| Record {
                 offset: 0,
-                timestamp: 0,
+                timestamp: crate::now_ms(),
                 key: None,
                 value: Some(Bytes::from(event(i, "click").to_string())),
             })
@@ -507,7 +507,7 @@ async fn a_partition_missing_from_the_checkpoint_is_read_from_the_start() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = koral::state::StateStore::open(dir.path()).unwrap();
     let offsets = koral::state::Offsets::from([("events".to_string(), std::collections::BTreeMap::from([(0, 3)]))]);
-    store.checkpoint(&offsets).unwrap();
+    store.checkpoint(&offsets, &[]).unwrap();
     drop(store);
     let job = script(&input, &output, true).replace("'earliest-offset'", "'latest-offset'");
     let report = run_bounded(&job, dir.path()).await;
@@ -528,7 +528,7 @@ async fn writes_to_brand_new_topics_succeed() {
         for partition in 0..3 {
             let record = Record {
                 offset: 0,
-                timestamp: 0,
+                timestamp: crate::now_ms(),
                 key: None,
                 value: Some(Bytes::from_static(b"{}")),
             };
@@ -566,4 +566,226 @@ async fn create_topic_without_waiting(name: &str, partitions: i32) {
     ResponseHeader::decode(&mut body, CreateTopicsResponse::header_version(5)).unwrap();
     let response = CreateTopicsResponse::decode(&mut body, 5).unwrap();
     assert_eq!(response.topics[0].error_code, 0, "create topic {name}");
+}
+
+#[tokio::test]
+async fn reads_record_metadata_and_generated_columns() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("meta"));
+    let written = crate::now_ms();
+    client.partitions(&input, true).await.unwrap();
+    let records: Vec<Record> = [event(1, "click"), event(2, "view")]
+        .iter()
+        .map(|v| Record {
+            offset: 0,
+            timestamp: written,
+            key: None,
+            value: Some(Bytes::from(v.to_string())),
+        })
+        .collect();
+    client.produce(&input, 0, &records).await.unwrap();
+    let b = broker();
+    let script = format!(
+        "CREATE TABLE events (
+           event_id STRING NOT NULL, tenant_id STRING NOT NULL,
+           shouting STRING GENERATED ALWAYS AS (UPPER(tenant_id)) STORED,
+           seq BIGINT METADATA FROM 'offset',
+           part INT METADATA FROM 'partition' VIRTUAL,
+           written TIMESTAMP(3) METADATA FROM 'timestamp'
+         ) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TABLE out (event_id STRING, shouting STRING, seq BIGINT, part INT, written BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO out SELECT event_id, shouting, seq, part, CAST(written AS BIGINT) FROM events;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(&script, dir.path()).await;
+    assert_eq!(
+        read_all(&client, &output).await,
+        [
+            serde_json::json!({"event_id": "e1", "shouting": "T1", "seq": 0, "part": 0, "written": written}),
+            serde_json::json!({"event_id": "e2", "shouting": "T2", "seq": 1, "part": 0, "written": written}),
+        ]
+    );
+}
+
+async fn produce_to(client: &Client, topic: &str, partition: i32, values: &[serde_json::Value]) {
+    let records: Vec<Record> = values
+        .iter()
+        .map(|v| Record {
+            offset: 0,
+            timestamp: crate::now_ms(),
+            key: None,
+            value: Some(Bytes::from(v.to_string())),
+        })
+        .collect();
+    client.produce(topic, partition, &records).await.unwrap();
+}
+
+/// A row of the window tests' source: key and event time in minutes past 10:00.
+fn at(k: &str, minute: u32) -> serde_json::Value {
+    serde_json::json!({"k": k, "ts": format!("2026-12-09T{:02}:{:02}:00", 10 + minute / 60, minute % 60)})
+}
+
+fn window_job(input: &str, output: &str, group: &str, bounded: bool) -> String {
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    format!(
+        "CREATE TABLE events (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+         CREATE TABLE out (k STRING, n BIGINT, start_at STRING)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         CREATE VIEW w AS SELECT k, {group} AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+         INSERT INTO out SELECT k, n, CAST(w.start AS STRING) FROM w;",
+        b = broker()
+    )
+}
+
+fn sorted(mut rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    rows.sort_by_key(|r| r.to_string());
+    rows
+}
+
+fn window_row(k: &str, n: i64, start: &str) -> serde_json::Value {
+    serde_json::json!({"k": k, "n": n, "start_at": format!("2026-12-09T{start}:00")})
+}
+
+#[tokio::test]
+async fn tumbling_windows_close_as_event_time_passes() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    produce_json(
+        &client,
+        &input,
+        &[at("a", 1), at("b", 3), at("a", 9), at("a", 10), at("b", 25)],
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(
+        &window_job(&input, &output, "TUMBLE(INTERVAL '10 minutes')", true),
+        dir.path(),
+    )
+    .await;
+    assert_eq!(
+        sorted(read_all(&client, &output).await),
+        sorted(vec![
+            window_row("a", 2, "10:00"),
+            window_row("b", 1, "10:00"),
+            window_row("a", 1, "10:10"),
+            window_row("b", 1, "10:20"),
+        ])
+    );
+}
+
+/// A partition that has had no data yet holds the watermark back, so a backlog in one
+/// partition does not make another partition's rows late.
+#[tokio::test]
+async fn every_partition_holds_back_the_watermark() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    create_topic(&input, 2).await;
+    let hours: Vec<_> = (0..10).map(|i| at("a", i * 20)).collect();
+    produce_to(&client, &input, 0, &hours).await;
+    produce_to(&client, &input, 1, &[at("b", 0), at("b", 1)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(
+        &window_job(&input, &output, "SESSION(INTERVAL '30 minutes')", true),
+        dir.path(),
+    )
+    .await;
+    assert_eq!(
+        sorted(read_all(&client, &output).await),
+        sorted(vec![window_row("a", 10, "10:00"), window_row("b", 2, "10:00")])
+    );
+}
+
+/// Run an unbounded job until its rows are read, then stop it cleanly.
+async fn run_then_stop(script: &str, dir: &std::path::Path, rows: u64) {
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(script).await.unwrap();
+    let config = config(dir, 100);
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop.send(true).unwrap();
+    let report = running.await.unwrap().unwrap();
+    assert_eq!(report.rows_read, rows, "the job read its input before it was stopped");
+}
+
+/// Open windows restored from a checkpoint are emitted when the restarted source is
+/// already at its bounded end.
+#[tokio::test]
+async fn restored_windows_close_when_the_source_is_already_finished() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    produce_json(&client, &input, &[at("a", 0), at("a", 5)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let group = "SESSION(INTERVAL '30 minutes')";
+    run_then_stop(&window_job(&input, &output, group, false), dir.path(), 2).await;
+    assert!(read_all(&client, &output).await.is_empty(), "the session is still open");
+    run_bounded(&window_job(&input, &output, group, true), dir.path()).await;
+    assert_eq!(read_all(&client, &output).await, [window_row("a", 2, "10:00")]);
+}
+
+/// Two INSERTs into one sink keep their window state apart across a restart.
+#[tokio::test]
+async fn inserts_into_one_sink_keep_their_own_window_state() {
+    let client = Client::new(&broker());
+    let (first, second, output) = (topic("first"), topic("second"), topic("windows"));
+    let script = |bounded: bool| {
+        let bounded = if bounded {
+            ", 'scan.bounded.mode' = 'latest-offset'"
+        } else {
+            ""
+        };
+        format!(
+            "CREATE TABLE first (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{first}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE second (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{second}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE out (k STRING, n BIGINT, start_at STRING)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW w1 AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n FROM first GROUP BY k, w;
+             CREATE VIEW w2 AS SELECT k, SESSION(INTERVAL '10 minutes') AS w, COUNT(*) AS n FROM second GROUP BY k, w;
+             INSERT INTO out SELECT k, n, CAST(w.start AS STRING) FROM w1;
+             INSERT INTO out SELECT k, n, CAST(w.start AS STRING) FROM w2;",
+            b = broker()
+        )
+    };
+    produce_json(&client, &first, &[at("a", 0)]).await;
+    produce_json(&client, &second, &[at("b", 0)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    run_then_stop(&script(false), dir.path(), 2).await;
+    produce_json(&client, &first, &[at("a", 20)]).await;
+    produce_json(&client, &second, &[at("b", 5)]).await;
+    run_bounded(&script(true), dir.path()).await;
+    assert_eq!(
+        sorted(read_all(&client, &output).await),
+        sorted(vec![window_row("a", 2, "10:00"), window_row("b", 2, "10:00")])
+    );
+}
+
+#[tokio::test]
+async fn a_written_table_may_not_declare_source_columns() {
+    let (input, output) = (topic("events"), topic("out"));
+    let b = broker();
+    let script = format!(
+        "CREATE TABLE events (k STRING) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+           'properties.bootstrap.servers' = '{b}', 'scan.bounded.mode' = 'latest-offset');
+         CREATE TABLE out (k STRING, seq BIGINT METADATA FROM 'offset')
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO out SELECT k, 1 FROM events;"
+    );
+    Client::new(&b).partitions(&input, true).await.unwrap();
+    let job = koral::plan(&script).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let dir = tempfile::tempdir().unwrap();
+    let err = koral::run(job, &config(dir.path(), 100), stopped).await.unwrap_err();
+    assert!(err.to_string().contains("apply to sources"), "{err}");
 }

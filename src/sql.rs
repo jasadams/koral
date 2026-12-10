@@ -5,7 +5,7 @@
 //! rather than ignored.
 
 use anyhow::{Context, Result, anyhow, bail};
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::TableReference;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::logical_expr::LogicalPlan;
@@ -27,6 +27,30 @@ pub struct TableDef {
     pub options: BTreeMap<String, String>,
     /// Column indexes of a state table's primary key; `None` for a Kafka table.
     pub primary_key: Option<Vec<usize>>,
+    /// Where each column's value comes from (Kafka tables).
+    pub columns: Vec<ColumnSource>,
+    /// The event-time column and watermark, from `WATERMARK FOR column AS expression`.
+    pub event_time: Option<EventTime>,
+}
+
+/// Where a source column's value comes from.
+#[derive(Debug, Clone)]
+pub enum ColumnSource {
+    /// A field of the record's JSON value.
+    Value,
+    /// Record metadata: `offset`, `partition` or `timestamp` (`METADATA FROM 'key'`).
+    Metadata(String),
+    /// Computed from the row's other columns (`GENERATED ALWAYS AS (expression)`).
+    Generated(datafusion::logical_expr::Expr),
+}
+
+/// `WATERMARK FOR column AS expression`.
+#[derive(Debug, Clone)]
+pub struct EventTime {
+    /// The event-time column: a `TIMESTAMP(p)` with `p` from 0 to 3.
+    pub column: usize,
+    /// The watermark: how far event time is known to be complete.
+    pub watermark: datafusion::logical_expr::Expr,
 }
 
 impl TableDef {
@@ -57,6 +81,7 @@ pub struct Job {
 pub async fn plan(script: &str) -> Result<Job> {
     reject_unsupported_extensions(script)?;
     let context = SessionContext::new();
+    crate::window::register(&context);
     let mut tables = BTreeMap::new();
     let mut merges = BTreeMap::new();
     let mut inserts = Vec::new();
@@ -73,15 +98,22 @@ pub async fn plan(script: &str) -> Result<Job> {
             merges.insert(merge.name.clone(), Arc::new(merge));
             continue;
         }
+        if words.starts_with(&["CREATE", "TABLE"]) || words.starts_with(&["CREATE", "TEMPORARY", "TABLE"]) {
+            // Parse without the source clauses the SQL parser does not know.
+            let source = extract_source_clauses(&text)?;
+            let mut statements = Parser::parse_sql(&GenericDialect {}, &source.text).context("parse SQL")?;
+            let (Some(Statement::CreateTable(create)), true) = (statements.pop(), statements.is_empty()) else {
+                bail!("CREATE TABLE could not be parsed");
+            };
+            let def = create_kafka_table(&context, create, source).await?;
+            tables.insert(def.name.clone(), def);
+            continue;
+        }
         let mut statements = Parser::parse_sql(&GenericDialect {}, &text).context("parse SQL")?;
         let Some(statement) = statements.pop() else {
             continue;
         };
         match statement {
-            Statement::CreateTable(create) => {
-                let def = create_kafka_table(&context, create).await?;
-                tables.insert(def.name.clone(), def);
-            }
             statement @ Statement::CreateView { .. } => {
                 context.sql(&statement.to_string()).await.context("view")?;
             }
@@ -202,7 +234,136 @@ async fn register_columns(context: &SessionContext, name: &str, create: CreateTa
     Ok(schema)
 }
 
-async fn create_kafka_table(context: &SessionContext, mut create: CreateTable) -> Result<TableDef> {
+/// A CREATE TABLE with its `WATERMARK FOR` and `METADATA FROM` clauses taken out.
+struct SourceClauses {
+    text: String,
+    /// (event-time column, watermark expression SQL)
+    watermark: Option<(String, String)>,
+    /// (column, metadata key)
+    metadata: Vec<(String, String)>,
+}
+
+/// Take `WATERMARK FOR column AS expression` and `METADATA FROM 'key' [VIRTUAL]` out of a
+/// CREATE TABLE's column list, slicing the original text so nothing else changes.
+fn extract_source_clauses(text: &str) -> Result<SourceClauses> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let tokens = tokenize(text)?;
+    let words = non_space(&tokens);
+    let mut cut: Vec<(usize, usize)> = Vec::new();
+    let mut watermark = None;
+    let mut metadata = Vec::new();
+    let mut depth = 0;
+    // The first word of the column definition being read, and the previous top-level comma.
+    let mut column: Option<String> = None;
+    let mut comma: Option<usize> = None;
+    let mut i = 0;
+    while i < words.len() {
+        let (token, at) = &tokens[words[i]];
+        match token {
+            Token::LParen => {
+                depth += 1;
+                if depth == 1 {
+                    column = None;
+                }
+            }
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 1 => {
+                comma = Some(*at);
+                column = None;
+            }
+            Token::Word(w) if depth == 1 && column.is_none() && !is_keyword(token, "WATERMARK") => {
+                column = Some(if w.quote_style.is_some() {
+                    w.value.clone()
+                } else {
+                    w.value.to_lowercase()
+                });
+            }
+            _ if depth == 1 && is_keyword(token, "WATERMARK") && column.is_none() => {
+                // WATERMARK FOR column AS expression, up to the next top-level comma or ')'.
+                let for_word = words.get(i + 1).map(|&w| &tokens[w].0);
+                let Some(Token::Word(col)) = words.get(i + 2).map(|&w| &tokens[w].0) else {
+                    bail!("WATERMARK FOR needs a column");
+                };
+                if !for_word.is_some_and(|t| is_keyword(t, "FOR"))
+                    || !words.get(i + 3).is_some_and(|&w| is_keyword(&tokens[w].0, "AS"))
+                {
+                    bail!("expected WATERMARK FOR column AS expression");
+                }
+                let start = tokens[words[i + 4]].1;
+                let mut j = i + 4;
+                let mut inner = 0;
+                while j < words.len() {
+                    match &tokens[words[j]].0 {
+                        Token::LParen => inner += 1,
+                        Token::RParen if inner == 0 => break,
+                        Token::RParen => inner -= 1,
+                        Token::Comma if inner == 0 => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let end = tokens
+                    .get(words.get(j).copied().unwrap_or(tokens.len()))
+                    .map_or(text.len(), |t| t.1);
+                let column_name = if col.quote_style.is_some() {
+                    col.value.clone()
+                } else {
+                    col.value.to_lowercase()
+                };
+                if watermark
+                    .replace((column_name, text[start..end].trim().to_string()))
+                    .is_some()
+                {
+                    bail!("a table may declare only one WATERMARK");
+                }
+                // Remove the clause and the comma before it.
+                cut.push((comma.unwrap_or(*at), end));
+                i = j;
+                continue;
+            }
+            _ if depth == 1 && is_keyword(token, "METADATA") => {
+                let Some(Token::SingleQuotedString(key)) = words.get(i + 2).map(|&w| &tokens[w].0) else {
+                    bail!("expected METADATA FROM 'key'");
+                };
+                if !words.get(i + 1).is_some_and(|&w| is_keyword(&tokens[w].0, "FROM")) {
+                    bail!("expected METADATA FROM 'key'");
+                }
+                let mut last = i + 2;
+                if words.get(i + 3).is_some_and(|&w| is_keyword(&tokens[w].0, "VIRTUAL")) {
+                    last = i + 3;
+                }
+                let end = tokens.get(words[last] + 1).map_or(text.len(), |t| t.1);
+                let column_name = column
+                    .clone()
+                    .ok_or_else(|| anyhow!("METADATA FROM must follow a column"))?;
+                metadata.push((column_name, key.clone()));
+                cut.push((*at, end));
+                i = last + 1;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut clean = String::new();
+    let mut from = 0;
+    for (start, end) in cut {
+        clean.push_str(&text[from..start]);
+        from = end;
+    }
+    clean.push_str(&text[from..]);
+    Ok(SourceClauses {
+        text: clean,
+        watermark,
+        metadata,
+    })
+}
+
+async fn create_kafka_table(
+    context: &SessionContext,
+    mut create: CreateTable,
+    source: SourceClauses,
+) -> Result<TableDef> {
     let name = table_name(&create.name)?;
     let options = match std::mem::take(&mut create.table_options) {
         CreateTableOptions::With(options) => options_map(&name, options)?,
@@ -216,12 +377,95 @@ async fn create_kafka_table(context: &SessionContext, mut create: CreateTable) -
     if Statement::CreateTable(create.clone()).to_string() != plain {
         bail!("table {name}: only columns and WITH options are supported (no constraints, AS, LIKE or other clauses)");
     }
+    // Generated columns: keep the expression, give DataFusion the plain column.
+    let mut generated = Vec::new();
+    for column in &mut create.columns {
+        let mut kept = Vec::new();
+        for option in std::mem::take(&mut column.options) {
+            match option.option {
+                ColumnOption::Generated {
+                    generation_expr: Some(expr),
+                    ..
+                } => generated.push((ident(&column.name), expr.to_string())),
+                other => kept.push(datafusion::sql::sqlparser::ast::ColumnOptionDef {
+                    name: option.name,
+                    option: other,
+                }),
+            }
+        }
+        column.options = kept;
+    }
     let schema = register_columns(context, &name, create).await?;
+    let df_schema =
+        datafusion::common::DFSchema::try_from_qualified_schema(TableReference::bare(name.clone()), &schema)?;
+    let state = context.state();
+    let mut columns = vec![ColumnSource::Value; schema.fields().len()];
+    let index = |column: &str| {
+        schema
+            .index_of(column)
+            .map_err(|_| anyhow!("table {name}: {column} is not a column"))
+    };
+    for (column, key) in &source.metadata {
+        let i = index(column)?;
+        let expected = match key.as_str() {
+            "offset" => DataType::Int64,
+            "partition" => DataType::Int32,
+            "timestamp" => DataType::Timestamp(TimeUnit::Millisecond, None),
+            other => bail!(
+                "table {name}: METADATA FROM '{other}' is not supported; use 'offset', 'partition' or 'timestamp'"
+            ),
+        };
+        let declared = schema.field(i).data_type();
+        if declared.is_nested() || !datafusion::arrow::compute::can_cast_types(&expected, declared) {
+            bail!("table {name}: column {column} cannot hold metadata '{key}' ({expected})");
+        }
+        columns[i] = ColumnSource::Metadata(key.clone());
+    }
+    for (column, sql) in &generated {
+        let i = index(column)?;
+        let expr = state
+            .create_logical_expr(sql, &df_schema)
+            .with_context(|| format!("table {name}: generated column {column}"))?;
+        // Generated columns are computed from the record's own fields and metadata.
+        if let Some(other) = expr.column_refs().into_iter().find(|c| {
+            generated
+                .iter()
+                .any(|(g, _)| index(g).ok() == schema.index_of(&c.name).ok())
+        }) {
+            bail!(
+                "table {name}: generated column {column} refers to generated column {}; refer to the columns it is computed from",
+                other.name
+            );
+        }
+        columns[i] = ColumnSource::Generated(expr);
+    }
+    let event_time = match &source.watermark {
+        None => None,
+        Some((column, sql)) => {
+            let i = index(column)?;
+            // As in Flink, which refuses a bare TIMESTAMP (TIMESTAMP(6)) here.
+            if !matches!(
+                schema.field(i).data_type(),
+                DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, _)
+            ) {
+                bail!(
+                    "table {name}: the event-time column {column} must be TIMESTAMP(p) with p from 0 to 3, not {}",
+                    schema.field(i).data_type()
+                );
+            }
+            let watermark = state
+                .create_logical_expr(sql, &df_schema)
+                .with_context(|| format!("table {name}: WATERMARK expression"))?;
+            Some(EventTime { column: i, watermark })
+        }
+    };
     Ok(TableDef {
         name,
         schema,
         options,
         primary_key: None,
+        columns,
+        event_time,
     })
 }
 
@@ -306,10 +550,12 @@ async fn create_state_table(context: &SessionContext, text: &str) -> Result<Tabl
     context.deregister_table(reference.clone())?;
     context.register_table(reference, Arc::new(EmptyTable::new(schema.clone())))?;
     Ok(TableDef {
+        columns: vec![ColumnSource::Value; schema.fields().len()],
         name,
         schema,
         options: BTreeMap::new(),
         primary_key: Some(key),
+        event_time: None,
     })
 }
 
@@ -373,8 +619,7 @@ async fn create_merge_view(
     Ok(def)
 }
 
-/// Koral extensions whose execution has not been built yet, and Flink SQL hints,
-/// which would otherwise be dropped as comments.
+/// Flink SQL hints, which would otherwise be dropped as comments.
 fn reject_unsupported_extensions(script: &str) -> Result<()> {
     use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
     let tokens = Tokenizer::new(&GenericDialect {}, script)
@@ -385,20 +630,6 @@ fn reject_unsupported_extensions(script: &str) -> Result<()> {
         .any(|t| matches!(t, Token::Whitespace(Whitespace::MultiLineComment(c)) if c.starts_with('+')))
     {
         bail!("SQL hints (/*+ ... */) are not supported");
-    }
-    // Compare keyword sequences, so names, strings and comments cannot match.
-    let words: Vec<String> = tokens
-        .into_iter()
-        .filter_map(|t| match t {
-            Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_uppercase()),
-            Token::Whitespace(_) => None,
-            _ => Some(String::new()),
-        })
-        .collect();
-    for (sequence, feature) in [(&["WATERMARK", "FOR"][..], "event time (WATERMARK FOR)")] {
-        if words.windows(sequence.len()).any(|w| w == sequence) {
-            bail!("{feature} is not supported yet");
-        }
     }
     Ok(())
 }
@@ -554,14 +785,54 @@ mod tests {
             "kind STRING)",
             "kind STRING, ts TIMESTAMP(3), WATERMARK FOR ts AS ts - INTERVAL '5' SECOND)",
         );
-        let err = plan(&watermark).await.err().unwrap().to_string();
-        assert!(err.contains("not supported yet"), "{err}");
+        let job = plan(&watermark).await.map_err(|e| format!("{e:#}")).unwrap();
+        assert!(job.tables["events"].event_time.is_some());
         assert!(plan("CREATE TABLE t (a INT) WITH ('x' = 'y');").await.is_err());
         let merge_view = SCRIPT.replace(
             "INSERT INTO",
             "CREATE VIEW v AS MERGE INTO out USING events ON true; INSERT INTO",
         );
         assert!(plan(&merge_view).await.err().unwrap().to_string().contains("MERGE"));
+    }
+
+    #[tokio::test]
+    async fn checks_source_clauses() {
+        let with = |columns: &str| SCRIPT.replace("kind STRING)", &format!("kind STRING, {columns})"));
+        let job = plan(&with(
+            "ts TIMESTAMP(3), seq BIGINT METADATA FROM 'offset', p INT METADATA FROM 'partition' VIRTUAL, \
+             note STRING GENERATED ALWAYS AS ('WATERMARK FOR ts AS ts') STORED, WATERMARK FOR ts AS ts - INTERVAL '1' SECOND",
+        ))
+        .await
+        .unwrap();
+        let events = &job.tables["events"];
+        assert!(matches!(&events.columns[4], ColumnSource::Metadata(k) if k == "offset"));
+        assert!(matches!(&events.columns[5], ColumnSource::Metadata(k) if k == "partition"));
+        // Clause keywords inside a string literal are left alone.
+        assert!(matches!(&events.columns[6], ColumnSource::Generated(e) if e.to_string().contains("WATERMARK FOR")));
+        assert_eq!(events.event_time.as_ref().unwrap().column, 3);
+        for (columns, reason) in [
+            ("seq BIGINT METADATA FROM 'headers'", "'headers' is not supported"),
+            ("seq ARRAY<STRING> METADATA FROM 'offset'", "cannot hold metadata"),
+            (
+                "a BIGINT GENERATED ALWAYS AS (b + 1) STORED, b BIGINT GENERATED ALWAYS AS (id) STORED",
+                "refers to generated column b",
+            ),
+            (
+                "a BIGINT GENERATED ALWAYS AS (a + 1) STORED",
+                "refers to generated column a",
+            ),
+            ("ts STRING, WATERMARK FOR ts AS ts", "TIMESTAMP"),
+            ("ts TIMESTAMP, WATERMARK FOR ts AS ts", "TIMESTAMP(p)"),
+            ("ts TIMESTAMP(3), WATERMARK FOR other AS ts", "other"),
+            (
+                "ts TIMESTAMP(3), WATERMARK FOR ts AS ts, WATERMARK FOR ts AS ts",
+                "WATERMARK",
+            ),
+        ] {
+            let err = plan(&with(columns)).await.err().map(|e| format!("{e:#}"));
+            let err = err.unwrap_or_else(|| panic!("{columns} should be refused"));
+            assert!(err.contains(reason), "{columns}: {err}");
+        }
     }
 
     #[tokio::test]

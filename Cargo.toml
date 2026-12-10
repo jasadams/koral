@@ -13,6 +13,7 @@ bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 datafusion = { version = "56", default-features = false, features = ["sql", "nested_expressions", "crypto_expressions", "datetime_expressions", "encoding_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "math_expressions", "recursive_protection"] }
 futures = "0.3.34"
+indexmap = "2"
 kafka-protocol = { version = "0.18", default-features = false, features = ["broker", "client", "messages_enums", "gzip", "snappy"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
 redb = "5"
@@ -32,3 +33,8 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "fra
 serde_json = "1.0.157"
 tempfile = "3.27.0"
 uuid = { version = "1.29.3", features = ["v4"] }
+
+# Line numbers only: panics and backtraces keep their locations, and the test build
+# (DataFusion is large) stays small enough for CI runners' disks.
+[profile.dev]
+debug = "line-tables-only"

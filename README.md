@@ -14,16 +14,18 @@ checkpoints and, as they are built, state tables, windows and aggregates.
 ## Status
 
 Koral is being rebuilt from scratch (the previous engine, a port of Flink's internals,
-is archived as git tag `archive/flink-port-2026-11`). It is built in milestones, each
-proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s pipeline:
+is archived as git tag `archive/flink-port-2026-11`). It is built in milestones. What
+each adds is defined by [SQL.md](SQL.md) and tested on its own terms; jobs from
+[Arcstream](https://github.com/jasadams/arcstream), a demo application, serve as
+realistic example workloads along the way:
 
-| Milestone | What it adds | Proven by | State |
+| Milestone | What it adds | Example workload | State |
 | --- | --- | --- | --- |
 | 1 | Kafka in and out, JSON, `WHERE` and projections with any DataFusion function, checkpointed offsets | Arcstream's `unified` and `merges` jobs | **Done** |
 | 2 | `CREATE STATE TABLE`, key lookups, `MERGE ... RETURNING`, durable state | Arcstream's `identity` job | **Done** |
-| 3 | Event time (`WATERMARK FOR`), session windows, grouped `FIRST_VALUE`/`LAST_VALUE`, `ARRAY_AGG`, `UNNEST` | Arcstream's `sessions` job | Next |
-| 4 | Registered Rust functions, timer windows | Arcstream's `profiles` jobs | |
-| 5 | Arcstream running on Koral instead of Flink | Data reaching FlareDB and the query API | |
+| 3 | Event time (`WATERMARK FOR`), session windows, grouped `FIRST_VALUE`/`LAST_VALUE`, `ARRAY_AGG`, `UNNEST` | Arcstream's `sessions` job | **Done** |
+| 4 | Registered Rust functions, timer windows | Arcstream's `profiles` jobs | Next |
+| 5 | A complete multi-job application running on Koral | Arcstream end to end | |
 
 **What runs today:**
 
@@ -35,8 +37,20 @@ proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s p
   - `scan.startup.mode` (`earliest-offset` or `latest-offset`);
   - `scan.bounded.mode` (`latest-offset`, for jobs that finish);
   - `sink.partitioner` (`fixed`, Flink's default, or `round-robin`).
+- **Source columns:** besides the JSON fields, a table that is read may declare
+  - computed columns: `name TYPE GENERATED ALWAYS AS (expression) STORED`, computed from the record's fields and metadata;
+  - record metadata: `name TYPE METADATA FROM 'offset' | 'partition' | 'timestamp' [VIRTUAL]`;
+  - event time: `WATERMARK FOR column AS expression`, on a `TIMESTAMP(p)` column with `p` from 0 to 3, as in Flink. The watermark is the highest value of the expression seen per partition, and the lowest of those across partitions; a bounded source moves it to the end of time when it finishes.
 - **Views:** `CREATE VIEW`.
 - **Queries:** any number of `INSERT INTO sink SELECT ... FROM source [WHERE ...]`. Every scalar function DataFusion provides works, the select list binds to the sink by position, and a value is cast to the sink's column type where needed.
+- **Windows:** `GROUP BY keys, SESSION(INTERVAL ...) AS w` or `TUMBLE(INTERVAL ...)` on a source with `WATERMARK FOR`.
+  - Every DataFusion aggregate works, with `ORDER BY`, `FILTER (WHERE ...)` and `DISTINCT`, for example `FIRST_VALUE(x ORDER BY seq)`, `LAST_VALUE`, `ARRAY_AGG`, `COUNT`, `MAX`.
+  - Grouped `FIRST_VALUE` and `LAST_VALUE` order by event time first (SQL.md); their own `ORDER BY` only breaks ties, and when everything ties `FIRST_VALUE` keeps the first row to arrive and `LAST_VALUE` the latest.
+  - The window column is a struct: `w.start`, `w.end`. A window is emitted once the watermark reaches its end; its rows' event time is then `end - 1 ms`.
+  - Sessions merge when a row falls within the gap of two of them.
+  - A later `GROUP BY` that includes the window column (for example after `UNNEST`) aggregates each window's rows again, emitted when that window is.
+  - Each row is judged against the watermark the rows before it set, whatever the fetch size, so a replay gives the same windows. A row behind the watermark still joins a window that is open; a row whose window has already been emitted is late, and is dropped and logged, as in Flink SQL.
+- **`UNNEST`** of one list column.
 - **State tables:** `CREATE STATE TABLE name (columns, PRIMARY KEY (...)) [PARTITION BY column]`.
   - Columns may be strings, integers, booleans, floats, dates or timestamps.
   - A stream can `LEFT` or `INNER JOIN` a state table on its whole primary key; each event reads the row for its key.
@@ -49,15 +63,17 @@ proven by running part of [Arcstream](https://github.com/jasadams/arcstream)'s p
   - Koral reads every compression codec Kafka uses.
   - When a partition's leader is not ready or moves, or a connection drops (for example during a broker restart), requests are retried for up to 30 seconds. A retried write may appear twice, which at-least-once allows.
   - **At-least-once delivery:** source offsets are checkpointed only after the rows they produced have been acknowledged by Kafka. A job restarted after a crash may write some rows again.
-  - State-table rows and source offsets are committed together in one transaction in `state.redb`, so after a crash the state always matches the position the job resumes from.
+  - State-table rows, open windows, watermarks and source offsets are committed together in one transaction in `state.redb`, so after a crash the state always matches the position the job resumes from. A window query changed since its state was stored is refused.
   - After a clean stop it resumes exactly where it stopped.
-- **Refused clearly rather than run wrongly:** anything not built yet, for example aggregates, windows, `WATERMARK FOR`, joins other than state-table lookups, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
+- **Refused clearly rather than run wrongly:** anything not built yet, for example `GROUP BY` without a window, windows sized in months, joins other than state-table lookups, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
 
 **Known shortcomings**, documented next to the code:
 
-- **Throughput:** events run through lookups and MERGEs one at a time. Arcstream's identity job manages about 10,000 events a second in a release build.
+- **Throughput:** events run through lookups, MERGEs and windows one at a time: roughly 10,000 events a second through a chain of lookups and MERGEs, and 18,000 through session windows, in a release build on a laptop.
 - **One `INSERT` per state table:** a state table or MERGE view may be used by only one `INSERT` for now.
 - **Partitions:** they are discovered only when a job starts.
+- **Idle partitions:** every partition holds the watermark back until it has data, and one that stops receiving data holds it where it stopped, as in Flink without an idle timeout. Marking a silent partition idle (`table.exec.source.idle-timeout`) is not supported yet.
+- **Window state** is written whole at each checkpoint, so very many open windows make checkpoints slower.
 
 **Known differences from the contract.** Koral follows DataFusion's SQL semantics where
 they differ from Flink's (documented in `src/pipeline.rs`):
@@ -76,7 +92,7 @@ The job runs until its bounded sources are read or it receives Ctrl-C or SIGTERM
 writes a final checkpoint, and the next run with the same `--state-dir` resumes from there.
 `--checkpoint-interval-ms` sets how often it checkpoints while running (default 10 s).
 
-[examples/arcstream](examples/arcstream) holds Arcstream jobs that run on Koral today.
+[examples/arcstream](examples/arcstream) holds example jobs from the Arcstream demo application that run on Koral today.
 
 ## How it is built
 
@@ -86,6 +102,7 @@ src/
   sql.rs         script -> table definitions and DataFusion logical plans
   pipeline.rs    logical plan -> streaming operators (expressions compiled by DataFusion)
   merge.rs       MERGE ... RETURNING views
+  window.rs      event-time windows and their aggregates
   state.rs       state tables and offsets in redb, committed together at checkpoints
   job.rs         the run loop and checkpoints
   connector.rs   Kafka sources and sinks, JSON format

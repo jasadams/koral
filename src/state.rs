@@ -1,8 +1,10 @@
-//! Durable job state: state-table rows and source offsets in one `redb` file.
+//! Durable job state: state-table rows, window state, source offsets and watermarks
+//! in one `redb` file.
 //!
 //! Writes between checkpoints stay in an in-memory overlay that reads see first.
-//! A checkpoint commits the overlay and the source offsets in one transaction,
-//! so after a crash the state always matches the offsets the job resumes from.
+//! A checkpoint commits the overlay, the window state and the source positions in
+//! one transaction, so after a crash the state always matches the offsets the job
+//! resumes from.
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
@@ -17,6 +19,8 @@ pub type Offsets = BTreeMap<String, BTreeMap<i32, i64>>;
 const OFFSETS: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/offsets");
 /// Each state table's column layout, so a changed declaration is caught, not misread.
 const LAYOUTS: TableDefinition<&str, &str> = TableDefinition::new("koral/layouts");
+/// Whole values replaced at each checkpoint: window state and source watermarks.
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/meta");
 
 pub struct StateStore {
     db: Database,
@@ -87,6 +91,16 @@ impl StateStore {
         Ok(())
     }
 
+    /// A value stored by the last checkpoint's `meta`.
+    pub fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let txn = self.db.begin_read()?;
+        match txn.open_table(META) {
+            Ok(t) => Ok(t.get(key)?.map(|v| v.value().to_vec())),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if let Some(value) = self.overlay.get(&(table.to_string(), key.to_vec())) {
             return Ok(value.clone());
@@ -105,8 +119,9 @@ impl StateStore {
         self.overlay.insert((table.to_string(), key), value);
     }
 
-    /// Commit the pending writes and the source offsets atomically and durably.
-    pub fn checkpoint(&mut self, offsets: &Offsets) -> Result<()> {
+    /// Commit the pending writes, the source offsets and `meta` values atomically and
+    /// durably.
+    pub fn checkpoint(&mut self, offsets: &Offsets, meta: &[(String, Vec<u8>)]) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             for ((table, key), value) in &self.overlay {
@@ -125,6 +140,10 @@ impl StateStore {
             let mut t = txn.open_table(LAYOUTS)?;
             for (table, layout) in &self.new_layouts {
                 t.insert(table.as_str(), layout.as_str())?;
+            }
+            let mut t = txn.open_table(META)?;
+            for (key, value) in meta {
+                t.insert(key.as_str(), value.as_slice())?;
             }
         }
         txn.commit()?;
@@ -302,7 +321,7 @@ mod tests {
         store.put("t", b"k".to_vec(), Some(b"v1".to_vec()));
         assert_eq!(store.get("t", b"k").unwrap(), Some(b"v1".to_vec()));
         let offsets = Offsets::from([("events".to_string(), BTreeMap::from([(0, 7)]))]);
-        store.checkpoint(&offsets).unwrap();
+        store.checkpoint(&offsets, &[]).unwrap();
         store.put("t", b"k".to_vec(), None);
         store.put("t", b"other".to_vec(), Some(b"x".to_vec()));
         drop(store);
@@ -324,7 +343,7 @@ mod tests {
         ]);
         let mut store = StateStore::open(dir.path()).unwrap();
         store.check_layout("t", &original, &[0]).unwrap();
-        store.checkpoint(&Offsets::new()).unwrap();
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
         drop(store);
         let mut store = StateStore::open(dir.path()).unwrap();
         store.check_layout("t", &original, &[0]).unwrap();

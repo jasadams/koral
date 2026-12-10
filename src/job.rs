@@ -8,10 +8,11 @@
 //! (at-least-once delivery).
 
 use crate::connector::{Clients, KafkaSink, KafkaSource};
-use crate::pipeline::Pipeline;
+use crate::pipeline::{Pipeline, Rows};
 use crate::sql::Job;
 use crate::state::{Offsets, StateStore};
 use anyhow::{Context, Result, bail};
+use datafusion::arrow::compute::concat_batches;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -44,8 +45,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
 
     let mut pipelines = Vec::new();
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
-    for insert in &job.inserts {
-        let (pipeline, used) = Pipeline::build(&state, &job, &insert.plan, &job.tables[&insert.sink])?;
+    for (i, insert) in job.inserts.iter().enumerate() {
+        let (mut pipeline, used) = Pipeline::build(&state, &job, &insert.plan, &job.tables[&insert.sink])?;
+        pipeline.insert = i;
         // Each state table and MERGE view belongs to one INSERT for now, so writes
         // happen in one order. Sharing them between INSERTs comes in a later milestone.
         for name in used {
@@ -72,7 +74,16 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         .collect::<std::collections::BTreeSet<_>>()
     {
         let table = &job.tables[&name];
-        sources.push(KafkaSource::open(table, &mut clients, restored.get(&name)).await?);
+        let watermarks = store
+            .meta(&watermark_key(&name))?
+            .map(|bytes| serde_json::from_slice::<BTreeMap<i32, i64>>(&bytes))
+            .transpose()?;
+        sources.push(KafkaSource::open(table, &mut clients, restored.get(&name), watermarks.as_ref(), &state).await?);
+    }
+    // Restored windows resume under the restored watermarks: the first pass advances
+    // each pipeline to its source's watermark, emitting what that closes.
+    for pipeline in &mut pipelines {
+        pipeline.restore(&store)?;
     }
     let mut sinks = BTreeMap::new();
     for name in pipelines.iter().map(|p| p.sink.clone()) {
@@ -89,44 +100,84 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     let partitions: usize = sources.iter().map(|s| s.offsets.len()).sum();
     let max_wait = Duration::from_millis((500 / partitions.max(1)).max(20) as u64);
     loop {
-        if *stop.borrow() || (!sources.is_empty() && sources.iter().all(|s| s.finished())) {
+        if *stop.borrow() {
             break;
         }
         for source in &mut sources {
-            let Some((batch, partition, next)) = source.poll(max_wait).await? else {
-                continue;
-            };
-            report.rows_read += batch.num_rows() as u64;
-            for pipeline in pipelines.iter().filter(|p| p.source == source.table) {
-                let out = pipeline
-                    .process(&batch, &mut store)
-                    .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
-                sinks.get_mut(&pipeline.sink).unwrap().write(&out).await?;
-                report.rows_written += out.num_rows() as u64;
+            let polled = source.poll(max_wait).await?;
+            if let Some(polled) = &polled {
+                report.rows_read += polled.batch.num_rows() as u64;
+                source.offsets.insert(polled.partition, polled.next);
+                dirty = true;
             }
-            source.offsets.insert(partition, next);
-            dirty = true;
+            let watermark = source.watermark();
+            for pipeline in pipelines.iter_mut().filter(|p| p.source == source.table) {
+                let mut out = Vec::new();
+                if let Some(polled) = &polled {
+                    let rows = Rows {
+                        batch: polled.batch.clone(),
+                        times: polled.times.clone(),
+                        watermarks: polled.watermarks.clone(),
+                    };
+                    out = pipeline
+                        .process(rows, &mut store)
+                        .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
+                }
+                // Each row was judged against the watermark before it; now the windows
+                // the batch's last row closes are emitted. A source reaching its bounded
+                // end moves the watermark to the end of time, closing them all.
+                if let Some(watermark) = watermark {
+                    out.extend(
+                        pipeline
+                            .advance(watermark, &mut store)
+                            .with_context(|| format!("INSERT INTO {}", pipeline.sink))?,
+                    );
+                }
+                // One write per poll, however many windows closed.
+                if let Some(first) = out.first() {
+                    let batch = concat_batches(&first.schema(), &out)?;
+                    sinks.get_mut(&pipeline.sink).unwrap().write(&batch).await?;
+                    report.rows_written += batch.num_rows() as u64;
+                    dirty = true;
+                }
+            }
         }
         if dirty && last_checkpoint.elapsed() >= config.checkpoint_interval {
-            checkpoint(&sources, &mut store)?;
+            checkpoint(&sources, &mut pipelines, &mut store)?;
             report.checkpoints += 1;
             last_checkpoint = Instant::now();
             dirty = false;
+        }
+        // Checked after a pass, so a source that is already finished still closes its
+        // windows (its watermark is at the end of time).
+        if !sources.is_empty() && sources.iter().all(|s| s.finished()) {
+            break;
         }
         if stop.has_changed().unwrap_or(true) && *stop.borrow_and_update() {
             break;
         }
     }
     if dirty {
-        checkpoint(&sources, &mut store)?;
+        checkpoint(&sources, &mut pipelines, &mut store)?;
         report.checkpoints += 1;
     }
     tracing::info!(?report, "job stopped");
     Ok(report)
 }
 
-/// Commit state and source offsets together.
-fn checkpoint(sources: &[KafkaSource], store: &mut StateStore) -> Result<()> {
+/// Commit state, window state, source offsets and watermarks together.
+fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut StateStore) -> Result<()> {
     let offsets: Offsets = sources.iter().map(|s| (s.table.clone(), s.offsets.clone())).collect();
-    store.checkpoint(&offsets)
+    let mut meta = Vec::new();
+    for source in sources {
+        meta.push((watermark_key(&source.table), serde_json::to_vec(&source.watermarks)?));
+    }
+    for pipeline in pipelines {
+        meta.extend(pipeline.snapshot()?);
+    }
+    store.checkpoint(&offsets, &meta)
+}
+
+fn watermark_key(table: &str) -> String {
+    format!("watermarks/{table}")
 }
