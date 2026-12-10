@@ -89,6 +89,42 @@ fn validate(table: &TableDef, value_columns: &[usize]) -> Result<Format> {
 #[derive(Default)]
 pub struct Clients(HashMap<String, Arc<Client>>);
 
+/// Wait until an unbounded source's topic exists, as Kafka consumers do: a job may start
+/// before the job or producer that writes its input has created it. Returns false if
+/// `stop` is set first. A bounded source reads what exists when it starts, so its topic
+/// must exist already.
+pub async fn wait_for_topic(
+    table: &TableDef,
+    clients: &mut Clients,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<bool> {
+    let bounded = table
+        .options
+        .get("scan.bounded.mode")
+        .is_some_and(|mode| mode != "unbounded");
+    if bounded {
+        return Ok(true);
+    }
+    let client = clients.get(table)?;
+    let topic = table.option("topic")?;
+    let mut announced = false;
+    while !client.topic_exists(topic).await? {
+        if !announced {
+            tracing::info!(table = table.name, topic, "waiting for the source topic to be created");
+            announced = true;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 impl Clients {
     fn get(&mut self, table: &TableDef) -> Result<Arc<Client>> {
         let servers = table.option("properties.bootstrap.servers")?.to_string();

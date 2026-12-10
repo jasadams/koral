@@ -7,7 +7,7 @@
 //! crash the job resumes from its last checkpoint and may write some rows again
 //! (at-least-once delivery).
 
-use crate::connector::{Clients, KafkaSink, KafkaSource};
+use crate::connector::{Clients, KafkaSink, KafkaSource, wait_for_topic};
 use crate::pipeline::{Pipeline, Rows};
 use crate::sql::Job;
 use crate::state::{Offsets, StateStore};
@@ -93,6 +93,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             .meta(&watermark_key(&name))?
             .map(|bytes| serde_json::from_slice::<BTreeMap<i32, i64>>(&bytes))
             .transpose()?;
+        if !wait_for_topic(table, &mut clients, &mut stop).await? {
+            tracing::info!("job stopped while waiting for its source topics");
+            return Ok(JobReport::default());
+        }
         sources.push(KafkaSource::open(table, &mut clients, restored.get(&name), watermarks.as_ref(), &state).await?);
     }
     // Restored windows resume under the restored watermarks: the first pass advances

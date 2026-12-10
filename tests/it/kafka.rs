@@ -119,6 +119,37 @@ async fn filters_and_projects_json_events() {
     assert_eq!(out, expected);
 }
 
+/// A job may start before whatever writes its input has created the topic: it waits for
+/// the topic, then reads it from the start, rather than failing.
+#[tokio::test]
+async fn an_unbounded_job_waits_for_its_source_topic() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    let dir = tempfile::tempdir().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&input, &output, false)).await.unwrap();
+    let first = config(dir.path(), 60_000);
+    let running = tokio::spawn(async move { koral::run(job, &first, stopped).await });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!running.is_finished(), "the job waits rather than failing");
+    produce_json(&client, &input, &(0..3).map(|i| event(i, "click")).collect::<Vec<_>>()).await;
+    while read_all(&client, &output).await.len() < 3 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.send(true).unwrap();
+    assert_eq!(running.await.unwrap().unwrap().rows_written, 3);
+
+    // Stopped while still waiting: it ends cleanly, having done nothing.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&topic("never"), &output, false)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let second = config(dir.path(), 60_000);
+    let running = tokio::spawn(async move { koral::run(job, &second, stopped).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.send(true).unwrap();
+    assert_eq!(running.await.unwrap().unwrap().rows_read, 0);
+}
+
 #[tokio::test]
 async fn a_restarted_job_resumes_from_its_checkpoint() {
     let client = Client::new(&broker());

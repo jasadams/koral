@@ -187,6 +187,12 @@ impl Client {
         }
     }
 
+    /// Whether `topic` exists (asking does not create it).
+    pub async fn topic_exists(&self, topic: &str) -> Result<bool> {
+        let (code, _) = self.metadata(topic, false).await?;
+        Ok(code != kafka_protocol::ResponseError::UnknownTopicOrPartition.code())
+    }
+
     /// One metadata request. Returns the topic error and, once every partition
     /// has a leader, the partition count.
     async fn metadata(&self, topic: &str, create: bool) -> Result<(i16, Option<i32>)> {

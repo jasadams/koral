@@ -120,6 +120,17 @@ writes a final checkpoint, and the next run with the same `--state-dir` resumes 
 `--checkpoint-interval-ms` sets how often it checkpoints while running (default 10 s), and
 `--group-cache` how many keys of each continuously updated `GROUP BY` stay in memory.
 
+An unbounded source whose topic does not exist yet is waited for, so a job may start before
+whatever writes its input; a bounded source's topic must exist when the job starts.
+
+As a container, one job per container: its SQL at `/job/job.sql` and its checkpoints on the
+`/state` volume.
+
+```sh
+docker build -t koral .
+docker run -v $PWD/job.sql:/job/job.sql:ro -v koral-state:/state koral
+```
+
 [examples/arcstream](examples/arcstream) holds example jobs from the Arcstream demo application that run on Koral today.
 
 ## How it is built
