@@ -4,14 +4,20 @@ use crate::kafka::{Client, Record, StartOffset};
 use crate::sql::ColumnSource;
 use crate::sql::TableDef;
 use anyhow::{Context, Result, anyhow, bail};
+use arrow_json::writer::{EncoderOptions, NullableEncoder};
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions,
-    StringArray, TimestampMillisecondArray, new_null_array,
+    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Int32Array, Int64Array, LargeStringArray, RecordBatch,
+    RecordBatchOptions, StringArray, StringViewArray, TimestampMillisecondArray, new_null_array,
 };
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::compute::{cast, max, min};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{
+    DataType, FieldRef, Int8Type, Int16Type, Int32Type, Int64Type, Schema, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type,
+    UInt64Type,
+};
 use datafusion::common::{DFSchema, TableReference};
 use datafusion::execution::SessionState;
 use datafusion::physical_expr::PhysicalExpr;
@@ -636,27 +642,298 @@ impl Drop for KafkaSink {
     }
 }
 
-/// One JSON object per row.
+/// One JSON object per row, each a view of one shared buffer.
+///
+/// The common column types are written straight from the arrays: text, booleans, integers
+/// and timestamps without a time zone. Any other type is written by arrow-json's own
+/// encoder, so the bytes are what its writer produces for every type (see the test that
+/// compares them).
 fn encode_json(batch: &RecordBatch) -> Result<Vec<Option<Bytes>>> {
-    let mut buf = Vec::new();
-    {
-        let mut writer = arrow_json::WriterBuilder::new()
-            .with_explicit_nulls(true)
-            .build::<_, arrow_json::writer::LineDelimited>(&mut buf);
-        writer.write(batch)?;
-        writer.finish()?;
+    let options = arrow_json::writer::EncoderOptions::default().with_explicit_nulls(true);
+    let schema = batch.schema();
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for (field, array) in schema.fields().iter().zip(batch.columns()) {
+        let mut name = vec![b'"'];
+        escape_json(field.name(), &mut name);
+        name.extend_from_slice(b"\":");
+        columns.push((name, JsonColumn::new(field, array, &options)?));
     }
-    // One line per row, each a view of the one buffer (JSON escapes newlines in text).
+    let rows = batch.num_rows();
+    let mut buf = Vec::with_capacity(rows * 64);
+    let mut ends = Vec::with_capacity(rows);
+    for row in 0..rows {
+        buf.push(b'{');
+        for (i, (name, column)) in columns.iter_mut().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            buf.extend_from_slice(name);
+            column.write(row, &mut buf);
+        }
+        buf.push(b'}');
+        ends.push(buf.len());
+    }
     let buf = Bytes::from(buf);
-    let mut rows = Vec::with_capacity(batch.num_rows());
     let mut start = 0;
-    for (i, &b) in buf.iter().enumerate() {
-        if b == b'\n' {
-            rows.push(Some(buf.slice(start..i)));
-            start = i + 1;
+    Ok(ends
+        .into_iter()
+        .map(|end| {
+            let row = buf.slice(start..end);
+            start = end;
+            Some(row)
+        })
+        .collect())
+}
+
+/// One column of a batch being written as JSON.
+enum JsonColumn<'a> {
+    Text(TextValues<'a>, Option<&'a NullBuffer>),
+    Boolean(&'a BooleanArray),
+    Integer(Integers<'a>, Option<&'a NullBuffer>),
+    /// A timestamp without a time zone, as in arrow's text form ("2024-05-06T07:08:09.123").
+    Timestamp(&'a [i64], TimeUnit, Option<&'a NullBuffer>),
+    /// Any other type, written by arrow-json.
+    Arrow(NullableEncoder<'a>),
+}
+
+enum Integers<'a> {
+    I8(&'a [i8]),
+    I16(&'a [i16]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+    U8(&'a [u8]),
+    U16(&'a [u16]),
+    U32(&'a [u32]),
+    U64(&'a [u64]),
+}
+
+impl Integers<'_> {
+    /// Whether row `row` is negative, and its absolute value.
+    fn get(&self, row: usize) -> (bool, u64) {
+        match self {
+            Integers::I8(v) => (v[row] < 0, v[row].unsigned_abs() as u64),
+            Integers::I16(v) => (v[row] < 0, v[row].unsigned_abs() as u64),
+            Integers::I32(v) => (v[row] < 0, v[row].unsigned_abs() as u64),
+            Integers::I64(v) => (v[row] < 0, v[row].unsigned_abs()),
+            Integers::U8(v) => (false, v[row] as u64),
+            Integers::U16(v) => (false, v[row] as u64),
+            Integers::U32(v) => (false, v[row] as u64),
+            Integers::U64(v) => (false, v[row]),
         }
     }
-    Ok(rows)
+}
+
+enum TextValues<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+}
+
+impl<'a> JsonColumn<'a> {
+    fn new(field: &'a FieldRef, array: &'a ArrayRef, options: &'a EncoderOptions) -> Result<Self> {
+        let nulls = array.nulls();
+        Ok(match array.data_type() {
+            DataType::Utf8 => JsonColumn::Text(TextValues::Utf8(array.as_string()), nulls),
+            DataType::LargeUtf8 => JsonColumn::Text(TextValues::LargeUtf8(array.as_string()), nulls),
+            DataType::Utf8View => JsonColumn::Text(TextValues::Utf8View(array.as_string_view()), nulls),
+            DataType::Boolean => JsonColumn::Boolean(array.as_boolean()),
+            DataType::Int8 => JsonColumn::Integer(Integers::I8(array.as_primitive::<Int8Type>().values()), nulls),
+            DataType::Int16 => JsonColumn::Integer(Integers::I16(array.as_primitive::<Int16Type>().values()), nulls),
+            DataType::Int32 => JsonColumn::Integer(Integers::I32(array.as_primitive::<Int32Type>().values()), nulls),
+            DataType::Int64 => JsonColumn::Integer(Integers::I64(array.as_primitive::<Int64Type>().values()), nulls),
+            DataType::UInt8 => JsonColumn::Integer(Integers::U8(array.as_primitive::<UInt8Type>().values()), nulls),
+            DataType::UInt16 => JsonColumn::Integer(Integers::U16(array.as_primitive::<UInt16Type>().values()), nulls),
+            DataType::UInt32 => JsonColumn::Integer(Integers::U32(array.as_primitive::<UInt32Type>().values()), nulls),
+            DataType::UInt64 => JsonColumn::Integer(Integers::U64(array.as_primitive::<UInt64Type>().values()), nulls),
+            DataType::Timestamp(unit, None) if timestamps_in_text_range(array, *unit) => {
+                let values = match unit {
+                    TimeUnit::Second => array.as_primitive::<TimestampSecondType>().values(),
+                    TimeUnit::Millisecond => array.as_primitive::<TimestampMillisecondType>().values(),
+                    TimeUnit::Microsecond => array.as_primitive::<TimestampMicrosecondType>().values(),
+                    TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().values(),
+                };
+                JsonColumn::Timestamp(values, *unit, nulls)
+            }
+            _ => JsonColumn::Arrow(arrow_json::writer::make_encoder(field, array.as_ref(), options)?),
+        })
+    }
+
+    /// Write row `row`'s value, `null` included.
+    fn write(&mut self, row: usize, out: &mut Vec<u8>) {
+        let is_null = |nulls: &Option<&NullBuffer>| nulls.is_some_and(|n| n.is_null(row));
+        match self {
+            JsonColumn::Text(_, nulls) | JsonColumn::Integer(_, nulls) | JsonColumn::Timestamp(_, _, nulls)
+                if is_null(nulls) =>
+            {
+                out.extend_from_slice(b"null")
+            }
+            JsonColumn::Boolean(a) if a.is_null(row) => out.extend_from_slice(b"null"),
+            JsonColumn::Arrow(e) if e.is_null(row) => out.extend_from_slice(b"null"),
+            JsonColumn::Text(values, _) => {
+                out.push(b'"');
+                escape_json(
+                    match values {
+                        TextValues::Utf8(a) => a.value(row),
+                        TextValues::LargeUtf8(a) => a.value(row),
+                        TextValues::Utf8View(a) => a.value(row),
+                    },
+                    out,
+                );
+                out.push(b'"');
+            }
+            JsonColumn::Boolean(a) => out.extend_from_slice(if a.value(row) { b"true" } else { b"false" }),
+            JsonColumn::Integer(values, _) => {
+                let (negative, magnitude) = values.get(row);
+                if negative {
+                    out.push(b'-');
+                }
+                write_decimal(magnitude, out);
+            }
+            JsonColumn::Timestamp(values, unit, _) => {
+                out.push(b'"');
+                write_timestamp(values[row], *unit, out);
+                out.push(b'"');
+            }
+            JsonColumn::Arrow(e) => e.encode(row, out),
+        }
+    }
+}
+
+/// A JSON string's content, escaped as serde_json (and so arrow-json) does: quote,
+/// backslash and control characters; everything else, non-ASCII included, as it is.
+fn escape_json(text: &str, out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = text.as_bytes();
+    let mut plain = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        out.extend_from_slice(&bytes[plain..i]);
+        plain = i + 1;
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x09 => out.extend_from_slice(b"\\t"),
+            0x0a => out.extend_from_slice(b"\\n"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            0x0d => out.extend_from_slice(b"\\r"),
+            _ => out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]),
+        }
+    }
+    out.extend_from_slice(&bytes[plain..]);
+}
+
+fn write_decimal(mut value: u64, out: &mut Vec<u8>) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+/// `value` as `width` decimal digits.
+fn write_padded(value: u64, width: usize, out: &mut Vec<u8>) {
+    let start = out.len();
+    out.resize(start + width, b'0');
+    let mut value = value;
+    for digit in out[start..].iter_mut().rev() {
+        *digit = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+}
+
+/// Timestamps from year 0000 to 9999 have one text form, which [`write_timestamp`]
+/// writes. A column with a value outside them is written by arrow-json, whose text for
+/// those (and for what its calendar cannot hold) differs.
+fn timestamps_in_text_range(array: &ArrayRef, unit: TimeUnit) -> bool {
+    const FIRST: i128 = -62_167_219_200; // 0000-01-01T00:00:00
+    const END: i128 = 253_402_300_800; // 10000-01-01T00:00:00
+    let per_second: i128 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    };
+    let (min, max) = match unit {
+        TimeUnit::Second => (
+            min(array.as_primitive::<TimestampSecondType>()),
+            max(array.as_primitive::<TimestampSecondType>()),
+        ),
+        TimeUnit::Millisecond => (
+            min(array.as_primitive::<TimestampMillisecondType>()),
+            max(array.as_primitive::<TimestampMillisecondType>()),
+        ),
+        TimeUnit::Microsecond => (
+            min(array.as_primitive::<TimestampMicrosecondType>()),
+            max(array.as_primitive::<TimestampMicrosecondType>()),
+        ),
+        TimeUnit::Nanosecond => (
+            min(array.as_primitive::<TimestampNanosecondType>()),
+            max(array.as_primitive::<TimestampNanosecondType>()),
+        ),
+    };
+    match (min, max) {
+        (Some(min), Some(max)) => min as i128 >= FIRST * per_second && (max as i128) < END * per_second,
+        _ => true,
+    }
+}
+
+/// A timestamp as chrono's `Debug` writes it, which is arrow's text form: date, `T`,
+/// time, and a fraction only when there is one, in 3, 6 or 9 digits.
+fn write_timestamp(value: i64, unit: TimeUnit, out: &mut Vec<u8>) {
+    let per_second: i64 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    };
+    let seconds = value.div_euclid(per_second);
+    let nanos = (value.rem_euclid(per_second) * (1_000_000_000 / per_second)) as u64;
+    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Days since 1970-01-01 to the proleptic Gregorian calendar (Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    write_padded(year as u64, 4, out);
+    out.push(b'-');
+    write_padded(month as u64, 2, out);
+    out.push(b'-');
+    write_padded(day as u64, 2, out);
+    out.push(b'T');
+    write_padded(of_day as u64 / 3_600, 2, out);
+    out.push(b':');
+    write_padded(of_day as u64 / 60 % 60, 2, out);
+    out.push(b':');
+    write_padded(of_day as u64 % 60, 2, out);
+    if nanos == 0 {
+        return;
+    }
+    out.push(b'.');
+    if nanos.is_multiple_of(1_000_000) {
+        write_padded(nanos / 1_000_000, 3, out);
+    } else if nanos.is_multiple_of(1_000) {
+        write_padded(nanos / 1_000, 6, out);
+    } else {
+        write_padded(nanos, 9, out);
+    }
 }
 
 /// The row's one column as the value; NULL is a record without a value.
@@ -712,6 +989,408 @@ fn murmur2(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use datafusion::arrow::array::{
+        BinaryViewArray, Date32Array, Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int8Array,
+        Int16Array, Int32Builder, Int64Builder, LargeBinaryArray, ListBuilder, MapBuilder, StringBuilder, StructArray,
+        TimestampMicrosecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array,
+        UInt32Array, UInt64Array,
+    };
+    use datafusion::arrow::datatypes::{Field, Int32Type};
+
+    /// What the rows were before they were written directly: arrow-json's own writer.
+    fn reference(batch: &RecordBatch) -> Vec<Option<Bytes>> {
+        let mut buf = Vec::new();
+        {
+            let mut writer = arrow_json::WriterBuilder::new()
+                .with_explicit_nulls(true)
+                .build::<_, arrow_json::writer::LineDelimited>(&mut buf);
+            writer.write(batch).unwrap();
+            writer.finish().unwrap();
+        }
+        let mut rows: Vec<Option<Bytes>> = buf
+            .split(|&b| b == b'\n')
+            .map(|r| Some(Bytes::copy_from_slice(r)))
+            .collect();
+        rows.pop();
+        rows
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn some(&mut self) -> bool {
+            self.below(5) != 0
+        }
+
+        /// A number across every size, so extremes and small values both turn up.
+        fn wide(&mut self) -> i64 {
+            let bits = self.below(64) as u32;
+            let v = (self.next() << 13 ^ self.next()) as i64;
+            match self.below(8) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                2 => 0,
+                _ => v >> (63 - bits.min(63)),
+            }
+        }
+
+        fn text(&mut self) -> String {
+            const PIECES: &[&str] = &[
+                "a",
+                "Z",
+                "0",
+                " ",
+                "\"",
+                "\\",
+                "/",
+                "\n",
+                "\r",
+                "\t",
+                "\u{8}",
+                "\u{c}",
+                "\u{0}",
+                "\u{1f}",
+                "\u{7f}",
+                "\u{80}",
+                "\u{e9}",
+                "\u{4e2d}",
+                "\u{1f600}",
+                "\u{2028}",
+                "\u{ffff}",
+                "{",
+                "}",
+                ":",
+                ",",
+            ];
+            (0..self.below(12))
+                .map(|_| PIECES[self.below(PIECES.len() as u64) as usize])
+                .collect()
+        }
+
+        fn float(&mut self) -> f64 {
+            match self.below(10) {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                3 => -0.0,
+                4 => f64::MAX,
+                5 => f64::MIN_POSITIVE,
+                6 => self.wide() as f64,
+                7 => self.wide() as f64 / 1e9,
+                _ => f64::from_bits(self.next() << 13 ^ self.next()),
+            }
+        }
+
+        /// A timestamp in `unit`, within years 0000 to 9999 unless `any` is set.
+        fn timestamp(&mut self, unit: TimeUnit, any: bool) -> i64 {
+            let per_second: i64 = match unit {
+                TimeUnit::Second => 1,
+                TimeUnit::Millisecond => 1_000,
+                TimeUnit::Microsecond => 1_000_000,
+                TimeUnit::Nanosecond => 1_000_000_000,
+            };
+            if any {
+                return self.wide();
+            }
+            let seconds = match self.below(6) {
+                0 => -62_167_219_200,
+                1 => 253_402_300_799,
+                2 => 0,
+                // Around the leap days and year ends.
+                3 => 951_782_400 + self.below(3) as i64 * 86_400 - 86_400,
+                _ => -62_167_219_200 + (self.next() % 315_569_520_000) as i64,
+            };
+            let fraction = match self.below(4) {
+                0 => 0,
+                1 => self.below(1_000) as i64 * (per_second / 1_000).max(1),
+                2 => self.below(1_000_000) as i64 * (per_second / 1_000_000).max(1),
+                _ => self.below(per_second as u64) as i64,
+            };
+            let value = seconds as i128 * per_second as i128 + (fraction % per_second) as i128;
+            value.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        }
+    }
+
+    fn column<T>(random: &mut Random, rows: usize, mut make: impl FnMut(&mut Random) -> T) -> Vec<Option<T>> {
+        (0..rows).map(|_| random.some().then(|| make(random))).collect()
+    }
+
+    /// A random batch with a column of every type the sink may hold. `any_time` lets
+    /// timestamps be anywhere in the 64-bit range, past what text can hold.
+    fn random_batch(random: &mut Random, rows: usize, any_time: bool) -> RecordBatch {
+        let mut columns: Vec<(String, ArrayRef)> = Vec::new();
+        let mut add = |name: String, array: ArrayRef| columns.push((name, array));
+        let strings = column(random, rows, |r| r.text());
+        add(
+            "text \"quoted\" \u{e9}\n".into(),
+            Arc::new(StringArray::from(strings.clone())),
+        );
+        add("large".into(), Arc::new(LargeStringArray::from(strings.clone())));
+        add("view".into(), Arc::new(StringViewArray::from(strings)));
+        add(
+            "flag".into(),
+            Arc::new(BooleanArray::from(column(random, rows, |r| r.below(2) == 0))),
+        );
+        add(
+            "i8".into(),
+            Arc::new(Int8Array::from(column(random, rows, |r| r.wide() as i8))),
+        );
+        add(
+            "i16".into(),
+            Arc::new(Int16Array::from(column(random, rows, |r| r.wide() as i16))),
+        );
+        add(
+            "i32".into(),
+            Arc::new(Int32Array::from(column(random, rows, |r| r.wide() as i32))),
+        );
+        add(
+            "i64".into(),
+            Arc::new(Int64Array::from(column(random, rows, |r| r.wide()))),
+        );
+        add(
+            "u8".into(),
+            Arc::new(UInt8Array::from(column(random, rows, |r| r.wide() as u8))),
+        );
+        add(
+            "u16".into(),
+            Arc::new(UInt16Array::from(column(random, rows, |r| r.wide() as u16))),
+        );
+        add(
+            "u32".into(),
+            Arc::new(UInt32Array::from(column(random, rows, |r| r.wide() as u32))),
+        );
+        add(
+            "u64".into(),
+            Arc::new(UInt64Array::from(column(random, rows, |r| r.wide() as u64))),
+        );
+        add(
+            "f32".into(),
+            Arc::new(Float32Array::from(column(random, rows, |r| r.float() as f32))),
+        );
+        add(
+            "f64".into(),
+            Arc::new(Float64Array::from(column(random, rows, |r| r.float()))),
+        );
+        add(
+            "ts_s".into(),
+            Arc::new(TimestampSecondArray::from(column(random, rows, |r| {
+                r.timestamp(TimeUnit::Second, any_time)
+            }))),
+        );
+        add(
+            "ts_ms".into(),
+            Arc::new(TimestampMillisecondArray::from(column(random, rows, |r| {
+                r.timestamp(TimeUnit::Millisecond, any_time)
+            }))),
+        );
+        add(
+            "ts_us".into(),
+            Arc::new(TimestampMicrosecondArray::from(column(random, rows, |r| {
+                r.timestamp(TimeUnit::Microsecond, any_time)
+            }))),
+        );
+        add(
+            "ts_ns".into(),
+            Arc::new(TimestampNanosecondArray::from(column(random, rows, |r| {
+                r.timestamp(TimeUnit::Nanosecond, any_time)
+            }))),
+        );
+        add(
+            "ts_tz".into(),
+            Arc::new(
+                TimestampMillisecondArray::from(column(random, rows, |r| r.timestamp(TimeUnit::Millisecond, false)))
+                    .with_timezone("Asia/Kolkata"),
+            ),
+        );
+        add(
+            "date".into(),
+            Arc::new(Date32Array::from(column(random, rows, |r| {
+                (r.wide() % 3_000_000) as i32
+            }))),
+        );
+        add(
+            "decimal".into(),
+            Arc::new(
+                Decimal128Array::from(column(random, rows, |r| r.wide() as i128 * 1_000_003))
+                    .with_precision_and_scale(38, 4)
+                    .unwrap(),
+            ),
+        );
+        add(
+            "bytes".into(),
+            Arc::new(LargeBinaryArray::from_iter(column(random, rows, |r| {
+                r.text().into_bytes()
+            }))),
+        );
+        add(
+            "bytes_view".into(),
+            Arc::new(BinaryViewArray::from_iter(column(random, rows, |r| {
+                r.text().into_bytes()
+            }))),
+        );
+        let mut lists = ListBuilder::new(Int64Builder::new());
+        for _ in 0..rows {
+            if random.some() {
+                for _ in 0..random.below(4) {
+                    let v = random.wide();
+                    lists.values().append_option(random.some().then_some(v));
+                }
+                lists.append(true);
+            } else {
+                lists.append(false);
+            }
+        }
+        add("list".into(), Arc::new(lists.finish()));
+        let mut nested = ListBuilder::new(ListBuilder::new(StringBuilder::new()));
+        for _ in 0..rows {
+            if random.some() {
+                for _ in 0..random.below(3) {
+                    if random.some() {
+                        for _ in 0..random.below(3) {
+                            let t = random.text();
+                            nested.values().values().append_option(random.some().then_some(t));
+                        }
+                        nested.values().append(true);
+                    } else {
+                        nested.values().append(false);
+                    }
+                }
+                nested.append(true);
+            } else {
+                nested.append(false);
+            }
+        }
+        add("nested".into(), Arc::new(nested.finish()));
+        let mut maps = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        for _ in 0..rows {
+            if random.some() {
+                for i in 0..random.below(3) {
+                    maps.keys().append_value(format!("{i}{}", random.text()));
+                    let v = random.wide() as i32;
+                    maps.values().append_option(random.some().then_some(v));
+                }
+                maps.append(true).unwrap();
+            } else {
+                maps.append(false).unwrap();
+            }
+        }
+        add("map".into(), Arc::new(maps.finish()));
+        let inner = Int64Array::from(column(random, rows, |r| r.wide()));
+        let words = StringArray::from(column(random, rows, |r| r.text()));
+        add(
+            "record".into(),
+            Arc::new(StructArray::from(vec![
+                (
+                    Arc::new(Field::new("n", DataType::Int64, true)),
+                    Arc::new(inner) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("w\"", DataType::Utf8, true)),
+                    Arc::new(words) as ArrayRef,
+                ),
+            ])),
+        );
+        let keys = Int32Array::from_iter_values((0..rows).map(|_| random.below(3) as i32));
+        let values = StringArray::from(vec!["x", "y\n", "\u{e9}"]);
+        add(
+            "dictionary".into(),
+            Arc::new(DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values)).unwrap()),
+        );
+        RecordBatch::try_from_iter(columns).unwrap()
+    }
+
+    fn assert_same(batch: &RecordBatch) {
+        let expected = reference(batch);
+        let written = encode_json(batch).unwrap();
+        assert_eq!(written.len(), expected.len());
+        for (i, (written, expected)) in written.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                String::from_utf8_lossy(written.as_ref().unwrap()),
+                String::from_utf8_lossy(expected.as_ref().unwrap()),
+                "row {i}"
+            );
+            assert_eq!(written, expected, "row {i}");
+        }
+    }
+
+    #[test]
+    fn json_rows_match_arrow_json_for_every_type() {
+        let mut random = Random(11);
+        for round in 0..300 {
+            let rows = 1 + random.below(40) as usize;
+            assert_same(&random_batch(&mut random, rows, false));
+            // Timestamps anywhere in the 64-bit range, where text cannot hold them.
+            if round % 3 == 0 {
+                assert_same(&random_batch(&mut random, rows, true));
+            }
+        }
+    }
+
+    #[test]
+    fn json_rows_match_arrow_json_for_edge_cases() {
+        // No rows, one column of nothing but nulls, and a batch with no columns.
+        let batch = random_batch(&mut Random(3), 5, false);
+        assert_same(&batch.slice(0, 0));
+        assert_same(&batch.slice(1, 3));
+        let nulls = RecordBatch::try_from_iter([
+            ("t", new_null_array(&DataType::Utf8, 4)),
+            ("i", new_null_array(&DataType::Int64, 4)),
+            (
+                "s",
+                new_null_array(&DataType::Timestamp(TimeUnit::Millisecond, None), 4),
+            ),
+            ("n", new_null_array(&DataType::Null, 4)),
+        ])
+        .unwrap();
+        assert_same(&nulls);
+        // Timestamps at the ends of the text range, and one past each end.
+        for unit_values in [
+            vec![
+                -62_167_219_200_000i64,
+                253_402_300_799_999,
+                253_402_300_800_000,
+                -62_167_219_200_001,
+                0,
+                -1,
+            ],
+            vec![
+                951_782_399_999,
+                951_782_400_000,
+                951_868_799_999,
+                4_107_542_400_000,
+                -2_203_891_200_000,
+            ],
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(unit_values)) as ArrayRef,
+            )])
+            .unwrap();
+            assert_same(&batch);
+        }
+    }
+
+    #[test]
+    fn json_keys_match_arrow_json() {
+        let mut random = Random(5);
+        let batch = random_batch(&mut random, 30, false);
+        let key = batch.project(&[0, 7, 15]).unwrap();
+        assert_same(&key);
+    }
+
     #[test]
     fn murmur2_matches_kafka() {
         // Kafka's own test vectors (org.apache.kafka.common.utils.UtilsTest#testMurmur2).
