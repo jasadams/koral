@@ -1,0 +1,277 @@
+//! After a crash, the sink's final state is right, whatever the sink was sent after the
+//! last checkpoint: a key's row is written again when the sink is not known to hold it,
+//! even if the replay computes the row the checkpoint holds.
+//!
+//! The broker tests run three jobs on one state directory: a first, stopped cleanly (so
+//! its work is checkpointed); a second, which never checkpoints and is aborted once the
+//! sink holds what it wrote; and a restart, which reads the second's input again together
+//! with new input that undoes it, so a key's row at the end of the replay is the row the
+//! checkpoint holds while the sink holds another.
+
+use crate::kafka::{broker, config, create_topic, produce_json, run_bounded, topic};
+use crate::windows::{MIN, SOURCE, pipeline, rows, text};
+use koral::kafka::{Client, StartOffset};
+use koral::state::StateStore;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// The latest row of each key of a one-partition upsert topic; a tombstone removes it.
+async fn sink_state(client: &Client, topic: &str) -> BTreeMap<String, Value> {
+    client.partitions(topic, true).await.unwrap();
+    let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
+    let mut out = BTreeMap::new();
+    let mut offset = 0;
+    while offset < end {
+        let fetched = client
+            .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
+            .await
+            .unwrap();
+        if let Some(next) = fetched.next_offset {
+            offset = next;
+        }
+        for r in fetched.records {
+            let key: Value = serde_json::from_slice(r.key.as_ref().unwrap()).unwrap();
+            let key = key["k"].as_str().unwrap().to_string();
+            match &r.value {
+                Some(value) => out.insert(key, serde_json::from_slice(value).unwrap()),
+                None => out.remove(&key),
+            };
+        }
+    }
+    out
+}
+
+/// Wait until the sink holds exactly `expected`.
+async fn until(client: &Client, topic: &str, expected: &BTreeMap<String, Value>) {
+    let mut last = BTreeMap::new();
+    for _ in 0..600 {
+        last = sink_state(client, topic).await;
+        if &last == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the sink never held {expected:?}; it holds {last:?}");
+}
+
+fn event(k: &str, page: &str, v: i64) -> Value {
+    json!({"k": k, "page": page, "v": v})
+}
+
+fn state(rows: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    rows.iter().map(|(k, row)| (k.to_string(), row.clone())).collect()
+}
+
+/// The job: `out_columns` is the sink's, `views` and `insert` the query.
+fn script(input: &str, output: &str, bounded: bool, out_columns: &str, views: &str, insert: &str) -> String {
+    let b = broker();
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    format!(
+        "CREATE TABLE events (k STRING NOT NULL, page STRING NOT NULL, v BIGINT NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+         CREATE TABLE out ({out_columns}, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         {views}
+         INSERT INTO out {insert};"
+    )
+}
+
+/// One crash: `before` is checkpointed and `during` is written to the sink but not
+/// checkpointed (the job is aborted); `after` is new input the restart reads with
+/// `during`. The sink ends holding `expected`, and held `at_checkpoint` and `at_crash`
+/// before.
+struct Crash<'a> {
+    out_columns: &'a str,
+    views: &'a str,
+    insert: &'a str,
+    before: Vec<Value>,
+    at_checkpoint: BTreeMap<String, Value>,
+    during: Vec<Value>,
+    at_crash: BTreeMap<String, Value>,
+    after: Vec<Value>,
+    expected: BTreeMap<String, Value>,
+}
+
+impl Crash<'_> {
+    async fn run(self) {
+        let client = Client::new(&broker());
+        let (input, output) = (topic("events"), topic("totals"));
+        create_topic(&input, 1).await;
+        create_topic(&output, 1).await;
+        let script = |bounded| script(&input, &output, bounded, self.out_columns, self.views, self.insert);
+        let dir = tempfile::tempdir().unwrap();
+
+        produce_json(&client, &input, &self.before).await;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&script(false)).await.unwrap();
+        let checkpointing = config(dir.path(), 100);
+        let running = tokio::spawn(async move { koral::run(plan, &checkpointing, stopped).await });
+        until(&client, &output, &self.at_checkpoint).await;
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+
+        produce_json(&client, &input, &self.during).await;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&script(false)).await.unwrap();
+        let never = config(dir.path(), 3_600_000);
+        let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
+        until(&client, &output, &self.at_crash).await;
+        running.abort();
+        let _ = running.await;
+
+        // The restart reads `during` again, in the same batch as `after`.
+        produce_json(&client, &input, &self.after).await;
+        run_bounded(&script(true), dir.path()).await;
+        assert_eq!(sink_state(&client, &output).await, self.expected);
+    }
+}
+
+/// a: 10, then 15 (not checkpointed), then 10 again in the replay. b: no row, then a row
+/// (not checkpointed), then no row again in the replay (b has a group, c has none).
+#[tokio::test]
+async fn a_group_by_replays_to_the_row_the_checkpoint_holds() {
+    Crash {
+        out_columns: "k STRING, total BIGINT",
+        views: "",
+        insert: "SELECT k, SUM(v) AS total FROM events GROUP BY k HAVING SUM(v) > 0",
+        before: vec![event("a", "p", 10), event("b", "p", 3), event("b", "p", -3)],
+        at_checkpoint: state(&[("a", json!({"k": "a", "total": 10}))]),
+        during: vec![event("a", "p", 5), event("b", "p", 5), event("c", "p", 4)],
+        at_crash: state(&[
+            ("a", json!({"k": "a", "total": 15})),
+            ("b", json!({"k": "b", "total": 5})),
+            ("c", json!({"k": "c", "total": 4})),
+        ]),
+        after: vec![event("a", "p", -5), event("b", "p", -5), event("c", "p", -4)],
+        expected: state(&[("a", json!({"k": "a", "total": 10}))]),
+    }
+    .run()
+    .await;
+}
+
+/// The same, one GROUP BY on top of another's changes: a's page total returns to 10, so
+/// the upstream row is the one the checkpoint holds, and the downstream group must still
+/// be written (once: not 20, not 15).
+#[tokio::test]
+async fn a_group_by_over_changes_replays_to_the_row_the_checkpoint_holds() {
+    Crash {
+        out_columns: "k STRING, pages BIGINT, total BIGINT",
+        views: "CREATE VIEW per_page AS SELECT k, page, SUM(v) AS s FROM events GROUP BY k, page;",
+        insert: "SELECT k, COUNT(*) AS pages, SUM(s) AS total FROM per_page GROUP BY k HAVING SUM(s) > 0",
+        before: vec![event("a", "p", 10), event("b", "p", 3), event("b", "p", -3)],
+        at_checkpoint: state(&[("a", json!({"k": "a", "pages": 1, "total": 10}))]),
+        during: vec![event("a", "p", 5), event("b", "p", 5), event("c", "p", 4)],
+        at_crash: state(&[
+            ("a", json!({"k": "a", "pages": 1, "total": 15})),
+            ("b", json!({"k": "b", "pages": 1, "total": 5})),
+            ("c", json!({"k": "c", "pages": 1, "total": 4})),
+        ]),
+        after: vec![event("a", "p", -5), event("b", "p", -5), event("c", "p", -4)],
+        expected: state(&[("a", json!({"k": "a", "pages": 1, "total": 10}))]),
+    }
+    .run()
+    .await;
+}
+
+/// A join: a's left row, d's right row, b's and c's (leaving) left rows return to what
+/// the checkpoint holds.
+#[tokio::test]
+async fn a_join_replays_to_the_row_the_checkpoint_holds() {
+    Crash {
+        out_columns: "k STRING, l BIGINT, r BIGINT",
+        views: "CREATE VIEW lhs AS SELECT k, SUM(v) AS l FROM events WHERE page = 'l' GROUP BY k HAVING SUM(v) > 0;
+                CREATE VIEW rhs AS SELECT k, SUM(v) AS r FROM events WHERE page = 'r' GROUP BY k;",
+        insert: "SELECT a.k, a.l, b.r FROM lhs a LEFT JOIN rhs b ON b.k = a.k",
+        before: vec![
+            event("a", "l", 10),
+            event("d", "l", 1),
+            event("d", "r", 10),
+            event("b", "l", 3),
+            event("b", "l", -3),
+        ],
+        at_checkpoint: state(&[
+            ("a", json!({"k": "a", "l": 10, "r": null})),
+            ("d", json!({"k": "d", "l": 1, "r": 10})),
+        ]),
+        during: vec![
+            event("a", "l", 5),
+            event("d", "r", 5),
+            event("b", "l", 5),
+            event("c", "l", 4),
+        ],
+        at_crash: state(&[
+            ("a", json!({"k": "a", "l": 15, "r": null})),
+            ("d", json!({"k": "d", "l": 1, "r": 15})),
+            ("b", json!({"k": "b", "l": 5, "r": null})),
+            ("c", json!({"k": "c", "l": 4, "r": null})),
+        ]),
+        after: vec![
+            event("a", "l", -5),
+            event("d", "r", -5),
+            event("b", "l", -5),
+            event("c", "l", -4),
+        ],
+        expected: state(&[
+            ("a", json!({"k": "a", "l": 10, "r": null})),
+            ("d", json!({"k": "d", "l": 1, "r": 10})),
+        ]),
+    }
+    .run()
+    .await;
+}
+
+/// Only keys the restart touches are written again, and each once while its row is
+/// unchanged.
+#[tokio::test]
+async fn after_a_restart_a_key_is_written_once_and_then_skipped_while_unchanged() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         INSERT INTO out SELECT k, SUM(v) AS total FROM events GROUP BY k;"
+    );
+    for cache in [koral::group::CACHE_GROUPS, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut pipeline = pipeline(&script).await.unwrap();
+            pipeline.set_group_cache(cache);
+            let mut store = StateStore::open(dir.path()).unwrap();
+            assert_eq!(
+                text(
+                    &pipeline
+                        .process(rows(&[("a", 5, MIN), ("b", 7, MIN)]), &mut store)
+                        .unwrap()
+                ),
+                ["a|5", "b|7"]
+            );
+            // Written in this run: an unchanged row is not written again.
+            assert!(
+                text(&pipeline.process(rows(&[("a", 0, 2 * MIN)]), &mut store).unwrap()).is_empty(),
+                "cache {cache}: an unchanged key is rewritten in the run that wrote it"
+            );
+            let meta = pipeline.snapshot(&mut store).unwrap();
+            store.checkpoint(&Default::default(), &meta).unwrap();
+        }
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut pipeline = pipeline(&script).await.unwrap();
+        pipeline.set_group_cache(cache);
+        pipeline.restore(&store).unwrap();
+        // a is touched but its row is the checkpoint's: the sink may hold another.
+        assert_eq!(
+            text(&pipeline.process(rows(&[("a", 0, 3 * MIN)]), &mut store).unwrap()),
+            ["a|5"],
+            "cache {cache}"
+        );
+        // Now the sink holds it, and b was not touched at all.
+        assert!(
+            text(&pipeline.process(rows(&[("a", 0, 4 * MIN)]), &mut store).unwrap()).is_empty(),
+            "cache {cache}"
+        );
+    }
+}

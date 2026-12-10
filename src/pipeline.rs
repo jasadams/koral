@@ -606,12 +606,17 @@ impl Pipeline {
         let mut deletes = Vec::new();
         for r in 0..new.batch.num_rows() {
             match (images.old_present.value(r), images.new_present.value(r)) {
-                (true, true) if before.row(r) == after.row(r) => {}
+                (true, true) if before.row(r) == after.row(r) && !images.forced.value(r) => {}
                 (_, true) => {
                     indexes.push(r as u32);
                     deletes.push(false);
                 }
                 (true, false) => {
+                    indexes.push(r as u32);
+                    deletes.push(true);
+                }
+                // Not in the result before or after, but the sink may hold a row.
+                (false, false) if images.forced.value(r) => {
                     indexes.push(r as u32);
                     deletes.push(true);
                 }
