@@ -147,6 +147,20 @@ pub struct Pipeline {
     /// the join to read, instead of going to a sink.
     side: bool,
     changed: BTreeMap<Key, KeyChange>,
+    /// A MERGE of a continuously updated result into a state table, which ends the
+    /// operators above (`ops`): see [`Merged`].
+    merged: Option<Merged>,
+}
+
+/// A MERGE that reads a continuously updated result (a GROUP BY, a GROUP BY over changes
+/// or a join of them). The result is settled first, as it would be for a sink: each key
+/// it changed is written once, in order, or deleted. The MERGE then applies each written
+/// row, one at a time, and a key leaving the result is not a row, so the target keeps
+/// the last row merged. What the MERGE returns is a stream, so what follows it (`tail`,
+/// projections and filters only) runs as it would after a MERGE of a stream.
+struct Merged {
+    merge: Arc<MergeDef>,
+    tail: Vec<Op>,
 }
 
 /// Split a plan at each `UNION ALL` into one plan per branch, each run by a pipeline of
@@ -330,6 +344,9 @@ struct Builder<'a> {
     in_side: bool,
     /// The sink the pipeline is built for, named in what the sides report.
     sink: String,
+    /// A MERGE of a continuously updated result is upstream, at this operator index: what
+    /// is built after it runs on the MERGE's rows, a stream.
+    merged: Option<usize>,
 }
 
 impl Pipeline {
@@ -353,6 +370,7 @@ impl Pipeline {
             join: None,
             in_side: false,
             sink: sink.name.clone(),
+            merged: None,
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -389,6 +407,15 @@ impl Pipeline {
             None => sink.schema.clone(),
         };
         ops.push(Op::Project { exprs, schema });
+        // The operators after a MERGE of a continuously updated result run on the MERGE's
+        // rows, not on the result's.
+        let merged = builder.merged.map(|at| {
+            let tail = ops.split_off(at + 1);
+            let Some(Op::Merge(merge)) = ops.pop() else {
+                unreachable!("the MERGE is where the builder left it")
+            };
+            Merged { merge, tail }
+        });
         let not_null = sink
             .schema
             .fields()
@@ -419,12 +446,17 @@ impl Pipeline {
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
+            merged,
         };
         pipeline.set_insert("0.0".to_string());
         // A GROUP BY's stored state is read through everything after it (its last-sent
         // rows are in the format of the operators that follow), and a join's through the
-        // join's shape, so its definition covers the whole query.
-        let query = plan.display_indent_schema().to_string();
+        // join's shape, so its definition covers the whole query, and the MERGE that
+        // reads its result.
+        let mut query = plan.display_indent_schema().to_string();
+        if let Some(merged) = &pipeline.merged {
+            query.push_str(&format!("\nmerge:\n{}", merged.merge.definition));
+        }
         pipeline.seal(&query, None);
         if let Some(join) = &mut pipeline.join {
             for (s, side) in join.sides.iter_mut().enumerate() {
@@ -461,25 +493,70 @@ impl Pipeline {
 
     /// Run input rows through the pipeline. Returns rows for the sink.
     pub fn process(&mut self, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
-        if let Some(join) = &mut self.join {
+        let changes = if let Some(join) = &mut self.join {
             for side in &mut join.sides {
                 side.run_from(0, rows.clone(), store)?;
             }
-            return self.join_step(store);
-        }
-        self.run_from(0, rows, store)
+            self.join_step(store)?
+        } else {
+            self.run_from(0, rows, store)?
+        };
+        self.merge(changes, store)
     }
 
     /// Advance the watermark: window operators emit what it closes, and their output
     /// continues through the operators after them. Returns rows for the sink.
     pub fn advance(&mut self, watermark: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
-        if let Some(join) = &mut self.join {
+        let changes = if let Some(join) = &mut self.join {
             for side in &mut join.sides {
                 side.advance_from(0, watermark, store)?;
             }
-            return self.join_step(store);
+            self.join_step(store)?
+        } else {
+            self.advance_from(0, watermark, store)?
+        };
+        self.merge(changes, store)
+    }
+
+    /// Where the pipeline ends in a MERGE of a continuously updated result, apply the
+    /// MERGE to each row the result wrote (not the keys it deleted), in the order it
+    /// wrote them, and run what follows the MERGE on the rows it returns. The rows come
+    /// from the settled result, so they are the same whatever the batching, the cache or
+    /// recovery. They are not events, so they have no event time.
+    fn merge(&self, changes: Vec<Changes>, store: &mut StateStore) -> Result<Vec<Changes>> {
+        let Some(merged) = &self.merged else {
+            return Ok(changes);
+        };
+        let mut out = Vec::new();
+        for change in changes {
+            let mut applied = Vec::new();
+            for row in 0..change.batch.num_rows() {
+                if change.deleted.as_ref().is_some_and(|d| d.value(row)) {
+                    continue;
+                }
+                let no_time = Int64Array::from(vec![0]);
+                applied.push(merged.merge.apply(&change.batch.slice(row, 1), Some(&no_time), store)?);
+            }
+            let Some(first) = applied.first() else { continue };
+            let mut rows = Rows {
+                batch: concat_batches(&first.schema(), &applied)?,
+                times: None,
+                watermarks: None,
+            };
+            for (j, op) in merged.tail.iter().enumerate() {
+                rows = self.run_op(op, rows, store, j + 1 == merged.tail.len())?;
+                if rows.batch.num_rows() == 0 {
+                    break;
+                }
+            }
+            if rows.batch.num_rows() > 0 {
+                out.push(Changes {
+                    batch: rows.batch,
+                    deleted: None,
+                });
+            }
         }
-        self.advance_from(0, watermark, store)
+        Ok(out)
     }
 
     /// The combined rows of the keys the sides of a join just changed, through the
@@ -494,7 +571,10 @@ impl Pipeline {
         };
         let old = self.after_join(images.old, store)?;
         let new = self.after_join(images.new, store)?;
-        self.check_not_null(&new.batch, Some(&images.new_present))?;
+        // A MERGE's rows are checked against the sink after it.
+        if self.merged.is_none() {
+            self.check_not_null(&new.batch, Some(&images.new_present))?;
+        }
         let fields = new
             .batch
             .schema()
@@ -664,7 +744,7 @@ impl Pipeline {
             rows = self.run(j, rows, store, false)?;
         }
         // NOT NULL is the sink's: rows between two GROUP BYs may hold NULL.
-        if next.is_none() {
+        if next.is_none() && self.merged.is_none() {
             self.check_not_null(&rows.batch, present.as_ref())?;
         }
         let Op::Group(group) = &mut self.ops[i] else {
@@ -986,13 +1066,18 @@ impl Pipeline {
     /// Run one operator (not a window). `last` marks the sink projection, where NOT NULL
     /// is checked.
     fn run(&mut self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
+        self.run_op(&self.ops[i], rows, store, last)
+    }
+
+    /// Run `op`, one of this pipeline's operators or one after its MERGE.
+    fn run_op(&self, op: &Op, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
         let batch = &rows.batch;
         // Expressions see the rows with their event times appended, when they have them.
         let eval = match &rows.times {
             Some(times) => event_time::batch_with(batch, times)?,
             None => batch.clone(),
         };
-        Ok(match &self.ops[i] {
+        Ok(match op {
             Op::Filter(predicate) => {
                 let value = predicate.evaluate(&eval)?.into_array(batch.num_rows())?;
                 let Some(mask) = value.as_any().downcast_ref::<BooleanArray>() else {
@@ -1168,9 +1253,13 @@ impl Builder<'_> {
                     self.used.insert(name.clone());
                     self.used.insert(merge.target.name.clone());
                     let source = self.build(&merge.source_plan, ops)?;
-                    self.only_projections_follow("a MERGE")?;
-                    if merge.uses_event_time {
-                        self.check_event_time()?;
+                    if let Some(keys) = self.updated {
+                        self.merge_changes(merge, keys, ops.len())?;
+                    } else {
+                        self.only_projections_follow("a MERGE")?;
+                        if merge.uses_event_time {
+                            self.check_event_time()?;
+                        }
                     }
                     ops.push(Op::Merge(merge.clone()));
                     source
@@ -1200,7 +1289,7 @@ impl Builder<'_> {
             }
             LogicalPlan::Filter(filter) => {
                 let source = self.build(&filter.input, ops)?;
-                if self.join.is_some() {
+                if self.joined() {
                     bail!(
                         "a condition (WHERE or HAVING) on the result of a join of changing results is not supported yet; put it in the side it is about"
                     );
@@ -1234,8 +1323,8 @@ impl Builder<'_> {
                 }
                 // After a join, a row that is not in the result has NULLs where its sides
                 // have no row.
-                let schema = match self.join {
-                    Some(_) => Arc::new(Schema::new(
+                let schema = match self.joined() {
+                    true => Arc::new(Schema::new(
                         projection
                             .schema
                             .fields()
@@ -1243,7 +1332,7 @@ impl Builder<'_> {
                             .map(|f| f.as_ref().clone().with_nullable(true))
                             .collect::<Vec<_>>(),
                     )),
-                    None => Arc::new(projection.schema.as_arrow().clone()),
+                    false => Arc::new(projection.schema.as_arrow().clone()),
                 };
                 ops.push(Op::Project { exprs, schema });
                 Ok(source)
@@ -1279,6 +1368,9 @@ impl Builder<'_> {
     /// `GROUP BY` with a window (`SESSION`/`TUMBLE`) or a window column.
     fn aggregate(&mut self, aggregate: &datafusion::logical_expr::Aggregate, ops: &mut Vec<Op>) -> Result<String> {
         let source = self.build(&aggregate.input, ops)?;
+        if self.merged.is_some() {
+            bail!("a GROUP BY after a MERGE of a continuously updated result is not supported yet");
+        }
         if self.join.is_some() {
             bail!("a GROUP BY over a join of changing results is not supported yet");
         }
@@ -1705,6 +1797,7 @@ impl Builder<'_> {
             join: None,
             in_side: true,
             sink: self.sink.clone(),
+            merged: None,
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -1732,6 +1825,7 @@ impl Builder<'_> {
             join: None,
             side: true,
             changed: BTreeMap::new(),
+            merged: None,
         };
         side.read_by_join(plan.schema().as_arrow())?;
         Ok((source, side))
@@ -1834,7 +1928,7 @@ impl Builder<'_> {
     /// When the source declares event time, the expression is compiled against its input
     /// with [`event_time::COLUMN`] appended, as operators evaluate it.
     fn compile(&self, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
-        if self.join.is_some() && event_time::uses(expr) {
+        if self.joined() && event_time::uses(expr) {
             bail!(
                 "EVENT_TIMESTAMP() and EVENT_DATE() are not supported after a join of changing results yet: a combined row has no one triggering event; use them inside a side"
             );
@@ -1892,14 +1986,84 @@ impl Builder<'_> {
     /// After a continuously updated GROUP BY, rows are updates of keyed results, so only
     /// projections and HAVING (which keep the key) may follow for now.
     fn only_projections_follow(&self, what: &str) -> Result<()> {
+        if self.merged.is_some() {
+            bail!(
+                "{what} after a MERGE of a continuously updated result is not supported yet: only projections and conditions may follow it"
+            );
+        }
         if self.updated.is_some() {
             bail!("{what} after a continuously updated GROUP BY is not supported yet");
         }
         Ok(())
     }
 
+    /// Whether a join of changing results is upstream and its combined rows are what is
+    /// being built on (after a MERGE of them, the rows are the MERGE's).
+    fn joined(&self) -> bool {
+        self.join.is_some() && self.merged.is_none()
+    }
+
+    /// A MERGE (operator `at`) of the continuously updated result built so far, which has
+    /// `keys` keys. The result is settled and then each row it writes is merged, so every
+    /// key must reach its own target row: `ON` must equate the target's primary key with
+    /// the result's whole key, as plain columns that keep every key distinct. The MERGE's
+    /// rows are then a stream.
+    fn merge_changes(&mut self, merge: &MergeDef, keys: usize, at: usize) -> Result<()> {
+        let name = &merge.name;
+        if self.in_side {
+            bail!(
+                "MERGE view {name}: a MERGE of a continuously updated result inside a side of a join is not supported"
+            );
+        }
+        if merge.uses_event_time {
+            bail!(
+                "MERGE view {name}: EVENT_TIMESTAMP() and EVENT_DATE() cannot be used in a MERGE of a continuously updated result: its rows are changes of earlier rows, not events"
+            );
+        }
+        let lineage = key_lineage(&merge.source_plan);
+        let pk = merge.target.primary_key.as_ref().expect("a state table");
+        let mut covered = Vec::new();
+        for (slot, column) in merge.key_columns().into_iter().enumerate() {
+            let Some((column, from)) = column.and_then(|c| lineage[c].map(|from| (c, from))) else {
+                bail!(
+                    "MERGE view {name}: a MERGE of a continuously updated result must equate {}'s primary key with the result's GROUP BY key columns, each selected as it is: otherwise several keys could change one row",
+                    merge.target.name
+                );
+            };
+            let produced = merge.source_plan.schema().field(column).data_type();
+            let declared = merge.target.schema.field(pk[slot]).data_type();
+            if !keeps_values_distinct(produced, declared) {
+                bail!(
+                    "MERGE view {name}: key column {} of {} is {declared}, but the result's key is {produced}, and converting it could merge keys; declare a type that holds every value",
+                    merge.target.schema.field(pk[slot]).name(),
+                    merge.target.name
+                );
+            }
+            covered.push(from);
+        }
+        covered.sort_unstable();
+        covered.dedup();
+        if covered.len() != keys {
+            bail!(
+                "MERGE view {name}: a MERGE of a continuously updated result must equate {}'s primary key with all {keys} of the result's GROUP BY keys: otherwise several keys could change one row",
+                merge.target.name
+            );
+        }
+        self.merged = Some(at);
+        self.updated = None;
+        self.post_group = None;
+        // The MERGE's rows are not events.
+        self.event_time = false;
+        Ok(())
+    }
+
     /// `EVENT_TIMESTAMP()` and `EVENT_DATE()` need a triggering event with an event time.
     fn check_event_time(&self) -> Result<()> {
+        if self.merged.is_some() {
+            bail!(
+                "EVENT_TIMESTAMP() and EVENT_DATE() are not available after a MERGE of a continuously updated result: its rows are changes of earlier rows, not events"
+            );
+        }
         if !self.event_time {
             bail!("EVENT_TIMESTAMP() and EVENT_DATE() need the source to declare WATERMARK FOR");
         }
