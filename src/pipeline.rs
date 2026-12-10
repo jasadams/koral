@@ -150,6 +150,17 @@ pub struct Pipeline {
     /// A MERGE of a continuously updated result into a state table, which ends the
     /// operators above (`ops`): see [`Merged`].
     merged: Option<Merged>,
+    /// The keys of the sink's rows (rows of a continuously updated result, and the
+    /// result keys a MERGE of one applies) written since [`Self::take_written`], in
+    /// the result's row format.
+    written: Vec<Vec<u8>>,
+    /// The whole query, which the keys logged for the sink belong to.
+    query: String,
+    /// The keys already logged since the last checkpoint ([`Self::log_written`]), so a key
+    /// written in many steps is logged once. It costs memory proportional to the keys
+    /// written in one checkpoint interval, which the interval and the early checkpoints
+    /// of a pipeline over its cache already bound.
+    logged: std::collections::HashSet<Vec<u8>>,
 }
 
 /// A MERGE that reads a continuously updated result (a GROUP BY, a GROUP BY over changes
@@ -457,17 +468,23 @@ impl Pipeline {
             side: false,
             changed: BTreeMap::new(),
             merged,
+            written: Vec::new(),
+            query: String::new(),
+            logged: std::collections::HashSet::new(),
         };
         pipeline.set_insert("0.0".to_string());
         // A GROUP BY's stored state is read through everything after it (its last-sent
         // rows are in the format of the operators that follow), and a join's through the
         // join's shape, so its definition covers the whole query, and the MERGE that
         // reads its result.
-        let mut query = plan.display_indent_schema().to_string();
+        // The sink is part of it: swapping two INSERTs of one query would otherwise give
+        // each the other's state and logged keys.
+        let mut query = format!("sink: {}\n{}", sink.name, plan.display_indent_schema());
         if let Some(merged) = &pipeline.merged {
             query.push_str(&format!("\nmerge:\n{}", merged.merge.definition));
         }
         pipeline.seal(&query, None);
+        pipeline.query = query.clone();
         if let Some(join) = &mut pipeline.join {
             for (s, side) in join.sides.iter_mut().enumerate() {
                 side.seal(&query, Some(s));
@@ -526,6 +543,122 @@ impl Pipeline {
             self.advance_from(0, watermark, store)?
         };
         self.merge(changes, store)
+    }
+
+    /// The keys written to the sink (or applied by the MERGE) since the last call.
+    pub fn take_written(&mut self) -> Vec<Vec<u8>> {
+        let mut keys = std::mem::take(&mut self.written);
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// The query the keys of [`Self::take_written`] belong to.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Log, durably, those of `keys` (from [`Self::take_written`]) not yet logged since the
+    /// last checkpoint, before their rows are sent. Returns how many were new; when none
+    /// were, nothing is committed.
+    pub fn log_written(&mut self, store: &mut StateStore, keys: Vec<Vec<u8>>) -> Result<usize> {
+        let new: Vec<Vec<u8>> = keys.into_iter().filter(|k| !self.logged.contains(k)).collect();
+        if new.is_empty() {
+            return Ok(0);
+        }
+        store.log_written(&self.insert, &self.query, &new)?;
+        let count = new.len();
+        self.logged.extend(new);
+        Ok(count)
+    }
+
+    /// A checkpoint cleared the log: no key is logged any more.
+    pub fn forget_logged(&mut self) {
+        self.logged.clear();
+    }
+
+    /// The rows of `keys` (as [`Self::take_written`] returned them) as the last
+    /// checkpoint holds them, for the sink: a row where the key is in the result, a delete
+    /// where it is not (a MERGE applies the rows and skips the deletes). Called before
+    /// any input is processed, with the state restored, for the keys the crashed run may
+    /// have written.
+    pub fn reemit(&mut self, keys: &[Vec<u8>], store: &mut StateStore) -> Result<Vec<Changes>> {
+        let changes = if let Some(join) = &mut self.join {
+            let images = join.current(keys, store)?;
+            let new = self.after_join(images.new, store)?;
+            let deleted = BooleanArray::from_iter(images.new_present.iter().map(|p| p.map(|p| !p)));
+            vec![Changes {
+                batch: new.batch,
+                deleted: Some(deleted),
+            }]
+        } else {
+            self.reemit_group(keys, store)?
+        };
+        self.merge(changes, store)
+    }
+
+    fn reemit_group(&mut self, keys: &[Vec<u8>], store: &mut StateStore) -> Result<Vec<Changes>> {
+        let i = self.terminal();
+        let table = self.group_table(i);
+        let keys: Vec<Key> = keys.iter().map(|k| Key::from(k.as_slice())).collect();
+        let Op::Group(group) = &self.ops[i] else { unreachable!() };
+        let key_columns = group.decode_keys(&keys)?;
+        // The rows of a key that is not in the result: its key, NULLs, and then what
+        // follows the GROUP BY (HAVING is what left it out).
+        let mut rows = Rows {
+            batch: group.absent_rows(key_columns.clone())?,
+            times: Some(Int64Array::from(vec![0; keys.len()])),
+            watermarks: None,
+        };
+        for op in &self.ops[i + 1..] {
+            match op {
+                Op::Having(_) => {}
+                // The NULLs may be where the query's schema has none: only the key is
+                // meant, so the rows are not checked against it.
+                Op::Project { exprs, schema } => {
+                    let eval = event_time::batch_with(&rows.batch, rows.times.as_ref().expect("set above"))?;
+                    let columns = exprs
+                        .iter()
+                        .map(|e| e.evaluate(&eval)?.into_array(rows.batch.num_rows()))
+                        .collect::<datafusion::common::Result<Vec<_>>>()?;
+                    let nullable = Arc::new(Schema::new(
+                        schema
+                            .fields()
+                            .iter()
+                            .map(|f| f.as_ref().clone().with_nullable(true))
+                            .collect::<Vec<_>>(),
+                    ));
+                    let options = RecordBatchOptions::new().with_row_count(Some(rows.batch.num_rows()));
+                    rows.batch = RecordBatch::try_new_with_options(nullable, columns, &options)?;
+                }
+                _ => bail!("an operator after a continuously updated GROUP BY is not a projection or HAVING"),
+            }
+        }
+        let Op::Group(group) = &mut self.ops[i] else {
+            unreachable!()
+        };
+        group.expect_output(&rows.batch.schema())?;
+        let emitted = group.emitted(&key_columns, store, &table)?;
+        let present = BooleanArray::from_iter(emitted.iter().map(|row| Some(row.is_some())));
+        let held = group.decode_output(&emitted)?;
+        let columns = held
+            .iter()
+            .zip(rows.batch.columns())
+            .map(|(held, absent)| Ok(datafusion::arrow::compute::kernels::zip::zip(&present, held, absent)?))
+            .collect::<Result<Vec<_>>>()?;
+        let nullable = Arc::new(Schema::new(
+            rows.batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+        let options = RecordBatchOptions::new().with_row_count(Some(keys.len()));
+        Ok(vec![Changes {
+            batch: RecordBatch::try_new_with_options(nullable, columns, &options)?,
+            deleted: Some(BooleanArray::from_iter(emitted.iter().map(|row| Some(row.is_none())))),
+        }])
     }
 
     /// Where the pipeline ends in a MERGE of a continuously updated result, apply the
@@ -610,10 +743,12 @@ impl Pipeline {
                 (_, true) => {
                     indexes.push(r as u32);
                     deletes.push(false);
+                    self.written.push(images.keys[r].clone());
                 }
                 (true, false) => {
                     indexes.push(r as u32);
                     deletes.push(true);
+                    self.written.push(images.keys[r].clone());
                 }
                 (false, false) => {}
             }
@@ -785,6 +920,7 @@ impl Pipeline {
             settled.record(&mut self.changed);
             return Ok(None);
         }
+        self.written.extend(settled.written().iter().map(|k| k.to_vec()));
         Ok(Some(Changes {
             batch: datafusion::arrow::compute::take_record_batch(&rows.batch, &settled.indexes)?,
             deleted: Some(settled.deletes),
@@ -1842,6 +1978,9 @@ impl Builder<'_> {
             side: true,
             changed: BTreeMap::new(),
             merged: None,
+            written: Vec::new(),
+            query: String::new(),
+            logged: std::collections::HashSet::new(),
         };
         side.read_by_join(plan.schema().as_arrow())?;
         Ok((source, side))

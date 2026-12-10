@@ -1844,6 +1844,7 @@ dependencies = [
  "arrow-json",
  "bytes",
  "clap",
+ "crc32c",
  "datafusion",
  "foldhash 0.2.0",
  "futures",

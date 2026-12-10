@@ -11,7 +11,9 @@ use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::common::ScalarValue;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Next offset per source table and partition.
 pub type Offsets = BTreeMap<String, BTreeMap<i32, i64>>;
@@ -29,6 +31,10 @@ pub struct StateStore {
     overlay: HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>,
     /// Layouts of state tables seen for the first time, stored at the next checkpoint.
     new_layouts: HashMap<String, String>,
+    /// The state directory, which holds the logs of written keys.
+    dir: PathBuf,
+    /// The open log of each INSERT that has logged keys since the last checkpoint.
+    logs: HashMap<String, File>,
 }
 
 fn table_name(table: &str) -> String {
@@ -43,6 +49,8 @@ impl StateStore {
             db,
             overlay: HashMap::new(),
             new_layouts: HashMap::new(),
+            dir: dir.to_path_buf(),
+            logs: HashMap::new(),
         })
     }
 
@@ -190,6 +198,127 @@ impl StateStore {
         }
     }
 
+    fn log_dir(&self) -> PathBuf {
+        self.dir.join("written")
+    }
+
+    fn log_path(&self, insert: &str) -> PathBuf {
+        self.log_dir().join(format!("{insert}.log"))
+    }
+
+    /// Record, durably and at once, the keys of `insert` the sink is about to be sent. A
+    /// checkpoint forgets them (what the sink holds is then what the checkpoint holds);
+    /// after a crash they are the keys whose rows in the sink may differ from the
+    /// checkpoint's.
+    ///
+    /// The keys go to a file of their own, `written/<insert>.log`: a header record
+    /// holding `query` (the INSERT's query, so that keys are never read back under a
+    /// query they do not belong to), then one record per call holding its keys. Each
+    /// record carries its length and a checksum, so a damaged tail is recognised. It is
+    /// appended to in one write and synced before this returns. An append-only list
+    /// that is cleared wholesale needs no index.
+    pub fn log_written(&mut self, insert: &str, query: &str, keys: &[Vec<u8>]) -> Result<()> {
+        let mut bytes = Vec::new();
+        let created = !self.logs.contains_key(insert);
+        if created {
+            // The first log since the logs were last removed: make sure the directory
+            // that holds the logs survives a crash, whether or not this process made it
+            // (an earlier one may have died before syncing it).
+            let first = self.logs.is_empty();
+            std::fs::create_dir_all(self.log_dir())?;
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.log_path(insert))
+                .with_context(|| format!("open the log of written keys of INSERT {insert}"))?;
+            // A restart removes every log, so a file here is new: every run starts its
+            // logs afresh and never appends after a bad tail.
+            push_record(&mut bytes, query.as_bytes());
+            self.logs.insert(insert.to_string(), file);
+            if first {
+                // The directory itself must survive a crash too.
+                File::open(&self.dir)?.sync_all()?;
+            }
+        }
+        let mut append = Vec::new();
+        append.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        for key in keys {
+            append.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            append.extend_from_slice(key);
+        }
+        push_record(&mut bytes, &append);
+        let file = self.logs.get_mut(insert).expect("opened above");
+        file.write_all(&bytes)?;
+        file.sync_data()?;
+        if created {
+            // The file itself must survive a crash too.
+            File::open(self.log_dir())?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// The INSERTs that have logged keys since the last checkpoint, each with the query its
+    /// keys belong to.
+    pub fn written_queries(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .read_logs()?
+            .into_iter()
+            .map(|(insert, (query, _))| (insert, query))
+            .collect())
+    }
+
+    /// The keys logged for `insert` since the last checkpoint, each once, in key order.
+    pub fn written(&self, insert: &str) -> Result<Vec<Vec<u8>>> {
+        Ok(match read_log(&self.log_path(insert))? {
+            Some((_, keys)) => keys,
+            None => Vec::new(),
+        })
+    }
+
+    /// Every log in the directory: INSERT -> (query, keys).
+    fn read_logs(&self) -> Result<BTreeMap<String, Log>> {
+        let mut out = BTreeMap::new();
+        let entries = match std::fs::read_dir(self.log_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let Some(insert) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".log"))
+            else {
+                continue;
+            };
+            if let Some(log) = read_log(&path)? {
+                out.insert(insert.to_string(), log);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forget every logged key, durably: each log is truncated to empty, removed, and the
+    /// directory synced. A checkpoint does so after its commit. A crash between the commit
+    /// and this leaves keys whose re-emit sends the checkpoint's own rows, which is
+    /// harmless and correct.
+    pub fn clear_written(&mut self) -> Result<()> {
+        self.logs.clear();
+        let entries = match std::fs::read_dir(self.log_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            OpenOptions::new().write(true).open(&path)?.set_len(0)?;
+            std::fs::remove_file(&path)?;
+        }
+        File::open(self.log_dir())?.sync_all()?;
+        Ok(())
+    }
+
     /// Commit the pending writes, the source offsets and `meta` values atomically and
     /// durably.
     pub fn checkpoint(&mut self, offsets: &Offsets, meta: &[(String, Vec<u8>)]) -> Result<()> {
@@ -222,7 +351,7 @@ impl StateStore {
         txn.commit()?;
         self.overlay.clear();
         self.new_layouts.clear();
-        Ok(())
+        self.clear_written()
     }
 }
 
@@ -493,6 +622,82 @@ impl WithString for ScalarValue {
             other => bail!("state row holds a string where {} was expected", other.data_type()),
         })
     }
+}
+
+/// A log's query and its keys.
+type Log = (String, Vec<Vec<u8>>);
+
+/// One record: the payload's length, a CRC32C over that length and the payload, the
+/// payload. A header's payload is the query; an append's is a key count and, for each
+/// key, its length and bytes. One append is one record, so it is whole or not there.
+fn push_record(out: &mut Vec<u8>, payload: &[u8]) {
+    let len = (payload.len() as u32).to_le_bytes();
+    out.extend_from_slice(&len);
+    out.extend_from_slice(&crc32c::crc32c_append(crc32c::crc32c(&len), payload).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// The next whole record of `rest` (advancing it), or `None` where one is cut short,
+/// empty (the zeros some filesystems leave where an unsynced append was) or fails its
+/// checksum.
+fn next_record<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (head, tail) = rest.split_first_chunk::<8>()?;
+    let len_bytes: [u8; 4] = head[..4].try_into().ok()?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    let crc = u32::from_le_bytes(head[4..].try_into().ok()?);
+    let payload = tail.get(..len)?;
+    if len == 0 || crc32c::crc32c_append(crc32c::crc32c(&len_bytes), payload) != crc {
+        return None;
+    }
+    *rest = &tail[len..];
+    Some(payload)
+}
+
+/// A log's query and its keys, each once and in key order, from the records before the
+/// first that is cut short or fails its checksum. `None` if the header is not whole:
+/// nothing was sent after the first append's sync without a valid header, so such a log
+/// holds no keys whose rows could be in the sink. Dropping a bad tail is right for the
+/// same reason: only appends that were synced were followed by sends.
+fn read_log(path: &Path) -> Result<Option<Log>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut rest = bytes.as_slice();
+    let Some(header) = next_record(&mut rest) else {
+        return Ok(None);
+    };
+    let Ok(query) = String::from_utf8(header.to_vec()) else {
+        return Ok(None);
+    };
+    let mut keys = std::collections::BTreeSet::new();
+    while let Some(mut append) = next_record(&mut rest) {
+        // A record whose contents do not parse is as bad as a failed checksum.
+        let Some((count, tail)) = append.split_first_chunk::<4>() else {
+            break;
+        };
+        append = tail;
+        let mut batch = Vec::new();
+        let mut whole = true;
+        for _ in 0..u32::from_le_bytes(*count) {
+            let Some((len, tail)) = append.split_first_chunk::<4>() else {
+                whole = false;
+                break;
+            };
+            let Some(key) = tail.get(..u32::from_le_bytes(*len) as usize) else {
+                whole = false;
+                break;
+            };
+            append = &tail[key.len()..];
+            batch.push(key.to_vec());
+        }
+        if !whole || !append.is_empty() {
+            break;
+        }
+        keys.extend(batch);
+    }
+    Ok(Some((query, keys.into_iter().collect())))
 }
 
 #[cfg(test)]

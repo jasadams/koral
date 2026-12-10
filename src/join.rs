@@ -52,6 +52,8 @@ pub struct Join {
 
 /// The combined rows of the keys a step changed, before and after it.
 pub struct Images {
+    /// Each combined row's key, in the join's row format, in the order of the rows.
+    pub keys: Vec<Vec<u8>>,
     pub old: RecordBatch,
     /// Whether each combined row was in the result before the step.
     pub old_present: BooleanArray,
@@ -112,6 +114,18 @@ impl Join {
                 keyed.entry(key).or_insert_with(|| vec![None; sides])[s] = Some(change);
             }
         }
+        Ok(Some(self.build(keyed, store)?))
+    }
+
+    /// The combined row of each key in `keys` (the join's row format) as the sides last
+    /// sent them: before and after are the same.
+    pub fn current(&mut self, keys: &[Vec<u8>], store: &StateStore) -> Result<Images> {
+        let sides = self.sides.len();
+        self.build(keys.iter().map(|k| (k.clone(), vec![None; sides])).collect(), store)
+    }
+
+    fn build(&mut self, keyed: BTreeMap<Vec<u8>, Vec<Option<&KeyChange>>>, store: &StateStore) -> Result<Images> {
+        let sides = self.sides.len();
         let rows = keyed.len();
         let parser = self.converter.parser();
         let keys: Vec<ArrayRef> = self
@@ -189,11 +203,12 @@ impl Join {
             let columns = self.output.iter().map(|&c| columns[c].clone()).collect();
             RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)
         };
-        Ok(Some(Images {
+        Ok(Images {
+            keys: keyed.keys().cloned().collect(),
             old: output(old_columns)?,
             old_present: BooleanArray::from(old_present),
             new: output(new_columns)?,
             new_present: BooleanArray::from(new_present),
-        }))
+        })
     }
 }
