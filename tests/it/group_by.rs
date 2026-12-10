@@ -240,6 +240,229 @@ async fn memory_stays_within_the_cache() {
     }
 }
 
+/// A GROUP BY over another GROUP BY's changing result (KOR-50), run directly on rows.
+mod over_changes {
+    use super::*;
+
+    const COUNTS: &str = "CREATE VIEW counts AS SELECT k, v, COUNT(*) AS uses FROM events GROUP BY k, v;";
+
+    /// Each key's two most used values (most used first, then lowest), and how many
+    /// values it has.
+    fn ranking(between: &str) -> String {
+        format!(
+            "{SOURCE}{COUNTS}
+             CREATE TABLE out (k STRING, top STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             INSERT INTO out SELECT k, ARRAY_TO_STRING(ARRAY_SLICE(ARRAY_AGG(v ORDER BY uses DESC, v), 1, 2), ','),
+               COUNT(*) FROM counts {between} GROUP BY k;"
+        )
+    }
+
+    /// How many values were used each number of times: values move between groups.
+    fn histogram() -> String {
+        format!(
+            "{SOURCE}{COUNTS}
+             CREATE TABLE out (uses BIGINT, pages BIGINT, PRIMARY KEY (uses) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             INSERT INTO out SELECT uses, COUNT(*) FROM counts GROUP BY uses;"
+        )
+    }
+
+    async fn run(script: &str, batches: &[&[(&str, i64, i64)]]) -> Vec<Vec<String>> {
+        let mut pipeline = pipeline(script).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        batches
+            .iter()
+            .map(|b| text(&pipeline.process(rows(b), &mut store).unwrap()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn counts_changing_rank_and_values_crossing_the_top_boundary() {
+        let out = run(
+            &ranking(""),
+            &[
+                &[("a", 1, MIN), ("a", 2, MIN), ("a", 2, MIN), ("b", 5, MIN)],
+                // 1 overtakes 2.
+                &[("a", 1, 2 * MIN), ("a", 1, 2 * MIN)],
+                // 3 ties with 1 and wins the tie by value, pushing 2 out of the top two.
+                &[("a", 3, 3 * MIN), ("a", 3, 3 * MIN), ("a", 3, 3 * MIN)],
+                // A change below the top two, which changes only the count of values.
+                &[("a", 4, 4 * MIN)],
+            ],
+        )
+        .await;
+        assert_eq!(out[0], ["a|2,1|2", "b|5|1"]);
+        assert_eq!(out[1], ["a|1,2|2"]);
+        assert_eq!(out[2], ["a|1,3|3"]);
+        assert_eq!(out[3], ["a|1,3|4"]);
+    }
+
+    #[tokio::test]
+    async fn a_condition_between_turns_updates_into_deletes_and_a_group_can_empty() {
+        let out = run(
+            &ranking("WHERE uses < 3"),
+            &[
+                &[("a", 1, MIN), ("a", 1, MIN), ("a", 2, MIN)],
+                // 1 reaches 3 uses: it fails the condition, so the update of its row is
+                // a delete, and a ranks one value.
+                &[("a", 1, 2 * MIN)],
+                // 2 reaches 3 uses too: a has no values left and leaves the result.
+                &[("a", 2, 3 * MIN), ("a", 2, 3 * MIN)],
+                // 1 is used again but still fails the condition: nothing changes. A new
+                // value brings a back.
+                &[("a", 1, 4 * MIN), ("a", 9, 4 * MIN)],
+            ],
+        )
+        .await;
+        assert_eq!(out[0], ["a|1,2|2"]);
+        assert_eq!(out[1], ["a|2|1"]);
+        assert_eq!(out[2], ["-a|NULL|0"]);
+        assert_eq!(out[3], ["a|9|1"]);
+    }
+
+    #[tokio::test]
+    async fn a_key_moves_between_groups() {
+        let out = run(
+            &histogram(),
+            &[
+                &[("a", 1, MIN), ("a", 1, MIN), ("b", 1, MIN)],
+                // b's value goes from one use to two: group 1 empties, group 2 grows.
+                &[("b", 1, 2 * MIN)],
+                &[("a", 1, 3 * MIN), ("c", 7, 3 * MIN)],
+            ],
+        )
+        .await;
+        assert_eq!(out[0], ["2|1", "1|1"]);
+        assert_eq!(out[1], ["2|2", "-1|0"]);
+        assert_eq!(out[2], ["3|1", "1|1", "2|1"]);
+    }
+
+    /// Changes the first GROUP BY makes as time passes, for keys with no new events, reach
+    /// the second like any other.
+    #[tokio::test]
+    async fn calendar_maintenance_changes_flow_down() {
+        const DAY: i64 = 86_400_000;
+        let script = format!(
+            "{SOURCE}
+             CREATE TABLE out (k STRING, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             CREATE VIEW recent AS SELECT k, v, COUNT(*) FILTER (WHERE CAST(ts AS DATE)
+               BETWEEN EVENT_DATE() - INTERVAL '1' DAY AND EVENT_DATE()) AS days FROM events GROUP BY k, v;
+             INSERT INTO out SELECT k, SUM(days) FROM recent GROUP BY k;"
+        );
+        let mut pipeline = pipeline(&script).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let out = pipeline
+            .process(rows(&[("a", 1, DAY), ("a", 2, DAY), ("a", 2, DAY)]), &mut store)
+            .unwrap();
+        assert_eq!(text(&out), ["a|3"]);
+        // Day 1's events count through day 2 and not on day 3: both of a's values change.
+        assert!(text(&pipeline.advance(2 * DAY, &mut store).unwrap()).is_empty());
+        assert_eq!(text(&pipeline.advance(3 * DAY, &mut store).unwrap()), ["a|0"]);
+    }
+
+    #[tokio::test]
+    async fn members_survive_eviction_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut pipeline = pipeline(&ranking("")).await.unwrap();
+            // One group in memory at most, in each GROUP BY.
+            pipeline.set_group_cache(1);
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let out = pipeline
+                .process(rows(&[("a", 1, MIN), ("b", 1, MIN), ("c", 1, MIN)]), &mut store)
+                .unwrap();
+            assert_eq!(text(&out), ["a|1|1", "b|1|1", "c|1|1"]);
+            let meta = pipeline.snapshot(&mut store).unwrap();
+            store.checkpoint(&Default::default(), &meta).unwrap();
+            // b's row is unchanged (the same value, used twice), so it is not written.
+            let out = pipeline
+                .process(
+                    rows(&[("a", 2, 2 * MIN), ("a", 2, 2 * MIN), ("b", 1, 2 * MIN)]),
+                    &mut store,
+                )
+                .unwrap();
+            assert_eq!(text(&out), ["a|2,1|2"]);
+            let meta = pipeline.snapshot(&mut store).unwrap();
+            store.checkpoint(&Default::default(), &meta).unwrap();
+            // After the last checkpoint, then the process stops: not kept.
+            pipeline.process(rows(&[("c", 5, 3 * MIN)]), &mut store).unwrap();
+        }
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut pipeline = pipeline(&ranking("")).await.unwrap();
+        pipeline.set_group_cache(1);
+        pipeline.restore(&store).unwrap();
+        let out = pipeline
+            .process(
+                rows(&[
+                    ("c", 3, 4 * MIN),
+                    ("a", 1, 4 * MIN),
+                    ("a", 1, 4 * MIN),
+                    ("a", 1, 4 * MIN),
+                ]),
+                &mut store,
+            )
+            .unwrap();
+        assert_eq!(text(&out), ["c|1,3|2", "a|1,2|2"]);
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_evaluated_from_a_changing_result_is_refused() {
+        let sink = "CREATE TABLE out (k STRING, x BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+            WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
+        for (select, reason) in [
+            (
+                "k, MAX(CAST(EVENT_TIMESTAMP() AS BIGINT)) FROM counts GROUP BY k",
+                "cannot be used in a GROUP BY over",
+            ),
+            (
+                "k, COUNT(*) FILTER (WHERE CAST(EVENT_DATE() AS STRING) > 'a') FROM counts GROUP BY k",
+                "cannot be used in a GROUP BY over",
+            ),
+            (
+                "k, COUNT(*) FILTER (WHERE CAST(EVENT_TIMESTAMP() AS BIGINT) > uses) FROM counts GROUP BY k",
+                "cannot be used in a GROUP BY over",
+            ),
+            (
+                "k, FIRST_VALUE(v) FROM counts GROUP BY k",
+                "FIRST_VALUE(...) needs ORDER BY",
+            ),
+            (
+                "k, LAST_VALUE(v) FROM counts GROUP BY k",
+                "LAST_VALUE(...) needs ORDER BY",
+            ),
+            (
+                "k, MAX(last) FROM counts GROUP BY k HAVING MAX(last) > EVENT_TIMESTAMP() - INTERVAL '30' MINUTE",
+                "after a GROUP BY over another GROUP BY's changes",
+            ),
+        ] {
+            let script = format!(
+                "{SOURCE}{sink}
+                 CREATE VIEW counts AS SELECT k, v, COUNT(*) AS uses, MAX(ts) AS last FROM events GROUP BY k, v;
+                 INSERT INTO out SELECT {select};"
+            );
+            let err = pipeline(&script).await.err().map(|e| format!("{e:#}"));
+            let err = err.unwrap_or_else(|| panic!("{select} should be refused"));
+            assert!(err.contains(reason), "{select}: {err}");
+        }
+        // An explicit order is accepted, and a window after the first GROUP BY is not.
+        let ordered = format!(
+            "{SOURCE}{sink}{COUNTS}
+             INSERT INTO out SELECT k, FIRST_VALUE(uses ORDER BY uses DESC, v) FROM counts GROUP BY k;"
+        );
+        pipeline(&ordered).await.unwrap();
+        let window = format!(
+            "{SOURCE}{sink}{COUNTS}
+             INSERT INTO out SELECT k, COUNT(*) FROM counts GROUP BY k, TUMBLE(INTERVAL '1' HOUR);"
+        );
+        let err = pipeline(&window).await.err().unwrap().to_string();
+        assert!(err.contains("window after a continuously updated GROUP BY"), "{err}");
+    }
+}
+
 mod broker {
     use crate::kafka::{broker, config, topic};
     use bytes::Bytes;
@@ -564,6 +787,234 @@ mod random {
         run_bounded(&job(&input, &output, true), dir.path()).await;
         let all: Vec<Event> = first.iter().chain(&second).cloned().collect();
         assert_eq!(latest(&client, &output).await, model(&all));
+    }
+}
+
+/// A GROUP BY over another GROUP BY's changing result, on a broker: each user's top pages
+/// (count each page per user, then rank each user's pages), against a model computed from
+/// the events.
+mod ranking {
+    use crate::kafka::{broker, config, create_topic, run_bounded, topic};
+    use bytes::Bytes;
+    use koral::kafka::{Client, Record, StartOffset};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    /// A page counts for the second job only while it has been used this often or less.
+    const CAP: usize = 20;
+
+    #[derive(Clone)]
+    struct Event {
+        k: String,
+        page: String,
+        ts: i64,
+    }
+
+    /// Every fourth user has two pages, which pass the cap and leave the second job's
+    /// result entirely; the rest have twelve, some of which pass it.
+    fn events(from: usize, n: usize, seed: u64) -> Vec<Event> {
+        let mut state = seed;
+        let mut next = |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        (from..from + n)
+            .map(|i| {
+                let user = next(40);
+                let pages = if user % 4 == 0 { 2 } else { 12 };
+                Event {
+                    k: format!("u{user}"),
+                    page: format!("/p{:02}", next(pages)),
+                    ts: 1_800_000_000_000 + i as i64 * 1000 + next(120_000) as i64 - 60_000,
+                }
+            })
+            .collect()
+    }
+
+    /// Each user's pages by use, most used first, then by name.
+    fn ranked(events: &[Event]) -> BTreeMap<String, Vec<(String, usize)>> {
+        let mut counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+        for e in events {
+            *counts
+                .entry(e.k.clone())
+                .or_default()
+                .entry(e.page.clone())
+                .or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(k, pages)| {
+                let mut pages: Vec<_> = pages.into_iter().collect();
+                pages.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                (k, pages)
+            })
+            .collect()
+    }
+
+    /// (top five pages) per user, and (pages used at most CAP times, the two most used
+    /// of them) per user that has any.
+    type Results = (BTreeMap<String, Vec<String>>, BTreeMap<String, (i64, Vec<String>)>);
+
+    fn model(events: &[Event]) -> Results {
+        let mut top = BTreeMap::new();
+        let mut capped = BTreeMap::new();
+        for (k, pages) in ranked(events) {
+            top.insert(k.clone(), pages.iter().take(5).map(|p| p.0.clone()).collect());
+            let few: Vec<_> = pages.iter().filter(|p| p.1 <= CAP).collect();
+            if !few.is_empty() {
+                capped.insert(k, (few.len() as i64, few.iter().take(2).map(|p| p.0.clone()).collect()));
+            }
+        }
+        (top, capped)
+    }
+
+    async fn produce(client: &Client, topic: &str, events: &[Event]) {
+        for p in 0..3 {
+            let records: Vec<Record> = events
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 3 == p)
+                .map(|(_, e)| Record {
+                    offset: 0,
+                    timestamp: crate::now_ms(),
+                    key: None,
+                    value: Some(Bytes::from(
+                        serde_json::json!({"k": e.k, "page": e.page, "ts": e.ts}).to_string(),
+                    )),
+                })
+                .collect();
+            for chunk in records.chunks(1000) {
+                client.produce(topic, p as i32, chunk).await.unwrap();
+            }
+        }
+    }
+
+    /// The latest row per key of a sink topic; a key whose last record has no value is gone.
+    async fn latest(client: &Client, topic: &str) -> BTreeMap<String, serde_json::Value> {
+        let mut out = BTreeMap::new();
+        for p in 0..2 {
+            let end = client.resolve_offset(topic, p, StartOffset::Latest).await.unwrap();
+            let mut offset = 0;
+            while offset < end {
+                let fetched = client
+                    .fetch(topic, p, offset, 8 << 20, Duration::from_millis(200))
+                    .await
+                    .unwrap();
+                if let Some(next) = fetched.next_offset {
+                    offset = next;
+                }
+                for r in fetched.records {
+                    let key: serde_json::Value = serde_json::from_slice(r.key.as_ref().unwrap()).unwrap();
+                    let k = key["k"].as_str().unwrap().to_string();
+                    match r.value {
+                        Some(value) => {
+                            out.insert(k, serde_json::from_slice(&value).unwrap());
+                        }
+                        None => {
+                            out.remove(&k);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn strings(value: &serde_json::Value) -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn results(client: &Client, tops: &str, cappeds: &str) -> Results {
+        let top = latest(client, tops)
+            .await
+            .into_iter()
+            .map(|(k, row)| (k, strings(&row["top_pages"])))
+            .collect();
+        let capped = latest(client, cappeds)
+            .await
+            .into_iter()
+            .map(|(k, row)| (k, (row["pages"].as_i64().unwrap(), strings(&row["best"]))))
+            .collect();
+        (top, capped)
+    }
+
+    fn job(input: &str, tops: &str, cappeds: &str, bounded: bool) -> String {
+        let b = broker();
+        let bounded = if bounded {
+            ", 'scan.bounded.mode' = 'latest-offset'"
+        } else {
+            ""
+        };
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, page STRING NOT NULL, ts BIGINT NOT NULL,
+                 at TIMESTAMP(3) GENERATED ALWAYS AS (CAST(ts AS TIMESTAMP(3))) STORED,
+                 WATERMARK FOR at AS at - INTERVAL '2' MINUTE)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE top (k STRING, top_pages ARRAY<STRING>, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{tops}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE TABLE capped (k STRING, pages BIGINT, best ARRAY<STRING>, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{cappeds}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW page_counts AS SELECT k, page, COUNT(*) AS uses FROM events GROUP BY k, page;
+             INSERT INTO top SELECT k, ARRAY_SLICE(ARRAY_AGG(page ORDER BY uses DESC, page), 1, 5) AS top_pages
+               FROM page_counts GROUP BY k;
+             INSERT INTO capped SELECT k, COUNT(*) AS pages, ARRAY_SLICE(ARRAY_AGG(page ORDER BY uses DESC, page), 1, 2) AS best
+               FROM page_counts WHERE uses <= {CAP} GROUP BY k;"
+        )
+    }
+
+    /// Random traffic with counts that change rank, tie, cross the top five and the cap
+    /// (an update that becomes a delete, a user that leaves the second result), with a
+    /// crash between checkpoints: the events after the last one are read again.
+    #[tokio::test]
+    async fn rankings_match_the_model_across_a_crash() {
+        let client = Client::new(&broker());
+        let input = topic("events");
+        let (tops, cappeds) = (topic("top"), topic("capped"));
+        create_topic(&input, 3).await;
+        create_topic(&tops, 2).await;
+        create_topic(&cappeds, 2).await;
+        let first = events(0, 6000, 1);
+        produce(&client, &input, &first).await;
+        let dir = tempfile::tempdir().unwrap();
+        // The model has every case this test is about.
+        let (top, capped) = model(&first);
+        assert!(top.len() == 40 && capped.len() < 40 && capped.len() > 20);
+
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&job(&input, &tops, &cappeds, false)).await.unwrap();
+        let checkpointing = config(dir.path(), 300);
+        let running = tokio::spawn(async move { koral::run(plan, &checkpointing, stopped).await });
+        while results(&client, &tops, &cappeds).await != model(&first) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+
+        // A second run, which never checkpoints, writes results for new events and dies.
+        let second = events(6000, 3000, 2);
+        produce(&client, &input, &second).await;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&job(&input, &tops, &cappeds, false)).await.unwrap();
+        let never = config(dir.path(), 3_600_000);
+        let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
+        while results(&client, &tops, &cappeds).await == model(&first) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        running.abort();
+        let _ = running.await;
+
+        // The restart reads the new events again from the last checkpoint.
+        run_bounded(&job(&input, &tops, &cappeds, true), dir.path()).await;
+        let all: Vec<Event> = first.iter().chain(&second).cloned().collect();
+        assert_eq!(results(&client, &tops, &cappeds).await, model(&all));
     }
 }
 

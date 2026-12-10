@@ -115,6 +115,47 @@ async fn sessions_close_when_the_watermark_passes_their_end() {
     );
 }
 
+/// Closed sessions only ever append, so a GROUP BY over them, not grouped by the window,
+/// keeps each key's figures current as sessions close.
+#[tokio::test]
+async fn a_group_by_over_closed_sessions_keeps_per_key_figures_current() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, sessions BIGINT, avg_events DOUBLE, total BIGINT, longest TIMESTAMP(3),
+          PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n, SUM(v) AS total
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, COUNT(*), AVG(n), SUM(total), MAX(w.end) FROM sessions GROUP BY k;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    assert!(
+        text(
+            &pipeline
+                .process(rows(&[("a", 1, 0), ("b", 10, 5 * MIN), ("a", 2, 20 * MIN)]), &mut store)
+                .unwrap()
+        )
+        .is_empty()
+    );
+    // b's session closes at 35 min, a's at 50 min.
+    assert_eq!(
+        text(&pipeline.advance(35 * MIN - 1, &mut store).unwrap()),
+        ["b|1|1.0|10|1970-01-01T00:35:00"]
+    );
+    assert_eq!(
+        text(&pipeline.advance(50 * MIN, &mut store).unwrap()),
+        ["a|1|2.0|3|1970-01-01T00:50:00"]
+    );
+    // A second session of a, one event, closes at 130 min: two sessions of 2 and 1 events.
+    pipeline.process(rows(&[("a", 4, 100 * MIN)]), &mut store).unwrap();
+    assert_eq!(
+        text(&pipeline.advance(130 * MIN, &mut store).unwrap()),
+        ["a|2|1.5|7|1970-01-01T02:10:00"]
+    );
+}
+
 #[tokio::test]
 async fn a_row_between_two_sessions_merges_them_and_only_rows_of_closed_windows_are_late() {
     let script = format!(

@@ -428,15 +428,19 @@ impl Pipeline {
     }
 
     /// Run a continuously updated GROUP BY's rows (operator `i`'s) through the operators
-    /// after it (projections and HAVING), then keep only what changes the sink.
+    /// after it (projections and HAVING), then keep only what changes its result.
+    /// Where a GROUP BY over its changes follows, the changes go to it, and its rows are
+    /// finished in turn; otherwise they are the sink's.
     fn finish_group(&mut self, i: usize, evaluated: Evaluated, store: &mut StateStore) -> Result<Option<Changes>> {
+        let next = (i + 1..self.ops.len()).find(|&j| matches!(self.ops[j], Op::Group(_)));
+        let end = next.unwrap_or(self.ops.len());
         let mut rows = Rows {
             batch: evaluated.batch,
             times: Some(evaluated.times),
             watermarks: None,
         };
-        let mut present: Option<BooleanArray> = None;
-        for j in i + 1..self.ops.len() {
+        let mut present: Option<BooleanArray> = evaluated.present;
+        for j in i + 1..end {
             if let Op::Having(predicate) = &self.ops[j] {
                 let eval = event_time::batch_with(&rows.batch, rows.times.as_ref().expect("set above"))?;
                 let value = predicate.evaluate(&eval)?.into_array(rows.batch.num_rows())?;
@@ -458,27 +462,41 @@ impl Pipeline {
             // carries only the key.
             rows = self.run(j, rows, store, false)?;
         }
-        for (c, name) in &self.not_null {
-            let column = rows.batch.column(*c);
-            let violated = (0..column.len())
-                .any(|r| column.is_null(r) && present.as_ref().is_none_or(|p| p.is_valid(r) && p.value(r)));
-            if violated {
-                bail!(
-                    "column '{name}' of {} is NOT NULL but the query produced NULL",
-                    self.sink
-                );
+        // NOT NULL is the sink's: rows between two GROUP BYs may hold NULL.
+        if next.is_none() {
+            for (c, name) in &self.not_null {
+                let column = rows.batch.column(*c);
+                let violated = (0..column.len())
+                    .any(|r| column.is_null(r) && present.as_ref().is_none_or(|p| p.is_valid(r) && p.value(r)));
+                if violated {
+                    bail!(
+                        "column '{name}' of {} is NOT NULL but the query produced NULL",
+                        self.sink
+                    );
+                }
             }
         }
         let Op::Group(group) = &mut self.ops[i] else {
             unreachable!()
         };
-        let (indexes, deleted) = group.settle(&rows.batch, present.as_ref())?;
-        if indexes.is_empty() {
+        let settled = group.settle(&rows.batch, present.as_ref())?;
+        if settled.indexes.is_empty() {
             return Ok(None);
         }
+        if let Some(j) = next {
+            // A key that fails a condition between the two GROUP BYs is a delete: the
+            // condition judges each image on its own (SQL.md).
+            let updates = group.updates(settled, &rows.batch, rows.times.as_ref().expect("set above"))?;
+            let table = self.group_table(j);
+            let Op::Group(over) = &mut self.ops[j] else {
+                unreachable!()
+            };
+            let evaluated = over.process_changes(&updates, store, &table)?;
+            return self.finish_group(j, evaluated, store);
+        }
         Ok(Some(Changes {
-            batch: datafusion::arrow::compute::take_record_batch(&rows.batch, &indexes)?,
-            deleted: Some(deleted),
+            batch: datafusion::arrow::compute::take_record_batch(&rows.batch, &settled.indexes)?,
+            deleted: Some(settled.deletes),
         }))
     }
 
@@ -1009,8 +1027,11 @@ impl Builder<'_> {
     /// `GROUP BY` with a window (`SESSION`/`TUMBLE`) or a window column.
     fn aggregate(&mut self, aggregate: &datafusion::logical_expr::Aggregate, ops: &mut Vec<Op>) -> Result<String> {
         let source = self.build(&aggregate.input, ops)?;
+        if self.updated.is_some() {
+            self.group_over_changes(aggregate, ops)?;
+            return Ok(source);
+        }
         let timed = self.event_time;
-        self.only_projections_follow("another GROUP BY")?;
         let input = aggregate.input.schema();
         let mut kind = None;
         let mut window_at = 0;
@@ -1116,6 +1137,79 @@ impl Builder<'_> {
         ops.push(op);
         self.windowed |= window;
         Ok(source)
+    }
+
+    /// A `GROUP BY` over a continuously updated GROUP BY's result, which changes as its
+    /// keys do. It keeps each group's members and evaluates the groups a change touched
+    /// again ([`GroupAggregate::over_changes`]). Its rows are not events, so it cannot
+    /// read the event time, and an aggregate that orders by arrival or event time has
+    /// nothing to order by.
+    fn group_over_changes(&mut self, aggregate: &datafusion::logical_expr::Aggregate, ops: &mut Vec<Op>) -> Result<()> {
+        let input = aggregate.input.schema();
+        for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
+            if event_time::uses(expr) {
+                bail!(
+                    "EVENT_TIMESTAMP() and EVENT_DATE() cannot be used in a GROUP BY over another GROUP BY's changing result: its rows are updates of earlier rows, not events"
+                );
+            }
+            let inner = match expr {
+                Expr::Alias(alias) => alias.expr.as_ref(),
+                other => other,
+            };
+            if let Expr::AggregateFunction(f) = inner
+                && matches!(f.func.name(), "first_value" | "last_value")
+                && f.params.order_by.is_empty()
+            {
+                bail!(
+                    "{}(...) needs ORDER BY in a GROUP BY over another GROUP BY's changing result: its rows have no event time or arrival order to order it by",
+                    f.func.name().to_uppercase()
+                );
+            }
+        }
+        let mut keys = Vec::new();
+        let mut key_types = Vec::new();
+        // The rows have no event time, so nothing is compiled against one.
+        let event_time = std::mem::replace(&mut self.event_time, false);
+        for group in &aggregate.group_expr {
+            if let Expr::GroupingSet(_) = group {
+                bail!("GROUPING SETS, ROLLUP and CUBE are not supported");
+            }
+            let key_type = group.get_type(input.as_ref())?;
+            if window::window_kind(group)?.is_some() || key_type == window::window_type() {
+                bail!("a window after a continuously updated GROUP BY is not supported yet");
+            }
+            keys.push(self.compile(group, input)?);
+            key_types.push(key_type);
+        }
+        if keys.is_empty() {
+            bail!("a continuously updated GROUP BY needs at least one key, which keys its output");
+        }
+        for expr in &aggregate.aggr_expr {
+            crate::json::check(expr)?;
+        }
+        let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input, false)?;
+        self.event_time = event_time;
+        let schema = Arc::new(aggregate.schema.as_arrow().clone());
+        let group = GroupAggregate::over_changes(keys, key_types, aggregates, schema, CACHE_GROUPS)?;
+        // The GROUP BY below hands its changes over.
+        let (below, _, _) = self.post_group.as_ref().expect("after a GROUP BY");
+        let Op::Group(upstream) = &mut ops[*below] else {
+            unreachable!()
+        };
+        upstream.feed_changes();
+        let description = format!(
+            "{}\nover changes",
+            LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema()
+        );
+        self.definitions.push((ops.len(), description));
+        self.updated = Some(aggregate.group_expr.len());
+        self.post_group = Some((
+            ops.len(),
+            aggregate.schema.clone(),
+            aggregate.schema.columns().into_iter().map(Expr::Column).collect(),
+        ));
+        ops.push(Op::Group(Box::new(group)));
+        Ok(())
     }
 
     /// A stream LEFT or INNER JOIN a state table on its whole primary key.
@@ -1255,6 +1349,11 @@ impl Builder<'_> {
         for term in crate::clock::comparisons(&inlined)? {
             let value = self.state.create_physical_expr(term.value.clone(), schema)?;
             let Op::Group(group) = &mut ops[*g] else { unreachable!() };
+            if group.reads_changes() {
+                bail!(
+                    "a comparison with EVENT_TIMESTAMP() or EVENT_DATE() after a GROUP BY over another GROUP BY's changes is not supported yet"
+                );
+            }
             group.watch(Watch { value, term });
         }
         Ok(())
