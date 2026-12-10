@@ -44,7 +44,8 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     let mut clients = Clients::default();
 
     let mut pipelines = Vec::new();
-    let mut owners: BTreeMap<String, String> = BTreeMap::new();
+    // State table or MERGE view -> (INSERT position, sink) of the INSERT using it.
+    let mut owners: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for (i, insert) in job.inserts.iter().enumerate() {
         for (b, branch) in crate::pipeline::branches(&insert.plan)?.iter().enumerate() {
             let (mut pipeline, used) = Pipeline::build(&state, &job, branch, &job.tables[&insert.sink])?;
@@ -52,9 +53,16 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             // Each state table and MERGE view belongs to one INSERT for now, so writes
             // happen in one order. Sharing them between INSERTs comes in a later milestone.
             for name in used {
-                if let Some(other) = owners.insert(name.clone(), insert.sink.clone()) {
+                if let Some(other) = owners.insert(name.clone(), (i, insert.sink.clone())) {
+                    if other.0 == i {
+                        bail!(
+                            "{name} is used by more than one branch of a UNION ALL in INSERT INTO {}; each state table may be used by one branch for now",
+                            insert.sink
+                        );
+                    }
                     bail!(
-                        "{name} is used by both INSERT INTO {other} and INSERT INTO {}; one INSERT per state table is supported for now",
+                        "{name} is used by both INSERT INTO {} and INSERT INTO {}; one INSERT per state table is supported for now",
+                        other.1,
                         insert.sink
                     );
                 }

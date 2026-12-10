@@ -163,6 +163,10 @@ pub fn branches(plan: &LogicalPlan) -> Result<Vec<LogicalPlan>> {
     if combinations.len() == 1 && combinations[0].iter().zip(plan.inputs()).all(|(a, b)| a == b) {
         return Ok(vec![plan.clone()]);
     }
+    // Splitting is right only for operators that handle each row on its own.
+    if let LogicalPlan::Aggregate(_) = plan {
+        bail!("a GROUP BY over a UNION ALL is not supported yet; group each branch, then UNION ALL the results");
+    }
     combinations
         .into_iter()
         .map(|inputs| Ok(plan.with_new_exprs(plan.expressions(), inputs)?))
@@ -354,11 +358,11 @@ impl Pipeline {
             .times
             .as_ref()
             .ok_or_else(|| anyhow!("a window needs event time"))?;
-        let prepared = event_time::with_times(Some(times), || match &mut self.ops[i] {
-            Op::Window(w) => w.prepare(&rows.batch, times),
-            Op::GroupBy(g) => g.prepare(&rows.batch, times),
+        let prepared = match &mut self.ops[i] {
+            Op::Window(w) => w.prepare(&rows.batch, times)?,
+            Op::GroupBy(g) => g.prepare(&rows.batch, times)?,
             _ => unreachable!(),
-        })?;
+        };
         let mut out = Vec::new();
         let mut late = 0;
         for row in 0..rows.batch.num_rows() {
@@ -461,14 +465,15 @@ impl Pipeline {
     /// Run one operator (not a window). `last` marks the sink projection, where NOT NULL
     /// is checked.
     fn run(&self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
-        event_time::with_times(rows.times.as_ref(), || self.run_op(i, &rows, store, last))
-    }
-
-    fn run_op(&self, i: usize, rows: &Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
         let batch = &rows.batch;
+        // Expressions see the rows with their event times appended, when they have them.
+        let eval = match &rows.times {
+            Some(times) => event_time::batch_with(batch, times)?,
+            None => batch.clone(),
+        };
         Ok(match &self.ops[i] {
             Op::Filter(predicate) => {
-                let value = predicate.evaluate(batch)?.into_array(batch.num_rows())?;
+                let value = predicate.evaluate(&eval)?.into_array(batch.num_rows())?;
                 let Some(mask) = value.as_any().downcast_ref::<BooleanArray>() else {
                     bail!("WHERE condition is not a boolean");
                 };
@@ -478,7 +483,7 @@ impl Pipeline {
             Op::Project { exprs, schema } => {
                 let columns = exprs
                     .iter()
-                    .map(|e| e.evaluate(batch)?.into_array(batch.num_rows()))
+                    .map(|e| e.evaluate(&eval)?.into_array(batch.num_rows()))
                     .collect::<datafusion::common::Result<Vec<_>>>()?;
                 if last {
                     for (i, name) in &self.not_null {
@@ -496,12 +501,12 @@ impl Pipeline {
             }
             Op::Lookup(lookup) => {
                 // One row in; an INNER JOIN without a match leaves none.
-                let looked_up = lookup.run(batch, store)?;
+                let looked_up = lookup.run(batch, &eval, store)?;
                 let n = looked_up.num_rows();
                 rows.map(looked_up, |t| Ok(t.slice(0, n)))?
             }
-            Op::Merge(merge) => rows.map(merge.apply(batch, store)?, |t| Ok(t.clone()))?,
-            Op::Unnest(unnest) => unnest.run(rows)?,
+            Op::Merge(merge) => rows.map(merge.apply(batch, rows.times.as_ref(), store)?, |t| Ok(t.clone()))?,
+            Op::Unnest(unnest) => unnest.run(&rows)?,
             Op::Window(_) | Op::GroupBy(_) => unreachable!("windows buffer rows"),
         })
     }
@@ -565,8 +570,9 @@ impl Unnest {
 }
 
 impl Lookup {
-    /// Join one row with the stored row of its key.
-    fn run(&self, batch: &RecordBatch, store: &StateStore) -> Result<RecordBatch> {
+    /// Join one row with the stored row of its key. `eval` is the row as the key
+    /// expressions see it (with its event time, when it has one).
+    fn run(&self, batch: &RecordBatch, eval: &RecordBatch, store: &StateStore) -> Result<RecordBatch> {
         let types: Vec<DataType> = self
             .table
             .schema
@@ -580,7 +586,7 @@ impl Lookup {
             .key
             .iter()
             .zip(pk)
-            .map(|(e, i)| ScalarValue::try_from_array(&e.evaluate(batch)?.into_array(1)?, 0)?.cast_to(&types[*i]))
+            .map(|(e, i)| ScalarValue::try_from_array(&e.evaluate(eval)?.into_array(1)?, 0)?.cast_to(&types[*i]))
             .collect::<datafusion::common::Result<Vec<_>>>()?;
         // A NULL key matches nothing, as in an SQL join.
         let stored = if key.iter().any(ScalarValue::is_null) {
@@ -737,8 +743,11 @@ impl Builder<'_> {
             }
             keys.push(self.compile(group, input)?);
         }
-        if aggregate.aggr_expr.iter().any(event_time::uses) {
-            self.check_event_time()?;
+        for expr in &aggregate.aggr_expr {
+            if event_time::uses(expr) {
+                self.check_event_time()?;
+            }
+            crate::json::check(expr)?;
         }
         let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input)?;
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
@@ -799,9 +808,18 @@ impl Builder<'_> {
                 .map(|&i| table.schema.field(i).clone())
                 .collect::<Vec<_>>(),
         ));
+        // Over the stored row alone, which has no event time.
         let filters = pushed
             .iter()
-            .map(|(predicate, schema)| self.compile(predicate, schema))
+            .map(|(predicate, schema)| {
+                if event_time::uses(predicate) {
+                    bail!(
+                        "EVENT_TIMESTAMP() and EVENT_DATE() cannot be used in a condition on a state table's columns"
+                    );
+                }
+                crate::json::check(predicate)?;
+                Ok(self.state.create_physical_expr(predicate.clone(), schema)?)
+            })
             .collect::<Result<Vec<_>>>()?;
         let source = self.build(&join.left, ops)?;
         let pk = table.primary_key.clone().unwrap();
@@ -839,11 +857,20 @@ impl Builder<'_> {
     /// - A select list may not repeat an output name (`SELECT a, a`); alias one of them.
     ///   Flink renames the duplicate.
     /// - In state-table keys `-0.0` and `0.0` differ and `NaN` equals `NaN`, as DataFusion compares them.
+    ///
+    /// When the source declares event time, the expression is compiled against its input
+    /// with [`event_time::COLUMN`] appended, as operators evaluate it.
     fn compile(&self, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
         if event_time::uses(expr) {
             self.check_event_time()?;
         }
-        Ok(self.state.create_physical_expr(expr.clone(), schema)?)
+        crate::json::check(expr)?;
+        if !self.event_time {
+            return Ok(self.state.create_physical_expr(expr.clone(), schema)?);
+        }
+        Ok(self
+            .state
+            .create_physical_expr(event_time::bind(expr.clone())?, &event_time::schema_with(schema)?)?)
     }
 
     /// `EVENT_TIMESTAMP()` and `EVENT_DATE()` need a triggering event with an event time.

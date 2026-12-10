@@ -78,6 +78,14 @@ pub struct Job {
     pub context: SessionContext,
 }
 
+/// Checks for an expression over a source record's own columns.
+fn check_source_expr(expr: &datafusion::logical_expr::Expr) -> Result<()> {
+    if crate::event_time::uses(expr) {
+        bail!("EVENT_TIMESTAMP() and EVENT_DATE() refer to the event time this table defines; use the column itself");
+    }
+    crate::json::check(expr)
+}
+
 /// Parse and plan a job script.
 pub async fn plan(script: &str) -> Result<Job> {
     plan_with(script, &[]).await
@@ -100,14 +108,21 @@ pub async fn plan_with(script: &str, functions: &[ScalarUDF]) -> Result<Job> {
     crate::window::register(&context);
     crate::json::register(&context);
     crate::event_time::register(&context);
+    let mut added = std::collections::BTreeSet::new();
     for function in functions {
         let state = context.state();
-        let name = function.name();
-        if state.scalar_functions().contains_key(name)
-            || state.aggregate_functions().contains_key(name)
-            || state.window_functions().contains_key(name)
-        {
-            bail!("function {name} is already provided by Koral; give the application's function another name");
+        // SQL names are case-insensitive unless quoted, so compare them lowercased.
+        for name in std::iter::once(function.name()).chain(function.aliases().iter().map(String::as_str)) {
+            let lower = name.to_lowercase();
+            if !added.insert(lower.clone()) {
+                bail!("the application's functions use the name {name} more than once");
+            }
+            if state.scalar_functions().contains_key(&lower)
+                || state.aggregate_functions().contains_key(&lower)
+                || state.window_functions().contains_key(&lower)
+            {
+                bail!("function {name} is already provided by Koral; give the application's function another name");
+            }
         }
         context.register_udf(function.clone());
     }
@@ -455,6 +470,7 @@ async fn create_kafka_table(
         let expr = state
             .create_logical_expr(sql, &df_schema)
             .with_context(|| format!("table {name}: generated column {column}"))?;
+        check_source_expr(&expr).with_context(|| format!("table {name}: generated column {column}"))?;
         // Generated columns are computed from the record's own fields and metadata.
         if let Some(other) = expr.column_refs().into_iter().find(|c| {
             generated
@@ -485,6 +501,7 @@ async fn create_kafka_table(
             let watermark = state
                 .create_logical_expr(sql, &df_schema)
                 .with_context(|| format!("table {name}: WATERMARK expression"))?;
+            check_source_expr(&watermark).with_context(|| format!("table {name}: WATERMARK expression"))?;
             Some(EventTime { column: i, watermark })
         }
     };

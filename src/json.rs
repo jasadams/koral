@@ -17,8 +17,8 @@
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
-use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Result, ScalarValue, exec_err};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
@@ -132,17 +132,6 @@ impl ScalarUDFImpl for JsonFunction {
         Ok(DataType::Utf8)
     }
 
-    /// Check a literal path when the query is planned, not when the first row arrives.
-    fn simplify(&self, args: Vec<Expr>, _: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        if let Some(Expr::Literal(path, _)) = args.get(1)
-            && let Some(Some(path)) = path.try_as_str()
-            && let Err(e) = parse_path(path)
-        {
-            return plan_err!("{}: {e}", self.name().to_uppercase());
-        }
-        Ok(ExprSimplifyResult::Original(args))
-    }
-
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
@@ -172,6 +161,28 @@ impl ScalarUDFImpl for JsonFunction {
             }
             _ => ColumnarValue::Array(array),
         })
+    }
+}
+
+/// Refuse a constant path in `expr` that is not supported, when the job is planned
+/// rather than when the first row arrives.
+pub fn check(expr: &Expr) -> anyhow::Result<()> {
+    let mut refused = None;
+    expr.apply(|e| {
+        if let Expr::ScalarFunction(f) = e
+            && matches!(f.func.name(), "json_value" | "json_query")
+            && let Some(Expr::Literal(path, _)) = f.args.get(1)
+            && let Some(Some(path)) = path.try_as_str()
+            && let Err(why) = parse_path(path)
+        {
+            refused = Some(format!("{}: {why}", f.func.name().to_uppercase()));
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    match refused {
+        Some(why) => anyhow::bail!(why),
+        None => Ok(()),
     }
 }
 
@@ -240,5 +251,13 @@ mod tests {
         assert_eq!(at(&query, "$.o.x"), Some("[1,2]".into()));
         assert_eq!(at(&query, "$.s"), None);
         assert_eq!(value.apply("not json", &[]), None);
+        // Numbers are kept exactly, and one out of f64's range does not spoil the document.
+        let big = r#"{"o": {"n": 12345678901234567890123, "d": 0.10}, "x": 1e400, "y": 2}"#;
+        assert_eq!(
+            query.apply(big, &parse_path("$.o").unwrap()),
+            Some(r#"{"n":12345678901234567890123,"d":0.10}"#.into())
+        );
+        assert_eq!(value.apply(big, &parse_path("$.y").unwrap()), Some("2".into()));
+        assert_eq!(value.apply(big, &parse_path("$.x").unwrap()), Some("1e+400".into()));
     }
 }

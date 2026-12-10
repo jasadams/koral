@@ -872,3 +872,35 @@ async fn union_all_window_state_survives_a_restart() {
         sorted(vec![row("day", 3), row("week", 3)])
     );
 }
+
+#[tokio::test]
+async fn union_all_is_refused_where_splitting_it_would_be_wrong() {
+    let tables = "CREATE TABLE a (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = 'a', 'format' = 'json');
+         CREATE TABLE b (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = 'b', 'format' = 'json');
+         CREATE TABLE out (k STRING, n BIGINT) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE STATE TABLE names (k STRING, name STRING NOT NULL, PRIMARY KEY (k));
+         CREATE VIEW u AS SELECT k, ts FROM a UNION ALL SELECT k, ts FROM b;";
+    let refused = |insert: &str| {
+        let script = format!("{tables}{insert}");
+        async move {
+            let job = koral::plan(&script).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            koral::run(job, &config(dir.path(), 100), stopped)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+    };
+    // One window over both sources: splitting would count each source on its own.
+    let err = refused(
+        "CREATE VIEW w AS SELECT 'all' AS k, TUMBLE(INTERVAL '1 hour') AS w, COUNT(*) AS n FROM u GROUP BY w;
+         INSERT INTO out SELECT k, n FROM w;",
+    )
+    .await;
+    assert!(err.contains("GROUP BY over a UNION ALL"), "{err}");
+    let err = refused("INSERT INTO out SELECT u.k, LENGTH(n.name) FROM u LEFT JOIN names n ON n.k = u.k;").await;
+    assert!(err.contains("more than one branch of a UNION ALL"), "{err}");
+}

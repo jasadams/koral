@@ -10,9 +10,12 @@
 use crate::sql::TableDef;
 use crate::state::{self, StateStore};
 use anyhow::{Context, Result, anyhow, bail};
-use datafusion::arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, StringArray, StructArray, new_null_array};
+use datafusion::arrow::array::{
+    ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringArray, StructArray, new_null_array,
+};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchema, ScalarValue, TableReference};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::LogicalPlan;
@@ -106,6 +109,13 @@ impl MergeDef {
         // Bare references keep a quoted alias exactly as written, as DataFusion resolves it.
         let source_df =
             DFSchema::try_from_qualified_schema(TableReference::bare(source_alias.to_string()), &source_schema)?;
+        // With event time, the source row carries its event time (`EVENT_TIMESTAMP()`).
+        let timed = source_has_event_time(&source_plan, tables);
+        let source_df = if timed {
+            crate::event_time::schema_with(&source_df)?
+        } else {
+            source_df
+        };
         let combined = source_df.join(&DFSchema::try_from_qualified_schema(
             TableReference::bare(target_alias.clone()),
             &Schema::new(target_fields.clone()),
@@ -114,10 +124,17 @@ impl MergeDef {
         let uses_event_time = std::cell::Cell::new(false);
         let compile = |expr: &Expr, schema: &DFSchema| -> Result<Arc<dyn PhysicalExpr>> {
             let logical = state.create_logical_expr(&expr.to_string(), schema)?;
+            crate::json::check(&logical)?;
             if crate::event_time::uses(&logical) {
+                if !timed {
+                    bail!(
+                        "{}",
+                        context("EVENT_TIMESTAMP() and EVENT_DATE() need the source to declare WATERMARK FOR")
+                    );
+                }
                 uses_event_time.set(true);
             }
-            Ok(state.create_physical_expr(logical, schema)?)
+            Ok(state.create_physical_expr(crate::event_time::bind(logical)?, schema)?)
         };
 
         // ON must equate every primary-key column with a source expression, and nothing else.
@@ -284,7 +301,21 @@ impl MergeDef {
 
     /// Apply the MERGE to one input row (a one-row batch of the source relation)
     /// and return the view's one output row.
-    pub fn apply(&self, source: &RecordBatch, store: &mut StateStore) -> Result<RecordBatch> {
+    /// `times` is the row's event time, when its source declares one.
+    pub fn apply(
+        &self,
+        source: &RecordBatch,
+        times: Option<&Int64Array>,
+        store: &mut StateStore,
+    ) -> Result<RecordBatch> {
+        let timed;
+        let source = match times {
+            Some(times) => {
+                timed = crate::event_time::batch_with(source, times)?;
+                &timed
+            }
+            None => source,
+        };
         let table = &self.target.name;
         let target_types: Vec<DataType> = self
             .target
@@ -423,7 +454,8 @@ impl MergeDef {
             out.push(match kind {
                 Returned::Source => Arc::new(StructArray::try_new(
                     self.source_schema.fields().clone(),
-                    source.columns().to_vec(),
+                    // Without the appended event time.
+                    source.columns()[..self.source_schema.fields().len()].to_vec(),
                     None,
                 )?),
                 Returned::Old => row_struct(&old)?,
@@ -473,4 +505,21 @@ fn target_column(expr: &Expr, alias: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether the relation a MERGE reads comes from a source that declares event time.
+fn source_has_event_time(plan: &LogicalPlan, tables: &std::collections::BTreeMap<String, TableDef>) -> bool {
+    let mut timed = false;
+    plan.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && tables
+                .get(scan.table_name.table())
+                .is_some_and(|t| t.event_time.is_some())
+        {
+            timed = true;
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    })
+    .expect("visiting a plan does not fail");
+    timed
 }

@@ -107,3 +107,53 @@ async fn refused_without_a_triggering_event() {
     let err = pipeline(&after_window).await.err().unwrap().to_string();
     assert!(err.contains("window's output"), "{err}");
 }
+
+/// The calls behave as columns, also where only some rows are evaluated (CASE, COALESCE).
+#[tokio::test]
+async fn event_time_works_inside_conditional_expressions() {
+    let script = format!(
+        "{SOURCE}{OUT}
+         INSERT INTO out SELECT k,
+           CASE WHEN v > 1 THEN EVENT_TIMESTAMP() END,
+           COALESCE(CASE WHEN v > 2 THEN DATE '2000-01-01' END, EVENT_DATE())
+         FROM events;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let out = pipeline
+        .process(
+            rows(&[
+                ("a", 1, LATE_EVENING),
+                ("b", 2, LATE_EVENING + MIN),
+                ("c", 3, LATE_EVENING),
+            ]),
+            &mut store,
+        )
+        .unwrap();
+    assert_eq!(
+        text(&out),
+        [
+            "a|NULL|2026-12-09",
+            "b|2026-12-10T00:00:00|2026-12-10",
+            "c|2026-12-09T23:59:00|2000-01-01"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_sources_own_columns_may_not_use_event_time() {
+    for column in [
+        "k STRING, ts TIMESTAMP(3), e TIMESTAMP(3) GENERATED ALWAYS AS (EVENT_TIMESTAMP()) STORED, WATERMARK FOR ts AS ts",
+        "k STRING, ts TIMESTAMP(3), WATERMARK FOR ts AS EVENT_TIMESTAMP()",
+    ] {
+        let script = format!(
+            "CREATE TABLE events ({column}) WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json');
+             CREATE TABLE out (k STRING) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+             INSERT INTO out SELECT k FROM events;"
+        );
+        let err = koral::plan(&script).await.err().map(|e| format!("{e:#}"));
+        let err = err.unwrap_or_else(|| panic!("{column} should be refused"));
+        assert!(err.contains("use the column itself"), "{column}: {err}");
+    }
+}

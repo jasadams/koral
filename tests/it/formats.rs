@@ -159,8 +159,27 @@ async fn json_clauses_and_paths_koral_cannot_run_are_refused() {
         ("SELECT JSON_QUERY(line, 'strict $.a') FROM lines", "strict mode"),
     ] {
         let script = raw_job("in", "out", "line STRING", select);
-        let err = koral::plan(&script).await.err().map(|e| format!("{e:#}"));
+        let err = crate::windows::pipeline(&script).await.err().map(|e| format!("{e:#}"));
         let err = err.unwrap_or_else(|| panic!("{select} should be refused"));
         assert!(err.contains(reason), "{select}: {err}");
     }
+}
+
+#[tokio::test]
+async fn json_paths_are_checked_in_merges_and_source_columns() {
+    let merge = "CREATE TABLE lines (line STRING) WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'raw');
+         CREATE TABLE out (k STRING) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'raw');
+         CREATE STATE TABLE kv (k STRING, v STRING NOT NULL, PRIMARY KEY (k));
+         CREATE VIEW m AS MERGE INTO kv AS t USING lines AS s ON t.k = s.line
+           WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.line, JSON_VALUE(s.line, '$.*'))
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         INSERT INTO out SELECT r.action FROM m r;";
+    let err = koral::plan(merge).await.err().map(|e| format!("{e:#}")).unwrap();
+    assert!(err.contains("wildcards are not supported"), "{err}");
+    let generated = "CREATE TABLE lines (line STRING, t STRING GENERATED ALWAYS AS (JSON_VALUE(line, '$[*]')) STORED)
+           WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'raw');
+         CREATE TABLE out (k STRING) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'raw');
+         INSERT INTO out SELECT t FROM lines;";
+    let err = koral::plan(generated).await.err().map(|e| format!("{e:#}")).unwrap();
+    assert!(err.contains("only [index]"), "{err}");
 }

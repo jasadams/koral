@@ -2,33 +2,24 @@
 //! triggering event's raw event time, the value of the source's `WATERMARK FOR`
 //! column (not the watermark), and its UTC date.
 //!
-//! The pipeline runs each operator inside [`with_times`], which makes the event times
-//! of the rows being evaluated available to these functions. The planner refuses them
-//! where there is no triggering event: on a source without `WATERMARK FOR`, and on
-//! the output of a window, whose rows are aggregates rather than events.
+//! The planner rewrites each call into a cast of [`COLUMN`], a hidden column holding
+//! each row's event time in milliseconds, and the pipeline appends that column to the
+//! rows an expression using it is evaluated on. The calls are refused where there is
+//! no triggering event: on a source without `WATERMARK FOR`, on a window's output
+//! (whose rows are aggregates, not events), and in a source's own columns.
 
-use datafusion::arrow::array::{ArrayRef, Int64Array};
-use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, exec_err};
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, RecordBatchOptions};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchema, Result, exec_err};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    Cast, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::prelude::SessionContext;
-use std::cell::RefCell;
+use std::sync::Arc;
 
-thread_local! {
-    static TIMES: RefCell<Option<Int64Array>> = const { RefCell::new(None) };
-}
-
-/// Run `f` with `times` (milliseconds, one per row) as the rows' event times.
-pub fn with_times<R>(times: Option<&Int64Array>, f: impl FnOnce() -> R) -> R {
-    let previous = TIMES.with(|t| t.replace(times.cloned()));
-    let result = f();
-    TIMES.with(|t| *t.borrow_mut() = previous);
-    result
-}
+/// The hidden column of event times, in milliseconds.
+pub const COLUMN: &str = "__koral_event_time";
 
 /// Whether `expr` calls `EVENT_TIMESTAMP()` or `EVENT_DATE()`.
 pub fn uses(expr: &Expr) -> bool {
@@ -46,6 +37,49 @@ pub fn uses(expr: &Expr) -> bool {
     found
 }
 
+/// Rewrite the calls in `expr` into casts of [`COLUMN`].
+pub fn bind(expr: Expr) -> Result<Expr> {
+    let timestamp = DataType::Timestamp(TimeUnit::Millisecond, None);
+    Ok(expr
+        .transform(|e| {
+            let Expr::ScalarFunction(f) = &e else {
+                return Ok(Transformed::no(e));
+            };
+            let column = Expr::Column(Column::from_name(COLUMN));
+            let cast = |e: Expr, t: &DataType| Expr::Cast(Cast::new(Box::new(e), t.clone()));
+            Ok(match f.func.name() {
+                "event_timestamp" => Transformed::yes(cast(column, &timestamp)),
+                "event_date" => Transformed::yes(cast(cast(column, &timestamp), &DataType::Date32)),
+                _ => Transformed::no(e),
+            })
+        })?
+        .data)
+}
+
+/// `schema` with [`COLUMN`] appended.
+pub fn schema_with(schema: &DFSchema) -> Result<DFSchema> {
+    schema.join(&DFSchema::try_from(Schema::new(vec![Field::new(
+        COLUMN,
+        DataType::Int64,
+        false,
+    )]))?)
+}
+
+/// `batch` with the event times appended as [`COLUMN`].
+pub fn batch_with(batch: &RecordBatch, times: &Int64Array) -> Result<RecordBatch> {
+    let mut fields = batch.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new(COLUMN, DataType::Int64, false)));
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(times.clone()) as ArrayRef);
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        columns,
+        &options,
+    )?)
+}
+
+/// The functions as DataFusion sees them while planning; [`bind`] replaces every call.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct EventFunction {
     name: &'static str,
@@ -66,21 +100,8 @@ impl ScalarUDFImpl for EventFunction {
         Ok(self.result.clone())
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let Some(times) = TIMES.with(|t| t.borrow().clone()) else {
-            return exec_err!("{}() needs the triggering event's time", self.name.to_uppercase());
-        };
-        if times.len() != args.number_rows {
-            return exec_err!(
-                "{}(): {} event times for {} rows",
-                self.name.to_uppercase(),
-                times.len(),
-                args.number_rows
-            );
-        }
-        let timestamps = cast(&times, &DataType::Timestamp(TimeUnit::Millisecond, None))?;
-        let out: ArrayRef = cast(&timestamps, &self.result)?;
-        Ok(ColumnarValue::Array(out))
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        exec_err!("{}() was not bound to the event's time", self.name.to_uppercase())
     }
 }
 

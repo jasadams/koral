@@ -103,3 +103,27 @@ async fn a_job_without_the_function_is_refused_and_names_cannot_be_taken() {
     let err = koral::plan_with(script, &[mask(), clash]).await.err().unwrap();
     assert!(err.to_string().contains("already provided"), "{err}");
 }
+
+#[tokio::test]
+async fn application_functions_cannot_shadow_built_ins_or_each_other() {
+    let script = "CREATE TABLE events (k STRING) WITH ('connector' = 'kafka', 'topic' = 't', 'format' = 'json');
+         CREATE TABLE out (k STRING) WITH ('connector' = 'kafka', 'topic' = 'o', 'format' = 'json');
+         INSERT INTO out SELECT upper(k) FROM events;";
+    let named = |name: &str| {
+        create_udf(
+            name,
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
+        )
+    };
+    for (functions, reason) in [
+        (vec![named("mine").with_aliases(["upper"])], "already provided"),
+        (vec![named("UPPER")], "already provided"),
+        (vec![named("mine"), named("MINE")], "more than once"),
+    ] {
+        let err = koral::plan_with(script, &functions).await.err().unwrap().to_string();
+        assert!(err.contains(reason), "{err}");
+    }
+}
