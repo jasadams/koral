@@ -82,6 +82,14 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             store.check_layout(name, &table.schema, key)?;
         }
     }
+    // Sinks first: opening one creates its topic, which another INSERT of this job may
+    // read, and a source waits for its topic to exist.
+    let mut sinks = BTreeMap::new();
+    for name in pipelines.iter().map(|p| p.sink.clone()) {
+        if !sinks.contains_key(&name) {
+            sinks.insert(name.clone(), KafkaSink::open(&job.tables[&name], &mut clients).await?);
+        }
+    }
     let mut sources = Vec::new();
     for name in pipelines
         .iter()
@@ -105,12 +113,6 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         pipeline.restore(&store)?;
     }
     check_state_matches(&pipelines, &store, &restored)?;
-    let mut sinks = BTreeMap::new();
-    for name in pipelines.iter().map(|p| p.sink.clone()) {
-        if !sinks.contains_key(&name) {
-            sinks.insert(name.clone(), KafkaSink::open(&job.tables[&name], &mut clients).await?);
-        }
-    }
     // The crashed run may have sent the sink rows after the last checkpoint, for the keys
     // it logged. Set the sink's rows for them to the checkpoint's before any input is
     // processed, so the replay starts from what the state says the sink holds.

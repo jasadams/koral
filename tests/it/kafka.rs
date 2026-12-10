@@ -119,6 +119,42 @@ async fn filters_and_projects_json_events() {
     assert_eq!(out, expected);
 }
 
+/// A job that reads a topic another of its INSERTs writes does not wait for itself: its
+/// sinks are opened, creating their topics, before its sources wait for theirs.
+#[tokio::test]
+async fn a_job_reading_its_own_output_topic_does_not_wait_for_itself() {
+    let client = Client::new(&broker());
+    let (input, middle, output) = (topic("events"), topic("middle"), topic("clicks"));
+    produce_json(&client, &input, &(0..3).map(|i| event(i, "click")).collect::<Vec<_>>()).await;
+    let b = broker();
+    let columns = "event_id STRING NOT NULL, tenant_id STRING NOT NULL, event_type STRING NOT NULL, user_id STRING";
+    let script = format!(
+        "CREATE TABLE events ({columns}) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+             'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset');
+         CREATE TABLE middle ({columns}) WITH ('connector' = 'kafka', 'topic' = '{middle}', 'format' = 'json',
+             'properties.bootstrap.servers' = '{b}');
+         CREATE TABLE clicks (event_id STRING) WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+             'properties.bootstrap.servers' = '{b}');
+         INSERT INTO middle SELECT * FROM events;
+         INSERT INTO clicks SELECT event_id FROM middle;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script).await.unwrap();
+    let job_config = config(dir.path(), 60_000);
+    let running = tokio::spawn(async move { koral::run(job, &job_config, stopped).await });
+    for _ in 0..200 {
+        if read_all(&client, &output).await.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!running.is_finished(), "the job runs: {:?}", running.await);
+    stop.send(true).unwrap();
+    running.await.unwrap().unwrap();
+    assert_eq!(read_all(&client, &output).await.len(), 3);
+}
+
 /// A job may start before whatever writes its input has created the topic: it waits for
 /// the topic, then reads it from the start, rather than failing.
 #[tokio::test]
