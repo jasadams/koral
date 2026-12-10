@@ -11,7 +11,8 @@
 //! Rows carry their event times alongside them.
 
 use crate::event_time;
-use crate::group::{self, CACHE_GROUPS, Evaluated, GroupAggregate, RangeTerm, Rolling, Watch};
+use crate::group::{self, CACHE_GROUPS, Evaluated, GroupAggregate, Key, KeyChange, RangeTerm, Rolling, Watch};
+use crate::join::Join;
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
@@ -22,13 +23,14 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, take};
 use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
+use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::{DFSchema, NullHandling, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// A stream joined with a state table on the table's whole primary key.
@@ -94,6 +96,7 @@ impl Op {
 }
 
 /// Rows with each row's event time in milliseconds, when the source declares one.
+#[derive(Clone)]
 pub struct Rows {
     pub batch: RecordBatch,
     pub times: Option<Int64Array>,
@@ -137,6 +140,13 @@ pub struct Pipeline {
     definitions: Vec<(usize, String)>,
     /// The watermark the pipeline has seen; rows behind it are late for windows.
     watermark: i64,
+    /// A join of continuously updated results: its sides run side by side from the
+    /// source, and `ops` are the operators after the join (see [`crate::join`]).
+    join: Option<Box<Join>>,
+    /// This is a side of a join. Its last GROUP BY's changes are kept in `changed`, for
+    /// the join to read, instead of going to a sink.
+    side: bool,
+    changed: BTreeMap<Key, KeyChange>,
 }
 
 /// Split a plan at each `UNION ALL` into one plan per branch, each run by a pipeline of
@@ -259,6 +269,14 @@ fn key_lineage(plan: &LogicalPlan) -> Vec<Option<usize>> {
             .collect(),
         LogicalPlan::SubqueryAlias(alias) => key_lineage(&alias.input),
         LogicalPlan::Filter(f) => key_lineage(&f.input),
+        // Of a join of changing results (the only join under an updating query), the
+        // first side's keys are the join's keys, and a row without a match on the left
+        // is not in the result. The other sides' columns may be NULL, so they are no key.
+        LogicalPlan::Join(j) => {
+            let mut lineage = key_lineage(&j.left);
+            lineage.resize(j.schema.fields().len(), None);
+            lineage
+        }
         LogicalPlan::Projection(p) => {
             let below = key_lineage(&p.input);
             p.expr
@@ -271,6 +289,20 @@ fn key_lineage(plan: &LogicalPlan) -> Vec<Option<usize>> {
         }
         other => vec![None; other.schema().fields().len()],
     }
+}
+
+/// A chain of joins of changing results `((a JOIN b) JOIN c) ...`, as flattened.
+struct Chain<'a> {
+    /// The joins, innermost first: the nth joins the nth side after the first.
+    nodes: Vec<&'a datafusion::logical_expr::Join>,
+    /// The first side's plan.
+    first: &'a LogicalPlan,
+    /// For each join, each column of its left input among all the sides' columns, in order.
+    left_maps: Vec<Vec<usize>>,
+    /// The same for the columns of the chain's output.
+    map: Vec<usize>,
+    /// How many columns all the sides have.
+    width: usize,
 }
 
 /// What a pipeline reads from the job's tables while being built.
@@ -291,6 +323,13 @@ struct Builder<'a> {
     /// After a continuously updated GROUP BY: its operator's index, and each column of
     /// what is being built as an expression over the GROUP BY's output.
     post_group: Option<(usize, Arc<DFSchema>, Vec<Expr>)>,
+    /// A join of changing results is upstream: what is built after it runs on its
+    /// combined rows.
+    join: Option<Box<Join>>,
+    /// This builds one side of a join of changing results.
+    in_side: bool,
+    /// The sink the pipeline is built for, named in what the sides report.
+    sink: String,
 }
 
 impl Pipeline {
@@ -311,6 +350,9 @@ impl Pipeline {
             windowed: false,
             updated: None,
             post_group: None,
+            join: None,
+            in_side: false,
+            sink: sink.name.clone(),
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -366,7 +408,7 @@ impl Pipeline {
                 sink.name
             );
         }
-        let pipeline = Pipeline {
+        let mut pipeline = Pipeline {
             source,
             sink: sink.name.clone(),
             insert: "0.0".to_string(),
@@ -374,19 +416,154 @@ impl Pipeline {
             not_null,
             definitions,
             watermark: i64::MIN,
+            join: builder.join.take(),
+            side: false,
+            changed: BTreeMap::new(),
         };
+        pipeline.set_insert("0.0".to_string());
         Ok((pipeline, builder.used))
+    }
+
+    /// Name the INSERT (and branch of its `UNION ALL`s) the pipeline belongs to, which
+    /// names its stored state. Each side of a join has state of its own.
+    pub fn set_insert(&mut self, insert: String) {
+        if let Some(join) = &mut self.join {
+            for (s, side) in join.sides.iter_mut().enumerate() {
+                side.insert = format!("{insert}.s{s}");
+            }
+        }
+        self.insert = insert;
     }
 
     /// Run input rows through the pipeline. Returns rows for the sink.
     pub fn process(&mut self, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
+        if let Some(join) = &mut self.join {
+            for side in &mut join.sides {
+                side.run_from(0, rows.clone(), store)?;
+            }
+            return self.join_step(store);
+        }
         self.run_from(0, rows, store)
     }
 
     /// Advance the watermark: window operators emit what it closes, and their output
     /// continues through the operators after them. Returns rows for the sink.
     pub fn advance(&mut self, watermark: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
+        if let Some(join) = &mut self.join {
+            for side in &mut join.sides {
+                side.advance_from(0, watermark, store)?;
+            }
+            return self.join_step(store);
+        }
         self.advance_from(0, watermark, store)
+    }
+
+    /// The combined rows of the keys the sides of a join just changed, through the
+    /// operators after the join, as changes to the sink: a combined row the sink already
+    /// holds unchanged is not written again, and a key leaving the result is a delete.
+    /// What the sink holds is the combined row as it was before the step, which the join
+    /// builds from the sides' old rows.
+    fn join_step(&mut self, store: &mut StateStore) -> Result<Vec<Changes>> {
+        let join = self.join.as_mut().expect("a join");
+        let Some(images) = join.images(store)? else {
+            return Ok(Vec::new());
+        };
+        let old = self.after_join(images.old, store)?;
+        let new = self.after_join(images.new, store)?;
+        self.check_not_null(&new.batch, Some(&images.new_present))?;
+        let fields = new
+            .batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect();
+        let converter = RowConverter::new(fields)?;
+        let (before, after) = (
+            converter.convert_columns(old.batch.columns())?,
+            converter.convert_columns(new.batch.columns())?,
+        );
+        let mut indexes = Vec::new();
+        let mut deletes = Vec::new();
+        for r in 0..new.batch.num_rows() {
+            match (images.old_present.value(r), images.new_present.value(r)) {
+                (true, true) if before.row(r) == after.row(r) => {}
+                (_, true) => {
+                    indexes.push(r as u32);
+                    deletes.push(false);
+                }
+                (true, false) => {
+                    indexes.push(r as u32);
+                    deletes.push(true);
+                }
+                (false, false) => {}
+            }
+        }
+        if indexes.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![Changes {
+            batch: datafusion::arrow::compute::take_record_batch(&new.batch, &UInt32Array::from(indexes))?,
+            deleted: Some(BooleanArray::from(deletes)),
+        }])
+    }
+
+    /// Combined rows of a join through the operators after it.
+    fn after_join(&mut self, batch: RecordBatch, store: &mut StateStore) -> Result<Rows> {
+        // The rows are not events: nothing after the join reads the event time.
+        let mut rows = Rows {
+            times: Some(Int64Array::from(vec![0; batch.num_rows()])),
+            batch,
+            watermarks: None,
+        };
+        for j in 0..self.ops.len() {
+            // NOT NULL is checked afterwards, on the rows in the result: a delete
+            // carries only the key.
+            rows = self.run(j, rows, store, false)?;
+        }
+        Ok(rows)
+    }
+
+    /// Make this pipeline a side of a join, whose last GROUP BY keeps each written key's
+    /// old and new row for the join, and which sends rows of `schema`.
+    fn read_by_join(&mut self, schema: &Schema) -> Result<()> {
+        let i = self.terminal();
+        let Op::Group(group) = &mut self.ops[i] else {
+            unreachable!()
+        };
+        group.feed_changes();
+        group.expect_output(schema)
+    }
+
+    /// The group aggregate that ends a side of a join, whose rows the join reads.
+    fn terminal(&self) -> usize {
+        self.ops
+            .iter()
+            .rposition(|op| matches!(op, Op::Group(_)))
+            .expect("a side ends in a GROUP BY")
+    }
+
+    pub(crate) fn group(&self) -> &GroupAggregate {
+        let Op::Group(group) = &self.ops[self.terminal()] else {
+            unreachable!()
+        };
+        group
+    }
+
+    /// The row this side of a join last sent for each key (`None` if the key is not in
+    /// its result).
+    pub(crate) fn emitted(&mut self, keys: &[ArrayRef], store: &StateStore) -> Result<Vec<Option<Vec<u8>>>> {
+        let i = self.terminal();
+        let table = self.group_table(i);
+        let Op::Group(group) = &mut self.ops[i] else {
+            unreachable!()
+        };
+        group.emitted(keys, store, &table)
+    }
+
+    /// What this side of a join changed since the last call.
+    pub(crate) fn take_changed(&mut self) -> BTreeMap<Key, KeyChange> {
+        std::mem::take(&mut self.changed)
     }
 
     /// Advance the watermark for the operators from `start` on. Rows from the source
@@ -464,17 +641,7 @@ impl Pipeline {
         }
         // NOT NULL is the sink's: rows between two GROUP BYs may hold NULL.
         if next.is_none() {
-            for (c, name) in &self.not_null {
-                let column = rows.batch.column(*c);
-                let violated = (0..column.len())
-                    .any(|r| column.is_null(r) && present.as_ref().is_none_or(|p| p.is_valid(r) && p.value(r)));
-                if violated {
-                    bail!(
-                        "column '{name}' of {} is NOT NULL but the query produced NULL",
-                        self.sink
-                    );
-                }
-            }
+            self.check_not_null(&rows.batch, present.as_ref())?;
         }
         let Op::Group(group) = &mut self.ops[i] else {
             unreachable!()
@@ -494,10 +661,31 @@ impl Pipeline {
             let evaluated = over.process_changes(&updates, store, &table)?;
             return self.finish_group(j, evaluated, store);
         }
+        if self.side {
+            // The join reads them, with the rows they replaced.
+            settled.record(&mut self.changed);
+            return Ok(None);
+        }
         Ok(Some(Changes {
             batch: datafusion::arrow::compute::take_record_batch(&rows.batch, &settled.indexes)?,
             deleted: Some(settled.deletes),
         }))
+    }
+
+    /// The sink's NOT NULL columns hold no NULL in the rows still in the result (`present`).
+    fn check_not_null(&self, batch: &RecordBatch, present: Option<&BooleanArray>) -> Result<()> {
+        for (c, name) in &self.not_null {
+            let column = batch.column(*c);
+            let violated =
+                (0..column.len()).any(|r| column.is_null(r) && present.is_none_or(|p| p.is_valid(r) && p.value(r)));
+            if violated {
+                bail!(
+                    "column '{name}' of {} is NOT NULL but the query produced NULL",
+                    self.sink
+                );
+            }
+        }
+        Ok(())
     }
 
     fn run_from(&mut self, start: usize, mut rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
@@ -644,18 +832,32 @@ impl Pipeline {
         self.ops
             .iter()
             .any(|op| matches!(op, Op::Group(g) if g.over_capacity()))
+            || self
+                .join
+                .as_ref()
+                .is_some_and(|join| join.sides.iter().any(Pipeline::over_capacity))
     }
 
     /// The `meta` keys of the operator definitions this pipeline stores.
     pub fn definition_keys(&self) -> Vec<String> {
-        self.definitions
+        let mut keys: Vec<String> = self
+            .definitions
             .iter()
             .map(|(i, _)| format!("window/{}/{i}/definition", self.insert))
-            .collect()
+            .collect();
+        if let Some(join) = &self.join {
+            keys.extend(join.sides.iter().flat_map(Pipeline::definition_keys));
+        }
+        keys
     }
 
     /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.
     pub fn set_group_cache(&mut self, groups: usize) {
+        if let Some(join) = &mut self.join {
+            for side in &mut join.sides {
+                side.set_group_cache(groups);
+            }
+        }
         for op in &mut self.ops {
             if let Op::Group(g) = op {
                 g.set_capacity(groups);
@@ -667,6 +869,11 @@ impl Pipeline {
     /// state to checkpoint with it: (key, bytes) per window operator.
     pub fn snapshot(&mut self, store: &mut StateStore) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
+        if let Some(join) = &mut self.join {
+            for side in &mut join.sides {
+                out.extend(side.snapshot(store)?);
+            }
+        }
         for (i, definition) in self.definitions.clone() {
             let key = format!("window/{}/{i}", self.insert);
             let table = self.group_table(i);
@@ -697,6 +904,11 @@ impl Pipeline {
     /// Restore window state written by [`Self::snapshot`]. A changed query is refused,
     /// as its stored state would be misread.
     pub fn restore(&mut self, store: &StateStore) -> Result<()> {
+        if let Some(join) = &mut self.join {
+            for side in &mut join.sides {
+                side.restore(store)?;
+            }
+        }
         for (i, definition) in self.definitions.clone() {
             let key = format!("window/{}/{i}", self.insert);
             let Some(stored) = store.meta(&format!("{key}/definition"))? else {
@@ -964,6 +1176,11 @@ impl Builder<'_> {
             }
             LogicalPlan::Filter(filter) => {
                 let source = self.build(&filter.input, ops)?;
+                if self.join.is_some() {
+                    bail!(
+                        "a condition (WHERE or HAVING) on the result of a join of changing results is not supported yet; put it in the side it is about"
+                    );
+                }
                 let predicate = self.compile(&filter.predicate, filter.input.schema())?;
                 if self.updated.is_some() {
                     // HAVING on a continuously updated GROUP BY: keys enter and leave.
@@ -991,13 +1208,24 @@ impl Builder<'_> {
                         *current = defs;
                     }
                 }
-                ops.push(Op::Project {
-                    exprs,
-                    schema: Arc::new(projection.schema.as_arrow().clone()),
-                });
+                // After a join, a row that is not in the result has NULLs where its sides
+                // have no row.
+                let schema = match self.join {
+                    Some(_) => Arc::new(Schema::new(
+                        projection
+                            .schema
+                            .fields()
+                            .iter()
+                            .map(|f| f.as_ref().clone().with_nullable(true))
+                            .collect::<Vec<_>>(),
+                    )),
+                    None => Arc::new(projection.schema.as_arrow().clone()),
+                };
+                ops.push(Op::Project { exprs, schema });
                 Ok(source)
             }
             LogicalPlan::SubqueryAlias(alias) => self.build(&alias.input, ops),
+            LogicalPlan::Join(join) if self.joins_results(join) => self.keyed_join(join),
             LogicalPlan::Join(join) => self.lookup(join, ops),
             LogicalPlan::Aggregate(aggregate) => self.aggregate(aggregate, ops),
             LogicalPlan::Unnest(unnest) => {
@@ -1027,6 +1255,9 @@ impl Builder<'_> {
     /// `GROUP BY` with a window (`SESSION`/`TUMBLE`) or a window column.
     fn aggregate(&mut self, aggregate: &datafusion::logical_expr::Aggregate, ops: &mut Vec<Op>) -> Result<String> {
         let source = self.build(&aggregate.input, ops)?;
+        if self.join.is_some() {
+            bail!("a GROUP BY over a join of changing results is not supported yet");
+        }
         if self.updated.is_some() {
             self.group_over_changes(aggregate, ops)?;
             return Ok(source);
@@ -1212,6 +1443,276 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Whether `join` joins continuously updated results, rather than looking a state
+    /// table up: its right side is not a state table, and a GROUP BY is under it or its
+    /// left side. (Any other join is refused by [`Self::lookup`] as before.)
+    fn joins_results(&self, join: &datafusion::logical_expr::Join) -> bool {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::logical_expr::SubqueryAlias;
+        // As [`Self::lookup`] finds the table: through aliases and conditions pushed onto it.
+        let mut right = join.right.as_ref();
+        while let LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
+        | LogicalPlan::Filter(datafusion::logical_expr::Filter { input, .. }) = right
+        {
+            right = input;
+        }
+        if let LogicalPlan::TableScan(scan) = right
+            && self
+                .job
+                .tables
+                .get(scan.table_name.table())
+                .is_some_and(|t| t.primary_key.is_some())
+        {
+            return false;
+        }
+        let mut grouped = false;
+        for input in [&join.left, &join.right] {
+            let _ = input.apply(|plan| {
+                grouped |= matches!(plan, LogicalPlan::Aggregate(_));
+                Ok(TreeNodeRecursion::Continue)
+            });
+        }
+        grouped
+    }
+
+    /// The chain of joins of changing results that ends in `join`.
+    fn chain_of<'a>(&self, join: &'a datafusion::logical_expr::Join) -> Chain<'a> {
+        let (mut nodes, first, mut left_maps, left, width) = match self.chain_plan(&join.left) {
+            Some(c) => (c.nodes, c.first, c.left_maps, c.map, c.width),
+            None => {
+                let width = join.left.schema().fields().len();
+                (Vec::new(), join.left.as_ref(), Vec::new(), (0..width).collect(), width)
+            }
+        };
+        let mut map = left.clone();
+        let right = join.right.schema().fields().len();
+        map.extend(width..width + right);
+        nodes.push(join);
+        left_maps.push(left);
+        Chain {
+            nodes,
+            first,
+            left_maps,
+            map,
+            width: width + right,
+        }
+    }
+
+    /// `plan` as a chain of joins of changing results, if it is one, as the left of
+    /// another join sees it: possibly aliased, and possibly with some of the columns
+    /// left out (as DataFusion's projection pruning does).
+    fn chain_plan<'a>(&self, plan: &'a LogicalPlan) -> Option<Chain<'a>> {
+        match plan {
+            LogicalPlan::SubqueryAlias(alias) => self.chain_plan(&alias.input),
+            LogicalPlan::Join(join) if self.joins_results(join) => Some(self.chain_of(join)),
+            LogicalPlan::Projection(projection) => {
+                let mut chain = self.chain_plan(&projection.input)?;
+                let map = projection
+                    .expr
+                    .iter()
+                    .map(|e| match e.clone().unalias() {
+                        Expr::Column(c) => projection.input.schema().index_of_column(&c).ok().map(|i| chain.map[i]),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                chain.map = map;
+                Some(chain)
+            }
+            _ => None,
+        }
+    }
+
+    /// A join of continuously updated results on their shared key: `a LEFT JOIN b ON
+    /// b.k = a.k [LEFT JOIN c ON c.k = a.k ...]`, each side a continuously updated GROUP BY
+    /// on the same source and the condition equating each side's whole GROUP BY key. Each
+    /// side becomes a pipeline of its own; what follows the join runs on the combined rows
+    /// ([`crate::join`]).
+    fn keyed_join(&mut self, join: &datafusion::logical_expr::Join) -> Result<String> {
+        use datafusion::common::NullEquality;
+        if self.in_side {
+            bail!("a join of changing results inside a side of another join is not supported yet");
+        }
+        // `a JOIN b JOIN c` is `(a JOIN b) JOIN c`: the joins down the left, innermost first.
+        let Chain {
+            nodes,
+            first,
+            left_maps,
+            map: output,
+            ..
+        } = self.chain_of(join);
+        let mut plans = vec![first];
+        plans.extend(nodes.iter().map(|n| n.right.as_ref()));
+        for node in &nodes {
+            if !matches!(node.join_type, JoinType::Left | JoinType::Inner) {
+                bail!(
+                    "a join of changing results must be a LEFT or INNER JOIN, not {}",
+                    node.join_type
+                );
+            }
+            if node.filter.is_some() {
+                bail!(
+                    "a join of changing results joins on the equality of each side's whole GROUP BY key; other conditions in ON are not supported"
+                );
+            }
+            if node.null_equality != NullEquality::NullEqualsNothing {
+                bail!("a join of changing results joins on `=`, not IS NOT DISTINCT FROM");
+            }
+        }
+        let mut sides = Vec::new();
+        let mut source: Option<String> = None;
+        for (s, plan) in plans.iter().enumerate() {
+            let (name, side) = self.side(s, plan)?;
+            match &source {
+                Some(first) if *first != name => bail!(
+                    "a join of changing results needs every side to read the same source table: the first side reads {first}, side {} reads {name}",
+                    s + 1
+                ),
+                _ => source = Some(name),
+            }
+            sides.push(side);
+        }
+        let source = source.expect("a join has sides");
+        let lineage: Vec<Vec<Option<usize>>> = plans.iter().map(|p| key_lineage(p)).collect();
+        let keys = sides[0].group().key_types().len();
+        let first_width = plans[0].schema().fields().len();
+        let mut positions = vec![(0..keys).collect::<Vec<_>>()];
+        let mut left_columns: Vec<Option<usize>> = vec![None; keys];
+        for (n, node) in nodes.iter().enumerate() {
+            let s = n + 1;
+            let types = sides[s].group().key_types();
+            if types.len() != keys {
+                bail!(
+                    "side {} of a join of changing results has {} GROUP BY keys but the first has {keys}: a join equates every side's whole GROUP BY key",
+                    s + 1,
+                    types.len()
+                );
+            }
+            let mut position: Vec<Option<usize>> = vec![None; keys];
+            for (left, right) in &node.on {
+                let (Expr::Column(left), Expr::Column(right)) = (left, right) else {
+                    bail!(
+                        "a join of changing results must compare GROUP BY key columns directly, and of identical types (no expressions or casts)"
+                    );
+                };
+                // The left column, among the sides' columns in order.
+                let (l, r) = (
+                    left_maps[n][node.left.schema().index_of_column(left)?],
+                    node.right.schema().index_of_column(right)?,
+                );
+                if l >= first_width {
+                    bail!(
+                        "a join of changing results must compare each side's key with the first side's ({left} is from another side)"
+                    );
+                }
+                let (Some(from), Some(to)) = (lineage[0][l], lineage[s][r]) else {
+                    bail!(
+                        "a join of changing results must equate GROUP BY key columns of its sides: {left} = {right} does not"
+                    );
+                };
+                if position[from].replace(to).is_some() {
+                    bail!("a join of changing results must equate each GROUP BY key once: {left} is compared twice");
+                }
+                left_columns[from].get_or_insert(l);
+                if types[to] != sides[0].group().key_types()[from] {
+                    bail!(
+                        "the keys {left} ({}) and {right} ({}) have different types; a join of changing results needs identical key types",
+                        sides[0].group().key_types()[from],
+                        types[to]
+                    );
+                }
+            }
+            let mut position = position.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| {
+                anyhow!(
+                    "a join of changing results must equate every GROUP BY key of side {}, and it does not",
+                    s + 1
+                )
+            })?;
+            let mut seen = position.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            if seen.len() != keys {
+                bail!(
+                    "a join of changing results must equate each GROUP BY key of side {} once",
+                    s + 1
+                );
+            }
+            positions.push(std::mem::take(&mut position));
+        }
+        let left_columns = left_columns
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .expect("every key was equated");
+        let nullable = Arc::new(Schema::new(
+            join.schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+        let inner = std::iter::once(false)
+            .chain(nodes.iter().map(|n| n.join_type == JoinType::Inner))
+            .collect();
+        self.join = Some(Box::new(Join::new(
+            sides,
+            inner,
+            positions,
+            left_columns,
+            output,
+            nullable,
+        )?));
+        self.updated = Some(keys);
+        self.event_time = self.job.tables[&source].event_time.is_some();
+        Ok(source)
+    }
+
+    /// One side of a join of changing results, as a pipeline of its own that ends in a
+    /// continuously updated GROUP BY (and the projections and HAVING after it). Returns the
+    /// source table it reads.
+    fn side(&mut self, number: usize, plan: &LogicalPlan) -> Result<(String, Pipeline)> {
+        let mut builder = Builder {
+            state: self.state,
+            job: self.job,
+            used: BTreeSet::new(),
+            definitions: Vec::new(),
+            event_time: false,
+            windowed: false,
+            updated: None,
+            post_group: None,
+            join: None,
+            in_side: true,
+            sink: self.sink.clone(),
+        };
+        let mut ops = Vec::new();
+        let source = builder.build(plan, &mut ops)?;
+        if builder.updated.is_none() {
+            bail!(
+                "side {} of a join of changing results is not a continuously updated GROUP BY; a join joins GROUP BYs on their keys (a stream is joined with a state table instead)",
+                number + 1
+            );
+        }
+        if ops.iter().any(Op::buffers) && self.job.tables[&source].event_time.is_none() {
+            bail!(
+                "INSERT INTO {}: a window needs event time; declare WATERMARK FOR on {source}",
+                self.sink
+            );
+        }
+        self.used.extend(builder.used);
+        let mut side = Pipeline {
+            source: source.clone(),
+            sink: self.sink.clone(),
+            insert: "0.0".to_string(),
+            ops,
+            not_null: Vec::new(),
+            definitions: builder.definitions,
+            watermark: i64::MIN,
+            join: None,
+            side: true,
+            changed: BTreeMap::new(),
+        };
+        side.read_by_join(plan.schema().as_arrow())?;
+        Ok((source, side))
+    }
+
     /// A stream LEFT or INNER JOIN a state table on its whole primary key.
     fn lookup(&mut self, join: &datafusion::logical_expr::Join, ops: &mut Vec<Op>) -> Result<String> {
         let refuse = || anyhow!("a join must be a stream LEFT or INNER JOIN a state table on its whole primary key");
@@ -1309,6 +1810,11 @@ impl Builder<'_> {
     /// When the source declares event time, the expression is compiled against its input
     /// with [`event_time::COLUMN`] appended, as operators evaluate it.
     fn compile(&self, expr: &Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
+        if self.join.is_some() && event_time::uses(expr) {
+            bail!(
+                "EVENT_TIMESTAMP() and EVENT_DATE() are not supported after a join of changing results yet: a combined row has no one triggering event; use them inside a side"
+            );
+        }
         if event_time::uses(expr) {
             self.check_event_time()?;
         }

@@ -359,7 +359,7 @@ fn evaluate_rolling(
 
 /// A group's key in Arrow's row format (or as stored), shared, not copied, between the
 /// group and the schedule.
-type Key = Arc<[u8]>;
+pub type Key = Arc<[u8]>;
 
 /// Hash maps over keys the job itself produced (no untrusted input chooses the hashing).
 type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
@@ -461,6 +461,34 @@ pub struct Settled {
     /// Empty unless a GROUP BY over changes reads them.
     keys: Vec<Key>,
     old: Vec<Option<Vec<u8>>>,
+    /// For each written row, the row now in the result (`None` for a delete), in the same
+    /// format as `old`. Empty unless something reads the changes.
+    new: Vec<Option<Vec<u8>>>,
+}
+
+/// What a GROUP BY's result did to a key over several [`Settled`] writes: the row it
+/// held before the first (`None` if it was not in the result) and the row it holds
+/// after the last. A join reads these; the rows are in the format of the rows sent
+/// ([`GroupAggregate::decode_output`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyChange {
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+}
+
+impl Settled {
+    /// Add these writes to `changed`, by key (row format). A key written more than once
+    /// keeps its first old row and its last new one.
+    pub fn record(self, changed: &mut BTreeMap<Key, KeyChange>) {
+        for ((key, old), new) in self.keys.into_iter().zip(self.old).zip(self.new) {
+            match changed.entry(key) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(KeyChange { old, new });
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => o.get_mut().new = new,
+            }
+        }
+    }
 }
 
 /// Changes to a GROUP BY's result, as the GROUP BY over them reads them: one entry per
@@ -660,6 +688,73 @@ impl GroupAggregate {
 
     pub fn reads_changes(&self) -> bool {
         self.over_changes
+    }
+
+    /// The types of the keys, in order.
+    pub fn key_types(&self) -> &[DataType] {
+        &self.key_types
+    }
+
+    /// Say what the rows this GROUP BY sends look like (its output after the operators
+    /// that follow it), before the first is settled. A join reads the rows it last sent
+    /// ([`Self::emitted`]), which after a restart exist before any new row is sent.
+    pub fn expect_output(&mut self, schema: &Schema) -> Result<()> {
+        let fields = schema.fields().iter().map(|f| SortField::new(f.data_type().clone()));
+        self.sent = Some(RowConverter::new(fields.collect())?);
+        Ok(())
+    }
+
+    /// Keys in row format as columns, of the key types.
+    pub fn decode_keys(&self, keys: &[Key]) -> Result<Vec<ArrayRef>> {
+        let parser = self.converter.parser();
+        self.converter
+            .convert_rows(keys.iter().map(|k| parser.parse(k)))?
+            .iter()
+            .zip(&self.key_types)
+            .map(|(c, t)| Ok(cast(c, t)?))
+            .collect()
+    }
+
+    /// The row last sent for each key (`key_columns`, of the key types), or `None` where
+    /// the key is not in the result, reading a group that is not in memory from the store.
+    pub fn emitted(
+        &mut self,
+        key_columns: &[ArrayRef],
+        store: &StateStore,
+        table: &str,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let rows = self.converter.convert_columns(key_columns)?;
+        let keys: Vec<&[u8]> = (0..rows.num_rows()).map(|r| rows.row(r).data()).collect();
+        let ids = self.resolve(&keys, key_columns, store, table)?;
+        let batches = self.batches;
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                let slot = self.slot(id);
+                slot.used = batches;
+                slot.emitted.clone()
+            })
+            .collect())
+    }
+
+    /// Rows last sent (as [`Self::emitted`] and [`KeyChange`] hold them) as columns, with
+    /// NULLs where there is none.
+    pub fn decode_output(&self, rows: &[Option<Vec<u8>>]) -> Result<Vec<ArrayRef>> {
+        let converter = self
+            .sent
+            .as_ref()
+            .ok_or_else(|| anyhow!("the rows sent are read before their format is known"))?;
+        let parser = converter.parser();
+        let decoded = converter.convert_rows(rows.iter().flatten().map(|row| parser.parse(row)))?;
+        // One row per entry: the rows decoded, and NULLs where there was none.
+        let mut next = 0u32;
+        let at = UInt32Array::from_iter(rows.iter().map(|row| {
+            row.as_ref().map(|_| {
+                next += 1;
+                next - 1
+            })
+        }));
+        decoded.iter().map(|c| Ok(take(c, &at, None)?)).collect()
     }
 
     /// A comparison with the clock in the select list or HAVING.
@@ -1210,6 +1305,7 @@ impl GroupAggregate {
         let mut deletes = Vec::new();
         let mut keys = Vec::new();
         let mut old = Vec::new();
+        let mut new = Vec::new();
         for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             let slot = self.slots[id as usize]
                 .as_mut()
@@ -1223,6 +1319,7 @@ impl GroupAggregate {
                     if feeds {
                         keys.push(slot.key.clone());
                         old.push(slot.emitted.clone());
+                        new.push(Some(row.as_ref().to_vec()));
                     }
                     match &mut slot.emitted {
                         Some(before) => {
@@ -1238,6 +1335,7 @@ impl GroupAggregate {
                     if feeds {
                         keys.push(slot.key.clone());
                         old.push(slot.emitted.take());
+                        new.push(None);
                     }
                     slot.emitted = None;
                     indexes.push(i as u32);
@@ -1251,27 +1349,14 @@ impl GroupAggregate {
             deletes: BooleanArray::from(deletes),
             keys,
             old,
+            new,
         })
     }
 
     /// What `settled` (from [`Self::settle`], over the rows `sent` with these `times`)
     /// changed, for the GROUP BY over changes that reads it.
     pub fn updates(&self, settled: Settled, sent: &RecordBatch, times: &Int64Array) -> Result<Updates> {
-        let converter = self.sent.as_ref().expect("rows were settled");
-        let parser = converter.parser();
-        let decoded = converter.convert_rows(settled.old.iter().flatten().map(|row| parser.parse(row)))?;
-        // One row per change: the old rows decoded, and NULLs where there was none.
-        let mut next = 0u32;
-        let at = UInt32Array::from_iter(settled.old.iter().map(|row| {
-            row.as_ref().map(|_| {
-                next += 1;
-                next - 1
-            })
-        }));
-        let columns = decoded
-            .iter()
-            .map(|c| Ok(take(c, &at, None)?))
-            .collect::<Result<Vec<_>>>()?;
+        let columns = self.decode_output(&settled.old)?;
         let options = RecordBatchOptions::new().with_row_count(Some(settled.old.len()));
         let old = RecordBatch::try_new_with_options(nullable(&sent.schema()), columns, &options)?;
         Ok(Updates {
