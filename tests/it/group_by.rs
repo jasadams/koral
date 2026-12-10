@@ -87,7 +87,26 @@ async fn state_stored_in_another_format_is_refused() {
         format.1 = b"1".to_vec();
         store.checkpoint(&Default::default(), &meta).unwrap();
     }
-    let store = StateStore::open(dir.path()).unwrap();
+    assert_refused(dir.path()).await;
+}
+
+/// State from before formats were recorded (no format entry at all) is refused too.
+#[tokio::test]
+async fn state_stored_without_a_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut pipeline = pipeline(&script()).await.unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline.process(rows(&[("a", 1, MIN)]), &mut store).unwrap();
+        let mut meta = pipeline.snapshot(&mut store).unwrap();
+        meta.retain(|(k, _)| !k.ends_with("/format"));
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+    assert_refused(dir.path()).await;
+}
+
+async fn assert_refused(dir: &std::path::Path) {
+    let store = StateStore::open(dir).unwrap();
     let mut pipeline = pipeline(&script()).await.unwrap();
     let error = pipeline.restore(&store).unwrap_err().to_string();
     assert!(

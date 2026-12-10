@@ -1578,7 +1578,16 @@ mod tests {
         };
         let output = aggs.inner.output_type(a);
         let value = ScalarValue::try_from_array(&cast(&array, &output).unwrap(), 0).unwrap();
-        format!("{value:?}")
+        exact(&value)
+    }
+
+    /// A value as text, floats by their exact bits (NaN's sign and -0.0 included).
+    fn exact(value: &ScalarValue) -> String {
+        match value {
+            ScalarValue::Float64(Some(f)) => format!("Float64 bits {:#x}", f.to_bits()),
+            ScalarValue::Float32(Some(f)) => format!("Float32 bits {:#x}", f.to_bits()),
+            other => format!("{other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1628,7 +1637,7 @@ mod tests {
                     let Acc::Df(acc) = &mut reference[b] else {
                         unreachable!()
                     };
-                    assert_eq!(mine, format!("{:?}", acc.evaluate().unwrap()), "{context}");
+                    assert_eq!(mine, exact(&acc.evaluate().unwrap()), "{context}");
                 }
                 // The buckets combined, as a rolling range combines them.
                 let mut combined = aggs.create(a).unwrap();
@@ -1642,7 +1651,7 @@ mod tests {
                 }
                 assert_eq!(
                     result(&aggs, a, &mut combined),
-                    format!("{:?}", expected.evaluate().unwrap()),
+                    exact(&expected.evaluate().unwrap()),
                     "{context} combined"
                 );
             }
