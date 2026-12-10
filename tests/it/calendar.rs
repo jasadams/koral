@@ -525,6 +525,12 @@ mod review {
             let err = err.unwrap_or_else(|| panic!("{select} should be refused"));
             assert!(err.contains("kept current"), "{select}: {err}");
         }
+        // BETWEEN with one bound on the event time is kept current.
+        let script = format!(
+            "{SOURCE}{}INSERT INTO out SELECT k, CAST(MAX(ts) BETWEEN EVENT_TIMESTAMP() - INTERVAL '1' HOUR AND MAX(ts) AS STRING) FROM events GROUP BY k;",
+            sink("k STRING, x STRING")
+        );
+        pipeline(&script).await.map_err(|e| format!("{e:#}")).unwrap();
     }
 
     /// A key with no contributions left is forgotten only once it is out of the result:

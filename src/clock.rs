@@ -324,8 +324,10 @@ pub fn comparisons(expr: &Expr) -> Result<Vec<Term>> {
                     matches!(term(left, op, right), Ok(Some(_)))
                 }
                 Expr::Between(Between { expr: v, low, high, .. }) if uses_clock(&e) => {
-                    matches!(term(v, &Operator::GtEq, low), Ok(Some(_)))
-                        && matches!(term(v, &Operator::LtEq, high), Ok(Some(_)))
+                    // Each bound that reads the event's time must be a comparison Koral
+                    // keeps current; a clock-free bound needs nothing.
+                    (!uses_clock(low) || matches!(term(v, &Operator::GtEq, low), Ok(Some(_))))
+                        && (!uses_clock(high) || matches!(term(v, &Operator::LtEq, high), Ok(Some(_))))
                 }
                 _ => false,
             };
