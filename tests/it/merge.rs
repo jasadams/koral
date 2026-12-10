@@ -248,6 +248,7 @@ async fn a_state_table_shared_by_two_inserts_is_refused() {
     let config = koral::JobConfig {
         state_dir: dir.path().to_path_buf(),
         checkpoint_interval: std::time::Duration::from_secs(1),
+        group_cache: koral::group::CACHE_GROUPS,
     };
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let err = koral::run(job, &config, stopped).await.unwrap_err();

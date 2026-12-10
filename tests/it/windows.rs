@@ -195,7 +195,7 @@ async fn window_state_is_restored_and_a_changed_query_is_refused() {
         pipeline
             .process(rows(&[("a", 1, 0), ("a", 1, MIN)]), &mut store)
             .unwrap();
-        let meta = pipeline.snapshot().unwrap();
+        let meta = pipeline.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
     }
     let store = StateStore::open(dir.path()).unwrap();
@@ -221,13 +221,14 @@ async fn refuses_windows_it_cannot_run() {
     let err = pipeline(no_watermark).await.err().unwrap().to_string();
     assert!(err.contains("WATERMARK"), "{err}");
 
+    // Without a window, a GROUP BY is continuously updated, so its sink needs a key.
     let unwindowed = format!(
         "{SOURCE}
         CREATE TABLE out (k STRING, n BIGINT) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
         INSERT INTO out SELECT k, COUNT(*) FROM events GROUP BY k;"
     );
     let err = pipeline(&unwindowed).await.err().unwrap().to_string();
-    assert!(err.contains("needs a window"), "{err}");
+    assert!(err.contains("PRIMARY KEY (...) NOT ENFORCED"), "{err}");
 
     let months = format!(
         "{SOURCE}
@@ -260,7 +261,7 @@ async fn grouped_first_and_last_values_order_by_event_time_then_arrival() {
         pipeline
             .process(rows(&[("a", 1, 10 * MIN), ("a", 2, 5 * MIN)]), &mut store)
             .unwrap();
-        let meta = pipeline.snapshot().unwrap();
+        let meta = pipeline.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
     }
     let mut store = StateStore::open(dir.path()).unwrap();
@@ -272,4 +273,29 @@ async fn grouped_first_and_last_values_order_by_event_time_then_arrival() {
     // Earliest event time 5 min: rows 2 and 4, first arrival 2. Latest 10 min: rows 1 and
     // 3, latest arrival 3. Among rows 2 and 4, v DESC picks 4. ARRAY_AGG keeps arrival order.
     assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|2|3|4|1"]);
+}
+
+/// A checkpoint in the middle of a window does not disturb it: DataFusion lets an
+/// accumulator's `state()` give up its contents (COUNT(DISTINCT) of strings, STRING_AGG).
+#[tokio::test]
+async fn a_checkpoint_does_not_disturb_open_windows() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT, joined STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW s AS SELECT k, SESSION(INTERVAL '30 minutes') AS w,
+          COUNT(DISTINCT CAST(v AS STRING)) AS n, STRING_AGG(CAST(v AS STRING), ',') AS joined
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n, joined FROM s;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    pipeline
+        .process(rows(&[("a", 1, 0), ("a", 2, MIN)]), &mut store)
+        .unwrap();
+    let meta = pipeline.snapshot(&mut store).unwrap();
+    store.checkpoint(&Default::default(), &meta).unwrap();
+    pipeline.process(rows(&[("a", 3, 2 * MIN)]), &mut store).unwrap();
+    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|3|1,2,3"]);
 }

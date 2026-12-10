@@ -449,6 +449,9 @@ pub struct KafkaSink {
     partitions: i32,
     round_robin: bool,
     next_partition: i32,
+    /// `PRIMARY KEY (...) NOT ENFORCED`: these columns are each record's key, as JSON,
+    /// and choose its partition as Kafka's default partitioner does.
+    key: Option<Vec<usize>>,
 }
 
 impl KafkaSink {
@@ -479,6 +482,12 @@ impl KafkaSink {
             Some("round-robin") => true,
             Some(other) => bail!("table {}: sink.partitioner '{other}' is not supported", table.name),
         };
+        if table.upsert_key.is_some() && table.options.contains_key("sink.partitioner") {
+            bail!(
+                "table {}: a table with a PRIMARY KEY is partitioned by its key; remove 'sink.partitioner'",
+                table.name
+            );
+        }
         Ok(KafkaSink {
             table: table.name.clone(),
             format,
@@ -487,6 +496,7 @@ impl KafkaSink {
             partitions,
             round_robin,
             next_partition: 0,
+            key: table.upsert_key.clone(),
         })
     }
 
@@ -502,38 +512,50 @@ impl KafkaSink {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as i64;
-        let records: Vec<Record> = values
-            .into_iter()
-            .map(|value| Record {
+        let keys: Vec<Option<Bytes>> = match &self.key {
+            Some(columns) => encode_json(&batch.project(columns)?)?,
+            None => vec![None; batch.num_rows()],
+        };
+        let mut by_partition: BTreeMap<i32, Vec<Record>> = BTreeMap::new();
+        for (value, key) in values.into_iter().zip(keys) {
+            let partition = match &key {
+                Some(key) => (murmur2(key) & 0x7fff_ffff) as i32 % self.partitions,
+                None => {
+                    let p = self.next_partition;
+                    if self.round_robin {
+                        self.next_partition = (self.next_partition + 1) % self.partitions;
+                    }
+                    p
+                }
+            };
+            by_partition.entry(partition).or_default().push(Record {
                 offset: 0,
                 timestamp,
-                key: None,
+                key,
                 value,
-            })
-            .collect();
-        let mut by_partition: BTreeMap<i32, Vec<Record>> = BTreeMap::new();
-        for record in records {
-            let partition = self.next_partition;
-            if self.round_robin {
-                self.next_partition = (self.next_partition + 1) % self.partitions;
-            }
-            by_partition.entry(partition).or_default().push(record);
+            });
         }
-        for (partition, records) in by_partition {
-            // Stay well under the broker's default 1 MB message size limit.
-            let mut start = 0;
-            let mut size = 0;
-            for (i, r) in records.iter().enumerate() {
-                let len = r.value.as_ref().map_or(0, |v| v.len()) + 32;
-                if size + len > PRODUCE_BATCH_BYTES && i > start {
-                    self.client.produce(&self.topic, partition, &records[start..i]).await?;
-                    start = i;
-                    size = 0;
+        // Partitions are written concurrently; each partition's records stay in order.
+        let writes = by_partition.into_iter().map(|(partition, records)| {
+            let (client, topic) = (self.client.clone(), self.topic.clone());
+            async move {
+                // Stay well under the broker's default 1 MB message size limit.
+                let mut start = 0;
+                let mut size = 0;
+                for (i, r) in records.iter().enumerate() {
+                    let len = r.value.as_ref().map_or(0, |v| v.len()) + r.key.as_ref().map_or(0, |k| k.len()) + 32;
+                    if size + len > PRODUCE_BATCH_BYTES && i > start {
+                        client.produce(&topic, partition, &records[start..i]).await?;
+                        start = i;
+                        size = 0;
+                    }
+                    size += len;
                 }
-                size += len;
+                client.produce(&topic, partition, &records[start..]).await?;
+                Ok::<_, anyhow::Error>(())
             }
-            self.client.produce(&self.topic, partition, &records[start..]).await?;
-        }
+        });
+        futures::future::try_join_all(writes).await?;
         Ok(())
     }
 }
@@ -575,4 +597,56 @@ fn encode_raw(batch: &RecordBatch) -> Result<Vec<Option<Bytes>>> {
                 .collect()
         }
     })
+}
+
+/// Kafka's murmur2 hash, which its default partitioner applies to record keys.
+fn murmur2(data: &[u8]) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    let mut h: u32 = 0x9747_b28c ^ data.len() as u32;
+    let (chunks, tail) = data.as_chunks::<4>();
+    for c in chunks {
+        let mut k = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        k = k.wrapping_mul(M);
+        k ^= k >> 24;
+        k = k.wrapping_mul(M);
+        h = h.wrapping_mul(M);
+        h ^= k;
+    }
+    if tail.len() == 3 {
+        h ^= (tail[2] as u32) << 16;
+    }
+    if tail.len() >= 2 {
+        h ^= (tail[1] as u32) << 8;
+    }
+    if !tail.is_empty() {
+        h ^= tail[0] as u32;
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn murmur2_matches_kafka() {
+        // Kafka's own test vectors (org.apache.kafka.common.utils.UtilsTest#testMurmur2).
+        for (data, expected) in [
+            (&b"21"[..], -973932308),
+            (b"foobar", -790332482),
+            (b"a-little-bit-long-string", -985981536),
+            (b"a-little-bit-longer-string", -1486304829),
+            (b"lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8", -58897971),
+            (b"abc", 479470107),
+        ] {
+            assert_eq!(
+                super::murmur2(data) as i32,
+                expected,
+                "{}",
+                String::from_utf8_lossy(data)
+            );
+        }
+    }
 }

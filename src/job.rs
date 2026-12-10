@@ -24,6 +24,9 @@ pub struct JobConfig {
     /// Where checkpoints are kept. A job resumes from the checkpoint found here.
     pub state_dir: PathBuf,
     pub checkpoint_interval: Duration,
+    /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
+    /// changed since the last checkpoint; the rest stay in the state store.
+    pub group_cache: usize,
 }
 
 /// What a job did, returned when it stops.
@@ -67,6 +70,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                     );
                 }
             }
+            pipeline.set_group_cache(config.group_cache);
             pipelines.push(pipeline);
         }
     }
@@ -95,6 +99,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     for pipeline in &mut pipelines {
         pipeline.restore(&store)?;
     }
+    check_state_matches(&pipelines, &store, &restored)?;
     let mut sinks = BTreeMap::new();
     for name in pipelines.iter().map(|p| p.sink.clone()) {
         if !sinks.contains_key(&name) {
@@ -152,7 +157,11 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 }
             }
         }
-        if dirty && last_checkpoint.elapsed() >= config.checkpoint_interval {
+        // A continuously updated GROUP BY over its cache checkpoints early, which saves
+        // its groups and trims the cache, so its memory stays bounded.
+        let due =
+            last_checkpoint.elapsed() >= config.checkpoint_interval || pipelines.iter().any(Pipeline::over_capacity);
+        if dirty && due {
             checkpoint(&sources, &mut pipelines, &mut store)?;
             report.checkpoints += 1;
             last_checkpoint = Instant::now();
@@ -183,11 +192,40 @@ fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut S
         meta.push((watermark_key(&source.table), serde_json::to_vec(&source.watermarks)?));
     }
     for pipeline in pipelines {
-        meta.extend(pipeline.snapshot()?);
+        meta.extend(pipeline.snapshot(store)?);
     }
     store.checkpoint(&offsets, &meta)
 }
 
 fn watermark_key(table: &str) -> String {
     format!("watermarks/{table}")
+}
+
+/// Refuse to resume when the stored operator state does not belong to this job's
+/// queries: state no query claims means the INSERTs changed, and a stateful query with
+/// no stored state, in a job that has already run, would resume mid-stream without the
+/// events before. Either way the job needs a new state directory.
+fn check_state_matches(pipelines: &[Pipeline], store: &StateStore, offsets: &Offsets) -> Result<()> {
+    let claimed: std::collections::BTreeSet<String> = pipelines.iter().flat_map(Pipeline::definition_keys).collect();
+    for key in store.meta_keys("window/")? {
+        if key.ends_with("/definition") && !claimed.contains(&key) {
+            bail!(
+                "the job's INSERTs changed since its state was stored ({key} is no longer used); it needs a new state directory"
+            );
+        }
+    }
+    for pipeline in pipelines {
+        if !offsets.contains_key(&pipeline.source) {
+            continue;
+        }
+        for key in pipeline.definition_keys() {
+            if store.meta(&key)?.is_none() {
+                bail!(
+                    "INSERT INTO {}: its state did not exist when the job last ran, so it would miss the events before; it needs a new state directory",
+                    pipeline.sink
+                );
+            }
+        }
+    }
+    Ok(())
 }

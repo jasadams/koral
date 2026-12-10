@@ -237,6 +237,7 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
     koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(200),
+        group_cache: koral::group::CACHE_GROUPS,
     }
 }
 

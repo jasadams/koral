@@ -73,7 +73,7 @@ async fn a_window_aggregates_its_events_times() {
         let mut pipeline = pipeline(&script).await.unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         pipeline.process(rows(&[("a", 1, LATE_EVENING)]), &mut store).unwrap();
-        let meta = pipeline.snapshot().unwrap();
+        let meta = pipeline.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
     }
     let mut store = StateStore::open(dir.path()).unwrap();
