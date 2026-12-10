@@ -24,7 +24,7 @@ realistic example workloads along the way:
 | 1 | Kafka in and out, JSON, `WHERE` and projections with any DataFusion function, checkpointed offsets | Arcstream's `unified` and `merges` jobs | **Done** |
 | 2 | `CREATE STATE TABLE`, key lookups, `MERGE ... RETURNING`, durable state | Arcstream's `identity` job | **Done** |
 | 3 | Event time (`WATERMARK FOR`), session windows, grouped `FIRST_VALUE`/`LAST_VALUE`, `ARRAY_AGG`, `UNNEST` | Arcstream's `sessions` job | **Done** |
-| 4 | Registered Rust functions, timer windows | Arcstream's `profiles` jobs | **Done** |
+| 4 | `raw` format, `JSON_VALUE`/`JSON_QUERY`, `EVENT_TIMESTAMP()`/`EVENT_DATE()`, `UNION ALL`, long windows | Arcstream's `profiles` jobs (in part) | **Done** |
 | 5 | A complete multi-job application running on Koral | Arcstream end to end | |
 
 **What runs today:**
@@ -45,7 +45,6 @@ realistic example workloads along the way:
 - **Queries:** any number of `INSERT INTO sink SELECT ... FROM source [WHERE ...]`. Every scalar function DataFusion provides works, the select list binds to the sink by position, and a value is cast to the sink's column type where needed. `UNION ALL` combines queries into one sink; each branch runs on its own, so a `GROUP BY` over a `UNION ALL` is refused (group each branch first).
 - **SQL/JSON:** `JSON_VALUE(json, path)` and `JSON_QUERY(json, path)` with their default behaviour (NULL when the path finds nothing or the input is not JSON); numbers and key order are kept exactly as written. Paths are lax mode with member and array-element accessors (`$.a.b`, `$.items[0]`, `$['a b']`); wildcards, filters, `strict`, `RETURNING` and `ON EMPTY`/`ON ERROR` are refused. Cast the result for another type.
 - **Event time in expressions:** `EVENT_TIMESTAMP()` is the triggering event's `WATERMARK FOR` column value, and `EVENT_DATE()` its UTC date. They work in any expression of a query, MERGE or window aggregate, and are refused on a source without `WATERMARK FOR`, on a window's output and in a source's own columns.
-- **Application functions:** an application can add its own typed Rust scalar functions and call them from any expression, MERGEs included. It builds its own binary around Koral's command line ([examples/custom_function.rs](examples/custom_function.rs)) or calls `koral::plan_with`. Its names (and aliases) may not be ones Koral already provides. Delivery is at-least-once, so after a crash a function runs again on the rows read since the last checkpoint.
 - **Windows:** `GROUP BY keys, SESSION(INTERVAL ...) AS w` or `TUMBLE(INTERVAL ...)` on a source with `WATERMARK FOR`.
   - Every DataFusion aggregate works, with `ORDER BY`, `FILTER (WHERE ...)` and `DISTINCT`, for example `FIRST_VALUE(x ORDER BY seq)`, `LAST_VALUE`, `ARRAY_AGG`, `COUNT`, `MAX`.
   - Grouped `FIRST_VALUE` and `LAST_VALUE` order by event time first (SQL.md); their own `ORDER BY` only breaks ties, and when everything ties `FIRST_VALUE` keeps the first row to arrive and `LAST_VALUE` the latest.
@@ -101,8 +100,7 @@ writes a final checkpoint, and the next run with the same `--state-dir` resumes 
 
 ```
 src/
-  main.rs        the koral binary
-  cli.rs         command line, also for applications' own binaries
+  main.rs        command line
   sql.rs         script -> table definitions and DataFusion logical plans
   pipeline.rs    logical plan -> streaming operators (expressions compiled by DataFusion)
   merge.rs       MERGE ... RETURNING views

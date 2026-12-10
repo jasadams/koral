@@ -9,7 +9,6 @@ use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::TableReference;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::logical_expr::ScalarUDF;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
     ColumnOption, CreateTable, CreateTableOptions, Expr, SqlOption, Statement, TableObject, Value,
@@ -88,17 +87,6 @@ fn check_source_expr(expr: &datafusion::logical_expr::Expr) -> Result<()> {
 
 /// Parse and plan a job script.
 pub async fn plan(script: &str) -> Result<Job> {
-    plan_with(script, &[]).await
-}
-
-/// Parse and plan a job script that may call the application's own scalar functions.
-///
-/// Each function is a DataFusion [`ScalarUDF`]: its signature declares its argument
-/// and result types and its volatility. Delivery is at-least-once, so after a crash a
-/// function runs again on the rows read since the last checkpoint; a function that
-/// is not deterministic may then give different results for them. A function may
-/// not take the name of a function Koral already provides.
-pub async fn plan_with(script: &str, functions: &[ScalarUDF]) -> Result<Job> {
     reject_unsupported_extensions(script)?;
     let context = SessionContext::new();
     // This rewrite moves a DISTINCT aggregate's argument into the GROUP BY. With a
@@ -108,24 +96,6 @@ pub async fn plan_with(script: &str, functions: &[ScalarUDF]) -> Result<Job> {
     crate::window::register(&context);
     crate::json::register(&context);
     crate::event_time::register(&context);
-    let mut added = std::collections::BTreeSet::new();
-    for function in functions {
-        let state = context.state();
-        // SQL names are case-insensitive unless quoted, so compare them lowercased.
-        for name in std::iter::once(function.name()).chain(function.aliases().iter().map(String::as_str)) {
-            let lower = name.to_lowercase();
-            if !added.insert(lower.clone()) {
-                bail!("the application's functions use the name {name} more than once");
-            }
-            if state.scalar_functions().contains_key(&lower)
-                || state.aggregate_functions().contains_key(&lower)
-                || state.window_functions().contains_key(&lower)
-            {
-                bail!("function {name} is already provided by Koral; give the application's function another name");
-            }
-        }
-        context.register_udf(function.clone());
-    }
     let mut tables = BTreeMap::new();
     let mut merges = BTreeMap::new();
     let mut inserts = Vec::new();
