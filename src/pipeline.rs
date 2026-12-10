@@ -606,17 +606,12 @@ impl Pipeline {
         let mut deletes = Vec::new();
         for r in 0..new.batch.num_rows() {
             match (images.old_present.value(r), images.new_present.value(r)) {
-                (true, true) if before.row(r) == after.row(r) && !images.forced.value(r) => {}
+                (true, true) if before.row(r) == after.row(r) => {}
                 (_, true) => {
                     indexes.push(r as u32);
                     deletes.push(false);
                 }
                 (true, false) => {
-                    indexes.push(r as u32);
-                    deletes.push(true);
-                }
-                // Not in the result before or after, but the sink may hold a row.
-                (false, false) if images.forced.value(r) => {
                     indexes.push(r as u32);
                     deletes.push(true);
                 }
@@ -973,20 +968,6 @@ impl Pipeline {
             keys.extend(join.sides.iter().flat_map(Pipeline::definition_keys));
         }
         keys
-    }
-
-    /// An earlier run of the job has started (see [`GroupAggregate::restart`]).
-    pub fn restart(&mut self) {
-        if let Some(join) = &mut self.join {
-            for side in &mut join.sides {
-                side.restart();
-            }
-        }
-        for op in &mut self.ops {
-            if let Op::Group(g) = op {
-                g.restart();
-            }
-        }
     }
 
     /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.

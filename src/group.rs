@@ -62,23 +62,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The version of the stored group format, kept with the checkpoint: state in another
-/// format is refused, not misread. 2: Koral's own state for the common aggregates. 3: each
-/// group records the run that confirmed its row.
-pub const STATE_FORMAT: &str = "3";
-
-/// A number no other [`GroupAggregate`] has had: the clock when the process first asks,
-/// plus one for each ask.
-fn next_run() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
-    NEXT.get_or_init(|| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64);
-        AtomicU64::new(now.max(1))
-    })
-    .fetch_add(1, Ordering::Relaxed)
-}
+/// format is refused, not misread. 2: Koral's own state for the common aggregates.
+pub const STATE_FORMAT: &str = "2";
 
 /// Groups kept in memory, by default.
 pub const CACHE_GROUPS: usize = 1_000_000;
@@ -396,15 +381,6 @@ struct Slot {
     /// The row last sent for it (in Arrow's row format), or `None` while it is not in
     /// the result.
     emitted: Option<Vec<u8>>,
-    /// Whether the sink is known to hold `emitted` (or, with `None`, no row for the key)
-    /// in this run: set when the row is written, or when the key is settled as absent
-    /// and the delete is written. A group made after a restart starts false, as after a
-    /// restart the sink may hold rows written after the checkpoint, for exactly the keys
-    /// the replay touches. Only a confirmed row may be skipped as unchanged. A group
-    /// stored while confirmed keeps the run that confirmed it ([`GroupAggregate::run`]),
-    /// so a group read back from the store (after eviction) is confirmed only by the run
-    /// that confirmed it, not by a later one: the rows written do not depend on the cache.
-    confirmed: bool,
     /// In a GROUP BY over changes: the current row (in Arrow's row format) of each
     /// upstream key in the group. Empty otherwise.
     members: BTreeMap<Key, Vec<u8>>,
@@ -488,10 +464,6 @@ pub struct Settled {
     /// For each written row, the row now in the result (`None` for a delete), in the same
     /// format as `old`. Empty unless something reads the changes.
     new: Vec<Option<Vec<u8>>>,
-    /// For each written row, whether the key was written although the sink was last
-    /// sent this very row (or, for a delete, no row): it is not known to hold it. Empty
-    /// unless something reads the changes.
-    forced: Vec<bool>,
 }
 
 /// What a GROUP BY's result did to a key over several [`Settled`] writes: the row it
@@ -502,26 +474,18 @@ pub struct Settled {
 pub struct KeyChange {
     pub old: Option<Vec<u8>>,
     pub new: Option<Vec<u8>>,
-    /// The key was written although `old` and `new` are the same: after a restart the
-    /// sink may hold another row for it, which a join must replace too.
-    pub forced: bool,
 }
 
 impl Settled {
     /// Add these writes to `changed`, by key (row format). A key written more than once
     /// keeps its first old row and its last new one.
     pub fn record(self, changed: &mut BTreeMap<Key, KeyChange>) {
-        let written = self.keys.into_iter().zip(self.old).zip(self.new).zip(self.forced);
-        for (((key, old), new), forced) in written {
+        for ((key, old), new) in self.keys.into_iter().zip(self.old).zip(self.new) {
             match changed.entry(key) {
                 std::collections::btree_map::Entry::Vacant(v) => {
-                    v.insert(KeyChange { old, new, forced });
+                    v.insert(KeyChange { old, new });
                 }
-                std::collections::btree_map::Entry::Occupied(mut o) => {
-                    let change = o.get_mut();
-                    change.new = new;
-                    change.forced |= forced;
-                }
+                std::collections::btree_map::Entry::Occupied(mut o) => o.get_mut().new = new,
             }
         }
     }
@@ -584,13 +548,6 @@ pub struct GroupAggregate {
     over_changes: bool,
     /// Another GROUP BY reads its changes: [`Self::settle`] keeps what each replaced.
     feeds: bool,
-    /// The job restarted from a checkpoint, so the sink may hold rows written after it:
-    /// a group made from nothing is as unconfirmed as one read from the store (see
-    /// `Slot::confirmed`).
-    restarted: bool,
-    /// This run, as a group stored while confirmed records it. Different for every
-    /// [`GroupAggregate`] made, in this process or any other, and never 0.
-    run: u64,
     /// Converts the rows it reads (over changes), to keep them as members.
     input: Option<RowConverter>,
 }
@@ -719,8 +676,6 @@ impl GroupAggregate {
             watermark: i64::MIN,
             over_changes,
             feeds: false,
-            restarted: false,
-            run: next_run(),
             input: None,
         })
     }
@@ -839,7 +794,6 @@ impl GroupAggregate {
             used: 0,
             as_of: i64::MIN,
             emitted: None,
-            confirmed: !self.restarted,
             members: BTreeMap::new(),
             due: None,
             saved_due: None,
@@ -1352,26 +1306,20 @@ impl GroupAggregate {
         let mut keys = Vec::new();
         let mut old = Vec::new();
         let mut new = Vec::new();
-        let mut forced = Vec::new();
         for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             let slot = self.slots[id as usize]
                 .as_mut()
                 .ok_or_else(|| anyhow!("a settled group left memory"))?;
             let row = encoded.row(i);
             let now_present = present.is_none_or(|p| p.is_valid(i) && p.value(i));
-            // A row is skipped only where the sink is known to hold it: a key whose row
-            // the sink may hold after the checkpoint is written, even if it is the row
-            // last recorded, and a key that may have been in the sink is deleted.
-            let confirmed = slot.confirmed;
             match (&slot.emitted, now_present) {
-                (Some(before), true) if confirmed && before.as_slice() == row.as_ref() => continue,
-                (None, false) if confirmed => continue,
+                (Some(before), true) if before.as_slice() == row.as_ref() => continue,
+                (None, false) => continue,
                 (_, true) => {
                     if feeds {
                         keys.push(slot.key.clone());
                         old.push(slot.emitted.clone());
                         new.push(Some(row.as_ref().to_vec()));
-                        forced.push(!confirmed && slot.emitted.as_deref() == Some(row.as_ref()));
                     }
                     match &mut slot.emitted {
                         Some(before) => {
@@ -1383,19 +1331,17 @@ impl GroupAggregate {
                     indexes.push(i as u32);
                     deletes.push(false);
                 }
-                (_, false) => {
-                    let before = slot.emitted.take();
+                (Some(_), false) => {
                     if feeds {
                         keys.push(slot.key.clone());
-                        forced.push(before.is_none());
-                        old.push(before);
+                        old.push(slot.emitted.take());
                         new.push(None);
                     }
+                    slot.emitted = None;
                     indexes.push(i as u32);
                     deletes.push(true);
                 }
             }
-            slot.confirmed = true;
             self.touch(id);
         }
         Ok(Settled {
@@ -1404,7 +1350,6 @@ impl GroupAggregate {
             keys,
             old,
             new,
-            forced,
         })
     }
 
@@ -1564,15 +1509,8 @@ impl GroupAggregate {
         format!("{table}/due")
     }
 
-    /// An earlier run of the job has started, so the sink may hold rows this run does not
-    /// know of, even when no checkpoint exists.
-    pub fn restart(&mut self) {
-        self.restarted = true;
-    }
-
     /// Load the scheduled changes stored by the last checkpoint.
     pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        self.restart();
         let stored = store.scan(&Self::due_table(table))?;
         if stored.is_empty() {
             return Ok(());
@@ -1631,7 +1569,7 @@ impl GroupAggregate {
                 self.free.push(id);
                 continue;
             }
-            let bytes = encode_slot(&self.aggregates, &self.families, slot, self.over_changes, self.run)?;
+            let bytes = encode_slot(&self.aggregates, &self.families, slot, self.over_changes)?;
             store.put(table, slot.stored_key.to_vec(), Some(bytes));
         }
         if self.capacity == 0 {
@@ -1675,10 +1613,6 @@ impl GroupAggregate {
         };
         let emitted = match state::decode_one(&mut rest, &DataType::Binary)? {
             ScalarValue::Binary(b) => b,
-            _ => bail!("damaged group"),
-        };
-        let confirmed = match state::decode_one(&mut rest, &DataType::UInt64)? {
-            ScalarValue::UInt64(Some(run)) => run == self.run,
             _ => bail!("damaged group"),
         };
         // A group over changes stores members, not aggregate states.
@@ -1755,7 +1689,6 @@ impl GroupAggregate {
             used: self.batches,
             as_of,
             emitted,
-            confirmed,
             members,
             due: None,
             saved_due: None,
@@ -1817,20 +1750,10 @@ fn evaluate(
     Ok(())
 }
 
-fn encode_slot(
-    aggregates: &Aggs,
-    families: &[Family],
-    slot: &mut Slot,
-    over_changes: bool,
-    run: u64,
-) -> Result<Vec<u8>> {
+fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot, over_changes: bool) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     state::encode_one(&mut out, &ScalarValue::Int64(Some(slot.as_of)))?;
     state::encode_one(&mut out, &ScalarValue::Binary(slot.emitted.clone()))?;
-    state::encode_one(
-        &mut out,
-        &ScalarValue::UInt64(Some(if slot.confirmed { run } else { 0 })),
-    )?;
     for (a, state) in slot.aggs.iter_mut().enumerate() {
         match state {
             AggState::Total(acc) => {

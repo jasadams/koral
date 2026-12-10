@@ -59,9 +59,6 @@ pub struct Images {
     /// NULLs where its sides have no row.
     pub new: RecordBatch,
     pub new_present: BooleanArray,
-    /// Whether a side wrote the key although its row was unchanged, as the sink may hold
-    /// another row for it (after a restart): the combined row is written whatever it was.
-    pub forced: BooleanArray,
 }
 
 impl Join {
@@ -132,7 +129,6 @@ impl Join {
         let mut new_columns: Vec<ArrayRef> = Vec::new();
         let mut old_present = Vec::new();
         let mut new_present = Vec::new();
-        let mut forced = vec![false; rows];
         for s in 0..sides {
             let mut old: Vec<Option<Vec<u8>>> = vec![None; rows];
             let mut new: Vec<Option<Vec<u8>>> = vec![None; rows];
@@ -146,7 +142,6 @@ impl Join {
                     Some(change) => {
                         old[r] = change.old.clone();
                         new[r] = change.new.clone();
-                        forced[r] |= change.forced;
                     }
                     None => unchanged.push(r as u32),
                 }
@@ -199,7 +194,6 @@ impl Join {
             old_present: BooleanArray::from(old_present),
             new: output(new_columns)?,
             new_present: BooleanArray::from(new_present),
-            forced: BooleanArray::from(forced),
         }))
     }
 }

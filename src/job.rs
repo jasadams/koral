@@ -38,9 +38,6 @@ pub struct JobReport {
     pub checkpoints: u64,
 }
 
-/// The metadata key that records that a run of the job has started.
-const RUN_STARTED: &str = "run/started";
-
 /// Run a job until every source is finished (bounded sources) or `stop` is set.
 pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) -> Result<JobReport> {
     std::fs::create_dir_all(&config.state_dir)
@@ -104,17 +101,6 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         pipeline.restore(&store)?;
     }
     check_state_matches(&pipelines, &store, &restored)?;
-    // A run that started, even if it never checkpointed, may have written rows the sink
-    // still holds: this run does not know the sink's contents, as after a restart. The
-    // marker is committed before anything is processed. It is no checkpoint: it holds no
-    // offsets or window state, so the checks above and the restore ignore it.
-    if store.meta(RUN_STARTED)?.is_some() {
-        for pipeline in &mut pipelines {
-            pipeline.restart();
-        }
-    } else {
-        store.checkpoint(&Offsets::default(), &[(RUN_STARTED.to_string(), Vec::new())])?;
-    }
     let mut sinks = BTreeMap::new();
     for name in pipelines.iter().map(|p| p.sink.clone()) {
         if !sinks.contains_key(&name) {

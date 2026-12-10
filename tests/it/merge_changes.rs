@@ -769,34 +769,6 @@ mod profiles {
             .collect()
     }
 
-    /// Each user's rows with the rewrites of a row left out: after a restart, a user the
-    /// replay touches is written even if its row is the one the checkpoint holds (the sink
-    /// may hold another), so the MERGE returns an update from a row to itself. Returns
-    /// the users that had one.
-    fn without_rewrites(
-        written: BTreeMap<String, Vec<Transition>>,
-        model: &BTreeMap<String, Vec<Transition>>,
-    ) -> (BTreeMap<String, Vec<Transition>>, Vec<String>) {
-        let mut rewritten = Vec::new();
-        let rows = written
-            .into_iter()
-            .map(|(u, rows)| {
-                let rows = rows
-                    .into_iter()
-                    .filter(|t| {
-                        let rewrite = t.old.as_ref() == Some(&t.new) && !model[&u].contains(t);
-                        if rewrite {
-                            rewritten.push(u.clone());
-                        }
-                        !rewrite
-                    })
-                    .collect();
-                (u, rows)
-            })
-            .collect();
-        (rows, rewritten)
-    }
-
     #[tokio::test]
     async fn the_snapshot_and_its_creates_and_updates_match_the_model() {
         let waves = waves();
@@ -868,13 +840,8 @@ mod profiles {
 
             let rows = written(&client, &output).await;
             assert_eq!(rows[MARKER].len(), waves.len() + 1, "only the fifth wave is replayed");
-            let (rows, rewritten) = without_rewrites(rows, &model.transitions);
             assert_eq!(without_replays(rows), model.transitions, "cache {cache}");
             assert_eq!(snapshot(dir.path()), model.table, "cache {cache}");
-            // The fifth wave leaves u3 as the checkpoint has it. u3 is written again by each
-            // run that reads the wave (the second, which died, and the restart that
-            // replays it): after a restart the sink may hold another row. No other user is.
-            assert_eq!(rewritten, ["u3", "u3"], "cache {cache}");
         }
     }
 }
