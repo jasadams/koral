@@ -22,6 +22,10 @@ enum Command {
         /// How often to checkpoint, in milliseconds.
         #[arg(long, env = "KORAL_CHECKPOINT_INTERVAL_MS", default_value_t = 10_000)]
         checkpoint_interval_ms: u64,
+        /// Groups of each continuously updated GROUP BY kept in memory; the rest are
+        /// read from the state store when needed.
+        #[arg(long, env = "KORAL_GROUP_CACHE", default_value_t = koral::group::CACHE_GROUPS)]
+        group_cache: usize,
     },
 }
 
@@ -38,12 +42,14 @@ async fn main() -> Result<()> {
             script,
             state_dir,
             checkpoint_interval_ms,
+            group_cache,
         } => {
             let text = std::fs::read_to_string(&script).with_context(|| format!("read {}", script.display()))?;
             let job = koral::plan(&text).await?;
             let config = koral::JobConfig {
                 state_dir,
                 checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
+                group_cache,
             };
             let (stop, stopped) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {

@@ -14,7 +14,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StructArray,
+    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StructArray, UInt32Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use datafusion::common::{DFSchema, ScalarValue};
@@ -124,14 +124,16 @@ pub struct Aggregates {
     /// Accumulator inputs: the arguments, then the ORDER BY expressions.
     inputs: Vec<Vec<Arc<dyn PhysicalExpr>>>,
     filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
-    /// The input schema with the event-time and arrival columns appended.
+    /// The input schema with the event-time column (when the source has event time)
+    /// and the arrival column appended.
     schema: SchemaRef,
+    timed: bool,
     /// The arrival sequence of the next row, kept with the window state.
     next_arrival: i64,
 }
 
 /// One aggregate's evaluated inputs for a batch.
-struct Inputs {
+pub(crate) struct Inputs {
     values: Vec<ArrayRef>,
     filter: Option<BooleanArray>,
 }
@@ -140,22 +142,27 @@ impl Aggregates {
     /// Compile a GROUP BY's aggregates. Grouped `FIRST_VALUE` and `LAST_VALUE` order by
     /// event time first; their own `ORDER BY` only breaks ties, and when every key ties,
     /// `FIRST_VALUE` keeps the first arrival and `LAST_VALUE` the latest one.
-    pub fn compile(state: &SessionState, exprs: &[Expr], input: &DFSchema) -> Result<Self> {
-        let extra = DFSchema::try_from(Schema::new(vec![
-            Field::new(EVENT_TIME, DataType::Int64, false),
-            Field::new(ARRIVAL, DataType::Int64, false),
-        ]))?;
-        let input = input.join(&extra)?;
+    ///
+    /// Without event time (`timed` false), arrival is the only implicit order, and a grouped
+    /// `FIRST_VALUE`/`LAST_VALUE` needs its own `ORDER BY` (SQL.md).
+    pub fn compile(state: &SessionState, exprs: &[Expr], input: &DFSchema, timed: bool) -> Result<Self> {
+        let mut extra = Vec::new();
+        if timed {
+            extra.push(Field::new(EVENT_TIME, DataType::Int64, false));
+        }
+        extra.push(Field::new(ARRIVAL, DataType::Int64, false));
+        let input = input.join(&DFSchema::try_from(Schema::new(extra))?)?;
         let physical = input.as_arrow();
         let mut out = Aggregates {
             funcs: Vec::new(),
             inputs: Vec::new(),
             filters: Vec::new(),
             schema: Arc::new(physical.clone()),
+            timed,
             next_arrival: 0,
         };
         for expr in exprs {
-            let expr = crate::event_time::bind(order_by_event_time(expr))?;
+            let expr = crate::event_time::bind(order_by_event_time(expr, timed)?)?;
             let lowered = LoweredAggregateBuilder::new(
                 &expr,
                 &input,
@@ -173,7 +180,7 @@ impl Aggregates {
         Ok(out)
     }
 
-    fn accumulators(&self) -> Result<Vec<Box<dyn Accumulator>>> {
+    pub(crate) fn accumulators(&self) -> Result<Vec<Box<dyn Accumulator>>> {
         Ok(self
             .funcs
             .iter()
@@ -183,12 +190,15 @@ impl Aggregates {
 
     /// Evaluate the aggregates' inputs for rows with these event times, numbering the
     /// rows' arrival.
-    fn evaluate_inputs(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Vec<Inputs>> {
+    pub(crate) fn evaluate_inputs(&mut self, batch: &RecordBatch, times: Option<&Int64Array>) -> Result<Vec<Inputs>> {
         let rows = batch.num_rows();
         let arrivals = Int64Array::from_iter_values(self.next_arrival..self.next_arrival + rows as i64);
         self.next_arrival += rows as i64;
         let mut columns = batch.columns().to_vec();
-        columns.push(Arc::new(times.clone()));
+        if self.timed {
+            let times = times.ok_or_else(|| anyhow!("aggregates ordered by event time need the rows' event times"))?;
+            columns.push(Arc::new(times.clone()));
+        }
         columns.push(Arc::new(arrivals));
         let options = RecordBatchOptions::new().with_row_count(Some(rows));
         let batch = &RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)?;
@@ -230,6 +240,76 @@ impl Aggregates {
         Ok(())
     }
 
+    /// Add the rows `offset..offset + len` of inputs whose rows are grouped by key, in
+    /// one call per accumulator. A FILTER admits only rows where it is TRUE.
+    pub(crate) fn update_range(
+        accumulators: &mut [Box<dyn Accumulator>],
+        inputs: &[Inputs],
+        offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        for (acc, input) in accumulators.iter_mut().zip(inputs) {
+            let values: Vec<ArrayRef> = input.values.iter().map(|v| v.slice(offset, len)).collect();
+            match &input.filter {
+                None => acc.update_batch(&values)?,
+                Some(f) => {
+                    // NULL counts as false.
+                    let mask = f.slice(offset, len);
+                    let mask = match mask.nulls() {
+                        Some(_) => datafusion::arrow::compute::prep_null_mask_filter(&mask),
+                        None => mask,
+                    };
+                    if mask.true_count() == 0 {
+                        continue;
+                    }
+                    let values = values
+                        .iter()
+                        .map(|v| datafusion::arrow::compute::filter(v, &mask))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    acc.update_batch(&values)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reorder every input's rows by `indices` (the batch's rows grouped by key).
+    pub(crate) fn take_inputs(inputs: Vec<Inputs>, indices: &UInt32Array) -> Result<Vec<Inputs>> {
+        inputs
+            .into_iter()
+            .map(|i| {
+                Ok(Inputs {
+                    values: i
+                        .values
+                        .iter()
+                        .map(|v| datafusion::arrow::compute::take(v, indices, None))
+                        .collect::<std::result::Result<_, _>>()?,
+                    filter: i
+                        .filter
+                        .map(|f| datafusion::arrow::compute::take(&f, indices, None).map(|a| a.as_boolean().clone()))
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    /// The type of each value [`Self::state`] returns, in order.
+    pub(crate) fn state_types(&self) -> Result<Vec<DataType>> {
+        let mut out = Vec::new();
+        for func in &self.funcs {
+            out.extend(func.state_fields()?.iter().map(|f| f.data_type().clone()));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn next_arrival(&self) -> i64 {
+        self.next_arrival
+    }
+
+    pub(crate) fn resume_arrivals(&mut self, next: i64) {
+        self.next_arrival = next;
+    }
+
     fn merge(into: &mut [Box<dyn Accumulator>], from: &mut [Box<dyn Accumulator>]) -> Result<()> {
         for (a, b) in into.iter_mut().zip(from.iter_mut()) {
             let state = b
@@ -242,24 +322,34 @@ impl Aggregates {
         Ok(())
     }
 
-    fn values(accumulators: &mut [Box<dyn Accumulator>]) -> Result<Vec<ScalarValue>> {
+    pub(crate) fn values(accumulators: &mut [Box<dyn Accumulator>]) -> Result<Vec<ScalarValue>> {
         Ok(accumulators
             .iter_mut()
             .map(|a| a.evaluate())
             .collect::<datafusion::common::Result<_>>()?)
     }
 
-    /// The accumulators' states, to checkpoint them.
-    fn state(accumulators: &mut [Box<dyn Accumulator>]) -> Result<Vec<ScalarValue>> {
+    /// The accumulators' states, to checkpoint them. DataFusion lets `state()` give up
+    /// an accumulator's contents (`COUNT(DISTINCT)` of strings, `STRING_AGG`), so each
+    /// accumulator is rebuilt from the state it returned and stays usable.
+    pub(crate) fn state(&self, accumulators: &mut [Box<dyn Accumulator>]) -> Result<Vec<ScalarValue>> {
         let mut out = Vec::new();
-        for a in accumulators {
-            out.extend(a.state()?);
+        for (acc, func) in accumulators.iter_mut().zip(&self.funcs) {
+            let state = acc.state()?;
+            let arrays = state
+                .iter()
+                .map(|v| v.to_array())
+                .collect::<datafusion::common::Result<Vec<_>>>()?;
+            let mut rebuilt = func.create_accumulator()?;
+            rebuilt.merge_batch(&arrays)?;
+            *acc = rebuilt;
+            out.extend(state);
         }
         Ok(out)
     }
 
     /// Accumulators restored from states written by [`Self::state`].
-    fn restore(&self, state: &[ScalarValue]) -> Result<Vec<Box<dyn Accumulator>>> {
+    pub(crate) fn restore(&self, state: &[ScalarValue]) -> Result<Vec<Box<dyn Accumulator>>> {
         let mut accumulators = self.accumulators()?;
         let mut at = 0;
         for (acc, func) in accumulators.iter_mut().zip(&self.funcs) {
@@ -275,21 +365,31 @@ impl Aggregates {
     }
 }
 
-/// Put event time first and arrival last in a grouped `FIRST_VALUE`/`LAST_VALUE`'s order.
-fn order_by_event_time(expr: &Expr) -> Expr {
-    match expr {
-        Expr::Alias(alias) => order_by_event_time(&alias.expr).alias(alias.name.clone()),
+/// Put event time (when there is one) first and arrival last in a grouped
+/// `FIRST_VALUE`/`LAST_VALUE`'s order.
+fn order_by_event_time(expr: &Expr, timed: bool) -> Result<Expr> {
+    Ok(match expr {
+        Expr::Alias(alias) => order_by_event_time(&alias.expr, timed)?.alias(alias.name.clone()),
         Expr::AggregateFunction(f) if matches!(f.func.name(), "first_value" | "last_value") => {
+            if !timed && f.params.order_by.is_empty() {
+                bail!(
+                    "{}(...) needs ORDER BY on a source without WATERMARK FOR, which would otherwise order it by event time",
+                    f.func.name().to_uppercase()
+                );
+            }
             let mut f = f.clone();
             let column = |name| Expr::Column(datafusion::common::Column::from_name(name));
-            let mut order = vec![Sort::new(column(EVENT_TIME), true, false)];
+            let mut order = Vec::new();
+            if timed {
+                order.push(Sort::new(column(EVENT_TIME), true, false));
+            }
             order.append(&mut f.params.order_by);
             order.push(Sort::new(column(ARRIVAL), true, false));
             f.params.order_by = order;
             Expr::AggregateFunction(f)
         }
         other => other.clone(),
-    }
+    })
 }
 
 struct Open {
@@ -330,7 +430,7 @@ fn prepare(
     Ok(Prepared {
         // Keys are compiled with the event times appended (see the pipeline's compile).
         keys: evaluate_keys(keys, &crate::event_time::batch_with(batch, times)?)?,
-        inputs: aggregates.evaluate_inputs(batch, times)?,
+        inputs: aggregates.evaluate_inputs(batch, Some(times))?,
         times: times.clone(),
     })
 }
@@ -544,7 +644,7 @@ impl WindowAggregate {
                 let mut row = key.clone();
                 row.push(ScalarValue::Int64(Some(w.start)));
                 row.push(ScalarValue::Int64(Some(w.end)));
-                row.extend(Aggregates::state(&mut w.accumulators)?);
+                row.extend(self.aggregates.state(&mut w.accumulators)?);
                 rows.push(row);
             }
         }
@@ -646,7 +746,7 @@ impl WindowGroupBy {
         for (key, (end, accumulators)) in self.groups.iter_mut() {
             let mut row = key.clone();
             row.push(ScalarValue::Int64(Some(*end)));
-            row.extend(Aggregates::state(accumulators)?);
+            row.extend(self.aggregates.state(accumulators)?);
             rows.push(row);
         }
         Ok(rows)

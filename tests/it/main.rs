@@ -4,6 +4,7 @@
 
 mod event_time;
 mod formats;
+mod group_by;
 mod identity;
 mod kafka;
 mod merge;

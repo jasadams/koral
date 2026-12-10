@@ -27,6 +27,9 @@ pub struct TableDef {
     pub options: BTreeMap<String, String>,
     /// Column indexes of a state table's primary key; `None` for a Kafka table.
     pub primary_key: Option<Vec<usize>>,
+    /// A Kafka table's `PRIMARY KEY (...) NOT ENFORCED`: written as an upsert stream,
+    /// keyed by these columns.
+    pub upsert_key: Option<Vec<usize>>,
     /// Where each column's value comes from (Kafka tables).
     pub columns: Vec<ColumnSource>,
     /// The event-time column and watermark, from `WATERMARK FOR column AS expression`.
@@ -390,6 +393,42 @@ async fn create_kafka_table(
         CreateTableOptions::None => BTreeMap::new(),
         other => bail!("table {name}: unsupported options form {other}"),
     };
+    // `PRIMARY KEY (...) NOT ENFORCED`, as Flink's upsert sinks declare it.
+    let mut key_names = None;
+    for constraint in std::mem::take(&mut create.constraints) {
+        use datafusion::sql::sqlparser::ast::{ConstraintCharacteristics, TableConstraint};
+        let TableConstraint::PrimaryKey(pk) = &constraint else {
+            bail!("table {name}: constraint {constraint} is not supported");
+        };
+        let not_enforced = matches!(
+            pk.characteristics,
+            Some(ConstraintCharacteristics {
+                enforced: Some(false),
+                deferrable: None,
+                initially: None,
+            })
+        );
+        if !not_enforced
+            || pk.name.is_some()
+            || pk.index_name.is_some()
+            || pk.index_type.is_some()
+            || !pk.include.is_empty()
+            || !pk.index_options.is_empty()
+            || key_names.is_some()
+        {
+            bail!(
+                "table {name}: declare one PRIMARY KEY (columns) NOT ENFORCED, as Flink does; nothing more is supported"
+            );
+        }
+        let mut names = Vec::new();
+        for column in &pk.columns {
+            let datafusion::sql::sqlparser::ast::Expr::Identifier(id) = &column.column.expr else {
+                bail!("table {name}: PRIMARY KEY lists columns");
+            };
+            names.push(ident(id));
+        }
+        key_names = Some(names);
+    }
     // Only a name, columns and WITH options: anything else would be ignored.
     create.temporary = false;
     let columns: Vec<String> = create.columns.iter().map(|c| c.to_string()).collect();
@@ -481,11 +520,26 @@ async fn create_kafka_table(
             Some(EventTime { column: i, watermark })
         }
     };
+    let upsert_key = match key_names {
+        None => None,
+        Some(names) => {
+            let mut key = Vec::new();
+            for n in &names {
+                let i = index(n)?;
+                if !matches!(columns[i], ColumnSource::Value) || key.contains(&i) {
+                    bail!("table {name}: PRIMARY KEY column {n} must be a plain column, listed once");
+                }
+                key.push(i);
+            }
+            Some(key)
+        }
+    };
     Ok(TableDef {
         name,
         schema,
         options,
         primary_key: None,
+        upsert_key,
         columns,
         event_time,
     })
@@ -577,6 +631,7 @@ async fn create_state_table(context: &SessionContext, text: &str) -> Result<Tabl
         schema,
         options: BTreeMap::new(),
         primary_key: Some(key),
+        upsert_key: None,
         event_time: None,
     })
 }

@@ -115,6 +115,30 @@ impl StateStore {
         }
     }
 
+    /// Read several keys of one table in a single read transaction.
+    pub fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        let txn = self.db.begin_read()?;
+        let name = table_name(table);
+        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(&name);
+        let stored = match txn.open_table(definition) {
+            Ok(t) => Some(t),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(value) = self.overlay.get(&(table.to_string(), key.clone())) {
+                out.push(value.clone());
+                continue;
+            }
+            out.push(match &stored {
+                Some(t) => t.get(key.as_slice())?.map(|v| v.value().to_vec()),
+                None => None,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn put(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
         self.overlay.insert((table.to_string(), key), value);
     }
@@ -172,41 +196,104 @@ pub fn supported_type(data_type: &DataType) -> bool {
     )
 }
 
+/// Whether [`encode`] can store values of this type: what state tables hold, plus the
+/// lists, structs, unsigned integers, decimals and binary values aggregate states use.
+pub fn encodable(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Null
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Decimal128(_, _)
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => true,
+        DataType::List(f) | DataType::LargeList(f) => encodable(f.data_type()),
+        DataType::Struct(fields) => fields.iter().all(|f| encodable(f.data_type())),
+        other => supported_type(other),
+    }
+}
+
 /// Encode values as bytes. The encoding is deterministic, so encoded keys compare equal
-/// exactly when the values are equal.
+/// exactly when the values are equal. It is Koral's own, so stored state does not depend
+/// on any library's internal format.
 pub fn encode(values: &[ScalarValue]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for value in values {
-        if value.is_null() {
-            out.push(0);
-            continue;
-        }
-        match value {
-            ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)) => {
-                out.push(1);
-                out.extend_from_slice(&(s.len() as u32).to_be_bytes());
-                out.extend_from_slice(s.as_bytes());
-            }
-            ScalarValue::Boolean(Some(b)) => out.extend_from_slice(&[2, *b as u8]),
-            ScalarValue::Int8(Some(v)) => push_int(&mut out, *v as i64),
-            ScalarValue::Int16(Some(v)) => push_int(&mut out, *v as i64),
-            ScalarValue::Int32(Some(v)) => push_int(&mut out, *v as i64),
-            ScalarValue::Int64(Some(v)) => push_int(&mut out, *v),
-            ScalarValue::Float32(Some(v)) => push_float(&mut out, *v as f64),
-            ScalarValue::Float64(Some(v)) => push_float(&mut out, *v),
-            ScalarValue::Date32(Some(v)) => push_int(&mut out, *v as i64),
-            ScalarValue::TimestampSecond(Some(v), _)
-            | ScalarValue::TimestampMillisecond(Some(v), _)
-            | ScalarValue::TimestampMicrosecond(Some(v), _)
-            | ScalarValue::TimestampNanosecond(Some(v), _) => push_int(&mut out, *v),
-            other => bail!("state tables cannot store {} values yet", other.data_type()),
-        }
+        encode_one(&mut out, value)?;
     }
     Ok(out)
 }
 
+fn encode_one(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {
+    if value.is_null() {
+        out.push(0);
+        return Ok(());
+    }
+    match value {
+        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)) => {
+            out.push(1);
+            push_bytes(out, s.as_bytes());
+        }
+        ScalarValue::Boolean(Some(b)) => out.extend_from_slice(&[2, *b as u8]),
+        ScalarValue::Int8(Some(v)) => push_int(out, *v as i64),
+        ScalarValue::Int16(Some(v)) => push_int(out, *v as i64),
+        ScalarValue::Int32(Some(v)) => push_int(out, *v as i64),
+        ScalarValue::Int64(Some(v)) => push_int(out, *v),
+        ScalarValue::Float32(Some(v)) => push_float(out, *v as f64),
+        ScalarValue::Float64(Some(v)) => push_float(out, *v),
+        ScalarValue::Date32(Some(v)) => push_int(out, *v as i64),
+        ScalarValue::TimestampSecond(Some(v), _)
+        | ScalarValue::TimestampMillisecond(Some(v), _)
+        | ScalarValue::TimestampMicrosecond(Some(v), _)
+        | ScalarValue::TimestampNanosecond(Some(v), _) => push_int(out, *v),
+        ScalarValue::List(list) => push_list(out, list.value(0))?,
+        ScalarValue::LargeList(list) => push_list(out, list.value(0))?,
+        ScalarValue::Struct(s) => {
+            out.push(6);
+            for column in s.columns() {
+                encode_one(out, &ScalarValue::try_from_array(column, 0)?)?;
+            }
+        }
+        ScalarValue::UInt8(Some(v)) => push_uint(out, *v as u64),
+        ScalarValue::UInt16(Some(v)) => push_uint(out, *v as u64),
+        ScalarValue::UInt32(Some(v)) => push_uint(out, *v as u64),
+        ScalarValue::UInt64(Some(v)) => push_uint(out, *v),
+        ScalarValue::Decimal128(Some(v), _, _) => {
+            out.push(8);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        ScalarValue::Binary(Some(b)) | ScalarValue::LargeBinary(Some(b)) | ScalarValue::BinaryView(Some(b)) => {
+            out.push(9);
+            push_bytes(out, b);
+        }
+        other => bail!("Koral cannot store {} values yet", other.data_type()),
+    }
+    Ok(())
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn push_list(out: &mut Vec<u8>, elements: datafusion::arrow::array::ArrayRef) -> Result<()> {
+    out.push(5);
+    out.extend_from_slice(&(elements.len() as u32).to_be_bytes());
+    for i in 0..elements.len() {
+        encode_one(out, &ScalarValue::try_from_array(&elements, i)?)?;
+    }
+    Ok(())
+}
+
 fn push_int(out: &mut Vec<u8>, v: i64) {
     out.push(3);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn push_uint(out: &mut Vec<u8>, v: u64) {
+    out.push(7);
     out.extend_from_slice(&v.to_be_bytes());
 }
 
@@ -219,64 +306,126 @@ fn push_float(out: &mut Vec<u8>, v: f64) {
 pub fn decode(mut bytes: &[u8], types: &[DataType]) -> Result<Vec<ScalarValue>> {
     let mut out = Vec::with_capacity(types.len());
     for data_type in types {
-        let Some((&tag, rest)) = bytes.split_first() else {
-            bail!("state row is shorter than its table");
-        };
-        bytes = rest;
-        if tag == 0 {
-            out.push(ScalarValue::try_from(data_type)?);
-            continue;
-        }
-        let mut take = |n: usize| -> Result<&[u8]> {
-            if bytes.len() < n {
-                bail!("state row is truncated");
-            }
-            let (head, rest) = bytes.split_at(n);
-            bytes = rest;
-            Ok(head)
-        };
-        let value = match (tag, data_type) {
-            (1, _) => {
-                let len = u32::from_be_bytes(take(4)?.try_into()?) as usize;
-                let s = String::from_utf8(take(len)?.to_vec())?;
-                ScalarValue::try_from(data_type)?.with_string(s)?
-            }
-            (2, DataType::Boolean) => ScalarValue::Boolean(Some(take(1)?[0] != 0)),
-            (3, _) => {
-                let v = i64::from_be_bytes(take(8)?.try_into()?);
-                match data_type {
-                    DataType::Int8 => ScalarValue::Int8(Some(v as i8)),
-                    DataType::Int16 => ScalarValue::Int16(Some(v as i16)),
-                    DataType::Int32 => ScalarValue::Int32(Some(v as i32)),
-                    DataType::Int64 => ScalarValue::Int64(Some(v)),
-                    DataType::Date32 => ScalarValue::Date32(Some(v as i32)),
-                    DataType::Timestamp(TimeUnit::Second, tz) => ScalarValue::TimestampSecond(Some(v), tz.clone()),
-                    DataType::Timestamp(TimeUnit::Millisecond, tz) => {
-                        ScalarValue::TimestampMillisecond(Some(v), tz.clone())
-                    }
-                    DataType::Timestamp(TimeUnit::Microsecond, tz) => {
-                        ScalarValue::TimestampMicrosecond(Some(v), tz.clone())
-                    }
-                    DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-                        ScalarValue::TimestampNanosecond(Some(v), tz.clone())
-                    }
-                    other => bail!("state row holds an integer where {other} was expected"),
-                }
-            }
-            (4, DataType::Float32) => {
-                ScalarValue::Float32(Some(f64::from_bits(u64::from_be_bytes(take(8)?.try_into()?)) as f32))
-            }
-            (4, DataType::Float64) => {
-                ScalarValue::Float64(Some(f64::from_bits(u64::from_be_bytes(take(8)?.try_into()?))))
-            }
-            (tag, data_type) => bail!("state row value tag {tag} does not match type {data_type}"),
-        };
-        out.push(value);
+        out.push(decode_one(&mut bytes, data_type)?);
     }
     if !bytes.is_empty() {
         bail!("state row is longer than its table");
     }
     Ok(out)
+}
+
+fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    if bytes.len() < n {
+        bail!("state row is truncated");
+    }
+    let (head, rest) = bytes.split_at(n);
+    *bytes = rest;
+    Ok(head)
+}
+
+fn decode_one(bytes: &mut &[u8], data_type: &DataType) -> Result<ScalarValue> {
+    use datafusion::arrow::array::{ArrayRef, LargeListArray, ListArray, StructArray, new_empty_array};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use std::sync::Arc;
+    let Some((&tag, rest)) = bytes.split_first() else {
+        bail!("state row is shorter than its table");
+    };
+    *bytes = rest;
+    if tag == 0 {
+        return Ok(ScalarValue::try_from(data_type)?);
+    }
+    Ok(match (tag, data_type) {
+        (1, _) => {
+            let len = u32::from_be_bytes(take(bytes, 4)?.try_into()?) as usize;
+            let s = String::from_utf8(take(bytes, len)?.to_vec())?;
+            ScalarValue::try_from(data_type)?.with_string(s)?
+        }
+        (2, DataType::Boolean) => ScalarValue::Boolean(Some(take(bytes, 1)?[0] != 0)),
+        (3, _) => {
+            let v = i64::from_be_bytes(take(bytes, 8)?.try_into()?);
+            match data_type {
+                DataType::Int8 => ScalarValue::Int8(Some(v as i8)),
+                DataType::Int16 => ScalarValue::Int16(Some(v as i16)),
+                DataType::Int32 => ScalarValue::Int32(Some(v as i32)),
+                DataType::Int64 => ScalarValue::Int64(Some(v)),
+                DataType::Date32 => ScalarValue::Date32(Some(v as i32)),
+                DataType::Timestamp(TimeUnit::Second, tz) => ScalarValue::TimestampSecond(Some(v), tz.clone()),
+                DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+                    ScalarValue::TimestampMillisecond(Some(v), tz.clone())
+                }
+                DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+                    ScalarValue::TimestampMicrosecond(Some(v), tz.clone())
+                }
+                DataType::Timestamp(TimeUnit::Nanosecond, tz) => ScalarValue::TimestampNanosecond(Some(v), tz.clone()),
+                other => bail!("state row holds an integer where {other} was expected"),
+            }
+        }
+        (4, DataType::Float32) => ScalarValue::Float32(Some(f64::from_bits(u64::from_be_bytes(
+            take(bytes, 8)?.try_into()?,
+        )) as f32)),
+        (4, DataType::Float64) => {
+            ScalarValue::Float64(Some(f64::from_bits(u64::from_be_bytes(take(bytes, 8)?.try_into()?))))
+        }
+        (5, DataType::List(field) | DataType::LargeList(field)) => {
+            let n = u32::from_be_bytes(take(bytes, 4)?.try_into()?) as usize;
+            let mut values = Vec::with_capacity(n);
+            for _ in 0..n {
+                values.push(decode_one(bytes, field.data_type())?);
+            }
+            let elements: ArrayRef = if values.is_empty() {
+                new_empty_array(field.data_type())
+            } else {
+                ScalarValue::iter_to_array(values)?
+            };
+            // The stored element type, exactly (iter_to_array may widen nullability).
+            let elements = datafusion::arrow::compute::cast(&elements, field.data_type())?;
+            match data_type {
+                DataType::List(_) => ScalarValue::List(Arc::new(ListArray::try_new(
+                    field.clone(),
+                    OffsetBuffer::from_lengths([n]),
+                    elements,
+                    None,
+                )?)),
+                _ => ScalarValue::LargeList(Arc::new(LargeListArray::try_new(
+                    field.clone(),
+                    OffsetBuffer::from_lengths([n]),
+                    elements,
+                    None,
+                )?)),
+            }
+        }
+        (6, DataType::Struct(fields)) => {
+            let mut columns = Vec::with_capacity(fields.len());
+            for f in fields {
+                columns.push(decode_one(bytes, f.data_type())?.to_array()?);
+            }
+            ScalarValue::Struct(Arc::new(StructArray::try_new(fields.clone(), columns, None)?))
+        }
+        (7, _) => {
+            let v = u64::from_be_bytes(take(bytes, 8)?.try_into()?);
+            match data_type {
+                DataType::UInt8 => ScalarValue::UInt8(Some(v as u8)),
+                DataType::UInt16 => ScalarValue::UInt16(Some(v as u16)),
+                DataType::UInt32 => ScalarValue::UInt32(Some(v as u32)),
+                DataType::UInt64 => ScalarValue::UInt64(Some(v)),
+                other => bail!("state row holds an unsigned integer where {other} was expected"),
+            }
+        }
+        (8, DataType::Decimal128(p, s)) => {
+            ScalarValue::Decimal128(Some(i128::from_be_bytes(take(bytes, 16)?.try_into()?)), *p, *s)
+        }
+        (9, _) => {
+            let len = u32::from_be_bytes(take(bytes, 4)?.try_into()?) as usize;
+            let b = take(bytes, len)?.to_vec();
+            match data_type {
+                DataType::Binary => ScalarValue::Binary(Some(b)),
+                DataType::LargeBinary => ScalarValue::LargeBinary(Some(b)),
+                DataType::BinaryView => ScalarValue::BinaryView(Some(b)),
+                other => bail!("state row holds bytes where {other} was expected"),
+            }
+        }
+        (tag, data_type) => bail!("state row value tag {tag} does not match type {data_type}"),
+    })
 }
 
 /// Set a string scalar's value while keeping its exact string type.
@@ -312,6 +461,49 @@ mod tests {
         let types: Vec<DataType> = values.iter().map(|v| v.data_type()).collect();
         assert_eq!(decode(&encode(&values).unwrap(), &types).unwrap(), values);
         assert!(decode(&encode(&values).unwrap()[..5], &types).is_err());
+    }
+
+    #[test]
+    fn aggregate_states_round_trip() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
+        use datafusion::arrow::datatypes::Field;
+        use std::sync::Arc;
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("c")]));
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let empty: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
+        let pair = StructArray::try_new(
+            vec![
+                Field::new("n", DataType::Int64, true),
+                Field::new("s", DataType::Utf8, true),
+            ]
+            .into(),
+            vec![
+                Arc::new(Int64Array::from(vec![7])),
+                Arc::new(StringArray::from(vec!["x"])),
+            ],
+            None,
+        )
+        .unwrap();
+        let values = vec![
+            ScalarValue::List(ScalarValue::new_list_nullable(&[], &DataType::Utf8)),
+            ScalarValue::List(Arc::new(
+                datafusion::common::utils::SingleRowListArrayBuilder::new(strings).build_list_array(),
+            )),
+            ScalarValue::List(Arc::new(
+                datafusion::common::utils::SingleRowListArrayBuilder::new(ints).build_list_array(),
+            )),
+            ScalarValue::List(Arc::new(
+                datafusion::common::utils::SingleRowListArrayBuilder::new(empty).build_list_array(),
+            )),
+            ScalarValue::Struct(Arc::new(pair)),
+            ScalarValue::UInt64(Some(u64::MAX)),
+            ScalarValue::Decimal128(Some(-12345), 10, 2),
+            ScalarValue::Binary(Some(vec![0, 255])),
+            ScalarValue::UInt64(None),
+        ];
+        let types: Vec<DataType> = values.iter().map(|v| v.data_type()).collect();
+        assert!(types.iter().all(encodable));
+        assert_eq!(decode(&encode(&values).unwrap(), &types).unwrap(), values);
     }
 
     #[test]

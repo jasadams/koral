@@ -11,6 +11,7 @@
 //! Rows carry their event times alongside them.
 
 use crate::event_time;
+use crate::group::{CACHE_GROUPS, GroupAggregate};
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
@@ -65,6 +66,8 @@ enum Op {
     Unnest(Unnest),
     Window(WindowAggregate),
     GroupBy(WindowGroupBy),
+    /// A continuously updated GROUP BY.
+    Group(GroupAggregate),
 }
 
 impl Op {
@@ -173,6 +176,53 @@ pub fn branches(plan: &LogicalPlan) -> Result<Vec<LogicalPlan>> {
         .collect()
 }
 
+/// An updating query's sink must be keyed by the GROUP BY's keys, so each key's latest
+/// row replaces the one before (Flink's upsert sinks require the same).
+fn check_upsert_key(plan: &LogicalPlan, sink: &TableDef, keys: usize) -> Result<()> {
+    let Some(sink_key) = &sink.upsert_key else {
+        bail!(
+            "INSERT INTO {}: a continuously updated GROUP BY writes the current row per key, so {} needs PRIMARY KEY (...) NOT ENFORCED over the GROUP BY's keys",
+            sink.name,
+            sink.name
+        );
+    };
+    let lineage = key_lineage(plan);
+    let mut covered: Vec<usize> = sink_key
+        .iter()
+        .filter_map(|&c| lineage.get(c).copied().flatten())
+        .collect();
+    covered.sort_unstable();
+    covered.dedup();
+    if sink_key.len() != keys || covered.len() != keys {
+        bail!(
+            "INSERT INTO {}: its PRIMARY KEY must be exactly the GROUP BY's keys, each selected as it is",
+            sink.name
+        );
+    }
+    Ok(())
+}
+
+/// For each output column of `plan`, the GROUP BY key it passes through unchanged, if any.
+fn key_lineage(plan: &LogicalPlan) -> Vec<Option<usize>> {
+    match plan {
+        LogicalPlan::Aggregate(a) => (0..a.schema.fields().len())
+            .map(|i| (i < a.group_expr.len()).then_some(i))
+            .collect(),
+        LogicalPlan::SubqueryAlias(alias) => key_lineage(&alias.input),
+        LogicalPlan::Projection(p) => {
+            let below = key_lineage(&p.input);
+            p.expr
+                .iter()
+                .map(|e| match e.clone().unalias() {
+                    Expr::Column(c) => p.input.schema().index_of_column(&c).ok().and_then(|i| below[i]),
+                    _ => None,
+                })
+                .collect()
+        }
+        other => vec![None; other.schema().fields().len()],
+    }
+}
+
 /// What a pipeline reads from the job's tables while being built.
 struct Builder<'a> {
     state: &'a SessionState,
@@ -185,6 +235,9 @@ struct Builder<'a> {
     event_time: bool,
     /// A window operator is upstream of what is being built: its rows are aggregates.
     windowed: bool,
+    /// A continuously updated GROUP BY is upstream, with this many keys: its output is
+    /// an upsert stream, which only projections may follow for now.
+    updated: Option<usize>,
 }
 
 impl Pipeline {
@@ -203,6 +256,7 @@ impl Pipeline {
             definitions: Vec::new(),
             event_time: false,
             windowed: false,
+            updated: None,
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -237,8 +291,12 @@ impl Pipeline {
             .filter(|(_, f)| !f.is_nullable())
             .map(|(i, f)| (i, f.name().clone()))
             .collect();
+        if let Some(keys) = builder.updated {
+            check_upsert_key(plan, sink, keys)?;
+        }
         let definitions = builder.definitions;
-        if !definitions.is_empty() && job.tables[&source].event_time.is_none() {
+        let windowed = ops.iter().any(Op::buffers);
+        if windowed && job.tables[&source].event_time.is_none() {
             bail!(
                 "INSERT INTO {}: a window needs event time; declare WATERMARK FOR on {source}",
                 sink.name
@@ -408,20 +466,43 @@ impl Pipeline {
     }
 
     /// Window state to checkpoint: (key, bytes) per window operator.
-    pub fn snapshot(&mut self) -> Result<Vec<(String, Vec<u8>)>> {
+    /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.
+    pub fn set_group_cache(&mut self, groups: usize) {
+        for op in &mut self.ops {
+            if let Op::Group(g) = op {
+                g.set_capacity(groups);
+            }
+        }
+    }
+
+    /// Write the groups a maintained GROUP BY changed into `store`, and return the window
+    /// state to checkpoint with it: (key, bytes) per window operator.
+    pub fn snapshot(&mut self, store: &mut StateStore) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
         for (i, definition) in self.definitions.clone() {
+            let key = format!("window/{}/{i}", self.insert);
+            let table = self.group_table(i);
             let (rows, next_arrival) = match &mut self.ops[i] {
-                Op::Window(w) => (w.snapshot()?, w.next_arrival()),
-                Op::GroupBy(g) => (g.snapshot()?, g.next_arrival()),
+                Op::Window(w) => (Some(w.snapshot()?), w.next_arrival()),
+                Op::GroupBy(g) => (Some(g.snapshot()?), g.next_arrival()),
+                Op::Group(g) => {
+                    g.checkpoint(store, &table)?;
+                    (None, g.next_arrival())
+                }
                 _ => unreachable!(),
             };
-            let key = format!("window/{}/{i}", self.insert);
             out.push((format!("{key}/definition"), definition.into_bytes()));
             out.push((format!("{key}/arrivals"), next_arrival.to_le_bytes().to_vec()));
-            out.push((key, window::encode_rows(&rows)?));
+            if let Some(rows) = rows {
+                out.push((key, window::encode_rows(&rows)?));
+            }
         }
         Ok(out)
+    }
+
+    /// The state-store table holding operator `i`'s groups.
+    fn group_table(&self, i: usize) -> String {
+        format!("group/{}/{i}", self.insert)
     }
 
     /// Restore window state written by [`Self::snapshot`]. A changed query is refused,
@@ -438,7 +519,6 @@ impl Pipeline {
                     self.sink
                 );
             }
-            let rows = window::decode_rows(&store.meta(&key)?.unwrap_or_default())?;
             let arrivals = store
                 .meta(&format!("{key}/arrivals"))?
                 .ok_or_else(|| anyhow!("window state of INSERT INTO {} is incomplete", self.sink))?;
@@ -447,15 +527,18 @@ impl Pipeline {
                     .try_into()
                     .map_err(|_| anyhow!("window state of INSERT INTO {} is damaged", self.sink))?,
             );
+            // A maintained GROUP BY loads its groups from the store as it meets them.
+            let rows = || -> Result<_> { window::decode_rows(&store.meta(&key)?.unwrap_or_default()) };
             match &mut self.ops[i] {
                 Op::Window(w) => {
-                    w.restore(rows)?;
+                    w.restore(rows()?)?;
                     w.resume_arrivals(next_arrival);
                 }
                 Op::GroupBy(g) => {
-                    g.restore(rows)?;
+                    g.restore(rows()?)?;
                     g.resume_arrivals(next_arrival);
                 }
+                Op::Group(g) => g.resume_arrivals(next_arrival),
                 _ => unreachable!(),
             }
         }
@@ -464,7 +547,7 @@ impl Pipeline {
 
     /// Run one operator (not a window). `last` marks the sink projection, where NOT NULL
     /// is checked.
-    fn run(&self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
+    fn run(&mut self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
         let batch = &rows.batch;
         // Expressions see the rows with their event times appended, when they have them.
         let eval = match &rows.times {
@@ -507,6 +590,18 @@ impl Pipeline {
             }
             Op::Merge(merge) => rows.map(merge.apply(batch, rows.times.as_ref(), store)?, |t| Ok(t.clone()))?,
             Op::Unnest(unnest) => unnest.run(&rows)?,
+            Op::Group(_) => {
+                let table = self.group_table(i);
+                let Op::Group(group) = &mut self.ops[i] else {
+                    unreachable!()
+                };
+                // Its rows are aggregates, not events: they carry no event time.
+                Rows {
+                    batch: group.process(batch, &eval, rows.times.as_ref(), store, &table)?,
+                    times: None,
+                    watermarks: None,
+                }
+            }
             Op::Window(_) | Op::GroupBy(_) => unreachable!("windows buffer rows"),
         })
     }
@@ -646,6 +741,7 @@ impl Builder<'_> {
                     self.used.insert(name.clone());
                     self.used.insert(merge.target.name.clone());
                     let source = self.build(&merge.source_plan, ops)?;
+                    self.only_projections_follow("a MERGE")?;
                     if merge.uses_event_time {
                         self.check_event_time()?;
                     }
@@ -677,6 +773,7 @@ impl Builder<'_> {
             }
             LogicalPlan::Filter(filter) => {
                 let source = self.build(&filter.input, ops)?;
+                self.only_projections_follow("a WHERE or HAVING")?;
                 ops.push(Op::Filter(self.compile(&filter.predicate, filter.input.schema())?));
                 Ok(source)
             }
@@ -698,6 +795,7 @@ impl Builder<'_> {
             LogicalPlan::Aggregate(aggregate) => self.aggregate(aggregate, ops),
             LogicalPlan::Unnest(unnest) => {
                 let source = self.build(&unnest.input, ops)?;
+                self.only_projections_follow("UNNEST")?;
                 let [(column, list)] = unnest.list_type_columns.as_slice() else {
                     bail!("UNNEST of exactly one list column is supported");
                 };
@@ -722,6 +820,7 @@ impl Builder<'_> {
     /// `GROUP BY` with a window (`SESSION`/`TUMBLE`) or a window column.
     fn aggregate(&mut self, aggregate: &datafusion::logical_expr::Aggregate, ops: &mut Vec<Op>) -> Result<String> {
         let source = self.build(&aggregate.input, ops)?;
+        self.only_projections_follow("another GROUP BY")?;
         let input = aggregate.input.schema();
         let mut kind = None;
         let mut window_at = 0;
@@ -749,14 +848,27 @@ impl Builder<'_> {
             }
             crate::json::check(expr)?;
         }
-        let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input)?;
+        let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input, self.event_time)?;
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
         let op = match (kind, window_key) {
             (Some(kind), _) => Op::Window(WindowAggregate::new(kind, keys, window_at, aggregates, schema)),
             (None, Some(window_key)) => Op::GroupBy(WindowGroupBy::new(keys, window_key, aggregates, schema)),
-            (None, None) => bail!(
-                "GROUP BY needs a window (SESSION or TUMBLE) or a window column; continuously updated aggregates are not supported yet"
-            ),
+            (None, None) => {
+                // A continuously updated GROUP BY: its output is the current row per key.
+                if keys.is_empty() {
+                    bail!("a continuously updated GROUP BY needs at least one key, which keys its output");
+                }
+                let key_types = aggregate
+                    .group_expr
+                    .iter()
+                    .map(|g| g.get_type(input.as_ref()))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                let group = GroupAggregate::new(keys, key_types, aggregates, schema, CACHE_GROUPS)?;
+                self.updated = Some(aggregate.group_expr.len());
+                // Its rows are aggregates, not events: they carry no event time.
+                self.event_time = false;
+                Op::Group(group)
+            }
         };
         let description = format!("{}", LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema());
         self.definitions.push((ops.len(), description));
@@ -822,6 +934,7 @@ impl Builder<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let source = self.build(&join.left, ops)?;
+        self.only_projections_follow("a JOIN")?;
         let pk = table.primary_key.clone().unwrap();
         let mut key: Vec<Option<Arc<dyn PhysicalExpr>>> = vec![None; pk.len()];
         for (left, right) in &join.on {
@@ -873,8 +986,22 @@ impl Builder<'_> {
             .create_physical_expr(event_time::bind(expr.clone())?, &event_time::schema_with(schema)?)?)
     }
 
+    /// After a continuously updated GROUP BY, rows are updates of keyed results, so only
+    /// projections (which keep the key) may follow for now.
+    fn only_projections_follow(&self, what: &str) -> Result<()> {
+        if self.updated.is_some() {
+            bail!("{what} after a continuously updated GROUP BY is not supported yet");
+        }
+        Ok(())
+    }
+
     /// `EVENT_TIMESTAMP()` and `EVENT_DATE()` need a triggering event with an event time.
     fn check_event_time(&self) -> Result<()> {
+        if self.updated.is_some() {
+            bail!(
+                "EVENT_TIMESTAMP() and EVENT_DATE() are not available on a GROUP BY's output, whose rows are not events"
+            );
+        }
         if !self.event_time {
             bail!("EVENT_TIMESTAMP() and EVENT_DATE() need the source to declare WATERMARK FOR");
         }

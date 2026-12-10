@@ -80,6 +80,7 @@ pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfi
     koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(interval_ms),
+        group_cache: koral::group::CACHE_GROUPS,
     }
 }
 
@@ -350,7 +351,7 @@ async fn arcstream_unified_and_merges_jobs() {
 }
 
 /// Create a topic with several partitions.
-async fn create_topic(name: &str, partitions: i32) {
+pub(crate) async fn create_topic(name: &str, partitions: i32) {
     use kafka_protocol::messages::create_topics_request::CreatableTopic;
     use kafka_protocol::messages::*;
     use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
@@ -705,13 +706,14 @@ async fn every_partition_holds_back_the_watermark() {
 }
 
 /// Run an unbounded job until its rows are read, then stop it cleanly.
-async fn run_then_stop(script: &str, dir: &std::path::Path, rows: u64) {
+pub(crate) async fn run_then_stop(script: &str, dir: &std::path::Path, rows: u64) {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let job = koral::plan(script).await.unwrap();
     let config = config(dir, 100);
     let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
     tokio::time::sleep(Duration::from_secs(2)).await;
-    stop.send(true).unwrap();
+    // If the job already ended, its own result below says why.
+    let _ = stop.send(true);
     let report = running.await.unwrap().unwrap();
     assert_eq!(report.rows_read, rows, "the job read its input before it was stopped");
 }

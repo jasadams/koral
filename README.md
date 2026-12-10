@@ -25,7 +25,9 @@ realistic example workloads along the way:
 | 2 | `CREATE STATE TABLE`, key lookups, `MERGE ... RETURNING`, durable state | Arcstream's `identity` job | **Done** |
 | 3 | Event time (`WATERMARK FOR`), session windows, grouped `FIRST_VALUE`/`LAST_VALUE`, `ARRAY_AGG`, `UNNEST` | Arcstream's `sessions` job | **Done** |
 | 4 | `raw` format, `JSON_VALUE`/`JSON_QUERY`, `EVENT_TIMESTAMP()`/`EVENT_DATE()`, `UNION ALL`, long windows | Arcstream's `profiles` jobs (in part) | **Done** |
-| 5 | A complete multi-job application running on Koral | Arcstream end to end | |
+| 5 | Continuously updated `GROUP BY` with upsert sinks | Per-key totals at high throughput | **Done** |
+| 6 | Calendar maintenance: rolling N-day ranges kept current for quiet keys | Profile figures such as events in the last 7 days | Next |
+| 7 | A complete multi-job application running on Koral | Arcstream end to end | |
 
 **What runs today:**
 
@@ -36,7 +38,8 @@ realistic example workloads along the way:
   - `properties.bootstrap.servers`;
   - `scan.startup.mode` (`earliest-offset` or `latest-offset`);
   - `scan.bounded.mode` (`latest-offset`, for jobs that finish);
-  - `sink.partitioner` (`fixed`, Flink's default, or `round-robin`).
+  - `sink.partitioner` (`fixed`, Flink's default, or `round-robin`);
+  - `PRIMARY KEY (columns) NOT ENFORCED`, as Flink's upsert sinks declare it: each record's key is those columns as JSON, and Kafka's default partitioner (murmur2 of the key) chooses its partition, so a key's updates stay in order.
 - **Source columns:** besides the columns its records hold, a table that is read may declare
   - computed columns: `name TYPE GENERATED ALWAYS AS (expression) STORED`, computed from the record's fields and metadata;
   - record metadata: `name TYPE METADATA FROM 'offset' | 'partition' | 'timestamp' [VIRTUAL]`;
@@ -45,6 +48,11 @@ realistic example workloads along the way:
 - **Queries:** any number of `INSERT INTO sink SELECT ... FROM source [WHERE ...]`. Every scalar function DataFusion provides works, the select list binds to the sink by position, and a value is cast to the sink's column type where needed. `UNION ALL` combines queries into one sink; each branch runs on its own, so a `GROUP BY` over a `UNION ALL` is refused (group each branch first).
 - **SQL/JSON:** `JSON_VALUE(json, path)` and `JSON_QUERY(json, path)` with their default behaviour (NULL when the path finds nothing or the input is not JSON); numbers and key order are kept exactly as written. Paths are lax mode with member and array-element accessors (`$.a.b`, `$.items[0]`, `$['a b']`); wildcards, filters, `strict`, `RETURNING` and `ON EMPTY`/`ON ERROR` are refused. Cast the result for another type.
 - **Event time in expressions:** `EVENT_TIMESTAMP()` is the triggering event's `WATERMARK FOR` column value, and `EVENT_DATE()` its UTC date. They work in any expression of a query, MERGE or window aggregate, and are refused on a source without `WATERMARK FOR`, on a window's output and in a source's own columns.
+- **Continuously updated `GROUP BY`:** `INSERT INTO sink SELECT keys, aggregates FROM source GROUP BY keys` keeps each key's aggregates current. Every DataFusion aggregate works, with `FILTER`, `DISTINCT` and `ORDER BY`; grouped `FIRST_VALUE`/`LAST_VALUE` order by event time when the source declares it, and otherwise need an `ORDER BY`.
+  - The sink must declare `PRIMARY KEY (...) NOT ENFORCED` over exactly the GROUP BY's keys; it receives each changed key's current row.
+  - Each input batch is aggregated as a whole, and each key it changed is written once, as in Flink's mini-batch mode; the final result is the same as writing per event.
+  - Keys stay in memory while in use (`--group-cache`, default 1,000,000 keys) and in the state store otherwise, read back when needed; changed keys are saved at each checkpoint.
+  - Only projections may follow it for now: `HAVING`, joins, MERGE and further grouping of its output are refused.
 - **Windows:** `GROUP BY keys, SESSION(INTERVAL ...) AS w` or `TUMBLE(INTERVAL ...)` on a source with `WATERMARK FOR`.
   - Every DataFusion aggregate works, with `ORDER BY`, `FILTER (WHERE ...)` and `DISTINCT`, for example `FIRST_VALUE(x ORDER BY seq)`, `LAST_VALUE`, `ARRAY_AGG`, `COUNT`, `MAX`.
   - Grouped `FIRST_VALUE` and `LAST_VALUE` order by event time first (SQL.md); their own `ORDER BY` only breaks ties, and when everything ties `FIRST_VALUE` keeps the first row to arrive and `LAST_VALUE` the latest.
@@ -67,11 +75,11 @@ realistic example workloads along the way:
   - **At-least-once delivery:** source offsets are checkpointed only after the rows they produced have been acknowledged by Kafka. A job restarted after a crash may write some rows again.
   - State-table rows, open windows, watermarks and source offsets are committed together in one transaction in `state.redb`, so after a crash the state always matches the position the job resumes from. A window query changed since its state was stored is refused.
   - After a clean stop it resumes exactly where it stopped.
-- **Refused clearly rather than run wrongly:** anything not built yet, for example `GROUP BY` without a window, windows sized in months, `JSON_TABLE`, `JSON_OBJECT`/`JSON_OBJECTAGG`, joins other than state-table lookups, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
+- **Refused clearly rather than run wrongly:** anything not built yet, for example operators after a continuously updated `GROUP BY` other than projections, windows sized in months, `JSON_TABLE`, `JSON_OBJECT`/`JSON_OBJECTAGG`, joins other than state-table lookups, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
 
 **Known shortcomings**, documented next to the code:
 
-- **Throughput:** events run through lookups, MERGEs and windows one at a time: roughly 10,000 events a second through a chain of lookups and MERGEs, and 18,000 through session windows, in a release build on a laptop.
+- **Throughput:** events run through lookups, MERGEs and windows one at a time: roughly 10,000 events a second through a chain of lookups and MERGEs, and 18,000 through session windows. A continuously updated `GROUP BY` works on whole batches: about 690,000 events a second over 100,000 keys, and 350,000 when most keys must be read back from the state store (release build on a laptop).
 - **One `INSERT` per state table:** a state table or MERGE view may be used by only one `INSERT` for now.
 - **Partitions:** they are discovered only when a job starts.
 - **Idle partitions:** every partition holds the watermark back until it has data, and one that stops receiving data holds it where it stopped, as in Flink without an idle timeout. Marking a silent partition idle (`table.exec.source.idle-timeout`) is not supported yet.
@@ -92,7 +100,8 @@ cargo run --release -- run job.sql --state-dir ./state/job
 
 The job runs until its bounded sources are read or it receives Ctrl-C or SIGTERM. It then
 writes a final checkpoint, and the next run with the same `--state-dir` resumes from there.
-`--checkpoint-interval-ms` sets how often it checkpoints while running (default 10 s).
+`--checkpoint-interval-ms` sets how often it checkpoints while running (default 10 s), and
+`--group-cache` how many keys of each continuously updated `GROUP BY` stay in memory.
 
 [examples/arcstream](examples/arcstream) holds example jobs from the Arcstream demo application that run on Koral today.
 
@@ -105,6 +114,7 @@ src/
   pipeline.rs    logical plan -> streaming operators (expressions compiled by DataFusion)
   merge.rs       MERGE ... RETURNING views
   window.rs      event-time windows and their aggregates
+  group.rs       continuously updated GROUP BY
   event_time.rs  EVENT_TIMESTAMP() and EVENT_DATE()
   json.rs        JSON_VALUE and JSON_QUERY
   state.rs       state tables and offsets in redb, committed together at checkpoints

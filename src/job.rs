@@ -24,6 +24,9 @@ pub struct JobConfig {
     /// Where checkpoints are kept. A job resumes from the checkpoint found here.
     pub state_dir: PathBuf,
     pub checkpoint_interval: Duration,
+    /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
+    /// changed since the last checkpoint; the rest stay in the state store.
+    pub group_cache: usize,
 }
 
 /// What a job did, returned when it stops.
@@ -67,6 +70,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                     );
                 }
             }
+            pipeline.set_group_cache(config.group_cache);
             pipelines.push(pipeline);
         }
     }
@@ -183,7 +187,7 @@ fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut S
         meta.push((watermark_key(&source.table), serde_json::to_vec(&source.watermarks)?));
     }
     for pipeline in pipelines {
-        meta.extend(pipeline.snapshot()?);
+        meta.extend(pipeline.snapshot(store)?);
     }
     store.checkpoint(&offsets, &meta)
 }
