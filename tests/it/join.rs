@@ -329,6 +329,11 @@ async fn what_a_join_of_changing_results_cannot_do_is_refused() {
     let job = |query: &str| format!("{SOURCE}{other}{out}{views}INSERT INTO out {query};");
     for (query, expected) in [
         (
+            // A join of streams is still not a lookup.
+            "SELECT e.k, e.v, o.v FROM events e LEFT JOIN other o ON o.k = e.k",
+            "a join must be a stream LEFT or INNER JOIN a state table",
+        ),
+        (
             "SELECT c.k, c.n, e.total FROM core c LEFT JOIN elsewhere e ON e.k = c.k",
             "the same source table",
         ),
@@ -411,5 +416,423 @@ async fn what_a_join_of_changing_results_cannot_do_is_refused() {
     ] {
         let message = refusal(&job(query)).await;
         assert!(message.contains(expected), "{query}\n=> {message}");
+    }
+}
+
+/// A profile per user, as Arcstream's query API wants it: core figures LEFT JOINed with
+/// the user's top pages (a GROUP BY over another GROUP BY's changes) and the average length
+/// of their closed sessions (a GROUP BY over SESSION windows), all from one source.
+mod profiles {
+    use crate::kafka::{broker, config, create_topic, topic};
+    use bytes::Bytes;
+    use koral::kafka::{Client, Record, StartOffset};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    /// A user with more events than this leaves the core side (and so the profiles).
+    const BUSY: usize = 400;
+    /// A page counts for the top pages only while it has been used this often or less, so
+    /// a user whose pages all pass it has no top pages.
+    const CAP: usize = 30;
+    const GAP_MS: i64 = 45_000;
+
+    #[derive(Clone)]
+    struct Event {
+        u: String,
+        page: String,
+        ts: i64,
+    }
+
+    /// 40 users: a third of the events go to the first eight. Every fourth user has two
+    /// pages, which pass the cap and leave the top pages entirely; the rest have twelve.
+    fn events(from: usize, n: usize, seed: u64) -> Vec<Event> {
+        let mut state = seed;
+        let mut next = |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        (from..from + n)
+            .map(|i| {
+                let user = if next(3) == 0 { next(8) } else { next(40) };
+                let pages = if user % 4 == 0 { 2 } else { 12 };
+                Event {
+                    u: format!("u{user:02}"),
+                    page: format!("/p{:02}", next(pages)),
+                    ts: 1_800_000_000_000 + i as i64 * 1000 + next(120_000) as i64 - 60_000,
+                }
+            })
+            .collect()
+    }
+
+    /// One user's profile: events, last seen, top three pages, average session length in
+    /// ms. An absent figure is `None`.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Profile {
+        events: i64,
+        last_seen: i64,
+        top_pages: Vec<String>,
+        avg_session_ms: Option<f64>,
+    }
+
+    /// The profiles of `events` once every session has closed (`closed`), or with sessions
+    /// left out (`!closed`: the figures that do not wait for the watermark). With `inner`,
+    /// only users with top pages and a session.
+    fn model(events: &[Event], inner: bool, closed: bool) -> BTreeMap<String, Profile> {
+        let mut users: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
+        for e in events {
+            users.entry(&e.u).or_default().push(e);
+        }
+        let mut out = BTreeMap::new();
+        for (u, mut mine) in users {
+            if mine.len() > BUSY {
+                continue;
+            }
+            let mut pages: BTreeMap<&str, usize> = BTreeMap::new();
+            for e in &mine {
+                *pages.entry(&e.page).or_default() += 1;
+            }
+            let mut few: Vec<_> = pages.into_iter().filter(|p| p.1 <= CAP).collect();
+            few.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let top_pages: Vec<String> = few.iter().take(3).map(|p| p.0.to_string()).collect();
+            mine.sort_by_key(|e| e.ts);
+            let mut durations = Vec::new();
+            let mut start = mine[0].ts;
+            for pair in mine.windows(2) {
+                if pair[1].ts - pair[0].ts >= GAP_MS {
+                    durations.push(pair[0].ts - start);
+                    start = pair[1].ts;
+                }
+            }
+            durations.push(mine.last().unwrap().ts - start);
+            let avg_session_ms = closed.then(|| durations.iter().sum::<i64>() as f64 / durations.len() as f64);
+            if inner && (top_pages.is_empty() || avg_session_ms.is_none()) {
+                continue;
+            }
+            out.insert(
+                u.to_string(),
+                Profile {
+                    events: mine.len() as i64,
+                    last_seen: mine.iter().map(|e| e.ts).max().unwrap(),
+                    top_pages,
+                    avg_session_ms,
+                },
+            );
+        }
+        out
+    }
+
+    async fn produce(client: &Client, topic: &str, events: &[Event]) {
+        for p in 0..3 {
+            let records: Vec<Record> = events
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 3 == p)
+                .map(|(_, e)| Record {
+                    offset: 0,
+                    timestamp: crate::now_ms(),
+                    key: None,
+                    value: Some(Bytes::from(
+                        serde_json::json!({"u": e.u, "page": e.page, "ts": e.ts}).to_string(),
+                    )),
+                })
+                .collect();
+            for chunk in records.chunks(1000) {
+                client.produce(topic, p as i32, chunk).await.unwrap();
+            }
+        }
+    }
+
+    /// The latest profile per user in the sink; a user whose last record has no value is gone.
+    async fn latest(client: &Client, topic: &str) -> BTreeMap<String, Profile> {
+        let mut out = BTreeMap::new();
+        for p in 0..2 {
+            let end = client.resolve_offset(topic, p, StartOffset::Latest).await.unwrap();
+            let mut offset = 0;
+            while offset < end {
+                let fetched = client
+                    .fetch(topic, p, offset, 8 << 20, Duration::from_millis(200))
+                    .await
+                    .unwrap();
+                if let Some(next) = fetched.next_offset {
+                    offset = next;
+                }
+                for r in fetched.records {
+                    let key: serde_json::Value = serde_json::from_slice(r.key.as_ref().unwrap()).unwrap();
+                    let u = key["u"].as_str().unwrap().to_string();
+                    match r.value {
+                        Some(value) => {
+                            let row: serde_json::Value = serde_json::from_slice(&value).unwrap();
+                            out.insert(
+                                u,
+                                Profile {
+                                    events: row["events"].as_i64().unwrap(),
+                                    last_seen: row["last_seen"].as_i64().unwrap(),
+                                    top_pages: row["top_pages"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|v| v.as_str().unwrap().to_string())
+                                        .collect(),
+                                    avg_session_ms: row["avg_session_ms"].as_f64(),
+                                },
+                            );
+                        }
+                        None => {
+                            out.remove(&u);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The profiles without their session figure, which waits for the watermark.
+    fn without_sessions(profiles: BTreeMap<String, Profile>) -> BTreeMap<String, Profile> {
+        profiles
+            .into_iter()
+            .map(|(u, p)| {
+                (
+                    u,
+                    Profile {
+                        avg_session_ms: None,
+                        ..p
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn job(input: &str, output: &str, join: &str, bounded: bool) -> String {
+        let b = broker();
+        let bounded = if bounded {
+            ", 'scan.bounded.mode' = 'latest-offset'"
+        } else {
+            ""
+        };
+        format!(
+            "CREATE TABLE events (u STRING NOT NULL, page STRING NOT NULL, ts BIGINT NOT NULL,
+                 at TIMESTAMP(3) GENERATED ALWAYS AS (CAST(ts AS TIMESTAMP(3))) STORED,
+                 WATERMARK FOR at AS at - INTERVAL '2' MINUTE)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE profiles (u STRING, events BIGINT, last_seen BIGINT, top_pages ARRAY<STRING>,
+                 avg_session_ms DOUBLE, PRIMARY KEY (u) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW core AS SELECT u, COUNT(*) AS events, MAX(ts) AS last_seen FROM events
+               GROUP BY u HAVING COUNT(*) <= {BUSY};
+             CREATE VIEW page_counts AS SELECT u, page, COUNT(*) AS uses FROM events GROUP BY u, page;
+             CREATE VIEW top_pages AS SELECT u, ARRAY_SLICE(ARRAY_AGG(page ORDER BY uses DESC, page), 1, 3) AS pages
+               FROM page_counts WHERE uses <= {CAP} GROUP BY u;
+             CREATE VIEW sessions AS SELECT u, SESSION(INTERVAL '45' SECOND) AS w, MAX(ts) - MIN(ts) AS duration
+               FROM events GROUP BY u, w;
+             CREATE VIEW session_avg AS SELECT u, AVG(duration) AS avg_session_ms FROM sessions GROUP BY u;
+             INSERT INTO profiles
+               SELECT c.u, c.events, c.last_seen, COALESCE(p.pages, ARRAY[]), s.avg_session_ms
+               FROM core c
+               {join} top_pages p ON p.u = c.u
+               {join} session_avg s ON s.u = c.u;"
+        )
+    }
+
+    async fn bounded(script: &str, dir: &std::path::Path, cache: usize) {
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(script).await.unwrap();
+        let mut config = config(dir, 100);
+        config.group_cache = cache;
+        tokio::time::timeout(Duration::from_secs(60), koral::run(plan, &config, stopped))
+            .await
+            .expect("bounded job should finish")
+            .unwrap();
+    }
+
+    /// The model has every case this test is about, for LEFT and INNER joins alike.
+    fn check_cases(events: &[Event]) {
+        let left = model(events, false, true);
+        let inner = model(events, true, true);
+        let users: std::collections::BTreeSet<_> = events.iter().map(|e| &e.u).collect();
+        // Users that left the core side, users with no top pages, and users with all.
+        assert!(left.len() < users.len(), "no user leaves the core side");
+        assert!(
+            left.values().any(|p| p.top_pages.is_empty()),
+            "no user has no top pages"
+        );
+        assert!(left.values().any(|p| p.top_pages.len() == 3), "no user has top pages");
+        assert!(
+            inner.len() < left.len() && !inner.is_empty(),
+            "inner and left do not differ"
+        );
+    }
+
+    #[tokio::test]
+    async fn left_and_inner_joins_match_the_model_over_a_whole_run() {
+        let events = events(0, 9000, 3);
+        check_cases(&events);
+        let client = Client::new(&broker());
+        let input = topic("events");
+        create_topic(&input, 3).await;
+        produce(&client, &input, &events).await;
+        for (join, inner, cache) in [
+            ("LEFT JOIN", false, koral::group::CACHE_GROUPS),
+            ("INNER JOIN", true, koral::group::CACHE_GROUPS),
+            ("LEFT JOIN", false, 0),
+            ("INNER JOIN", true, 0),
+        ] {
+            let output = topic("profiles");
+            create_topic(&output, 2).await;
+            let dir = tempfile::tempdir().unwrap();
+            bounded(&job(&input, &output, join, true), dir.path(), cache).await;
+            assert_eq!(
+                latest(&client, &output).await,
+                model(&events, inner, true),
+                "{join}, cache {cache}"
+            );
+        }
+    }
+
+    /// With a crash between checkpoints: the events after the last one are read again.
+    #[tokio::test]
+    async fn profiles_match_the_model_across_a_crash() {
+        // With the default cache, and with none: every group is read back from the store.
+        for cache in [koral::group::CACHE_GROUPS, 0] {
+            across_a_crash(cache).await;
+        }
+    }
+
+    async fn across_a_crash(cache: usize) {
+        let client = Client::new(&broker());
+        let (input, output) = (topic("events"), topic("profiles"));
+        create_topic(&input, 3).await;
+        create_topic(&output, 2).await;
+        let first = events(0, 6000, 1);
+        produce(&client, &input, &first).await;
+        let second = events(6000, 3000, 2);
+        let all: Vec<Event> = first.iter().chain(&second).cloned().collect();
+        check_cases(&all);
+        let dir = tempfile::tempdir().unwrap();
+        let join = "LEFT JOIN";
+
+        // Until the first events are all in, then a clean stop. Their sessions are open:
+        // the watermark has not closed them, and they wait in the state.
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&job(&input, &output, join, false)).await.unwrap();
+        let mut checkpointing = config(dir.path(), 300);
+        checkpointing.group_cache = cache;
+        let running = tokio::spawn(async move { koral::run(plan, &checkpointing, stopped).await });
+        let figures = model(&first, false, false);
+        while without_sessions(latest(&client, &output).await) != figures {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+
+        // A second run, which never checkpoints, writes results for new events and dies.
+        produce(&client, &input, &second).await;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&job(&input, &output, join, false)).await.unwrap();
+        let mut never = config(dir.path(), 3_600_000);
+        never.group_cache = cache;
+        let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
+        while without_sessions(latest(&client, &output).await) == figures {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        running.abort();
+        let _ = running.await;
+
+        // The restart reads the new events again from the last checkpoint.
+        bounded(&job(&input, &output, join, true), dir.path(), cache).await;
+        assert_eq!(
+            latest(&client, &output).await,
+            model(&all, false, true),
+            "cache {cache}"
+        );
+    }
+}
+
+mod changed_jobs {
+    use crate::kafka::{broker, config, produce_json, topic};
+    use koral::kafka::Client;
+
+    async fn run(script: &str, dir: &std::path::Path) -> koral::Result<koral::JobReport> {
+        let job = koral::plan(script).await?;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        koral::run(job, &config(dir, 100), stopped).await
+    }
+
+    fn tables(input: &str, output: &str) -> String {
+        let b = broker();
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, v BIGINT, at TIMESTAMP(3) NOT NULL)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                     'scan.bounded.mode' = 'latest-offset');
+             CREATE TABLE out (k STRING, n BIGINT, total BIGINT, top BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE TABLE plain (k STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}-plain', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW sums AS SELECT k, SUM(v) AS total FROM events GROUP BY k;
+             CREATE VIEW tops AS SELECT k, MAX(v) AS top FROM events GROUP BY k;"
+        )
+    }
+
+    fn joined(core: &str, third: bool) -> String {
+        let third = if third { "LEFT JOIN tops t ON t.k = c.k" } else { "" };
+        format!(
+            "CREATE VIEW core AS SELECT k, {core} AS n FROM events GROUP BY k;
+             INSERT INTO out SELECT c.k, c.n, s.total, {} FROM core c LEFT JOIN sums s ON s.k = c.k {third};",
+            if third.is_empty() {
+                "CAST(NULL AS BIGINT)"
+            } else {
+                "t.top"
+            }
+        )
+    }
+
+    /// A joined job's stored state is never silently lost or misread when its script changes.
+    #[tokio::test]
+    async fn a_changed_join_is_refused_rather_than_losing_or_misreading_its_sides() {
+        let client = Client::new(&broker());
+        let (input, output) = (topic("events"), topic("out"));
+        produce_json(
+            &client,
+            &input,
+            &[serde_json::json!({"k": "a", "v": 1, "at": "2026-12-10T00:00:00"})],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let tables = tables(&input, &output);
+        run(&format!("{tables}{}", joined("COUNT(*)", false)), dir.path())
+            .await
+            .unwrap();
+        // The same job runs again from its stored state.
+        run(&format!("{tables}{}", joined("COUNT(*)", false)), dir.path())
+            .await
+            .unwrap();
+
+        // A side's query changed.
+        let err = run(&format!("{tables}{}", joined("SUM(v)", false)), dir.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("query changed"), "{err}");
+
+        // A side added: it would miss the events before.
+        let err = run(&format!("{tables}{}", joined("COUNT(*)", true)), dir.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("would miss the events before"), "{err}");
+
+        // The join replaced by one GROUP BY: the sides' state is no longer claimed.
+        let err = run(
+            &format!("{tables}INSERT INTO plain SELECT k, COUNT(*) FROM events GROUP BY k;"),
+            dir.path(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("INSERTs changed"), "{err}");
     }
 }
