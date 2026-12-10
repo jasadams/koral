@@ -1593,12 +1593,23 @@ mod tests {
         };
         let output = aggs.inner.output_type(a);
         let value = ScalarValue::try_from_array(&cast(&array, &output).unwrap(), 0).unwrap();
-        exact(&value)
+        exact(&value, computed(a))
     }
 
-    /// A value as text, floats by their exact bits (NaN's sign and -0.0 included).
-    fn exact(value: &ScalarValue) -> String {
+    /// Whether aggregate `a` computes its value with arithmetic (`SUM`, `AVG`), rather
+    /// than choosing one of its inputs (`MIN`, `MAX`).
+    fn computed(a: usize) -> bool {
+        NATIVE[a].starts_with("sum") || NATIVE[a].starts_with("avg")
+    }
+
+    /// A value as text, floats by their exact bits (-0.0 included). A NaN that arithmetic
+    /// produced is any NaN: Rust, like IEEE 754, leaves its sign and payload unspecified
+    /// (the compiler may swap the operands of an addition, and on x86 the result's sign
+    /// follows the operand order), so neither engine has a fixed one. A NaN that `MIN`
+    /// or `MAX` chose is an input, compared bit for bit.
+    fn exact(value: &ScalarValue, computed: bool) -> String {
         match value {
+            ScalarValue::Float64(Some(f)) if computed && f.is_nan() => "Float64 NaN".to_string(),
             ScalarValue::Float64(Some(f)) => format!("Float64 bits {:#x}", f.to_bits()),
             ScalarValue::Float32(Some(f)) => format!("Float32 bits {:#x}", f.to_bits()),
             other => format!("{other:?}"),
@@ -1652,7 +1663,7 @@ mod tests {
                     let Acc::Df(acc) = &mut reference[b] else {
                         unreachable!()
                     };
-                    assert_eq!(mine, exact(&acc.evaluate().unwrap()), "{context}");
+                    assert_eq!(mine, exact(&acc.evaluate().unwrap(), computed(a)), "{context}");
                 }
                 // The buckets combined, as a rolling range combines them.
                 let mut combined = aggs.create(a).unwrap();
@@ -1666,7 +1677,7 @@ mod tests {
                 }
                 assert_eq!(
                     result(&aggs, a, &mut combined),
-                    exact(&expected.evaluate().unwrap()),
+                    exact(&expected.evaluate().unwrap(), computed(a)),
                     "{context} combined"
                 );
             }
