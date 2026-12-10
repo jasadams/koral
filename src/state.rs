@@ -26,6 +26,9 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/meta");
 /// checkpoint (see [`StateStore::log_written`]): `insert \0 key`.
 const WRITTEN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("koral/written");
 
+/// The query each INSERT's logged keys belong to, by INSERT.
+const WRITTEN_QUERIES: TableDefinition<&str, &str> = TableDefinition::new("koral/written_queries");
+
 pub struct StateStore {
     db: Database,
     /// Rows written since the last checkpoint: `None` is a delete.
@@ -198,9 +201,13 @@ impl StateStore {
     /// checkpoint forgets them (what the sink holds is then what the checkpoint holds);
     /// after a crash they are the keys whose rows in the sink may differ from the
     /// checkpoint's.
-    pub fn log_written(&mut self, insert: &str, keys: &[Vec<u8>]) -> Result<()> {
+    ///
+    /// `query` describes the INSERT's query, stored with its keys in the same commit, so
+    /// that keys are never read back under a query they do not belong to.
+    pub fn log_written(&mut self, insert: &str, query: &str, keys: &[Vec<u8>]) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
+            txn.open_table(WRITTEN_QUERIES)?.insert(insert, query)?;
             let mut t = txn.open_table(WRITTEN)?;
             for key in keys {
                 t.insert(Self::written_key(insert, key).as_slice(), [].as_slice())?;
@@ -215,6 +222,23 @@ impl StateStore {
         out.push(0);
         out.extend_from_slice(key);
         out
+    }
+
+    /// The INSERTs that have logged keys since the last checkpoint, each with the query its
+    /// keys belong to.
+    pub fn written_queries(&self) -> Result<BTreeMap<String, String>> {
+        let txn = self.db.begin_read()?;
+        let t = match txn.open_table(WRITTEN_QUERIES) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = BTreeMap::new();
+        for entry in t.iter()? {
+            let (insert, query) = entry?;
+            out.insert(insert.value().to_string(), query.value().to_string());
+        }
+        Ok(out)
     }
 
     /// The keys logged for `insert` since the last checkpoint, in key order.
@@ -242,6 +266,7 @@ impl StateStore {
     pub fn clear_written(&mut self) -> Result<()> {
         let txn = self.db.begin_write()?;
         txn.delete_table(WRITTEN)?;
+        txn.delete_table(WRITTEN_QUERIES)?;
         txn.commit()?;
         Ok(())
     }
@@ -271,6 +296,7 @@ impl StateStore {
                 t.insert(table.as_str(), layout.as_str())?;
             }
             txn.delete_table(WRITTEN)?;
+            txn.delete_table(WRITTEN_QUERIES)?;
             let mut t = txn.open_table(META)?;
             for (key, value) in meta {
                 t.insert(key.as_str(), value.as_slice())?;

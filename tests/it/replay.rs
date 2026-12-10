@@ -449,3 +449,192 @@ async fn a_restart_rewrites_exactly_the_keys_written_after_the_checkpoint() {
         ])
     );
 }
+
+/// Run `script` (bounded) on the state in `dir` and return why the job failed.
+async fn refusal(script: &str, dir: &std::path::Path) -> String {
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(script).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), koral::run(job, &config(dir, 100), stopped))
+        .await
+        .expect("a refused job fails at once");
+    format!("{:#}", result.expect_err("the job must be refused"))
+}
+
+/// Run `first` on a fresh state directory until its sink holds two keys (a and b, the
+/// keys it logged), and abort it before it checkpoints.
+async fn crashed_before_a_checkpoint(first: &str, input: &str, output: &str) -> tempfile::TempDir {
+    let client = Client::new(&broker());
+    let dir = tempfile::tempdir().unwrap();
+    produce_json(&client, input, &[event("a", "p", 10), event("b", "p", 5)]).await;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let plan = koral::plan(first).await.unwrap();
+    let never = config(dir.path(), 3_600_000);
+    let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
+    for _ in 0..600 {
+        if sink_state(&client, output).await.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    running.abort();
+    let _ = running.await;
+    dir
+}
+
+async fn topics() -> (String, String) {
+    let (input, output) = (topic("events"), topic("totals"));
+    create_topic(&input, 1).await;
+    create_topic(&output, 1).await;
+    (input, output)
+}
+
+/// Keys logged by a query that has changed are refused with a clear error, not re-emitted
+/// through the new query (which would panic, or misread the keys).
+#[tokio::test]
+async fn logged_keys_of_a_changed_query_are_refused() {
+    let (input, output) = topics().await;
+    let grouped = script(
+        &input,
+        &output,
+        false,
+        "k STRING, total BIGINT",
+        "",
+        "SELECT k, SUM(v) AS total FROM events GROUP BY k",
+    );
+    let dir = crashed_before_a_checkpoint(&grouped, &input, &output).await;
+    let plain = script(
+        &input,
+        &output,
+        true,
+        "k STRING, total BIGINT",
+        "",
+        "SELECT k, v AS total FROM events",
+    );
+    let error = refusal(&plain, dir.path()).await;
+    assert!(
+        error.contains("its query changed since its state was stored") && error.contains("needs a new state directory"),
+        "{error}"
+    );
+}
+
+/// The same GROUP BY with keys of another type: the logged keys cannot be read as the new
+/// ones.
+#[tokio::test]
+async fn logged_keys_of_changed_group_by_keys_are_refused() {
+    let (input, output) = topics().await;
+    let by_name = script(
+        &input,
+        &output,
+        false,
+        "k STRING, total BIGINT",
+        "",
+        "SELECT k, SUM(v) AS total FROM events GROUP BY k",
+    );
+    let dir = crashed_before_a_checkpoint(&by_name, &input, &output).await;
+    let by_value = script(
+        &input,
+        &output,
+        true,
+        "k BIGINT, total BIGINT",
+        "",
+        "SELECT v AS k, COUNT(*) AS total FROM events GROUP BY v",
+    );
+    let error = refusal(&by_value, dir.path()).await;
+    assert!(
+        error.contains("its query changed since its state was stored"),
+        "{error}"
+    );
+}
+
+/// An INSERT that logged keys and is no longer in the job.
+#[tokio::test]
+async fn logged_keys_of_a_removed_insert_are_refused() {
+    let (input, output) = topics().await;
+    let other = topic("other");
+    create_topic(&other, 1).await;
+    let b = broker();
+    let tables = |bounded: &str| {
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, page STRING NOT NULL, v BIGINT NOT NULL)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE copy (k STRING, v BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = '{other}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE TABLE out (k STRING, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');"
+        )
+    };
+    let both = format!(
+        "{} INSERT INTO copy SELECT k, v FROM events;
+         INSERT INTO out SELECT k, SUM(v) AS total FROM events GROUP BY k;",
+        tables("")
+    );
+    let dir = crashed_before_a_checkpoint(&both, &input, &output).await;
+    let only_the_first = format!(
+        "{} INSERT INTO copy SELECT k, v FROM events;",
+        tables(", 'scan.bounded.mode' = 'latest-offset'")
+    );
+    let error = refusal(&only_the_first, dir.path()).await;
+    assert!(
+        error.contains("INSERTs changed since its state was stored") && error.contains("needs a new state directory"),
+        "{error}"
+    );
+}
+
+/// Wait until a one-partition topic holds `n` records.
+async fn records(topic: &str, n: usize) {
+    let client = Client::new(&broker());
+    for _ in 0..600 {
+        client.partitions(topic, true).await.unwrap();
+        if client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap() as usize >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{topic} never reached {n} records");
+}
+
+/// A MERGE step whose returned rows a trailing WHERE all filters out sends nothing, so it
+/// logs nothing, and its keys are not carried into a later step that does send.
+#[tokio::test]
+async fn a_merge_step_that_sends_nothing_logs_nothing() {
+    let client = Client::new(&broker());
+    let (input, changes, copy) = (topic("events"), topic("changes"), topic("copy"));
+    for t in [&input, &changes, &copy] {
+        create_topic(t, 1).await;
+    }
+    let b = broker();
+    let script = format!(
+        "CREATE TABLE events (k STRING NOT NULL, page STRING NOT NULL, v BIGINT NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset');
+         CREATE TABLE changes (k STRING, n BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{changes}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         CREATE TABLE copy (k STRING, v BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{copy}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         CREATE STATE TABLE snap (k STRING, n BIGINT, PRIMARY KEY (k));
+         CREATE VIEW cur AS SELECT k, SUM(v) AS n FROM events GROUP BY k;
+         CREATE VIEW applied AS MERGE INTO snap AS previous USING cur AS latest ON previous.k = latest.k
+           WHEN MATCHED THEN UPDATE SET n = latest.n
+           WHEN NOT MATCHED THEN INSERT (k, n) VALUES (latest.k, latest.n)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         INSERT INTO changes SELECT r.source.k, r.new.n FROM applied r WHERE r.new.n > 100;
+         INSERT INTO copy SELECT k, v FROM events;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let plan = koral::plan(&script).await.unwrap();
+    let never = config(dir.path(), 3_600_000);
+    let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
+    // a's sum is 1: the MERGE returns a row, which the WHERE filters out.
+    produce_json(&client, &input, &[event("a", "p", 1)]).await;
+    records(&copy, 1).await;
+    // b's sum is 200: sent.
+    produce_json(&client, &input, &[event("b", "p", 200)]).await;
+    records(&copy, 2).await;
+    records(&changes, 1).await;
+    running.abort();
+    let _ = running.await;
+    let store = koral::state::StateStore::open(dir.path()).unwrap();
+    assert_eq!(store.written("0.0").unwrap().len(), 1, "only b was sent");
+}

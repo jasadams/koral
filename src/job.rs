@@ -178,12 +178,13 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                     );
                 }
                 // One write per poll, however many windows closed.
+                // Taken every step, so keys of rows nothing was sent for are not kept.
+                let written = pipeline.take_written();
                 if let Some(batch) = merged_batch(&out)? {
                     // The keys about to be sent are recorded durably first, so that after
                     // a crash the sink's rows for them can be set to the checkpoint's.
-                    let written = pipeline.take_written();
                     if !written.is_empty() {
-                        store.log_written(&pipeline.insert, &written)?;
+                        store.log_written(&pipeline.insert, pipeline.query(), &written)?;
                     }
                     sinks
                         .get_mut(&pipeline.sink)
@@ -281,6 +282,20 @@ fn check_state_matches(pipelines: &[Pipeline], store: &StateStore, offsets: &Off
             bail!(
                 "the job's INSERTs changed since its state was stored ({key} is no longer used); it needs a new state directory"
             );
+        }
+    }
+    // Keys logged for the sink belong to the query that logged them.
+    let logged = store.written_queries()?;
+    for (insert, query) in &logged {
+        match pipelines.iter().find(|p| &p.insert == insert) {
+            None => bail!(
+                "the job's INSERTs changed since its state was stored (INSERT number {insert} is no longer there); it needs a new state directory"
+            ),
+            Some(pipeline) if pipeline.query() != query => bail!(
+                "INSERT INTO {}: its query changed since its state was stored; it needs a new state directory",
+                pipeline.sink
+            ),
+            Some(_) => {}
         }
     }
     for pipeline in pipelines {

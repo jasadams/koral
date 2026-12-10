@@ -154,6 +154,8 @@ pub struct Pipeline {
     /// result keys a MERGE of one applies) written since [`Self::take_written`], in
     /// the result's row format.
     written: Vec<Vec<u8>>,
+    /// The whole query, which the keys logged for the sink belong to.
+    query: String,
 }
 
 /// A MERGE that reads a continuously updated result (a GROUP BY, a GROUP BY over changes
@@ -462,6 +464,7 @@ impl Pipeline {
             changed: BTreeMap::new(),
             merged,
             written: Vec::new(),
+            query: String::new(),
         };
         pipeline.set_insert("0.0".to_string());
         // A GROUP BY's stored state is read through everything after it (its last-sent
@@ -473,6 +476,7 @@ impl Pipeline {
             query.push_str(&format!("\nmerge:\n{}", merged.merge.definition));
         }
         pipeline.seal(&query, None);
+        pipeline.query = query.clone();
         if let Some(join) = &mut pipeline.join {
             for (s, side) in join.sides.iter_mut().enumerate() {
                 side.seal(&query, Some(s));
@@ -535,7 +539,15 @@ impl Pipeline {
 
     /// The keys written to the sink (or applied by the MERGE) since the last call.
     pub fn take_written(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.written)
+        let mut keys = std::mem::take(&mut self.written);
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// The query the keys of [`Self::take_written`] belong to.
+    pub fn query(&self) -> &str {
+        &self.query
     }
 
     /// The rows of `keys` (as [`Self::take_written`] returned them) as the last
@@ -1940,6 +1952,7 @@ impl Builder<'_> {
             changed: BTreeMap::new(),
             merged: None,
             written: Vec::new(),
+            query: String::new(),
         };
         side.read_by_join(plan.schema().as_arrow())?;
         Ok((source, side))
