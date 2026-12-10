@@ -49,7 +49,7 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The version of the stored group format, kept with the checkpoint: state in another
@@ -330,10 +330,19 @@ impl Ranged {
     }
 }
 
+/// A group's key in Arrow's row format (or as stored), shared, not copied, between the
+/// group and the schedule.
+type Key = Arc<[u8]>;
+
+/// Hash maps over keys the job itself produced (no untrusted input chooses the hashing).
+type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
 struct Slot {
     aggs: Vec<AggState>,
+    /// The key in Arrow's row format.
+    key: Key,
     /// The key as stored in the state store.
-    stored_key: Vec<u8>,
+    stored_key: Key,
     /// Changed since the last checkpoint.
     dirty: bool,
     /// The batch that last used it, for eviction.
@@ -346,16 +355,22 @@ struct Slot {
 }
 
 impl Slot {
-    /// The times at which a bucket's range starts or ends.
-    fn bucket_changes(&self) -> impl Iterator<Item = i64> + '_ {
-        self.aggs
-            .iter()
-            .filter_map(|a| match a {
-                AggState::Total(_) => None,
-                AggState::Ranged(r) => Some(r.buckets.keys().flat_map(|(lo, hi)| [*lo, *hi])),
-            })
-            .flatten()
-            .filter(finite)
+    /// The last time by `by` after the last evaluation at which a bucket's range starts
+    /// or ends.
+    fn last_bucket_change(&self, by: i64) -> Option<i64> {
+        let mut last = None;
+        for a in &self.aggs {
+            if let AggState::Ranged(r) = a {
+                for &(lo, hi) in r.buckets.keys() {
+                    for t in [lo, hi] {
+                        if finite(&t) && t > self.as_of && t <= by && last.is_none_or(|l| t > l) {
+                            last = Some(t);
+                        }
+                    }
+                }
+            }
+        }
+        last
     }
 
     /// The next time a bucket enters or leaves a range, after the last evaluation.
@@ -405,19 +420,26 @@ pub struct GroupAggregate {
     /// The output: the keys, then the aggregates.
     schema: SchemaRef,
     converter: RowConverter,
-    /// Groups in memory, by their key in Arrow's row format.
-    groups: HashMap<Vec<u8>, Slot>,
+    /// Groups in memory, numbered (a number is reused once its group leaves memory),
+    /// and each one's number by its key in Arrow's row format. A batch looks each of
+    /// its groups up once.
+    slots: Vec<Option<Slot>>,
+    free: Vec<u32>,
+    groups: Map<Key, u32>,
     /// The groups changed since the last checkpoint.
-    dirty: Vec<Vec<u8>>,
+    dirty: Vec<u32>,
     batches: u64,
     capacity: usize,
-    /// Scheduled changes: (time, stored key), and each stored key's time.
-    index: BTreeSet<(i64, Vec<u8>)>,
-    due_of: HashMap<Vec<u8>, i64>,
-    /// Scheduled changes made since the last checkpoint (`None`: removed).
-    index_changes: HashMap<Vec<u8>, Option<i64>>,
+    /// Scheduled changes, by time: the keys (row format) due then. A key rescheduled
+    /// leaves its old entry behind, which `due_of` (each key's one current time) tells
+    /// apart; the index is rebuilt when such entries outnumber the current ones.
+    index: BTreeMap<i64, Vec<Key>>,
+    entries: usize,
+    due_of: Map<Key, i64>,
+    /// Scheduled changes made since the last checkpoint, by stored key (`None`: removed).
+    index_changes: Map<Key, Option<i64>>,
     /// The groups of the last rows returned, in order, until they are settled.
-    pending: Vec<Vec<u8>>,
+    pending: Vec<u32>,
     /// Converts the rows sent to the sink, to compare them with what was sent before.
     sent: Option<RowConverter>,
     /// The watermark last seen: no later trigger falls before it.
@@ -452,13 +474,16 @@ impl GroupAggregate {
             ranges,
             watches: Vec::new(),
             schema,
-            groups: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            groups: Map::default(),
             dirty: Vec::new(),
             batches: 0,
             capacity,
-            index: BTreeSet::new(),
-            due_of: HashMap::new(),
-            index_changes: HashMap::new(),
+            index: BTreeMap::new(),
+            entries: 0,
+            due_of: Map::default(),
+            index_changes: Map::default(),
             pending: Vec::new(),
             sent: None,
             watermark: i64::MIN,
@@ -478,7 +503,11 @@ impl GroupAggregate {
         self.aggregates.inner.resume_arrivals(next);
     }
 
-    fn new_slot(&self, stored_key: Vec<u8>) -> Result<Slot> {
+    fn slot(&mut self, id: u32) -> &mut Slot {
+        self.slots[id as usize].as_mut().expect("a group in memory")
+    }
+
+    fn new_slot(&self, key: Key, stored_key: Key) -> Result<Slot> {
         let aggs = (0..self.aggregates.len())
             .map(|a| {
                 Ok(match self.ranges[a] {
@@ -489,6 +518,7 @@ impl GroupAggregate {
             .collect::<Result<_>>()?;
         Ok(Slot {
             aggs,
+            key,
             stored_key,
             dirty: false,
             used: 0,
@@ -497,25 +527,66 @@ impl GroupAggregate {
         })
     }
 
-    /// Load the groups `keys` (row format, stored form) not in memory, in one read.
-    fn load(&mut self, keys: Vec<(Vec<u8>, Vec<u8>)>, store: &StateStore, table: &str) -> Result<()> {
-        let missing: Vec<(Vec<u8>, Vec<u8>)> = keys
-            .into_iter()
-            .filter(|(row, _)| !self.groups.contains_key(row))
-            .collect();
+    /// The number of each group `rows` (row format) names, loading those not in memory
+    /// in one read; `columns` holds the same keys as columns, to store new groups by.
+    fn resolve(&mut self, rows: &[&[u8]], columns: &[ArrayRef], store: &StateStore, table: &str) -> Result<Vec<u32>> {
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut missing = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            match self.groups.get(*row) {
+                Some(&id) => ids.push(id),
+                None => {
+                    ids.push(u32::MAX);
+                    missing.push(i);
+                }
+            }
+        }
         if missing.is_empty() {
-            return Ok(());
+            return Ok(ids);
         }
-        let stored_keys: Vec<Vec<u8>> = missing.iter().map(|(_, k)| k.clone()).collect();
+        let stored_keys = missing
+            .iter()
+            .map(|&i| {
+                let values = columns
+                    .iter()
+                    .map(|c| ScalarValue::try_from_array(c, i))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                Ok(state::encode(&values)?)
+            })
+            .collect::<Result<Vec<Vec<u8>>>>()?;
         let stored = store.get_many(table, &stored_keys)?;
-        for ((row, stored_key), bytes) in missing.into_iter().zip(stored) {
+        for ((i, stored_key), bytes) in missing.into_iter().zip(stored_keys).zip(stored) {
+            let key: Key = rows[i].into();
+            let stored_key: Key = stored_key.into();
             let slot = match bytes {
-                Some(bytes) => self.decode_slot(&bytes, stored_key)?,
-                None => self.new_slot(stored_key)?,
+                Some(bytes) => self.decode_slot(&bytes, key.clone(), stored_key)?,
+                None => self.new_slot(key.clone(), stored_key)?,
             };
-            self.groups.insert(row, slot);
+            let id = match self.free.pop() {
+                Some(id) => {
+                    self.slots[id as usize] = Some(slot);
+                    id
+                }
+                None => {
+                    self.slots.push(Some(slot));
+                    (self.slots.len() - 1) as u32
+                }
+            };
+            self.groups.insert(key, id);
+            ids[i] = id;
         }
-        Ok(())
+        Ok(ids)
+    }
+
+    /// Mark group `id` as changed since the last checkpoint.
+    fn touch(&mut self, id: u32) {
+        let batches = self.batches;
+        let slot = self.slot(id);
+        slot.used = batches;
+        if !slot.dirty {
+            slot.dirty = true;
+            self.dirty.push(id);
+        }
     }
 
     /// Add a batch and return one row per group it changed, evaluated as of each group's
@@ -544,17 +615,19 @@ impl GroupAggregate {
         let rows = self.converter.convert_columns(&keys)?;
 
         // Number the batch's groups in order of first appearance.
-        let mut ids: HashMap<datafusion::arrow::row::Row<'_>, u32> = HashMap::new();
+        let mut numbers: HashMap<datafusion::arrow::row::Row<'_>, u32, foldhash::fast::RandomState> =
+            HashMap::default();
         let mut group_of = Vec::with_capacity(n);
         let mut first = Vec::new();
         for r in 0..n {
-            let next = ids.len() as u32;
-            let g = *ids.entry(rows.row(r)).or_insert_with(|| {
+            let next = numbers.len() as u32;
+            let g = *numbers.entry(rows.row(r)).or_insert_with(|| {
                 first.push(r as u32);
                 next
             });
             group_of.push(g);
         }
+        drop(numbers);
         let groups = first.len();
         // The rows grouped by group, in arrival order within each (a counting sort).
         let mut offsets = vec![0usize; groups + 1];
@@ -587,20 +660,14 @@ impl GroupAggregate {
             })
             .collect();
 
-        // Load the groups not in memory. Groups in memory are found by borrowing the row
-        // bytes; only a newly met group's key is copied.
-        let mut wanted = Vec::new();
-        for &r in &first {
-            let row = rows.row(r as usize);
-            if !self.groups.contains_key(row.as_ref()) {
-                let values = keys
-                    .iter()
-                    .map(|k| ScalarValue::try_from_array(k, r as usize))
-                    .collect::<datafusion::common::Result<Vec<_>>>()?;
-                wanted.push((row.as_ref().to_vec(), state::encode(&values)?));
-            }
-        }
-        self.load(wanted, store, table)?;
+        // Each group's number, loading the groups not in memory.
+        let firsts = UInt32Array::from(first.clone());
+        let key_columns = keys
+            .iter()
+            .map(|k| Ok(take(k, &firsts, None)?))
+            .collect::<Result<Vec<_>>>()?;
+        let group_rows: Vec<&[u8]> = first.iter().map(|&r| rows.row(r as usize).data()).collect();
+        let ids = self.resolve(&group_rows, &key_columns, store, table)?;
 
         // Lifetime aggregates: each group's rows in one call.
         for (a, input) in inputs.iter().enumerate() {
@@ -608,11 +675,8 @@ impl GroupAggregate {
                 continue;
             }
             let input = Aggregates::take_input(input, &order)?;
-            for (g, &r) in first.iter().enumerate() {
-                let slot = self
-                    .groups
-                    .get_mut(rows.row(r as usize).as_ref())
-                    .expect("loaded above");
+            for (g, &id) in ids.iter().enumerate() {
+                let slot = self.slots[id as usize].as_mut().expect("resolved above");
                 let AggState::Total(acc) = &mut slot.aggs[a] else {
                     unreachable!()
                 };
@@ -661,38 +725,32 @@ impl GroupAggregate {
             let same = |x: u32, y: u32| {
                 group_of[x as usize] == group_of[y as usize] && values.iter().all(|v| v[x as usize] == v[y as usize])
             };
-            let indices = UInt32Array::from(sorted.clone());
+            // The runs of rows sharing a group and values: (group, start, length).
+            let mut runs = Vec::new();
+            let mut start = 0;
+            while start < sorted.len() {
+                let r = sorted[start];
+                let end = start + sorted[start..].iter().take_while(|&&x| same(x, r)).count();
+                runs.push((group_of[r as usize], start, end - start));
+                start = end;
+            }
+            let indices = UInt32Array::from(sorted);
             for &a in aggs {
                 let terms = self.ranges[a].as_ref().expect("ranged");
                 let input = Aggregates::take_input(&inputs[a], &indices)?;
-                let mut start = 0;
-                while start < sorted.len() {
-                    let r = sorted[start];
-                    let g = group_of[r as usize];
-                    let end = start + sorted[start..].iter().take_while(|&&x| same(x, r)).count();
+                for &(g, offset, len) in &runs {
+                    let r = indices.value(offset) as usize;
                     let range = terms.iter().zip(&values).fold((i64::MIN, i64::MAX), |range, (t, v)| {
-                        clock::intersect(range, t.term.holds(v[r as usize].expect("known")))
+                        clock::intersect(range, t.term.holds(v[r].expect("known")))
                     });
                     // Empty, or over before any later trigger.
                     if range.0 < range.1 && (range.1 > watermark || range.1 == i64::MAX) {
-                        let slot = self
-                            .groups
-                            .get_mut(rows.row(first[g as usize] as usize).as_ref())
-                            .expect("loaded above");
+                        let slot = self.slots[ids[g as usize] as usize].as_mut().expect("resolved above");
                         let AggState::Ranged(r) = &mut slot.aggs[a] else {
                             unreachable!()
                         };
-                        r.update(
-                            &self.aggregates,
-                            a,
-                            range,
-                            trigger[g as usize],
-                            &input,
-                            start,
-                            end - start,
-                        )?;
+                        r.update(&self.aggregates, a, range, trigger[g as usize], &input, offset, len)?;
                     }
-                    start = end;
                 }
             }
         }
@@ -701,29 +759,18 @@ impl GroupAggregate {
         let mut values: Vec<Column> = (0..self.aggregates.len())
             .map(|a| self.aggregates.column(a, groups))
             .collect();
-        for (g, &r) in first.iter().enumerate() {
-            let key = rows.row(r as usize);
-            let slot = self.groups.get_mut(key.as_ref()).expect("loaded above");
+        for (g, &id) in ids.iter().enumerate() {
+            let slot = self.slots[id as usize].as_mut().expect("resolved above");
             slot.as_of = trigger[g];
-            slot.used = self.batches;
             evaluate(&self.aggregates, slot, trigger[g], &mut values)?;
-            if !slot.dirty {
-                slot.dirty = true;
-                self.dirty.push(key.as_ref().to_vec());
-            }
+            self.touch(id);
         }
-        let firsts = UInt32Array::from(first.clone());
-        let key_columns = keys
-            .iter()
-            .map(|k| Ok(take(k, &firsts, None)?))
-            .collect::<Result<Vec<_>>>()?;
         let out = self.output(key_columns, values)?;
-        let row_keys: Vec<Vec<u8>> = first.iter().map(|&r| rows.row(r as usize).as_ref().to_vec()).collect();
-        self.schedule(&row_keys, &out, &trigger)?;
-        for key in &row_keys {
-            self.groups.get_mut(key).expect("in memory").prune(watermark);
+        self.schedule(&ids, &out, &trigger)?;
+        for &id in &ids {
+            self.slot(id).prune(watermark);
         }
-        self.pending = row_keys;
+        self.pending = ids;
         Ok(Evaluated {
             batch: out,
             times: Int64Array::from(trigger),
@@ -734,78 +781,71 @@ impl GroupAggregate {
     /// point, and return their rows.
     pub fn maintain(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<Option<Evaluated>> {
         self.watermark = self.watermark.max(watermark);
-        let mut due = Vec::new();
-        while let Some(first) = self.index.first() {
-            if first.0 > watermark {
+        let mut due: Vec<Key> = Vec::new();
+        while let Some(entry) = self.index.first_entry() {
+            if *entry.key() > watermark {
                 break;
             }
-            let (_, stored_key) = self.index.pop_first().expect("checked");
-            self.due_of.remove(&stored_key);
-            self.index_changes.insert(stored_key.clone(), None);
-            due.push(stored_key);
+            let (time, keys) = entry.remove_entry();
+            self.entries -= keys.len();
+            for key in keys {
+                // Only the entry for its current time counts (and only once).
+                if self.due_of.get(&key) == Some(&time) {
+                    self.due_of.remove(&key);
+                    due.push(key);
+                }
+            }
         }
         if due.is_empty() {
             return Ok(None);
         }
-        // The keys' values, their row-format form, then their groups.
-        let key_values = due
+        // The keys as columns, then their groups.
+        let parser = self.converter.parser();
+        let key_columns = self
+            .converter
+            .convert_rows(due.iter().map(|k| parser.parse(k)))?
             .iter()
-            .map(|k| state::decode(k, &self.key_types))
+            .zip(&self.key_types)
+            .map(|(c, t)| Ok(cast(c, t)?))
             .collect::<Result<Vec<_>>>()?;
-        let key_columns = (0..self.key_types.len())
-            .map(|c| {
-                let array = ScalarValue::iter_to_array(key_values.iter().map(|v| v[c].clone()))?;
-                Ok(cast(&array, &self.key_types[c])?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let rows = self.converter.convert_columns(&key_columns)?;
-        let row_keys: Vec<Vec<u8>> = (0..due.len()).map(|i| rows.row(i).as_ref().to_vec()).collect();
-        self.load(
-            row_keys.iter().cloned().zip(due.iter().cloned()).collect(),
-            store,
-            table,
-        )?;
+        let due_rows: Vec<&[u8]> = due.iter().map(|k| k.as_ref()).collect();
+        let ids = self.resolve(&due_rows, &key_columns, store, table)?;
 
         // Evaluate each as of its last bucket change by `watermark`.
         let mut values: Vec<Column> = (0..self.aggregates.len())
             .map(|a| self.aggregates.column(a, due.len()))
             .collect();
         let mut at = Vec::with_capacity(due.len());
-        for key in &row_keys {
-            let slot = self.groups.get_mut(key).expect("loaded above");
-            let as_of = slot.as_of;
-            let t = slot
-                .bucket_changes()
-                .filter(|c| *c > as_of && *c <= watermark)
-                .max()
-                .unwrap_or(as_of);
+        for &id in &ids {
+            let slot = self.slots[id as usize].as_mut().expect("resolved above");
+            // Its stored schedule entry is gone until it is scheduled again.
+            self.index_changes.insert(slot.stored_key.clone(), None);
+            let t = slot.last_bucket_change(watermark).unwrap_or(slot.as_of);
             evaluate(&self.aggregates, slot, t, &mut values)?;
             at.push(t);
         }
         let out = self.output(key_columns, values)?;
         // A comparison in the select list or HAVING that flips later, but by the
         // watermark, is the last change point: the values are the same, the time later.
-        for (t, changes) in at.iter_mut().zip(self.watch_changes(&out)?) {
-            for c in changes {
-                if c > *t && c <= watermark {
-                    *t = c;
+        let watched = self.watch_changes(&out)?;
+        for (row, t) in at.iter_mut().enumerate() {
+            for changes in &watched {
+                for &c in changes[row].iter().flatten() {
+                    if c > *t && c <= watermark {
+                        *t = c;
+                    }
                 }
             }
         }
-        for (key, t) in row_keys.iter().zip(&at) {
-            let slot = self.groups.get_mut(key).expect("loaded above");
-            slot.as_of = *t;
-            slot.used = self.batches;
-            if !slot.dirty {
-                slot.dirty = true;
-                self.dirty.push(key.clone());
-            }
+        for (&id, &t) in ids.iter().zip(&at) {
+            self.slot(id).as_of = t;
+            self.touch(id);
         }
-        self.schedule(&row_keys, &out, &at)?;
-        for key in &row_keys {
-            self.groups.get_mut(key).expect("in memory").prune(watermark);
+        self.schedule(&ids, &out, &at)?;
+        for &id in &ids {
+            self.slot(id).prune(watermark);
         }
-        self.pending = row_keys;
+        self.pending = ids;
         Ok(Some(Evaluated {
             batch: out,
             times: Int64Array::from(at),
@@ -813,51 +853,57 @@ impl GroupAggregate {
     }
 
     /// Record, for each group just evaluated, its next change point after its trigger.
-    fn schedule(&mut self, row_keys: &[Vec<u8>], out: &RecordBatch, at: &[i64]) -> Result<()> {
+    fn schedule(&mut self, ids: &[u32], out: &RecordBatch, at: &[i64]) -> Result<()> {
         let watched = self.watch_changes(out)?;
-        for (i, key) in row_keys.iter().enumerate() {
-            let t = at[i];
-            let watch = watched[i].iter().copied();
-            let slot = self.groups.get(key).expect("in memory");
+        for (row, &id) in ids.iter().enumerate() {
+            let t = at[row];
+            let slot = self.slots[id as usize].as_ref().expect("in memory");
+            let watch = watched.iter().flat_map(|w| w[row].iter().flatten().copied());
             let next = slot
                 .next_bucket_change()
                 .into_iter()
                 .chain(watch)
                 .filter(|c| *c > t && *c < i64::MAX)
                 .min();
-            if self.due_of.get(&slot.stored_key) == next.as_ref() {
+            if self.due_of.get(&slot.key).copied() == next {
                 continue;
-            }
-            let stored_key = slot.stored_key.clone();
-            if let Some(old) = self.due_of.remove(&stored_key) {
-                self.index.remove(&(old, stored_key.clone()));
             }
             match next {
                 Some(next) => {
-                    self.index.insert((next, stored_key.clone()));
-                    self.due_of.insert(stored_key.clone(), next);
-                    self.index_changes.insert(stored_key, Some(next));
+                    self.due_of.insert(slot.key.clone(), next);
+                    self.index.entry(next).or_default().push(slot.key.clone());
+                    self.entries += 1;
                 }
                 None => {
-                    self.index_changes.insert(stored_key, None);
+                    self.due_of.remove(&slot.key);
                 }
             }
+            self.index_changes.insert(slot.stored_key.clone(), next);
+        }
+        // Entries left behind by rescheduled keys: rebuilt when they are the majority.
+        if self.entries > 2 * self.due_of.len() + 1024 {
+            self.index.clear();
+            for (key, &time) in &self.due_of {
+                self.index.entry(time).or_default().push(key.clone());
+            }
+            self.entries = self.due_of.len();
         }
         Ok(())
     }
 
-    /// For each output row, the times at which a comparison in the select list or HAVING
-    /// may flip. Each comparison's value is evaluated once for the whole batch.
-    fn watch_changes(&self, out: &RecordBatch) -> Result<Vec<Vec<i64>>> {
-        let mut changes = vec![Vec::new(); out.num_rows()];
-        for w in &self.watches {
-            for (row, v) in clock_values(&w.value, &w.term, out)?.into_iter().enumerate() {
-                if let Some(v) = v {
-                    changes[row].extend(w.term.changes(v));
-                }
-            }
-        }
-        Ok(changes)
+    /// For each comparison in the select list or HAVING, and each output row, the times
+    /// at which it may flip (`None` where its value is NULL). Each comparison's value is
+    /// evaluated once for the whole batch.
+    fn watch_changes(&self, out: &RecordBatch) -> Result<Vec<Vec<Option<[i64; 2]>>>> {
+        self.watches
+            .iter()
+            .map(|w| {
+                Ok(clock_values(&w.value, &w.term, out)?
+                    .into_iter()
+                    .map(|v| v.map(|v| w.term.changes(v)))
+                    .collect())
+            })
+            .collect()
     }
 
     /// Build the output batch: keys, then aggregates.
@@ -914,10 +960,9 @@ impl GroupAggregate {
         let encoded = converter.convert_columns(sent.columns())?;
         let mut indexes = Vec::new();
         let mut deletes = Vec::new();
-        for (i, key) in std::mem::take(&mut self.pending).into_iter().enumerate() {
-            let slot = self
-                .groups
-                .get_mut(&key)
+        for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+            let slot = self.slots[id as usize]
+                .as_mut()
                 .ok_or_else(|| anyhow!("a settled group left memory"))?;
             let row = encoded.row(i);
             let now_present = present.is_none_or(|p| p.is_valid(i) && p.value(i));
@@ -935,10 +980,7 @@ impl GroupAggregate {
                     deletes.push(true);
                 }
             }
-            if !slot.dirty {
-                slot.dirty = true;
-                self.dirty.push(key);
-            }
+            self.touch(id);
         }
         Ok((UInt32Array::from(indexes), BooleanArray::from(deletes)))
     }
@@ -950,10 +992,30 @@ impl GroupAggregate {
 
     /// Load the scheduled changes stored by the last checkpoint.
     pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        for (key, time) in store.scan(&Self::due_table(table))? {
-            let time = i64::from_be_bytes(time.as_slice().try_into().map_err(|_| anyhow!("damaged schedule"))?);
-            self.index.insert((time, key.clone()));
+        let stored = store.scan(&Self::due_table(table))?;
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let mut times = Vec::with_capacity(stored.len());
+        let mut values = Vec::with_capacity(stored.len());
+        for (key, time) in &stored {
+            times.push(i64::from_be_bytes(
+                time.as_slice().try_into().map_err(|_| anyhow!("damaged schedule"))?,
+            ));
+            values.push(state::decode(key, &self.key_types)?);
+        }
+        let columns = (0..self.key_types.len())
+            .map(|c| {
+                let array = ScalarValue::iter_to_array(values.iter().map(|v| v[c].clone()))?;
+                Ok(cast(&array, &self.key_types[c])?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows = self.converter.convert_columns(&columns)?;
+        for (i, time) in times.into_iter().enumerate() {
+            let key: Key = rows.row(i).data().into();
+            self.index.entry(time).or_default().push(key.clone());
             self.due_of.insert(key, time);
+            self.entries += 1;
         }
         Ok(())
     }
@@ -961,8 +1023,8 @@ impl GroupAggregate {
     /// Write the groups changed since the last checkpoint and their scheduled changes
     /// into `store`, then trim the groups kept in memory to the cache's size.
     pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<()> {
-        for key in std::mem::take(&mut self.dirty) {
-            let Some(slot) = self.groups.get_mut(&key) else {
+        for id in std::mem::take(&mut self.dirty) {
+            let Some(slot) = self.slots[id as usize].as_mut() else {
                 continue;
             };
             slot.dirty = false;
@@ -972,42 +1034,50 @@ impl GroupAggregate {
                 }
             }
             // A key still in the result keeps its record of the row the sink holds.
-            if slot.empty() && slot.emitted.is_none() && !self.due_of.contains_key(&slot.stored_key) {
+            if slot.empty() && slot.emitted.is_none() && !self.due_of.contains_key(&slot.key) {
                 // Nothing left to count: the key is forgotten. Should it come back, it
                 // starts again from nothing, as its result would be.
-                store.put(table, slot.stored_key.clone(), None);
+                store.put(table, slot.stored_key.to_vec(), None);
+                let key = slot.key.clone();
                 self.groups.remove(&key);
+                self.slots[id as usize] = None;
+                self.free.push(id);
                 continue;
             }
             let bytes = encode_slot(&self.aggregates, slot)?;
-            store.put(table, slot.stored_key.clone(), Some(bytes));
+            store.put(table, slot.stored_key.to_vec(), Some(bytes));
         }
         let due = Self::due_table(table);
         for (key, time) in std::mem::take(&mut self.index_changes) {
-            store.put(&due, key, time.map(|t| t.to_be_bytes().to_vec()));
+            store.put(&due, key.to_vec(), time.map(|t| t.to_be_bytes().to_vec()));
         }
         if self.capacity == 0 {
+            self.slots.clear();
+            self.free.clear();
             self.groups.clear();
         } else if self.groups.len() > self.capacity {
             // Keep the most recently used; every group is saved at this point.
-            let mut used: Vec<u64> = self.groups.values().map(|s| s.used).collect();
+            let mut used: Vec<u64> = self.slots.iter().flatten().map(|s| s.used).collect();
             let cut = used.len() - self.capacity;
             let (_, threshold, _) = used.select_nth_unstable(cut);
             let threshold = *threshold;
             let mut over = self.groups.len() - self.capacity;
-            self.groups.retain(|_, s| {
-                if over > 0 && s.used <= threshold {
-                    over -= 1;
-                    false
-                } else {
-                    true
+            for id in 0..self.slots.len() {
+                if over == 0 {
+                    break;
                 }
-            });
+                if self.slots[id].as_ref().is_some_and(|s| s.used <= threshold) {
+                    let slot = self.slots[id].take().expect("checked");
+                    self.groups.remove(&slot.key);
+                    self.free.push(id as u32);
+                    over -= 1;
+                }
+            }
         }
         Ok(())
     }
 
-    fn decode_slot(&self, bytes: &[u8], stored_key: Vec<u8>) -> Result<Slot> {
+    fn decode_slot(&self, bytes: &[u8], key: Key, stored_key: Key) -> Result<Slot> {
         let mut rest = bytes;
         let as_of = match state::decode_one(&mut rest, &DataType::Int64)? {
             ScalarValue::Int64(Some(t)) => t,
@@ -1051,6 +1121,7 @@ impl GroupAggregate {
         }
         Ok(Slot {
             aggs,
+            key,
             stored_key,
             dirty: false,
             used: self.batches,

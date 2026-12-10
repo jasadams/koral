@@ -1845,6 +1845,7 @@ dependencies = [
  "bytes",
  "clap",
  "datafusion",
+ "foldhash 0.2.0",
  "futures",
  "indexmap",
  "kafka-protocol",
