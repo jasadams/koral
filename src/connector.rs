@@ -176,6 +176,15 @@ pub struct KafkaSource {
     /// With `scan.bounded.mode = latest-offset`: where each partition ends.
     end: Option<BTreeMap<i32, i64>>,
     next_partition: usize,
+    /// The fetch for the batch after the one just returned, started so it runs while that
+    /// batch is processed. It is not read, and moves no offset, until the next [`Self::poll`].
+    prefetch: Option<Prefetch>,
+}
+
+struct Prefetch {
+    partition: i32,
+    offset: i64,
+    fetch: tokio::task::JoinHandle<Result<crate::kafka::Fetched>>,
 }
 
 impl KafkaSource {
@@ -255,6 +264,7 @@ impl KafkaSource {
             watermarks: restored_watermarks.cloned().unwrap_or_default(),
             end,
             next_partition: 0,
+            prefetch: None,
         })
     }
 
@@ -291,24 +301,45 @@ impl KafkaSource {
         self.watermarks.get(&partition).copied().unwrap_or(i64::MIN)
     }
 
-    /// Fetch the next batch from one partition, round-robin.
-    pub async fn poll(&mut self, max_wait: Duration) -> Result<Option<SourceBatch>> {
+    /// The partition to fetch on turn `turn` (round-robin over those not read to their
+    /// bounded end) and the offset to fetch from. `read` is a partition and the offset a
+    /// batch just read from it ended at, which `offsets` does not hold yet.
+    fn fetch_at(&self, turn: usize, read: Option<(i32, i64)>) -> Option<(i32, i64)> {
+        let offset = |p: i32| match read {
+            Some((read, next)) if read == p => next,
+            _ => self.offsets[&p],
+        };
         let partitions: Vec<i32> = self
             .offsets
             .keys()
             .copied()
-            .filter(|p| self.end.as_ref().is_none_or(|end| self.offsets[p] < end[p]))
+            .filter(|&p| self.end.as_ref().is_none_or(|end| offset(p) < end[&p]))
             .collect();
-        if partitions.is_empty() {
+        let partition = *partitions.get(turn % partitions.len().max(1))?;
+        Some((partition, offset(partition)))
+    }
+
+    /// Fetch the next batch from one partition, round-robin. The fetch after it starts
+    /// before this returns, so the next batch is on its way while this one is processed;
+    /// offsets move only as batches are returned.
+    pub async fn poll(&mut self, max_wait: Duration) -> Result<Option<SourceBatch>> {
+        let Some((partition, offset)) = self.fetch_at(self.next_partition, None) else {
             return Ok(None);
-        }
-        let partition = partitions[self.next_partition % partitions.len()];
+        };
         self.next_partition += 1;
-        let offset = self.offsets[&partition];
-        let fetched = self
-            .client
-            .fetch(&self.topic, partition, offset, FETCH_MAX_BYTES, max_wait)
-            .await?;
+        let fetched = match self.prefetch.take() {
+            Some(p) if p.partition == partition && p.offset == offset => {
+                p.fetch.await.map_err(|e| anyhow!("fetching {}: {e}", self.topic))??
+            }
+            other => {
+                if let Some(p) = other {
+                    p.fetch.abort();
+                }
+                self.client
+                    .fetch(&self.topic, partition, offset, FETCH_MAX_BYTES, max_wait)
+                    .await?
+            }
+        };
         let Some(mut next) = fetched.next_offset else {
             return Ok(None);
         };
@@ -316,6 +347,16 @@ impl KafkaSource {
         if let Some(end) = &self.end {
             records.retain(|r| r.offset < end[&partition]);
             next = next.min(end[&partition]);
+        }
+        if let Some((partition, offset)) = self.fetch_at(self.next_partition, Some((partition, next))) {
+            let (client, topic) = (self.client.clone(), self.topic.clone());
+            self.prefetch = Some(Prefetch {
+                partition,
+                offset,
+                fetch: tokio::spawn(
+                    async move { client.fetch(&topic, partition, offset, FETCH_MAX_BYTES, max_wait).await },
+                ),
+            });
         }
         let context = || format!("decode {}-{partition} at offset {offset}", self.topic);
         let values = match self.format {
@@ -409,6 +450,15 @@ impl KafkaSource {
             columns,
             &options,
         )?)
+    }
+}
+
+impl Drop for KafkaSource {
+    /// A fetch still running when the job stops was never read, so it moved no offset.
+    fn drop(&mut self) {
+        if let Some(prefetch) = self.prefetch.take() {
+            prefetch.fetch.abort();
+        }
     }
 }
 
