@@ -2,7 +2,7 @@
 
 use datafusion::arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use datafusion::arrow::datatypes::DataType;
-use koral::pipeline::{Pipeline, Rows};
+use koral::pipeline::{Changes, Pipeline, Rows};
 use koral::state::StateStore;
 use std::sync::Arc;
 
@@ -52,28 +52,32 @@ pub(crate) fn rows(rows: &[(&str, i64, i64)]) -> Rows {
 }
 
 /// Each output row as text, columns joined by '|'.
-pub(crate) fn text(batches: &[RecordBatch]) -> Vec<String> {
+/// Each output row as text, columns joined by '|'; a deleted key's row starts with "-".
+pub(crate) fn text(changes: &[Changes]) -> Vec<String> {
     let mut out = Vec::new();
-    for batch in batches {
+    for change in changes {
+        let batch = &change.batch;
         let columns: Vec<_> = batch
             .columns()
             .iter()
             .map(|c| datafusion::arrow::compute::cast(c, &DataType::Utf8).unwrap())
             .collect();
         for row in 0..batch.num_rows() {
+            let deleted = change.deleted.as_ref().is_some_and(|d| d.value(row));
             out.push(
-                columns
-                    .iter()
-                    .map(|c| {
-                        let c = c.as_string::<i32>();
-                        if c.is_null(row) {
-                            "NULL".to_string()
-                        } else {
-                            c.value(row).to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|"),
+                if deleted { "-" } else { "" }.to_string()
+                    + &columns
+                        .iter()
+                        .map(|c| {
+                            let c = c.as_string::<i32>();
+                            if c.is_null(row) {
+                                "NULL".to_string()
+                            } else {
+                                c.value(row).to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|"),
             );
         }
     }

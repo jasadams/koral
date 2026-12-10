@@ -93,11 +93,6 @@ async fn refuses_what_an_upsert_stream_cannot_do_yet() {
             "exactly the GROUP BY's keys",
         ),
         (
-            "k STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED",
-            "SELECT k, COUNT(*) FROM events GROUP BY k HAVING COUNT(*) > 1",
-            "HAVING after a continuously updated GROUP BY",
-        ),
-        (
             "n BIGINT, PRIMARY KEY (n) NOT ENFORCED",
             "SELECT COUNT(*) FROM events",
             "at least one key",
@@ -112,11 +107,6 @@ async fn refuses_what_an_upsert_stream_cannot_do_yet() {
             "v INT, n BIGINT, PRIMARY KEY (v) NOT ENFORCED",
             "SELECT v, COUNT(*) FROM events GROUP BY v",
             "could merge keys",
-        ),
-        (
-            "k STRING, t TIMESTAMP(3), PRIMARY KEY (k) NOT ENFORCED",
-            "SELECT k, EVENT_TIMESTAMP() FROM (SELECT k, COUNT(*) AS n FROM events GROUP BY k)",
-            "GROUP BY's output",
         ),
     ] {
         let script = format!("{SOURCE}{}INSERT INTO out {insert};", sink(columns));

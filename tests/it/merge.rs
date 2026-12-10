@@ -2,7 +2,7 @@
 
 use datafusion::arrow::array::{Array, AsArray, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use koral::pipeline::{Pipeline, Rows};
+use koral::pipeline::{Changes, Pipeline, Rows};
 use koral::state::StateStore;
 use std::sync::Arc;
 
@@ -65,9 +65,9 @@ async fn pipeline(script: &str) -> koral::Result<Pipeline> {
     Ok(pipeline)
 }
 
-fn text(batches: &[RecordBatch], column: usize) -> Vec<Option<String>> {
+fn text(changes: &[Changes], column: usize) -> Vec<Option<String>> {
     let mut out = Vec::new();
-    for batch in batches {
+    for batch in changes.iter().map(|c| &c.batch) {
         let col = datafusion::arrow::compute::cast(batch.column(column), &DataType::Utf8).unwrap();
         let col = col.as_string::<i32>();
         out.extend((0..col.len()).map(|i| col.is_valid(i).then(|| col.value(i).to_string())));

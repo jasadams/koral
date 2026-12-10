@@ -11,7 +11,7 @@
 //! Rows carry their event times alongside them.
 
 use crate::event_time;
-use crate::group::{CACHE_GROUPS, GroupAggregate};
+use crate::group::{CACHE_GROUPS, Evaluated, GroupAggregate, RangeTerm, Watch};
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
@@ -68,6 +68,17 @@ enum Op {
     GroupBy(WindowGroupBy),
     /// A continuously updated GROUP BY.
     Group(GroupAggregate),
+    /// HAVING after a continuously updated GROUP BY: a key that fails it leaves the
+    /// result (a delete), rather than its row being dropped.
+    Having(Arc<dyn PhysicalExpr>),
+}
+
+/// Rows for the sink. In the output of a continuously updated GROUP BY, `deleted` marks
+/// the keys that left the result: the sink deletes them.
+#[derive(Debug)]
+pub struct Changes {
+    pub batch: RecordBatch,
+    pub deleted: Option<BooleanArray>,
 }
 
 impl Op {
@@ -247,6 +258,7 @@ fn key_lineage(plan: &LogicalPlan) -> Vec<Option<usize>> {
             .map(|i| (i < a.group_expr.len()).then_some(i))
             .collect(),
         LogicalPlan::SubqueryAlias(alias) => key_lineage(&alias.input),
+        LogicalPlan::Filter(f) => key_lineage(&f.input),
         LogicalPlan::Projection(p) => {
             let below = key_lineage(&p.input);
             p.expr
@@ -274,8 +286,11 @@ struct Builder<'a> {
     /// A window operator is upstream of what is being built: its rows are aggregates.
     windowed: bool,
     /// A continuously updated GROUP BY is upstream, with this many keys: its output is
-    /// an upsert stream, which only projections may follow for now.
+    /// an upsert stream, which only projections and HAVING may follow for now.
     updated: Option<usize>,
+    /// After a continuously updated GROUP BY: its operator's index, and each column of
+    /// what is being built as an expression over the GROUP BY's output.
+    post_group: Option<(usize, Arc<DFSchema>, Vec<Expr>)>,
 }
 
 impl Pipeline {
@@ -295,6 +310,7 @@ impl Pipeline {
             event_time: false,
             windowed: false,
             updated: None,
+            post_group: None,
         };
         let mut ops = Vec::new();
         let source = builder.build(plan, &mut ops)?;
@@ -353,20 +369,20 @@ impl Pipeline {
     }
 
     /// Run input rows through the pipeline. Returns rows for the sink.
-    pub fn process(&mut self, rows: Rows, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+    pub fn process(&mut self, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
         self.run_from(0, rows, store)
     }
 
     /// Advance the watermark: window operators emit what it closes, and their output
     /// continues through the operators after them. Returns rows for the sink.
-    pub fn advance(&mut self, watermark: i64, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+    pub fn advance(&mut self, watermark: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
         self.advance_from(0, watermark, store)
     }
 
     /// Advance the watermark for the operators from `start` on. Rows from the source
     /// reach no buffering operator before the first, so that is where the watermark
     /// matters.
-    fn advance_from(&mut self, start: usize, watermark: i64, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+    fn advance_from(&mut self, start: usize, watermark: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
         if watermark <= self.watermark {
             return Ok(Vec::new());
         }
@@ -386,11 +402,65 @@ impl Pipeline {
                 };
                 out.extend(self.run_from(i + 1, rows, store)?);
             }
+            // A continuously updated GROUP BY re-evaluates the keys whose result changes
+            // by this watermark.
+            if matches!(self.ops[i], Op::Group(_)) {
+                let table = self.group_table(i);
+                let Op::Group(group) = &mut self.ops[i] else {
+                    unreachable!()
+                };
+                if let Some(evaluated) = group.maintain(watermark, store, &table)? {
+                    out.extend(self.finish_group(i, evaluated, store)?);
+                }
+            }
         }
         Ok(out)
     }
 
-    fn run_from(&mut self, start: usize, mut rows: Rows, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+    /// Run a continuously updated GROUP BY's rows (operator `i`'s) through the operators
+    /// after it (projections and HAVING), then keep only what changes the sink.
+    fn finish_group(&mut self, i: usize, evaluated: Evaluated, store: &mut StateStore) -> Result<Option<Changes>> {
+        let last = self.ops.len() - 1;
+        let mut rows = Rows {
+            batch: evaluated.batch,
+            times: Some(evaluated.times),
+            watermarks: None,
+        };
+        let mut present: Option<BooleanArray> = None;
+        for j in i + 1..self.ops.len() {
+            if let Op::Having(predicate) = &self.ops[j] {
+                let eval = event_time::batch_with(&rows.batch, rows.times.as_ref().expect("set above"))?;
+                let value = predicate.evaluate(&eval)?.into_array(rows.batch.num_rows())?;
+                let Some(mask) = value.as_any().downcast_ref::<BooleanArray>() else {
+                    bail!("HAVING condition is not a boolean");
+                };
+                // A NULL condition does not keep the key (three-valued logic).
+                let mask = match mask.nulls() {
+                    Some(_) => datafusion::arrow::compute::prep_null_mask_filter(mask),
+                    None => mask.clone(),
+                };
+                present = Some(match present {
+                    Some(p) => datafusion::arrow::compute::and(&p, &mask)?,
+                    None => mask,
+                });
+                continue;
+            }
+            rows = self.run(j, rows, store, j == last)?;
+        }
+        let Op::Group(group) = &mut self.ops[i] else {
+            unreachable!()
+        };
+        let (indexes, deleted) = group.settle(&rows.batch, present.as_ref())?;
+        if indexes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Changes {
+            batch: datafusion::arrow::compute::take_record_batch(&rows.batch, &indexes)?,
+            deleted: Some(deleted),
+        }))
+    }
+
+    fn run_from(&mut self, start: usize, mut rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
         let last = self.ops.len() - 1;
         let mut i = start;
         while i < self.ops.len() {
@@ -399,6 +469,27 @@ impl Pipeline {
             }
             if self.ops[i].buffers() {
                 return self.buffer(i, rows, store);
+            }
+            if matches!(self.ops[i], Op::Group(_)) {
+                let table = self.group_table(i);
+                let watermark = self.watermark;
+                let eval = match &rows.times {
+                    Some(times) => event_time::batch_with(&rows.batch, times)?,
+                    None => rows.batch.clone(),
+                };
+                let Op::Group(group) = &mut self.ops[i] else {
+                    unreachable!()
+                };
+                let evaluated = group.process(
+                    &rows.batch,
+                    &eval,
+                    rows.times.as_ref(),
+                    rows.watermarks.as_ref(),
+                    watermark,
+                    store,
+                    &table,
+                )?;
+                return Ok(self.finish_group(i, evaluated, store)?.into_iter().collect());
             }
             if self.ops[i].row_wise() {
                 // One row at a time through the stateful run, in input order. Known
@@ -444,13 +535,16 @@ impl Pipeline {
             rows = self.run(i, rows, store, i == last)?;
             i += 1;
         }
-        Ok(vec![rows.batch])
+        Ok(vec![Changes {
+            batch: rows.batch,
+            deleted: None,
+        }])
     }
 
     /// Give rows to buffering operator `i`. Each row is judged against the watermark
     /// before it, so where that rises far enough to close a window, the windows are
     /// emitted before the row is added.
-    fn buffer(&mut self, i: usize, rows: Rows, store: &mut StateStore) -> Result<Vec<RecordBatch>> {
+    fn buffer(&mut self, i: usize, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
         let times = rows
             .times
             .as_ref()
@@ -581,8 +675,10 @@ impl Pipeline {
                     .try_into()
                     .map_err(|_| anyhow!("window state of INSERT INTO {} is damaged", self.sink))?,
             );
-            // A maintained GROUP BY loads its groups from the store as it meets them.
+            // A maintained GROUP BY loads its groups from the store as it meets them, and
+            // its scheduled changes now.
             let rows = || -> Result<_> { window::decode_rows(&store.meta(&key)?.unwrap_or_default()) };
+            let table = self.group_table(i);
             match &mut self.ops[i] {
                 Op::Window(w) => {
                     w.restore(rows()?)?;
@@ -592,7 +688,10 @@ impl Pipeline {
                     g.restore(rows()?)?;
                     g.resume_arrivals(next_arrival);
                 }
-                Op::Group(g) => g.resume_arrivals(next_arrival),
+                Op::Group(g) => {
+                    g.resume_arrivals(next_arrival);
+                    g.restore(store, &table)?;
+                }
                 _ => unreachable!(),
             }
         }
@@ -644,18 +743,7 @@ impl Pipeline {
             }
             Op::Merge(merge) => rows.map(merge.apply(batch, rows.times.as_ref(), store)?, |t| Ok(t.clone()))?,
             Op::Unnest(unnest) => unnest.run(&rows)?,
-            Op::Group(_) => {
-                let table = self.group_table(i);
-                let Op::Group(group) = &mut self.ops[i] else {
-                    unreachable!()
-                };
-                // Its rows are aggregates, not events: they carry no event time.
-                Rows {
-                    batch: group.process(batch, &eval, rows.times.as_ref(), store, &table)?,
-                    times: None,
-                    watermarks: None,
-                }
-            }
+            Op::Group(_) | Op::Having(_) => unreachable!("run through finish_group"),
             Op::Window(_) | Op::GroupBy(_) => unreachable!("windows buffer rows"),
         })
     }
@@ -827,8 +915,14 @@ impl Builder<'_> {
             }
             LogicalPlan::Filter(filter) => {
                 let source = self.build(&filter.input, ops)?;
-                self.only_projections_follow("a WHERE or HAVING")?;
-                ops.push(Op::Filter(self.compile(&filter.predicate, filter.input.schema())?));
+                let predicate = self.compile(&filter.predicate, filter.input.schema())?;
+                if self.updated.is_some() {
+                    // HAVING on a continuously updated GROUP BY: keys enter and leave.
+                    self.watch(&filter.predicate, filter.input.schema(), ops)?;
+                    ops.push(Op::Having(predicate));
+                } else {
+                    ops.push(Op::Filter(predicate));
+                }
                 Ok(source)
             }
             LogicalPlan::Projection(projection) => {
@@ -838,6 +932,16 @@ impl Builder<'_> {
                     .iter()
                     .map(|e| self.compile(e, projection.input.schema()))
                     .collect::<Result<Vec<_>>>()?;
+                if self.post_group.is_some() {
+                    let mut defs = Vec::with_capacity(projection.expr.len());
+                    for e in &projection.expr {
+                        self.watch(e, projection.input.schema(), ops)?;
+                        defs.push(self.inline(e, projection.input.schema())?);
+                    }
+                    if let Some((_, _, current)) = &mut self.post_group {
+                        *current = defs;
+                    }
+                }
                 ops.push(Op::Project {
                     exprs,
                     schema: Arc::new(projection.schema.as_arrow().clone()),
@@ -897,13 +1001,52 @@ impl Builder<'_> {
             }
             keys.push(self.compile(group, input)?);
         }
-        for expr in &aggregate.aggr_expr {
+        // A continuously updated GROUP BY keeps FILTER conditions on the event's time
+        // current: they become ranges of trigger times (crate::clock), and the rest of
+        // the FILTER stays with the aggregate.
+        let maintained = kind.is_none() && window_key.is_none();
+        let mut aggr_exprs = aggregate.aggr_expr.clone();
+        let mut ranges: Vec<Option<Vec<RangeTerm>>> = Vec::with_capacity(aggr_exprs.len());
+        for expr in &mut aggr_exprs {
+            let inner = match expr {
+                Expr::Alias(alias) => alias.expr.as_mut(),
+                other => other,
+            };
+            let clocked = match inner {
+                Expr::AggregateFunction(f) if maintained => {
+                    f.params.filter.as_ref().is_some_and(|w| event_time::uses(w))
+                }
+                _ => false,
+            };
+            if !clocked {
+                ranges.push(None);
+                continue;
+            }
+            self.check_event_time()?;
+            let Expr::AggregateFunction(f) = inner else {
+                unreachable!()
+            };
+            let (plain, terms) = crate::clock::split_filter(f.params.filter.as_ref().expect("checked"))?;
+            f.params.filter = plain.map(Box::new);
+            let terms = terms
+                .into_iter()
+                .map(|term| {
+                    crate::json::check(&term.value)?;
+                    Ok(RangeTerm {
+                        value: self.compile(&term.value, input)?,
+                        term,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ranges.push(Some(terms));
+        }
+        for expr in &aggr_exprs {
             if event_time::uses(expr) {
                 self.check_event_time()?;
             }
             crate::json::check(expr)?;
         }
-        let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input, self.event_time)?;
+        let aggregates = window::Aggregates::compile(self.state, &aggr_exprs, input, self.event_time)?;
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
         let op = match (kind, window_key) {
             (Some(kind), _) => Op::Window(WindowAggregate::new(kind, keys, window_at, aggregates, schema)),
@@ -918,10 +1061,15 @@ impl Builder<'_> {
                     .iter()
                     .map(|g| g.get_type(input.as_ref()))
                     .collect::<datafusion::common::Result<Vec<_>>>()?;
-                let group = GroupAggregate::new(keys, key_types, aggregates, schema, CACHE_GROUPS)?;
+                let group = GroupAggregate::new(keys, key_types, aggregates, ranges, schema, CACHE_GROUPS)?;
                 self.updated = Some(aggregate.group_expr.len());
-                // Its rows are aggregates, not events: they carry no event time.
-                self.event_time = false;
+                // Its rows carry the time each key was evaluated as of, which
+                // EVENT_TIMESTAMP() and EVENT_DATE() read after it.
+                self.post_group = Some((
+                    ops.len(),
+                    aggregate.schema.clone(),
+                    aggregate.schema.columns().into_iter().map(Expr::Column).collect(),
+                ));
                 Op::Group(group)
             }
         };
@@ -930,9 +1078,10 @@ impl Builder<'_> {
         if matches!(op, Op::Group(_)) {
             description.push_str(&format!("\nevent time: {timed}"));
         }
+        let window = !matches!(op, Op::Group(_));
         self.definitions.push((ops.len(), description));
         ops.push(op);
-        self.windowed = true;
+        self.windowed |= window;
         Ok(source)
     }
 
@@ -1045,8 +1194,41 @@ impl Builder<'_> {
             .create_physical_expr(event_time::bind(expr.clone())?, &event_time::schema_with(schema)?)?)
     }
 
+    /// `expr`, over `input` (what is built after a continuously updated GROUP BY), as an
+    /// expression over the GROUP BY's output.
+    fn inline(&self, expr: &Expr, input: &DFSchema) -> Result<Expr> {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        let (_, _, defs) = self.post_group.as_ref().expect("after a GROUP BY");
+        Ok(expr
+            .clone()
+            .transform(|e| match &e {
+                Expr::Column(c) => {
+                    let i = input.index_of_column(c)?;
+                    Ok(Transformed::yes(defs[i].clone()))
+                }
+                _ => Ok(Transformed::no(e)),
+            })?
+            .data)
+    }
+
+    /// Record, for the continuously updated GROUP BY below, each comparison with the
+    /// event's time in `expr` (over `input`): when it flips, the key's row changes.
+    fn watch(&self, expr: &Expr, input: &DFSchema, ops: &mut [Op]) -> Result<()> {
+        if !event_time::uses(expr) {
+            return Ok(());
+        }
+        let inlined = self.inline(expr, input)?;
+        let (g, schema, _) = self.post_group.as_ref().expect("after a GROUP BY");
+        for term in crate::clock::comparisons(&inlined)? {
+            let value = self.state.create_physical_expr(term.value.clone(), schema)?;
+            let Op::Group(group) = &mut ops[*g] else { unreachable!() };
+            group.watch(Watch { value, term });
+        }
+        Ok(())
+    }
+
     /// After a continuously updated GROUP BY, rows are updates of keyed results, so only
-    /// projections (which keep the key) may follow for now.
+    /// projections and HAVING (which keep the key) may follow for now.
     fn only_projections_follow(&self, what: &str) -> Result<()> {
         if self.updated.is_some() {
             bail!("{what} after a continuously updated GROUP BY is not supported yet");
@@ -1056,11 +1238,6 @@ impl Builder<'_> {
 
     /// `EVENT_TIMESTAMP()` and `EVENT_DATE()` need a triggering event with an event time.
     fn check_event_time(&self) -> Result<()> {
-        if self.updated.is_some() {
-            bail!(
-                "EVENT_TIMESTAMP() and EVENT_DATE() are not available on a GROUP BY's output, whose rows are not events"
-            );
-        }
         if !self.event_time {
             bail!("EVENT_TIMESTAMP() and EVENT_DATE() need the source to declare WATERMARK FOR");
         }

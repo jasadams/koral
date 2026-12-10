@@ -12,6 +12,7 @@ use crate::pipeline::{Pipeline, Rows};
 use crate::sql::Job;
 use crate::state::{Offsets, StateStore};
 use anyhow::{Context, Result, bail};
+use datafusion::arrow::array::BooleanArray;
 use datafusion::arrow::compute::concat_batches;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -150,8 +151,24 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 }
                 // One write per poll, however many windows closed.
                 if let Some(first) = out.first() {
-                    let batch = concat_batches(&first.schema(), &out)?;
-                    sinks.get_mut(&pipeline.sink).unwrap().write(&batch).await?;
+                    let batch = concat_batches(&first.batch.schema(), out.iter().map(|c| &c.batch))?;
+                    let deleted = if out.iter().any(|c| c.deleted.is_some()) {
+                        let all: Vec<bool> = out
+                            .iter()
+                            .flat_map(|c| match &c.deleted {
+                                Some(d) => d.iter().map(|v| v == Some(true)).collect::<Vec<_>>(),
+                                None => vec![false; c.batch.num_rows()],
+                            })
+                            .collect();
+                        Some(BooleanArray::from(all))
+                    } else {
+                        None
+                    };
+                    sinks
+                        .get_mut(&pipeline.sink)
+                        .unwrap()
+                        .write(&batch, deleted.as_ref())
+                        .await?;
                     report.rows_written += batch.num_rows() as u64;
                     dirty = true;
                 }
@@ -162,6 +179,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         let due =
             last_checkpoint.elapsed() >= config.checkpoint_interval || pipelines.iter().any(Pipeline::over_capacity);
         if dirty && due {
+            // Offsets count as done only once their output is acknowledged.
+            for sink in sinks.values_mut() {
+                sink.flush().await?;
+            }
             checkpoint(&sources, &mut pipelines, &mut store)?;
             report.checkpoints += 1;
             last_checkpoint = Instant::now();
@@ -175,6 +196,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         if stop.has_changed().unwrap_or(true) && *stop.borrow_and_update() {
             break;
         }
+    }
+    for sink in sinks.values_mut() {
+        sink.flush().await?;
     }
     if dirty {
         checkpoint(&sources, &mut pipelines, &mut store)?;

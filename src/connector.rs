@@ -6,8 +6,8 @@ use crate::sql::TableDef;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
-    TimestampMillisecondArray, new_null_array,
+    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions,
+    StringArray, TimestampMillisecondArray, new_null_array,
 };
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -452,6 +452,8 @@ pub struct KafkaSink {
     /// `PRIMARY KEY (...) NOT ENFORCED`: these columns are each record's key, as JSON,
     /// and choose its partition as Kafka's default partitioner does.
     key: Option<Vec<usize>>,
+    /// The last batch's records, being sent.
+    in_flight: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
 impl KafkaSink {
@@ -497,13 +499,21 @@ impl KafkaSink {
             round_robin,
             next_partition: 0,
             key: table.upsert_key.clone(),
+            in_flight: None,
         })
     }
 
-    /// Write a batch and wait until Kafka has acknowledged it.
-    pub async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+    /// Write a batch. Its records are encoded now and sent in the background, so the job
+    /// can process the next batch meanwhile; the previous batch's send finishes first, so
+    /// each partition's records stay in order. [`Self::flush`] waits until everything
+    /// written is acknowledged. `deleted` marks rows whose key is deleted: written as the
+    /// key with no value, as Kafka marks a deleted key.
+    pub async fn write(&mut self, batch: &RecordBatch, deleted: Option<&BooleanArray>) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
+        }
+        if deleted.is_some_and(|d| d.true_count() > 0) && self.key.is_none() {
+            bail!("table {}: deletes need a PRIMARY KEY", self.table);
         }
         let values = match self.format {
             Format::Json => encode_json(batch)?,
@@ -517,7 +527,12 @@ impl KafkaSink {
             None => vec![None; batch.num_rows()],
         };
         let mut by_partition: BTreeMap<i32, Vec<Record>> = BTreeMap::new();
-        for (value, key) in values.into_iter().zip(keys) {
+        for (i, (value, key)) in values.into_iter().zip(keys).enumerate() {
+            let value = if deleted.is_some_and(|d| d.value(i)) {
+                None
+            } else {
+                value
+            };
             let partition = match &key {
                 Some(key) => (murmur2(key) & 0x7fff_ffff) as i32 % self.partitions,
                 None => {
@@ -535,27 +550,42 @@ impl KafkaSink {
                 value,
             });
         }
+        self.flush().await?;
         // Partitions are written concurrently; each partition's records stay in order.
-        let writes = by_partition.into_iter().map(|(partition, records)| {
-            let (client, topic) = (self.client.clone(), self.topic.clone());
-            async move {
-                // Stay well under the broker's default 1 MB message size limit.
-                let mut start = 0;
-                let mut size = 0;
-                for (i, r) in records.iter().enumerate() {
-                    let len = r.value.as_ref().map_or(0, |v| v.len()) + r.key.as_ref().map_or(0, |k| k.len()) + 32;
-                    if size + len > PRODUCE_BATCH_BYTES && i > start {
-                        client.produce(&topic, partition, &records[start..i]).await?;
-                        start = i;
-                        size = 0;
+        let writes: Vec<_> = by_partition
+            .into_iter()
+            .map(|(partition, records)| {
+                let (client, topic) = (self.client.clone(), self.topic.clone());
+                async move {
+                    // Stay well under the broker's default 1 MB message size limit.
+                    let mut start = 0;
+                    let mut size = 0;
+                    for (i, r) in records.iter().enumerate() {
+                        let len = r.value.as_ref().map_or(0, |v| v.len()) + r.key.as_ref().map_or(0, |k| k.len()) + 32;
+                        if size + len > PRODUCE_BATCH_BYTES && i > start {
+                            client.produce(&topic, partition, &records[start..i]).await?;
+                            start = i;
+                            size = 0;
+                        }
+                        size += len;
                     }
-                    size += len;
+                    client.produce(&topic, partition, &records[start..]).await?;
+                    Ok::<_, anyhow::Error>(())
                 }
-                client.produce(&topic, partition, &records[start..]).await?;
-                Ok::<_, anyhow::Error>(())
-            }
-        });
-        futures::future::try_join_all(writes).await?;
+            })
+            .collect();
+        self.in_flight = Some(tokio::spawn(async move {
+            futures::future::try_join_all(writes).await?;
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Wait until every record written has been acknowledged by Kafka.
+    pub async fn flush(&mut self) -> Result<()> {
+        if let Some(sending) = self.in_flight.take() {
+            sending.await.map_err(|e| anyhow!("writing to {}: {e}", self.table))??;
+        }
         Ok(())
     }
 }

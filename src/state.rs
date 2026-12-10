@@ -136,6 +136,24 @@ impl StateStore {
         }
     }
 
+    /// Every committed row of a table, in key order.
+    pub fn scan(&self, table: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let txn = self.db.begin_read()?;
+        let name = table_name(table);
+        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(&name);
+        let t = match txn.open_table(definition) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for entry in t.iter()? {
+            let (k, v) = entry?;
+            out.push((k.value().to_vec(), v.value().to_vec()));
+        }
+        Ok(out)
+    }
+
     /// Read several keys of one table in a single read transaction.
     pub fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
         let txn = self.db.begin_read()?;
@@ -257,7 +275,8 @@ pub fn encode(values: &[ScalarValue]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn encode_one(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {
+/// Append one value's encoding to `out`.
+pub fn encode_one(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {
     if value.is_null() {
         out.push(0);
         return Ok(());
@@ -354,7 +373,8 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     Ok(head)
 }
 
-fn decode_one(bytes: &mut &[u8], data_type: &DataType) -> Result<ScalarValue> {
+/// Read one value of type `data_type` from the front of `bytes`.
+pub fn decode_one(bytes: &mut &[u8], data_type: &DataType) -> Result<ScalarValue> {
     use datafusion::arrow::array::{ArrayRef, LargeListArray, ListArray, StructArray, new_empty_array};
     use datafusion::arrow::buffer::OffsetBuffer;
     use std::sync::Arc;

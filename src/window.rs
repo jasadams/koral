@@ -240,57 +240,104 @@ impl Aggregates {
         Ok(())
     }
 
-    /// Add the rows `offset..offset + len` of inputs whose rows are grouped by key, in
-    /// one call per accumulator. A FILTER admits only rows where it is TRUE.
-    pub(crate) fn update_range(
-        accumulators: &mut [Box<dyn Accumulator>],
-        inputs: &[Inputs],
-        offset: usize,
-        len: usize,
-    ) -> Result<()> {
-        for (acc, input) in accumulators.iter_mut().zip(inputs) {
-            let values: Vec<ArrayRef> = input.values.iter().map(|v| v.slice(offset, len)).collect();
-            match &input.filter {
-                None => acc.update_batch(&values)?,
-                Some(f) => {
-                    // NULL counts as false.
-                    let mask = f.slice(offset, len);
-                    let mask = match mask.nulls() {
-                        Some(_) => datafusion::arrow::compute::prep_null_mask_filter(&mask),
-                        None => mask,
-                    };
-                    if mask.true_count() == 0 {
-                        continue;
-                    }
-                    let values = values
-                        .iter()
-                        .map(|v| datafusion::arrow::compute::filter(v, &mask))
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    acc.update_batch(&values)?;
+    /// Add rows `offset..offset + len` of one aggregate's inputs to its accumulator.
+    /// A FILTER admits only rows where it is TRUE.
+    pub(crate) fn update_one(acc: &mut Box<dyn Accumulator>, input: &Inputs, offset: usize, len: usize) -> Result<()> {
+        let values: Vec<ArrayRef> = input.values.iter().map(|v| v.slice(offset, len)).collect();
+        match &input.filter {
+            None => acc.update_batch(&values)?,
+            Some(f) => {
+                // NULL counts as false.
+                let mask = f.slice(offset, len);
+                let mask = match mask.nulls() {
+                    Some(_) => datafusion::arrow::compute::prep_null_mask_filter(&mask),
+                    None => mask,
+                };
+                if mask.true_count() == 0 {
+                    return Ok(());
                 }
+                let values = values
+                    .iter()
+                    .map(|v| datafusion::arrow::compute::filter(v, &mask))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                acc.update_batch(&values)?;
             }
         }
         Ok(())
     }
 
-    /// Reorder every input's rows by `indices` (the batch's rows grouped by key).
-    pub(crate) fn take_inputs(inputs: Vec<Inputs>, indices: &UInt32Array) -> Result<Vec<Inputs>> {
-        inputs
-            .into_iter()
-            .map(|i| {
-                Ok(Inputs {
-                    values: i
-                        .values
-                        .iter()
-                        .map(|v| datafusion::arrow::compute::take(v, indices, None))
-                        .collect::<std::result::Result<_, _>>()?,
-                    filter: i
-                        .filter
-                        .map(|f| datafusion::arrow::compute::take(&f, indices, None).map(|a| a.as_boolean().clone()))
-                        .transpose()?,
-                })
-            })
-            .collect()
+    /// Reorder one aggregate's inputs by `indices`.
+    pub(crate) fn take_input(input: &Inputs, indices: &UInt32Array) -> Result<Inputs> {
+        Ok(Inputs {
+            values: input
+                .values
+                .iter()
+                .map(|v| datafusion::arrow::compute::take(v, indices, None))
+                .collect::<std::result::Result<_, _>>()?,
+            filter: input
+                .filter
+                .as_ref()
+                .map(|f| datafusion::arrow::compute::take(f, indices, None).map(|a| a.as_boolean().clone()))
+                .transpose()?,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.funcs.len()
+    }
+
+    /// A new accumulator for aggregate `a`.
+    pub(crate) fn create(&self, a: usize) -> Result<Box<dyn Accumulator>> {
+        Ok(self.funcs[a].create_accumulator()?)
+    }
+
+    /// The types of aggregate `a`'s state values.
+    pub(crate) fn state_types_of(&self, a: usize) -> Result<Vec<DataType>> {
+        Ok(self.funcs[a]
+            .state_fields()?
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect())
+    }
+
+    /// Aggregate `a`'s state, leaving the accumulator usable (see [`Self::state`]).
+    pub(crate) fn state_one(&self, a: usize, acc: &mut Box<dyn Accumulator>) -> Result<Vec<ScalarValue>> {
+        let state = acc.state()?;
+        let arrays = state
+            .iter()
+            .map(|v| v.to_array())
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        let mut rebuilt = self.create(a)?;
+        rebuilt.merge_batch(&arrays)?;
+        *acc = rebuilt;
+        Ok(state)
+    }
+
+    /// Merge `from` into `into`, both accumulators of aggregate `a`.
+    pub(crate) fn merge_one(
+        &self,
+        a: usize,
+        into: &mut Box<dyn Accumulator>,
+        from: &mut Box<dyn Accumulator>,
+    ) -> Result<()> {
+        let arrays = self
+            .state_one(a, from)?
+            .iter()
+            .map(|v| v.to_array())
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        into.merge_batch(&arrays)?;
+        Ok(())
+    }
+
+    /// Aggregate `a`'s accumulator restored from its state.
+    pub(crate) fn restore_one(&self, a: usize, state: &[ScalarValue]) -> Result<Box<dyn Accumulator>> {
+        let arrays = state
+            .iter()
+            .map(|v| v.to_array())
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        let mut acc = self.create(a)?;
+        acc.merge_batch(&arrays)?;
+        Ok(acc)
     }
 
     /// The type of each value [`Self::state`] returns, in order.
