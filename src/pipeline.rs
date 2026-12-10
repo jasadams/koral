@@ -471,7 +471,9 @@ impl Pipeline {
         // rows are in the format of the operators that follow), and a join's through the
         // join's shape, so its definition covers the whole query, and the MERGE that
         // reads its result.
-        let mut query = plan.display_indent_schema().to_string();
+        // The sink is part of it: swapping two INSERTs of one query would otherwise give
+        // each the other's state and logged keys.
+        let mut query = format!("sink: {}\n{}", sink.name, plan.display_indent_schema());
         if let Some(merged) = &pipeline.merged {
             query.push_str(&format!("\nmerge:\n{}", merged.merge.definition));
         }

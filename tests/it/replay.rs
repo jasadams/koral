@@ -638,3 +638,69 @@ async fn a_merge_step_that_sends_nothing_logs_nothing() {
     let store = koral::state::StateStore::open(dir.path()).unwrap();
     assert_eq!(store.written("0.0").unwrap().len(), 1, "only b was sent");
 }
+
+/// Two INSERTs of one stateful query into different sinks, in either order.
+fn two_sinks(input: &str, first: (&str, &str), second: (&str, &str), bounded: bool) -> String {
+    let b = broker();
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    let sink = |name: &str, topic: &str| {
+        format!(
+            "CREATE TABLE {name} (k STRING, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{topic}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');"
+        )
+    };
+    format!(
+        "CREATE TABLE events (k STRING NOT NULL, page STRING NOT NULL, v BIGINT NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+         {} {}
+         INSERT INTO {} SELECT k, SUM(v) AS total FROM events GROUP BY k;
+         INSERT INTO {} SELECT k, SUM(v) AS total FROM events GROUP BY k;",
+        sink("x", first.1),
+        sink("y", second.1),
+        first.0,
+        second.0
+    )
+}
+
+/// INSERTs whose queries are the same but whose sinks are swapped are not the INSERTs
+/// that stored the state (or logged the keys): refused, after a checkpoint and after a
+/// crash that logged keys.
+#[tokio::test]
+async fn swapped_inserts_with_identical_queries_are_refused() {
+    for clean in [true, false] {
+        let client = Client::new(&broker());
+        let (input, x, y) = (topic("events"), topic("x"), topic("y"));
+        for t in [&input, &x, &y] {
+            create_topic(t, 1).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        produce_json(&client, &input, &[event("a", "p", 10)]).await;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&two_sinks(&input, ("x", &x), ("y", &y), false))
+            .await
+            .unwrap();
+        let config = config(dir.path(), if clean { 100 } else { 3_600_000 });
+        let running = tokio::spawn(async move { koral::run(plan, &config, stopped).await });
+        let held = state(&[("a", json!({"k": "a", "total": 10}))]);
+        until(&client, &x, &held).await;
+        until(&client, &y, &held).await;
+        if clean {
+            stop.send(true).unwrap();
+            running.await.unwrap().unwrap();
+        } else {
+            running.abort();
+            let _ = running.await;
+        }
+        let error = refusal(&two_sinks(&input, ("y", &y), ("x", &x), true), dir.path()).await;
+        assert!(
+            error.contains("its query changed since its state was stored")
+                && error.contains("needs a new state directory"),
+            "clean {clean}: {error}"
+        );
+    }
+}
