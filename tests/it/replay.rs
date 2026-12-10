@@ -275,3 +275,73 @@ async fn after_a_restart_a_key_is_written_once_and_then_skipped_while_unchanged(
         );
     }
 }
+
+/// A crash before the job's first checkpoint: the restart reads everything again, and a
+/// key the sink holds a row for (b, which the replay finds absent, and a, whose sum
+/// returns to what the sink held first) must not stay stale.
+#[tokio::test]
+async fn a_crash_before_the_first_checkpoint_leaves_no_stale_row() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("totals"));
+    create_topic(&input, 1).await;
+    create_topic(&output, 1).await;
+    let script = |bounded| {
+        script(
+            &input,
+            &output,
+            bounded,
+            "k STRING, total BIGINT",
+            "",
+            "SELECT k, SUM(v) AS total FROM events GROUP BY k HAVING SUM(v) > 0",
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // Never checkpoints: the sink holds a and b, and the job dies.
+    produce_json(&client, &input, &[event("a", "p", 10), event("b", "p", 5)]).await;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let plan = koral::plan(&script(false)).await.unwrap();
+    let never = config(dir.path(), 3_600_000);
+    let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
+    until(
+        &client,
+        &output,
+        &state(&[
+            ("a", json!({"k": "a", "total": 10})),
+            ("b", json!({"k": "b", "total": 5})),
+        ]),
+    )
+    .await;
+    running.abort();
+    let _ = running.await;
+
+    // The restart has no checkpoint, so it reads from the start: b ends absent.
+    produce_json(&client, &input, &[event("b", "p", -5)]).await;
+    run_bounded(&script(true), dir.path()).await;
+    assert_eq!(
+        sink_state(&client, &output).await,
+        state(&[("a", json!({"k": "a", "total": 10}))])
+    );
+}
+
+/// A job's first run, with no earlier run of it, writes nothing extra: a key that is
+/// never in the result is not deleted.
+#[tokio::test]
+async fn a_first_run_writes_no_deletes_for_keys_that_were_never_in_the_result() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("totals"));
+    create_topic(&input, 1).await;
+    create_topic(&output, 1).await;
+    produce_json(&client, &input, &[event("a", "p", 10), event("b", "p", -5)]).await;
+    let script = script(
+        &input,
+        &output,
+        true,
+        "k STRING, total BIGINT",
+        "",
+        "SELECT k, SUM(v) AS total FROM events GROUP BY k HAVING SUM(v) > 0",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bounded(&script, dir.path()).await;
+    assert_eq!(report.rows_written, 1, "only a is written");
+}

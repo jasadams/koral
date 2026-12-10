@@ -975,6 +975,20 @@ impl Pipeline {
         keys
     }
 
+    /// An earlier run of the job has started (see [`GroupAggregate::restart`]).
+    pub fn restart(&mut self) {
+        if let Some(join) = &mut self.join {
+            for side in &mut join.sides {
+                side.restart();
+            }
+        }
+        for op in &mut self.ops {
+            if let Op::Group(g) = op {
+                g.restart();
+            }
+        }
+    }
+
     /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.
     pub fn set_group_cache(&mut self, groups: usize) {
         if let Some(join) = &mut self.join {

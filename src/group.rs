@@ -1564,9 +1564,15 @@ impl GroupAggregate {
         format!("{table}/due")
     }
 
+    /// An earlier run of the job has started, so the sink may hold rows this run does not
+    /// know of, even when no checkpoint exists.
+    pub fn restart(&mut self) {
+        self.restarted = true;
+    }
+
     /// Load the scheduled changes stored by the last checkpoint.
     pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        self.restarted = true;
+        self.restart();
         let stored = store.scan(&Self::due_table(table))?;
         if stored.is_empty() {
             return Ok(());
