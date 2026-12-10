@@ -114,6 +114,8 @@ impl Native {
             Native::Count => {
                 let valid = values.as_boolean();
                 s.n += match mask {
+                    // A group's few rows are counted one by one; slicing costs more.
+                    None if len <= 64 => (offset..offset + len).filter(|&r| valid.value(r)).count() as u64,
                     None => valid.slice(offset, len).true_count() as u64,
                     Some(m) => (offset..offset + len)
                         .filter(|&r| valid.value(r) && m.is_valid(r) && m.value(r))

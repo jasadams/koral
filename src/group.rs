@@ -201,7 +201,9 @@ enum AggState {
 #[derive(Default)]
 struct Ranged {
     /// One accumulator per range, ordered by range.
-    buckets: BTreeMap<Range, Acc>,
+    /// One state per range, ordered by range (a key holds a few: a vector is quicker
+    /// to search and walk than a tree).
+    buckets: Vec<(Range, Acc)>,
     /// The combination of the buckets in range at the last evaluation.
     current: Option<Current>,
 }
@@ -265,10 +267,14 @@ impl Ranged {
         offset: usize,
         len: usize,
     ) -> Result<()> {
-        let (bucket, new) = match self.buckets.entry(range) {
-            std::collections::btree_map::Entry::Occupied(e) => (e.into_mut(), false),
-            std::collections::btree_map::Entry::Vacant(e) => (e.insert(aggregates.create(a)?), true),
+        let (i, new) = match self.buckets.binary_search_by(|(r, _)| r.cmp(&range)) {
+            Ok(i) => (i, false),
+            Err(i) => {
+                self.buckets.insert(i, (range, aggregates.create(a)?));
+                (i, true)
+            }
         };
+        let bucket = &mut self.buckets[i].1;
         aggregates.update(a, bucket, input, offset, len)?;
         let Some(current) = &mut self.current else {
             return Ok(());
@@ -301,32 +307,32 @@ impl Ranged {
     /// Drop every bucket whose range ended by `watermark` (at checkpoints: the hot path
     /// uses [`Self::prune`]).
     fn prune_all(&mut self, watermark: i64) {
-        let before = self.buckets.len();
-        self.buckets
-            .retain(|range, _| range.1 > watermark || range.1 == i64::MAX);
-        if self.buckets.len() != before
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|c| c.set.iter().any(|r| !self.buckets.contains_key(r)))
-        {
+        let live = |range: &Range| range.1 > watermark || range.1 == i64::MAX;
+        if self.current.as_ref().is_some_and(|c| c.set.iter().any(|r| !live(r))) {
             self.current = None;
         }
+        self.buckets.retain(|(range, _)| live(range));
     }
 
     /// Drop buckets whose range ended by `watermark`, oldest first (a bucket left behind
     /// a live one is never counted again, so it only waits for [`Self::prune_all`]).
     fn prune(&mut self, watermark: i64) {
-        while let Some((range, _)) = self.buckets.first_key_value() {
-            if range.1 > watermark || range.1 == i64::MAX {
-                break;
-            }
-            let range = *range;
-            self.buckets.remove(&range);
-            if self.current.as_ref().is_some_and(|c| c.set.contains(&range)) {
-                self.current = None;
-            }
+        let ended = self
+            .buckets
+            .iter()
+            .take_while(|(range, _)| range.1 <= watermark && range.1 != i64::MAX)
+            .count();
+        if ended == 0 {
+            return;
         }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|c| self.buckets[..ended].iter().any(|(r, _)| c.set.contains(r)))
+        {
+            self.current = None;
+        }
+        self.buckets.drain(..ended);
     }
 }
 
@@ -361,7 +367,7 @@ impl Slot {
         let mut last = None;
         for a in &self.aggs {
             if let AggState::Ranged(r) = a {
-                for &(lo, hi) in r.buckets.keys() {
+                for &((lo, hi), _) in &r.buckets {
                     for t in [lo, hi] {
                         if finite(&t) && t > self.as_of && t <= by && last.is_none_or(|l| t > l) {
                             last = Some(t);
@@ -706,22 +712,19 @@ impl GroupAggregate {
                 .iter()
                 .map(|t| clock_values(&t.value, &t.term, eval))
                 .collect::<Result<Vec<_>>>()?;
-            // Rows whose values are all known, by group, then by values (row indexes,
-            // compared in place).
-            let mut sorted: Vec<u32> = (0..n as u32)
-                .filter(|&r| values.iter().all(|v| v[r as usize].is_some()))
-                .collect();
-            let key = |r: u32| {
-                (
-                    group_of[r as usize],
-                    values.iter().map(move |v| v[r as usize].expect("known")),
-                )
-            };
-            sorted.sort_unstable_by(|&x, &y| {
-                let (gx, vx) = key(x);
-                let (gy, vy) = key(y);
-                gx.cmp(&gy).then_with(|| vx.cmp(vy)).then(x.cmp(&y))
-            });
+            // Rows whose values are all known, by group (already in that order), then by
+            // values: each group's few rows sorted on their own.
+            let known = |r: &u32| values.iter().all(|v| v[*r as usize].is_some());
+            let mut sorted: Vec<u32> = Vec::with_capacity(n);
+            for g in 0..groups {
+                let start = sorted.len();
+                sorted.extend(order.values()[offsets[g]..offsets[g + 1]].iter().copied().filter(known));
+                sorted[start..].sort_unstable_by(|&x, &y| {
+                    let vx = values.iter().map(|v| v[x as usize].expect("known"));
+                    let vy = values.iter().map(|v| v[y as usize].expect("known"));
+                    vx.cmp(vy).then(x.cmp(&y))
+                });
+            }
             let same = |x: u32, y: u32| {
                 group_of[x as usize] == group_of[y as usize] && values.iter().all(|v| v[x as usize] == v[y as usize])
             };
@@ -1099,7 +1102,7 @@ impl GroupAggregate {
                     let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
                         bail!("damaged group");
                     };
-                    let mut buckets = BTreeMap::new();
+                    let mut buckets = Vec::with_capacity(n as usize);
                     for _ in 0..n {
                         let (ScalarValue::Int64(Some(lo)), ScalarValue::Int64(Some(hi))) = (
                             state::decode_one(&mut rest, &DataType::Int64)?,
@@ -1107,7 +1110,10 @@ impl GroupAggregate {
                         ) else {
                             bail!("damaged group");
                         };
-                        buckets.insert((lo, hi), self.aggregates.restore(a, &read(&mut rest)?)?);
+                        buckets.push(((lo, hi), self.aggregates.restore(a, &read(&mut rest)?)?));
+                    }
+                    if !buckets.is_sorted_by(|x, y| x.0 < y.0) {
+                        bail!("damaged group");
                     }
                     AggState::Ranged(Box::new(Ranged {
                         buckets,
@@ -1406,7 +1412,7 @@ mod tests {
             let mut slices = Vec::new();
             let mut start = 0;
             while start < rows {
-                let len = (1 + random.below(40) as usize).min(rows - start);
+                let len = (1 + random.below(100) as usize).min(rows - start);
                 slices.push((start, len));
                 start += len;
             }
