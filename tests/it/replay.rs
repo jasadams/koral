@@ -847,3 +847,104 @@ async fn a_log_left_after_a_checkpoint_re_emits_only_the_checkpoints_rows() {
         state(&[("a", json!({"k": "a", "total": 10}))])
     );
 }
+
+fn grouped(input: &str, output: &str, bounded: bool) -> String {
+    script(
+        input,
+        output,
+        bounded,
+        "k STRING, total BIGINT",
+        "",
+        "SELECT k, SUM(v) AS total FROM events GROUP BY k",
+    )
+}
+
+/// Run `grouped` on `dir` to its end (bounded) and return the result, whatever it was.
+async fn restart(input: &str, output: &str, dir: &std::path::Path) -> koral::Result<koral::JobReport> {
+    let plan = koral::plan(&grouped(input, output, true)).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let config = config(dir, 100);
+    tokio::spawn(async move { koral::run(plan, &config, stopped).await })
+        .await
+        .expect("the restart did not panic")
+}
+
+/// A log torn after its header: the next run must not append after the partial record,
+/// or its own keys are lost to the next restart.
+#[tokio::test]
+async fn a_log_torn_after_its_header_is_not_appended_to() {
+    let (input, output) = topics().await;
+    let client = Client::new(&broker());
+    produce_json(&client, &input, &[event("a", "p", 10)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = run_to_a_row(&input, &output, dir.path(), false).await;
+    // The header, and 6 bytes of what follows.
+    let bytes = std::fs::read(&log).unwrap();
+    let header = 8 + u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    std::fs::write(&log, &bytes[..header + 6]).unwrap();
+
+    // The next run replays from the start, writes a and b, and crashes.
+    produce_json(&client, &input, &[event("b", "p", 5)]).await;
+    let plan = koral::plan(&grouped(&input, &output, false)).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let never = config(dir.path(), 3_600_000);
+    let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
+    let both = state(&[
+        ("a", json!({"k": "a", "total": 10})),
+        ("b", json!({"k": "b", "total": 5})),
+    ]);
+    until(&client, &output, &both).await;
+    running.abort();
+    let _ = running.await;
+    assert_eq!(
+        StateStore::open(dir.path()).unwrap().written("0.0").unwrap().len(),
+        2,
+        "the second run's keys a and b are readable"
+    );
+
+    // Its crash is recovered: b's row, which the crash left at 5, ends at 0.
+    produce_json(&client, &input, &[event("b", "p", -5)]).await;
+    restart(&input, &output, dir.path()).await.unwrap();
+    assert_eq!(
+        sink_state(&client, &output).await,
+        state(&[
+            ("a", json!({"k": "a", "total": 10})),
+            ("b", json!({"k": "b", "total": 0}))
+        ])
+    );
+    assert!(!log.exists());
+}
+
+/// What a crash leaves after the last synced append: the restart reads what came before,
+/// does not panic, and removes the log.
+async fn a_bad_tail_is_dropped(tail: &[u8]) {
+    let (input, output) = topics().await;
+    let client = Client::new(&broker());
+    produce_json(&client, &input, &[event("a", "p", 10)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = run_to_a_row(&input, &output, dir.path(), false).await;
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    std::io::Write::write_all(&mut file, tail).unwrap();
+    drop(file);
+    produce_json(&client, &input, &[event("a", "p", -10)]).await;
+    restart(&input, &output, dir.path()).await.unwrap();
+    // a's events add up to 0.
+    assert_eq!(
+        sink_state(&client, &output).await,
+        state(&[("a", json!({"k": "a", "total": 0}))])
+    );
+    assert!(!log.exists());
+}
+
+#[tokio::test]
+async fn a_zero_filled_tail_in_the_log_is_dropped() {
+    a_bad_tail_is_dropped(&[0u8; 8]).await;
+}
+
+#[tokio::test]
+async fn a_garbage_tail_in_the_log_is_dropped() {
+    // A length that fits, with a checksum that does not match.
+    a_bad_tail_is_dropped(&[4, 0, 0, 0, 9, 9, 9, 9, 1, 2, 3, 4]).await;
+    // And a length that does not.
+    a_bad_tail_is_dropped(&[0xAB; 40]).await;
+}

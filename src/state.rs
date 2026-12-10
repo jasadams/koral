@@ -220,22 +220,29 @@ impl StateStore {
         let mut bytes = Vec::new();
         let created = !self.logs.contains_key(insert);
         if created {
+            let first = !self.log_dir().exists();
             std::fs::create_dir_all(self.log_dir())?;
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(self.log_path(insert))
                 .with_context(|| format!("open the log of written keys of INSERT {insert}"))?;
-            // A log left by a run that crashed between its checkpoint and clearing it is
-            // cleared at start, so a file here is new or empty.
-            if file.metadata()?.len() == 0 {
-                push_record(&mut bytes, query.as_bytes());
-            }
+            // A restart removes every log, so a file here is new: every run starts its
+            // logs afresh and never appends after a bad tail.
+            push_record(&mut bytes, query.as_bytes());
             self.logs.insert(insert.to_string(), file);
+            if first {
+                // The directory itself must survive a crash too.
+                File::open(&self.dir)?.sync_all()?;
+            }
         }
+        let mut append = Vec::new();
+        append.extend_from_slice(&(keys.len() as u32).to_le_bytes());
         for key in keys {
-            push_record(&mut bytes, key);
+            append.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            append.extend_from_slice(key);
         }
+        push_record(&mut bytes, &append);
         let file = self.logs.get_mut(insert).expect("opened above");
         file.write_all(&bytes)?;
         file.sync_data()?;
@@ -616,14 +623,37 @@ impl WithString for ScalarValue {
 /// A log's query and its keys.
 type Log = (String, Vec<Vec<u8>>);
 
-fn push_record(out: &mut Vec<u8>, record: &[u8]) {
-    out.extend_from_slice(&(record.len() as u32).to_le_bytes());
-    out.extend_from_slice(record);
+/// One record: the payload's length, a CRC32C over that length and the payload, the
+/// payload. A header's payload is the query; an append's is a key count and, for each
+/// key, its length and bytes. One append is one record, so it is whole or not there.
+fn push_record(out: &mut Vec<u8>, payload: &[u8]) {
+    let len = (payload.len() as u32).to_le_bytes();
+    out.extend_from_slice(&len);
+    out.extend_from_slice(&crc32c::crc32c_append(crc32c::crc32c(&len), payload).to_le_bytes());
+    out.extend_from_slice(payload);
 }
 
-/// A log's query and its keys, each once and in key order. `None` if it holds no complete
-/// header. A last record cut short is ignored: the process died while writing it, before
-/// the sync that precedes the send, so its rows were never sent.
+/// The next whole record of `rest` (advancing it), or `None` where one is cut short,
+/// empty (the zeros some filesystems leave where an unsynced append was) or fails its
+/// checksum.
+fn next_record<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (head, tail) = rest.split_first_chunk::<8>()?;
+    let len_bytes: [u8; 4] = head[..4].try_into().ok()?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    let crc = u32::from_le_bytes(head[4..].try_into().ok()?);
+    let payload = tail.get(..len)?;
+    if len == 0 || crc32c::crc32c_append(crc32c::crc32c(&len_bytes), payload) != crc {
+        return None;
+    }
+    *rest = &tail[len..];
+    Some(payload)
+}
+
+/// A log's query and its keys, each once and in key order, from the records before the
+/// first that is cut short or fails its checksum. `None` if the header is not whole:
+/// nothing was sent after the first append's sync without a valid header, so such a log
+/// holds no keys whose rows could be in the sink. Dropping a bad tail is right for the
+/// same reason: only appends that were synced were followed by sends.
 fn read_log(path: &Path) -> Result<Option<Log>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -631,20 +661,37 @@ fn read_log(path: &Path) -> Result<Option<Log>> {
         Err(e) => return Err(e.into()),
     };
     let mut rest = bytes.as_slice();
-    let mut next = || -> Option<&[u8]> {
-        let (len, tail) = rest.split_first_chunk::<4>()?;
-        let len = u32::from_le_bytes(*len) as usize;
-        let record = tail.get(..len)?;
-        rest = &tail[len..];
-        Some(record)
-    };
-    let Some(header) = next() else {
+    let Some(header) = next_record(&mut rest) else {
         return Ok(None);
     };
-    let query = String::from_utf8(header.to_vec()).context("a log of written keys is damaged")?;
+    let Ok(query) = String::from_utf8(header.to_vec()) else {
+        return Ok(None);
+    };
     let mut keys = std::collections::BTreeSet::new();
-    while let Some(key) = next() {
-        keys.insert(key.to_vec());
+    while let Some(mut append) = next_record(&mut rest) {
+        // A record whose contents do not parse is as bad as a failed checksum.
+        let Some((count, tail)) = append.split_first_chunk::<4>() else {
+            break;
+        };
+        append = tail;
+        let mut batch = Vec::new();
+        let mut whole = true;
+        for _ in 0..u32::from_le_bytes(*count) {
+            let Some((len, tail)) = append.split_first_chunk::<4>() else {
+                whole = false;
+                break;
+            };
+            let Some(key) = tail.get(..u32::from_le_bytes(*len) as usize) else {
+                whole = false;
+                break;
+            };
+            append = &tail[key.len()..];
+            batch.push(key.to_vec());
+        }
+        if !whole || !append.is_empty() {
+            break;
+        }
+        keys.extend(batch);
     }
     Ok(Some((query, keys.into_iter().collect())))
 }

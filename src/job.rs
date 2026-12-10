@@ -134,8 +134,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         for sink in sinks.values_mut() {
             sink.flush().await?;
         }
-        store.clear_written()?;
     }
+    // Every log goes, valid keys or not: this run starts fresh files, and never appends
+    // after the bad tail of a crashed run's.
+    store.clear_written()?;
     tracing::info!(sources = sources.len(), sinks = sinks.len(), "job started");
 
     let mut last_checkpoint = Instant::now();
