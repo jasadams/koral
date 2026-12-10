@@ -9,7 +9,9 @@
 //! checkpoint holds while the sink holds another.
 
 use crate::kafka::{broker, config, create_topic, produce_json, run_bounded, topic};
+use crate::windows::{MIN, SOURCE, pipeline, rows};
 use koral::kafka::{Client, StartOffset};
+use koral::state::StateStore;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -703,4 +705,45 @@ async fn swapped_inserts_with_identical_queries_are_refused() {
             "clean {clean}: {error}"
         );
     }
+}
+
+/// A key written in many steps between checkpoints is logged once, and a step whose keys
+/// are all logged commits nothing; after a checkpoint the key is logged again.
+#[tokio::test]
+async fn a_key_written_in_many_steps_is_logged_once_per_checkpoint() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         INSERT INTO out SELECT k, SUM(v) AS total FROM events GROUP BY k;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let step = |pipeline: &mut koral::pipeline::Pipeline, store: &mut StateStore, batch: &[(&str, i64, i64)]| {
+        pipeline.process(rows(batch), store).unwrap();
+        let written = pipeline.take_written();
+        pipeline.log_written(store, written).unwrap()
+    };
+    // Each step changes a's total, so a is written every step.
+    assert_eq!(step(&mut pipeline, &mut store, &[("a", 1, MIN)]), 1);
+    assert_eq!(
+        step(&mut pipeline, &mut store, &[("a", 1, 2 * MIN)]),
+        0,
+        "no new key: no commit"
+    );
+    assert_eq!(step(&mut pipeline, &mut store, &[("a", 1, 3 * MIN)]), 0);
+    // A new key is logged, a again is not.
+    assert_eq!(
+        step(&mut pipeline, &mut store, &[("a", 1, 4 * MIN), ("b", 1, 4 * MIN)]),
+        1
+    );
+    assert_eq!(store.written("0.0").unwrap().len(), 2);
+    // A checkpoint clears the log, and the set with it.
+    let meta = pipeline.snapshot(&mut store).unwrap();
+    store.checkpoint(&Default::default(), &meta).unwrap();
+    pipeline.forget_logged();
+    assert!(store.written("0.0").unwrap().is_empty());
+    assert_eq!(step(&mut pipeline, &mut store, &[("a", 1, 5 * MIN)]), 1);
+    assert_eq!(store.written("0.0").unwrap().len(), 1);
 }

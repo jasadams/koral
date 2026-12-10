@@ -183,9 +183,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 if let Some(batch) = merged_batch(&out)? {
                     // The keys about to be sent are recorded durably first, so that after
                     // a crash the sink's rows for them can be set to the checkpoint's.
-                    if !written.is_empty() {
-                        store.log_written(&pipeline.insert, pipeline.query(), &written)?;
-                    }
+                    pipeline.log_written(&mut store, written)?;
                     sinks
                         .get_mut(&pipeline.sink)
                         .unwrap()
@@ -261,10 +259,14 @@ fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut S
     for source in sources {
         meta.push((watermark_key(&source.table), serde_json::to_vec(&source.watermarks)?));
     }
-    for pipeline in pipelines {
+    for pipeline in pipelines.iter_mut() {
         meta.extend(pipeline.snapshot(store)?);
     }
-    store.checkpoint(&offsets, &meta)
+    store.checkpoint(&offsets, &meta)?;
+    for pipeline in pipelines {
+        pipeline.forget_logged();
+    }
+    Ok(())
 }
 
 fn watermark_key(table: &str) -> String {

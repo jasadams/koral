@@ -156,6 +156,11 @@ pub struct Pipeline {
     written: Vec<Vec<u8>>,
     /// The whole query, which the keys logged for the sink belong to.
     query: String,
+    /// The keys already logged since the last checkpoint ([`Self::log_written`]), so a key
+    /// written in many steps is logged once. It costs memory proportional to the keys
+    /// written in one checkpoint interval, which the interval and the early checkpoints
+    /// of a pipeline over its cache already bound.
+    logged: std::collections::HashSet<Vec<u8>>,
 }
 
 /// A MERGE that reads a continuously updated result (a GROUP BY, a GROUP BY over changes
@@ -465,6 +470,7 @@ impl Pipeline {
             merged,
             written: Vec::new(),
             query: String::new(),
+            logged: std::collections::HashSet::new(),
         };
         pipeline.set_insert("0.0".to_string());
         // A GROUP BY's stored state is read through everything after it (its last-sent
@@ -550,6 +556,25 @@ impl Pipeline {
     /// The query the keys of [`Self::take_written`] belong to.
     pub fn query(&self) -> &str {
         &self.query
+    }
+
+    /// Log, durably, those of `keys` (from [`Self::take_written`]) not yet logged since the
+    /// last checkpoint, before their rows are sent. Returns how many were new; when none
+    /// were, nothing is committed.
+    pub fn log_written(&mut self, store: &mut StateStore, keys: Vec<Vec<u8>>) -> Result<usize> {
+        let new: Vec<Vec<u8>> = keys.into_iter().filter(|k| !self.logged.contains(k)).collect();
+        if new.is_empty() {
+            return Ok(0);
+        }
+        store.log_written(&self.insert, &self.query, &new)?;
+        let count = new.len();
+        self.logged.extend(new);
+        Ok(count)
+    }
+
+    /// A checkpoint cleared the log: no key is logged any more.
+    pub fn forget_logged(&mut self) {
+        self.logged.clear();
     }
 
     /// The rows of `keys` (as [`Self::take_written`] returned them) as the last
@@ -1955,6 +1980,7 @@ impl Builder<'_> {
             merged: None,
             written: Vec::new(),
             query: String::new(),
+            logged: std::collections::HashSet::new(),
         };
         side.read_by_join(plan.schema().as_arrow())?;
         Ok((source, side))
