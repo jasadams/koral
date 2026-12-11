@@ -3358,7 +3358,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_chain_with_an_unnest_between_its_stateful_operators_runs_row_by_row() {
-        // The lookup and the last MERGE share kv2, so lookup, UNNEST and both MERGEs are one segment.
+        // The lookup and the last MERGE share kv2, so lookup, UNNEST and both MERGEs are one
+        // segment. Both MERGE keys are columns that pass the UNNEST unchanged, so it alone
+        // keeps the segment out of waves.
         let tables = "
             CREATE TABLE lists (k STRING NOT NULL, tags ARRAY<STRING>)
               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
@@ -3371,12 +3373,12 @@ mod tests {
             tables,
             "CREATE VIEW looked AS SELECT l.k, l.tags, p.v AS prior FROM lists l LEFT JOIN kv2 p ON p.k = l.k;
              CREATE VIEW expanded AS SELECT k, prior, unnest(tags) AS tag FROM looked;
-             CREATE VIEW first_applied AS MERGE INTO kv AS target USING expanded AS source ON target.k = source.tag
-               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.tag, source.k)
+             CREATE VIEW first_applied AS MERGE INTO kv AS target USING expanded AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, source.tag)
                RETURNING source AS source, old AS old, new AS new, action AS action;
              CREATE VIEW decided AS SELECT r.source.k AS k, r.source.tag AS tag FROM first_applied r;
-             CREATE VIEW second_applied AS MERGE INTO kv2 AS target USING decided AS source ON target.k = source.tag
-               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.tag, source.k)
+             CREATE VIEW second_applied AS MERGE INTO kv2 AS target USING decided AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, source.tag)
                RETURNING source AS source, old AS old, new AS new, action AS action;
              INSERT INTO out SELECT r.source.k, r.action, r.source.tag, r.new.v FROM second_applied r;",
         )
