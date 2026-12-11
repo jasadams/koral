@@ -168,8 +168,8 @@ fn mark_written(ops: &mut [Op]) {
 ///
 /// The segment runs its rows in order (one by one, or in waves: see [`Waves`]), so the
 /// rows after it wait for all of its rows. That reorders the segment's operators across
-/// rows, which changes nothing only when the state tables the row-wise operators before a split touch are none of those after it
-/// (a table touched by a row-wise operator is written by a MERGE). The segment is
+/// rows, which changes nothing only when the state tables the row-wise operators before
+/// a split touch are none of those after it (a table touched by a row-wise operator is written by a MERGE). The segment is
 /// therefore cut where operators that run on a batch (a filter, a projection, a lookup
 /// of a table nothing writes) sit between row-wise ones and that holds. Otherwise
 /// those operators run row by row too, as they sit between rows' reads and writes.
@@ -1307,7 +1307,7 @@ impl Pipeline {
     /// Run the operators `i..end` of a row-wise segment on `rows`, which a wave holds.
     fn run_segment(&self, i: usize, end: usize, mut rows: Rows, store: &mut StateStore, last: usize) -> Result<Rows> {
         for j in i..end {
-            rows = self.run_op(&self.ops[j], rows, store, j == last)?;
+            rows = self.run(j, rows, store, j == last)?;
             if rows.batch.num_rows() == 0 {
                 break;
             }
@@ -1602,7 +1602,7 @@ impl Pipeline {
 
     /// Run one operator (not a window). `last` marks the sink projection, where NOT NULL
     /// is checked.
-    fn run(&mut self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
+    fn run(&self, i: usize, rows: Rows, store: &mut StateStore, last: bool) -> Result<Rows> {
         self.run_op(&self.ops[i], rows, store, last)
     }
 
@@ -3120,22 +3120,7 @@ mod tests {
         .await;
         assert_eq!(chain.waves.len(), 1);
         let first = *chain.waves.keys().next().unwrap();
-        use datafusion::arrow::array::Int64Array as Ints;
-        let input = Rows {
-            batch: RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    datafusion::arrow::datatypes::Field::new("k", DataType::Int64, false),
-                    datafusion::arrow::datatypes::Field::new("d", DataType::Int64, false),
-                ])),
-                vec![
-                    Arc::new(Ints::from(vec![1, 2, 3])),
-                    Arc::new(Ints::from(vec![5, 0, 20])),
-                ],
-            )
-            .unwrap(),
-            times: None,
-            watermarks: None,
-        };
+        let input = nums(&[(1, 5), (2, 0), (3, 20)]);
         assert_eq!(chain.waves_of(first, &input), vec![0..1, 1..2, 2..3]);
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
@@ -3318,6 +3303,54 @@ mod tests {
         )
         .await;
         assert!(chain.waves.is_empty());
+    }
+
+    /// The rows a window emits when the watermark closes it go through a MERGE chain
+    /// in waves too, and match one row at a time.
+    #[tokio::test]
+    async fn rows_a_window_emits_run_through_a_merge_chain_in_waves() {
+        let query = "CREATE VIEW w AS SELECT e.k AS k, TUMBLE(INTERVAL '1' SECOND) AS w, COUNT(*) AS n FROM evt e GROUP BY e.k, w;
+             CREATE VIEW looked AS SELECT x.k, x.n, x.w, m.v AS prior FROM w x LEFT JOIN nk2 m ON m.k = x.k;
+             CREATE VIEW applied AS MERGE INTO nk AS target USING looked AS source ON target.k = source.k
+               WHEN MATCHED THEN UPDATE SET v = CAST(source.n AS STRING), seen = source.w.end
+               WHEN NOT MATCHED THEN INSERT (k, v, seen) VALUES (source.k, CAST(source.n AS STRING), source.w.end)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             CREATE VIEW kept AS SELECT r.source.k AS k, r.new.v AS v, r.new.seen AS seen FROM applied r;
+             CREATE VIEW second_applied AS MERGE INTO nk2 AS target USING kept AS source ON target.k = source.k
+               WHEN MATCHED THEN UPDATE SET v = source.v
+               WHEN NOT MATCHED THEN INSERT (k, v, seen) VALUES (source.k, source.v, source.seen)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out2 SELECT r.source.k, r.action, r.new.v, r.new.seen FROM second_applied r;";
+        let (mut by_waves, mut by_rows) = (build_in(TIMED_TABLES, query).await, build_in(TIMED_TABLES, query).await);
+        assert_eq!(by_waves.waves.len(), 1);
+        by_rows.waves.clear();
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut store_a, mut store_b) = (
+            StateStore::open(dir_a.path()).unwrap(),
+            StateStore::open(dir_b.path()).unwrap(),
+        );
+        let mut rng = Random(7);
+        let mut emitted = 0;
+        for step in 0..60 {
+            // Event times advance, so windows close and are emitted into the chain.
+            let mut input = random_timed_events(&mut rng, 40, 5);
+            let base = 1_000 * step;
+            let times: Vec<i64> = (0..40).map(|i| base + i * 40).collect();
+            input.times = Some(Int64Array::from(times.clone()));
+            input.watermarks = Some(Int64Array::from(
+                std::iter::once(i64::MIN)
+                    .chain(times.iter().copied())
+                    .take(40)
+                    .map(|w| w.max(base - 1))
+                    .collect::<Vec<_>>(),
+            ));
+            let a = by_waves.process(input.clone(), &mut store_a).unwrap();
+            let b = by_rows.process(input, &mut store_b).unwrap();
+            emitted += a.iter().map(|c| c.batch.num_rows()).sum::<usize>();
+            assert_eq!(rows_of(&a), rows_of(&b), "step {step}");
+            assert_eq!(timed_tables(&store_a, 5), timed_tables(&store_b, 5), "step {step}");
+        }
+        assert!(emitted > 20, "{emitted} rows came out of the windows");
     }
 
     #[tokio::test]

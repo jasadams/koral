@@ -209,7 +209,7 @@ impl StateStore {
     /// Stop recording and take back every write since [`Self::start_journal`], leaving
     /// the store as it was then.
     pub fn undo_journal(&mut self) {
-        for (table, key, before) in self.journal.take().unwrap_or_default().into_iter().rev() {
+        for (table, key, before) in self.journal.take().expect("a journal is recording").into_iter().rev() {
             match before {
                 Some(value) => {
                     self.overlay.entry(table).or_default().insert(key, value);
@@ -869,7 +869,13 @@ mod tests {
         store.start_journal();
         store.put("t", b"a".to_vec(), Some(b"5".to_vec()));
         store.keep_journal();
-        store.undo_journal();
         assert_eq!(store.get("t", b"a").unwrap(), Some(b"5".to_vec()));
+        // A delete the overlay held comes back as a delete, not as the stored row.
+        store.checkpoint(&Default::default(), &[]).unwrap();
+        store.put("t", b"a".to_vec(), None);
+        store.start_journal();
+        store.put("t", b"a".to_vec(), Some(b"6".to_vec()));
+        store.undo_journal();
+        assert_eq!(store.get("t", b"a").unwrap(), None);
     }
 }
