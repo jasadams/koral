@@ -121,19 +121,32 @@ fn latest(out: &[String]) -> BTreeMap<String, String> {
     latest
 }
 
-/// Process `events` cut into batches of `sizes` (cycled), then let time pass to the end.
-async fn run(events: &[(&'static str, f64, i64)], sizes: &[usize]) -> Vec<String> {
-    let mut pipeline = pipeline(&script()).await.unwrap();
+/// Process `events` cut into batches of `sizes` (cycled), checkpointing after each batch
+/// and, when `restart` is true, starting again from the store as a recovering job does;
+/// `cache` bounds the groups kept in memory. Then let time pass to the end. Returns every
+/// emitted row.
+async fn run(events: &[(&'static str, f64, i64)], sizes: &[usize], cache: usize, restart: bool) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
+    let mut pipe = pipeline(&script()).await.unwrap();
+    pipe.set_group_cache(cache);
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut out = Vec::new();
     let (mut at, mut size) = (0, sizes.iter().cycle());
     while at < events.len() {
         let end = (at + size.next().unwrap()).min(events.len());
-        out.extend(text(&pipeline.process(rows(&events[at..end]), &mut store).unwrap()));
+        out.extend(text(&pipe.process(rows(&events[at..end]), &mut store).unwrap()));
         at = end;
+        let meta = pipe.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        if restart {
+            drop(store);
+            pipe = pipeline(&script()).await.unwrap();
+            pipe.set_group_cache(cache);
+            store = StateStore::open(dir.path()).unwrap();
+            pipe.restore(&store).unwrap();
+        }
     }
-    out.extend(text(&pipeline.advance(i64::MAX, &mut store).unwrap()));
+    out.extend(text(&pipe.advance(i64::MAX, &mut store).unwrap()));
     out
 }
 
@@ -158,60 +171,38 @@ fn random_sizes(seed: u64, rows: usize) -> Vec<usize> {
 #[tokio::test]
 async fn the_result_does_not_depend_on_how_the_input_was_batched() {
     let events = events();
-    let expected = latest(&run(&events, &[events.len()]).await);
+    let expected = latest(&run(&events, &[events.len()], koral::group::CACHE_GROUPS, false).await);
     for sizes in [
         vec![1],
         vec![7],
         vec![64, 3, 1, 200],
         random_sizes(0x9e37_79b9_7f4a_7c15, events.len()),
     ] {
-        let got = latest(&run(&events, &sizes).await);
+        let got = latest(&run(&events, &sizes, koral::group::CACHE_GROUPS, false).await);
         assert_eq!(got, expected, "batches {sizes:?}");
     }
 }
 
 /// A restart across a checkpoint after every chunk gives the same rows as a run that was
-/// never stopped, in the same order, and the same final rows.
+/// never stopped, in the same order, and the same final rows: with every group in memory,
+/// and with none, where every chunk is written, evicted and read back.
 #[tokio::test]
 async fn a_restart_gives_the_rows_of_an_uninterrupted_run() {
-    for sizes in [vec![7], vec![64, 3, 1, 200]] {
-        let events = events();
-        let dir = tempfile::tempdir().unwrap();
-        let first_dir = dir.path().join("first");
-        let restart_dir = dir.path().join("restart");
-        std::fs::create_dir_all(&first_dir).unwrap();
-        std::fs::create_dir_all(&restart_dir).unwrap();
-        let mut first_store = StateStore::open(&first_dir).unwrap();
-        let mut restart_store = StateStore::open(&restart_dir).unwrap();
-        let mut first = pipeline(&script()).await.unwrap();
-        let mut restart = pipeline(&script()).await.unwrap();
-        let (mut out_first, mut out_restart) = (Vec::new(), Vec::new());
-        let (mut at, mut step) = (0, 0);
-        while at < events.len() {
-            let end = (at + sizes[step % sizes.len()]).min(events.len());
-            step += 1;
-            let batch = rows(&events[at..end]);
-            out_first.extend(text(&first.process(batch.clone(), &mut first_store).unwrap()));
-            out_restart.extend(text(&restart.process(batch, &mut restart_store).unwrap()));
-            at = end;
-            // Checkpoint both, then start the second again from its store.
-            for (pipeline, store) in [(&mut first, &mut first_store), (&mut restart, &mut restart_store)] {
-                let meta = pipeline.snapshot(store).unwrap();
-                store.checkpoint(&Default::default(), &meta).unwrap();
-            }
-            drop(restart_store);
-            restart = pipeline(&script()).await.unwrap();
-            restart_store = StateStore::open(&restart_dir).unwrap();
-            restart.restore(&restart_store).unwrap();
+    let events = events();
+    for cache in [koral::group::CACHE_GROUPS, 0] {
+        for sizes in [vec![7], vec![64, 3, 1, 200]] {
+            let uninterrupted = run(&events, &sizes, cache, false).await;
+            let restarted = run(&events, &sizes, cache, true).await;
+            assert_eq!(
+                restarted, uninterrupted,
+                "cache {cache}, batches {sizes:?}: rows and order"
+            );
+            assert_eq!(
+                latest(&restarted),
+                latest(&uninterrupted),
+                "cache {cache}, batches {sizes:?}: final rows"
+            );
         }
-        out_first.extend(text(&first.advance(i64::MAX, &mut first_store).unwrap()));
-        out_restart.extend(text(&restart.advance(i64::MAX, &mut restart_store).unwrap()));
-        assert_eq!(out_restart, out_first, "batches {sizes:?}: rows and order");
-        assert_eq!(
-            latest(&out_restart),
-            latest(&out_first),
-            "batches {sizes:?}: final rows"
-        );
     }
 }
 
@@ -266,28 +257,45 @@ fn rolling_rows(rows: &[(&str, f64, i32, i64)]) -> Rows {
     }
 }
 
-/// The final row of the one key, after the events, without advancing the watermark.
-async fn rolling_run(events: &[(&'static str, f64, i32, i64)], sizes: &[usize]) -> BTreeMap<String, String> {
-    let mut pipeline = pipeline(&rolling_script()).await.unwrap();
+/// Process the rolling events cut into batches of `sizes`, checkpointing after each batch
+/// and, when `restart` is true, starting again from the store; `cache` bounds the groups
+/// kept in memory. No watermark is advanced: the rows' own times decide their triggers, so
+/// the last row the events gave is the final one. Returns every emitted row.
+async fn rolling_run(
+    events: &[(&'static str, f64, i32, i64)],
+    sizes: &[usize],
+    cache: usize,
+    restart: bool,
+) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
+    let mut pipe = pipeline(&rolling_script()).await.unwrap();
+    pipe.set_group_cache(cache);
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut out = Vec::new();
     let (mut at, mut size) = (0, sizes.iter().cycle());
     while at < events.len() {
         let end = (at + size.next().unwrap()).min(events.len());
-        out.extend(text(
-            &pipeline.process(rolling_rows(&events[at..end]), &mut store).unwrap(),
-        ));
+        out.extend(text(&pipe.process(rolling_rows(&events[at..end]), &mut store).unwrap()));
         at = end;
+        let meta = pipe.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        if restart {
+            drop(store);
+            pipe = pipeline(&rolling_script()).await.unwrap();
+            pipe.set_group_cache(cache);
+            store = StateStore::open(dir.path()).unwrap();
+            pipe.restore(&store).unwrap();
+        }
     }
-    latest(&out)
+    out
 }
 
 /// A rolling range's float SUM/AVG shares one state over the panes in range, and a batch
 /// adds a batch's panes in day order while single rows arrive in event order. The events
 /// tie on the event date (so the same trigger) but have different contribution days, and
 /// values whose sums round differently in the two orders: the result must be the same
-/// whichever way they are batched.
+/// whichever way they are batched, and across restarts, with every group in memory and
+/// with none.
 #[tokio::test]
 async fn a_rolling_float_sum_does_not_depend_on_how_the_input_was_batched() {
     let day = 10 * DAY;
@@ -301,8 +309,18 @@ async fn a_rolling_float_sum_does_not_depend_on_how_the_input_was_batched() {
         ("r", 0.5, 10, day + 4 * MIN),
         ("r", -0.5, 10, day + 5 * MIN),
     ];
-    let expected = rolling_run(&events, &[events.len()]).await;
-    for sizes in [vec![1], vec![3], random_sizes(0x5d5d_5d5d_5d5d_5d5d, events.len())] {
-        assert_eq!(rolling_run(&events, &sizes).await, expected, "batches {sizes:?}");
+    for cache in [koral::group::CACHE_GROUPS, 0] {
+        let expected = latest(&rolling_run(&events, &[events.len()], cache, false).await);
+        for sizes in [vec![1], vec![3], random_sizes(0x5d5d_5d5d_5d5d_5d5d, events.len())] {
+            let batched = rolling_run(&events, &sizes, cache, false).await;
+            assert_eq!(latest(&batched), expected, "cache {cache}, batches {sizes:?}");
+            let restarted = rolling_run(&events, &sizes, cache, true).await;
+            assert_eq!(restarted, batched, "cache {cache}, batches {sizes:?}: restarted rows");
+            assert_eq!(
+                latest(&restarted),
+                expected,
+                "cache {cache}, batches {sizes:?}: restarted final rows"
+            );
+        }
     }
 }

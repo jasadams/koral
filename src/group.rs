@@ -5,9 +5,11 @@
 //! - the key columns are converted to Arrow's row format and the rows are grouped in
 //!   one pass, then every aggregate input is reordered so each group's rows are
 //!   contiguous;
-//! - each group's aggregates are updated once, with its slice: `COUNT`, `SUM`, `MIN`,
-//!   `MAX` and `AVG` with Koral's own state ([`crate::native`], two numbers updated in
-//!   place), the others with DataFusion's accumulators;
+//! - each group's aggregates are updated with its rows: in one call where the aggregate's
+//!   result does not depend on how the rows are split into calls, one row at a time where
+//!   it does (see `Aggregates::batchable`): `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` with
+//!   Koral's own state ([`crate::native`], two numbers updated in place), the others with
+//!   DataFusion's accumulators;
 //! - each group the batch changed emits one row: its key and current aggregates. As
 //!   in Flink's mini-batch mode, a group changed by several rows of one batch emits
 //!   once; the final result is the same as emitting per row.
@@ -17,8 +19,11 @@
 //! exact range of trigger times. Rows sharing a range share an accumulator (a bucket:
 //! for day ranges, one per day). A key is evaluated as of its trigger: an event's own
 //! time, or the watermark for an event behind it. The buckets whose range holds that
-//! time are combined once and the combination is kept, so later events only update it;
-//! it is rebuilt only when the set of buckets in range changes.
+//! time are combined against the trigger and the combination is kept, so later events only
+//! update it; it is rebuilt when the set of buckets in range changes, and, for an aggregate
+//! whose value depends on the order rows are added to it, whenever a batch puts rows in a
+//! bucket in range: merging the buckets in their own order is what makes its value
+//! independent of how the input was batched.
 //!
 //! **Quiet keys.** A key's result changes only when a bucket's range starts or ends, or a
 //! comparison with the clock in the select list or HAVING flips. Each key records the
@@ -157,9 +162,9 @@ impl Aggs {
     }
 
     /// Add rows `offset..offset + len` of `input` (from [`Self::inputs`]), with the result
-    /// of adding them one at a time where the aggregate's result depends on it: the same
-    /// rule windows use ([`crate::window`]), so a GROUP BY's result does not depend on
-    /// where the input was cut into batches.
+    /// of adding them one at a time where the aggregate is not batchable: the same rule
+    /// windows use ([`crate::window`]), so a GROUP BY's result does not depend on where
+    /// the input was cut into batches.
     fn update(&self, a: usize, acc: &mut Acc, input: &Inputs, offset: usize, len: usize) -> Result<()> {
         match (acc, self.natives[a]) {
             (Acc::Native(s), Some(native)) if self.batchable(a) => {
@@ -311,9 +316,9 @@ impl Pane {
 /// of `at`, as rows `offset..offset + len` of `input` reach a pane whose range is
 /// `range` (`new`: the pane was just made). While the combination is valid at `at` it
 /// stays so: rows in range there are added to it too, and a new pane narrows the times
-/// it is valid for, so no merge is needed. An aggregate whose value depends on the order
-/// its rows are added is not added to here (see below): it is rebuilt from its panes when
-/// the key is evaluated.
+/// it is valid for, so no merge is needed. A non-batchable aggregate (a float `SUM` or
+/// `AVG`, an approximate percentile) is not added to here (see below): it is rebuilt from
+/// its panes when the key is evaluated.
 #[allow(clippy::too_many_arguments)]
 fn keep_current(
     current: &mut Option<Current>,
