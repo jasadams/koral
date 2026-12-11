@@ -388,9 +388,9 @@ async fn a_checkpoint_does_not_disturb_open_windows() {
     assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|3|1,2,3"]);
 }
 
-/// A window's closes are deferred to the end of the input batch, but a close the operator
-/// after it has due is still run when the first window has nothing to close (an empty
-/// index) and the row's watermark has reached the end of time.
+/// A window's closes are held only where batching gives the same rows; with a window after
+/// it the ordinary advances run, so the second window still closes in the batch whose cut
+/// reaches its end even when the first window has nothing else open.
 #[tokio::test]
 async fn a_window_after_a_window_closes_when_only_it_is_due() {
     let script = format!(

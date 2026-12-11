@@ -210,10 +210,13 @@ fn closes_merge(ops: &[Op], i: usize) -> bool {
                     .collect();
             }
             Op::GroupBy(group) => {
-                columns = group.key_positions(&columns);
-                if columns.is_empty() {
+                // The key the group closes by must itself be the window column carried
+                // through, so its end is the one the close took.
+                let matched = group.key_positions(&columns);
+                if !matched.contains(&group.window_output()) {
                     return false;
                 }
+                columns = matched;
             }
             Op::Group(_) | Op::Window(_) | Op::Merge(_) => return false,
         }
