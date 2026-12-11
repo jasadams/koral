@@ -375,3 +375,33 @@ async fn a_checkpoint_does_not_disturb_open_windows() {
     pipeline.process(rows(&[("a", 3, 2 * MIN)]), &mut store).unwrap();
     assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|3|1,2,3"]);
 }
+
+/// A window's closes are deferred to the end of the input batch, but a close the operator
+/// after it has due is still run when the first window has nothing to close (an empty
+/// index) and the row's watermark has reached the end of time.
+#[tokio::test]
+async fn a_window_after_a_window_closes_when_only_it_is_due() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (a TIMESTAMP(3), b TIMESTAMP(3), n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
+          FROM events GROUP BY k, w;
+        CREATE VIEW second AS SELECT w, SESSION(INTERVAL '30 minutes') AS w2, SUM(n) AS n
+          FROM first GROUP BY w, w2;
+        INSERT INTO out SELECT w.start, w2.start, n FROM second;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    // One row opens a first window [0, 30 min); advancing closes it, and the second
+    // window over its emitted row [30 min - 1, 60 min - 1) stays open.
+    pipeline.process(rows(&[("a", 1, 0)]), &mut store).unwrap();
+    assert!(text(&pipeline.advance(30 * MIN - 1, &mut store).unwrap()).is_empty());
+    // A row whose watermark has reached the end of time is a cut; the first window has
+    // nothing left to close, so the second window must still be closed now.
+    let mut batch = rows(&[("a", 2, 0)]);
+    batch.watermarks = Some(datafusion::arrow::array::Int64Array::from(vec![i64::MAX - 1]));
+    let emitted = text(&pipeline.process(batch, &mut store).unwrap());
+    assert_eq!(emitted, ["1970-01-01T00:00:00|1970-01-01T00:29:59.999|1"]);
+}

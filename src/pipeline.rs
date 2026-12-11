@@ -173,8 +173,8 @@ fn mark_written(ops: &mut [Op]) {
 /// itself, unchanged through the operators between: a `Column` that each step carries
 /// forward. Then rows from different closes touch different groups, and running them as
 /// one batch gives the rows, in the order, that running each close on its own gives. A
-/// second window, a MERGE, or a grouped operator that drops the window column keeps the
-/// closes one at a time.
+/// second window, a MERGE, or a continuously updated GROUP BY (whose keys cannot hold the
+/// window struct) keeps the closes one at a time.
 fn closes_merge(ops: &[Op], i: usize) -> bool {
     let mut columns: BTreeSet<usize> = match &ops[i] {
         Op::Window(window) => [window.window_output()].into(),
@@ -209,22 +209,13 @@ fn closes_merge(ops: &[Op], i: usize) -> bool {
                     .map(|(at, _)| at)
                     .collect();
             }
-            Op::Group(group) => {
-                if group.maintains() {
-                    return false;
-                }
-                columns = group.key_positions(&columns);
-                if columns.is_empty() {
-                    return false;
-                }
-            }
             Op::GroupBy(group) => {
                 columns = group.key_positions(&columns);
                 if columns.is_empty() {
                     return false;
                 }
             }
-            Op::Window(_) | Op::Merge(_) => return false,
+            Op::Group(_) | Op::Window(_) | Op::Merge(_) => return false,
         }
     }
     true
@@ -1223,9 +1214,9 @@ impl Pipeline {
     }
 
     /// Run the windows one input batch closed, recorded from operator `i` by
-    /// [`Self::buffer`], through the operators after it, then advance the ones after it
-    /// at each close's watermark. Closes whose grouped operators key on the window column
-    /// run as one batch (see [`closes_merge`]); otherwise each runs on its own.
+    /// [`Self::buffer`], through the operators after it, then advance the ones after it:
+    /// at each close's watermark when they run one at a time, or at the last close's
+    /// watermark when they run as one batch (see [`closes_merge`]).
     fn replay_closes(
         &mut self,
         i: usize,

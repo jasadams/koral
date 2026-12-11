@@ -800,8 +800,7 @@ fn window_end(value: &ScalarValue) -> Result<i64> {
 
 /// The input column a physical expression is, if it is one unchanged.
 pub(crate) fn column_index(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
-    (expr.as_ref() as &dyn std::any::Any)
-        .downcast_ref::<datafusion::physical_expr::expressions::Column>()
+    expr.downcast_ref::<datafusion::physical_expr::expressions::Column>()
         .map(|column| column.index())
 }
 
@@ -949,7 +948,7 @@ impl WindowAggregate {
             .map(|input| Aggregates::take_input(input, &indices))
             .collect::<Result<Vec<_>>>()?;
         let mut fresh = Vec::new();
-        for ((key, existing, serial, first_kept, mut old_ends), windows) in keys.into_iter().zip(windows_of) {
+        for ((key, existing, serial, first_kept, old_ends), windows) in keys.into_iter().zip(windows_of) {
             let mut open = Vec::with_capacity(windows.len());
             for w in windows {
                 let mut accumulators = match w.accumulators {
@@ -970,16 +969,21 @@ impl WindowAggregate {
             match existing {
                 Some(at) => {
                     // A window still open at the end it closed at keeps its closing entry;
-                    // only an end that moved or went away is removed.
+                    // only an end that moved or went away is removed. Both lists are in end
+                    // order (a key's windows are disjoint and kept in start order).
+                    let mut old = 0;
                     for w in &open {
-                        match old_ends.iter().position(|&end| end == w.end) {
-                            Some(same) => {
-                                old_ends.swap_remove(same);
-                            }
-                            None => self.closing.add(w.end, serial, &key),
+                        while old < old_ends.len() && old_ends[old] < w.end {
+                            self.closing.remove(old_ends[old], serial);
+                            old += 1;
+                        }
+                        if old < old_ends.len() && old_ends[old] == w.end {
+                            old += 1;
+                        } else {
+                            self.closing.add(w.end, serial, &key);
                         }
                     }
-                    for end in old_ends {
+                    for &end in &old_ends[old..] {
                         self.closing.remove(end, serial);
                     }
                     *self.open.get_index_mut(at).expect("kept").1 = KeyWindows { serial, windows: open };
@@ -1101,10 +1105,11 @@ impl WindowAggregate {
         for (end, _, key) in closed {
             let at = {
                 let windows = self.open.get_mut(&key).expect("a closing window is open");
+                // A key's windows are disjoint and kept in start order, so their ends are
+                // in order too.
                 windows
                     .windows
-                    .iter()
-                    .position(|w| w.end == end)
+                    .binary_search_by_key(&end, |w| w.end)
                     .expect("a window is listed where it closes")
             };
             let w = self
