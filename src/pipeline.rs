@@ -164,17 +164,20 @@ fn mark_written(ops: &mut [Op]) {
     }
 }
 
-/// Whether the windows `ops[i]` closes can run downstream in one batch with the windows
-/// closes before them in the same input batch closed.
+/// Whether the windows `ops[i]` closes in one input batch are held until the batch's rows
+/// are added and then run downstream as one batch, instead of reaching the operators after
+/// the window at each close.
 ///
 /// Windows that different advances close have different ends: a window with a given end
 /// closes the first time the watermark reaches it, so one end cannot close twice. Every
 /// grouped operator after `ops[i]` must therefore key its result on the window column
 /// itself, unchanged through the operators between: a `Column` that each step carries
-/// forward. Then rows from different closes touch different groups, and running them as
-/// one batch gives the rows, in the order, that running each close on its own gives. A
-/// second window, a MERGE, or a continuously updated GROUP BY (whose keys cannot hold the
-/// window struct) keeps the closes one at a time.
+/// forward. A window group's closing key must be that column too. Then rows from different
+/// closes touch different groups, no buffering operator they reach can keep a future end,
+/// and running them as one batch gives the rows, in the order, that running each close on
+/// its own gives. A second window, a MERGE, a lookup a MERGE of the pipeline writes, or a
+/// continuously updated GROUP BY (whose keys cannot hold the window struct) keeps the
+/// closes one at a time.
 fn closes_merge(ops: &[Op], i: usize) -> bool {
     let mut columns: BTreeSet<usize> = match &ops[i] {
         Op::Window(window) => [window.window_output()].into(),
@@ -479,8 +482,9 @@ pub struct Pipeline {
     not_null: Vec<(usize, String)>,
     /// Describes each window operator's query, stored with its state.
     definitions: Vec<(usize, String)>,
-    /// For each buffering operator: whether the windows it closes in one input batch can
-    /// run downstream as one batch (see [`closes_merge`]).
+    /// For each buffering operator: whether the closes it makes in one input batch are
+    /// held until the batch's rows are added and run downstream as one batch (see
+    /// [`closes_merge`]).
     merge_closes: Vec<bool>,
     /// The watermark the pipeline has seen; rows behind it are late for windows.
     watermark: i64,
@@ -1553,12 +1557,7 @@ impl Pipeline {
                             Op::GroupBy(g) => g.take_closed(watermark)?,
                             _ => unreachable!(),
                         };
-                        if closed.is_empty() {
-                            // Nothing of `i`'s closes (its index was empty); whatever the
-                            // cut is for is after it, and runs as it always has.
-                            out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
-                            out.extend(self.advance_from(i, watermark, store)?);
-                        } else {
+                        if !closed.is_empty() {
                             self.watermark = watermark;
                             closes.push((watermark, closed));
                         }

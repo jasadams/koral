@@ -462,3 +462,32 @@ async fn a_window_over_a_window_closes_as_its_rows_arrive() {
         .unwrap();
     assert_eq!(text(&out), ["a|1970-01-01T00:29:59.999|1970-01-01T00:59:59.999|1"]);
 }
+
+/// A cut with no window of its own to close still judges the rows after it against the cut
+/// watermark. The window is followed by a window GROUP BY, so its closes are held and
+/// replayed; both rows here would open windows and are late against the end of time.
+#[tokio::test]
+async fn a_cut_with_nothing_to_close_still_advances_the_watermark() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (s TIMESTAMP(3), keys BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, COUNT(*) AS n
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT w.start, COUNT(*) FROM per_key GROUP BY w;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut batch = rows(&[("a", 1, 0), ("b", 1, 0)]);
+    batch.watermarks = Some(datafusion::arrow::array::Int64Array::from(vec![
+        i64::MAX - 1,
+        i64::MAX - 1,
+    ]));
+    // The first cut finds the window index empty and advances to the end of time; both
+    // rows would have opened 10-minute windows, and are late against that watermark.
+    let out = pipeline.process(batch, &mut store).unwrap();
+    assert!(text(&out).is_empty());
+    assert_eq!(pipeline.late_rows(), 2);
+    assert!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()).is_empty());
+}
