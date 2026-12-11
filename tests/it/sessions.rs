@@ -502,9 +502,7 @@ mod broker {
 
     /// Realistic traffic: 500 sessions open at a time, each ending after about 40 events and
     /// replaced by a new one, events a second apart on average and up to 4 seconds out of
-    /// order (whole seconds: the SQL's `date_part('epoch', ...) * 1000` is a float, so a
-    /// millisecond time can change `duration_sec` by one), and now and then a visitor
-    /// returning to a session that ended over 30 minutes earlier, which opens a second window for the same session ID.
+    /// order, both to the millisecond, and now and then a visitor returning to a session that ended over 30 minutes earlier, which opens a second window for the same session ID.
     fn traffic(n: usize, seed: u64) -> (Vec<Event>, usize) {
         let mut state = seed;
         let mut next = |m: u64| {
@@ -529,7 +527,7 @@ mod broker {
         let mut returns = 0;
         let events = (0..n)
             .map(|i| {
-                clock += next(3) as i64 * 1000;
+                clock += next(2000) as i64;
                 let (tenant, session) = if next(500) == 0 && ended.front().is_some_and(|e| e.2 + GAP_MS + 5000 < clock)
                 {
                     let (tenant, session, _) = ended.pop_front().unwrap();
@@ -550,7 +548,7 @@ mod broker {
                     }
                     current
                 };
-                let time = clock - next(5) as i64 * 1000;
+                let time = clock - next(4000) as i64;
                 Event {
                     id: format!("e{i}"),
                     tenant,
@@ -602,4 +600,20 @@ mod broker {
         assert_eq!(report.rows_read, events.len() as u64);
         assert_eq!(sessions(&client, &output).await, expected);
     }
+}
+
+/// `duration_sec` is exact to the millisecond: 59.999 s is 59, not 60. A start time of
+/// T0 + 2 ms and an end of T0 + 60,001 ms are the kind of pair a float epoch gets wrong.
+#[tokio::test]
+async fn duration_is_exact_for_millisecond_times() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("unified"), topic("sessions"));
+    let at = |id, time| event(id, "acme", Some("s1"), "click", None, None, None, time);
+    let events = vec![at(1, T0 + 2), at(2, T0 + 60_001)];
+    produce(&client, &input, &events).await;
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(&job(&input, &output, true), dir.path()).await;
+    let got = sessions(&client, &output).await;
+    assert_eq!(got, model(&events));
+    assert_eq!(got[0].duration_sec, 59);
 }

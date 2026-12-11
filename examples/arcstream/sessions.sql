@@ -1,14 +1,15 @@
 -- Arcstream: sessionization, written entirely in Koral SQL.
 -- Ported from the Streamr version: only the Kafka table definitions changed
 -- (Flink-style options, the 'offset' metadata key, TIMESTAMP(3) for the event-time
--- columns as Flink requires, and the result table's columns spelled out); the views
+-- columns as Flink requires, the result table's columns spelled out, and event_ms from an exact
+-- integer conversion, as DataFusion's float epoch is off by a millisecond for some times); the views
 -- and the INSERT are unchanged.
 CREATE TABLE events (
   event_id TEXT NOT NULL, session_id TEXT, tenant_id TEXT NOT NULL, canonical_id TEXT NOT NULL,
   event_type TEXT NOT NULL, page_url TEXT, device_type TEXT, browser TEXT, country TEXT,
   event_time TEXT NOT NULL,
   event_ts TIMESTAMP(3) GENERATED ALWAYS AS (CAST(event_time AS TIMESTAMP)) STORED,
-  event_ms BIGINT GENERATED ALWAYS AS (CAST(date_part('epoch', CAST(event_time AS TIMESTAMP)) * 1000 AS BIGINT)) STORED,
+  event_ms BIGINT GENERATED ALWAYS AS (CAST(CAST(event_time AS TIMESTAMP) AS BIGINT) / 1000000) STORED,
   clock_ts TIMESTAMP(3) GENERATED ALWAYS AS (CAST(event_time AS TIMESTAMP)) STORED,
   arrival_seq BIGINT METADATA FROM 'offset',
   is_clock BOOLEAN GENERATED ALWAYS AS (false) STORED,
