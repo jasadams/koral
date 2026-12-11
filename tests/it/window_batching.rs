@@ -87,16 +87,24 @@ fn script(window: &str) -> String {
     format!(
         "{SOURCE}
         CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT, total BIGINT, first_v BIGINT,
-          last_v BIGINT, first_arrived BIGINT, last_arrived BIGINT, distinct_v BIGINT, big BIGINT, vs ARRAY<BIGINT>, dsum DOUBLE, davg DOUBLE, p50 BIGINT)
+          last_v BIGINT, first_arrived BIGINT, last_arrived BIGINT, distinct_v BIGINT, big BIGINT, vs ARRAY<BIGINT>, dsum DOUBLE, davg DOUBLE, p50 BIGINT,
+          joined STRING, joined_by_time STRING, med BIGINT, all_big BOOLEAN, any_big BOOLEAN, bit_a BIGINT,
+          bit_o BIGINT, bit_x BIGINT, second BIGINT, dec_sum DECIMAL(18, 3), ties ARRAY<BIGINT>, dmin DOUBLE)
           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
         CREATE VIEW windows AS SELECT k, {window} AS w, COUNT(*) AS n, SUM(v) AS total,
           FIRST_VALUE(v ORDER BY ts) AS first_v, LAST_VALUE(v ORDER BY ts) AS last_v,
           FIRST_VALUE(v) AS first_arrived, LAST_VALUE(v) AS last_arrived,
           COUNT(DISTINCT v) AS distinct_v, MAX(v) FILTER (WHERE v > 5) AS big, ARRAY_AGG(v) AS vs,
-          SUM(CAST(v AS DOUBLE) / 7) AS dsum, AVG(CAST(v AS DOUBLE) / 3) AS davg, APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT), 0.5) AS p50
+          SUM(CAST(v AS DOUBLE) / 7) AS dsum, AVG(CAST(v AS DOUBLE) / 3) AS davg, APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT), 0.5) AS p50,
+          STRING_AGG(CAST(v AS STRING), ',') AS joined,
+          STRING_AGG(CAST(v AS STRING), ',' ORDER BY v % 3, ts) AS joined_by_time, MEDIAN(v) AS med,
+          BOOL_AND(v > 3) AS all_big, BOOL_OR(v > 18) AS any_big, BIT_AND(v + 1) AS bit_a, BIT_OR(v) AS bit_o,
+          BIT_XOR(v) AS bit_x, NTH_VALUE(v, 2) AS second, SUM(CAST(v AS DECIMAL(18, 3)) + CAST(0.125 AS DECIMAL(18, 3))) AS dec_sum,
+          ARRAY_AGG(v ORDER BY v % 3) AS ties, MIN(CAST(v AS DOUBLE) / 7) AS dmin
           FROM events GROUP BY k, w;
         INSERT INTO out SELECT k, w.start, w.end, n, total, first_v, last_v, first_arrived, last_arrived,
-          distinct_v, big, vs, dsum, davg, p50 FROM windows;"
+          distinct_v, big, vs, dsum, davg, p50, joined, joined_by_time, med, all_big, any_big, bit_a, bit_o, bit_x,
+          second, dec_sum, ties, dmin FROM windows;"
     )
 }
 
@@ -170,6 +178,58 @@ async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
     assert!(late > 1000, "late rows: {late}");
     assert!(windows > 5000, "windows: {windows}");
 }
+
+/// A GROUP BY over a window column refuses a NULL one, before adding any of its rows.
+#[tokio::test]
+async fn a_group_by_over_a_null_window_column_is_refused() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (keys BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, SUM(v) AS total
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT COUNT(*) FROM per_key GROUP BY CASE WHEN total > 5 THEN w END;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    pipeline.process(rows(&[("a", 1, 0), ("b", 9, 1)]), &mut store).unwrap();
+    let error = pipeline.advance(i64::MAX, &mut store).unwrap_err();
+    assert!(error.to_string().contains("window column is NULL"), "{error:#}");
+}
+
+/// Approximate percentiles of sessions that extend and merge, pinned to what the
+/// engine gave when it added rows to windows one at a time (commit 498f8c6), which
+/// rounds its digests in a particular way.
+#[tokio::test]
+async fn approximate_percentiles_of_sessions_are_those_of_adding_rows_one_at_a_time() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), n BIGINT, p10 BIGINT, p50 BIGINT, p90 BIGINT, med BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT) + v, 0.1) AS p10,
+          APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT) + v, 0.5) AS p50,
+          APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT) + v, 0.9) AS p90,
+          APPROX_MEDIAN(CAST(ts AS BIGINT) * 3 + v) AS med
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, n, p10, p50, p90, med FROM windows;"
+    );
+    // One key, rows up to 40 minutes out of order and a close pace: long sessions that
+    // extend and bridge each other, with far more rows than a digest keeps.
+    let events = stream(11, 2500, 1, 40 * MIN, 5 * MIN);
+    let expected = EXPECTED_PERCENTILES;
+    for sizes in [&[1][..], &[2500], &[37]] {
+        let (out, _) = run(&script, &events, sizes).await;
+        assert_eq!(out, expected, "batches {sizes:?}");
+    }
+}
+
+const EXPECTED_PERCENTILES: &[&str] = &[
+    "k0|1970-01-01T00:00:00|527|12184709|63454093|111444644|190362265",
+    "k0|1970-01-02T10:51:40|1419|158869691|296897171|434586056|890691492",
+    "k0|1970-01-06T10:07:30|554|480932761|528774293|579629388|1586322865",
+];
 
 /// A checkpoint taken after the same rows holds the same state, whatever the batches.
 #[tokio::test]

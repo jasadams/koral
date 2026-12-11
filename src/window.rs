@@ -131,6 +131,9 @@ pub struct Aggregates {
     /// and the arrival column appended.
     schema: SchemaRef,
     timed: bool,
+    /// Per aggregate: whether adding rows in one call gives the result of adding them
+    /// one at a time (see [`BATCH_INVARIANT`]).
+    batchable: Vec<bool>,
     /// The arrival sequence of the next row, kept with the window state.
     next_arrival: i64,
 }
@@ -162,6 +165,7 @@ impl Aggregates {
             filters: Vec::new(),
             schema: Arc::new(physical.clone()),
             timed,
+            batchable: Vec::new(),
             next_arrival: 0,
         };
         for expr in exprs {
@@ -176,6 +180,16 @@ impl Aggregates {
             .build()?;
             let mut inputs = lowered.aggregate.expressions();
             inputs.extend(lowered.order_bys.iter().map(|o| o.expr.clone()));
+            let name = lowered.aggregate.fun().name();
+            let floats = inputs.iter().try_fold(false, |floats, e| -> Result<bool> {
+                Ok(floats
+                    || matches!(
+                        e.data_type(&out.schema)?,
+                        DataType::Float16 | DataType::Float32 | DataType::Float64
+                    ))
+            })?;
+            out.batchable
+                .push(BATCH_INVARIANT.contains(&name) || (matches!(name, "sum" | "avg") && !floats));
             out.funcs.push(lowered.aggregate);
             out.inputs.push(inputs);
             out.filters.push(lowered.filter);
@@ -273,11 +287,6 @@ impl Aggregates {
 
     pub(crate) fn len(&self) -> usize {
         self.funcs.len()
-    }
-
-    /// Aggregate `a`'s function name.
-    fn name(&self, a: usize) -> &str {
-        self.funcs[a].fun().name()
     }
 
     /// Aggregate `a`'s Koral-native form, if it has one ([`crate::native`]).
@@ -599,8 +608,8 @@ const BATCH_INVARIANT: &[&str] = &[
 ];
 
 /// Add rows `offset..offset + len` of aggregate `a`'s inputs, with the result of adding
-/// them one at a time: one call where the aggregate is [`BATCH_INVARIANT`] (or a `SUM`
-/// or `AVG` of something that is not floating point), otherwise one call per row.
+/// them one at a time: one call where the aggregate is batchable, otherwise one call per
+/// row.
 fn update_in_order(
     aggregates: &Aggregates,
     a: usize,
@@ -609,12 +618,7 @@ fn update_in_order(
     offset: usize,
     len: usize,
 ) -> Result<()> {
-    let floats = input
-        .values
-        .iter()
-        .any(|v| matches!(v.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64));
-    let name = aggregates.name(a);
-    if BATCH_INVARIANT.contains(&name) || (matches!(name, "sum" | "avg") && !floats) {
+    if aggregates.batchable[a] {
         return Aggregates::update_one(acc, input, offset, len);
     }
     for row in offset..offset + len {
