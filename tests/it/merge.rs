@@ -433,3 +433,195 @@ async fn aliases_with_or_without_as_and_quoted_aliases_work() {
     let out = pipeline.process(rows(&[("a", Some("1"), "x")]), &mut store).unwrap();
     assert_eq!(text(&out, 1), [s("insert")]);
 }
+
+// ---- Lookups of a table no MERGE of the pipeline writes run on whole batches ----------
+
+const EXTRA: &str = "
+    CREATE STATE TABLE u (k STRING, w STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+    CREATE STATE TABLE kv2 (k STRING, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+";
+
+type Op3 = (String, Option<String>, String);
+
+/// Deterministic input over a few keys, so rows collide: `n` rows of put, del and get.
+fn random_ops(n: usize, seed: u64) -> Vec<Op3> {
+    let mut state = seed;
+    let mut next = move |bound: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % bound
+    };
+    (0..n)
+        .map(|i| {
+            let op = ["put", "put", "del", "get"][next(4) as usize];
+            let v = (next(5) > 0).then(|| format!("v{i}"));
+            (format!("k{}", next(8)), v, op.to_string())
+        })
+        .collect()
+}
+
+fn input(ops: &[Op3]) -> Rows {
+    let refs: Vec<(&str, Option<&str>, &str)> = ops
+        .iter()
+        .map(|(k, v, op)| (k.as_str(), v.as_deref(), op.as_str()))
+        .collect();
+    rows(&refs)
+}
+
+/// Fill `u` as a job that only reads it finds it: k0, k2, k4 and k6 are there.
+fn fill_u(store: &mut StateStore) {
+    use datafusion::common::ScalarValue;
+    for i in [0, 2, 4, 6] {
+        let key = koral::state::encode(&[ScalarValue::Utf8(Some(format!("k{i}")))]).unwrap();
+        let row = koral::state::encode(&[
+            ScalarValue::Utf8(Some(format!("k{i}"))),
+            ScalarValue::Utf8(Some(format!("w{i}"))),
+        ])
+        .unwrap();
+        store.put("u", key, Some(row));
+    }
+}
+
+/// Every output column of every row, as text.
+fn all_text(changes: &[Changes], columns: usize) -> Vec<Vec<Option<String>>> {
+    let per_column: Vec<_> = (0..columns).map(|c| text(changes, c)).collect();
+    (0..per_column[0].len())
+        .map(|r| per_column.iter().map(|c| c[r].clone()).collect())
+        .collect()
+}
+
+/// Run `ops` through a fresh job in chunks of the given sizes (cycled), as separate
+/// `process` calls over one store, and return all its rows.
+async fn run_chunked(script: &str, ops: &[Op3], chunks: &[usize], columns: usize) -> Vec<Vec<Option<String>>> {
+    let mut pipeline = pipeline(script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    fill_u(&mut store);
+    let (mut out, mut at, mut c) = (Vec::new(), 0, 0);
+    while at < ops.len() {
+        let len = chunks[c % chunks.len()].min(ops.len() - at);
+        out.extend(pipeline.process(input(&ops[at..at + len]), &mut store).unwrap());
+        at += len;
+        c += 1;
+    }
+    all_text(&out, columns)
+}
+
+/// Whole batch, one row at a time, and uneven chunks must all give the same rows.
+async fn run_all_ways(script: &str, ops: &[Op3], columns: usize) -> Vec<Vec<Option<String>>> {
+    let whole = run_chunked(script, ops, &[ops.len()], columns).await;
+    for chunks in [&[1][..], &[3, 1, 7, 2][..], &[16][..]] {
+        assert_eq!(
+            run_chunked(script, ops, chunks, columns).await,
+            whole,
+            "chunks {chunks:?}"
+        );
+    }
+    whole
+}
+
+fn w_of(k: &str) -> Option<String> {
+    let n: usize = k[1..].parse().unwrap();
+    (n.is_multiple_of(2) && n < 8).then(|| format!("w{n}"))
+}
+
+#[tokio::test]
+async fn a_lookup_of_a_table_nothing_writes_gives_the_same_rows_however_it_is_batched() {
+    let ops = random_ops(300, 7);
+    let left =
+        format!("{TABLES}{EXTRA} INSERT INTO out SELECT o.k, o.op, u.w, o.v FROM ops o LEFT JOIN u ON u.k = o.k;");
+    let inner = format!("{TABLES}{EXTRA} INSERT INTO out SELECT o.k, o.op, u.w, o.v FROM ops o JOIN u ON u.k = o.k;");
+    // DataFusion pushes `u.k = 'k2'` onto the state table's side.
+    let pushed = format!(
+        "{TABLES}{EXTRA} INSERT INTO out SELECT o.k, o.op, u.w, o.v FROM ops o LEFT JOIN u ON u.k = o.k WHERE o.k = 'k2';"
+    );
+    // A stored row that fails a condition on the state side is no match: a LEFT JOIN gives
+    // NULLs, an INNER JOIN drops the row.
+    let on_side_left = format!(
+        "{TABLES}{EXTRA} INSERT INTO out SELECT o.k, o.op, s.w, o.v FROM ops o LEFT JOIN (SELECT * FROM u WHERE w <> 'w2') s ON s.k = o.k;"
+    );
+    let on_side_inner = format!(
+        "{TABLES}{EXTRA} INSERT INTO out SELECT o.k, o.op, s.w, o.v FROM ops o JOIN (SELECT * FROM u WHERE w <> 'w2') s ON s.k = o.k;"
+    );
+    let model = |keep: &dyn Fn(&str) -> bool, inner: bool| -> Vec<Vec<Option<String>>> {
+        ops.iter()
+            .filter_map(|(k, v, op)| {
+                let w = w_of(k).filter(|_| keep(k.as_str()));
+                (w.is_some() || !inner).then(|| vec![Some(k.clone()), Some(op.clone()), w, v.clone()])
+            })
+            .collect()
+    };
+    let always = |_: &str| true;
+    assert_eq!(run_all_ways(&left, &ops, 4).await, model(&always, false));
+    assert_eq!(run_all_ways(&inner, &ops, 4).await, model(&always, true));
+    let rows_k2: Vec<_> = model(&always, false).into_iter().filter(|r| r[0] == s("k2")).collect();
+    assert!(!rows_k2.is_empty());
+    assert_eq!(run_all_ways(&pushed, &ops, 4).await, rows_k2);
+    // The state side's condition: `w <> 'w2'` leaves out k2's row.
+    let not_k2 = |k: &str| k != "k2";
+    assert_eq!(run_all_ways(&on_side_left, &ops, 4).await, model(&not_k2, false));
+    assert_eq!(run_all_ways(&on_side_inner, &ops, 4).await, model(&not_k2, true));
+}
+
+#[tokio::test]
+async fn a_mixed_chain_of_two_merges_and_a_lookup_between_them_equals_one_row_at_a_time() {
+    // MERGE on kv, a lookup of u (which no MERGE writes), then a MERGE on kv2 whose rows
+    // depend on the rows before.
+    let script = format!(
+        "{TABLES}{EXTRA}
+        CREATE VIEW first AS MERGE INTO kv AS target USING ops AS source ON target.k = source.k
+        WHEN MATCHED AND source.op = 'del' THEN DELETE
+        WHEN MATCHED AND source.op = 'put' THEN UPDATE SET v = COALESCE(source.v, 'none')
+        WHEN NOT MATCHED AND source.op = 'put' THEN INSERT (k, v) VALUES (source.k, COALESCE(source.v, 'none'))
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        CREATE VIEW enriched AS SELECT r.source.k AS k, r.action AS action, r.new.v AS v, u.w AS w
+        FROM first r LEFT JOIN u ON u.k = r.source.k;
+        CREATE VIEW second AS MERGE INTO kv2 AS target USING enriched AS source ON target.k = source.k
+        WHEN MATCHED THEN UPDATE SET v = COALESCE(source.w, '-') || '/' || source.action || '/' || COALESCE(source.v, '-')
+        WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, COALESCE(source.w, '-') || '/' || source.action)
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM second r;"
+    );
+    let ops = random_ops(400, 11);
+    let out = run_all_ways(&script, &ops, 4).await;
+    assert_eq!(out.len(), ops.len());
+    // The rows are not all alike: both MERGEs' state carried across rows.
+    let updates = out.iter().filter(|r| r[1] == s("update")).count();
+    assert!(updates > 50, "{updates} updates");
+    assert!(
+        out.iter()
+            .any(|r| r[3].as_deref().is_some_and(|v| v.starts_with("w0/")))
+    );
+}
+
+#[tokio::test]
+async fn a_lookup_of_a_merge_target_stays_row_wise_and_exact_beside_a_batch_lookup() {
+    // `kv` is read, then another table, then MERGEd: a row must see the writes of the
+    // rows before it, so nothing between the kv lookup and its MERGE may be batched.
+    let script = format!(
+        "{TABLES}{EXTRA}
+        CREATE VIEW looked AS SELECT o.k, o.v, o.op, kv.v AS stored, u.w AS w
+        FROM ops o LEFT JOIN kv ON kv.k = o.k LEFT JOIN u ON u.k = o.k;
+        CREATE VIEW applied AS MERGE INTO kv AS target USING looked AS source ON target.k = source.k
+        WHEN MATCHED THEN UPDATE SET v = COALESCE(source.v, 'none')
+        WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, COALESCE(source.v, 'none'))
+        RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT r.source.k, r.action, r.source.stored, r.source.w FROM applied r;"
+    );
+    let ops = random_ops(300, 5);
+    let mut kv: std::collections::HashMap<String, String> = Default::default();
+    let expected: Vec<Vec<Option<String>>> = ops
+        .iter()
+        .map(|(k, v, _)| {
+            let stored = kv.insert(k.clone(), v.clone().unwrap_or("none".into()));
+            vec![
+                Some(k.clone()),
+                Some(if stored.is_some() { "update" } else { "insert" }.to_string()),
+                stored,
+                w_of(k),
+            ]
+        })
+        .collect();
+    assert_eq!(run_all_ways(&script, &ops, 4).await, expected);
+}

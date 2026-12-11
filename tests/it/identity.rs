@@ -8,7 +8,7 @@ use koral::kafka::{Client, Record, StartOffset};
 use std::collections::HashMap;
 use std::time::Duration;
 
-fn broker() -> String {
+pub(crate) fn broker() -> String {
     std::env::var("KORAL_TEST_BROKER").expect("set KORAL_TEST_BROKER to a Kafka-compatible broker")
 }
 
@@ -101,7 +101,7 @@ async fn produce(client: &Client, topic: &str, events: &[Event]) {
     }
 }
 
-async fn read_all(client: &Client, topic: &str) -> Vec<serde_json::Value> {
+pub(crate) async fn read_all(client: &Client, topic: &str) -> Vec<serde_json::Value> {
     client.partitions(topic, true).await.unwrap();
     let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
     let (mut out, mut offset) = (Vec::new(), 0);
@@ -137,7 +137,7 @@ fn job(input: &str, output: &str, bounded: bool) -> String {
         .replace("'earliest-offset'", &format!("'earliest-offset'{bounded}"))
 }
 
-fn config(dir: &std::path::Path) -> koral::JobConfig {
+pub(crate) fn config(dir: &std::path::Path) -> koral::JobConfig {
     koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(200),
@@ -145,7 +145,7 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
     }
 }
 
-async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::JobReport {
+pub(crate) async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::JobReport {
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let job = koral::plan(script).await.unwrap();
     tokio::time::timeout(Duration::from_secs(120), koral::run(job, &config(dir), stopped))
@@ -239,7 +239,7 @@ fn random_events(n: usize, seed: u64) -> Vec<Event> {
         .collect()
 }
 
-fn topic(name: &str) -> String {
+pub(crate) fn topic(name: &str) -> String {
     format!("{name}-{}", uuid::Uuid::new_v4().simple())
 }
 
