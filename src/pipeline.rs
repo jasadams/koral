@@ -50,6 +50,8 @@ struct Lookup {
     /// Whether a MERGE in the same pipeline writes this table. Only then must a row see
     /// the writes of the rows before it, so only then does the lookup run row by row;
     /// otherwise the table is fixed while the pipeline runs and a batch is looked up at once.
+    /// The builder cannot know it until every operator is built: `mark_written` sets it,
+    /// for each pipeline, before the pipeline runs.
     written_by_pipeline: bool,
 }
 

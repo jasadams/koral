@@ -439,6 +439,7 @@ async fn aliases_with_or_without_as_and_quoted_aliases_work() {
 const EXTRA: &str = "
     CREATE STATE TABLE u (k STRING, w STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
     CREATE STATE TABLE kv2 (k STRING, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+    CREATE STATE TABLE nums2 (a BIGINT, b STRING, n BIGINT NOT NULL, f DOUBLE, PRIMARY KEY (a, b)) PARTITION BY b;
 ";
 
 type Op3 = (String, Option<String>, String);
@@ -480,6 +481,21 @@ fn fill_u(store: &mut StateStore) {
         ])
         .unwrap();
         store.put("u", key, Some(row));
+    }
+    // nums2 holds (a, b) for a in 0..3 and b in k0, k1 (not k2).
+    for a in 0..3i64 {
+        for (j, b) in ["k0", "k1"].into_iter().enumerate() {
+            let key = koral::state::encode(&[ScalarValue::Int64(Some(a)), ScalarValue::Utf8(Some(b.into()))]).unwrap();
+            let n = a * 10 + j as i64;
+            let row = koral::state::encode(&[
+                ScalarValue::Int64(Some(a)),
+                ScalarValue::Utf8(Some(b.into())),
+                ScalarValue::Int64(Some(n)),
+                ScalarValue::Float64(Some(n as f64 + 0.5)),
+            ])
+            .unwrap();
+            store.put("nums2", key, Some(row));
+        }
     }
 }
 
@@ -624,4 +640,50 @@ async fn a_lookup_of_a_merge_target_stays_row_wise_and_exact_beside_a_batch_look
         })
         .collect();
     assert_eq!(run_all_ways(&script, &ops, 4).await, expected);
+}
+
+#[tokio::test]
+async fn a_batch_lookup_casts_keys_skips_null_keys_and_keeps_typed_columns() {
+    // The key is two columns: a BIGINT fed by an INT expression (NULL when `v` is NULL)
+    // and a string. The stored row has BIGINT and DOUBLE columns.
+    let query = |join: &str| {
+        format!(
+            "{TABLES}{EXTRA} INSERT INTO out SELECT o.k, o.v, CAST(n.n AS STRING), CAST(n.f AS STRING)
+             FROM ops o {join} JOIN nums2 n ON n.a = CAST(o.v AS INT) AND n.b = o.k;"
+        )
+    };
+    let mut state = 21u64;
+    let mut next = move |bound: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % bound
+    };
+    let ops: Vec<Op3> = (0..300)
+        .map(|_| {
+            let v = (next(5) > 0).then(|| next(5).to_string());
+            (format!("k{}", next(3)), v, "get".to_string())
+        })
+        .collect();
+    let model = |inner: bool| -> Vec<Vec<Option<String>>> {
+        ops.iter()
+            .filter_map(|(k, v, _)| {
+                let a: Option<i64> = v.as_ref().map(|v| v.parse().unwrap());
+                let j = ["k0", "k1"].iter().position(|b| b == k);
+                let stored = a.zip(j).filter(|(a, _)| *a < 3).map(|(a, j)| a * 10 + j as i64);
+                (stored.is_some() || !inner).then(|| {
+                    vec![
+                        Some(k.clone()),
+                        v.clone(),
+                        stored.map(|n| n.to_string()),
+                        stored.map(|n| format!("{}", n as f64 + 0.5)),
+                    ]
+                })
+            })
+            .collect()
+    };
+    assert!(model(false).iter().any(|r| r[1].is_none()), "NULL keys occur");
+    assert!(model(true).len() < model(false).len() && model(true).len() > 50);
+    assert_eq!(run_all_ways(&query("LEFT"), &ops, 4).await, model(false));
+    assert_eq!(run_all_ways(&query("INNER"), &ops, 4).await, model(true));
 }

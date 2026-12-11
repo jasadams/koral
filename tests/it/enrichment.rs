@@ -6,9 +6,8 @@
 //!
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
 
-use crate::identity::{broker, read_all, run_bounded, topic};
-use bytes::Bytes;
-use koral::kafka::{Client, Record};
+use crate::kafka::{broker, produce_json, read_all, run_bounded, topic};
+use koral::kafka::Client;
 
 const CUSTOMERS: usize = 50_000;
 
@@ -52,19 +51,9 @@ fn enrich_job(events: &str, enriched: &str, join: &str) -> String {
 }
 
 async fn produce(client: &Client, topic: &str, rows: impl Iterator<Item = serde_json::Value>) {
-    client.partitions(topic, true).await.unwrap();
     let rows: Vec<_> = rows.collect();
-    for chunk in rows.chunks(500) {
-        let records: Vec<Record> = chunk
-            .iter()
-            .map(|row| Record {
-                offset: 0,
-                timestamp: crate::now_ms(),
-                key: None,
-                value: Some(Bytes::from(row.to_string())),
-            })
-            .collect();
-        client.produce(topic, 0, &records).await.unwrap();
+    for chunk in rows.chunks(5000) {
+        produce_json(client, topic, chunk).await;
     }
 }
 
