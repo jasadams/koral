@@ -195,8 +195,9 @@ impl Aggregates {
             let batchable = BATCH_INVARIANT.contains(&name) || (matches!(name, "sum" | "avg") && !floats);
             // A float sum or average merges an empty state exactly; others (variances,
             // covariances, approximate percentiles, DISTINCT sets of floats) may rebuild
-            // their state in a way that changes the last digits.
-            out.empty_merge_inert &= batchable || matches!(name, "sum" | "avg");
+            // their state in a way that changes the last digits (a DISTINCT set is
+            // rebuilt in another order).
+            out.empty_merge_inert &= batchable || (matches!(name, "sum" | "avg") && !lowered.aggregate.is_distinct());
             out.batchable.push(batchable);
             out.funcs.push(lowered.aggregate);
             out.inputs.push(inputs);

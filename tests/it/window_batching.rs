@@ -206,11 +206,29 @@ async fn float_statistics_of_sessions_are_those_of_adding_rows_one_at_a_time() {
           FROM events GROUP BY k, w;
         INSERT INTO out SELECT k, w.start, n, var, dev, cov, corr, slope, dsum FROM windows;"
     );
-    for (seed, expected) in EXPECTED_STATISTICS {
+    pinned(&script, EXPECTED_STATISTICS).await;
+    // A DISTINCT set of floats is rebuilt in another order by that merge, so its sum
+    // changes in the last digits on its own too.
+    let distinct = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), dsum DOUBLE, davg DOUBLE)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, SESSION(INTERVAL '30 minutes') AS w,
+          SUM(DISTINCT CAST(v AS DOUBLE) / 7) AS dsum, AVG(DISTINCT CAST(v AS DOUBLE) / 7) AS davg
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, dsum, davg FROM windows;"
+    );
+    pinned(&distinct, EXPECTED_DISTINCT).await;
+}
+
+/// Run `script` over the streams of `shape` in several batchings, and require each
+/// stream's number of windows and hash of their lines to be those pinned.
+async fn pinned(script: &str, pins: &[(u64, (usize, u64))]) {
+    for (seed, expected) in pins {
         let (keys, jitter, lag) = shape(*seed);
         let events = stream(*seed, 1500, keys, jitter, lag);
         for sizes in [&[1][..], &[1500], &[37]] {
-            let (out, _) = run(&script, &events, sizes).await;
+            let (out, _) = run(script, &events, sizes).await;
             let hash = out
                 .iter()
                 .flat_map(|line| line.bytes().chain(*b"\n"))
@@ -223,6 +241,15 @@ async fn float_statistics_of_sessions_are_those_of_adding_rows_one_at_a_time() {
 }
 
 /// Per stream seed: the number of windows and the hash of their lines.
+const EXPECTED_DISTINCT: &[(u64, (usize, u64))] = &[
+    (1, (295, 5_992_450_608_663_840_493)),
+    (2, (1264, 2_149_560_348_588_754_822)),
+    (3, (1473, 10_931_967_979_875_837_313)),
+    (4, (45, 14_215_314_860_467_590_399)),
+    (5, (1256, 10_284_158_728_174_939_388)),
+    (6, (868, 12_996_534_791_646_244_011)),
+];
+
 const EXPECTED_STATISTICS: &[(u64, (usize, u64))] = &[
     (1, (295, 2_253_423_172_868_889_748)),
     (2, (1264, 385_534_846_059_355_811)),
