@@ -687,3 +687,22 @@ async fn a_batch_lookup_casts_keys_skips_null_keys_and_keeps_typed_columns() {
     assert_eq!(run_all_ways(&query("LEFT"), &ops, 4).await, model(false));
     assert_eq!(run_all_ways(&query("INNER"), &ops, 4).await, model(true));
 }
+
+#[tokio::test]
+async fn a_lookup_key_that_cannot_be_converted_to_the_primary_key_type_fails_the_job() {
+    // A string stream key against a BIGINT primary key: a value that is not a number must
+    // not silently match nothing.
+    let script = format!(
+        "{TABLES}{EXTRA} INSERT INTO out SELECT o.k, o.op, CAST(n.n AS STRING), o.v FROM ops o LEFT JOIN nums2 n ON n.a = o.v AND n.b = o.k;"
+    );
+    let ops = vec![("k0".to_string(), Some("1".to_string()), "get".to_string())];
+    let ok = run_chunked(&script, &ops, &[1], 4).await;
+    assert_eq!(ok[0][2], s("10"));
+    let bad = vec![("k0".to_string(), Some("not a number".to_string()), "get".to_string())];
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    fill_u(&mut store);
+    let err = pipeline.process(input(&bad), &mut store).unwrap_err();
+    assert!(format!("{err:#}").contains("not a number"), "{err:#}");
+}

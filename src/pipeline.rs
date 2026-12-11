@@ -146,14 +146,13 @@ impl Rows {
 }
 
 /// Tell each lookup whether a MERGE of the same pipeline writes its table.
-fn mark_written(ops: &mut [Op], merged: Option<&Merged>) {
+fn mark_written(ops: &mut [Op]) {
     let written: BTreeSet<String> = ops
         .iter()
         .filter_map(|op| match op {
             Op::Merge(merge) => Some(merge.target.name.clone()),
             _ => None,
         })
-        .chain(merged.map(|m| m.merge.target.name.clone()))
         .collect();
     for op in ops {
         if let Op::Lookup(lookup) = op {
@@ -488,7 +487,7 @@ impl Pipeline {
             check_upsert_key(plan, sink, keys)?;
         }
         let definitions = builder.definitions;
-        mark_written(&mut ops, merged.as_ref());
+        mark_written(&mut ops);
         let windowed = ops.iter().any(Op::buffers);
         if windowed && job.tables[&source].event_time.is_none() {
             bail!(
@@ -1419,7 +1418,12 @@ impl Lookup {
             .zip(pk)
             .map(|(e, i)| {
                 let column = e.evaluate(eval)?.into_array(n)?;
-                Ok(datafusion::arrow::compute::cast(&column, &types[*i])?)
+                // A key that cannot be converted fails the job, as it did one row at a time.
+                Ok(datafusion::arrow::compute::cast_with_options(
+                    &column,
+                    &types[*i],
+                    &datafusion::common::format::DEFAULT_CAST_OPTIONS,
+                )?)
             })
             .collect::<Result<Vec<_>>>()?;
         // A NULL key matches nothing, as in an SQL join.
@@ -2083,7 +2087,7 @@ impl Builder<'_> {
             );
         }
         self.used.extend(builder.used);
-        mark_written(&mut ops, None);
+        mark_written(&mut ops);
         let mut side = Pipeline {
             source: source.clone(),
             sink: self.sink.clone(),
