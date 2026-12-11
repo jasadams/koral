@@ -134,6 +134,9 @@ pub struct Aggregates {
     /// Per aggregate: whether adding rows in one call gives the result of adding them
     /// one at a time (see [`BATCH_INVARIANT`]).
     batchable: Vec<bool>,
+    /// Whether merging an empty accumulator into each aggregate's changes nothing, so a
+    /// window with no rows can be folded without merging (see `WindowAggregate::fold`).
+    empty_merge_inert: bool,
     /// The arrival sequence of the next row, kept with the window state.
     next_arrival: i64,
 }
@@ -166,6 +169,7 @@ impl Aggregates {
             schema: Arc::new(physical.clone()),
             timed,
             batchable: Vec::new(),
+            empty_merge_inert: true,
             next_arrival: 0,
         };
         for expr in exprs {
@@ -188,8 +192,12 @@ impl Aggregates {
                         DataType::Float16 | DataType::Float32 | DataType::Float64
                     ))
             })?;
-            out.batchable
-                .push(BATCH_INVARIANT.contains(&name) || (matches!(name, "sum" | "avg") && !floats));
+            let batchable = BATCH_INVARIANT.contains(&name) || (matches!(name, "sum" | "avg") && !floats);
+            // A float sum or average merges an empty state exactly; others (variances,
+            // covariances, approximate percentiles, DISTINCT sets of floats) may rebuild
+            // their state in a way that changes the last digits.
+            out.empty_merge_inert &= batchable || matches!(name, "sum" | "avg");
+            out.batchable.push(batchable);
             out.funcs.push(lowered.aggregate);
             out.inputs.push(inputs);
             out.filters.push(lowered.filter);
@@ -917,18 +925,23 @@ impl WindowAggregate {
     fn fold(&self, mut first: Building, mut second: Building, prepared: &Prepared) -> Result<Building> {
         let start = first.start.min(second.start);
         let end = first.end.max(second.end);
-        if !second.has_rows() {
-            first.start = start;
-            first.end = end;
-            return Ok(first);
+        // A window with no rows is the new row's, which is empty until the row is added.
+        // Folding it merges an empty accumulator, which for some aggregates changes the
+        // state a little; where it changes nothing, the merge is skipped.
+        if self.aggregates.empty_merge_inert {
+            if !second.has_rows() {
+                first.start = start;
+                first.end = end;
+                return Ok(first);
+            }
+            if !first.has_rows() {
+                second.start = start;
+                second.end = end;
+                return Ok(second);
+            }
         }
-        if !first.has_rows() {
-            second.start = start;
-            second.end = end;
-            return Ok(second);
-        }
-        // Both have rows: each side's accumulators take its waiting rows, then they
-        // merge, as when each side was added to one row at a time.
+        // Each side's accumulators take its waiting rows, then they merge, as when each
+        // side was added to one row at a time.
         let mut into = self.settle(first, prepared)?;
         let mut from = self.settle(second, prepared)?;
         Aggregates::merge(&mut into, &mut from)?;

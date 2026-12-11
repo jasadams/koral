@@ -66,6 +66,20 @@ fn batch(stream: &Stream, range: std::ops::Range<usize>) -> Rows {
     }
 }
 
+/// The (keys, out-of-order jitter, watermark lag) of the stream with this seed: few keys
+/// with long out-of-order stretches, and many keys; no lag (rows behind the watermark
+/// are late) and a lag that keeps most rows on time.
+fn shape(seed: u64) -> (u64, i64, i64) {
+    [
+        (3, 2 * 60 * MIN, 0),
+        (40, 45 * MIN, 20 * MIN),
+        (400, 5 * MIN, 0),
+        (1, 3 * 60 * MIN, 10 * MIN),
+        (40, 0, 0),
+        (12, 60 * MIN, 5 * MIN),
+    ][seed as usize - 1]
+}
+
 /// Run `script` over the stream cut into batches of `sizes` (cycled), then let every
 /// window close. Returns what it emitted, in order, and how many rows were late.
 async fn run(script: &str, stream: &Stream, sizes: &[usize]) -> (Vec<String>, u64) {
@@ -147,16 +161,7 @@ async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
     let (mut late, mut windows) = (0, 0);
     for (name, script) in &scripts {
         for seed in 1..=6u64 {
-            // Few keys with long out-of-order stretches, and many keys; no lag (rows
-            // behind the watermark are late) and a lag that keeps most rows on time.
-            let (keys, jitter, lag) = [
-                (3, 2 * 60 * MIN, 0),
-                (40, 45 * MIN, 20 * MIN),
-                (400, 5 * MIN, 0),
-                (1, 3 * 60 * MIN, 10 * MIN),
-                (40, 0, 0),
-                (12, 60 * MIN, 5 * MIN),
-            ][seed as usize - 1];
+            let (keys, jitter, lag) = shape(seed);
             let events = stream(seed, 1500, keys, jitter, lag);
             let one_by_one = run(script, &events, &[1]).await;
             for sizes in [&[1500][..], &[7], &[64, 3, 1, 200], &[1000, 1]] {
@@ -178,6 +183,54 @@ async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
     assert!(late > 1000, "late rows: {late}");
     assert!(windows > 5000, "windows: {windows}");
 }
+
+/// Variances, covariances and DISTINCT sums of floats of sessions that extend and merge,
+/// pinned to what the engine gave when it added rows to windows one at a time (commit
+/// 498f8c6): these aggregates rebuild their state when an empty one is merged into
+/// them, which changes the last digits of their results some of the time, so a window's
+/// results are only the same if the same merges are made. Each stream's output is
+/// pinned as the FNV-1a hash of its lines.
+#[tokio::test]
+async fn float_statistics_of_sessions_are_those_of_adding_rows_one_at_a_time() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), n BIGINT, var DOUBLE, dev DOUBLE, cov DOUBLE, corr DOUBLE,
+          slope DOUBLE, dsum DOUBLE)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          VAR_SAMP(CAST(v AS DOUBLE) / 7) AS var, STDDEV(CAST(v AS DOUBLE) / 3) AS dev,
+          COVAR_SAMP(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS cov,
+          CORR(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS corr,
+          REGR_SLOPE(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS slope,
+          SUM(DISTINCT CAST(v AS DOUBLE) / 7) AS dsum
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, n, var, dev, cov, corr, slope, dsum FROM windows;"
+    );
+    for (seed, expected) in EXPECTED_STATISTICS {
+        let (keys, jitter, lag) = shape(*seed);
+        let events = stream(*seed, 1500, keys, jitter, lag);
+        for sizes in [&[1][..], &[1500], &[37]] {
+            let (out, _) = run(&script, &events, sizes).await;
+            let hash = out
+                .iter()
+                .flat_map(|line| line.bytes().chain(*b"\n"))
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                });
+            assert_eq!((out.len(), hash), *expected, "seed {seed}, batches {sizes:?}");
+        }
+    }
+}
+
+/// Per stream seed: the number of windows and the hash of their lines.
+const EXPECTED_STATISTICS: &[(u64, (usize, u64))] = &[
+    (1, (295, 2_253_423_172_868_889_748)),
+    (2, (1264, 385_534_846_059_355_811)),
+    (3, (1473, 15_370_322_669_823_344_676)),
+    (4, (45, 12_690_777_546_302_062_904)),
+    (5, (1256, 1_687_844_895_597_653_047)),
+    (6, (868, 4_642_857_214_982_645_094)),
+];
 
 /// A GROUP BY over a window column refuses a NULL one, before adding any of its rows.
 #[tokio::test]
