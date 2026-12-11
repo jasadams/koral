@@ -11,9 +11,10 @@ use crate::sql::TableDef;
 use crate::state::{self, StateStore};
 use anyhow::{Context, Result, anyhow, bail};
 use datafusion::arrow::array::{
-    ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringArray, StructArray, new_null_array,
+    Array, ArrayRef, AsArray, Int64Array, RecordBatch, RecordBatchOptions, StringArray, StructArray, UInt32Array,
 };
 use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::compute::take_record_batch;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchema, ScalarValue, TableReference};
@@ -318,9 +319,63 @@ impl MergeDef {
             .collect()
     }
 
-    /// Apply the MERGE to one input row (a one-row batch of the source relation)
-    /// and return the view's one output row.
-    /// `times` is the row's event time, when its source declares one.
+    /// The target's column types, which its keys and rows are encoded in.
+    fn target_types(&self) -> Vec<DataType> {
+        self.target
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect()
+    }
+
+    /// The `ON` key of each row of `source` (with its event time appended, when its
+    /// source declares one), as the primary key's types, which `exprs` compute. `exprs`
+    /// are this MERGE's own, or the same over a batch's columns where they came from.
+    fn row_keys(&self, exprs: &[Arc<dyn PhysicalExpr>], source: &RecordBatch) -> Result<Vec<RowKey>> {
+        let n = source.num_rows();
+        let types = self.target_types();
+        // The key as the primary key's types, so an INT source matches a BIGINT key.
+        let pk = self.target.primary_key.as_ref().unwrap();
+        let columns = exprs
+            .iter()
+            .map(|e| Ok(e.evaluate(source)?.into_array(n)?))
+            .collect::<Result<Vec<ArrayRef>>>()?;
+        (0..n)
+            .map(|row| {
+                // A value that changes when converted (1.5 into a BIGINT key) equals no
+                // stored key, just as `1.5 = 1` is false; it must not be truncated onto
+                // another row.
+                let mut exact = true;
+                let mut values = Vec::with_capacity(pk.len());
+                for (column, i) in columns.iter().zip(pk) {
+                    let value = ScalarValue::try_from_array(column, row)?;
+                    let converted = value.cast_to(&types[*i])?;
+                    exact &= converted.cast_to(&value.data_type()).ok().as_ref() == Some(&value);
+                    values.push(converted);
+                }
+                Ok(RowKey { values, exact })
+            })
+            .collect()
+    }
+
+    /// The stored key each row of `source` reads and writes, or `None` for a row that
+    /// matches no stored row (a NULL key, or one that changes when converted).
+    pub fn touched_keys(&self, exprs: &[Arc<dyn PhysicalExpr>], source: &RecordBatch) -> Result<Vec<Option<Vec<u8>>>> {
+        self.row_keys(exprs, source)?
+            .iter()
+            .map(|key| key.matches().then(|| state::encode(&key.values)).transpose())
+            .collect()
+    }
+
+    /// Apply the MERGE to each row of `source` (a batch of the source relation) and
+    /// return one output row for each.
+    ///
+    /// The rows must have distinct keys (see [`Self::touched_keys`]): then each row's
+    /// result is the one it would have had applied alone, and one at a time, in any
+    /// order. A row whose key matches no stored row (a NULL key) is the one exception, as
+    /// it reads and writes nothing. `times` are the rows' event times, when their source
+    /// declares one.
     pub fn apply(
         &self,
         source: &RecordBatch,
@@ -335,94 +390,139 @@ impl MergeDef {
             }
             _ => source,
         };
+        let n = source.num_rows();
         let table = &self.target.name;
-        let target_types: Vec<DataType> = self
-            .target
-            .schema
-            .fields()
-            .iter()
-            .map(|f| f.data_type().clone())
-            .collect();
-        // The key as the primary key's types, so an INT source matches a BIGINT key.
-        let pk = self.target.primary_key.as_ref().unwrap();
-        // A value that changes when converted (1.5 into a BIGINT key) equals no stored key,
-        // just as `1.5 = 1` is false; it must not be truncated onto another row.
-        let mut exact = true;
-        let mut key = Vec::with_capacity(pk.len());
-        for (e, i) in self.key.iter().zip(pk) {
-            let value = ScalarValue::try_from_array(&e.evaluate(source)?.into_array(1)?, 0)?;
-            let converted = value.cast_to(&target_types[*i])?;
-            exact &= converted.cast_to(&value.data_type()).ok().as_ref() == Some(&value);
-            key.push(converted);
-        }
+        let target_types = self.target_types();
+        let keys = self.row_keys(&self.key, source)?;
         // A NULL key matches no row, as `=` with NULL is never true.
-        let stored = if !exact || key.iter().any(ScalarValue::is_null) {
-            None
-        } else {
-            store
-                .get(table, &state::encode(&key)?)?
-                .map(|bytes| state::decode(&bytes, &target_types))
-                .transpose()?
-        };
+        let matching: Vec<usize> = (0..n).filter(|&row| keys[row].matches()).collect();
+        let encoded = matching
+            .iter()
+            .map(|&row| state::encode(&keys[row].values))
+            .collect::<Result<Vec<_>>>()?;
+        let mut stored: Vec<Option<Vec<ScalarValue>>> = vec![None; n];
+        for (row, bytes) in matching.into_iter().zip(store.get_many(table, &encoded)?) {
+            stored[row] = bytes.map(|bytes| state::decode(&bytes, &target_types)).transpose()?;
+        }
 
         // Evaluate over (source columns, target columns or NULLs).
         let mut columns: Vec<ArrayRef> = source.columns().to_vec();
         for (i, data_type) in target_types.iter().enumerate() {
-            columns.push(match &stored {
-                Some(row) => row[i].to_array_of_size(1)?,
-                None => new_null_array(data_type, 1),
-            });
+            let null = ScalarValue::try_from(data_type)?;
+            columns.push(ScalarValue::iter_to_array(
+                stored
+                    .iter()
+                    .map(|row| row.as_ref().map_or(null.clone(), |row| row[i].clone())),
+            )?);
         }
-        let options = RecordBatchOptions::new().with_row_count(Some(1));
+        let options = RecordBatchOptions::new().with_row_count(Some(n));
         let eval = RecordBatch::try_new_with_options(self.eval_schema.clone(), columns, &options)?;
-        let value = |e: &Arc<dyn PhysicalExpr>| -> Result<ScalarValue> {
-            Ok(ScalarValue::try_from_array(&e.evaluate(&eval)?.into_array(1)?, 0)?)
+        // The rows of `eval` that a clause is evaluated on: only those a row-by-row run
+        // would evaluate it on, since an expression may fail on a row that never reaches it.
+        let rows_of = |rows: &[usize]| -> Result<RecordBatch> {
+            let indices = UInt32Array::from(rows.iter().map(|&r| r as u32).collect::<Vec<_>>());
+            Ok(take_record_batch(&eval, &indices)?)
         };
 
-        let mut action = "none";
+        // The first clause of each row that applies to it.
+        let mut chosen: Vec<Option<usize>> = vec![None; n];
+        for (c, clause) in self.clauses.iter().enumerate() {
+            let candidates: Vec<usize> = (0..n)
+                .filter(|&row| chosen[row].is_none() && clause.matched == stored[row].is_some())
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let passing = match &clause.predicate {
+                None => candidates,
+                Some(predicate) => {
+                    let value = predicate
+                        .evaluate(&rows_of(&candidates)?)?
+                        .into_array(candidates.len())?;
+                    // Only TRUE applies the clause: FALSE and NULL do not.
+                    let value = value.as_boolean_opt();
+                    candidates
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(k, _)| value.is_some_and(|v| v.is_valid(*k) && v.value(*k)))
+                        .map(|(_, row)| row)
+                        .collect()
+                }
+            };
+            for row in passing {
+                chosen[row] = Some(c);
+            }
+        }
+
+        let mut actions = vec!["none"; n];
         let mut new = stored.clone();
-        for clause in &self.clauses {
-            if clause.matched != stored.is_some() {
+        for (c, clause) in self.clauses.iter().enumerate() {
+            let rows: Vec<usize> = (0..n).filter(|&row| chosen[row] == Some(c)).collect();
+            if rows.is_empty() {
                 continue;
             }
-            if let Some(p) = &clause.predicate
-                && value(p)? != ScalarValue::Boolean(Some(true))
-            {
-                continue;
-            }
+            // The value of each expression for each of `rows`, as the type of its column.
+            let values = |exprs: Vec<(&Arc<dyn PhysicalExpr>, &DataType)>| -> Result<Vec<Vec<ScalarValue>>> {
+                let batch = rows_of(&rows)?;
+                exprs
+                    .into_iter()
+                    .map(|(e, data_type)| {
+                        let array = e.evaluate(&batch)?.into_array(rows.len())?;
+                        (0..rows.len())
+                            .map(|k| Ok(ScalarValue::try_from_array(&array, k)?.cast_to(data_type)?))
+                            .collect()
+                    })
+                    .collect()
+            };
             match &clause.action {
                 Action::Insert(exprs) => {
-                    let mut row = Vec::with_capacity(exprs.len());
-                    for (expr, data_type) in exprs.iter().zip(&target_types) {
-                        row.push(match expr {
-                            Some(e) => value(e)?.cast_to(data_type)?,
-                            None => ScalarValue::try_from(data_type)?,
-                        });
+                    let given: Vec<(usize, &Arc<dyn PhysicalExpr>)> = exprs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, e)| e.as_ref().map(|e| (i, e)))
+                        .collect();
+                    let computed = values(given.iter().map(|&(i, e)| (e, &target_types[i])).collect())?;
+                    for (k, &row) in rows.iter().enumerate() {
+                        let mut inserted = Vec::with_capacity(exprs.len());
+                        for (i, data_type) in target_types.iter().enumerate() {
+                            inserted.push(match given.iter().position(|&(g, _)| g == i) {
+                                Some(slot) => computed[slot][k].clone(),
+                                None => ScalarValue::try_from(data_type)?,
+                            });
+                        }
+                        actions[row] = "insert";
+                        new[row] = Some(inserted);
                     }
-                    action = "insert";
-                    new = Some(row);
                 }
                 Action::Update(sets) => {
-                    let mut row = stored.clone().unwrap();
-                    for (index, e) in sets {
-                        row[*index] = value(e)?.cast_to(&target_types[*index])?;
+                    let computed = values(sets.iter().map(|(i, e)| (e, &target_types[*i])).collect())?;
+                    for (k, &row) in rows.iter().enumerate() {
+                        let mut updated = stored[row].clone().unwrap();
+                        for (slot, (index, _)) in sets.iter().enumerate() {
+                            updated[*index] = computed[slot][k].clone();
+                        }
+                        actions[row] = "update";
+                        new[row] = Some(updated);
                     }
-                    action = "update";
-                    new = Some(row);
                 }
                 Action::Delete => {
-                    action = "delete";
-                    new = None;
+                    for &row in &rows {
+                        actions[row] = "delete";
+                        new[row] = None;
+                    }
                 }
                 Action::Nothing => {}
             }
-            break;
         }
 
-        if action != "none" {
-            match &new {
-                Some(row) => {
-                    for (field, v) in self.target.schema.fields().iter().zip(row) {
+        for row in 0..n {
+            if actions[row] == "none" {
+                continue;
+            }
+            let key = &keys[row];
+            match &new[row] {
+                Some(values) => {
+                    for (field, v) in self.target.schema.fields().iter().zip(values) {
                         if !field.is_nullable() && v.is_null() {
                             bail!(
                                 "MERGE view {}: column {} of {table} is NOT NULL",
@@ -437,37 +537,50 @@ impl MergeDef {
                         .as_ref()
                         .unwrap()
                         .iter()
-                        .map(|i| row[*i].clone())
+                        .map(|i| values[*i].clone())
                         .collect();
-                    if action == "insert" && (pk != key || !exact) {
+                    if actions[row] == "insert" && (pk != key.values || !key.exact) {
                         bail!(
                             "MERGE view {}: an inserted row's primary key must equal the ON key",
                             self.name
                         );
                     }
-                    store.put(table, state::encode(&key)?, Some(state::encode(row)?));
+                    store.put(table, state::encode(&key.values)?, Some(state::encode(values)?));
                 }
-                None => store.put(table, state::encode(&key)?, None),
+                None => store.put(table, state::encode(&key.values)?, None),
             }
         }
 
-        let old = if action == "insert" { None } else { stored.clone() };
         let target_fields = nullable(self.target.schema.fields());
-        let row_struct = |row: &Option<Vec<ScalarValue>>| -> Result<ArrayRef> {
-            let children = match row {
-                Some(values) => values
-                    .iter()
-                    .map(|v| v.to_array_of_size(1))
-                    .collect::<datafusion::common::Result<Vec<_>>>()?,
-                None => target_fields.iter().map(|f| new_null_array(f.data_type(), 1)).collect(),
-            };
-            let nulls = NullBuffer::from(vec![row.is_some()]);
+        let row_struct = |rows: &[Option<Vec<ScalarValue>>]| -> Result<ArrayRef> {
+            let children = target_types
+                .iter()
+                .enumerate()
+                .map(|(i, data_type)| {
+                    let null = ScalarValue::try_from(data_type)?;
+                    Ok(ScalarValue::iter_to_array(
+                        rows.iter()
+                            .map(|row| row.as_ref().map_or(null.clone(), |row| row[i].clone())),
+                    )?)
+                })
+                .collect::<Result<Vec<ArrayRef>>>()?;
+            let nulls = NullBuffer::from(rows.iter().map(Option::is_some).collect::<Vec<_>>());
             Ok(Arc::new(StructArray::try_new(
                 target_fields.clone(),
                 children,
                 Some(nulls),
             )?))
         };
+        // What was stored before: nothing, for a row that was inserted.
+        let old: Vec<Option<Vec<ScalarValue>>> = (0..n)
+            .map(|row| {
+                if actions[row] == "insert" {
+                    None
+                } else {
+                    stored[row].clone()
+                }
+            })
+            .collect();
         let mut out: Vec<ArrayRef> = Vec::new();
         for kind in &self.returning {
             out.push(match kind {
@@ -479,10 +592,45 @@ impl MergeDef {
                 )?),
                 Returned::Old => row_struct(&old)?,
                 Returned::New => row_struct(&new)?,
-                Returned::Action => Arc::new(StringArray::from(vec![action])),
+                Returned::Action => Arc::new(StringArray::from(actions.clone())),
             });
         }
         Ok(RecordBatch::try_new_with_options(self.schema.clone(), out, &options)?)
+    }
+
+    /// The expressions of the `ON` key, over the source relation's columns (and its event
+    /// time, which follows them), in primary-key order.
+    pub fn key_exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.key
+    }
+
+    /// The names of the source relation's columns.
+    pub fn source_names(&self) -> Vec<String> {
+        self.source_schema.fields().iter().map(|f| f.name().clone()).collect()
+    }
+
+    /// For each column the view returns, whether it is `source`.
+    pub fn returns_source(&self) -> Vec<bool> {
+        self.returning.iter().map(|r| *r == Returned::Source).collect()
+    }
+
+    /// The number of columns of the relation the MERGE reads.
+    pub fn source_width(&self) -> usize {
+        self.source_schema.fields().len()
+    }
+}
+
+/// A row's `ON` key, as the target's primary-key types.
+struct RowKey {
+    values: Vec<ScalarValue>,
+    /// No value changed when converted to those types.
+    exact: bool,
+}
+
+impl RowKey {
+    /// Whether the key can match a stored row: it holds no NULL and changed no value.
+    fn matches(&self) -> bool {
+        self.exact && !self.values.iter().any(ScalarValue::is_null)
     }
 }
 
