@@ -62,8 +62,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The version of the stored group format, kept with the checkpoint: state in another
-/// format is refused, not misread. 2: Koral's own state for the common aggregates.
-pub const STATE_FORMAT: &str = "2";
+/// format is refused, not misread. 2: Koral's own state for the common aggregates. 3: the
+/// native states, pane values and counts as fixed-width bytes (see [`encode_slot`]).
+pub const STATE_FORMAT: &str = "3";
 
 /// Groups kept in memory, by default.
 pub const CACHE_GROUPS: usize = 1_000_000;
@@ -186,24 +187,41 @@ impl Aggs {
         Ok(())
     }
 
+    /// The types of a DataFusion accumulator's state, as stored; a native state has none
+    /// (it is stored as bytes of its own).
     fn state_types(&self, a: usize) -> Result<Vec<DataType>> {
         Ok(match self.natives[a] {
-            Some(_) => native::State::TYPES.to_vec(),
+            Some(_) => Vec::new(),
             None => self.inner.state_types_of(a)?,
         })
     }
 
-    fn state(&self, a: usize, acc: &mut Acc) -> Result<Vec<ScalarValue>> {
-        Ok(match acc {
-            Acc::Native(s) => s.to_scalars().to_vec(),
-            Acc::Df(acc) => self.inner.state_one(a, acc)?,
-        })
+    /// Append aggregate `a`'s state to `out`.
+    fn write_state(&self, a: usize, acc: &mut Acc, out: &mut Vec<u8>) -> Result<()> {
+        match acc {
+            Acc::Native(s) => s.write(out),
+            Acc::Df(acc) => {
+                for v in self.inner.state_one(a, acc)? {
+                    state::encode_one(out, &v)?;
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn restore(&self, a: usize, state: &[ScalarValue]) -> Result<Acc> {
+    /// Read aggregate `a`'s state from the front of `bytes`.
+    fn read_state(&self, a: usize, bytes: &mut &[u8]) -> Result<Acc> {
         Ok(match self.natives[a] {
-            Some(_) => Acc::Native(native::State::from_scalars(state).ok_or_else(|| anyhow!("damaged group"))?),
-            None => Acc::Df(self.inner.restore_one(a, state)?),
+            Some(_) => Acc::Native(native::State::read(bytes).ok_or_else(|| anyhow!("damaged group"))?),
+            None => {
+                let state = self
+                    .inner
+                    .state_types_of(a)?
+                    .iter()
+                    .map(|t| state::decode_one(bytes, t))
+                    .collect::<Result<Vec<_>>>()?;
+                Acc::Df(self.inner.restore_one(a, &state)?)
+            }
         })
     }
 }
@@ -238,12 +256,9 @@ struct Family {
     values: Vec<usize>,
 }
 
-/// A rolling aggregate's family, and its comparisons with the clock, each reading one of
-/// the family's values.
+/// A rolling aggregate's comparisons with the clock, each reading one of its family's
+/// values.
 struct RollingAgg {
-    family: usize,
-    /// Its place among the family's members.
-    member: usize,
     terms: Vec<(usize, Term)>,
 }
 
@@ -319,42 +334,58 @@ fn keep_current(
     Ok(())
 }
 
-/// Append rolling aggregate `a`'s value as of trigger time `t` to `column`, combining
-/// the panes in range unless the last combination still holds there.
-#[allow(clippy::too_many_arguments)]
-fn evaluate_rolling(
-    current: &mut Option<Current>,
-    panes: &mut [Pane],
-    rolling: &RollingAgg,
+/// Bring every rolling aggregate of one family up to trigger time `t`: each whose last
+/// combination of the family's panes does not hold at `t` is rebuilt, all of them in one
+/// walk over the panes. A combination covers the panes in range and the times around `t`
+/// where that set does not change. `stale` is scratch space.
+fn combine_family(
     aggregates: &Aggs,
-    a: usize,
+    family: &Family,
+    panes: &mut [Pane],
+    aggs: &mut [AggState],
     t: i64,
-    column: &mut Column,
+    stale: &mut Vec<usize>,
 ) -> Result<()> {
-    if !current.as_ref().is_some_and(|c| holds(&(c.from, c.until), t)) {
-        // Combine the panes in range, and find the times around `t` where that set
-        // changes.
-        let mut combined = aggregates.create(a)?;
-        let (mut from, mut until) = (i64::MIN, i64::MAX);
-        for pane in panes.iter_mut() {
-            let range = pane.ranges[rolling.member];
+    stale.clear();
+    for (member, &a) in family.members.iter().enumerate() {
+        let AggState::Ranged(current) = &mut aggs[a] else {
+            unreachable!("a family's members are rolling aggregates");
+        };
+        if !current.as_ref().is_some_and(|c| holds(&(c.from, c.until), t)) {
+            *current = Some(Current {
+                combined: aggregates.create(a)?,
+                from: i64::MIN,
+                until: i64::MAX,
+            });
+            stale.push(member);
+        }
+    }
+    if stale.is_empty() {
+        return Ok(());
+    }
+    for pane in panes.iter_mut() {
+        for &member in stale.iter() {
+            let range = pane.ranges[member];
             if range.0 >= range.1 {
                 continue;
             }
+            let a = family.members[member];
+            let AggState::Ranged(Some(c)) = &mut aggs[a] else {
+                unreachable!("rebuilt above");
+            };
             for boundary in [range.0, range.1].into_iter().filter(finite) {
                 if boundary <= t {
-                    from = from.max(boundary);
+                    c.from = c.from.max(boundary);
                 } else {
-                    until = until.min(boundary);
+                    c.until = c.until.min(boundary);
                 }
             }
             if holds(&range, t) {
-                aggregates.merge(a, &mut combined, &mut pane.state)?;
+                aggregates.merge(a, &mut c.combined, &mut pane.state)?;
             }
         }
-        *current = Some(Current { combined, from, until });
     }
-    aggregates.append(a, &mut current.as_mut().expect("set above").combined, column)
+    Ok(())
 }
 
 /// A group's key in Arrow's row format (or as stored), shared, not copied, between the
@@ -635,11 +666,8 @@ impl GroupAggregate {
             let mut values = read.clone();
             values.sort_unstable();
             values.dedup();
-            let family = match family_names.iter().position(|(v, s)| *v == values && *s == state) {
-                Some(f) => {
-                    families[f].members.push(a);
-                    f
-                }
+            match family_names.iter().position(|(v, s)| *v == values && *s == state) {
+                Some(f) => families[f].members.push(a),
                 None => {
                     family_names.push((values.clone(), state));
                     families.push(Family {
@@ -647,16 +675,14 @@ impl GroupAggregate {
                         members: vec![a],
                         values: values.clone(),
                     });
-                    families.len() - 1
                 }
-            };
+            }
             let terms = terms
                 .into_iter()
                 .zip(read)
                 .map(|(t, i)| (values.binary_search(&i).expect("listed above"), t.term))
                 .collect();
-            let member = families[family].members.len() - 1;
-            rolling.push(Some(RollingAgg { family, member, terms }));
+            rolling.push(Some(RollingAgg { terms }));
         }
         Ok(GroupAggregate {
             keys,
@@ -1101,9 +1127,17 @@ impl GroupAggregate {
             .map(|a| self.aggregates.column(a, groups))
             .collect();
         let mut next_change = Vec::with_capacity(groups);
+        let mut stale = Vec::new();
         for (g, &id) in ids.iter().enumerate() {
             let slot = self.slots[id as usize].as_mut().expect("resolved above");
-            evaluate(&self.aggregates, &self.rolling, slot, trigger[g], &mut values)?;
+            evaluate(
+                &self.aggregates,
+                &self.families,
+                slot,
+                trigger[g],
+                &mut values,
+                &mut stale,
+            )?;
             next_change.push(slot.next_bucket_change());
             slot.prune(watermark);
         }
@@ -1173,11 +1207,19 @@ impl GroupAggregate {
             .collect();
         let mut at = Vec::with_capacity(due.len());
         let mut next_change = Vec::with_capacity(due.len());
+        let mut stale = Vec::new();
         for &id in &ids {
             let slot = self.slots[id as usize].as_mut().expect("resolved above");
             // Nothing changes between the last change point and the watermark, so the
             // values there are the same; the time is that point.
-            evaluate(&self.aggregates, &self.rolling, slot, watermark, &mut values)?;
+            evaluate(
+                &self.aggregates,
+                &self.families,
+                slot,
+                watermark,
+                &mut values,
+                &mut stale,
+            )?;
             let t = slot.last_pane_change();
             next_change.push(slot.next_bucket_change());
             slot.prune(watermark);
@@ -1638,45 +1680,29 @@ impl GroupAggregate {
 
     fn decode_slot(&self, bytes: &[u8], key: Key, stored_key: Key) -> Result<Slot> {
         let mut rest = bytes;
-        let as_of = match state::decode_one(&mut rest, &DataType::Int64)? {
-            ScalarValue::Int64(Some(t)) => t,
-            _ => bail!("damaged group"),
-        };
-        let emitted = match state::decode_one(&mut rest, &DataType::Binary)? {
-            ScalarValue::Binary(b) => b,
+        let as_of = i64::from_be_bytes(read_fixed(&mut rest)?);
+        let emitted = match read_fixed::<1>(&mut rest)?[0] {
+            0 => None,
+            1 => Some(read_bytes(&mut rest)?),
             _ => bail!("damaged group"),
         };
         // A group over changes stores members, not aggregate states.
         let stored = if self.over_changes { 0 } else { self.aggregates.len() };
         let mut aggs = Vec::with_capacity(stored);
         for a in 0..stored {
-            let types = self.aggregates.state_types(a)?;
-            let read = |rest: &mut &[u8]| -> Result<Vec<ScalarValue>> {
-                types.iter().map(|t| state::decode_one(rest, t)).collect()
-            };
             aggs.push(match self.rolling[a] {
-                None => AggState::Total(self.aggregates.restore(a, &read(&mut rest)?)?),
+                None => AggState::Total(self.aggregates.read_state(a, &mut rest)?),
                 Some(_) => AggState::Ranged(None),
             });
         }
         let mut families = Vec::with_capacity(self.families.len());
         for family in &self.families {
-            let types = self.aggregates.state_types(family.owner)?;
-            let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
-                bail!("damaged group");
-            };
+            let n = u64::from_be_bytes(read_fixed(&mut rest)?);
             let mut panes = Vec::with_capacity(n as usize);
             for _ in 0..n {
                 let values = (0..family.values.len())
-                    .map(|_| match state::decode_one(&mut rest, &DataType::Int64)? {
-                        ScalarValue::Int64(Some(v)) => Ok(v),
-                        _ => bail!("damaged group"),
-                    })
+                    .map(|_| Ok(i64::from_be_bytes(read_fixed(&mut rest)?)))
                     .collect::<Result<Box<[i64]>>>()?;
-                let state = types
-                    .iter()
-                    .map(|t| state::decode_one(&mut rest, t))
-                    .collect::<Result<Vec<_>>>()?;
                 let ranges = family
                     .members
                     .iter()
@@ -1685,7 +1711,7 @@ impl GroupAggregate {
                 panes.push(Pane {
                     values,
                     ranges,
-                    state: self.aggregates.restore(family.owner, &state)?,
+                    state: self.aggregates.read_state(family.owner, &mut rest)?,
                 });
             }
             if !panes.is_sorted_by(|x, y| x.values < y.values) {
@@ -1695,17 +1721,10 @@ impl GroupAggregate {
         }
         let mut members = BTreeMap::new();
         if self.over_changes {
-            let ScalarValue::UInt64(Some(n)) = state::decode_one(&mut rest, &DataType::UInt64)? else {
-                bail!("damaged group");
-            };
+            let n = u64::from_be_bytes(read_fixed(&mut rest)?);
             for _ in 0..n {
-                let (ScalarValue::Binary(Some(member)), ScalarValue::Binary(Some(row))) = (
-                    state::decode_one(&mut rest, &DataType::Binary)?,
-                    state::decode_one(&mut rest, &DataType::Binary)?,
-                ) else {
-                    bail!("damaged group");
-                };
-                members.insert(Key::from(member), row);
+                let member = read_bytes(&mut rest)?;
+                members.insert(Key::from(member), read_bytes(&mut rest)?);
             }
         }
         if !rest.is_empty() {
@@ -1756,65 +1775,88 @@ fn nullable(schema: &Schema) -> SchemaRef {
 /// Append a group's aggregates, as of trigger time `t`, to `columns`.
 fn evaluate(
     aggregates: &Aggs,
-    rolling: &[Option<RollingAgg>],
+    families: &[Family],
     slot: &mut Slot,
     t: i64,
     columns: &mut [Column],
+    stale: &mut Vec<usize>,
 ) -> Result<()> {
+    for (family, panes) in families.iter().zip(&mut slot.panes) {
+        combine_family(aggregates, family, panes, &mut slot.aggs, t, stale)?;
+    }
     for ((a, state), column) in slot.aggs.iter_mut().enumerate().zip(columns) {
         match state {
             AggState::Total(acc) => aggregates.append(a, acc, column)?,
             AggState::Ranged(current) => {
-                let rolling = rolling[a].as_ref().expect("rolling");
-                evaluate_rolling(
-                    current,
-                    &mut slot.panes[rolling.family],
-                    rolling,
-                    aggregates,
-                    a,
-                    t,
-                    column,
-                )?
+                aggregates.append(a, &mut current.as_mut().expect("combined above").combined, column)?
             }
         }
     }
     Ok(())
 }
 
+/// A group's stored bytes.
+///
+/// A group is stored as: the time it was evaluated as of (`i64`), the row last sent
+/// (a flag byte, then, if there is a row, its length as `u32` and its bytes), each
+/// aggregate's state (rolling aggregates keep theirs in their family's panes), then per
+/// family its pane count (`u64`) and each pane's clock values (`i64`s) and state, and for
+/// a group over changes its member count (`u64`) and each member's key and row (each a
+/// `u32` length and bytes). Numbers are big-endian. A native aggregate's state is two
+/// `u64`s; another aggregate's is DataFusion's state values, each as [`state::encode_one`]
+/// writes it.
 fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot, over_changes: bool) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    state::encode_one(&mut out, &ScalarValue::Int64(Some(slot.as_of)))?;
-    state::encode_one(&mut out, &ScalarValue::Binary(slot.emitted.clone()))?;
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&slot.as_of.to_be_bytes());
+    match &slot.emitted {
+        None => out.push(0),
+        Some(row) => {
+            out.push(1);
+            write_bytes(&mut out, row);
+        }
+    }
     for (a, state) in slot.aggs.iter_mut().enumerate() {
         match state {
-            AggState::Total(acc) => {
-                for v in aggregates.state(a, acc)? {
-                    state::encode_one(&mut out, &v)?;
-                }
-            }
+            AggState::Total(acc) => aggregates.write_state(a, acc, &mut out)?,
             AggState::Ranged(_) => {}
         }
     }
     for (family, panes) in families.iter().zip(&mut slot.panes) {
-        state::encode_one(&mut out, &ScalarValue::UInt64(Some(panes.len() as u64)))?;
+        out.extend_from_slice(&(panes.len() as u64).to_be_bytes());
         for pane in panes.iter_mut() {
             for v in pane.values.iter() {
-                state::encode_one(&mut out, &ScalarValue::Int64(Some(*v)))?;
+                out.extend_from_slice(&v.to_be_bytes());
             }
-            for v in aggregates.state(family.owner, &mut pane.state)? {
-                state::encode_one(&mut out, &v)?;
-            }
+            aggregates.write_state(family.owner, &mut pane.state, &mut out)?;
         }
     }
     // A group over changes: its members (key, row), after nothing else.
     if over_changes {
-        state::encode_one(&mut out, &ScalarValue::UInt64(Some(slot.members.len() as u64)))?;
+        out.extend_from_slice(&(slot.members.len() as u64).to_be_bytes());
         for (key, row) in &slot.members {
-            state::encode_one(&mut out, &ScalarValue::Binary(Some(key.to_vec())))?;
-            state::encode_one(&mut out, &ScalarValue::Binary(Some(row.clone())))?;
+            write_bytes(&mut out, key);
+            write_bytes(&mut out, row);
         }
     }
     Ok(out)
+}
+
+fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn read_fixed<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
+    let (head, rest) = bytes.split_at_checked(N).ok_or_else(|| anyhow!("damaged group"))?;
+    *bytes = rest;
+    Ok(head.try_into().expect("N bytes"))
+}
+
+fn read_bytes(bytes: &mut &[u8]) -> Result<Vec<u8>> {
+    let len = u32::from_be_bytes(read_fixed(bytes)?) as usize;
+    let (head, rest) = bytes.split_at_checked(len).ok_or_else(|| anyhow!("damaged group"))?;
+    *bytes = rest;
+    Ok(head.to_vec())
 }
 
 /// A comparison's value side for each row of `batch`, in the clock's unit (days for a
@@ -2078,8 +2120,11 @@ mod tests {
                     };
                     Aggregates::update_one(acc, &df_inputs[a], offset, len).unwrap();
                     if random.below(4) == 0 {
-                        let state = aggs.state(a, &mut native[b]).unwrap();
-                        native[b] = aggs.restore(a, &state).unwrap();
+                        let mut stored = Vec::new();
+                        aggs.write_state(a, &mut native[b], &mut stored).unwrap();
+                        let mut rest = stored.as_slice();
+                        native[b] = aggs.read_state(a, &mut rest).unwrap();
+                        assert!(rest.is_empty(), "{context}");
                         let Acc::Df(acc) = &mut reference[b] else {
                             unreachable!()
                         };

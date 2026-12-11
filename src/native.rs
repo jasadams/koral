@@ -17,7 +17,6 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::{cast, filter, prep_null_mask_filter, sum};
 use datafusion::arrow::datatypes::{DataType, Float64Type, Int64Type, UInt64Type};
-use datafusion::common::ScalarValue;
 use std::sync::Arc;
 
 /// A native aggregate, by the type it computes in.
@@ -262,18 +261,22 @@ fn downcast<T: 'static>(column: &mut dyn std::any::Any) -> &mut T {
     column.downcast_mut::<T>().expect("a column from Native::column")
 }
 
-/// How the state is stored.
+/// How the state is stored: `v` then `n`, each as eight bytes, big-endian.
 impl State {
-    pub fn to_scalars(self) -> [ScalarValue; 2] {
-        [ScalarValue::UInt64(Some(self.v)), ScalarValue::UInt64(Some(self.n))]
+    pub const STORED: usize = 16;
+
+    pub fn write(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.v.to_be_bytes());
+        out.extend_from_slice(&self.n.to_be_bytes());
     }
 
-    pub const TYPES: [DataType; 2] = [DataType::UInt64, DataType::UInt64];
-
-    pub fn from_scalars(values: &[ScalarValue]) -> Option<State> {
-        match values {
-            [ScalarValue::UInt64(Some(v)), ScalarValue::UInt64(Some(n))] => Some(State { v: *v, n: *n }),
-            _ => None,
-        }
+    /// Read a state from the front of `bytes`, which are left after it.
+    pub fn read(bytes: &mut &[u8]) -> Option<State> {
+        let (head, rest) = bytes.split_at_checked(Self::STORED)?;
+        *bytes = rest;
+        Some(State {
+            v: u64::from_be_bytes(head[..8].try_into().ok()?),
+            n: u64::from_be_bytes(head[8..].try_into().ok()?),
+        })
     }
 }
