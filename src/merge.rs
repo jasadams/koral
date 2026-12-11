@@ -332,7 +332,7 @@ impl MergeDef {
     /// The `ON` key of each row of `source` (with its event time appended, when its
     /// source declares one), as the primary key's types, which `exprs` compute. `exprs`
     /// are this MERGE's own, or the same over a batch's columns where they came from.
-    pub fn row_keys(&self, exprs: &[Arc<dyn PhysicalExpr>], source: &RecordBatch) -> Result<Vec<RowKey>> {
+    fn row_keys(&self, exprs: &[Arc<dyn PhysicalExpr>], source: &RecordBatch) -> Result<Vec<RowKey>> {
         let n = source.num_rows();
         let types = self.target_types();
         // The key as the primary key's types, so an INT source matches a BIGINT key.
@@ -621,7 +621,7 @@ impl MergeDef {
 }
 
 /// A row's `ON` key, as the target's primary-key types.
-pub struct RowKey {
+struct RowKey {
     values: Vec<ScalarValue>,
     /// No value changed when converted to those types.
     exact: bool,

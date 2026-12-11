@@ -2696,7 +2696,11 @@ mod tests {
 
     /// The pipeline of a script's one INSERT.
     async fn build(query: &str) -> Pipeline {
-        let job = crate::plan(&format!("{TABLES}{query}")).await.unwrap();
+        build_in(TABLES, query).await
+    }
+
+    async fn build_in(tables: &str, query: &str) -> Pipeline {
+        let job = crate::plan(&format!("{tables}{query}")).await.unwrap();
         let insert = &job.inserts[0];
         Pipeline::build(&job.context.state(), &job, &insert.plan, &job.tables[&insert.sink])
             .unwrap()
@@ -2875,14 +2879,22 @@ mod tests {
         out
     }
 
-    #[tokio::test]
-    async fn waves_give_the_result_of_one_row_at_a_time() {
-        let waved = build(IDENTITY_SHAPED).await;
-        assert_eq!(waved.waves.len(), 1, "the identity-shaped chain runs in waves");
+    /// Runs `query` over the same random batches with its waves and one row at a time,
+    /// and requires the same output rows and the same state after every batch.
+    /// `events` makes a batch of the given size over that many keys, `state` the rows of
+    /// the state tables (as read for every key).
+    async fn assert_waves_equal_one_row_at_a_time(
+        tables_sql: &str,
+        query: &str,
+        events: fn(&mut Random, usize, u64) -> Rows,
+        state: fn(&StateStore, u64) -> Vec<Option<Vec<u8>>>,
+    ) {
+        let waved = build_in(tables_sql, query).await;
+        assert_eq!(waved.waves.len(), 1, "the chain runs in waves");
         let first = *waved.waves.keys().next().unwrap();
         let (mut multi_row_waves, mut waves_seen) = (0, 0);
         for seed in 0..40u64 {
-            let (mut by_waves, mut by_rows) = (build(IDENTITY_SHAPED).await, build(IDENTITY_SHAPED).await);
+            let (mut by_waves, mut by_rows) = (build_in(tables_sql, query).await, build_in(tables_sql, query).await);
             // The same pipeline with its waves taken away runs one row at a time.
             by_rows.waves.clear();
             let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -2895,17 +2907,23 @@ mod tests {
             let keys = 2 + seed % 6;
             for step in 0..30 {
                 let size = 1 + rng.below(if step % 5 == 0 { 200 } else { 12 }) as usize;
-                let input = random_events(&mut rng, size, keys);
+                let input = events(&mut rng, size, keys);
                 for wave in by_waves.waves_of(first, &input) {
                     waves_seen += 1;
                     multi_row_waves += usize::from(wave.len() > 1);
                 }
                 let a = by_waves.process(input.clone(), &mut store_a).unwrap();
-                let b = by_rows.process(input, &mut store_b).unwrap();
-                assert_eq!(rows_of(&a), rows_of(&b), "seed {seed} step {step}: output");
+                let b = by_rows.process(input.clone(), &mut store_b).unwrap();
+                let rows = |changes: &[Changes]| {
+                    (
+                        rows_of(changes),
+                        changes.iter().map(|c| c.deleted.clone()).collect::<Vec<_>>(),
+                    )
+                };
+                assert_eq!(rows(&a), rows(&b), "seed {seed} step {step}: output");
                 assert_eq!(
-                    tables(&store_a, keys),
-                    tables(&store_b, keys),
+                    state(&store_a, keys),
+                    state(&store_b, keys),
                     "seed {seed} step {step}: state"
                 );
                 // The state is the same once checkpointed, too.
@@ -2919,6 +2937,148 @@ mod tests {
             multi_row_waves > 100,
             "waves of several rows ran: {multi_row_waves} of {waves_seen}"
         );
+    }
+
+    #[tokio::test]
+    async fn waves_give_the_result_of_one_row_at_a_time() {
+        assert_waves_equal_one_row_at_a_time(TABLES, IDENTITY_SHAPED, random_events, tables).await;
+    }
+
+    /// Rows with event times, keys of another type than the tables' (INT events, BIGINT
+    /// keys), an INNER JOIN lookup that drops rows and a WHERE between the MERGEs,
+    /// UPDATEs that read the event time.
+    const TIMED_TABLES: &str = "
+        CREATE TABLE evt (k INT NOT NULL, v STRING, op STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+          WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE TABLE out2 (k BIGINT, a STRING, b STRING, t TIMESTAMP(3))
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE STATE TABLE nk (k BIGINT, v STRING NOT NULL, seen TIMESTAMP(3) NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+        CREATE STATE TABLE nk2 (k BIGINT, v STRING NOT NULL, seen TIMESTAMP(3) NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+    ";
+
+    const TIMED_CHAIN: &str = "
+        CREATE VIEW looked AS SELECT e.k, e.v, e.op, e.ts, n.v AS prior, m.v AS prior2
+          FROM evt e LEFT JOIN nk n ON n.k = e.k LEFT JOIN nk2 m ON m.k = e.k + 1;
+        CREATE VIEW first_applied AS MERGE INTO nk AS target USING looked AS source ON target.k = source.k
+          WHEN MATCHED AND source.op = 'del' THEN DELETE
+          WHEN MATCHED THEN UPDATE SET seen = EVENT_TIMESTAMP()
+          WHEN NOT MATCHED AND source.op <> 'skip' THEN INSERT (k, v, seen) VALUES (source.k, COALESCE(source.v, 'n'), EVENT_TIMESTAMP())
+          RETURNING source AS source, old AS old, new AS new, action AS action;
+        CREATE VIEW decided AS SELECT r.source.k AS k, r.source.op AS op, r.source.prior AS prior, r.source.prior2 AS prior2, n.v AS cur
+          FROM first_applied r INNER JOIN nk n ON n.k = r.source.k WHERE r.action <> 'none';
+        CREATE VIEW second_applied AS MERGE INTO nk2 AS target USING decided AS source ON target.k = source.k + 1
+          WHEN MATCHED AND source.op = 'del' THEN DELETE
+          WHEN MATCHED THEN UPDATE SET v = source.cur, seen = EVENT_TIMESTAMP()
+          WHEN NOT MATCHED THEN INSERT (k, v, seen) VALUES (source.k + 1, source.cur, EVENT_TIMESTAMP())
+          RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out2 SELECT r.source.k, r.action, COALESCE(r.source.prior, '-') || COALESCE(r.source.prior2, '-') || r.new.v, r.new.seen FROM second_applied r;
+    ";
+
+    fn random_timed_events(rng: &mut Random, rows: usize, keys: u64) -> Rows {
+        use datafusion::arrow::array::{Int32Array, StringViewArray, TimestampMillisecondArray};
+        use datafusion::arrow::datatypes::{Field, TimeUnit};
+        const OPS: [&str; 5] = ["ins", "upd", "del", "skip", "ins"];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("v", DataType::Utf8View, true),
+            Field::new("op", DataType::Utf8View, false),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), false),
+        ]));
+        let k: Vec<i32> = (0..rows).map(|_| rng.below(keys) as i32).collect();
+        let v: Vec<Option<String>> = (0..rows)
+            .map(|_| (rng.below(4) > 0).then(|| format!("v{}", rng.below(3))))
+            .collect();
+        let op: Vec<&str> = (0..rows).map(|_| OPS[rng.below(5) as usize]).collect();
+        let times: Vec<i64> = (0..rows).map(|_| 1_000 + rng.below(50) as i64).collect();
+        let mut high = i64::MIN;
+        let watermarks: Vec<i64> = times
+            .iter()
+            .map(|t| {
+                let before = high;
+                high = high.max(*t);
+                before
+            })
+            .collect();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(v.iter().map(|v| v.as_deref()).collect::<StringViewArray>()),
+            Arc::new(StringViewArray::from_iter_values(op)),
+            Arc::new(TimestampMillisecondArray::from(times.clone())),
+        ];
+        Rows {
+            batch: RecordBatch::try_new(schema, columns).unwrap(),
+            times: Some(Int64Array::from(times)),
+            watermarks: Some(Int64Array::from(watermarks)),
+        }
+    }
+
+    fn timed_tables(store: &StateStore, keys: u64) -> Vec<Option<Vec<u8>>> {
+        let mut out = Vec::new();
+        for table in ["nk", "nk2"] {
+            for k in 0..=keys + 1 {
+                let key = state::encode(&[ScalarValue::Int64(Some(k as i64))]).unwrap();
+                out.push(store.get(table, &key).unwrap());
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn waves_with_event_times_dropped_rows_and_converted_keys_give_the_result_of_one_row_at_a_time() {
+        assert_waves_equal_one_row_at_a_time(TIMED_TABLES, TIMED_CHAIN, random_timed_events, timed_tables).await;
+    }
+
+    /// A key that fails to compute on a row an earlier filter drops must not fail the
+    /// job, as it does not row by row: the batch is then run one row at a time.
+    #[tokio::test]
+    async fn a_key_that_fails_only_on_rows_a_filter_drops_does_not_fail_the_batch() {
+        let tables = "
+            CREATE TABLE nums (k BIGINT NOT NULL, d BIGINT NOT NULL)
+              WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+            CREATE TABLE out3 (k BIGINT, a STRING)
+              WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+            CREATE STATE TABLE nk (k BIGINT, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+            CREATE STATE TABLE nk2 (k BIGINT, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+        ";
+        // The lookup of nk2 and the MERGE of it share a segment with the MERGE of nk.
+        // The filter between the MERGEs keeps rows with d <> 0 only, and the second key divides by d.
+        let mut chain = build_in(
+            tables,
+            "CREATE VIEW looked AS SELECT n.k, n.d, p.v AS prior FROM nums n LEFT JOIN nk2 p ON p.k = n.k;
+             CREATE VIEW first_applied AS MERGE INTO nk AS target USING looked AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             CREATE VIEW kept AS SELECT r.source.k AS k, r.source.d AS d, r.new.v AS v FROM first_applied r WHERE r.source.d <> 0;
+             CREATE VIEW second_applied AS MERGE INTO nk2 AS target USING kept AS source ON target.k = 100 / source.d
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (100 / source.d, source.v)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out3 SELECT r.source.k, r.action FROM second_applied r;",
+        )
+        .await;
+        assert_eq!(chain.waves.len(), 1);
+        let first = *chain.waves.keys().next().unwrap();
+        use datafusion::arrow::array::Int64Array as Ints;
+        let input = Rows {
+            batch: RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    datafusion::arrow::datatypes::Field::new("k", DataType::Int64, false),
+                    datafusion::arrow::datatypes::Field::new("d", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(Ints::from(vec![1, 2, 3])),
+                    Arc::new(Ints::from(vec![5, 0, 20])),
+                ],
+            )
+            .unwrap(),
+            times: None,
+            watermarks: None,
+        };
+        assert_eq!(chain.waves_of(first, &input), vec![0..1, 1..2, 2..3]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let out = chain.process(input, &mut store).unwrap();
+        // The row with d = 0 is dropped before the second MERGE; the other two are applied.
+        assert_eq!(out[0].batch.num_rows(), 2);
     }
 
     #[tokio::test]
@@ -2954,6 +3114,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["NULL", "a!", "NULL"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_key_that_is_a_row_an_earlier_merge_of_the_chain_returned_runs_row_by_row() {
+        // The lookup of kv2 keeps both MERGEs in one segment; the second key is the first
+        // MERGE's new row.
+        let chain = build(
+            "CREATE VIEW looked AS SELECT o.k, o.v, o.op, kv2.v AS prior FROM ops o LEFT JOIN kv2 ON kv2.k = o.k;
+             CREATE VIEW first_applied AS MERGE INTO kv AS target USING looked AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, source.k || '!')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             CREATE VIEW decided AS SELECT r.source.k AS k, r.new.v AS stored, r.source.prior AS prior FROM first_applied r;
+             CREATE VIEW second_applied AS MERGE INTO kv2 AS target USING decided AS source ON target.k = source.stored
+               WHEN NOT MATCHED AND source.stored IS NOT NULL THEN INSERT (k, v) VALUES (source.stored, source.k)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.k, r.action, r.source.prior, r.new.v FROM second_applied r;",
+        )
+        .await;
+        assert!(chain.waves.is_empty());
     }
 
     #[tokio::test]
