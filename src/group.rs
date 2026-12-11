@@ -132,6 +132,12 @@ impl Aggs {
         self.natives.len()
     }
 
+    /// Whether aggregate `a` gives the same result however its rows are split into update
+    /// calls (see [`crate::window`]'s `BATCH_INVARIANT`).
+    fn batchable(&self, a: usize) -> bool {
+        self.inner.batchable(a)
+    }
+
     /// The batch's inputs, with native aggregates' cast to the type they compute in.
     fn inputs(&mut self, batch: &RecordBatch, times: Option<&Int64Array>) -> Result<Vec<Inputs>> {
         let mut inputs = self.inner.evaluate_inputs(batch, times)?;
@@ -150,11 +156,22 @@ impl Aggs {
         })
     }
 
-    /// Add rows `offset..offset + len` of `input` (from [`Self::inputs`]).
+    /// Add rows `offset..offset + len` of `input` (from [`Self::inputs`]), with the result
+    /// of adding them one at a time where the aggregate's result depends on it: the same
+    /// rule windows use ([`crate::window`]), so a GROUP BY's result does not depend on
+    /// where the input was cut into batches.
     fn update(&self, a: usize, acc: &mut Acc, input: &Inputs, offset: usize, len: usize) -> Result<()> {
         match (acc, self.natives[a]) {
-            (Acc::Native(s), Some(native)) => native.update(s, &input.values[0], input.filter.as_ref(), offset, len),
-            (Acc::Df(acc), None) => Aggregates::update_one(acc, input, offset, len),
+            (Acc::Native(s), Some(native)) if self.batchable(a) => {
+                native.update(s, &input.values[0], input.filter.as_ref(), offset, len)
+            }
+            (Acc::Native(s), Some(native)) => {
+                for row in offset..offset + len {
+                    native.update(s, &input.values[0], input.filter.as_ref(), row, 1)?;
+                }
+                Ok(())
+            }
+            (Acc::Df(acc), None) => crate::window::update_in_order(&self.inner, a, acc, input, offset, len),
             _ => unreachable!("an aggregate's state is always of its kind"),
         }
     }
@@ -294,7 +311,9 @@ impl Pane {
 /// of `at`, as rows `offset..offset + len` of `input` reach a pane whose range is
 /// `range` (`new`: the pane was just made). While the combination is valid at `at` it
 /// stays so: rows in range there are added to it too, and a new pane narrows the times
-/// it is valid for, so no merge is needed.
+/// it is valid for, so no merge is needed. An aggregate whose value depends on the order
+/// its rows are added is not added to here (see below): it is rebuilt from its panes when
+/// the key is evaluated.
 #[allow(clippy::too_many_arguments)]
 fn keep_current(
     current: &mut Option<Current>,
@@ -329,7 +348,15 @@ fn keep_current(
         }
     }
     if in_range {
-        aggregates.update(a, &mut c.combined, input, offset, len)?;
+        if aggregates.batchable(a) {
+            aggregates.update(a, &mut c.combined, input, offset, len)?;
+        } else {
+            // A batch adds the rows of its panes in clock order, but across batches they
+            // arrive in event order, so a sum added as they come would depend on the
+            // split. Rebuild the combination from the panes when the key is next
+            // evaluated: they are merged in one order, whatever the batches.
+            *current = None;
+        }
     }
     Ok(())
 }
@@ -2092,11 +2119,17 @@ mod tests {
                 let mut reference = [df(aggs.inner.create(a).unwrap()), df(aggs.inner.create(a).unwrap())];
                 for &(offset, len) in &slices {
                     let b = random.below(2) as usize;
-                    aggs.update(a, &mut native[b], &native_inputs[a], offset, len).unwrap();
-                    let Acc::Df(acc) = &mut reference[b] else {
-                        unreachable!()
-                    };
-                    Aggregates::update_one(acc, &df_inputs[a], offset, len).unwrap();
+                    // A non-batchable aggregate (a float sum or average) is fed one row at
+                    // a time, so DataFusion's accumulator must see the same calls.
+                    let step = if aggs.inner.batchable(a) { len } else { 1 };
+                    for at in (offset..offset + len).step_by(step) {
+                        let n = step.min(offset + len - at);
+                        aggs.update(a, &mut native[b], &native_inputs[a], at, n).unwrap();
+                        let Acc::Df(acc) = &mut reference[b] else {
+                            unreachable!()
+                        };
+                        Aggregates::update_one(acc, &df_inputs[a], at, n).unwrap();
+                    }
                     if random.below(4) == 0 {
                         let mut stored = Vec::new();
                         aggs.write_state(a, &mut native[b], &mut stored).unwrap();

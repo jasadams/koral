@@ -298,6 +298,12 @@ impl Aggregates {
         self.funcs.len()
     }
 
+    /// Whether aggregate `a` gives the same result however its rows are split into update
+    /// calls (see [`BATCH_INVARIANT`]).
+    pub(crate) fn batchable(&self, a: usize) -> bool {
+        self.batchable[a]
+    }
+
     /// Aggregate `a`'s Koral-native form, if it has one ([`crate::native`]).
     pub(crate) fn native(&self, a: usize) -> Result<Option<crate::native::Native>> {
         let func = &self.funcs[a];
@@ -700,7 +706,7 @@ const BATCH_INVARIANT: &[&str] = &[
 /// Add rows `offset..offset + len` of aggregate `a`'s inputs, with the result of adding
 /// them one at a time: one call where the aggregate is batchable, otherwise one call per
 /// row.
-fn update_in_order(
+pub(crate) fn update_in_order(
     aggregates: &Aggregates,
     a: usize,
     acc: &mut Box<dyn Accumulator>,

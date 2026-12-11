@@ -7,6 +7,7 @@ mod enrichment;
 mod event_time;
 mod formats;
 mod group_by;
+mod group_by_batching;
 mod identity;
 mod join;
 mod kafka;
