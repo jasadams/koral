@@ -20,10 +20,10 @@
 //! for day ranges, one per day). A key is evaluated as of its trigger: an event's own
 //! time, or the watermark for an event behind it. The buckets whose range holds that
 //! time are combined against the trigger and the combination is kept, so later events only
-//! update it; it is rebuilt when the set of buckets in range changes, and, for an aggregate
-//! whose value depends on the order rows are added to it, whenever a batch puts rows in a
-//! bucket in range: merging the buckets in their own order is what makes its value
-//! independent of how the input was batched.
+//! update it; it is rebuilt when the set of buckets in range changes, and, for a
+//! non-batchable aggregate (a float `SUM` or `AVG`, an approximate percentile), whenever a
+//! batch puts rows in a bucket in range: merging the buckets in their own order is what
+//! makes its value independent of how the input was batched.
 //!
 //! **Quiet keys.** A key's result changes only when a bucket's range starts or ends, or a
 //! comparison with the clock in the select list or HAVING flips. Each key records the
