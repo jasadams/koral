@@ -6,8 +6,9 @@
 //!
 //! Stateless operators run on whole batches, and so does a lookup of a state table that
 //! no MERGE of the pipeline writes. Through a MERGE, and a lookup of a table a MERGE of
-//! the pipeline writes, rows run one at a time, so each event sees the state written by
-//! the events before it (the serial state owner of SQL.md). Window operators buffer rows
+//! the pipeline writes, rows run in order, so each event sees the state written by the
+//! events before it (the serial state owner of SQL.md): in waves of rows that touch no
+//! state key in common where every key comes from the row ([`Waves`]), else one at a time. Window operators buffer rows
 //! and emit closed windows when the watermark advances (see [`crate::window`]).
 //! Rows carry their event times alongside them.
 
@@ -162,6 +163,243 @@ fn mark_written(ops: &mut [Op]) {
     }
 }
 
+/// Where the row-wise segment that starts at row-wise operator `i` ends (exclusive).
+///
+/// The segment runs its rows in order (one by one, or in waves: see [`Waves`]), so the
+/// rows after it wait for all of its rows. That reorders the segment's operators across rows, which changes nothing only when the
+/// state tables the row-wise operators before a split touch are none of those after it
+/// (a table touched by a row-wise operator is written by a MERGE). The segment is
+/// therefore cut where operators that run on a batch (a filter, a projection, a lookup
+/// of a table nothing writes) sit between row-wise ones and that holds. Otherwise
+/// those operators run row by row too, as they sit between rows' reads and writes.
+fn segment_end(ops: &[Op], i: usize) -> usize {
+    // A GROUP BY takes the rows as one batch, and a window buffers them.
+    let limit = (i..ops.len())
+        .find(|&j| ops[j].buffers() || matches!(ops[j], Op::Group(_)))
+        .unwrap_or(ops.len());
+    let row_wise: Vec<usize> = (i..limit).filter(|&j| ops[j].row_wise()).collect();
+    let tables = |at: &[usize]| -> BTreeSet<&str> { at.iter().filter_map(|&j| ops[j].state_table()).collect() };
+    for (k, &at) in row_wise.iter().enumerate() {
+        let Some(&next) = row_wise.get(k + 1) else {
+            return at + 1;
+        };
+        if next > at + 1 && tables(&row_wise[..=k]).is_disjoint(&tables(&row_wise[k + 1..])) {
+            return at + 1;
+        }
+    }
+    unreachable!("operator {i} is row-wise")
+}
+
+/// Where a row-wise segment's state keys come from, when they all come from the rows
+/// that enter it, so which keys a row touches is known before any of them runs.
+///
+/// A segment is eligible when every one of its row-wise operators (a MERGE, and a lookup
+/// of a table a MERGE of the pipeline writes) has a key that is a function of columns
+/// that pass unchanged from the segment's input, through the filters, projections,
+/// lookups and MERGEs between (a MERGE returns its `source` row, whose columns are such
+/// columns), and calls no volatile function. A key that is a value another operator of
+/// the segment produced (a looked-up or stored value) makes it ineligible, and so does an
+/// operator of any other kind in it (`UNNEST`).
+struct Waves {
+    /// The row-wise operators, in order, with their key expressions as expressions over
+    /// the segment's input columns.
+    keys: Vec<WaveKeys>,
+}
+
+struct WaveKeys {
+    op: usize,
+    exprs: Vec<Arc<dyn PhysicalExpr>>,
+}
+
+/// The (table, encoded key) each row of a segment's input touches, for each of its
+/// row-wise operators, `None` where it touches nothing (a NULL key).
+struct Touched<'a> {
+    tables: Vec<&'a str>,
+    keys: Vec<Vec<Option<Vec<u8>>>>,
+}
+
+/// What a column of a batch is, in terms of the columns of the segment's input.
+#[derive(Clone)]
+enum Lineage {
+    /// This column of the segment's input, unchanged.
+    Input(usize),
+    /// A struct (a MERGE's `source`) whose fields are such columns.
+    Struct(Vec<(String, Lineage)>),
+    Other,
+}
+
+/// What `expr` is, over columns whose lineage is `columns` (and the event time, which
+/// follows them and passes through every operator, `time`).
+fn resolve(expr: &Arc<dyn PhysicalExpr>, columns: &[Lineage], time: &Lineage) -> Lineage {
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use datafusion::physical_expr::expressions::Literal;
+    if let Some(column) = expr.downcast_ref::<Column>() {
+        return match column.index().cmp(&columns.len()) {
+            std::cmp::Ordering::Less => columns[column.index()].clone(),
+            std::cmp::Ordering::Equal => time.clone(),
+            std::cmp::Ordering::Greater => Lineage::Other,
+        };
+    }
+    // `r.source.k`: a field of a struct.
+    if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
+        && function.name() == "get_field"
+        && let [base, path @ ..] = function.args()
+    {
+        let mut at = resolve(base, columns, time);
+        for name in path {
+            let name = name
+                .downcast_ref::<Literal>()
+                .and_then(|l| l.value().try_as_str().flatten());
+            at = match (at, name) {
+                (Lineage::Struct(fields), Some(name)) => match fields.into_iter().find(|(f, _)| f == name) {
+                    Some((_, field)) => field,
+                    None => return Lineage::Other,
+                },
+                _ => return Lineage::Other,
+            };
+        }
+        return at;
+    }
+    Lineage::Other
+}
+
+/// `expr` over the segment's input columns, if it is a function of them alone: each
+/// column it names is one of them, unchanged, and it calls no volatile function.
+fn over_input(expr: &Arc<dyn PhysicalExpr>, columns: &[Lineage], time: &Lineage) -> Option<Arc<dyn PhysicalExpr>> {
+    if expr.is_volatile_node() {
+        return None;
+    }
+    match resolve(expr, columns, time) {
+        Lineage::Input(i) => return Some(Arc::new(Column::new("key", i))),
+        Lineage::Struct(_) => return None,
+        Lineage::Other => {}
+    }
+    if expr.downcast_ref::<Column>().is_some() {
+        return None;
+    }
+    let children = expr
+        .children()
+        .into_iter()
+        .map(|child| over_input(child, columns, time))
+        .collect::<Option<Vec<_>>>()?;
+    Arc::clone(expr).with_new_children(children).ok()
+}
+
+impl Waves {
+    /// The plan for the row-wise segment `start..end`, if its keys all come from its input.
+    fn plan(ops: &[Op], start: usize, end: usize) -> Option<Waves> {
+        let width = match &ops[start] {
+            Op::Lookup(lookup) => lookup.schema.fields().len() - lookup.columns.len(),
+            Op::Merge(merge) => merge.source_width(),
+            _ => unreachable!("a segment starts at a row-wise operator"),
+        };
+        let mut columns: Vec<Lineage> = (0..width).map(Lineage::Input).collect();
+        let time = Lineage::Input(width);
+        let mut keys = Vec::new();
+        for (j, op) in ops.iter().enumerate().take(end).skip(start) {
+            match op {
+                Op::Filter(_) => {}
+                Op::Project { exprs, .. } => {
+                    columns = exprs.iter().map(|e| resolve(e, &columns, &time)).collect();
+                }
+                Op::Lookup(lookup) => {
+                    // A lookup of a table nothing writes reads state that does not change.
+                    if lookup.written_by_pipeline {
+                        let exprs = lookup.key.iter().map(|e| over_input(e, &columns, &time));
+                        keys.push(WaveKeys {
+                            op: j,
+                            exprs: exprs.collect::<Option<_>>()?,
+                        });
+                    }
+                    columns.resize(columns.len() + lookup.columns.len(), Lineage::Other);
+                }
+                Op::Merge(merge) => {
+                    let exprs = merge.key_exprs().iter().map(|e| over_input(e, &columns, &time));
+                    keys.push(WaveKeys {
+                        op: j,
+                        exprs: exprs.collect::<Option<_>>()?,
+                    });
+                    let source =
+                        Lineage::Struct(merge.source_names().into_iter().zip(columns.iter().cloned()).collect());
+                    columns = merge
+                        .returns_source()
+                        .into_iter()
+                        .map(|is_source| if is_source { source.clone() } else { Lineage::Other })
+                        .collect();
+                }
+                _ => return None,
+            }
+        }
+        Some(Waves { keys })
+    }
+
+    /// What each row of `rows`, the input of the segment, touches.
+    fn touched<'a>(&self, ops: &'a [Op], rows: &Rows) -> Result<Touched<'a>> {
+        let eval = match &rows.times {
+            Some(times) => event_time::batch_with(&rows.batch, times)?,
+            None => rows.batch.clone(),
+        };
+        let mut touched = Touched {
+            tables: Vec::new(),
+            keys: Vec::new(),
+        };
+        for key in &self.keys {
+            let (table, keys) = match &ops[key.op] {
+                Op::Lookup(lookup) => (lookup.table.name.as_str(), lookup.keys(&key.exprs, &eval)?),
+                Op::Merge(merge) => (merge.target.name.as_str(), merge.touched_keys(&key.exprs, &eval)?),
+                _ => unreachable!("a key belongs to a row-wise operator"),
+            };
+            touched.tables.push(table);
+            touched.keys.push(keys);
+        }
+        Ok(touched)
+    }
+}
+
+impl Touched<'_> {
+    /// Cut `0..n` into consecutive waves: a row that touches a (table, key) a row of the
+    /// wave so far touches starts the next one.
+    fn split(&self, n: usize) -> Vec<std::ops::Range<usize>> {
+        let mut waves = Vec::new();
+        let mut seen: std::collections::HashSet<(&str, &[u8])> = std::collections::HashSet::new();
+        let mut start = 0;
+        for row in 0..n {
+            let mine: Vec<(&str, &[u8])> = self
+                .tables
+                .iter()
+                .zip(&self.keys)
+                .filter_map(|(table, keys)| keys[row].as_deref().map(|key| (*table, key)))
+                .collect();
+            if mine.iter().any(|key| seen.contains(key)) {
+                waves.push(start..row);
+                start = row;
+                seen.clear();
+            }
+            seen.extend(mine);
+        }
+        waves.push(start..n);
+        waves
+    }
+}
+
+/// The plan of each row-wise segment of `ops` that runs in waves, by its first operator.
+fn plan_waves(ops: &[Op]) -> BTreeMap<usize, Waves> {
+    let mut plans = BTreeMap::new();
+    let mut i = 0;
+    while i < ops.len() {
+        if ops[i].row_wise() {
+            let end = segment_end(ops, i);
+            if let Some(plan) = Waves::plan(ops, i, end) {
+                plans.insert(i, plan);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    plans
+}
+
 fn int64(array: ArrayRef) -> Int64Array {
     array.as_primitive::<Int64Type>().clone()
 }
@@ -174,6 +412,9 @@ pub struct Pipeline {
     /// `UNION ALL`s ("2.0"), which names its stored window state.
     pub insert: String,
     ops: Vec<Op>,
+    /// For each row-wise segment (by the index of its first operator) whose rows can be
+    /// run in waves, where its keys come from: see [`Waves`].
+    waves: BTreeMap<usize, Waves>,
     not_null: Vec<(usize, String)>,
     /// Describes each window operator's query, stored with its state.
     definitions: Vec<(usize, String)>,
@@ -498,11 +739,13 @@ impl Pipeline {
                 sink.name
             );
         }
+        let waves = plan_waves(&ops);
         let mut pipeline = Pipeline {
             source,
             sink: sink.name.clone(),
             insert: "0.0".to_string(),
             ops,
+            waves,
             not_null,
             definitions,
             watermark: i64::MIN,
@@ -1018,15 +1261,17 @@ impl Pipeline {
                 return Ok(self.finish_group(i, evaluated, store)?.into_iter().collect());
             }
             if self.ops[i].row_wise() {
-                // One row at a time through the stateful run, in input order, so each row
-                // sees the writes of the rows before it. The operators after the segment
-                // take the rows as a batch again.
-                let end = self.segment_end(i);
-                let mut batches = Vec::with_capacity(rows.batch.num_rows());
+                // The rows go through the stateful run in input order, in waves of rows
+                // that touch no state key in common (a wave is one row where that cannot
+                // be known), so each row sees the writes of the rows before it. The
+                // operators after the segment take the rows as a batch again.
+                let end = segment_end(&self.ops, i);
+                let waves = self.waves_of(i, &rows);
+                let mut batches = Vec::with_capacity(waves.len());
                 let mut times = Vec::with_capacity(rows.batch.num_rows());
                 let mut watermarks = Vec::with_capacity(rows.batch.num_rows());
-                for row in 0..rows.batch.num_rows() {
-                    let mut one = rows.slice(row, 1);
+                for wave in waves {
+                    let mut one = rows.slice(wave.start, wave.len());
                     for j in i..end {
                         one = self.run(j, one, store, j == last)?;
                         if one.batch.num_rows() == 0 {
@@ -1063,32 +1308,26 @@ impl Pipeline {
         }])
     }
 
-    /// Where the row-wise segment that starts at row-wise operator `i` ends (exclusive).
+    /// The consecutive ranges of `rows`, which enter the row-wise segment starting at
+    /// operator `i`, that run through it as one batch each, in order.
     ///
-    /// The segment runs row by row, so the rows after it wait for all of its rows. That
-    /// reorders the segment's operators across rows, which changes nothing only when the
-    /// state tables the row-wise operators before a split touch are none of those after it
-    /// (a table touched by a row-wise operator is written by a MERGE). The segment is
-    /// therefore cut where operators that run on a batch (a filter, a projection, a lookup
-    /// of a table nothing writes) sit between row-wise ones and that holds. Otherwise
-    /// those operators run row by row too, as they sit between rows' reads and writes.
-    fn segment_end(&self, i: usize) -> usize {
-        // A GROUP BY takes the rows as one batch, and a window buffers them.
-        let limit = (i..self.ops.len())
-            .find(|&j| self.ops[j].buffers() || matches!(self.ops[j], Op::Group(_)))
-            .unwrap_or(self.ops.len());
-        let row_wise: Vec<usize> = (i..limit).filter(|&j| self.ops[j].row_wise()).collect();
-        let tables =
-            |ops: &[usize]| -> BTreeSet<&str> { ops.iter().filter_map(|&j| self.ops[j].state_table()).collect() };
-        for (k, &at) in row_wise.iter().enumerate() {
-            let Some(&next) = row_wise.get(k + 1) else {
-                return at + 1;
-            };
-            if next > at + 1 && tables(&row_wise[..=k]).is_disjoint(&tables(&row_wise[k + 1..])) {
-                return at + 1;
-            }
+    /// For a segment whose state keys all come from its input rows ([`Waves`]), a new wave
+    /// starts at each row that touches a (table, key) a row of the wave before it touches,
+    /// so the rows of a wave touch different keys and running them as a batch gives what
+    /// running them one by one would. Otherwise each row is a wave.
+    fn waves_of(&self, i: usize, rows: &Rows) -> Vec<std::ops::Range<usize>> {
+        let n = rows.batch.num_rows();
+        let one_by_one = || (0..n).map(|row| row..row + 1).collect();
+        let Some(plan) = self.waves.get(&i) else {
+            return one_by_one();
+        };
+        // A key that cannot be computed for every row at once (an error on a row an
+        // earlier operator would have dropped, say) is reported by the row-by-row run, on
+        // the row it belongs to, exactly as it always was.
+        match plan.touched(&self.ops, rows) {
+            Ok(touched) => touched.split(n),
+            Err(_) => one_by_one(),
         }
-        unreachable!("operator {i} is row-wise")
     }
 
     /// Give rows to buffering operator `i`. Each row is judged against the watermark
@@ -1442,6 +1681,39 @@ impl Unnest {
 }
 
 impl Lookup {
+    /// The encoded key of each row, which `exprs` compute from `eval` (the rows as the
+    /// key expressions see them, with their event times when they have them): `None` for a
+    /// NULL key, which matches nothing, as in an SQL join.
+    fn keys(&self, exprs: &[Arc<dyn PhysicalExpr>], eval: &RecordBatch) -> Result<Vec<Option<Vec<u8>>>> {
+        let n = eval.num_rows();
+        // The keys as the primary key's types, so an INT stream column matches a BIGINT key.
+        let pk = self.table.primary_key.as_ref().unwrap();
+        let key_columns = exprs
+            .iter()
+            .zip(pk)
+            .map(|(e, i)| {
+                let column = e.evaluate(eval)?.into_array(n)?;
+                // A key that cannot be converted fails the job, as it did one row at a time.
+                Ok(datafusion::arrow::compute::cast_with_options(
+                    &column,
+                    self.table.schema.field(*i).data_type(),
+                    &datafusion::common::format::DEFAULT_CAST_OPTIONS,
+                )?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        (0..n)
+            .map(|row| {
+                let key = key_columns
+                    .iter()
+                    .map(|c| ScalarValue::try_from_array(c, row))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                (!key.iter().any(ScalarValue::is_null))
+                    .then(|| state::encode(&key))
+                    .transpose()
+            })
+            .collect()
+    }
+
     /// Join each row with the stored row of its key. `eval` is the rows as the key
     /// expressions see them (with their event times, when they have them). Returns the
     /// joined rows and, for an INNER JOIN, which input rows they are (`None`: all).
@@ -1459,35 +1731,12 @@ impl Lookup {
             .iter()
             .map(|f| f.data_type().clone())
             .collect();
-        // The keys as the primary key's types, so an INT stream column matches a BIGINT key.
-        let pk = self.table.primary_key.as_ref().unwrap();
-        let key_columns = self
-            .key
-            .iter()
-            .zip(pk)
-            .map(|(e, i)| {
-                let column = e.evaluate(eval)?.into_array(n)?;
-                // A key that cannot be converted fails the job, as it did one row at a time.
-                Ok(datafusion::arrow::compute::cast_with_options(
-                    &column,
-                    &types[*i],
-                    &datafusion::common::format::DEFAULT_CAST_OPTIONS,
-                )?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // A NULL key matches nothing, as in an SQL join.
-        let mut lookups = Vec::new();
-        let mut keys = Vec::new();
-        for row in 0..n {
-            let key = key_columns
-                .iter()
-                .map(|c| ScalarValue::try_from_array(c, row))
-                .collect::<datafusion::common::Result<Vec<_>>>()?;
-            if !key.iter().any(ScalarValue::is_null) {
-                lookups.push(row);
-                keys.push(state::encode(&key)?);
-            }
-        }
+        let keys = self.keys(&self.key, eval)?;
+        let (lookups, keys): (Vec<usize>, Vec<Vec<u8>>) = keys
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, key)| key.map(|key| (row, key)))
+            .unzip();
         let mut stored: Vec<Option<Vec<ScalarValue>>> = vec![None; n];
         for (row, bytes) in lookups.into_iter().zip(store.get_many(&self.table.name, &keys)?) {
             stored[row] = bytes.map(|bytes| state::decode(&bytes, &types)).transpose()?;
@@ -2137,11 +2386,13 @@ impl Builder<'_> {
         }
         self.used.extend(builder.used);
         mark_written(&mut ops);
+        let waves = plan_waves(&ops);
         let mut side = Pipeline {
             source: source.clone(),
             sink: self.sink.clone(),
             insert: "0.0".to_string(),
             ops,
+            waves,
             not_null: Vec::new(),
             definitions: builder.definitions,
             watermark: i64::MIN,
@@ -2466,7 +2717,7 @@ mod tests {
         let (mut segments, mut i) = (Vec::new(), 0);
         while i < pipeline.ops.len() {
             if pipeline.ops[i].row_wise() {
-                let end = pipeline.segment_end(i);
+                let end = segment_end(&pipeline.ops, i);
                 segments.push((i, end));
                 i = end;
             } else {
@@ -2535,5 +2786,211 @@ mod tests {
         let (lookups, segments) = shape(&shared);
         assert_eq!(lookups, [true, false]);
         assert_eq!(segments.len(), 1, "{segments:?}");
+    }
+
+    /// A small deterministic generator, so a failing run can be repeated.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    /// An identity-shaped job: two lookups (of the tables the MERGEs write), two MERGEs
+    /// over two tables whose keys are different columns of the event (so both tables
+    /// collide within one row and across rows), conditions, UPDATE, DELETE, DO NOTHING,
+    /// inserts, and everything RETURNING gives back in the output.
+    const IDENTITY_SHAPED: &str = "
+        CREATE VIEW looked AS SELECT o.k, o.v, o.op, kv.v AS prior, kv2.v AS prior2
+          FROM ops o LEFT JOIN kv ON kv.k = o.k LEFT JOIN kv2 ON kv2.k = o.v;
+        CREATE VIEW first_applied AS MERGE INTO kv AS target USING looked AS source ON target.k = source.k
+          WHEN MATCHED AND source.op = 'del' THEN DELETE
+          WHEN MATCHED AND source.op = 'upd' THEN UPDATE SET v = COALESCE(source.v, 'u')
+          WHEN MATCHED AND source.op = 'nop' THEN DO NOTHING
+          WHEN NOT MATCHED AND source.op <> 'skip' THEN INSERT (k, v) VALUES (source.k, COALESCE(source.v, 'n'))
+          RETURNING source AS source, old AS old, new AS new, action AS action;
+        CREATE VIEW decided AS SELECT r.source.k AS k, r.source.v AS v, r.source.op AS op,
+            r.source.prior AS prior, r.source.prior2 AS prior2, r.new.v AS first_new, r.action AS first_action
+          FROM first_applied r;
+        CREATE VIEW second_applied AS MERGE INTO kv2 AS target USING decided AS source ON target.k = source.v
+          WHEN MATCHED AND source.op = 'del' THEN DELETE
+          WHEN MATCHED AND target.v <> source.k THEN UPDATE SET v = source.k
+          WHEN NOT MATCHED AND source.v IS NOT NULL AND source.op <> 'skip' THEN INSERT (k, v) VALUES (source.v, source.k)
+          RETURNING source AS source, old AS old, new AS new, action AS action;
+        INSERT INTO out SELECT r.source.k, r.source.first_action || '/' || r.action,
+            COALESCE(r.source.prior, '-') || COALESCE(r.source.prior2, '-') || COALESCE(r.source.first_new, '-'),
+            COALESCE(r.old.v, '-') || COALESCE(r.new.v, '-')
+          FROM second_applied r;
+    ";
+
+    fn events_of(rows: &[(&str, Option<&str>, &str)]) -> Rows {
+        use datafusion::arrow::array::StringViewArray;
+        use datafusion::arrow::datatypes::Field;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, false),
+            Field::new("v", DataType::Utf8View, true),
+            Field::new("op", DataType::Utf8View, false),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringViewArray::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(rows.iter().map(|r| r.1).collect::<StringViewArray>()),
+            Arc::new(StringViewArray::from_iter_values(rows.iter().map(|r| r.2))),
+        ];
+        Rows {
+            batch: RecordBatch::try_new(schema, columns).unwrap(),
+            times: None,
+            watermarks: None,
+        }
+    }
+
+    fn random_events(rng: &mut Random, rows: usize, keys: u64) -> Rows {
+        const OPS: [&str; 6] = ["ins", "upd", "del", "nop", "skip", "ins"];
+        let key = |rng: &mut Random| format!("k{}", rng.below(keys));
+        let k: Vec<String> = (0..rows).map(|_| key(rng)).collect();
+        let v: Vec<Option<String>> = (0..rows).map(|_| (rng.below(5) > 0).then(|| key(rng))).collect();
+        let op: Vec<&str> = (0..rows).map(|_| OPS[rng.below(6) as usize]).collect();
+        let rows: Vec<(&str, Option<&str>, &str)> =
+            (0..rows).map(|i| (k[i].as_str(), v[i].as_deref(), op[i])).collect();
+        events_of(&rows)
+    }
+
+    fn rows_of(changes: &[Changes]) -> Vec<RecordBatch> {
+        changes.iter().map(|c| c.batch.clone()).collect()
+    }
+
+    /// Both tables' rows for every key the events can name.
+    fn tables(store: &StateStore, keys: u64) -> Vec<Option<Vec<u8>>> {
+        let mut out = Vec::new();
+        for table in ["kv", "kv2"] {
+            for k in 0..keys {
+                let key = state::encode(&[ScalarValue::Utf8(Some(format!("k{k}")))]).unwrap();
+                out.push(store.get(table, &key).unwrap());
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn waves_give_the_result_of_one_row_at_a_time() {
+        let waved = build(IDENTITY_SHAPED).await;
+        assert_eq!(waved.waves.len(), 1, "the identity-shaped chain runs in waves");
+        let first = *waved.waves.keys().next().unwrap();
+        let (mut multi_row_waves, mut waves_seen) = (0, 0);
+        for seed in 0..40u64 {
+            let (mut by_waves, mut by_rows) = (build(IDENTITY_SHAPED).await, build(IDENTITY_SHAPED).await);
+            // The same pipeline with its waves taken away runs one row at a time.
+            by_rows.waves.clear();
+            let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (mut store_a, mut store_b) = (
+                StateStore::open(dir_a.path()).unwrap(),
+                StateStore::open(dir_b.path()).unwrap(),
+            );
+            let mut rng = Random(seed);
+            // Few keys, so rows collide in a table within a batch and across batches.
+            let keys = 2 + seed % 6;
+            for step in 0..30 {
+                let size = 1 + rng.below(if step % 5 == 0 { 200 } else { 12 }) as usize;
+                let input = random_events(&mut rng, size, keys);
+                for wave in by_waves.waves_of(first, &input) {
+                    waves_seen += 1;
+                    multi_row_waves += usize::from(wave.len() > 1);
+                }
+                let a = by_waves.process(input.clone(), &mut store_a).unwrap();
+                let b = by_rows.process(input, &mut store_b).unwrap();
+                assert_eq!(rows_of(&a), rows_of(&b), "seed {seed} step {step}: output");
+                assert_eq!(
+                    tables(&store_a, keys),
+                    tables(&store_b, keys),
+                    "seed {seed} step {step}: state"
+                );
+                // The state is the same once checkpointed, too.
+                if step % 7 == 0 {
+                    store_a.checkpoint(&Default::default(), &[]).unwrap();
+                    store_b.checkpoint(&Default::default(), &[]).unwrap();
+                }
+            }
+        }
+        assert!(
+            multi_row_waves > 100,
+            "waves of several rows ran: {multi_row_waves} of {waves_seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chain_whose_key_is_a_looked_up_value_runs_row_by_row() {
+        // The first MERGE's key comes from the lookup of the table the second MERGE
+        // writes (and the lookup is in the same segment as the MERGE), so which keys a
+        // row touches is not known before the chain runs.
+        let mut chain = build(
+            "CREATE VIEW looked AS SELECT o.k, o.v, o.op, kv2.v AS prior FROM ops o LEFT JOIN kv2 ON kv2.k = o.k;
+             CREATE VIEW first_applied AS MERGE INTO kv AS target USING looked AS source
+               ON target.k = COALESCE(source.prior, source.k)
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (COALESCE(source.prior, source.k), 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             CREATE VIEW decided AS SELECT r.source.k AS k, r.source.prior AS prior FROM first_applied r;
+             CREATE VIEW second_applied AS MERGE INTO kv2 AS target USING decided AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, source.k || '!')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.k, r.action, r.source.prior, r.new.v FROM second_applied r;",
+        )
+        .await;
+        assert!(chain.waves.is_empty());
+        let input = events_of(&[("a", Some("x"), "ins"), ("a", Some("y"), "ins"), ("b", None, "ins")]);
+        let first = (0..chain.ops.len()).find(|&i| chain.ops[i].row_wise()).unwrap();
+        assert_eq!(chain.waves_of(first, &input), vec![0..1, 1..2, 2..3]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let out = chain.process(input, &mut store).unwrap();
+        // The second row sees the row the first wrote: its prior value is 'a!'.
+        let priors = out[0].batch.column(2).as_string_view();
+        assert_eq!(
+            (0..3)
+                .map(|i| if priors.is_null(i) { "NULL" } else { priors.value(i) })
+                .collect::<Vec<_>>(),
+            ["NULL", "a!", "NULL"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_from_a_projection_or_a_function_of_the_input_runs_in_waves() {
+        for key in ["source.k", "UPPER(source.k)", "source.k || source.op"] {
+            let chain = build(&format!(
+                "CREATE VIEW applied AS MERGE INTO kv AS target USING ops AS source ON target.k = {key}
+                   WHEN NOT MATCHED THEN INSERT (k, v) VALUES ({key}, 'x')
+                   RETURNING source AS source, old AS old, new AS new, action AS action;
+                 INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM applied r;"
+            ))
+            .await;
+            assert_eq!(chain.waves.len(), 1, "{key}");
+        }
+        // A volatile function is not the same value twice.
+        let volatile = build(
+            "CREATE VIEW applied AS MERGE INTO kv AS target USING ops AS source ON target.k = uuid()
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (uuid(), 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM applied r;",
+        )
+        .await;
+        assert!(volatile.waves.is_empty());
+    }
+
+    #[tokio::test]
+    async fn arcstreams_identity_job_runs_in_waves() {
+        let job = crate::plan(include_str!("../examples/arcstream/identity.sql"))
+            .await
+            .unwrap();
+        let insert = &job.inserts[0];
+        let (pipeline, _) =
+            Pipeline::build(&job.context.state(), &job, &insert.plan, &job.tables[&insert.sink]).unwrap();
+        let (_, segments) = shape(&pipeline);
+        assert_eq!(segments.len(), 1, "{segments:?}");
+        assert_eq!(pipeline.waves.keys().copied().collect::<Vec<_>>(), [segments[0].0]);
+        // Both MERGEs and the lookup of the table the second writes.
+        assert_eq!(pipeline.waves[&segments[0].0].keys.len(), 3);
     }
 }
