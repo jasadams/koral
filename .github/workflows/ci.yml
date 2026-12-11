@@ -55,8 +55,31 @@ jobs:
   image:
     name: Container image builds
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # A cold run (the first one, and after a cache eviction or the 7-day expiry) compiles
+    # every dependency once and takes 21 to 30+ minutes: two recent cold runs were
+    # cancelled at the old 30-minute limit (runs 48801023483 and 48842680207) while others
+    # took 21m33s and 23m17s. This limit bounds only that cold fill; cached runs take a few
+    # minutes.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      # Build the dependencies on their own first, so a run that fails or is stopped
+      # while Koral's crate compiles still leaves the expensive layer cached.
+      - name: Build dependencies
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: deps
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Build
-        run: docker build -t koral:ci .
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          # mode=max is required because the build stage's layers are not part of the
+          # image the runtime stage exports.
+          cache-to: type=gha,mode=max
