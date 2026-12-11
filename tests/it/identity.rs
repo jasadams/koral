@@ -351,15 +351,16 @@ mod broker {
         let client = Client::new(&broker());
         let (input, output) = (topic("raw"), topic("capture"));
         let events = traffic(200_000, 17);
+        // The traffic must exercise the chain: repeat visits and identity merges.
+        let expected = flink_oracle(&events);
+        let canonical: std::collections::HashSet<_> = expected.iter().map(|(c, _)| c).collect();
+        let merges = expected.iter().filter(|(_, m)| m.is_some()).count();
+        assert!(canonical.len() < events.len() / 2, "{} identities", canonical.len());
+        assert!(merges > 100, "{merges} merges");
         produce(&client, &input, &events).await;
         let dir = tempfile::tempdir().unwrap();
-        let job = koral::plan(&job(&input, &output, true)).await.unwrap();
-        let (_stop, stopped) = tokio::sync::watch::channel(false);
         let started = std::time::Instant::now();
-        let report = tokio::time::timeout(Duration::from_secs(900), koral::run(job, &config(dir.path()), stopped))
-            .await
-            .expect("bounded job should finish")
-            .unwrap();
+        let report = run_bounded(&job(&input, &output, true), dir.path()).await;
         let elapsed = started.elapsed();
         eprintln!(
             "identity: {} events in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",

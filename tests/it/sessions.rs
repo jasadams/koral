@@ -503,9 +503,9 @@ mod broker {
     /// Realistic traffic: 500 sessions open at a time, each ending after about 40 events and
     /// replaced by a new one, events a second apart on average and up to 4 seconds out of
     /// order (whole seconds: the SQL's `date_part('epoch', ...) * 1000` is a float, so a
-    /// millisecond time can change `duration_sec` by one), and now and then a visitor returning to a session that ended over 30 minutes
-    /// earlier, which opens a second window for the same session ID.
-    fn traffic(n: usize, seed: u64) -> Vec<Event> {
+    /// millisecond time can change `duration_sec` by one), and now and then a visitor
+    /// returning to a session that ended over 30 minutes earlier, which opens a second window for the same session ID.
+    fn traffic(n: usize, seed: u64) -> (Vec<Event>, usize) {
         let mut state = seed;
         let mut next = |m: u64| {
             state = state
@@ -525,13 +525,15 @@ mod broker {
         let mut open: Vec<(String, String)> = Vec::new();
         // Sessions that ended, with the time of their last event.
         let mut ended: std::collections::VecDeque<(String, String, i64)> = Default::default();
-        let mut last_seen: std::collections::HashMap<(String, String), i64> = Default::default();
         let mut clock = T0;
-        (0..n)
+        let mut returns = 0;
+        let events = (0..n)
             .map(|i| {
                 clock += next(3) as i64 * 1000;
-                let (tenant, session) = if next(500) == 0 && ended.front().is_some_and(|e| e.2 + GAP_MS < clock) {
+                let (tenant, session) = if next(500) == 0 && ended.front().is_some_and(|e| e.2 + GAP_MS + 5000 < clock)
+                {
                     let (tenant, session, _) = ended.pop_front().unwrap();
+                    returns += 1;
                     (tenant, session)
                 } else {
                     if open.len() < 500 {
@@ -543,14 +545,12 @@ mod broker {
                     if next(40) == 0 {
                         ids += 1;
                         open[slot] = (format!("t{}", next(10)), format!("s{ids}"));
-                        let at = last_seen.get(&current).copied().unwrap_or(clock);
-                        ended.push_back((current.0.clone(), current.1.clone(), at));
+                        // The clock is never before an event's time, so this is not before its last event.
+                        ended.push_back((current.0.clone(), current.1.clone(), clock));
                     }
                     current
                 };
                 let time = clock - next(5) as i64 * 1000;
-                let seen = last_seen.entry((tenant.clone(), session.clone())).or_insert(time);
-                *seen = (*seen).max(time);
                 Event {
                     id: format!("e{i}"),
                     tenant,
@@ -564,7 +564,8 @@ mod broker {
                     time,
                 }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        (events, returns)
     }
 
     /// Throughput, for the PR: `cargo test --release --test it session_throughput -- --ignored --nocapture`.
@@ -575,7 +576,7 @@ mod broker {
     async fn session_throughput() {
         let client = Client::new(&broker());
         let (input, output) = (topic("unified"), topic("sessions"));
-        let events = traffic(500_000, 23);
+        let (events, returns) = traffic(500_000, 23);
         produce(&client, &input, &events).await;
         let expected = model(&events);
         assert!(expected.len() > 5_000, "{} sessions", expected.len());
@@ -583,15 +584,12 @@ mod broker {
             .iter()
             .map(|s| (&s.tenant, &s.session))
             .collect::<BTreeSet<_>>();
-        assert!(resumed.len() < expected.len(), "some session IDs have two windows");
+        // Every return opens another window for its session ID, and the traffic has returns.
+        assert!(returns > 100, "{returns} returns to ended sessions");
+        assert!(expected.len() - resumed.len() >= returns, "returns open second windows");
         let dir = tempfile::tempdir().unwrap();
-        let job = koral::plan(&job(&input, &output, true)).await.unwrap();
-        let (_stop, stopped) = tokio::sync::watch::channel(false);
         let started = std::time::Instant::now();
-        let report = tokio::time::timeout(Duration::from_secs(900), koral::run(job, &config(dir.path()), stopped))
-            .await
-            .expect("bounded job should finish")
-            .unwrap();
+        let report = run_bounded(&job(&input, &output, true), dir.path()).await;
         let elapsed = started.elapsed();
         eprintln!(
             "sessions: {} events into {} sessions in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",
