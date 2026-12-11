@@ -30,7 +30,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
 use datafusion::prelude::SessionContext;
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -469,6 +469,60 @@ struct Open {
     accumulators: Vec<Box<dyn Accumulator>>,
 }
 
+/// A key's open windows, with the number the key entered `open` with, which orders keys
+/// whose windows close at the same end.
+#[derive(Default)]
+struct KeyWindows {
+    serial: u64,
+    windows: Vec<Open>,
+}
+
+/// Open windows (or window groups) by the end they close at, so an advancing watermark
+/// touches only the ones it closes instead of scanning every open one. Each entry has the
+/// number its key was opened with, which orders the keys of one end as they entered the
+/// open map: the order closing one window at a time gives.
+#[derive(Default)]
+struct Closing {
+    by_end: BTreeMap<i64, Vec<(u64, Vec<ScalarValue>)>>,
+}
+
+impl Closing {
+    fn add(&mut self, end: i64, serial: u64, key: &[ScalarValue]) {
+        self.by_end.entry(end).or_default().push((serial, key.to_vec()));
+    }
+
+    fn remove(&mut self, end: i64, serial: u64) {
+        let Some(keys) = self.by_end.get_mut(&end) else {
+            return;
+        };
+        if let Some(at) = keys.iter().position(|(s, _)| *s == serial) {
+            keys.swap_remove(at);
+        }
+        if keys.is_empty() {
+            self.by_end.remove(&end);
+        }
+    }
+
+    /// The lowest watermark that may close one of them.
+    fn next_close(&self) -> i64 {
+        self.by_end.keys().next().copied().unwrap_or(i64::MAX).saturating_sub(1)
+    }
+
+    /// The ends the watermark has reached, each with the keys of the windows that close
+    /// there, in ascending end order.
+    fn take_closed(&mut self, watermark: i64) -> Vec<(i64, u64, Vec<ScalarValue>)> {
+        let mut closed = Vec::new();
+        while let Some((&end, _)) = self.by_end.first_key_value() {
+            if end.saturating_sub(1) > watermark {
+                break;
+            }
+            let keys = self.by_end.remove(&end).expect("just found");
+            closed.extend(keys.into_iter().map(|(serial, key)| (end, serial, key)));
+        }
+        closed
+    }
+}
+
 /// `GROUP BY keys, SESSION(...)` or `TUMBLE(...)`.
 pub struct WindowAggregate {
     kind: WindowKind,
@@ -477,9 +531,12 @@ pub struct WindowAggregate {
     window_at: usize,
     aggregates: Aggregates,
     schema: SchemaRef,
-    open: IndexMap<Vec<ScalarValue>, Vec<Open>>,
-    /// No open window ends before this, so a lower watermark closes nothing.
-    earliest_end: i64,
+    open: IndexMap<Vec<ScalarValue>, KeyWindows>,
+    /// Where the open windows close, so an advancing watermark finds the ones it closes
+    /// without scanning all of them.
+    closing: Closing,
+    /// The number the next key to enter `open` gets.
+    next_serial: u64,
     /// Row format of the keys, made when the first batch arrives.
     converter: Option<RowConverter>,
 }
@@ -505,6 +562,30 @@ impl Building {
 }
 
 type Accumulators = Vec<Box<dyn Accumulator>>;
+
+/// A window (or window group) the watermark closed: its row's key columns and the
+/// accumulators to evaluate, waiting until the input batch's closes are known so they can
+/// be evaluated and emitted together.
+pub struct Closed {
+    end: i64,
+    row: Vec<ScalarValue>,
+    accumulators: Accumulators,
+}
+
+/// Evaluate closed windows' accumulators and emit their rows, in the order given.
+fn emit_closed(schema: &SchemaRef, closed: Vec<Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
+    if closed.is_empty() {
+        return Ok(None);
+    }
+    let mut rows = Vec::with_capacity(closed.len());
+    let mut times = Vec::with_capacity(closed.len());
+    for mut window in closed {
+        window.row.extend(Aggregates::values(&mut window.accumulators)?);
+        rows.push(window.row);
+        times.push(window.end - 1);
+    }
+    Ok(Some(output(schema, rows, times)?))
+}
 
 /// A batch's evaluated keys and aggregate inputs.
 pub struct Prepared {
@@ -657,6 +738,14 @@ fn update_rows(
     Ok(())
 }
 
+/// A GROUP BY over a window column's group: its window's end, the number it entered the
+/// open map with (which orders groups that close together), and its aggregates.
+struct GroupState {
+    serial: u64,
+    end: i64,
+    accumulators: Accumulators,
+}
+
 /// A GROUP BY that includes a window column.
 pub struct WindowGroupBy {
     keys: Vec<Arc<dyn PhysicalExpr>>,
@@ -665,9 +754,12 @@ pub struct WindowGroupBy {
     aggregates: Aggregates,
     schema: SchemaRef,
     /// Per group key: the window's end and the aggregates.
-    groups: IndexMap<Vec<ScalarValue>, (i64, Accumulators)>,
-    /// No group's window ends before this, so a lower watermark closes nothing.
-    earliest_end: i64,
+    groups: IndexMap<Vec<ScalarValue>, GroupState>,
+    /// Where the open groups close, so an advancing watermark finds the ones it closes
+    /// without scanning all of them.
+    closing: Closing,
+    /// The number the next group to enter `groups` gets.
+    next_serial: u64,
     /// Row format of the keys, made when the first batch arrives.
     converter: Option<RowConverter>,
 }
@@ -706,6 +798,13 @@ fn window_end(value: &ScalarValue) -> Result<i64> {
         ScalarValue::TimestampMillisecond(Some(end), _) => Ok(end),
         _ => bail!("window has no end"),
     }
+}
+
+/// The input column a physical expression is, if it is one unchanged.
+pub(crate) fn column_index(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+    (expr.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<datafusion::physical_expr::expressions::Column>()
+        .map(|column| column.index())
 }
 
 /// Build output rows: one per (group values, aggregate values), with times.
@@ -756,7 +855,8 @@ impl WindowAggregate {
             aggregates,
             schema,
             open: IndexMap::new(),
-            earliest_end: i64::MAX,
+            closing: Closing::default(),
+            next_serial: 0,
             converter: None,
         }
     }
@@ -789,24 +889,33 @@ impl WindowAggregate {
     pub fn add_run(&mut self, prepared: &Prepared, run: Range<usize>, judged: &[i64]) -> Result<usize> {
         let grouped = group_rows(&prepared.key_rows, run);
         let mut late = 0;
-        let mut earliest_end = self.earliest_end;
         // Per key: its windows, and (for a key new to `open`) where its first kept row is.
         let mut keys = Vec::with_capacity(grouped.firsts.len());
         let mut windows_of = Vec::with_capacity(grouped.firsts.len());
         for (g, &first) in grouped.firsts.iter().enumerate() {
             let key = key_of(&prepared.keys, first)?;
             let existing = self.open.get_index_of(&key);
+            let mut serial = 0;
             let mut windows: Vec<Building> = match existing {
-                Some(at) => std::mem::take(self.open.get_index_mut(at).expect("just found").1)
-                    .into_iter()
-                    .map(|w| Building {
-                        start: w.start,
-                        end: w.end,
-                        accumulators: Some(w.accumulators),
-                        pending: Vec::new(),
-                        span: None,
-                    })
-                    .collect(),
+                Some(at) => {
+                    let old = std::mem::take(self.open.get_index_mut(at).expect("just found").1);
+                    // Its windows are placed again from here, so their closing points are
+                    // taken out and put back with the ends they end up with.
+                    for w in &old.windows {
+                        self.closing.remove(w.end, old.serial);
+                    }
+                    serial = old.serial;
+                    old.windows
+                        .into_iter()
+                        .map(|w| Building {
+                            start: w.start,
+                            end: w.end,
+                            accumulators: Some(w.accumulators),
+                            pending: Vec::new(),
+                            span: None,
+                        })
+                        .collect()
+                }
                 None => Vec::new(),
             };
             let mut first_kept = None;
@@ -823,10 +932,9 @@ impl WindowAggregate {
                     continue;
                 }
                 first_kept.get_or_insert(row);
-                // As one row at a time, the earliest end counts each row's merged window.
-                earliest_end = earliest_end.min(self.place(&mut windows, prepared, start, end, row as u32)?);
+                self.place(&mut windows, prepared, start, end, row as u32)?;
             }
-            keys.push((key, existing, first_kept));
+            keys.push((key, existing, serial, first_kept));
             windows_of.push(windows);
         }
         // Give each window its rows: one pass over all of them per aggregate.
@@ -844,7 +952,7 @@ impl WindowAggregate {
             .map(|input| Aggregates::take_input(input, &indices))
             .collect::<Result<Vec<_>>>()?;
         let mut fresh = Vec::new();
-        for ((key, existing, first_kept), windows) in keys.into_iter().zip(windows_of) {
+        for ((key, existing, serial, first_kept), windows) in keys.into_iter().zip(windows_of) {
             let mut open = Vec::with_capacity(windows.len());
             for w in windows {
                 let mut accumulators = match w.accumulators {
@@ -863,16 +971,25 @@ impl WindowAggregate {
                 });
             }
             match existing {
-                Some(at) => *self.open.get_index_mut(at).expect("kept").1 = open,
+                Some(at) => {
+                    for w in &open {
+                        self.closing.add(w.end, serial, &key);
+                    }
+                    *self.open.get_index_mut(at).expect("kept").1 = KeyWindows { serial, windows: open };
+                }
                 None if first_kept.is_some() => fresh.push((first_kept, key, open)),
                 None => {}
             }
         }
-        self.earliest_end = earliest_end;
         // A key enters `open` where its first kept row would have put it.
         fresh.sort_by_key(|(first_kept, ..)| *first_kept);
         for (_, key, open) in fresh {
-            self.open.insert(key, open);
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            for w in &open {
+                self.closing.add(w.end, serial, &key);
+            }
+            self.open.insert(key, KeyWindows { serial, windows: open });
         }
         Ok(late)
     }
@@ -880,7 +997,7 @@ impl WindowAggregate {
     /// Place row `row`, whose window is `start..end`, among a key's windows as one
     /// row-at-a-time add does: the windows it overlaps merge with it (and with each
     /// other as the merged window grows), and it joins the merged window last.
-    fn place(&self, windows: &mut Vec<Building>, prepared: &Prepared, start: i64, end: i64, row: u32) -> Result<i64> {
+    fn place(&self, windows: &mut Vec<Building>, prepared: &Prepared, start: i64, end: i64, row: u32) -> Result<()> {
         let mut window = Building {
             start,
             end,
@@ -906,10 +1023,9 @@ impl WindowAggregate {
             }
         }
         window.pending.push(row);
-        let merged_end = window.end;
         windows.push(window);
         windows.sort_by_key(|w| w.start);
-        Ok(merged_end)
+        Ok(())
     }
 
     /// A window's accumulators, with its waiting rows added.
@@ -957,49 +1073,79 @@ impl WindowAggregate {
 
     /// The lowest watermark that may close a window.
     pub fn next_close(&self) -> i64 {
-        self.earliest_end.saturating_sub(1)
+        self.closing.next_close()
+    }
+
+    /// Where the window column is among the emitted rows.
+    pub fn window_output(&self) -> usize {
+        self.window_at
+    }
+
+    /// Take the windows whose end the watermark has reached, without evaluating them.
+    pub fn take_closed(&mut self, watermark: i64) -> Result<Vec<Closed>> {
+        if self.closing.next_close() > watermark {
+            return Ok(Vec::new());
+        }
+        // In window-end order; ties keep the order keys first appeared, which is the
+        // order they entered the open map.
+        let mut closed = self.closing.take_closed(watermark);
+        closed.sort_by_key(|(end, serial, _)| (*end, *serial));
+        let mut out = Vec::with_capacity(closed.len());
+        for (end, _, key) in closed {
+            let at = {
+                let windows = self.open.get_mut(&key).expect("a closing window is open");
+                windows
+                    .windows
+                    .iter()
+                    .position(|w| w.end == end)
+                    .expect("a window is listed where it closes")
+            };
+            let w = self
+                .open
+                .get_mut(&key)
+                .expect("a closing window is open")
+                .windows
+                .remove(at);
+            if self
+                .open
+                .get(&key)
+                .expect("a closing window is open")
+                .windows
+                .is_empty()
+            {
+                self.open.swap_remove(&key);
+            }
+            let mut row = key;
+            row.insert(self.window_at, window_value(w.start, w.end));
+            out.push(Closed {
+                end,
+                row,
+                accumulators: w.accumulators,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Evaluate and emit the windows [`Self::take_closed`] returned.
+    pub fn emit(&self, closed: Vec<Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
+        emit_closed(&self.schema, closed)
     }
 
     /// Emit the windows whose end the watermark has reached.
     pub fn flush(&mut self, watermark: i64) -> Result<Option<(RecordBatch, Int64Array)>> {
-        if self.earliest_end - 1 > watermark {
-            return Ok(None);
-        }
-        let mut closed: Vec<(i64, Vec<ScalarValue>)> = Vec::new();
-        for (key, windows) in self.open.iter_mut() {
-            let mut keep = Vec::new();
-            for mut w in windows.drain(..) {
-                if w.end - 1 <= watermark {
-                    let mut row = key.clone();
-                    row.insert(self.window_at, window_value(w.start, w.end));
-                    row.extend(Aggregates::values(&mut w.accumulators)?);
-                    closed.push((w.end, row));
-                } else {
-                    keep.push(w);
-                }
-            }
-            *windows = keep;
-        }
-        self.open.retain(|_, w| !w.is_empty());
-        self.earliest_end = self.open.values().flatten().map(|w| w.end).min().unwrap_or(i64::MAX);
-        if closed.is_empty() {
-            return Ok(None);
-        }
-        // Emit in window-end order; ties keep the order keys first appeared.
-        closed.sort_by_key(|(end, _)| *end);
-        let times = closed.iter().map(|(end, _)| end - 1).collect();
-        Ok(Some(output(
-            &self.schema,
-            closed.into_iter().map(|(_, r)| r).collect(),
-            times,
-        )?))
+        let closed = self.take_closed(watermark)?;
+        self.emit(closed)
     }
 
-    /// The open windows, to checkpoint them.
+    /// The open windows, to checkpoint them, in the order their keys entered `open`, so a
+    /// restore keeps the order of windows that close at the same end.
     pub fn snapshot(&mut self) -> Result<Vec<Vec<ScalarValue>>> {
         let mut rows = Vec::new();
-        for (key, windows) in self.open.iter_mut() {
-            for w in windows.iter_mut() {
+        let mut order: Vec<usize> = (0..self.open.len()).collect();
+        order.sort_unstable_by_key(|&at| self.open.get_index(at).expect("an open key").1.serial);
+        for at in order {
+            let (key, windows) = self.open.get_index_mut(at).expect("an open key");
+            for w in windows.windows.iter_mut() {
                 let mut row = key.clone();
                 row.push(ScalarValue::Int64(Some(w.start)));
                 row.push(ScalarValue::Int64(Some(w.end)));
@@ -1018,12 +1164,27 @@ impl WindowAggregate {
                 bail!("bad window state");
             };
             let accumulators = self.aggregates.restore(&row[n + 2..])?;
-            self.earliest_end = self.earliest_end.min(*end);
-            self.open.entry(key).or_default().push(Open {
-                start: *start,
-                end: *end,
-                accumulators,
-            });
+            let serial = match self.open.get(&key) {
+                Some(windows) => windows.serial,
+                None => {
+                    let serial = self.next_serial;
+                    self.next_serial += 1;
+                    serial
+                }
+            };
+            self.closing.add(*end, serial, &key);
+            self.open
+                .entry(key)
+                .or_insert_with(|| KeyWindows {
+                    serial,
+                    windows: Vec::new(),
+                })
+                .windows
+                .push(Open {
+                    start: *start,
+                    end: *end,
+                    accumulators,
+                });
         }
         Ok(())
     }
@@ -1046,7 +1207,8 @@ impl WindowGroupBy {
             aggregates,
             schema,
             groups: IndexMap::new(),
-            earliest_end: i64::MAX,
+            closing: Closing::default(),
+            next_serial: 0,
             converter: None,
         }
     }
@@ -1077,8 +1239,20 @@ impl WindowGroupBy {
             let id = match self.groups.get_index_of(&key) {
                 Some(id) => id,
                 None => {
-                    self.earliest_end = self.earliest_end.min(end);
-                    self.groups.insert_full(key, (end, self.aggregates.accumulators()?)).0
+                    let accumulators = self.aggregates.accumulators()?;
+                    let serial = self.next_serial;
+                    self.next_serial += 1;
+                    self.closing.add(end, serial, &key);
+                    self.groups
+                        .insert_full(
+                            key,
+                            GroupState {
+                                serial,
+                                end,
+                                accumulators,
+                            },
+                        )
+                        .0
                 }
             };
             ids.push(id);
@@ -1087,7 +1261,7 @@ impl WindowGroupBy {
         for (a, input) in prepared.inputs.iter().enumerate() {
             let input = Aggregates::take_input(input, &indices)?;
             for (g, &id) in ids.iter().enumerate() {
-                let (_, accumulators) = self.groups.get_index_mut(id).expect("added above").1;
+                let accumulators = &mut self.groups.get_index_mut(id).expect("added above").1.accumulators;
                 let (offset, len) = (grouped.offsets[g], grouped.offsets[g + 1] - grouped.offsets[g]);
                 update_in_order(&self.aggregates, a, &mut accumulators[a], &input, offset, len)?;
             }
@@ -1097,40 +1271,64 @@ impl WindowGroupBy {
 
     /// The lowest watermark that may close a window.
     pub fn next_close(&self) -> i64 {
-        self.earliest_end.saturating_sub(1)
+        self.closing.next_close()
+    }
+
+    /// Where the window column is among the emitted rows.
+    pub fn window_output(&self) -> usize {
+        self.window_key
+    }
+
+    /// The positions among its keys that are input columns in `columns` unchanged.
+    pub fn key_positions(&self, columns: &BTreeSet<usize>) -> BTreeSet<usize> {
+        self.keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| column_index(key).is_some_and(|at| columns.contains(&at)))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// Take the groups whose window the watermark has reached, without evaluating them.
+    pub fn take_closed(&mut self, watermark: i64) -> Result<Vec<Closed>> {
+        if self.closing.next_close() > watermark {
+            return Ok(Vec::new());
+        }
+        // A group closes once; take the closed ones in the order they were opened, as
+        // closing one window at a time did.
+        let mut closed = self.closing.take_closed(watermark);
+        closed.sort_by_key(|(_, serial, _)| *serial);
+        let mut out = Vec::with_capacity(closed.len());
+        for (_, _, key) in closed {
+            let group = self.groups.swap_remove(&key).expect("a closing group is open");
+            out.push(Closed {
+                end: group.end,
+                row: key,
+                accumulators: group.accumulators,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Evaluate and emit the groups [`Self::take_closed`] returned.
+    pub fn emit(&self, closed: Vec<Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
+        emit_closed(&self.schema, closed)
     }
 
     pub fn flush(&mut self, watermark: i64) -> Result<Option<(RecordBatch, Int64Array)>> {
-        if self.earliest_end - 1 > watermark {
-            return Ok(None);
-        }
-        let mut rows = Vec::new();
-        let mut times = Vec::new();
-        let mut keep = IndexMap::new();
-        for (key, (end, mut accumulators)) in std::mem::take(&mut self.groups) {
-            if end - 1 <= watermark {
-                let mut row = key;
-                row.extend(Aggregates::values(&mut accumulators)?);
-                rows.push(row);
-                times.push(end - 1);
-            } else {
-                keep.insert(key, (end, accumulators));
-            }
-        }
-        self.groups = keep;
-        self.earliest_end = self.groups.values().map(|(end, _)| *end).min().unwrap_or(i64::MAX);
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(output(&self.schema, rows, times)?))
+        let closed = self.take_closed(watermark)?;
+        self.emit(closed)
     }
 
     pub fn snapshot(&mut self) -> Result<Vec<Vec<ScalarValue>>> {
         let mut rows = Vec::new();
-        for (key, (end, accumulators)) in self.groups.iter_mut() {
+        let mut order: Vec<usize> = (0..self.groups.len()).collect();
+        order.sort_unstable_by_key(|&at| self.groups.get_index(at).expect("an open group").1.serial);
+        for at in order {
+            let (key, group) = self.groups.get_index_mut(at).expect("an open group");
             let mut row = key.clone();
-            row.push(ScalarValue::Int64(Some(*end)));
-            row.extend(self.aggregates.state(accumulators)?);
+            row.push(ScalarValue::Int64(Some(group.end)));
+            row.extend(self.aggregates.state(&mut group.accumulators)?);
             rows.push(row);
         }
         Ok(rows)
@@ -1143,8 +1341,23 @@ impl WindowGroupBy {
                 bail!("bad window state");
             };
             let accumulators = self.aggregates.restore(&row[n + 1..])?;
-            self.earliest_end = self.earliest_end.min(*end);
-            self.groups.insert(row[..n].to_vec(), (*end, accumulators));
+            let serial = match self.groups.get(&row[..n].to_vec()) {
+                Some(group) => group.serial,
+                None => {
+                    let serial = self.next_serial;
+                    self.next_serial += 1;
+                    serial
+                }
+            };
+            self.closing.add(*end, serial, &row[..n]);
+            self.groups.insert(
+                row[..n].to_vec(),
+                GroupState {
+                    serial,
+                    end: *end,
+                    accumulators,
+                },
+            );
         }
         Ok(())
     }

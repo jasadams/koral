@@ -347,3 +347,67 @@ async fn window_state_after_runs_equals_state_after_a_row_at_a_time() {
         }
     }
 }
+
+/// A checkpoint taken between closes, restored, gives the same windows in the same order,
+/// and the same late rows, as a run that was never stopped: the windows' closing points
+/// are found again from the state they were stored with.
+#[tokio::test]
+async fn restored_windows_close_as_they_would_without_the_restart() {
+    for (name, script) in [
+        ("session", script("SESSION(INTERVAL '30 minutes')")),
+        ("tumble", script("TUMBLE(INTERVAL '10 minutes')")),
+        ("regrouped", regrouped()),
+        ("closed sessions", closed("SESSION(INTERVAL '30 minutes')")),
+    ] {
+        let (keys, jitter, lag) = shape(2);
+        let events = stream(2, 1500, keys, jitter, lag);
+        let sizes = [7usize, 64, 3, 1, 200];
+        let dir = tempfile::tempdir().unwrap();
+        let first_dir = dir.path().join("first");
+        let restart_dir = dir.path().join("restart");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&restart_dir).unwrap();
+        let mut first_store = StateStore::open(&first_dir).unwrap();
+        let mut restart_store = StateStore::open(&restart_dir).unwrap();
+        let mut first = pipeline(&script).await.unwrap();
+        let mut restart = pipeline(&script).await.unwrap();
+        let (mut out_first, mut out_restart) = (Vec::new(), Vec::new());
+        let (mut at, mut step) = (0, 0);
+        while at < 700 {
+            let end = (at + sizes[step % sizes.len()]).min(700);
+            step += 1;
+            let batch = batch(&events, at..end);
+            out_first.extend(text(&first.process(batch.clone(), &mut first_store).unwrap()));
+            out_restart.extend(text(&restart.process(batch, &mut restart_store).unwrap()));
+            at = end;
+        }
+        // A restart resumes under the source watermark it stored, before any more input;
+        // its late count starts again, so compare what each drops from here on.
+        let watermark = events.watermarks[at];
+        let late_before = first.late_rows();
+        out_first.extend(text(&first.advance(watermark, &mut first_store).unwrap()));
+        let meta = restart.snapshot(&mut restart_store).unwrap();
+        restart_store.checkpoint(&Default::default(), &meta).unwrap();
+        drop(restart_store);
+        let mut restart_store = StateStore::open(&restart_dir).unwrap();
+        let mut restored = pipeline(&script).await.unwrap();
+        restored.restore(&restart_store).unwrap();
+        out_restart.extend(text(&restored.advance(watermark, &mut restart_store).unwrap()));
+        while at < events.events.len() {
+            let end = (at + sizes[step % sizes.len()]).min(events.events.len());
+            step += 1;
+            let batch = batch(&events, at..end);
+            out_first.extend(text(&first.process(batch.clone(), &mut first_store).unwrap()));
+            out_restart.extend(text(&restored.process(batch, &mut restart_store).unwrap()));
+            at = end;
+        }
+        out_first.extend(text(&first.advance(i64::MAX, &mut first_store).unwrap()));
+        out_restart.extend(text(&restored.advance(i64::MAX, &mut restart_store).unwrap()));
+        assert_eq!(
+            restored.late_rows(),
+            first.late_rows() - late_before,
+            "{name}: late rows"
+        );
+        assert_eq!(out_restart, out_first, "{name}: windows and order");
+    }
+}

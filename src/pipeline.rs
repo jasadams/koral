@@ -164,6 +164,72 @@ fn mark_written(ops: &mut [Op]) {
     }
 }
 
+/// Whether the windows `ops[i]` closes can run downstream in one batch with the windows
+/// closes before them in the same input batch closed.
+///
+/// Windows that different advances close have different ends: a window with a given end
+/// closes the first time the watermark reaches it, so one end cannot close twice. Every
+/// grouped operator after `ops[i]` must therefore key its result on the window column
+/// itself, unchanged through the operators between: a `Column` that each step carries
+/// forward. Then rows from different closes touch different groups, and running them as
+/// one batch gives the rows, in the order, that running each close on its own gives. A
+/// second window, a MERGE, or a grouped operator that drops the window column keeps the
+/// closes one at a time.
+fn closes_merge(ops: &[Op], i: usize) -> bool {
+    let mut columns: BTreeSet<usize> = match &ops[i] {
+        Op::Window(window) => [window.window_output()].into(),
+        Op::GroupBy(group) => [group.window_output()].into(),
+        _ => return false,
+    };
+    for op in &ops[i + 1..] {
+        match op {
+            Op::Filter(_) | Op::Having(_) => {}
+            Op::Project { exprs, .. } => {
+                columns = exprs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, expr)| window::column_index(expr).is_some_and(|at| columns.contains(&at)))
+                    .map(|(at, _)| at)
+                    .collect();
+            }
+            // The columns of the row on the left keep their positions; a lookup a MERGE
+            // writes runs row by row and must not have its rows merged.
+            Op::Lookup(lookup) => {
+                if lookup.written_by_pipeline {
+                    return false;
+                }
+            }
+            // For each output column, the input column it comes from.
+            Op::Unnest(unnest) => {
+                columns = unnest
+                    .dependencies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, input)| columns.contains(input))
+                    .map(|(at, _)| at)
+                    .collect();
+            }
+            Op::Group(group) => {
+                if group.maintains() {
+                    return false;
+                }
+                columns = group.key_positions(&columns);
+                if columns.is_empty() {
+                    return false;
+                }
+            }
+            Op::GroupBy(group) => {
+                columns = group.key_positions(&columns);
+                if columns.is_empty() {
+                    return false;
+                }
+            }
+            Op::Window(_) | Op::Merge(_) => return false,
+        }
+    }
+    true
+}
+
 /// Where the row-wise segment that starts at row-wise operator `i` ends (exclusive).
 ///
 /// The segment runs its rows in order (one by one, or in waves: see [`Waves`]), so the
@@ -419,6 +485,9 @@ pub struct Pipeline {
     not_null: Vec<(usize, String)>,
     /// Describes each window operator's query, stored with its state.
     definitions: Vec<(usize, String)>,
+    /// For each buffering operator: whether the windows it closes in one input batch can
+    /// run downstream as one batch (see [`closes_merge`]).
+    merge_closes: Vec<bool>,
     /// The watermark the pipeline has seen; rows behind it are late for windows.
     watermark: i64,
     /// Rows windows dropped because their window had already closed.
@@ -733,6 +802,7 @@ impl Pipeline {
         }
         let definitions = builder.definitions;
         mark_written(&mut ops);
+        let merge_closes = (0..ops.len()).map(|i| closes_merge(&ops, i)).collect();
         let windowed = ops.iter().any(Op::buffers);
         if windowed && job.tables[&source].event_time.is_none() {
             bail!(
@@ -749,6 +819,7 @@ impl Pipeline {
             waves,
             not_null,
             definitions,
+            merge_closes,
             watermark: i64::MIN,
             late_rows: 0,
             join: builder.join.take(),
@@ -1117,11 +1188,62 @@ impl Pipeline {
         self.watermark = watermark;
         let mut out = Vec::new();
         for i in start..self.ops.len() {
-            let emitted = match &mut self.ops[i] {
-                Op::Window(w) => w.flush(watermark)?,
-                Op::GroupBy(g) => g.flush(watermark)?,
-                _ => None,
+            self.advance_op(i, watermark, store, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Advance one operator at `watermark`: emit what it closes, run those rows through
+    /// the operators after it, and re-evaluate a continuously updated GROUP BY's keys
+    /// whose result changes by this watermark.
+    fn advance_op(&mut self, i: usize, watermark: i64, store: &mut StateStore, out: &mut Vec<Changes>) -> Result<()> {
+        let emitted = match &mut self.ops[i] {
+            Op::Window(w) => w.flush(watermark)?,
+            Op::GroupBy(g) => g.flush(watermark)?,
+            _ => None,
+        };
+        if let Some((batch, times)) = emitted {
+            let rows = Rows {
+                batch,
+                times: Some(times),
+                watermarks: None,
             };
+            out.extend(self.run_from(i + 1, rows, store)?);
+        }
+        if matches!(self.ops[i], Op::Group(_)) {
+            let table = self.group_table(i);
+            let Op::Group(group) = &mut self.ops[i] else {
+                unreachable!()
+            };
+            if let Some(evaluated) = group.maintain(watermark, store, &table)? {
+                out.extend(self.finish_group(i, evaluated, store)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the windows one input batch closed, recorded from operator `i` by
+    /// [`Self::buffer`], through the operators after it, then advance the ones after it
+    /// at each close's watermark. Closes whose grouped operators key on the window column
+    /// run as one batch (see [`closes_merge`]); otherwise each runs on its own.
+    fn replay_closes(
+        &mut self,
+        i: usize,
+        closes: Vec<(i64, Vec<window::Closed>)>,
+        store: &mut StateStore,
+    ) -> Result<Vec<Changes>> {
+        let Some(&(last, _)) = closes.last() else {
+            return Ok(Vec::new());
+        };
+        let saved = self.watermark;
+        let mut out = Vec::new();
+        if self.merge_closes[i] && closes.len() > 1 {
+            let mut closed = Vec::new();
+            for (_, windows) in closes {
+                closed.extend(windows);
+            }
+            let emitted = self.emit_closed(i, closed)?;
+            self.watermark = last;
             if let Some((batch, times)) = emitted {
                 let rows = Rows {
                     batch,
@@ -1129,20 +1251,39 @@ impl Pipeline {
                     watermarks: None,
                 };
                 out.extend(self.run_from(i + 1, rows, store)?);
+                for j in i + 1..self.ops.len() {
+                    self.advance_op(j, last, store, &mut out)?;
+                }
             }
-            // A continuously updated GROUP BY re-evaluates the keys whose result changes
-            // by this watermark.
-            if matches!(self.ops[i], Op::Group(_)) {
-                let table = self.group_table(i);
-                let Op::Group(group) = &mut self.ops[i] else {
-                    unreachable!()
+        } else {
+            for (watermark, closed) in closes {
+                let Some((batch, times)) = self.emit_closed(i, closed)? else {
+                    continue;
                 };
-                if let Some(evaluated) = group.maintain(watermark, store, &table)? {
-                    out.extend(self.finish_group(i, evaluated, store)?);
+                // As an advance of one close did, which is what each recorded close is.
+                self.watermark = watermark;
+                let rows = Rows {
+                    batch,
+                    times: Some(times),
+                    watermarks: None,
+                };
+                out.extend(self.run_from(i + 1, rows, store)?);
+                for j in i + 1..self.ops.len() {
+                    self.advance_op(j, watermark, store, &mut out)?;
                 }
             }
         }
+        self.watermark = saved;
         Ok(out)
+    }
+
+    /// Evaluate and emit the windows operator `i` closed.
+    fn emit_closed(&self, i: usize, closed: Vec<window::Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
+        match &self.ops[i] {
+            Op::Window(window) => window.emit(closed),
+            Op::GroupBy(group) => group.emit(closed),
+            _ => unreachable!("only a buffering operator closes windows"),
+        }
     }
 
     /// Run a continuously updated GROUP BY's rows (operator `i`'s) through the operators
@@ -1387,6 +1528,10 @@ impl Pipeline {
         // including the row.
         let mut judged = vec![self.watermark; rows_in];
         let mut out = Vec::new();
+        // The windows operator `i` closed in this batch, waiting until its rows have all
+        // been added: their rows are final, and evaluating and running them together
+        // gives the same rows and order where [`closes_merge`] holds.
+        let mut closes: Vec<(i64, Vec<window::Closed>)> = Vec::new();
         let mut late = 0;
         let mut lo = 0;
         // The row after a possible close point has been advanced for, so it starts the
@@ -1424,13 +1569,31 @@ impl Pipeline {
                 // a time. It is added with the next run.
                 let watermark = rows.watermarks.as_ref().expect("a run ends at a watermark").value(hi);
                 if watermark >= self.next_close(i) {
-                    out.extend(self.advance_from(i, watermark, store)?);
+                    if watermark > self.watermark && watermark >= self.own_close(i) {
+                        // A window of operator `i` closes: take it now, and emit and run
+                        // it after the batch's rows, with the batch's other closes.
+                        self.watermark = watermark;
+                        let closed = match &mut self.ops[i] {
+                            Op::Window(w) => w.take_closed(watermark)?,
+                            Op::GroupBy(g) => g.take_closed(watermark)?,
+                            _ => unreachable!(),
+                        };
+                        if !closed.is_empty() {
+                            closes.push((watermark, closed));
+                        }
+                    } else {
+                        // A close after `i`, or no advance: run it as it runs when the
+                        // watermark passes a row, after the closes recorded so far.
+                        out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
+                        out.extend(self.advance_from(i, watermark, store)?);
+                    }
                 } else {
                     self.watermark = self.watermark.max(watermark);
                 }
             }
             lo = hi;
         }
+        out.extend(self.replay_closes(i, closes, store)?);
         if late > 0 {
             self.late_rows += late as u64;
             tracing::warn!(
@@ -1440,6 +1603,16 @@ impl Pipeline {
             );
         }
         Ok(out)
+    }
+
+    /// The lowest watermark that closes a window in operator `i` itself, without the
+    /// operators after it.
+    fn own_close(&self, i: usize) -> i64 {
+        match &self.ops[i] {
+            Op::Window(w) => w.next_close(),
+            Op::GroupBy(g) => g.next_close(),
+            _ => i64::MAX,
+        }
     }
 
     /// Add rows `run` of a batch to buffering operator `i`, each judged against the
@@ -2424,6 +2597,7 @@ impl Builder<'_> {
         }
         self.used.extend(builder.used);
         mark_written(&mut ops);
+        let merge_closes = (0..ops.len()).map(|i| closes_merge(&ops, i)).collect();
         let waves = plan_waves(&ops);
         let mut side = Pipeline {
             source: source.clone(),
@@ -2433,6 +2607,7 @@ impl Builder<'_> {
             waves,
             not_null: Vec::new(),
             definitions: builder.definitions,
+            merge_closes,
             watermark: i64::MIN,
             late_rows: 0,
             join: None,

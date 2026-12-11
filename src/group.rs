@@ -58,7 +58,7 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// The version of the stored group format, kept with the checkpoint: state in another
@@ -801,6 +801,22 @@ impl GroupAggregate {
 
     pub fn resume_arrivals(&mut self, next: i64) {
         self.aggregates.inner.resume_arrivals(next);
+    }
+
+    /// Whether the watermark alone can change its result (calendar maintenance), so its
+    /// changes must be produced at each watermark rather than merged with a later one.
+    pub fn maintains(&self) -> bool {
+        !self.watches.is_empty() || self.rolling.iter().any(Option::is_some)
+    }
+
+    /// The positions among its keys that are input columns in `columns` unchanged.
+    pub fn key_positions(&self, columns: &BTreeSet<usize>) -> BTreeSet<usize> {
+        self.keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| crate::window::column_index(key).is_some_and(|at| columns.contains(&at)))
+            .map(|(at, _)| at)
+            .collect()
     }
 
     fn slot(&mut self, id: u32) -> &mut Slot {
