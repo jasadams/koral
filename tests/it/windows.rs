@@ -463,11 +463,12 @@ async fn a_window_over_a_window_closes_as_its_rows_arrive() {
     assert_eq!(text(&out), ["a|1970-01-01T00:29:59.999|1970-01-01T00:59:59.999|1"]);
 }
 
-/// A cut with no window of its own to close still judges the rows after it against the cut
-/// watermark. The window is followed by a window GROUP BY, so its closes are held and
-/// replayed; both rows here would open windows and are late against the end of time.
+/// A cut with no window of its own to close does not raise the pipeline's watermark: the
+/// rows after it are judged each against its own watermark, so both rows here (which would
+/// open windows) are late against the end of time. The window is followed by a window
+/// GROUP BY, so its closes are held and replayed.
 #[tokio::test]
-async fn a_cut_with_nothing_to_close_still_advances_the_watermark() {
+async fn a_cut_with_nothing_to_close_judges_each_row_against_its_own_watermark() {
     let script = format!(
         "{SOURCE}
         CREATE TABLE out (s TIMESTAMP(3), keys BIGINT)
