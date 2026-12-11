@@ -478,26 +478,24 @@ struct KeyWindows {
 }
 
 /// Open windows (or window groups) by the end they close at, so an advancing watermark
-/// touches only the ones it closes instead of scanning every open one. Each entry has the
-/// number its key was opened with, which orders the keys of one end as they entered the
-/// open map: the order closing one window at a time gives.
+/// touches only the ones it closes instead of scanning every open one. Each end holds its
+/// windows by the number their key was opened with, which orders the keys that close
+/// together as they entered the open map: the order closing one window at a time gives.
 #[derive(Default)]
 struct Closing {
-    by_end: BTreeMap<i64, Vec<(u64, Vec<ScalarValue>)>>,
+    by_end: BTreeMap<i64, BTreeMap<u64, Vec<ScalarValue>>>,
 }
 
 impl Closing {
     fn add(&mut self, end: i64, serial: u64, key: &[ScalarValue]) {
-        self.by_end.entry(end).or_default().push((serial, key.to_vec()));
+        self.by_end.entry(end).or_default().insert(serial, key.to_vec());
     }
 
     fn remove(&mut self, end: i64, serial: u64) {
         let Some(keys) = self.by_end.get_mut(&end) else {
             return;
         };
-        if let Some(at) = keys.iter().position(|(s, _)| *s == serial) {
-            keys.swap_remove(at);
-        }
+        keys.remove(&serial);
         if keys.is_empty() {
             self.by_end.remove(&end);
         }
@@ -509,7 +507,7 @@ impl Closing {
     }
 
     /// The ends the watermark has reached, each with the keys of the windows that close
-    /// there, in ascending end order.
+    /// there, in ascending end order and then in the order the keys entered the open map.
     fn take_closed(&mut self, watermark: i64) -> Vec<(i64, u64, Vec<ScalarValue>)> {
         let mut closed = Vec::new();
         while let Some((&end, _)) = self.by_end.first_key_value() {
@@ -896,15 +894,14 @@ impl WindowAggregate {
             let key = key_of(&prepared.keys, first)?;
             let existing = self.open.get_index_of(&key);
             let mut serial = 0;
+            // The ends its windows close at now, to keep the closing entries whose end
+            // does not change (a tumbling window keeps its end, so nothing moves).
+            let mut old_ends: Vec<i64> = Vec::new();
             let mut windows: Vec<Building> = match existing {
                 Some(at) => {
                     let old = std::mem::take(self.open.get_index_mut(at).expect("just found").1);
-                    // Its windows are placed again from here, so their closing points are
-                    // taken out and put back with the ends they end up with.
-                    for w in &old.windows {
-                        self.closing.remove(w.end, old.serial);
-                    }
                     serial = old.serial;
+                    old_ends = old.windows.iter().map(|w| w.end).collect();
                     old.windows
                         .into_iter()
                         .map(|w| Building {
@@ -934,7 +931,7 @@ impl WindowAggregate {
                 first_kept.get_or_insert(row);
                 self.place(&mut windows, prepared, start, end, row as u32)?;
             }
-            keys.push((key, existing, serial, first_kept));
+            keys.push((key, existing, serial, first_kept, old_ends));
             windows_of.push(windows);
         }
         // Give each window its rows: one pass over all of them per aggregate.
@@ -952,7 +949,7 @@ impl WindowAggregate {
             .map(|input| Aggregates::take_input(input, &indices))
             .collect::<Result<Vec<_>>>()?;
         let mut fresh = Vec::new();
-        for ((key, existing, serial, first_kept), windows) in keys.into_iter().zip(windows_of) {
+        for ((key, existing, serial, first_kept, mut old_ends), windows) in keys.into_iter().zip(windows_of) {
             let mut open = Vec::with_capacity(windows.len());
             for w in windows {
                 let mut accumulators = match w.accumulators {
@@ -972,8 +969,18 @@ impl WindowAggregate {
             }
             match existing {
                 Some(at) => {
+                    // A window still open at the end it closed at keeps its closing entry;
+                    // only an end that moved or went away is removed.
                     for w in &open {
-                        self.closing.add(w.end, serial, &key);
+                        match old_ends.iter().position(|&end| end == w.end) {
+                            Some(same) => {
+                                old_ends.swap_remove(same);
+                            }
+                            None => self.closing.add(w.end, serial, &key),
+                        }
+                    }
+                    for end in old_ends {
+                        self.closing.remove(end, serial);
                     }
                     *self.open.get_index_mut(at).expect("kept").1 = KeyWindows { serial, windows: open };
                 }

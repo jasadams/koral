@@ -1572,13 +1572,18 @@ impl Pipeline {
                     if watermark > self.watermark && watermark >= self.own_close(i) {
                         // A window of operator `i` closes: take it now, and emit and run
                         // it after the batch's rows, with the batch's other closes.
-                        self.watermark = watermark;
                         let closed = match &mut self.ops[i] {
                             Op::Window(w) => w.take_closed(watermark)?,
                             Op::GroupBy(g) => g.take_closed(watermark)?,
                             _ => unreachable!(),
                         };
-                        if !closed.is_empty() {
+                        if closed.is_empty() {
+                            // Nothing of `i`'s closes (its index was empty); whatever the
+                            // cut is for is after it, and runs as it always has.
+                            out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
+                            out.extend(self.advance_from(i, watermark, store)?);
+                        } else {
+                            self.watermark = watermark;
                             closes.push((watermark, closed));
                         }
                     } else {
