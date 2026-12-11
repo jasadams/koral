@@ -496,3 +496,124 @@ async fn open_sessions_survive_a_restart() {
     run_bounded(&job(&input, &output, true), dir.path()).await;
     assert_eq!(sessions(&client, &output).await, model(&events));
 }
+
+mod broker {
+    use super::*;
+
+    /// Realistic traffic: 500 sessions open at a time, each ending after about 40 events and
+    /// replaced by a new one, events a second apart on average and up to 4 seconds out of
+    /// order, both to the millisecond, and now and then a visitor returning to a session that ended over 30 minutes earlier, which opens a second window for the same session ID.
+    fn traffic(n: usize, seed: u64) -> (Vec<Event>, usize) {
+        let mut state = seed;
+        let mut next = |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let kinds = ["page_view", "click", "scroll", "purchase"];
+        let pick = |v: u64, values: &[&str]| -> Option<String> {
+            match v {
+                0 => None,
+                1 => Some(String::new()),
+                v => Some(values[(v as usize) % values.len()].to_string()),
+            }
+        };
+        let mut ids = 0;
+        let mut open: Vec<(String, String)> = Vec::new();
+        // Sessions that ended, with the time of their last event.
+        let mut ended: std::collections::VecDeque<(String, String, i64)> = Default::default();
+        let mut clock = T0;
+        let mut returns = 0;
+        let events = (0..n)
+            .map(|i| {
+                clock += next(2000) as i64;
+                let (tenant, session) = if next(500) == 0 && ended.front().is_some_and(|e| e.2 + GAP_MS + 5000 < clock)
+                {
+                    let (tenant, session, _) = ended.pop_front().unwrap();
+                    returns += 1;
+                    (tenant, session)
+                } else {
+                    if open.len() < 500 {
+                        ids += 1;
+                        open.push((format!("t{}", next(10)), format!("s{ids}")));
+                    }
+                    let slot = next(open.len() as u64) as usize;
+                    let current = open[slot].clone();
+                    if next(40) == 0 {
+                        ids += 1;
+                        open[slot] = (format!("t{}", next(10)), format!("s{ids}"));
+                        // The clock is never before an event's time, so this is not before its last event.
+                        ended.push_back((current.0.clone(), current.1.clone(), clock));
+                    }
+                    current
+                };
+                let time = clock - next(4000) as i64;
+                Event {
+                    id: format!("e{i}"),
+                    tenant,
+                    canonical: format!("c-{session}"),
+                    session: Some(session),
+                    kind: kinds[next(4) as usize].to_string(),
+                    page: pick(next(6), &["/", "/pricing", "/docs", "/blog"]),
+                    device: pick(next(5), &["desktop", "mobile", "tablet"]),
+                    browser: pick(next(5), &["firefox", "chrome", "safari"]),
+                    country: pick(next(5), &["AU", "NZ", "US"]),
+                    time,
+                }
+            })
+            .collect::<Vec<_>>();
+        (events, returns)
+    }
+
+    /// Throughput, for the PR: `cargo test --release --test it session_throughput -- --ignored --nocapture`.
+    /// The sessions written must equal the model's for every event, so a broken run cannot
+    /// report a fast number.
+    #[tokio::test]
+    #[ignore]
+    async fn session_throughput() {
+        let client = Client::new(&broker());
+        let (input, output) = (topic("unified"), topic("sessions"));
+        let (events, returns) = traffic(500_000, 23);
+        produce(&client, &input, &events).await;
+        let expected = model(&events);
+        assert!(expected.len() > 5_000, "{} sessions", expected.len());
+        let resumed = expected
+            .iter()
+            .map(|s| (&s.tenant, &s.session))
+            .collect::<BTreeSet<_>>();
+        // Every return opens another window for its session ID, and the traffic has returns.
+        assert!(returns > 100, "{returns} returns to ended sessions");
+        assert!(expected.len() - resumed.len() >= returns, "returns open second windows");
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let report = run_bounded(&job(&input, &output, true), dir.path()).await;
+        let elapsed = started.elapsed();
+        eprintln!(
+            "sessions: {} events into {} sessions in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",
+            report.rows_read,
+            expected.len(),
+            report.rows_read as f64 / elapsed.as_secs_f64(),
+            report.rows_written,
+            report.checkpoints
+        );
+        assert_eq!(report.rows_read, events.len() as u64);
+        assert_eq!(sessions(&client, &output).await, expected);
+    }
+}
+
+/// `duration_sec` is exact to the millisecond: 59.999 s is 59, not 60. A start time of
+/// T0 + 2 ms and an end of T0 + 60,001 ms are the kind of pair a float epoch gets wrong.
+#[tokio::test]
+async fn duration_is_exact_for_millisecond_times() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("unified"), topic("sessions"));
+    let at = |id, time| event(id, "acme", Some("s1"), "click", None, None, None, time);
+    let events = vec![at(1, T0 + 2), at(2, T0 + 60_001)];
+    produce(&client, &input, &events).await;
+    let dir = tempfile::tempdir().unwrap();
+    run_bounded(&job(&input, &output, true), dir.path()).await;
+    let got = sessions(&client, &output).await;
+    assert_eq!(got, model(&events));
+    assert_eq!(got[0].duration_sec, 59);
+}

@@ -679,7 +679,7 @@ mod broker {
         out
     }
 
-    /// Throughput, for the PR: `cargo test --release --test it throughput -- --ignored --nocapture`.
+    /// Throughput, for the PR: `cargo test --release --test it group_by::broker::throughput -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
     async fn throughput() {

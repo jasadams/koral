@@ -285,3 +285,92 @@ async fn identity_state_survives_a_restart() {
     run_bounded(&job(&input, &output, true), dir.path()).await;
     assert_matches_oracle(&events, &read_all(&client, &output).await);
 }
+
+mod broker {
+    use super::*;
+
+    /// Realistic traffic: a few tenants, visitors that return (70% of events), a quarter of
+    /// visitors with an account, a fifth of those accounts also used from a second device, and
+    /// signed-in events only some of the time.
+    fn traffic(n: usize, seed: u64) -> Vec<Event> {
+        let mut state = seed;
+        let mut next = |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        #[derive(Default)]
+        struct Tenant {
+            visitors: Vec<(String, Option<String>)>,
+            users: Vec<String>,
+        }
+        let mut tenants: Vec<Tenant> = (0..8).map(|_| Tenant::default()).collect();
+        let mut ids = 0;
+        (0..n)
+            .map(|i| {
+                // Busier tenants first.
+                let busy = next(8) + 1;
+                let t = next(busy) as usize;
+                let tenant = &mut tenants[t];
+                let new_visitor = tenant.visitors.is_empty() || next(100) < 30;
+                if new_visitor {
+                    ids += 1;
+                    let user = if next(4) > 0 {
+                        None
+                    } else if !tenant.users.is_empty() && next(5) == 0 {
+                        Some(tenant.users[next(tenant.users.len() as u64) as usize].clone())
+                    } else {
+                        let user = format!("user-{ids}");
+                        tenant.users.push(user.clone());
+                        Some(user)
+                    };
+                    tenant.visitors.push((format!("anon-{ids}"), user));
+                }
+                let (anon, user) = if new_visitor {
+                    tenant.visitors.last().unwrap()
+                } else {
+                    &tenant.visitors[next(tenant.visitors.len() as u64) as usize]
+                };
+                Event {
+                    id: format!("e{i}"),
+                    tenant: format!("tenant-{t}"),
+                    anon: anon.clone(),
+                    user: user.clone().filter(|_| next(100) < 40),
+                }
+            })
+            .collect()
+    }
+
+    /// Throughput, for the PR: `cargo test --release --test it identity_throughput -- --ignored --nocapture`.
+    /// The output must equal the Flink job's model for every event, so a broken run cannot
+    /// report a fast number.
+    #[tokio::test]
+    #[ignore]
+    async fn identity_throughput() {
+        let client = Client::new(&broker());
+        let (input, output) = (topic("raw"), topic("capture"));
+        let events = traffic(200_000, 17);
+        // The traffic must exercise the chain: repeat visits and identity merges.
+        let expected = flink_oracle(&events);
+        let canonical: std::collections::HashSet<_> = expected.iter().map(|(c, _)| c).collect();
+        let merges = expected.iter().filter(|(_, m)| m.is_some()).count();
+        assert!(canonical.len() < events.len() / 2, "{} identities", canonical.len());
+        assert!(merges > 100, "{merges} merges");
+        produce(&client, &input, &events).await;
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let report = run_bounded(&job(&input, &output, true), dir.path()).await;
+        let elapsed = started.elapsed();
+        eprintln!(
+            "identity: {} events in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",
+            report.rows_read,
+            report.rows_read as f64 / elapsed.as_secs_f64(),
+            report.rows_written,
+            report.checkpoints
+        );
+        assert_eq!(report.rows_read, events.len() as u64);
+        assert_eq!(report.rows_written, events.len() as u64);
+        assert_matches_oracle(&events, &read_all(&client, &output).await);
+    }
+}
