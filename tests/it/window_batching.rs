@@ -87,15 +87,29 @@ fn script(window: &str) -> String {
     format!(
         "{SOURCE}
         CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT, total BIGINT, first_v BIGINT,
-          last_v BIGINT, first_arrived BIGINT, last_arrived BIGINT, distinct_v BIGINT, big BIGINT, vs ARRAY<BIGINT>)
+          last_v BIGINT, first_arrived BIGINT, last_arrived BIGINT, distinct_v BIGINT, big BIGINT, vs ARRAY<BIGINT>, dsum DOUBLE, davg DOUBLE)
           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
         CREATE VIEW windows AS SELECT k, {window} AS w, COUNT(*) AS n, SUM(v) AS total,
           FIRST_VALUE(v ORDER BY ts) AS first_v, LAST_VALUE(v ORDER BY ts) AS last_v,
           FIRST_VALUE(v) AS first_arrived, LAST_VALUE(v) AS last_arrived,
-          COUNT(DISTINCT v) AS distinct_v, MAX(v) FILTER (WHERE v > 5) AS big, ARRAY_AGG(v) AS vs
+          COUNT(DISTINCT v) AS distinct_v, MAX(v) FILTER (WHERE v > 5) AS big, ARRAY_AGG(v) AS vs,
+          SUM(CAST(v AS DOUBLE) / 7) AS dsum, AVG(CAST(v AS DOUBLE) / 3) AS davg
           FROM events GROUP BY k, w;
         INSERT INTO out SELECT k, w.start, w.end, n, total, first_v, last_v, first_arrived, last_arrived,
-          distinct_v, big, vs FROM windows;"
+          distinct_v, big, vs, dsum, davg FROM windows;"
+    )
+}
+
+/// A continuously updated GROUP BY over the windows as they close.
+fn closed(window: &str) -> String {
+    format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, windows BIGINT, avg_events DOUBLE, total BIGINT, latest TIMESTAMP(3),
+          PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, {window} AS w, COUNT(*) AS n, SUM(v) AS total
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, COUNT(*), AVG(n), SUM(total), MAX(w.end) FROM windows GROUP BY k;"
     )
 }
 
@@ -119,6 +133,8 @@ async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
         ("short session", script("SESSION(INTERVAL '90 seconds')")),
         ("tumble", script("TUMBLE(INTERVAL '10 minutes')")),
         ("regrouped", regrouped()),
+        ("closed sessions", closed("SESSION(INTERVAL '30 minutes')")),
+        ("closed tumbles", closed("TUMBLE(INTERVAL '10 minutes')")),
     ];
     let (mut late, mut windows) = (0, 0);
     for (name, script) in &scripts {
@@ -153,4 +169,41 @@ async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
     // The streams do exercise late rows and many windows.
     assert!(late > 1000, "late rows: {late}");
     assert!(windows > 5000, "windows: {windows}");
+}
+
+/// A checkpoint taken after the same rows holds the same state, whatever the batches.
+#[tokio::test]
+async fn window_state_after_runs_equals_state_after_a_row_at_a_time() {
+    for (name, script) in [
+        ("session", script("SESSION(INTERVAL '30 minutes')")),
+        ("tumble", script("TUMBLE(INTERVAL '10 minutes')")),
+    ] {
+        let events = stream(7, 1400, 25, 45 * MIN, 5 * MIN);
+        let (mut one, mut many) = (pipeline(&script).await.unwrap(), pipeline(&script).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let (one_dir, many_dir) = (dir.path().join("one"), dir.path().join("many"));
+        std::fs::create_dir_all(&one_dir).unwrap();
+        std::fs::create_dir_all(&many_dir).unwrap();
+        let (mut store_one, mut store_many) = (
+            StateStore::open(&one_dir).unwrap(),
+            StateStore::open(&many_dir).unwrap(),
+        );
+        for at in (0..events.events.len()).step_by(70) {
+            let end = (at + 70).min(events.events.len());
+            let mut singly = Vec::new();
+            for row in at..end {
+                singly.extend(text(
+                    &one.process(batch(&events, row..row + 1), &mut store_one).unwrap(),
+                ));
+            }
+            let together = text(&many.process(batch(&events, at..end), &mut store_many).unwrap());
+            assert_eq!(together, singly, "{name}: emitted by rows {at}..{end}");
+            // Rows are in the same order, as are the stored arrival numbers.
+            assert_eq!(
+                many.snapshot(&mut store_many).unwrap(),
+                one.snapshot(&mut store_one).unwrap(),
+                "{name}: state after row {end}"
+            );
+        }
+    }
 }
