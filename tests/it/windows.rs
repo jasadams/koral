@@ -313,6 +313,18 @@ async fn refuses_windows_it_cannot_run() {
         INSERT INTO out SELECT k, n FROM s;"
     );
     assert!(pipeline(&months).await.is_err());
+
+    // Calendar maintenance reads the event time, which a window's output does not have;
+    // a continuously updated GROUP BY after a window cannot be maintained as time passes.
+    let calendar = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW s AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE w.end > EVENT_TIMESTAMP() - INTERVAL '1' DAY) FROM s GROUP BY k;"
+    );
+    let err = pipeline(&calendar).await.err().unwrap().to_string();
+    assert!(err.contains("not available on a window's output"), "{err}");
 }
 
 /// SQL.md "Grouped first and last values": event time orders first, the function's own
@@ -404,4 +416,49 @@ async fn a_window_after_a_window_closes_when_only_it_is_due() {
     batch.watermarks = Some(datafusion::arrow::array::Int64Array::from(vec![i64::MAX - 1]));
     let emitted = text(&pipeline.process(batch, &mut store).unwrap());
     assert_eq!(emitted, ["1970-01-01T00:00:00|1970-01-01T00:29:59.999|1"]);
+}
+
+/// A window's closes reach the window after it as the rows arrive, so a downstream window
+/// whose end the batch's later watermarks reach is closed in that batch; holding the first
+/// window's closes until the batch ends must not delay it.
+#[tokio::test]
+async fn a_window_over_a_window_closes_as_its_rows_arrive() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
+          FROM events GROUP BY k, w;
+        CREATE VIEW second AS SELECT k, SESSION(INTERVAL '30 minutes') AS w2, SUM(n) AS n
+          FROM first GROUP BY k, w2;
+        INSERT INTO out SELECT k, w2.start, w2.end, n FROM second;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let watermarked = |events: &[(&str, i64, i64)], watermarks: Vec<i64>| {
+        let mut batch = rows(events);
+        batch.watermarks = Some(datafusion::arrow::array::Int64Array::from(watermarks));
+        batch
+    };
+    // a's first window [0, 30 min) is open; b's [40 min, 70 min) sets the cut watermark.
+    pipeline
+        .process(
+            watermarked(&[("a", 1, 0), ("b", 1, 40 * MIN)], vec![i64::MIN, 0]),
+            &mut store,
+        )
+        .unwrap();
+    assert!(text(&pipeline.advance(0, &mut store).unwrap()).is_empty());
+    // The cut at 40 min closes a's first window, whose row opens a second window
+    // [30 min - 1, 60 min - 1); the cut at 60 min must close that one in this batch.
+    let out = pipeline
+        .process(
+            watermarked(
+                &[("c", 1, 59 * MIN), ("d", 1, 65 * MIN), ("e", 1, 50 * MIN)],
+                vec![40 * MIN, 60 * MIN, 65 * MIN],
+            ),
+            &mut store,
+        )
+        .unwrap();
+    assert_eq!(text(&out), ["a|1970-01-01T00:29:59.999|1970-01-01T00:59:59.999|1"]);
 }

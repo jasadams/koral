@@ -135,6 +135,20 @@ fn closed(window: &str) -> String {
     )
 }
 
+/// A window over the rows another window emits.
+fn windows_over_windows() -> String {
+    format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
+          FROM events GROUP BY k, w;
+        CREATE VIEW second AS SELECT k, SESSION(INTERVAL '30 minutes') AS w2, SUM(n) AS n
+          FROM first GROUP BY k, w2;
+        INSERT INTO out SELECT k, w2.start, w2.end, n FROM second;"
+    )
+}
+
 /// A GROUP BY over a window column, fed by the windows emitted below it.
 fn regrouped() -> String {
     format!(
@@ -157,6 +171,7 @@ async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
         ("regrouped", regrouped()),
         ("closed sessions", closed("SESSION(INTERVAL '30 minutes')")),
         ("closed tumbles", closed("TUMBLE(INTERVAL '10 minutes')")),
+        ("window over window", windows_over_windows()),
     ];
     let (mut late, mut windows) = (0, 0);
     for (name, script) in &scripts {

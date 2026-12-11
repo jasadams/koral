@@ -1214,9 +1214,9 @@ impl Pipeline {
     }
 
     /// Run the windows one input batch closed, recorded from operator `i` by
-    /// [`Self::buffer`], through the operators after it, then advance the ones after it:
-    /// at each close's watermark when they run one at a time, or at the last close's
-    /// watermark when they run as one batch (see [`closes_merge`]).
+    /// [`Self::buffer`], through the operators after it, then advance the ones after it at
+    /// the last close's watermark. Only closes [`closes_merge`] allows to run together are
+    /// recorded, so this is the one-batch form of the advances each close would make.
     fn replay_closes(
         &mut self,
         i: usize,
@@ -1226,43 +1226,23 @@ impl Pipeline {
         let Some(&(last, _)) = closes.last() else {
             return Ok(Vec::new());
         };
+        let mut closed = Vec::new();
+        for (_, windows) in closes {
+            closed.extend(windows);
+        }
+        let Some((batch, times)) = self.emit_closed(i, closed)? else {
+            return Ok(Vec::new());
+        };
         let saved = self.watermark;
-        let mut out = Vec::new();
-        if self.merge_closes[i] && closes.len() > 1 {
-            let mut closed = Vec::new();
-            for (_, windows) in closes {
-                closed.extend(windows);
-            }
-            let emitted = self.emit_closed(i, closed)?;
-            self.watermark = last;
-            if let Some((batch, times)) = emitted {
-                let rows = Rows {
-                    batch,
-                    times: Some(times),
-                    watermarks: None,
-                };
-                out.extend(self.run_from(i + 1, rows, store)?);
-                for j in i + 1..self.ops.len() {
-                    self.advance_op(j, last, store, &mut out)?;
-                }
-            }
-        } else {
-            for (watermark, closed) in closes {
-                let Some((batch, times)) = self.emit_closed(i, closed)? else {
-                    continue;
-                };
-                // As an advance of one close did, which is what each recorded close is.
-                self.watermark = watermark;
-                let rows = Rows {
-                    batch,
-                    times: Some(times),
-                    watermarks: None,
-                };
-                out.extend(self.run_from(i + 1, rows, store)?);
-                for j in i + 1..self.ops.len() {
-                    self.advance_op(j, watermark, store, &mut out)?;
-                }
-            }
+        self.watermark = last;
+        let rows = Rows {
+            batch,
+            times: Some(times),
+            watermarks: None,
+        };
+        let mut out = self.run_from(i + 1, rows, store)?;
+        for j in i + 1..self.ops.len() {
+            self.advance_op(j, last, store, &mut out)?;
         }
         self.watermark = saved;
         Ok(out)
@@ -1560,9 +1540,11 @@ impl Pipeline {
                 // a time. It is added with the next run.
                 let watermark = rows.watermarks.as_ref().expect("a run ends at a watermark").value(hi);
                 if watermark >= self.next_close(i) {
-                    if watermark > self.watermark && watermark >= self.own_close(i) {
-                        // A window of operator `i` closes: take it now, and emit and run
-                        // it after the batch's rows, with the batch's other closes.
+                    if watermark > self.watermark && self.merge_closes[i] && watermark >= self.own_close(i) {
+                        // A window of operator `i` closes, and running this batch's closes
+                        // together gives the same rows in the same order (see
+                        // [`closes_merge`]): take it now, and emit and run it after the
+                        // batch's rows, with the batch's other closes.
                         let closed = match &mut self.ops[i] {
                             Op::Window(w) => w.take_closed(watermark)?,
                             Op::GroupBy(g) => g.take_closed(watermark)?,
@@ -1578,8 +1560,9 @@ impl Pipeline {
                             closes.push((watermark, closed));
                         }
                     } else {
-                        // A close after `i`, or no advance: run it as it runs when the
-                        // watermark passes a row, after the closes recorded so far.
+                        // A close whose rows must reach the operators after it now, or no
+                        // advance: run it as it runs when the watermark passes a row,
+                        // after the closes recorded so far.
                         out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
                         out.extend(self.advance_from(i, watermark, store)?);
                     }

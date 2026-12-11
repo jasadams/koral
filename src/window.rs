@@ -492,10 +492,12 @@ impl Closing {
     }
 
     fn remove(&mut self, end: i64, serial: u64) {
-        let Some(keys) = self.by_end.get_mut(&end) else {
-            return;
-        };
-        keys.remove(&serial);
+        let keys = self
+            .by_end
+            .get_mut(&end)
+            .expect("the end of a window being removed is in the index");
+        keys.remove(&serial)
+            .expect("a window being removed is in the closing index");
         if keys.is_empty() {
             self.by_end.remove(&end);
         }
@@ -1097,10 +1099,9 @@ impl WindowAggregate {
         if self.closing.next_close() > watermark {
             return Ok(Vec::new());
         }
-        // In window-end order; ties keep the order keys first appeared, which is the
-        // order they entered the open map.
-        let mut closed = self.closing.take_closed(watermark);
-        closed.sort_by_key(|(end, serial, _)| (*end, *serial));
+        // `take_closed` gives them in window-end order, ties in the order the keys
+        // entered the open map.
+        let closed = self.closing.take_closed(watermark);
         let mut out = Vec::with_capacity(closed.len());
         for (end, _, key) in closed {
             let at = {
