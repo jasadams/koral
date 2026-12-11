@@ -32,6 +32,7 @@ use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// A stream joined with a state table on the table's whole primary key.
@@ -178,6 +179,8 @@ pub struct Pipeline {
     definitions: Vec<(usize, String)>,
     /// The watermark the pipeline has seen; rows behind it are late for windows.
     watermark: i64,
+    /// Rows windows dropped because their window had already closed.
+    late_rows: u64,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
@@ -503,6 +506,7 @@ impl Pipeline {
             not_null,
             definitions,
             watermark: i64::MIN,
+            late_rows: 0,
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
@@ -1089,7 +1093,8 @@ impl Pipeline {
 
     /// Give rows to buffering operator `i`. Each row is judged against the watermark
     /// before it, so where that rises far enough to close a window, the windows are
-    /// emitted before the row is added.
+    /// emitted before the row is added. Between those rows the batch is added in runs,
+    /// with the result of adding its rows one at a time.
     fn buffer(&mut self, i: usize, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
         let times = rows
             .times
@@ -1100,28 +1105,57 @@ impl Pipeline {
             Op::GroupBy(g) => g.prepare(&rows.batch, times)?,
             _ => unreachable!(),
         };
+        let rows_in = rows.batch.num_rows();
+        // The watermark each row is judged against: the highest seen up to and
+        // including the row.
+        let mut judged = vec![self.watermark; rows_in];
         let mut out = Vec::new();
         let mut late = 0;
-        for row in 0..rows.batch.num_rows() {
+        let mut lo = 0;
+        // The row after a possible close point has been advanced for, so it starts the
+        // next run whatever its watermark.
+        let mut advanced = false;
+        while lo < rows_in {
+            let mut hi = rows_in;
             if let Some(watermarks) = &rows.watermarks {
-                let watermark = watermarks.value(row);
+                // The run ends where a row's watermark may close a window. Rows add
+                // windows, so the first end among the run's rows so far counts too: a
+                // bound that may be lower than the real one, never higher. A row
+                // already behind the watermark opens no window, only joins one.
+                let mut bound = self.next_close(i);
+                let mut seen = self.watermark;
+                hi = lo;
+                while hi < rows_in {
+                    let watermark = watermarks.value(hi);
+                    if watermark >= bound && !(advanced && hi == lo) {
+                        break;
+                    }
+                    seen = seen.max(watermark);
+                    judged[hi] = seen;
+                    let closes = prepared.end(hi).saturating_sub(1);
+                    if closes > seen || matches!(self.ops[i], Op::GroupBy(_)) {
+                        bound = bound.min(closes);
+                    }
+                    hi += 1;
+                }
+                self.watermark = seen;
+            }
+            late += self.add_run(i, &prepared, lo..hi, &judged)?;
+            advanced = hi < rows_in;
+            if advanced {
+                // This row may cross a close point: advance first, exactly as a row at
+                // a time. It is added with the next run.
+                let watermark = rows.watermarks.as_ref().expect("a run ends at a watermark").value(hi);
                 if watermark >= self.next_close(i) {
                     out.extend(self.advance_from(i, watermark, store)?);
                 } else {
                     self.watermark = self.watermark.max(watermark);
                 }
             }
-            match &mut self.ops[i] {
-                Op::Window(w) => {
-                    if !w.add(&prepared, row, self.watermark)? {
-                        late += 1;
-                    }
-                }
-                Op::GroupBy(g) => g.add(&prepared, row)?,
-                _ => unreachable!(),
-            }
+            lo = hi;
         }
         if late > 0 {
+            self.late_rows += late as u64;
             tracing::warn!(
                 rows = late,
                 sink = self.sink,
@@ -1129,6 +1163,21 @@ impl Pipeline {
             );
         }
         Ok(out)
+    }
+
+    /// Add rows `run` of a batch to buffering operator `i`, each judged against the
+    /// watermark in `judged`. Returns how many were late.
+    fn add_run(&mut self, i: usize, prepared: &window::Prepared, run: Range<usize>, judged: &[i64]) -> Result<usize> {
+        match &mut self.ops[i] {
+            Op::Window(w) => w.add_run(prepared, run, judged),
+            Op::GroupBy(g) => g.add_run(prepared, run).map(|()| 0),
+            _ => unreachable!(),
+        }
+    }
+
+    /// How many rows windows dropped as late.
+    pub fn late_rows(&self) -> u64 {
+        self.late_rows
     }
 
     /// The lowest watermark that closes a window in the operators from `start` on.
@@ -2096,6 +2145,7 @@ impl Builder<'_> {
             not_null: Vec::new(),
             definitions: builder.definitions,
             watermark: i64::MIN,
+            late_rows: 0,
             join: None,
             side: true,
             changed: BTreeMap::new(),

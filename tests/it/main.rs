@@ -14,6 +14,7 @@ mod merge;
 mod merge_changes;
 mod replay;
 mod sessions;
+mod window_batching;
 mod windows;
 
 /// The current time in milliseconds, for produced records. Records stamped long ago
