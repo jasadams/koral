@@ -134,6 +134,10 @@ pub struct Aggregates {
     /// Per aggregate: whether adding rows in one call gives the result of adding them
     /// one at a time (see [`BATCH_INVARIANT`]).
     batchable: Vec<bool>,
+    /// Per aggregate: whether its result is in the order its rows were added (a
+    /// collection or `NTH_VALUE`), so a rolling range's kept combination must not be
+    /// appended to as rows arrive (see [`Self::combination_batchable`]).
+    order_sensitive: Vec<bool>,
     /// Whether merging an empty accumulator into each aggregate's changes nothing, so a
     /// window with no rows can be folded without merging (see `WindowAggregate::fold`).
     empty_merge_inert: bool,
@@ -169,6 +173,7 @@ impl Aggregates {
             schema: Arc::new(physical.clone()),
             timed,
             batchable: Vec::new(),
+            order_sensitive: Vec::new(),
             empty_merge_inert: true,
             next_arrival: 0,
         };
@@ -193,12 +198,18 @@ impl Aggregates {
                     ))
             })?;
             let batchable = BATCH_INVARIANT.contains(&name) || (matches!(name, "sum" | "avg") && !floats);
+            // A collection's (or NTH_VALUE's) elements are in the order its rows were
+            // added, so a rolling range's combination cannot be appended to as rows
+            // arrive: it is rebuilt from its panes, in clock order (an ordered variant's
+            // ties would otherwise follow the order of the batches).
+            let order_sensitive = matches!(name, "array_agg" | "string_agg" | "nth_value");
             // A float sum or average merges an empty state exactly; others (variances,
             // covariances, approximate percentiles, DISTINCT sets of floats) may rebuild
             // their state in a way that changes the last digits (a DISTINCT set is
             // rebuilt in another order).
             out.empty_merge_inert &= batchable || (matches!(name, "sum" | "avg") && !lowered.aggregate.is_distinct());
             out.batchable.push(batchable);
+            out.order_sensitive.push(order_sensitive);
             out.funcs.push(lowered.aggregate);
             out.inputs.push(inputs);
             out.filters.push(lowered.filter);
@@ -302,6 +313,13 @@ impl Aggregates {
     /// calls (see [`BATCH_INVARIANT`]).
     pub(crate) fn batchable(&self, a: usize) -> bool {
         self.batchable[a]
+    }
+
+    /// Whether a rolling range may add rows to the combination it keeps for aggregate `a`
+    /// as they arrive: only when the result does not depend on the order rows were added
+    /// in, which a collection or `NTH_VALUE` does (see [`Self::order_sensitive`]).
+    pub(crate) fn combination_batchable(&self, a: usize) -> bool {
+        self.batchable[a] && !self.order_sensitive[a]
     }
 
     /// Aggregate `a`'s Koral-native form, if it has one ([`crate::native`]).

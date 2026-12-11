@@ -1,13 +1,15 @@
 //! A continuously updated GROUP BY must give the same result for the same input however
 //! Kafka cut it into batches, and whether it was restarted: the values of a float total,
-//! an average and an approximate percentile must not change in their last bits because a
-//! slice of rows happened to be added to an accumulator in one call instead of one at a
-//! time. These tests feed one stream whole, one row at a time, in fixed chunks and in
-//! random chunks, compare every key's final row byte for byte, and recover from a
-//! checkpoint after each chunk to compare every emitted row with a run that never stopped.
+//! an average and an approximate percentile, and a rolling collection's order, must not
+//! depend on where a batch happened to end. These tests feed one stream whole, one row at
+//! a time, in fixed chunks and in random chunks, compare every key's final row byte for
+//! byte, and recover from a checkpoint after each chunk (with different chunks before and
+//! after the restart) to compare the final rows with a run that never stopped.
 
 use crate::windows::{MIN, pipeline, text};
-use datafusion::arrow::array::{Date32Array, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+use datafusion::arrow::array::{
+    Date32Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use koral::pipeline::Rows;
 use koral::state::StateStore;
@@ -52,9 +54,7 @@ fn rows(rows: &[(&str, f64, i64)]) -> Rows {
     .unwrap();
     Rows {
         batch,
-        times: Some(datafusion::arrow::array::Int64Array::from(
-            rows.iter().map(|r| r.2).collect::<Vec<_>>(),
-        )),
+        times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
         watermarks: None,
     }
 }
@@ -121,35 +121,6 @@ fn latest(out: &[String]) -> BTreeMap<String, String> {
     latest
 }
 
-/// Process `events` cut into batches of `sizes` (cycled), checkpointing after each batch
-/// and, when `restart` is true, starting again from the store as a recovering job does;
-/// `cache` bounds the groups kept in memory. Then let time pass to the end. Returns every
-/// emitted row.
-async fn run(events: &[(&'static str, f64, i64)], sizes: &[usize], cache: usize, restart: bool) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pipe = pipeline(&script()).await.unwrap();
-    pipe.set_group_cache(cache);
-    let mut store = StateStore::open(dir.path()).unwrap();
-    let mut out = Vec::new();
-    let (mut at, mut size) = (0, sizes.iter().cycle());
-    while at < events.len() {
-        let end = (at + size.next().unwrap()).min(events.len());
-        out.extend(text(&pipe.process(rows(&events[at..end]), &mut store).unwrap()));
-        at = end;
-        let meta = pipe.snapshot(&mut store).unwrap();
-        store.checkpoint(&Default::default(), &meta).unwrap();
-        if restart {
-            drop(store);
-            pipe = pipeline(&script()).await.unwrap();
-            pipe.set_group_cache(cache);
-            store = StateStore::open(dir.path()).unwrap();
-            pipe.restore(&store).unwrap();
-        }
-    }
-    out.extend(text(&pipe.advance(i64::MAX, &mut store).unwrap()));
-    out
-}
-
 /// Deterministic random chunk sizes, 1 to 200 rows, long enough for the stream.
 fn random_sizes(seed: u64, rows: usize) -> Vec<usize> {
     let mut state = seed;
@@ -166,43 +137,117 @@ fn random_sizes(seed: u64, rows: usize) -> Vec<usize> {
     sizes
 }
 
+/// Process `events` through `script` (rows built by `rows_of`), cut into batches of `sizes`
+/// (cycled), checkpointing after each batch and, when `restart` is true, starting again
+/// from the store and continuing with `then_sizes` (cycled), so the batches before and
+/// after a restart differ; `cache` bounds the groups kept in memory. `advance` ends the run
+/// by moving the watermark to the end of time. Returns every emitted row.
+#[allow(clippy::too_many_arguments)]
+async fn process_batches<E, F>(
+    script: &str,
+    rows_of: F,
+    events: &[E],
+    sizes: &[usize],
+    then_sizes: &[usize],
+    cache: usize,
+    restart: bool,
+    advance: bool,
+) -> Vec<String>
+where
+    F: Fn(&[E]) -> Rows,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipe = pipeline(script).await.unwrap();
+    pipe.set_group_cache(cache);
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = Vec::new();
+    let (mut before, mut after) = (sizes.iter().cycle(), then_sizes.iter().cycle());
+    let mut restarted = false;
+    let mut at = 0;
+    while at < events.len() {
+        let size = if restarted {
+            after.next().unwrap()
+        } else {
+            before.next().unwrap()
+        };
+        let end = (at + size).min(events.len());
+        out.extend(text(&pipe.process(rows_of(&events[at..end]), &mut store).unwrap()));
+        at = end;
+        let meta = pipe.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        if restart {
+            drop(store);
+            pipe = pipeline(script).await.unwrap();
+            pipe.set_group_cache(cache);
+            store = StateStore::open(dir.path()).unwrap();
+            pipe.restore(&store).unwrap();
+            restarted = true;
+        }
+    }
+    if advance {
+        out.extend(text(&pipe.advance(i64::MAX, &mut store).unwrap()));
+    }
+    out
+}
+
+/// The lifetime script through [`process_batches`], ending at the end of time.
+async fn run(
+    events: &[(&'static str, f64, i64)],
+    sizes: &[usize],
+    then_sizes: &[usize],
+    cache: usize,
+    restart: bool,
+) -> Vec<String> {
+    process_batches(&script(), rows, events, sizes, then_sizes, cache, restart, true).await
+}
+
 /// The same events give every key the same final row, byte for byte, whether they arrive
 /// whole, one at a time or in fixed and random chunks.
 #[tokio::test]
 async fn the_result_does_not_depend_on_how_the_input_was_batched() {
     let events = events();
-    let expected = latest(&run(&events, &[events.len()], koral::group::CACHE_GROUPS, false).await);
+    let expected = latest(
+        &run(
+            &events,
+            &[events.len()],
+            &[events.len()],
+            koral::group::CACHE_GROUPS,
+            false,
+        )
+        .await,
+    );
     for sizes in [
         vec![1],
         vec![7],
         vec![64, 3, 1, 200],
         random_sizes(0x9e37_79b9_7f4a_7c15, events.len()),
     ] {
-        let got = latest(&run(&events, &sizes, koral::group::CACHE_GROUPS, false).await);
+        let got = latest(&run(&events, &sizes, &sizes, koral::group::CACHE_GROUPS, false).await);
         assert_eq!(got, expected, "batches {sizes:?}");
     }
 }
 
-/// A restart across a checkpoint after every chunk gives the same rows as a run that was
-/// never stopped, in the same order, and the same final rows: with every group in memory,
-/// and with none, where every chunk is written, evicted and read back.
+/// A restart across a checkpoint after every chunk gives the whole input's final rows,
+/// whatever the batches before and after the restart; with every group in memory and with
+/// none, where every chunk is written, evicted and read back. Restarting with the same
+/// batches throughout adds no rows to an uninterrupted run.
 #[tokio::test]
 async fn a_restart_gives_the_rows_of_an_uninterrupted_run() {
     let events = events();
     for cache in [koral::group::CACHE_GROUPS, 0] {
-        for sizes in [vec![7], vec![64, 3, 1, 200]] {
-            let uninterrupted = run(&events, &sizes, cache, false).await;
-            let restarted = run(&events, &sizes, cache, true).await;
+        let whole = latest(&run(&events, &[events.len()], &[events.len()], cache, false).await);
+        for (sizes, then_sizes) in [(vec![31], vec![64, 3, 1, 200]), (vec![64, 3, 1, 200], vec![31])] {
+            let uninterrupted = latest(&run(&events, &sizes, &sizes, cache, false).await);
+            assert_eq!(uninterrupted, whole, "cache {cache}, batches {sizes:?}");
+            let restarted = latest(&run(&events, &sizes, &then_sizes, cache, true).await);
             assert_eq!(
-                restarted, uninterrupted,
-                "cache {cache}, batches {sizes:?}: rows and order"
-            );
-            assert_eq!(
-                latest(&restarted),
-                latest(&uninterrupted),
-                "cache {cache}, batches {sizes:?}: final rows"
+                restarted, whole,
+                "cache {cache}, batches {sizes:?} then {then_sizes:?}: restarted final rows"
             );
         }
+        let uninterrupted = run(&events, &[31], &[31], cache, false).await;
+        let restarted = run(&events, &[31], &[31], cache, true).await;
+        assert_eq!(restarted, uninterrupted, "cache {cache}: rows and order");
     }
 }
 
@@ -250,52 +295,38 @@ fn rolling_rows(rows: &[(&str, f64, i32, i64)]) -> Rows {
     .unwrap();
     Rows {
         batch,
-        times: Some(datafusion::arrow::array::Int64Array::from(
-            rows.iter().map(|r| r.3).collect::<Vec<_>>(),
-        )),
+        times: Some(Int64Array::from(rows.iter().map(|r| r.3).collect::<Vec<_>>())),
         watermarks: None,
     }
 }
 
-/// Process the rolling events cut into batches of `sizes`, checkpointing after each batch
-/// and, when `restart` is true, starting again from the store; `cache` bounds the groups
-/// kept in memory. No watermark is advanced: the rows' own times decide their triggers, so
-/// the last row the events gave is the final one. Returns every emitted row.
+/// The rolling script through [`process_batches`], without advancing time: the rows' own
+/// times decide their triggers, so the last row the events gave is the final one.
 async fn rolling_run(
     events: &[(&'static str, f64, i32, i64)],
     sizes: &[usize],
+    then_sizes: &[usize],
     cache: usize,
     restart: bool,
 ) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pipe = pipeline(&rolling_script()).await.unwrap();
-    pipe.set_group_cache(cache);
-    let mut store = StateStore::open(dir.path()).unwrap();
-    let mut out = Vec::new();
-    let (mut at, mut size) = (0, sizes.iter().cycle());
-    while at < events.len() {
-        let end = (at + size.next().unwrap()).min(events.len());
-        out.extend(text(&pipe.process(rolling_rows(&events[at..end]), &mut store).unwrap()));
-        at = end;
-        let meta = pipe.snapshot(&mut store).unwrap();
-        store.checkpoint(&Default::default(), &meta).unwrap();
-        if restart {
-            drop(store);
-            pipe = pipeline(&rolling_script()).await.unwrap();
-            pipe.set_group_cache(cache);
-            store = StateStore::open(dir.path()).unwrap();
-            pipe.restore(&store).unwrap();
-        }
-    }
-    out
+    process_batches(
+        &rolling_script(),
+        rolling_rows,
+        events,
+        sizes,
+        then_sizes,
+        cache,
+        restart,
+        false,
+    )
+    .await
 }
 
 /// A rolling range's float SUM/AVG shares one state over the panes in range, and a batch
 /// adds a batch's panes in day order while single rows arrive in event order. The events
 /// tie on the event date (so the same trigger) but have different contribution days, and
 /// values whose sums round differently in the two orders: the result must be the same
-/// whichever way they are batched, and across restarts, with every group in memory and
-/// with none.
+/// whichever way they are batched, and across restarts with different batches.
 #[tokio::test]
 async fn a_rolling_float_sum_does_not_depend_on_how_the_input_was_batched() {
     let day = 10 * DAY;
@@ -310,16 +341,136 @@ async fn a_rolling_float_sum_does_not_depend_on_how_the_input_was_batched() {
         ("r", -0.5, 10, day + 5 * MIN),
     ];
     for cache in [koral::group::CACHE_GROUPS, 0] {
-        let expected = latest(&rolling_run(&events, &[events.len()], cache, false).await);
-        for sizes in [vec![1], vec![3], random_sizes(0x5d5d_5d5d_5d5d_5d5d, events.len())] {
-            let batched = rolling_run(&events, &sizes, cache, false).await;
-            assert_eq!(latest(&batched), expected, "cache {cache}, batches {sizes:?}");
-            let restarted = rolling_run(&events, &sizes, cache, true).await;
-            assert_eq!(restarted, batched, "cache {cache}, batches {sizes:?}: restarted rows");
+        let expected = latest(&rolling_run(&events, &[events.len()], &[events.len()], cache, false).await);
+        for (before, after) in [
+            (vec![1], vec![3]),
+            (vec![3], vec![1]),
+            (random_sizes(0x5d5d_5d5d_5d5d_5d5d, events.len()), vec![2]),
+        ] {
+            let batched = latest(&rolling_run(&events, &before, &before, cache, false).await);
+            assert_eq!(batched, expected, "cache {cache}, batches {before:?}");
+            let restarted = latest(&rolling_run(&events, &before, &after, cache, true).await);
             assert_eq!(
-                latest(&restarted),
-                expected,
-                "cache {cache}, batches {sizes:?}: restarted final rows"
+                restarted, expected,
+                "cache {cache}, batches {before:?} then {after:?}: restarted final rows"
+            );
+        }
+        // Restarting with the same batches throughout adds no rows to an uninterrupted run.
+        let uninterrupted = rolling_run(&events, &[3], &[3], cache, false).await;
+        let restarted = rolling_run(&events, &[3], &[3], cache, true).await;
+        assert_eq!(restarted, uninterrupted, "cache {cache}: rows and order");
+    }
+}
+
+const COLLECTION_SOURCE: &str = "
+    CREATE TABLE events (k STRING NOT NULL, d DOUBLE, tie BIGINT, day DATE, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+      WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json');
+";
+
+fn collection_script() -> String {
+    let range = "day BETWEEN EVENT_DATE() - INTERVAL '2' DAY AND EVENT_DATE()";
+    format!(
+        "{COLLECTION_SOURCE}
+         CREATE TABLE out (k STRING, n BIGINT, arrival STRING, tied STRING, s_arrival STRING,
+           s_tied STRING, nth STRING, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         INSERT INTO out SELECT k, COUNT(*),
+           ARRAY_TO_STRING(ARRAY_AGG(CAST(d AS STRING)) FILTER (WHERE {range}), ',') AS arrival,
+           ARRAY_TO_STRING(ARRAY_AGG(CAST(d AS STRING) ORDER BY tie) FILTER (WHERE {range}), ',') AS tied,
+           STRING_AGG(CAST(d AS STRING), ',') FILTER (WHERE {range}) AS s_arrival,
+           STRING_AGG(CAST(d AS STRING), ',' ORDER BY tie) FILTER (WHERE {range}) AS s_tied,
+           NTH_VALUE(CAST(d AS STRING), 2) FILTER (WHERE {range}) AS nth
+           FROM events GROUP BY k;"
+    )
+}
+
+/// Rows of (key, value, tie, contribution day, event time in ms).
+fn collection_rows(rows: &[(&str, f64, i64, i32, i64)]) -> Rows {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8View, false),
+        Field::new("d", DataType::Float64, true),
+        Field::new("tie", DataType::Int64, false),
+        Field::new("day", DataType::Date32, false),
+        Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), false),
+    ]));
+    let keys = StringArray::from(rows.iter().map(|r| r.0).collect::<Vec<_>>());
+    let keys = datafusion::arrow::compute::cast(&keys, &DataType::Utf8View).unwrap();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            keys,
+            Arc::new(Float64Array::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
+            Arc::new(Date32Array::from(rows.iter().map(|r| r.3).collect::<Vec<_>>())),
+            Arc::new(TimestampMillisecondArray::from(
+                rows.iter().map(|r| r.4).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    Rows {
+        batch,
+        times: Some(Int64Array::from(rows.iter().map(|r| r.4).collect::<Vec<_>>())),
+        watermarks: None,
+    }
+}
+
+/// The collection script through [`process_batches`], without advancing time.
+async fn collection_run(
+    events: &[(&'static str, f64, i64, i32, i64)],
+    sizes: &[usize],
+    then_sizes: &[usize],
+    cache: usize,
+    restart: bool,
+) -> Vec<String> {
+    process_batches(
+        &collection_script(),
+        collection_rows,
+        events,
+        sizes,
+        then_sizes,
+        cache,
+        restart,
+        false,
+    )
+    .await
+}
+
+/// A rolling collection's elements are in the order its rows were added, and its
+/// combination is rebuilt from its panes (in day order) rather than appended to as rows
+/// arrive: the elements must be in the same order whatever the batching, including across
+/// restarts. The `ORDER BY tie` variants tie on every row, so their order is the insertion
+/// order too. `NTH_VALUE` picks the nth row in that order.
+#[tokio::test]
+async fn a_rolling_collection_does_not_depend_on_how_the_input_was_batched() {
+    let day = 10 * DAY;
+    let events = [
+        // day 10: the trigger date, so the evaluation point does not move.
+        ("c", 1.1, 0, 10, day),
+        ("c", 1.2, 0, 8, day + MIN),
+        ("c", 1.3, 0, 9, day + 2 * MIN),
+        // A day already out of range narrows the valid interval of the combination.
+        ("c", 1.4, 0, 7, day + 3 * MIN),
+        ("c", 1.5, 0, 10, day + 4 * MIN),
+        ("c", 1.6, 0, 10, day + 5 * MIN),
+    ];
+    for cache in [koral::group::CACHE_GROUPS, 0] {
+        let expected = latest(&collection_run(&events, &[events.len()], &[events.len()], cache, false).await);
+        // The rows of days 8, 9 and 10 are in the combined result in day order; day 7 is
+        // out of range. 1.3 is the second row in that order.
+        assert!(
+            expected["c"].starts_with("c|6|1.2,1.3,1.1,1.5,1.6|1.2,1.3,1.1,1.5,1.6|"),
+            "{}",
+            expected["c"]
+        );
+        assert!(expected["c"].ends_with("|1.3"), "{}", expected["c"]);
+        for (before, after) in [(vec![1], vec![3]), (vec![3], vec![1]), (vec![2], vec![4, 1])] {
+            let batched = latest(&collection_run(&events, &before, &before, cache, false).await);
+            assert_eq!(batched, expected, "cache {cache}, batches {before:?}");
+            let restarted = latest(&collection_run(&events, &before, &after, cache, true).await);
+            assert_eq!(
+                restarted, expected,
+                "cache {cache}, batches {before:?} then {after:?}: restarted final rows"
             );
         }
     }
