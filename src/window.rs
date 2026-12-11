@@ -201,7 +201,9 @@ impl Aggregates {
             // A collection's (or NTH_VALUE's) elements are in the order its rows were
             // added, so a rolling range's combination cannot be appended to as rows
             // arrive: it is rebuilt from its panes, in clock order (an ordered variant's
-            // ties would otherwise follow the order of the batches).
+            // ties would otherwise follow the order of the batches). FIRST_VALUE and
+            // LAST_VALUE are not here: their ordering ends with the unique arrival
+            // number (order_by_event_time), so merging buckets in any order agrees.
             let order_sensitive = matches!(name, "array_agg" | "string_agg" | "nth_value");
             // A float sum or average merges an empty state exactly; others (variances,
             // covariances, approximate percentiles, DISTINCT sets of floats) may rebuild

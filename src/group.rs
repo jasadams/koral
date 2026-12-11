@@ -325,8 +325,8 @@ impl Pane {
 /// `range` (`new`: the pane was just made). While the combination is valid at `at` it
 /// stays so: rows in range there are added to it too, and a new pane narrows the times
 /// it is valid for, so no merge is needed. A non-batchable or order-sensitive aggregate (a
-/// float `SUM` or `AVG`, an approximate percentile, a collection) is not added to here (see
-/// below): it is rebuilt from its panes when the key is evaluated.
+/// float `SUM` or `AVG`, an approximate percentile, a collection or `NTH_VALUE`) is not
+/// added to here (see below): it is rebuilt from its panes when the key is evaluated.
 #[allow(clippy::too_many_arguments)]
 fn keep_current(
     current: &mut Option<Current>,
