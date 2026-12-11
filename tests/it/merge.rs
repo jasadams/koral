@@ -689,9 +689,11 @@ async fn a_batch_lookup_casts_keys_skips_null_keys_and_keeps_typed_columns() {
 }
 
 #[tokio::test]
-async fn a_lookup_key_that_cannot_be_converted_to_the_primary_key_type_fails_the_job() {
+async fn a_lookup_key_that_is_not_a_number_for_a_bigint_key_fails_the_job() {
     // A string stream key against a BIGINT primary key: a value that is not a number must
-    // not silently match nothing.
+    // not silently match nothing. DataFusion's plan converts the stream side (so the error
+    // comes from the plan's cast; Lookup::run's own cast only ever widens what the plan
+    // already made the key's type, and cannot fail from SQL).
     let script = format!(
         "{TABLES}{EXTRA} INSERT INTO out SELECT o.k, o.op, CAST(n.n AS STRING), o.v FROM ops o LEFT JOIN nums2 n ON n.a = o.v AND n.b = o.k;"
     );
