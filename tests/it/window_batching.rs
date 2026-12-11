@@ -87,16 +87,16 @@ fn script(window: &str) -> String {
     format!(
         "{SOURCE}
         CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT, total BIGINT, first_v BIGINT,
-          last_v BIGINT, first_arrived BIGINT, last_arrived BIGINT, distinct_v BIGINT, big BIGINT, vs ARRAY<BIGINT>, dsum DOUBLE, davg DOUBLE)
+          last_v BIGINT, first_arrived BIGINT, last_arrived BIGINT, distinct_v BIGINT, big BIGINT, vs ARRAY<BIGINT>, dsum DOUBLE, davg DOUBLE, p50 BIGINT)
           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
         CREATE VIEW windows AS SELECT k, {window} AS w, COUNT(*) AS n, SUM(v) AS total,
           FIRST_VALUE(v ORDER BY ts) AS first_v, LAST_VALUE(v ORDER BY ts) AS last_v,
           FIRST_VALUE(v) AS first_arrived, LAST_VALUE(v) AS last_arrived,
           COUNT(DISTINCT v) AS distinct_v, MAX(v) FILTER (WHERE v > 5) AS big, ARRAY_AGG(v) AS vs,
-          SUM(CAST(v AS DOUBLE) / 7) AS dsum, AVG(CAST(v AS DOUBLE) / 3) AS davg
+          SUM(CAST(v AS DOUBLE) / 7) AS dsum, AVG(CAST(v AS DOUBLE) / 3) AS davg, APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT), 0.5) AS p50
           FROM events GROUP BY k, w;
         INSERT INTO out SELECT k, w.start, w.end, n, total, first_v, last_v, first_arrived, last_arrived,
-          distinct_v, big, vs, dsum, davg FROM windows;"
+          distinct_v, big, vs, dsum, davg, p50 FROM windows;"
     )
 }
 

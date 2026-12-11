@@ -275,6 +275,11 @@ impl Aggregates {
         self.funcs.len()
     }
 
+    /// Aggregate `a`'s function name.
+    fn name(&self, a: usize) -> &str {
+        self.funcs[a].fun().name()
+    }
+
     /// Aggregate `a`'s Koral-native form, if it has one ([`crate::native`]).
     pub(crate) fn native(&self, a: usize) -> Result<Option<crate::native::Native>> {
         let func = &self.funcs[a];
@@ -571,16 +576,45 @@ pub(crate) fn group_rows(rows: &Rows, run: Range<usize>) -> Grouped {
     }
 }
 
-/// Add rows `offset..offset + len` of one aggregate's inputs, with the result of adding
-/// them one at a time. That is one call, except where the inputs are floating point: a
-/// sum of floats depends on the order of its additions, which a batch call does not
-/// keep, so a window's result would depend on how rows were batched.
-fn update_in_order(acc: &mut Box<dyn Accumulator>, input: &Inputs, offset: usize, len: usize) -> Result<()> {
+/// Aggregates whose result does not depend on how rows are split into update calls,
+/// whatever their input type. Any other aggregate is fed one row at a time: a sum of
+/// floats depends on the order of its additions, an approximate percentile on how its
+/// digest was fed, and so on, and a window's result must not depend on how rows were
+/// batched.
+const BATCH_INVARIANT: &[&str] = &[
+    "count",
+    "min",
+    "max",
+    "first_value",
+    "last_value",
+    "array_agg",
+    "string_agg",
+    "bool_and",
+    "bool_or",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "median",
+    "nth_value",
+];
+
+/// Add rows `offset..offset + len` of aggregate `a`'s inputs, with the result of adding
+/// them one at a time: one call where the aggregate is [`BATCH_INVARIANT`] (or a `SUM`
+/// or `AVG` of something that is not floating point), otherwise one call per row.
+fn update_in_order(
+    aggregates: &Aggregates,
+    a: usize,
+    acc: &mut Box<dyn Accumulator>,
+    input: &Inputs,
+    offset: usize,
+    len: usize,
+) -> Result<()> {
     let floats = input
         .values
         .iter()
         .any(|v| matches!(v.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64));
-    if !floats {
+    let name = aggregates.name(a);
+    if BATCH_INVARIANT.contains(&name) || (matches!(name, "sum" | "avg") && !floats) {
         return Aggregates::update_one(acc, input, offset, len);
     }
     for row in offset..offset + len {
@@ -590,10 +624,22 @@ fn update_in_order(acc: &mut Box<dyn Accumulator>, input: &Inputs, offset: usize
 }
 
 /// Add `rows` of the evaluated inputs to `accumulators`, in order.
-fn update_rows(accumulators: &mut [Box<dyn Accumulator>], inputs: &[Inputs], rows: &[u32]) -> Result<()> {
+fn update_rows(
+    aggregates: &Aggregates,
+    accumulators: &mut [Box<dyn Accumulator>],
+    inputs: &[Inputs],
+    rows: &[u32],
+) -> Result<()> {
     let indices = UInt32Array::from(rows.to_vec());
-    for (acc, input) in accumulators.iter_mut().zip(inputs) {
-        update_in_order(acc, &Aggregates::take_input(input, &indices)?, 0, rows.len())?;
+    for (a, (acc, input)) in accumulators.iter_mut().zip(inputs).enumerate() {
+        update_in_order(
+            aggregates,
+            a,
+            acc,
+            &Aggregates::take_input(input, &indices)?,
+            0,
+            rows.len(),
+        )?;
     }
     Ok(())
 }
@@ -793,8 +839,8 @@ impl WindowAggregate {
                     None => self.aggregates.accumulators()?,
                 };
                 if let Some(span) = w.span {
-                    for (acc, input) in accumulators.iter_mut().zip(&inputs) {
-                        update_in_order(acc, input, span.start, span.len())?;
+                    for (a, (acc, input)) in accumulators.iter_mut().zip(&inputs).enumerate() {
+                        update_in_order(&self.aggregates, a, acc, input, span.start, span.len())?;
                     }
                 }
                 open.push(Open {
@@ -859,7 +905,7 @@ impl WindowAggregate {
             Some(a) => a,
             None => self.aggregates.accumulators()?,
         };
-        update_rows(&mut accumulators, &prepared.inputs, &window.pending)?;
+        update_rows(&self.aggregates, &mut accumulators, &prepared.inputs, &window.pending)?;
         Ok(accumulators)
     }
 
@@ -1025,7 +1071,7 @@ impl WindowGroupBy {
             for (g, &id) in ids.iter().enumerate() {
                 let (_, accumulators) = self.groups.get_index_mut(id).expect("added above").1;
                 let (offset, len) = (grouped.offsets[g], grouped.offsets[g + 1] - grouped.offsets[g]);
-                update_in_order(&mut accumulators[a], &input, offset, len)?;
+                update_in_order(&self.aggregates, a, &mut accumulators[a], &input, offset, len)?;
             }
         }
         Ok(())
