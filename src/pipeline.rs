@@ -4,9 +4,10 @@
 //! walks the plan and runs it continuously. A plan node that has no streaming
 //! operator yet is refused when the job is built.
 //!
-//! Stateless operators run on whole batches. Through operators that read or write a
-//! state table, rows run one at a time, so each event sees the state written by the
-//! events before it (the serial state owner of SQL.md). Window operators buffer rows
+//! Stateless operators run on whole batches, and so does a lookup of a state table that
+//! no MERGE of the pipeline writes. Through a MERGE, and a lookup of a table a MERGE of
+//! the pipeline writes, rows run one at a time, so each event sees the state written by
+//! the events before it (the serial state owner of SQL.md). Window operators buffer rows
 //! and emit closed windows when the watermark advances (see [`crate::window`]).
 //! Rows carry their event times alongside them.
 
@@ -19,7 +20,7 @@ use crate::state::{self, StateStore};
 use crate::window::{self, WindowAggregate, WindowGroupBy};
 use anyhow::{Result, anyhow, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, take};
 use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
@@ -46,6 +47,12 @@ struct Lookup {
     filter_schema: SchemaRef,
     inner: bool,
     schema: SchemaRef,
+    /// Whether a MERGE in the same pipeline writes this table. Only then must a row see
+    /// the writes of the rows before it, so only then does the lookup run row by row;
+    /// otherwise the table is fixed while the pipeline runs and a batch is looked up at once.
+    /// The builder cannot know it until every operator is built: `mark_written` sets it,
+    /// for each pipeline, before the pipeline runs.
+    written_by_pipeline: bool,
 }
 
 /// `UNNEST` of one list column.
@@ -84,9 +91,24 @@ pub struct Changes {
 }
 
 impl Op {
-    /// Runs one row at a time, in order.
+    /// Runs one row at a time, in order: a MERGE, and a lookup of a table a MERGE of the
+    /// same pipeline writes. A lookup of any other table gives the same rows on a whole
+    /// batch.
     fn row_wise(&self) -> bool {
-        matches!(self, Op::Lookup(_) | Op::Merge(_))
+        match self {
+            Op::Lookup(lookup) => lookup.written_by_pipeline,
+            Op::Merge(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The state table a row-wise operator reads or writes.
+    fn state_table(&self) -> Option<&str> {
+        match self {
+            Op::Lookup(lookup) => Some(&lookup.table.name),
+            Op::Merge(merge) => Some(&merge.target.name),
+            _ => None,
+        }
     }
 
     /// Holds rows until the watermark releases them.
@@ -119,6 +141,22 @@ impl Rows {
             batch: self.batch.slice(offset, len),
             times: self.times.as_ref().map(|t| t.slice(offset, len)),
             watermarks: self.watermarks.as_ref().map(|t| t.slice(offset, len)),
+        }
+    }
+}
+
+/// Tell each lookup whether a MERGE of the same pipeline writes its table.
+fn mark_written(ops: &mut [Op]) {
+    let written: BTreeSet<String> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Merge(merge) => Some(merge.target.name.clone()),
+            _ => None,
+        })
+        .collect();
+    for op in ops {
+        if let Op::Lookup(lookup) = op {
+            lookup.written_by_pipeline = written.contains(&lookup.table.name);
         }
     }
 }
@@ -449,6 +487,7 @@ impl Pipeline {
             check_upsert_key(plan, sink, keys)?;
         }
         let definitions = builder.definitions;
+        mark_written(&mut ops);
         let windowed = ops.iter().any(Op::buffers);
         if windowed && job.tables[&source].event_time.is_none() {
             bail!(
@@ -975,14 +1014,10 @@ impl Pipeline {
                 return Ok(self.finish_group(i, evaluated, store)?.into_iter().collect());
             }
             if self.ops[i].row_wise() {
-                // One row at a time through the stateful run, in input order. Known
-                // shortcoming: this costs throughput (roughly 10,000 events/s through a
-                // chain of lookups and MERGEs); batching rows whose keys do not collide
-                // would be next.
-                let end = (i..self.ops.len())
-                    // A GROUP BY takes the rows as one batch.
-                    .find(|&j| self.ops[j].buffers() || matches!(self.ops[j], Op::Group(_)))
-                    .unwrap_or(self.ops.len());
+                // One row at a time through the stateful run, in input order, so each row
+                // sees the writes of the rows before it. The operators after the segment
+                // take the rows as a batch again.
+                let end = self.segment_end(i);
                 let mut batches = Vec::with_capacity(rows.batch.num_rows());
                 let mut times = Vec::with_capacity(rows.batch.num_rows());
                 let mut watermarks = Vec::with_capacity(rows.batch.num_rows());
@@ -1022,6 +1057,34 @@ impl Pipeline {
             batch: rows.batch,
             deleted: None,
         }])
+    }
+
+    /// Where the row-wise segment that starts at row-wise operator `i` ends (exclusive).
+    ///
+    /// The segment runs row by row, so the rows after it wait for all of its rows. That
+    /// reorders the segment's operators across rows, which changes nothing only when the
+    /// state tables the row-wise operators before a split touch are none of those after it
+    /// (a table touched by a row-wise operator is written by a MERGE). The segment is
+    /// therefore cut where operators that run on a batch (a filter, a projection, a lookup
+    /// of a table nothing writes) sit between row-wise ones and that holds. Otherwise
+    /// those operators run row by row too, as they sit between rows' reads and writes.
+    fn segment_end(&self, i: usize) -> usize {
+        // A GROUP BY takes the rows as one batch, and a window buffers them.
+        let limit = (i..self.ops.len())
+            .find(|&j| self.ops[j].buffers() || matches!(self.ops[j], Op::Group(_)))
+            .unwrap_or(self.ops.len());
+        let row_wise: Vec<usize> = (i..limit).filter(|&j| self.ops[j].row_wise()).collect();
+        let tables =
+            |ops: &[usize]| -> BTreeSet<&str> { ops.iter().filter_map(|&j| self.ops[j].state_table()).collect() };
+        for (k, &at) in row_wise.iter().enumerate() {
+            let Some(&next) = row_wise.get(k + 1) else {
+                return at + 1;
+            };
+            if next > at + 1 && tables(&row_wise[..=k]).is_disjoint(&tables(&row_wise[k + 1..])) {
+                return at + 1;
+            }
+        }
+        unreachable!("operator {i} is row-wise")
     }
 
     /// Give rows to buffering operator `i`. Each row is judged against the watermark
@@ -1257,10 +1320,12 @@ impl Pipeline {
                 rows.map(projected, |t| Ok(t.clone()))?
             }
             Op::Lookup(lookup) => {
-                // One row in; an INNER JOIN without a match leaves none.
-                let looked_up = lookup.run(batch, &eval, store)?;
-                let n = looked_up.num_rows();
-                rows.map(looked_up, |t| Ok(t.slice(0, n)))?
+                // An INNER JOIN leaves out the rows without a match.
+                let (looked_up, kept) = lookup.run(batch, &eval, store)?;
+                match kept {
+                    Some(kept) => rows.map(looked_up, |t| Ok(int64(filter(t, &kept)?)))?,
+                    None => rows.map(looked_up, |t| Ok(t.clone()))?,
+                }
             }
             Op::Merge(merge) => rows.map(merge.apply(batch, rows.times.as_ref(), store)?, |t| Ok(t.clone()))?,
             Op::Unnest(unnest) => unnest.run(&rows)?,
@@ -1328,9 +1393,16 @@ impl Unnest {
 }
 
 impl Lookup {
-    /// Join one row with the stored row of its key. `eval` is the row as the key
-    /// expressions see it (with its event time, when it has one).
-    fn run(&self, batch: &RecordBatch, eval: &RecordBatch, store: &StateStore) -> Result<RecordBatch> {
+    /// Join each row with the stored row of its key. `eval` is the rows as the key
+    /// expressions see them (with their event times, when they have them). Returns the
+    /// joined rows and, for an INNER JOIN, which input rows they are (`None`: all).
+    fn run(
+        &self,
+        batch: &RecordBatch,
+        eval: &RecordBatch,
+        store: &StateStore,
+    ) -> Result<(RecordBatch, Option<BooleanArray>)> {
+        let n = batch.num_rows();
         let types: Vec<DataType> = self
             .table
             .schema
@@ -1338,57 +1410,106 @@ impl Lookup {
             .iter()
             .map(|f| f.data_type().clone())
             .collect();
-        // The key as the primary key's types, so an INT stream column matches a BIGINT key.
+        // The keys as the primary key's types, so an INT stream column matches a BIGINT key.
         let pk = self.table.primary_key.as_ref().unwrap();
-        let key = self
+        let key_columns = self
             .key
             .iter()
             .zip(pk)
-            .map(|(e, i)| ScalarValue::try_from_array(&e.evaluate(eval)?.into_array(1)?, 0)?.cast_to(&types[*i]))
-            .collect::<datafusion::common::Result<Vec<_>>>()?;
+            .map(|(e, i)| {
+                let column = e.evaluate(eval)?.into_array(n)?;
+                // A key that cannot be converted fails the job, as it did one row at a time.
+                Ok(datafusion::arrow::compute::cast_with_options(
+                    &column,
+                    &types[*i],
+                    &datafusion::common::format::DEFAULT_CAST_OPTIONS,
+                )?)
+            })
+            .collect::<Result<Vec<_>>>()?;
         // A NULL key matches nothing, as in an SQL join.
-        let stored = if key.iter().any(ScalarValue::is_null) {
-            None
-        } else {
-            store
-                .get(&self.table.name, &state::encode(&key)?)?
-                .map(|bytes| state::decode(&bytes, &types))
-                .transpose()?
-        };
-        let stored = match stored {
-            Some(row) if !self.filters.is_empty() => {
-                let columns = self
-                    .columns
-                    .iter()
-                    .map(|&i| row[i].to_array_of_size(1))
-                    .collect::<datafusion::common::Result<Vec<_>>>()?;
-                let options = RecordBatchOptions::new().with_row_count(Some(1));
-                let projected = RecordBatch::try_new_with_options(self.filter_schema.clone(), columns, &options)?;
-                let mut keep = true;
-                for filter in &self.filters {
-                    let value = ScalarValue::try_from_array(&filter.evaluate(&projected)?.into_array(1)?, 0)?;
-                    keep &= value == ScalarValue::Boolean(Some(true));
-                }
-                keep.then_some(row)
+        let mut lookups = Vec::new();
+        let mut keys = Vec::new();
+        for row in 0..n {
+            let key = key_columns
+                .iter()
+                .map(|c| ScalarValue::try_from_array(c, row))
+                .collect::<datafusion::common::Result<Vec<_>>>()?;
+            if !key.iter().any(ScalarValue::is_null) {
+                lookups.push(row);
+                keys.push(state::encode(&key)?);
             }
-            other => other,
+        }
+        let mut stored: Vec<Option<Vec<ScalarValue>>> = vec![None; n];
+        for (row, bytes) in lookups.into_iter().zip(store.get_many(&self.table.name, &keys)?) {
+            stored[row] = bytes.map(|bytes| state::decode(&bytes, &types)).transpose()?;
+        }
+        // The columns the join emits, one value per row (NULL where nothing matched).
+        let emitted = |stored: &[Option<Vec<ScalarValue>>]| -> Result<Vec<ArrayRef>> {
+            self.columns
+                .iter()
+                .map(|&i| {
+                    let null = ScalarValue::try_from(&types[i])?;
+                    Ok(ScalarValue::iter_to_array(
+                        stored
+                            .iter()
+                            .map(|row| row.as_ref().map_or(null.clone(), |row| row[i].clone())),
+                    )?)
+                })
+                .collect()
         };
-        if stored.is_none() && self.inner {
-            return Ok(RecordBatch::new_empty(self.schema.clone()));
+        let mut columns = emitted(&stored)?;
+        if !self.filters.is_empty() {
+            // A stored row that fails a condition counts as no match.
+            // Rows with no stored row hold NULLs, which the columns' NOT NULL does not allow.
+            let nullable = Arc::new(Schema::new(
+                self.filter_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone().with_nullable(true))
+                    .collect::<Vec<_>>(),
+            ));
+            let options = RecordBatchOptions::new().with_row_count(Some(n));
+            let projected = RecordBatch::try_new_with_options(nullable, columns, &options)?;
+            let mut keep = vec![true; n];
+            for filter in &self.filters {
+                let value = filter.evaluate(&projected)?.into_array(n)?;
+                let value = value
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| anyhow!("a condition on a state table is not a boolean"))?;
+                for (row, keep) in keep.iter_mut().enumerate() {
+                    *keep &= value.is_valid(row) && value.value(row);
+                }
+            }
+            for (row, keep) in keep.into_iter().enumerate() {
+                if !keep {
+                    stored[row] = None;
+                }
+            }
+            columns = emitted(&stored)?;
         }
-        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-        for &i in &self.columns {
-            columns.push(match &stored {
-                Some(row) => row[i].to_array_of_size(1)?,
-                None => new_null_array(&types[i], 1),
-            });
-        }
-        let options = RecordBatchOptions::new().with_row_count(Some(1));
-        Ok(RecordBatch::try_new_with_options(
-            self.schema.clone(),
-            columns,
-            &options,
-        )?)
+        let kept = self
+            .inner
+            .then(|| BooleanArray::from(stored.iter().map(Option::is_some).collect::<Vec<_>>()));
+        let mut joined: Vec<ArrayRef> = batch.columns().to_vec();
+        joined.extend(columns);
+        // An INNER JOIN's columns are NOT NULL, so the rows without a match go before
+        // the batch is made.
+        let rows = match &kept {
+            Some(kept) => {
+                joined = joined
+                    .iter()
+                    .map(|c| filter(c, kept))
+                    .collect::<std::result::Result<_, _>>()?;
+                kept.true_count()
+            }
+            None => n,
+        };
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        Ok((
+            RecordBatch::try_new_with_options(self.schema.clone(), joined, &options)?,
+            kept,
+        ))
     }
 }
 
@@ -1966,6 +2087,7 @@ impl Builder<'_> {
             );
         }
         self.used.extend(builder.used);
+        mark_written(&mut ops);
         let mut side = Pipeline {
             source: source.clone(),
             sink: self.sink.clone(),
@@ -2067,6 +2189,8 @@ impl Builder<'_> {
             filter_schema,
             inner: join.join_type == JoinType::Inner,
             schema: Arc::new(join.schema.as_arrow().clone()),
+            // Known once the pipeline's operators are all built: see `mark_written`.
+            written_by_pipeline: false,
         }));
         Ok(source)
     }
@@ -2246,5 +2370,120 @@ impl Builder<'_> {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TABLES: &str = "
+        CREATE TABLE ops (k STRING NOT NULL, v STRING, op STRING NOT NULL)
+          WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE TABLE out (k STRING, a STRING, b STRING, c STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE STATE TABLE kv (k STRING, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+        CREATE STATE TABLE kv2 (k STRING, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+        CREATE STATE TABLE u (k STRING, w STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+        CREATE VIEW first AS MERGE INTO kv AS target USING ops AS source ON target.k = source.k
+          WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, 'x')
+          RETURNING source AS source, old AS old, new AS new, action AS action;
+        CREATE VIEW second AS MERGE INTO kv2 AS target USING ops AS source ON target.k = source.k
+          WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, 'x')
+          RETURNING source AS source, old AS old, new AS new, action AS action;
+    ";
+
+    /// The pipeline of a script's one INSERT.
+    async fn build(query: &str) -> Pipeline {
+        let job = crate::plan(&format!("{TABLES}{query}")).await.unwrap();
+        let insert = &job.inserts[0];
+        Pipeline::build(&job.context.state(), &job, &insert.plan, &job.tables[&insert.sink])
+            .unwrap()
+            .0
+    }
+
+    /// Which lookups run row by row, in order, and the segments the row-wise operators
+    /// are cut into, as `(first operator, end)`.
+    fn shape(pipeline: &Pipeline) -> (Vec<bool>, Vec<(usize, usize)>) {
+        let lookups = pipeline
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Lookup(l) => Some(l.written_by_pipeline),
+                _ => None,
+            })
+            .collect();
+        let (mut segments, mut i) = (Vec::new(), 0);
+        while i < pipeline.ops.len() {
+            if pipeline.ops[i].row_wise() {
+                let end = pipeline.segment_end(i);
+                segments.push((i, end));
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        (lookups, segments)
+    }
+
+    #[tokio::test]
+    async fn a_lookup_of_a_table_no_merge_writes_is_not_row_wise() {
+        let enrichment = build("INSERT INTO out SELECT o.k, o.op, u.w, o.v FROM ops o LEFT JOIN u ON u.k = o.k;").await;
+        assert_eq!(shape(&enrichment), (vec![false], vec![]));
+        // The conditions DataFusion pushes onto the state side stay with the batch lookup.
+        let pushed =
+            build("INSERT INTO out SELECT o.k, o.op, u.w, o.v FROM ops o LEFT JOIN u ON u.k = o.k WHERE o.k = 'a';")
+                .await;
+        let Some(Op::Lookup(lookup)) = pushed.ops.iter().find(|op| matches!(op, Op::Lookup(_))) else {
+            panic!("no lookup");
+        };
+        assert!(!lookup.filters.is_empty() && !lookup.written_by_pipeline);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_of_a_merge_target_is_row_wise() {
+        let looked = build(
+            "CREATE VIEW looked AS SELECT o.k, o.v, o.op, kv.v AS stored FROM ops o LEFT JOIN kv ON kv.k = o.k;
+             CREATE VIEW applied AS MERGE INTO kv AS target USING looked AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.k, r.action, r.source.stored, r.new.v FROM applied r;",
+        )
+        .await;
+        let (lookups, segments) = shape(&looked);
+        assert_eq!(lookups, [true]);
+        // The lookup, the projection between it and the MERGE, and the MERGE: one segment.
+        assert_eq!(segments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_lookup_between_merges_splits_the_segment_only_where_no_table_is_shared() {
+        // MERGE kv, lookup u, MERGE kv2: nothing is shared, so the lookup runs on the batch.
+        let apart = build(
+            "CREATE VIEW enriched AS SELECT r.source.k AS k, r.source.v AS v, r.source.op AS op, u.w AS w
+             FROM first r LEFT JOIN u ON u.k = r.source.k;
+             CREATE VIEW both AS MERGE INTO kv2 AS target USING enriched AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.k, r.action, r.source.w, r.new.v FROM both r;",
+        )
+        .await;
+        let (lookups, segments) = shape(&apart);
+        assert_eq!(lookups, [false]);
+        assert_eq!(segments.len(), 2, "{segments:?}");
+        assert!(segments[0].1 <= segments[1].0);
+        // A lookup of kv, a lookup of u, then MERGE kv: kv is shared across the gap, so it is one segment.
+        let shared = build(
+            "CREATE VIEW looked AS SELECT o.k, o.v, o.op, kv.v AS stored, u.w AS w
+             FROM ops o LEFT JOIN kv ON kv.k = o.k LEFT JOIN u ON u.k = o.k;
+             CREATE VIEW applied AS MERGE INTO kv AS target USING looked AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.k, r.action, r.source.stored, r.source.w FROM applied r;",
+        )
+        .await;
+        let (lookups, segments) = shape(&shared);
+        assert_eq!(lookups, [true, false]);
+        assert_eq!(segments.len(), 1, "{segments:?}");
     }
 }
