@@ -24,6 +24,10 @@ const LAYOUTS: TableDefinition<&str, &str> = TableDefinition::new("koral/layouts
 /// Whole values replaced at each checkpoint: window state and source watermarks.
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/meta");
 
+/// A write recorded by the journal: its table and key, and what the overlay held for the
+/// key before it (`None`: nothing).
+type Written = (String, Vec<u8>, Option<Option<Vec<u8>>>);
+
 pub struct StateStore {
     db: Database,
     /// Rows written since the last checkpoint: `None` is a delete.
@@ -35,6 +39,8 @@ pub struct StateStore {
     dir: PathBuf,
     /// The open log of each INSERT that has logged keys since the last checkpoint.
     logs: HashMap<String, File>,
+    /// While recording ([`Self::start_journal`]): the writes made since.
+    journal: Option<Vec<Written>>,
 }
 
 fn table_name(table: &str) -> String {
@@ -51,6 +57,7 @@ impl StateStore {
             new_layouts: HashMap::new(),
             dir: dir.to_path_buf(),
             logs: HashMap::new(),
+            journal: None,
         })
     }
 
@@ -187,7 +194,40 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Start recording writes, so that [`Self::undo_journal`] can take them back, until
+    /// [`Self::keep_journal`] or [`Self::undo_journal`].
+    pub fn start_journal(&mut self) {
+        debug_assert!(self.journal.is_none(), "a journal is already recording");
+        self.journal = Some(Vec::new());
+    }
+
+    /// Stop recording and keep the writes.
+    pub fn keep_journal(&mut self) {
+        self.journal = None;
+    }
+
+    /// Stop recording and take back every write since [`Self::start_journal`], leaving
+    /// the store as it was then.
+    pub fn undo_journal(&mut self) {
+        for (table, key, before) in self.journal.take().unwrap_or_default().into_iter().rev() {
+            match before {
+                Some(value) => {
+                    self.overlay.entry(table).or_default().insert(key, value);
+                }
+                None => {
+                    if let Some(rows) = self.overlay.get_mut(&table) {
+                        rows.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn put(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
+        if let Some(journal) = &mut self.journal {
+            let before = self.overlay.get(table).and_then(|rows| rows.get(&key)).cloned();
+            journal.push((table.to_string(), key.clone(), before));
+        }
         match self.overlay.get_mut(table) {
             Some(rows) => {
                 rows.insert(key, value);
@@ -809,5 +849,27 @@ mod tests {
             store.check_layout("t", &original, &[0, 1]).is_err(),
             "a changed key is refused too"
         );
+    }
+
+    #[test]
+    fn undoing_a_journal_restores_every_write_since_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.put("t", b"a".to_vec(), Some(b"1".to_vec()));
+        store.start_journal();
+        store.put("t", b"a".to_vec(), Some(b"2".to_vec()));
+        store.put("t", b"a".to_vec(), None);
+        store.put("t", b"b".to_vec(), Some(b"3".to_vec()));
+        store.put("u", b"c".to_vec(), Some(b"4".to_vec()));
+        store.undo_journal();
+        assert_eq!(store.get("t", b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(store.get("t", b"b").unwrap(), None);
+        assert_eq!(store.get("u", b"c").unwrap(), None);
+        // Kept writes stay.
+        store.start_journal();
+        store.put("t", b"a".to_vec(), Some(b"5".to_vec()));
+        store.keep_journal();
+        store.undo_journal();
+        assert_eq!(store.get("t", b"a").unwrap(), Some(b"5".to_vec()));
     }
 }

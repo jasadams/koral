@@ -8,8 +8,9 @@
 //! no MERGE of the pipeline writes. Through a MERGE, and a lookup of a table a MERGE of
 //! the pipeline writes, rows run in order, so each event sees the state written by the
 //! events before it (the serial state owner of SQL.md): in waves of rows that touch no
-//! state key in common where every key comes from the row ([`Waves`]), else one at a time. Window operators buffer rows
-//! and emit closed windows when the watermark advances (see [`crate::window`]).
+//! state key in common where every key comes from the row ([`Waves`]), else one at a
+//! time. Window operators buffer rows and emit closed windows when the watermark advances
+//! (see [`crate::window`]).
 //! Rows carry their event times alongside them.
 
 use crate::event_time;
@@ -166,8 +167,8 @@ fn mark_written(ops: &mut [Op]) {
 /// Where the row-wise segment that starts at row-wise operator `i` ends (exclusive).
 ///
 /// The segment runs its rows in order (one by one, or in waves: see [`Waves`]), so the
-/// rows after it wait for all of its rows. That reorders the segment's operators across rows, which changes nothing only when the
-/// state tables the row-wise operators before a split touch are none of those after it
+/// rows after it wait for all of its rows. That reorders the segment's operators across
+/// rows, which changes nothing only when the state tables the row-wise operators before a split touch are none of those after it
 /// (a table touched by a row-wise operator is written by a MERGE). The segment is
 /// therefore cut where operators that run on a batch (a filter, a projection, a lookup
 /// of a table nothing writes) sit between row-wise ones and that holds. Otherwise
@@ -1271,21 +1272,16 @@ impl Pipeline {
                 let mut times = Vec::with_capacity(rows.batch.num_rows());
                 let mut watermarks = Vec::with_capacity(rows.batch.num_rows());
                 for wave in waves {
-                    let mut one = rows.slice(wave.start, wave.len());
-                    for j in i..end {
-                        one = self.run(j, one, store, j == last)?;
-                        if one.batch.num_rows() == 0 {
-                            break;
+                    for one in self.run_wave(i, end, rows.slice(wave.start, wave.len()), store, last)? {
+                        if one.batch.num_rows() > 0 {
+                            if let Some(t) = &one.times {
+                                times.extend(t.values().iter().copied());
+                            }
+                            if let Some(w) = &one.watermarks {
+                                watermarks.extend(w.values().iter().copied());
+                            }
+                            batches.push(one.batch);
                         }
-                    }
-                    if one.batch.num_rows() > 0 {
-                        if let Some(t) = &one.times {
-                            times.extend(t.values().iter().copied());
-                        }
-                        if let Some(w) = &one.watermarks {
-                            watermarks.extend(w.values().iter().copied());
-                        }
-                        batches.push(one.batch);
                     }
                 }
                 let Some(first) = batches.first() else {
@@ -1306,6 +1302,45 @@ impl Pipeline {
             batch: rows.batch,
             deleted: None,
         }])
+    }
+
+    /// Run the operators `i..end` of a row-wise segment on `rows`, which a wave holds.
+    fn run_segment(&self, i: usize, end: usize, mut rows: Rows, store: &mut StateStore, last: usize) -> Result<Rows> {
+        for j in i..end {
+            rows = self.run_op(&self.ops[j], rows, store, j == last)?;
+            if rows.batch.num_rows() == 0 {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Run a wave through the segment `i..end`: as one batch, whose rows give the same
+    /// result as one at a time, except that DataFusion evaluates an expression on every
+    /// row of a batch where a row-by-row run evaluates it only on the rows that reach it
+    /// (the right side of an `AND` whose left side rejects the row, a `CASE` branch, an
+    /// operator after a filter), and so can fail where no row by row run does. When a
+    /// wave of several rows fails, the writes it made are taken back and its rows run one
+    /// at a time, which gives what a row-by-row run gives: the rows before the failing
+    /// one, and then its error, or no error.
+    fn run_wave(&self, i: usize, end: usize, wave: Rows, store: &mut StateStore, last: usize) -> Result<Vec<Rows>> {
+        let n = wave.batch.num_rows();
+        if n == 1 {
+            return Ok(vec![self.run_segment(i, end, wave, store, last)?]);
+        }
+        store.start_journal();
+        match self.run_segment(i, end, wave.clone(), store, last) {
+            Ok(rows) => {
+                store.keep_journal();
+                Ok(vec![rows])
+            }
+            Err(_) => {
+                store.undo_journal();
+                (0..n)
+                    .map(|row| self.run_segment(i, end, wave.slice(row, 1), store, last))
+                    .collect()
+            }
+        }
     }
 
     /// The consecutive ranges of `rows`, which enter the row-wise segment starting at
@@ -2888,7 +2923,9 @@ mod tests {
         query: &str,
         events: fn(&mut Random, usize, u64) -> Rows,
         state: fn(&StateStore, u64) -> Vec<Option<Vec<u8>>>,
-    ) {
+        min_multi_row_waves: usize,
+    ) -> usize {
+        let mut failed_runs = 0;
         let waved = build_in(tables_sql, query).await;
         assert_eq!(waved.waves.len(), 1, "the chain runs in waves");
         let first = *waved.waves.keys().next().unwrap();
@@ -2912,15 +2949,33 @@ mod tests {
                     waves_seen += 1;
                     multi_row_waves += usize::from(wave.len() > 1);
                 }
-                let a = by_waves.process(input.clone(), &mut store_a).unwrap();
-                let b = by_rows.process(input.clone(), &mut store_b).unwrap();
+                let a = by_waves.process(input.clone(), &mut store_a);
+                let b = by_rows.process(input.clone(), &mut store_b);
                 let rows = |changes: &[Changes]| {
                     (
                         rows_of(changes),
                         changes.iter().map(|c| c.deleted.clone()).collect::<Vec<_>>(),
                     )
                 };
-                assert_eq!(rows(&a), rows(&b), "seed {seed} step {step}: output");
+                match (&a, &b) {
+                    (Ok(a), Ok(b)) => assert_eq!(rows(a), rows(b), "seed {seed} step {step}: output"),
+                    // The same error, after the same writes: the job stops here.
+                    (Err(a), Err(b)) => {
+                        assert_eq!(a.to_string(), b.to_string(), "seed {seed} step {step}: error");
+                        assert_eq!(
+                            state(&store_a, keys),
+                            state(&store_b, keys),
+                            "seed {seed} step {step}: state"
+                        );
+                        failed_runs += 1;
+                        break;
+                    }
+                    _ => panic!(
+                        "seed {seed} step {step}: only one failed: {} / {}",
+                        a.is_err(),
+                        b.is_err()
+                    ),
+                }
                 assert_eq!(
                     state(&store_a, keys),
                     state(&store_b, keys),
@@ -2934,14 +2989,18 @@ mod tests {
             }
         }
         assert!(
-            multi_row_waves > 100,
+            multi_row_waves >= min_multi_row_waves,
             "waves of several rows ran: {multi_row_waves} of {waves_seen}"
         );
+        failed_runs
     }
 
     #[tokio::test]
     async fn waves_give_the_result_of_one_row_at_a_time() {
-        assert_waves_equal_one_row_at_a_time(TABLES, IDENTITY_SHAPED, random_events, tables).await;
+        assert_eq!(
+            assert_waves_equal_one_row_at_a_time(TABLES, IDENTITY_SHAPED, random_events, tables, 100).await,
+            0
+        );
     }
 
     /// Rows with event times, keys of another type than the tables' (INT events, BIGINT
@@ -3025,7 +3084,11 @@ mod tests {
 
     #[tokio::test]
     async fn waves_with_event_times_dropped_rows_and_converted_keys_give_the_result_of_one_row_at_a_time() {
-        assert_waves_equal_one_row_at_a_time(TIMED_TABLES, TIMED_CHAIN, random_timed_events, timed_tables).await;
+        assert_eq!(
+            assert_waves_equal_one_row_at_a_time(TIMED_TABLES, TIMED_CHAIN, random_timed_events, timed_tables, 100)
+                .await,
+            0
+        );
     }
 
     /// A key that fails to compute on a row an earlier filter drops must not fail the
@@ -3081,6 +3144,128 @@ mod tests {
         assert_eq!(out[0].batch.num_rows(), 2);
     }
 
+    fn nums(rows: &[(i64, i64)]) -> Rows {
+        use datafusion::arrow::array::Int64Array as Ints;
+        use datafusion::arrow::datatypes::Field;
+        Rows {
+            batch: RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("k", DataType::Int64, false),
+                    Field::new("d", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(Ints::from(rows.iter().map(|r| r.0).collect::<Vec<_>>())),
+                    Arc::new(Ints::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+                ],
+            )
+            .unwrap(),
+            times: None,
+            watermarks: None,
+        }
+    }
+
+    const NUMS_TABLES: &str = "
+        CREATE TABLE nums (k BIGINT NOT NULL, d BIGINT NOT NULL)
+          WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE TABLE out3 (k BIGINT, a STRING, b STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE STATE TABLE nk (k BIGINT, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+        CREATE STATE TABLE nk2 (k BIGINT, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+    ";
+
+    fn random_nums(rng: &mut Random, rows: usize, keys: u64) -> Rows {
+        const DIVISORS: [i64; 6] = [0, 1, 2, 5, 20, 50];
+        let rows: Vec<(i64, i64)> = (0..rows)
+            .map(|_| (rng.below(keys) as i64, DIVISORS[rng.below(6) as usize]))
+            .collect();
+        nums(&rows)
+    }
+
+    fn nums_tables(store: &StateStore, keys: u64) -> Vec<Option<Vec<u8>>> {
+        let mut out = Vec::new();
+        for table in ["nk", "nk2"] {
+            for k in 0..keys {
+                let key = state::encode(&[ScalarValue::Int64(Some(k as i64))]).unwrap();
+                out.push(store.get(table, &key).unwrap());
+            }
+        }
+        out
+    }
+
+    /// Conditions, values and a filter between the MERGEs, all of which divide by `d`
+    /// (zero in some rows), each guarded by `AND`, `OR` or `CASE`: row by row none of them
+    /// ever divides by zero.
+    fn guarded_chain(unguarded_condition: &str) -> String {
+        format!(
+            "CREATE VIEW looked AS SELECT n.k, n.d, p.v AS prior FROM nums n LEFT JOIN nk2 p ON p.k = n.k;
+             CREATE VIEW first_applied AS MERGE INTO nk AS target USING looked AS source ON target.k = source.k
+               WHEN MATCHED AND {unguarded_condition} THEN UPDATE SET v = CASE WHEN source.d = 0 THEN 'z' ELSE 'u' || CAST(100 / source.d AS STRING) END
+               WHEN MATCHED AND source.d = 0 THEN DELETE
+               WHEN NOT MATCHED AND (source.d = 0 OR 100 / source.d > 2) THEN INSERT (k, v) VALUES (source.k, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             CREATE VIEW kept AS SELECT r.source.k AS k, r.source.d AS d, COALESCE(r.new.v, '-') AS v
+               FROM first_applied r WHERE r.source.d = 0 OR 100 / r.source.d > 4;
+             CREATE VIEW second_applied AS MERGE INTO nk2 AS target USING kept AS source ON target.k = source.k
+               WHEN MATCHED AND source.d <> 0 AND 100 / source.d > 10 THEN UPDATE SET v = source.v
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, source.v)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out3 SELECT r.source.k, r.action, r.new.v FROM second_applied r;"
+        )
+    }
+
+    #[tokio::test]
+    async fn guarded_expressions_give_the_result_of_one_row_at_a_time_in_waves() {
+        let failed = assert_waves_equal_one_row_at_a_time(
+            NUMS_TABLES,
+            &guarded_chain("source.d <> 0 AND 100 / source.d > 3"),
+            random_nums,
+            nums_tables,
+            50,
+        )
+        .await;
+        assert_eq!(failed, 0);
+    }
+
+    /// Where an expression does divide by zero in a row-by-row run, the wave run fails
+    /// on the same batch, with the same error, after the same writes.
+    #[tokio::test]
+    async fn an_expression_that_fails_row_by_row_fails_the_same_way_in_waves() {
+        let failed = assert_waves_equal_one_row_at_a_time(
+            NUMS_TABLES,
+            &guarded_chain("100 / source.d > 3"),
+            random_nums,
+            nums_tables,
+            0,
+        )
+        .await;
+        assert!(failed > 0);
+    }
+
+    /// A condition that guards its own division: row by row the division never runs for
+    /// d = 0, and a batch must not fail because DataFusion evaluates the right side of an
+    /// AND on rows the left side rejects.
+    #[tokio::test]
+    async fn a_self_guarding_condition_does_not_fail_in_a_wave() {
+        let query = "CREATE VIEW applied AS MERGE INTO nk AS target USING nums AS source ON target.k = source.k
+               WHEN MATCHED AND source.d <> 0 AND 100 / source.d > 3 THEN UPDATE SET v = 'big'
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out3 SELECT r.source.k, r.action, r.new.v FROM applied r;";
+        let (mut by_waves, mut by_rows) = (build_in(NUMS_TABLES, query).await, build_in(NUMS_TABLES, query).await);
+        assert_eq!(by_waves.waves.len(), 1);
+        by_rows.waves.clear();
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut store_a, mut store_b) = (
+            StateStore::open(dir_a.path()).unwrap(),
+            StateStore::open(dir_b.path()).unwrap(),
+        );
+        for batch in [vec![(1, 5), (2, 5)], vec![(1, 0), (2, 5)]] {
+            let a = by_waves.process(nums(&batch), &mut store_a).unwrap();
+            let b = by_rows.process(nums(&batch), &mut store_b).unwrap();
+            assert_eq!(rows_of(&a), rows_of(&b));
+        }
+    }
+
     #[tokio::test]
     async fn a_chain_whose_key_is_a_looked_up_value_runs_row_by_row() {
         // The first MERGE's key comes from the lookup of the table the second MERGE
@@ -3130,6 +3315,25 @@ mod tests {
                WHEN NOT MATCHED AND source.stored IS NOT NULL THEN INSERT (k, v) VALUES (source.stored, source.k)
                RETURNING source AS source, old AS old, new AS new, action AS action;
              INSERT INTO out SELECT r.source.k, r.action, r.source.prior, r.new.v FROM second_applied r;",
+        )
+        .await;
+        assert!(chain.waves.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_key_computed_in_a_projection_between_the_operators_runs_row_by_row() {
+        // The lookup of kv2 keeps both MERGEs in one segment; the second key is computed by
+        // a projection between them, so it is not one of the segment's input columns.
+        let chain = build(
+            "CREATE VIEW looked AS SELECT o.k, o.v, o.op, kv2.v AS prior FROM ops o LEFT JOIN kv2 ON kv2.k = o.k;
+             CREATE VIEW first_applied AS MERGE INTO kv AS target USING looked AS source ON target.k = source.k
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             CREATE VIEW decided AS SELECT r.source.k AS k, UPPER(r.source.k) AS uk FROM first_applied r;
+             CREATE VIEW second_applied AS MERGE INTO kv2 AS target USING decided AS source ON target.k = source.uk
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.uk, source.k)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.k, r.action, r.old.v, r.new.v FROM second_applied r;",
         )
         .await;
         assert!(chain.waves.is_empty());
