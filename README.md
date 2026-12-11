@@ -65,7 +65,7 @@ realistic example workloads along the way:
 - **Windows:** `GROUP BY keys, SESSION(INTERVAL ...) AS w` or `TUMBLE(INTERVAL ...)` on a source with `WATERMARK FOR`.
   - Every DataFusion aggregate works, with `ORDER BY`, `FILTER (WHERE ...)` and `DISTINCT`, for example `FIRST_VALUE(x ORDER BY seq)`, `LAST_VALUE`, `ARRAY_AGG`, `COUNT`, `MAX`.
   - Grouped `FIRST_VALUE` and `LAST_VALUE` order by event time first (SQL.md); their own `ORDER BY` only breaks ties, and when everything ties `FIRST_VALUE` keeps the first row to arrive and `LAST_VALUE` the latest.
-  - The window column is a struct: `w.start`, `w.end`. A window is emitted once the watermark reaches its end; its rows' event time is then `end - 1 ms`.
+  - The window column is a struct: `w.start`, `w.end`. A window is emitted once the watermark reaches its end; its rows' event time is then `end - 1 ms`. Its rows reach the operators after it before that watermark, so a window after a window judges them at the earlier watermark, as in Flink.
   - Sessions merge when a row falls within the gap of two of them.
   - A later `GROUP BY` that includes the window column (for example after `UNNEST`) aggregates each window's rows again, emitted when that window is.
   - Each row is judged against the watermark the rows before it set, whatever the fetch size, so a replay gives the same windows. A row behind the watermark still joins a window that is open; a row whose window has already been emitted is late, and is dropped and logged, as in Flink SQL.

@@ -52,6 +52,7 @@ fn rows(ops: &[(&str, Option<&str>, &str)]) -> Rows {
         batch: RecordBatch::try_new(schema, columns).unwrap(),
         times: None,
         watermarks: None,
+        judged: None,
     }
 }
 
