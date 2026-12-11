@@ -1,0 +1,349 @@
+//! Windows add a batch's rows in runs between the rows where the watermark may close a
+//! window. This feeds random event streams, with out-of-order and late events, session
+//! merges and many keys, to a pipeline one row at a time and in batches of several
+//! sizes, and requires identical windows (and order) and identical late-drop counts.
+
+use super::windows::{MIN, SOURCE, pipeline, rows, text};
+use koral::pipeline::Rows;
+use koral::state::StateStore;
+
+/// A small deterministic generator, so a failure names the seed that reproduces it.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// Events (key, value, event time) and the watermark before each, as a source with
+/// `WATERMARK FOR ts AS ts - lag` gives them.
+struct Stream {
+    events: Vec<(String, i64, i64)>,
+    watermarks: Vec<i64>,
+}
+
+fn stream(seed: u64, count: usize, keys: u64, jitter: i64, lag: i64) -> Stream {
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut events = Vec::new();
+    let mut watermarks = Vec::new();
+    let mut now = 0;
+    let mut highest = i64::MIN;
+    for _ in 0..count {
+        now += random.below(8 * 6) as i64 * 10_000;
+        // Event times are in whole 10 s steps, so rows tie on time.
+        let behind = if jitter == 0 {
+            0
+        } else {
+            random.below(jitter as u64 / 10_000) as i64 * 10_000
+        };
+        let time = (now - behind).max(0);
+        watermarks.push(if highest == i64::MIN { i64::MIN } else { highest - lag });
+        highest = highest.max(time);
+        events.push((format!("k{}", random.below(keys)), random.below(20) as i64, time));
+    }
+    Stream { events, watermarks }
+}
+
+/// The rows `events[range]` with their watermarks.
+fn batch(stream: &Stream, range: std::ops::Range<usize>) -> Rows {
+    let events: Vec<(&str, i64, i64)> = stream.events[range.clone()]
+        .iter()
+        .map(|(k, v, t)| (k.as_str(), *v, *t))
+        .collect();
+    Rows {
+        watermarks: Some(datafusion::arrow::array::Int64Array::from(
+            stream.watermarks[range].to_vec(),
+        )),
+        ..rows(&events)
+    }
+}
+
+/// The (keys, out-of-order jitter, watermark lag) of the stream with this seed: few keys
+/// with long out-of-order stretches, and many keys; no lag (rows behind the watermark
+/// are late) and a lag that keeps most rows on time.
+fn shape(seed: u64) -> (u64, i64, i64) {
+    [
+        (3, 2 * 60 * MIN, 0),
+        (40, 45 * MIN, 20 * MIN),
+        (400, 5 * MIN, 0),
+        (1, 3 * 60 * MIN, 10 * MIN),
+        (40, 0, 0),
+        (12, 60 * MIN, 5 * MIN),
+    ][seed as usize - 1]
+}
+
+/// Run `script` over the stream cut into batches of `sizes` (cycled), then let every
+/// window close. Returns what it emitted, in order, and how many rows were late.
+async fn run(script: &str, stream: &Stream, sizes: &[usize]) -> (Vec<String>, u64) {
+    let mut pipeline = pipeline(script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = Vec::new();
+    let (mut at, mut size) = (0, sizes.iter().cycle());
+    while at < stream.events.len() {
+        let end = (at + size.next().unwrap()).min(stream.events.len());
+        out.extend(text(&pipeline.process(batch(stream, at..end), &mut store).unwrap()));
+        at = end;
+    }
+    out.extend(text(&pipeline.advance(i64::MAX, &mut store).unwrap()));
+    (out, pipeline.late_rows())
+}
+
+fn script(window: &str) -> String {
+    format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT, total BIGINT, first_v BIGINT,
+          last_v BIGINT, first_arrived BIGINT, last_arrived BIGINT, distinct_v BIGINT, big BIGINT, vs ARRAY<BIGINT>, dsum DOUBLE, davg DOUBLE, p50 BIGINT,
+          joined STRING, joined_by_time STRING, med BIGINT, all_big BOOLEAN, any_big BOOLEAN, bit_a BIGINT,
+          bit_o BIGINT, bit_x BIGINT, second BIGINT, dec_sum DECIMAL(18, 3), ties ARRAY<BIGINT>, dmin DOUBLE)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, {window} AS w, COUNT(*) AS n, SUM(v) AS total,
+          FIRST_VALUE(v ORDER BY ts) AS first_v, LAST_VALUE(v ORDER BY ts) AS last_v,
+          FIRST_VALUE(v) AS first_arrived, LAST_VALUE(v) AS last_arrived,
+          COUNT(DISTINCT v) AS distinct_v, MAX(v) FILTER (WHERE v > 5) AS big, ARRAY_AGG(v) AS vs,
+          SUM(CAST(v AS DOUBLE) / 7) AS dsum, AVG(CAST(v AS DOUBLE) / 3) AS davg, APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT), 0.5) AS p50,
+          STRING_AGG(CAST(v AS STRING), ',') AS joined,
+          STRING_AGG(CAST(v AS STRING), ',' ORDER BY v % 3, ts) AS joined_by_time, MEDIAN(v) AS med,
+          BOOL_AND(v > 3) AS all_big, BOOL_OR(v > 18) AS any_big, BIT_AND(v + 1) AS bit_a, BIT_OR(v) AS bit_o,
+          BIT_XOR(v) AS bit_x, NTH_VALUE(v, 2) AS second, SUM(CAST(v AS DECIMAL(18, 3)) + CAST(0.125 AS DECIMAL(18, 3))) AS dec_sum,
+          ARRAY_AGG(v ORDER BY v % 3) AS ties, MIN(CAST(v AS DOUBLE) / 7) AS dmin
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, w.end, n, total, first_v, last_v, first_arrived, last_arrived,
+          distinct_v, big, vs, dsum, davg, p50, joined, joined_by_time, med, all_big, any_big, bit_a, bit_o, bit_x,
+          second, dec_sum, ties, dmin FROM windows;"
+    )
+}
+
+/// A continuously updated GROUP BY over the windows as they close.
+fn closed(window: &str) -> String {
+    format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, windows BIGINT, avg_events DOUBLE, total BIGINT, latest TIMESTAMP(3),
+          PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, {window} AS w, COUNT(*) AS n, SUM(v) AS total
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, COUNT(*), AVG(n), SUM(total), MAX(w.end) FROM windows GROUP BY k;"
+    )
+}
+
+/// A GROUP BY over a window column, fed by the windows emitted below it.
+fn regrouped() -> String {
+    format!(
+        "{SOURCE}
+        CREATE TABLE out (s TIMESTAMP(3), keys BIGINT, total BIGINT, first_v BIGINT, vs ARRAY<BIGINT>)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, SUM(v) AS total,
+          FIRST_VALUE(v) AS first_v FROM events GROUP BY k, w;
+        INSERT INTO out SELECT w.start, COUNT(*), SUM(total), FIRST_VALUE(first_v), ARRAY_AGG(total)
+          FROM per_key GROUP BY w;"
+    )
+}
+
+#[tokio::test]
+async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
+    let scripts = [
+        ("session", script("SESSION(INTERVAL '30 minutes')")),
+        ("short session", script("SESSION(INTERVAL '90 seconds')")),
+        ("tumble", script("TUMBLE(INTERVAL '10 minutes')")),
+        ("regrouped", regrouped()),
+        ("closed sessions", closed("SESSION(INTERVAL '30 minutes')")),
+        ("closed tumbles", closed("TUMBLE(INTERVAL '10 minutes')")),
+    ];
+    let (mut late, mut windows) = (0, 0);
+    for (name, script) in &scripts {
+        for seed in 1..=6u64 {
+            let (keys, jitter, lag) = shape(seed);
+            let events = stream(seed, 1500, keys, jitter, lag);
+            let one_by_one = run(script, &events, &[1]).await;
+            for sizes in [&[1500][..], &[7], &[64, 3, 1, 200], &[1000, 1]] {
+                let batched = run(script, &events, sizes).await;
+                assert_eq!(
+                    batched.1, one_by_one.1,
+                    "{name}, seed {seed}, batches {sizes:?}: late rows"
+                );
+                assert_eq!(
+                    batched.0, one_by_one.0,
+                    "{name}, seed {seed}, batches {sizes:?}: windows"
+                );
+            }
+            late += one_by_one.1;
+            windows += one_by_one.0.len();
+        }
+    }
+    // The streams do exercise late rows and many windows.
+    assert!(late > 1000, "late rows: {late}");
+    assert!(windows > 5000, "windows: {windows}");
+}
+
+/// Variances, covariances and DISTINCT sums of floats of sessions that extend and merge,
+/// pinned to what the engine gave when it added rows to windows one at a time (commit
+/// 498f8c6): these aggregates rebuild their state when an empty one is merged into
+/// them, which changes the last digits of their results some of the time, so a window's
+/// results are only the same if the same merges are made. Each stream's output is
+/// pinned as the FNV-1a hash of its lines.
+#[tokio::test]
+async fn float_statistics_of_sessions_are_those_of_adding_rows_one_at_a_time() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), n BIGINT, var DOUBLE, dev DOUBLE, cov DOUBLE, corr DOUBLE,
+          slope DOUBLE, dsum DOUBLE)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          VAR_SAMP(CAST(v AS DOUBLE) / 7) AS var, STDDEV(CAST(v AS DOUBLE) / 3) AS dev,
+          COVAR_SAMP(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS cov,
+          CORR(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS corr,
+          REGR_SLOPE(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS slope,
+          SUM(DISTINCT CAST(v AS DOUBLE) / 7) AS dsum
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, n, var, dev, cov, corr, slope, dsum FROM windows;"
+    );
+    pinned(&script, EXPECTED_STATISTICS).await;
+    // A DISTINCT set of floats is rebuilt in another order by that merge, so its sum
+    // changes in the last digits on its own too.
+    let distinct = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), dsum DOUBLE, davg DOUBLE)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, SESSION(INTERVAL '30 minutes') AS w,
+          SUM(DISTINCT CAST(v AS DOUBLE) / 7) AS dsum, AVG(DISTINCT CAST(v AS DOUBLE) / 7) AS davg
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, dsum, davg FROM windows;"
+    );
+    pinned(&distinct, EXPECTED_DISTINCT).await;
+}
+
+/// Run `script` over the streams of `shape` in several batchings, and require each
+/// stream's number of windows and hash of their lines to be those pinned.
+async fn pinned(script: &str, pins: &[(u64, (usize, u64))]) {
+    for (seed, expected) in pins {
+        let (keys, jitter, lag) = shape(*seed);
+        let events = stream(*seed, 1500, keys, jitter, lag);
+        for sizes in [&[1][..], &[1500], &[37]] {
+            let (out, _) = run(script, &events, sizes).await;
+            let hash = out
+                .iter()
+                .flat_map(|line| line.bytes().chain(*b"\n"))
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                });
+            assert_eq!((out.len(), hash), *expected, "seed {seed}, batches {sizes:?}");
+        }
+    }
+}
+
+/// Per stream seed: the number of windows and the hash of their lines.
+const EXPECTED_DISTINCT: &[(u64, (usize, u64))] = &[
+    (1, (295, 5_992_450_608_663_840_493)),
+    (2, (1264, 2_149_560_348_588_754_822)),
+    (3, (1473, 10_931_967_979_875_837_313)),
+    (4, (45, 14_215_314_860_467_590_399)),
+    (5, (1256, 10_284_158_728_174_939_388)),
+    (6, (868, 12_996_534_791_646_244_011)),
+];
+
+const EXPECTED_STATISTICS: &[(u64, (usize, u64))] = &[
+    (1, (295, 2_253_423_172_868_889_748)),
+    (2, (1264, 385_534_846_059_355_811)),
+    (3, (1473, 15_370_322_669_823_344_676)),
+    (4, (45, 12_690_777_546_302_062_904)),
+    (5, (1256, 1_687_844_895_597_653_047)),
+    (6, (868, 4_642_857_214_982_645_094)),
+];
+
+/// A GROUP BY over a window column refuses a NULL one, before adding any of its rows.
+#[tokio::test]
+async fn a_group_by_over_a_null_window_column_is_refused() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (keys BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, SUM(v) AS total
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT COUNT(*) FROM per_key GROUP BY CASE WHEN total > 5 THEN w END;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    pipeline.process(rows(&[("a", 1, 0), ("b", 9, 1)]), &mut store).unwrap();
+    let error = pipeline.advance(i64::MAX, &mut store).unwrap_err();
+    assert!(error.to_string().contains("window column is NULL"), "{error:#}");
+}
+
+/// Approximate percentiles of sessions that extend and merge, pinned to what the
+/// engine gave when it added rows to windows one at a time (commit 498f8c6), which
+/// rounds its digests in a particular way.
+#[tokio::test]
+async fn approximate_percentiles_of_sessions_are_those_of_adding_rows_one_at_a_time() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), n BIGINT, p10 BIGINT, p50 BIGINT, p90 BIGINT, med BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT) + v, 0.1) AS p10,
+          APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT) + v, 0.5) AS p50,
+          APPROX_PERCENTILE_CONT(CAST(ts AS BIGINT) + v, 0.9) AS p90,
+          APPROX_MEDIAN(CAST(ts AS BIGINT) * 3 + v) AS med
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, n, p10, p50, p90, med FROM windows;"
+    );
+    // One key, rows up to 40 minutes out of order and a close pace: long sessions that
+    // extend and bridge each other, with far more rows than a digest keeps.
+    let events = stream(11, 2500, 1, 40 * MIN, 5 * MIN);
+    let expected = EXPECTED_PERCENTILES;
+    for sizes in [&[1][..], &[2500], &[37]] {
+        let (out, _) = run(&script, &events, sizes).await;
+        assert_eq!(out, expected, "batches {sizes:?}");
+    }
+}
+
+const EXPECTED_PERCENTILES: &[&str] = &[
+    "k0|1970-01-01T00:00:00|527|12184709|63454093|111444644|190362265",
+    "k0|1970-01-02T10:51:40|1419|158869691|296897171|434586056|890691492",
+    "k0|1970-01-06T10:07:30|554|480932761|528774293|579629388|1586322865",
+];
+
+/// A checkpoint taken after the same rows holds the same state, whatever the batches.
+#[tokio::test]
+async fn window_state_after_runs_equals_state_after_a_row_at_a_time() {
+    for (name, script) in [
+        ("session", script("SESSION(INTERVAL '30 minutes')")),
+        ("tumble", script("TUMBLE(INTERVAL '10 minutes')")),
+    ] {
+        let events = stream(7, 1400, 25, 45 * MIN, 5 * MIN);
+        let (mut one, mut many) = (pipeline(&script).await.unwrap(), pipeline(&script).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let (one_dir, many_dir) = (dir.path().join("one"), dir.path().join("many"));
+        std::fs::create_dir_all(&one_dir).unwrap();
+        std::fs::create_dir_all(&many_dir).unwrap();
+        let (mut store_one, mut store_many) = (
+            StateStore::open(&one_dir).unwrap(),
+            StateStore::open(&many_dir).unwrap(),
+        );
+        for at in (0..events.events.len()).step_by(70) {
+            let end = (at + 70).min(events.events.len());
+            let mut singly = Vec::new();
+            for row in at..end {
+                singly.extend(text(
+                    &one.process(batch(&events, row..row + 1), &mut store_one).unwrap(),
+                ));
+            }
+            let together = text(&many.process(batch(&events, at..end), &mut store_many).unwrap());
+            assert_eq!(together, singly, "{name}: emitted by rows {at}..{end}");
+            // Rows are in the same order, as are the stored arrival numbers.
+            assert_eq!(
+                many.snapshot(&mut store_many).unwrap(),
+                one.snapshot(&mut store_one).unwrap(),
+                "{name}: state after row {end}"
+            );
+        }
+    }
+}

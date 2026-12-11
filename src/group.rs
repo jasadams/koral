@@ -946,36 +946,14 @@ impl GroupAggregate {
             .collect::<datafusion::common::Result<Vec<ArrayRef>>>()?;
         let rows = self.converter.convert_columns(&keys)?;
 
-        // Number the batch's groups in order of first appearance.
-        let mut numbers: HashMap<datafusion::arrow::row::Row<'_>, u32, foldhash::fast::RandomState> =
-            HashMap::default();
-        let mut group_of = Vec::with_capacity(n);
-        let mut first = Vec::new();
-        for r in 0..n {
-            let next = numbers.len() as u32;
-            let g = *numbers.entry(rows.row(r)).or_insert_with(|| {
-                first.push(r as u32);
-                next
-            });
-            group_of.push(g);
-        }
-        drop(numbers);
+        // The batch's groups in order of first appearance, and its rows grouped by group,
+        // in arrival order within each.
+        let grouped = crate::window::group_rows(&rows, 0..n);
+        let first: Vec<u32> = grouped.firsts.iter().map(|&r| r as u32).collect();
         let groups = first.len();
-        // The rows grouped by group, in arrival order within each (a counting sort).
-        let mut offsets = vec![0usize; groups + 1];
-        for &g in &group_of {
-            offsets[g as usize + 1] += 1;
-        }
-        for g in 0..groups {
-            offsets[g + 1] += offsets[g];
-        }
-        let mut fill = offsets.clone();
-        let mut order = vec![0u32; n];
-        for (r, &g) in group_of.iter().enumerate() {
-            order[fill[g as usize]] = r as u32;
-            fill[g as usize] += 1;
-        }
-        let order = UInt32Array::from(order);
+        let offsets = grouped.offsets;
+        let group_of = grouped.group_of;
+        let order = UInt32Array::from(grouped.order);
         let inputs = self.aggregates.inputs(batch, times)?;
 
         // Each group's trigger: its last row's event time, or the watermark before that

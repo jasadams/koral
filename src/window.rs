@@ -17,6 +17,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StructArray, UInt32Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -29,6 +30,8 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
 use datafusion::prelude::SessionContext;
 use indexmap::IndexMap;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The type of a window column: `STRUCT<start TIMESTAMP(3), end TIMESTAMP(3)>`.
@@ -128,6 +131,12 @@ pub struct Aggregates {
     /// and the arrival column appended.
     schema: SchemaRef,
     timed: bool,
+    /// Per aggregate: whether adding rows in one call gives the result of adding them
+    /// one at a time (see [`BATCH_INVARIANT`]).
+    batchable: Vec<bool>,
+    /// Whether merging an empty accumulator into each aggregate's changes nothing, so a
+    /// window with no rows can be folded without merging (see `WindowAggregate::fold`).
+    empty_merge_inert: bool,
     /// The arrival sequence of the next row, kept with the window state.
     next_arrival: i64,
 }
@@ -159,6 +168,8 @@ impl Aggregates {
             filters: Vec::new(),
             schema: Arc::new(physical.clone()),
             timed,
+            batchable: Vec::new(),
+            empty_merge_inert: true,
             next_arrival: 0,
         };
         for expr in exprs {
@@ -173,6 +184,21 @@ impl Aggregates {
             .build()?;
             let mut inputs = lowered.aggregate.expressions();
             inputs.extend(lowered.order_bys.iter().map(|o| o.expr.clone()));
+            let name = lowered.aggregate.fun().name();
+            let floats = inputs.iter().try_fold(false, |floats, e| -> Result<bool> {
+                Ok(floats
+                    || matches!(
+                        e.data_type(&out.schema)?,
+                        DataType::Float16 | DataType::Float32 | DataType::Float64
+                    ))
+            })?;
+            let batchable = BATCH_INVARIANT.contains(&name) || (matches!(name, "sum" | "avg") && !floats);
+            // A float sum or average merges an empty state exactly; others (variances,
+            // covariances, approximate percentiles, DISTINCT sets of floats) may rebuild
+            // their state in a way that changes the last digits (a DISTINCT set is
+            // rebuilt in another order).
+            out.empty_merge_inert &= batchable || (matches!(name, "sum" | "avg") && !lowered.aggregate.is_distinct());
+            out.batchable.push(batchable);
             out.funcs.push(lowered.aggregate);
             out.inputs.push(inputs);
             out.filters.push(lowered.filter);
@@ -224,20 +250,6 @@ impl Aggregates {
                 Ok(Inputs { values, filter })
             })
             .collect()
-    }
-
-    /// Add row `row` of the evaluated inputs. A FILTER admits only rows where it is TRUE.
-    fn update(accumulators: &mut [Box<dyn Accumulator>], inputs: &[Inputs], row: usize) -> Result<()> {
-        for (acc, input) in accumulators.iter_mut().zip(inputs) {
-            if let Some(f) = &input.filter
-                && !(f.is_valid(row) && f.value(row))
-            {
-                continue;
-            }
-            let values: Vec<ArrayRef> = input.values.iter().map(|v| v.slice(row, 1)).collect();
-            acc.update_batch(&values)?;
-        }
-        Ok(())
     }
 
     /// Add rows `offset..offset + len` of one aggregate's inputs to its accumulator.
@@ -468,6 +480,28 @@ pub struct WindowAggregate {
     open: IndexMap<Vec<ScalarValue>, Vec<Open>>,
     /// No open window ends before this, so a lower watermark closes nothing.
     earliest_end: i64,
+    /// Row format of the keys, made when the first batch arrives.
+    converter: Option<RowConverter>,
+}
+
+/// An open window while a run of rows is added. Its rows not yet given to the
+/// accumulators wait in `pending`, in input order, and `accumulators` is `None` until
+/// something needs them, so a run costs one update per window, not one per row. The
+/// window's rows, in the order a row-at-a-time add would hold them, are `accumulators`'s
+/// then `pending`.
+struct Building {
+    start: i64,
+    end: i64,
+    accumulators: Option<Accumulators>,
+    pending: Vec<u32>,
+    /// Where `pending` went in the run's reordered inputs, once they are made.
+    span: Option<Range<usize>>,
+}
+
+impl Building {
+    fn has_rows(&self) -> bool {
+        self.accumulators.is_some() || !self.pending.is_empty()
+    }
 }
 
 type Accumulators = Vec<Box<dyn Accumulator>>;
@@ -475,22 +509,152 @@ type Accumulators = Vec<Box<dyn Accumulator>>;
 /// A batch's evaluated keys and aggregate inputs.
 pub struct Prepared {
     keys: Vec<ArrayRef>,
+    /// The keys in row format, to group rows by key.
+    key_rows: Rows,
     inputs: Vec<Inputs>,
     times: Int64Array,
+    /// Where each row's window ends (exclusive).
+    ends: Vec<i64>,
+}
+
+impl Prepared {
+    /// Where row `row`'s window ends (exclusive).
+    pub fn end(&self, row: usize) -> i64 {
+        self.ends[row]
+    }
 }
 
 fn prepare(
     keys: &[Arc<dyn PhysicalExpr>],
+    converter: &mut Option<RowConverter>,
     aggregates: &mut Aggregates,
     batch: &RecordBatch,
     times: &Int64Array,
 ) -> Result<Prepared> {
+    // Keys are compiled with the event times appended (see the pipeline's compile).
+    let keys = evaluate_keys(keys, &crate::event_time::batch_with(batch, times)?)?;
+    if converter.is_none() {
+        let fields = keys.iter().map(|k| SortField::new(k.data_type().clone())).collect();
+        *converter = Some(RowConverter::new(fields)?);
+    }
+    let key_rows = converter.as_ref().expect("set above").convert_columns(&keys)?;
     Ok(Prepared {
-        // Keys are compiled with the event times appended (see the pipeline's compile).
-        keys: evaluate_keys(keys, &crate::event_time::batch_with(batch, times)?)?,
+        keys,
+        key_rows,
         inputs: aggregates.evaluate_inputs(batch, Some(times))?,
         times: times.clone(),
+        ends: Vec::new(),
     })
+}
+
+/// A run of rows grouped by key.
+pub(crate) struct Grouped {
+    /// Each group's first row, in order of first appearance.
+    pub(crate) firsts: Vec<usize>,
+    /// The run's rows grouped by group, in input order within each (a counting sort).
+    pub(crate) order: Vec<u32>,
+    /// Group `g`'s rows are `order[offsets[g]..offsets[g + 1]]`.
+    pub(crate) offsets: Vec<usize>,
+    /// Each row of the run's group, in run order.
+    pub(crate) group_of: Vec<u32>,
+}
+
+/// Group a run's rows by key (a counting sort).
+pub(crate) fn group_rows(rows: &Rows, run: Range<usize>) -> Grouped {
+    let mut numbers: HashMap<datafusion::arrow::row::Row<'_>, u32, foldhash::fast::RandomState> = HashMap::default();
+    let mut group_of = Vec::with_capacity(run.len());
+    let mut firsts = Vec::new();
+    for r in run.clone() {
+        let next = numbers.len() as u32;
+        let g = *numbers.entry(rows.row(r)).or_insert_with(|| {
+            firsts.push(r);
+            next
+        });
+        group_of.push(g);
+    }
+    let groups = firsts.len();
+    let mut offsets = vec![0usize; groups + 1];
+    for &g in &group_of {
+        offsets[g as usize + 1] += 1;
+    }
+    for g in 0..groups {
+        offsets[g + 1] += offsets[g];
+    }
+    let mut fill = offsets.clone();
+    let mut order = vec![0u32; run.len()];
+    for (r, &g) in run.zip(&group_of) {
+        order[fill[g as usize]] = r as u32;
+        fill[g as usize] += 1;
+    }
+    Grouped {
+        firsts,
+        order,
+        offsets,
+        group_of,
+    }
+}
+
+/// Aggregates whose result does not depend on how rows are split into update calls,
+/// whatever their input type. Any other aggregate is fed one row at a time: a sum of
+/// floats depends on the order of its additions, an approximate percentile on how its
+/// digest was fed, and so on, and a window's result must not depend on how rows were
+/// batched.
+const BATCH_INVARIANT: &[&str] = &[
+    "count",
+    "min",
+    "max",
+    "first_value",
+    "last_value",
+    "array_agg",
+    "string_agg",
+    "bool_and",
+    "bool_or",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "median",
+    "nth_value",
+];
+
+/// Add rows `offset..offset + len` of aggregate `a`'s inputs, with the result of adding
+/// them one at a time: one call where the aggregate is batchable, otherwise one call per
+/// row.
+fn update_in_order(
+    aggregates: &Aggregates,
+    a: usize,
+    acc: &mut Box<dyn Accumulator>,
+    input: &Inputs,
+    offset: usize,
+    len: usize,
+) -> Result<()> {
+    if aggregates.batchable[a] {
+        return Aggregates::update_one(acc, input, offset, len);
+    }
+    for row in offset..offset + len {
+        Aggregates::update_one(acc, input, row, 1)?;
+    }
+    Ok(())
+}
+
+/// Add `rows` of the evaluated inputs to `accumulators`, in order.
+fn update_rows(
+    aggregates: &Aggregates,
+    accumulators: &mut [Box<dyn Accumulator>],
+    inputs: &[Inputs],
+    rows: &[u32],
+) -> Result<()> {
+    let indices = UInt32Array::from(rows.to_vec());
+    for (a, (acc, input)) in accumulators.iter_mut().zip(inputs).enumerate() {
+        update_in_order(
+            aggregates,
+            a,
+            acc,
+            &Aggregates::take_input(input, &indices)?,
+            0,
+            rows.len(),
+        )?;
+    }
+    Ok(())
 }
 
 /// A GROUP BY that includes a window column.
@@ -504,6 +668,8 @@ pub struct WindowGroupBy {
     groups: IndexMap<Vec<ScalarValue>, (i64, Accumulators)>,
     /// No group's window ends before this, so a lower watermark closes nothing.
     earliest_end: i64,
+    /// Row format of the keys, made when the first batch arrives.
+    converter: Option<RowConverter>,
 }
 
 fn key_of(arrays: &[ArrayRef], row: usize) -> Result<Vec<ScalarValue>> {
@@ -591,41 +757,136 @@ impl WindowAggregate {
             schema,
             open: IndexMap::new(),
             earliest_end: i64::MAX,
+            converter: None,
         }
     }
 
     /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
     pub fn prepare(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Prepared> {
-        prepare(&self.keys, &mut self.aggregates, batch, times)
+        let mut prepared = prepare(&self.keys, &mut self.converter, &mut self.aggregates, batch, times)?;
+        prepared.ends = (0..times.len()).map(|r| self.window_of(times.value(r)).1).collect();
+        Ok(prepared)
     }
 
-    /// Add one prepared row. Returns false if it is late and was dropped.
-    pub fn add(&mut self, prepared: &Prepared, row: usize, watermark: i64) -> Result<bool> {
-        let time = prepared.times.value(row);
-        let key = key_of(&prepared.keys, row)?;
-        let (start, end) = match self.kind {
+    /// The window (start, exclusive end) a row at event time `time` would form.
+    fn window_of(&self, time: i64) -> (i64, i64) {
+        match self.kind {
             WindowKind::Session { gap } => (time, time.saturating_add(gap)),
             WindowKind::Tumble { size } => {
                 let start = time - time.rem_euclid(size);
                 (start, start + size)
             }
-        };
-        // As in Flink, a row is late only when the window it would belong to has
-        // already closed: its own window has ended and it joins no open window (open
-        // windows have not ended, as closed ones are emitted when the watermark moves).
-        let joins_open = self
-            .open
-            .get(&key)
-            .is_some_and(|windows| windows.iter().any(|w| w.start < end && start < w.end));
-        if end - 1 <= watermark && !joins_open {
-            return Ok(false);
         }
-        let windows = self.open.entry(key).or_default();
-        // Sessions that overlap the new row's window merge with it.
-        let mut window = Open {
+    }
+
+    /// Add the prepared rows `run`, each judged against the watermark in `judged` at its
+    /// own index, with the same result as adding them one at a time in order. Returns
+    /// how many were late and dropped.
+    ///
+    /// A key's windows depend only on the key's own rows, so each key's rows are placed
+    /// in input order, merging sessions as they would be one at a time, and each window
+    /// then takes its rows in one update.
+    pub fn add_run(&mut self, prepared: &Prepared, run: Range<usize>, judged: &[i64]) -> Result<usize> {
+        let grouped = group_rows(&prepared.key_rows, run);
+        let mut late = 0;
+        let mut earliest_end = self.earliest_end;
+        // Per key: its windows, and (for a key new to `open`) where its first kept row is.
+        let mut keys = Vec::with_capacity(grouped.firsts.len());
+        let mut windows_of = Vec::with_capacity(grouped.firsts.len());
+        for (g, &first) in grouped.firsts.iter().enumerate() {
+            let key = key_of(&prepared.keys, first)?;
+            let existing = self.open.get_index_of(&key);
+            let mut windows: Vec<Building> = match existing {
+                Some(at) => std::mem::take(self.open.get_index_mut(at).expect("just found").1)
+                    .into_iter()
+                    .map(|w| Building {
+                        start: w.start,
+                        end: w.end,
+                        accumulators: Some(w.accumulators),
+                        pending: Vec::new(),
+                        span: None,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let mut first_kept = None;
+            for &row in &grouped.order[grouped.offsets[g]..grouped.offsets[g + 1]] {
+                let row = row as usize;
+                let (start, end) = self.window_of(prepared.times.value(row));
+                // As in Flink, a row is late only when the window it would belong to has
+                // already closed: its own window has ended and it joins no open window
+                // (open windows have not ended, as closed ones are emitted when the
+                // watermark moves).
+                let joins_open = windows.iter().any(|w| w.start < end && start < w.end);
+                if end - 1 <= judged[row] && !joins_open {
+                    late += 1;
+                    continue;
+                }
+                first_kept.get_or_insert(row);
+                // As one row at a time, the earliest end counts each row's merged window.
+                earliest_end = earliest_end.min(self.place(&mut windows, prepared, start, end, row as u32)?);
+            }
+            keys.push((key, existing, first_kept));
+            windows_of.push(windows);
+        }
+        // Give each window its rows: one pass over all of them per aggregate.
+        let mut order = Vec::new();
+        for windows in &mut windows_of {
+            for w in windows.iter_mut().filter(|w| !w.pending.is_empty()) {
+                w.span = Some(order.len()..order.len() + w.pending.len());
+                order.append(&mut w.pending);
+            }
+        }
+        let indices = UInt32Array::from(order);
+        let inputs = prepared
+            .inputs
+            .iter()
+            .map(|input| Aggregates::take_input(input, &indices))
+            .collect::<Result<Vec<_>>>()?;
+        let mut fresh = Vec::new();
+        for ((key, existing, first_kept), windows) in keys.into_iter().zip(windows_of) {
+            let mut open = Vec::with_capacity(windows.len());
+            for w in windows {
+                let mut accumulators = match w.accumulators {
+                    Some(a) => a,
+                    None => self.aggregates.accumulators()?,
+                };
+                if let Some(span) = w.span {
+                    for (a, (acc, input)) in accumulators.iter_mut().zip(&inputs).enumerate() {
+                        update_in_order(&self.aggregates, a, acc, input, span.start, span.len())?;
+                    }
+                }
+                open.push(Open {
+                    start: w.start,
+                    end: w.end,
+                    accumulators,
+                });
+            }
+            match existing {
+                Some(at) => *self.open.get_index_mut(at).expect("kept").1 = open,
+                None if first_kept.is_some() => fresh.push((first_kept, key, open)),
+                None => {}
+            }
+        }
+        self.earliest_end = earliest_end;
+        // A key enters `open` where its first kept row would have put it.
+        fresh.sort_by_key(|(first_kept, ..)| *first_kept);
+        for (_, key, open) in fresh {
+            self.open.insert(key, open);
+        }
+        Ok(late)
+    }
+
+    /// Place row `row`, whose window is `start..end`, among a key's windows as one
+    /// row-at-a-time add does: the windows it overlaps merge with it (and with each
+    /// other as the merged window grows), and it joins the merged window last.
+    fn place(&self, windows: &mut Vec<Building>, prepared: &Prepared, start: i64, end: i64, row: u32) -> Result<i64> {
+        let mut window = Building {
             start,
             end,
-            accumulators: self.aggregates.accumulators()?,
+            accumulators: None,
+            pending: Vec::new(),
+            span: None,
         };
         let mut i = 0;
         while i < windows.len() {
@@ -634,24 +895,64 @@ impl WindowAggregate {
                 let other = windows.remove(i);
                 // Fold the later window into the earlier one, so rows stay in order for
                 // FIRST_VALUE/LAST_VALUE without ORDER BY.
-                let (mut first, mut second) = if other.start <= window.start {
+                let (first, second) = if other.start <= window.start {
                     (other, window)
                 } else {
                     (window, other)
                 };
-                Aggregates::merge(&mut first.accumulators, &mut second.accumulators)?;
-                first.start = first.start.min(second.start);
-                first.end = first.end.max(second.end);
-                window = first;
+                window = self.fold(first, second, prepared)?;
             } else {
                 i += 1;
             }
         }
-        Aggregates::update(&mut window.accumulators, &prepared.inputs, row)?;
-        self.earliest_end = self.earliest_end.min(window.end);
+        window.pending.push(row);
+        let merged_end = window.end;
         windows.push(window);
         windows.sort_by_key(|w| w.start);
-        Ok(true)
+        Ok(merged_end)
+    }
+
+    /// A window's accumulators, with its waiting rows added.
+    fn settle(&self, window: Building, prepared: &Prepared) -> Result<Accumulators> {
+        let mut accumulators = match window.accumulators {
+            Some(a) => a,
+            None => self.aggregates.accumulators()?,
+        };
+        update_rows(&self.aggregates, &mut accumulators, &prepared.inputs, &window.pending)?;
+        Ok(accumulators)
+    }
+
+    /// Fold `second` into `first`: the rows of `first`, then those of `second`.
+    fn fold(&self, mut first: Building, mut second: Building, prepared: &Prepared) -> Result<Building> {
+        let start = first.start.min(second.start);
+        let end = first.end.max(second.end);
+        // A window with no rows is the new row's, which is empty until the row is added.
+        // Folding it merges an empty accumulator, which for some aggregates changes the
+        // state a little; where it changes nothing, the merge is skipped.
+        if self.aggregates.empty_merge_inert {
+            if !second.has_rows() {
+                first.start = start;
+                first.end = end;
+                return Ok(first);
+            }
+            if !first.has_rows() {
+                second.start = start;
+                second.end = end;
+                return Ok(second);
+            }
+        }
+        // Each side's accumulators take its waiting rows, then they merge, as when each
+        // side was added to one row at a time.
+        let mut into = self.settle(first, prepared)?;
+        let mut from = self.settle(second, prepared)?;
+        Aggregates::merge(&mut into, &mut from)?;
+        Ok(Building {
+            start,
+            end,
+            accumulators: Some(into),
+            pending: Vec::new(),
+            span: None,
+        })
     }
 
     /// The lowest watermark that may close a window.
@@ -746,27 +1047,52 @@ impl WindowGroupBy {
             schema,
             groups: IndexMap::new(),
             earliest_end: i64::MAX,
+            converter: None,
         }
     }
 
     /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
     pub fn prepare(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Prepared> {
-        prepare(&self.keys, &mut self.aggregates, batch, times)
+        let mut prepared = prepare(&self.keys, &mut self.converter, &mut self.aggregates, batch, times)?;
+        let ends = (0..batch.num_rows())
+            .map(|r| {
+                let value = ScalarValue::try_from_array(&prepared.keys[self.window_key], r)?;
+                if value.is_null() {
+                    bail!("a GROUP BY window column is NULL");
+                }
+                window_end(&value)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        prepared.ends = ends;
+        Ok(prepared)
     }
 
-    /// Add one prepared row.
-    pub fn add(&mut self, prepared: &Prepared, row: usize) -> Result<()> {
-        let key = key_of(&prepared.keys, row)?;
-        if key[self.window_key].is_null() {
-            bail!("a GROUP BY window column is NULL");
+    /// Add the prepared rows `run`: each group's rows in one update, in input order.
+    pub fn add_run(&mut self, prepared: &Prepared, run: Range<usize>) -> Result<()> {
+        let grouped = group_rows(&prepared.key_rows, run);
+        let mut ids = Vec::with_capacity(grouped.firsts.len());
+        for &first in &grouped.firsts {
+            let key = key_of(&prepared.keys, first)?;
+            let end = prepared.end(first);
+            let id = match self.groups.get_index_of(&key) {
+                Some(id) => id,
+                None => {
+                    self.earliest_end = self.earliest_end.min(end);
+                    self.groups.insert_full(key, (end, self.aggregates.accumulators()?)).0
+                }
+            };
+            ids.push(id);
         }
-        if !self.groups.contains_key(&key) {
-            let end = window_end(&key[self.window_key])?;
-            self.earliest_end = self.earliest_end.min(end);
-            self.groups.insert(key.clone(), (end, self.aggregates.accumulators()?));
+        let indices = UInt32Array::from(grouped.order);
+        for (a, input) in prepared.inputs.iter().enumerate() {
+            let input = Aggregates::take_input(input, &indices)?;
+            for (g, &id) in ids.iter().enumerate() {
+                let (_, accumulators) = self.groups.get_index_mut(id).expect("added above").1;
+                let (offset, len) = (grouped.offsets[g], grouped.offsets[g + 1] - grouped.offsets[g]);
+                update_in_order(&self.aggregates, a, &mut accumulators[a], &input, offset, len)?;
+            }
         }
-        let (_, accumulators) = self.groups.get_mut(&key).unwrap();
-        Aggregates::update(accumulators, &prepared.inputs, row)
+        Ok(())
     }
 
     /// The lowest watermark that may close a window.
