@@ -124,6 +124,37 @@ fn script(window: &str) -> String {
     )
 }
 
+/// A session a late row bridges: `NTH_VALUE`, `ARRAY_AGG` and `STRING_AGG` without an
+/// `ORDER BY` list its rows in arrival order, the same for every batching.
+#[tokio::test]
+async fn a_bridged_session_lists_its_rows_in_arrival_order_for_every_batching() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT, second BIGINT, vs STRING, joined STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          NTH_VALUE(v, 2) AS second, ARRAY_TO_STRING(ARRAY_AGG(v), ',') AS vs,
+          STRING_AGG(CAST(v AS STRING), ',') AS joined
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n, second, vs, joined FROM w;"
+    );
+    // A row at 45 minutes, then one at 10, then one at 30 that bridges them.
+    let stream = Stream {
+        events: vec![
+            ("k0".to_string(), 1, 45 * MIN),
+            ("k0".to_string(), 2, 10 * MIN),
+            ("k0".to_string(), 3, 30 * MIN),
+        ],
+        // No row is late: the watermark stays before them until the end.
+        watermarks: vec![i64::MIN, i64::MIN, i64::MIN],
+    };
+    for sizes in [&[1][..], &[3], &[2, 1], &[1, 2]] {
+        let (out, late) = run(&script, &stream, sizes).await;
+        assert_eq!(out, ["k0|3|2|1,2,3|1,2,3"], "batches {sizes:?}");
+        assert_eq!(late, 0, "batches {sizes:?}");
+    }
+}
+
 /// A continuously updated GROUP BY over the windows as they close.
 fn closed(window: &str) -> String {
     format!(
@@ -202,11 +233,12 @@ async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
 }
 
 /// Variances, covariances and DISTINCT sums of floats of sessions that extend and merge,
-/// pinned to what the engine gave when it added rows to windows one at a time (commit
-/// 498f8c6): these aggregates rebuild their state when an empty one is merged into
-/// them, which changes the last digits of their results some of the time, so a window's
-/// results are only the same if the same merges are made. Each stream's output is
-/// pinned as the FNV-1a hash of its lines.
+/// pinned to what the engine gave when it added rows to windows one at a time: the
+/// variances and covariances rebuild their state when an empty one is merged into them,
+/// which changes the last digits of their results some of the time, so a window's results
+/// are only the same if the same merges are made; a DISTINCT float sum is taken in its
+/// values' own order (KOR-77), so it is the same whatever the merges. Each stream's output
+/// is pinned as the FNV-1a hash of its lines.
 #[tokio::test]
 async fn float_statistics_of_sessions_are_those_of_adding_rows_one_at_a_time() {
     let script = format!(
@@ -224,8 +256,8 @@ async fn float_statistics_of_sessions_are_those_of_adding_rows_one_at_a_time() {
         INSERT INTO out SELECT k, w.start, n, var, dev, cov, corr, slope, dsum FROM windows;"
     );
     pinned(&script, EXPECTED_STATISTICS).await;
-    // A DISTINCT set of floats is rebuilt in another order by that merge, so its sum
-    // changes in the last digits on its own too.
+    // A DISTINCT set of floats is summed in the values' own order (KOR-77), so it is the
+    // same whatever order a merge rebuilds it in.
     let distinct = format!(
         "{SOURCE}
         CREATE TABLE out (k STRING, s TIMESTAMP(3), dsum DOUBLE, davg DOUBLE)
@@ -259,21 +291,30 @@ async fn pinned(script: &str, pins: &[(u64, (usize, u64))]) {
 
 /// Per stream seed: the number of windows and the hash of their lines.
 const EXPECTED_DISTINCT: &[(u64, (usize, u64))] = &[
-    (1, (295, 5_992_450_608_663_840_493)),
-    (2, (1264, 2_149_560_348_588_754_822)),
+    (1, (295, 4_166_038_274_167_311_884)),
+    (2, (1264, 15_820_187_264_647_138_942)),
     (3, (1473, 10_931_967_979_875_837_313)),
-    (4, (45, 14_215_314_860_467_590_399)),
-    (5, (1256, 10_284_158_728_174_939_388)),
-    (6, (868, 12_996_534_791_646_244_011)),
+    (4, (45, 16_282_916_018_414_396_576)),
+    (5, (1256, 7_875_423_818_582_374_612)),
+    (6, (868, 15_753_100_672_830_645_947)),
+];
+
+const EXPECTED_STATISTICS_WITHOUT_DISTINCT: &[(u64, (usize, u64))] = &[
+    (1, (295, 14_205_321_863_676_632_565)),
+    (2, (1264, 17_625_442_113_114_256_078)),
+    (3, (1473, 6_392_289_389_225_647_830)),
+    (4, (45, 15_347_214_262_109_764_965)),
+    (5, (1256, 5_631_288_470_645_649_997)),
+    (6, (868, 4_561_794_844_902_951_366)),
 ];
 
 const EXPECTED_STATISTICS: &[(u64, (usize, u64))] = &[
-    (1, (295, 2_253_423_172_868_889_748)),
-    (2, (1264, 385_534_846_059_355_811)),
+    (1, (295, 12_386_175_286_981_454_149)),
+    (2, (1264, 13_260_059_180_156_979_105)),
     (3, (1473, 15_370_322_669_823_344_676)),
-    (4, (45, 12_690_777_546_302_062_904)),
-    (5, (1256, 1_687_844_895_597_653_047)),
-    (6, (868, 4_642_857_214_982_645_094)),
+    (4, (45, 13_248_448_728_539_430_255)),
+    (5, (1256, 12_564_027_398_022_966_877)),
+    (6, (868, 16_993_967_447_056_847_582)),
 ];
 
 /// A GROUP BY over a window column refuses a NULL one, before adding any of its rows.
@@ -427,4 +468,128 @@ async fn restored_windows_close_as_they_would_without_the_restart() {
         );
         assert_eq!(out_restart, out_first, "{name}: windows and order");
     }
+}
+
+/// A window's DISTINCT aggregates keep their fixed-order state (a list of the values)
+/// across a checkpoint and restart, so the window's row is the uninterrupted run's.
+#[tokio::test]
+async fn a_windows_distinct_aggregates_are_the_same_after_a_restart() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT, dsum DOUBLE, davg DOUBLE, dvar DOUBLE, ds STRING, dstr STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          SUM(DISTINCT CAST(v AS DOUBLE) / 7) AS dsum, AVG(DISTINCT CAST(v AS DOUBLE) / 7) AS davg,
+          VAR_SAMP(DISTINCT CAST(v AS DOUBLE) / 7) AS dvar,
+          ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(v AS STRING)), ',') AS ds,
+          STRING_AGG(DISTINCT CAST(v AS STRING), ',') AS dstr
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n, dsum, davg, dvar, ds, dstr FROM w;"
+    );
+    let first = [("a", 1, 0), ("a", 3, MIN)];
+    let second = [("a", 5, 2 * MIN), ("a", 7, 3 * MIN)];
+    let mut whole = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    whole.process(rows(&[first, second].concat()), &mut store).unwrap();
+    let expected = text(&whole.advance(i64::MAX, &mut store).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut first_run = pipeline(&script).await.unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        first_run.process(rows(&first), &mut store).unwrap();
+        let meta = first_run.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut restored = pipeline(&script).await.unwrap();
+    restored.restore(&store).unwrap();
+    restored.process(rows(&second), &mut store).unwrap();
+    assert_eq!(
+        text(&restored.advance(i64::MAX, &mut store).unwrap()),
+        expected,
+        "the restarted window's DISTINCT aggregates"
+    );
+}
+
+mod broker {
+    use crate::kafka::{broker, produce_json, read_all, run_bounded, run_then_stop, topic};
+    use koral::kafka::Client;
+
+    fn job(input: &str, output: &str, bounded: bool) -> String {
+        let b = broker();
+        let bounded = if bounded {
+            ", 'scan.bounded.mode' = 'latest-offset'"
+        } else {
+            ""
+        };
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, d DOUBLE, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, dvar DOUBLE, dvarp DOUBLE,
+               ds STRING, dstr STRING)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w,
+               SUM(DISTINCT d) AS dsum, AVG(DISTINCT d) AS davg,
+               VAR_SAMP(DISTINCT d) AS dvar, VAR_POP(DISTINCT d) AS dvarp,
+               ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(d AS STRING)), ',') AS ds,
+               STRING_AGG(DISTINCT CAST(d AS STRING), ',') AS dstr
+               FROM events GROUP BY k, w;
+             INSERT INTO out SELECT k, dsum, davg, dvar, dvarp, ds, dstr FROM w;"
+        )
+    }
+
+    fn event(d: f64, minute: u32) -> serde_json::Value {
+        serde_json::json!({
+            "k": "a", "d": d,
+            "ts": format!("2026-12-09T10:{minute:02}:00"),
+        })
+    }
+
+    /// A window's DISTINCT aggregates give the row an uninterrupted run gives after the
+    /// job stops with the session open and resumes.
+    #[tokio::test]
+    async fn a_windows_distinct_aggregates_survive_a_broker_restart() {
+        let client = Client::new(&broker());
+        let events = [event(0.1, 0), event(1e16, 10), event(-1e16, 20), event(3.25, 30)];
+        // The uninterrupted run.
+        let (whole_input, whole_output) = (topic("events"), topic("windows"));
+        produce_json(&client, &whole_input, &events).await;
+        let dir = tempfile::tempdir().unwrap();
+        run_bounded(&job(&whole_input, &whole_output, true), dir.path()).await;
+        let whole = read_all(&client, &whole_output).await;
+        assert_eq!(whole.len(), 1, "one session");
+        // Stopped with the session open after two rows, restarted for the rest.
+        let (input, output) = (topic("events"), topic("windows"));
+        produce_json(&client, &input, &events[..2]).await;
+        let dir = tempfile::tempdir().unwrap();
+        run_then_stop(&job(&input, &output, false), dir.path(), 2).await;
+        assert!(read_all(&client, &output).await.is_empty(), "the session is still open");
+        produce_json(&client, &input, &events[2..]).await;
+        run_bounded(&job(&input, &output, true), dir.path()).await;
+        assert_eq!(read_all(&client, &output).await, whole);
+    }
+}
+
+/// The variance, covariance, correlation and regression columns of the statistics script
+/// are the ones the engine has always given: re-pinning the DISTINCT sum above must not
+/// hide a change in them.
+#[tokio::test]
+async fn float_statistics_without_the_distinct_sum_are_unchanged() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), n BIGINT, var DOUBLE, dev DOUBLE, cov DOUBLE,
+          corr DOUBLE, slope DOUBLE)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          VAR_SAMP(CAST(v AS DOUBLE) / 7) AS var, STDDEV(CAST(v AS DOUBLE) / 3) AS dev,
+          COVAR_SAMP(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS cov,
+          CORR(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS corr,
+          REGR_SLOPE(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS slope
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, n, var, dev, cov, corr, slope FROM windows;"
+    );
+    pinned(&script, EXPECTED_STATISTICS_WITHOUT_DISTINCT).await;
 }

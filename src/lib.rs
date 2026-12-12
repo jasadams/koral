@@ -6,6 +6,7 @@
 
 pub mod clock;
 pub mod connector;
+pub mod distinct;
 pub mod event_time;
 pub mod group;
 pub mod job;

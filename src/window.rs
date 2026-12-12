@@ -3,7 +3,11 @@
 //! `GROUP BY keys, SESSION(INTERVAL '30 minutes')` (or `TUMBLE(...)`) groups rows into
 //! windows by their event time. A window's aggregates use DataFusion's own
 //! accumulators, so `FIRST_VALUE(x ORDER BY y) FILTER (WHERE ...)`, `ARRAY_AGG` and the
-//! rest behave exactly as in DataFusion. A window is emitted once the watermark passes
+//! rest behave exactly as in DataFusion, except a `DISTINCT` float `SUM`, `AVG` or
+//! variance and `ARRAY_AGG`/`STRING_AGG(DISTINCT ...)` without an `ORDER BY`, which
+//! combine their values in a fixed order
+//! ([`crate::distinct`]) so a restart or a merge cannot change them. A window is emitted
+//! once the watermark passes
 //! its end. A row behind the watermark still joins a window that is open; a row whose
 //! window has already been emitted is late and is dropped, as in Flink SQL. The window column is a struct `{start, end}` (`window.start`,
 //! `window.end`), and an emitted row's event time is `end - 1 ms`, as in Flink.
@@ -25,8 +29,8 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{
-    Accumulator, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr as Sort,
-    Volatility,
+    Accumulator, ColumnarValue, DistinctHandling, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    SortExpr as Sort, Volatility,
 };
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
@@ -124,6 +128,18 @@ pub fn window_kind(expr: &Expr) -> Result<Option<WindowKind>> {
 const EVENT_TIME: &str = crate::event_time::COLUMN;
 const ARRIVAL: &str = "__koral_arrival";
 
+/// What ordering [`order_rows`] gave an aggregate, for the stored definition: `arrived`
+/// refuses state written before it; `nth_ordered` describes state KOR-71 already wrote.
+#[derive(Default, Clone, Copy)]
+struct Ordering {
+    /// It now takes its rows in arrival order without being asked to (a collection or
+    /// `NTH_VALUE` without an `ORDER BY`), so its state holds arrival numbers.
+    arrived: bool,
+    /// It is a `NTH_VALUE` with an `ORDER BY` of its own, whose state has held the arrival
+    /// number last since KOR-71: state written then is still read.
+    nth_ordered: bool,
+}
+
 /// The ordering a `NTH_VALUE` accumulator needs its rows in: the positions of its
 /// `ORDER BY` values among its inputs, how they sort, and the rows it can still need.
 struct SortedInput {
@@ -159,8 +175,18 @@ pub struct Aggregates {
     /// appended to as rows arrive (see [`Self::combination_batchable`]).
     order_sensitive: Vec<bool>,
     /// Per aggregate: the order its rows must be added in when its accumulator takes
-    /// them sorted (`NTH_VALUE` with an `ORDER BY`).
+    /// them sorted (a `NTH_VALUE`, always ordered by its own `ORDER BY` then arrival).
     sorted: Vec<Option<SortedInput>>,
+    /// Whether any aggregate takes its rows in arrival order without being asked to
+    /// ([`order_rows`]): its state holds their arrival numbers, so state stored before
+    /// that is refused (see `pipeline`'s stored definition).
+    arrival_ordered: bool,
+    /// Whether any `NTH_VALUE` has an `ORDER BY` of its own, whose ordering state has held
+    /// the arrival number since KOR-71 (state stored before that is refused too).
+    nth_ordered: bool,
+    /// Per aggregate: Koral's fixed-order accumulator for a `DISTINCT` aggregate whose
+    /// result depends on the order its values are combined in ([`crate::distinct`]).
+    ordered: Vec<Option<crate::distinct::Spec>>,
     /// Whether merging an empty accumulator into each aggregate's changes nothing, so a
     /// window with no rows can be folded without merging (see `WindowAggregate::fold`).
     empty_merge_inert: bool,
@@ -198,11 +224,17 @@ impl Aggregates {
             batchable: Vec::new(),
             order_sensitive: Vec::new(),
             sorted: Vec::new(),
+            arrival_ordered: false,
+            nth_ordered: false,
+            ordered: Vec::new(),
             empty_merge_inert: true,
             next_arrival: 0,
         };
         for expr in exprs {
-            let expr = crate::event_time::bind(order_rows(expr, timed)?)?;
+            let (expr, ordering) = order_rows(expr, timed)?;
+            out.arrival_ordered |= ordering.arrived;
+            out.nth_ordered |= ordering.nth_ordered;
+            let expr = crate::event_time::bind(expr)?;
             let lowered = LoweredAggregateBuilder::new(
                 &expr,
                 &input,
@@ -212,26 +244,97 @@ impl Aggregates {
             )
             .build()?;
             let name = lowered.aggregate.fun().name();
+            // An accumulator that does not implement DISTINCT either returns the
+            // non-distinct answer (APPROX_PERCENTILE_CONT) or fails when its first row
+            // arrives (STDDEV, COVAR_*, CORR, REGR_*, APPROX_MEDIAN, NTH_VALUE). DataFusion
+            // says which; refuse every one before the job runs rather than pretend
+            // (AGENTS.md).
+            if lowered.aggregate.is_distinct()
+                && lowered.aggregate.fun().distinct_handling() == DistinctHandling::Unsupported
+            {
+                bail!(
+                    "{}(DISTINCT ...) is not supported: it cannot compute a distinct result",
+                    name.to_uppercase()
+                );
+            }
+            // DataFusion leaves the first and last values at DistinctHandling::Sensitive
+            // although their accumulators never read DISTINCT. Deduplicating the rows first
+            // would remove one of two rows with the same value, and which one survives is
+            // unspecified, so either the first or the last row in Koral's order (event time
+            // first when the source declares it, then its own ORDER BY and arrival) can be
+            // the one dropped. Refuse both rather than return a row deduplication would not
+            // have picked. ANY_VALUE needs no refusal: any of the values is a valid answer,
+            // deduplicated or not.
+            if matches!(name, "first_value" | "last_value") && lowered.aggregate.is_distinct() {
+                bail!(
+                    "{}(DISTINCT ...) is not supported: it cannot compute a distinct result",
+                    name.to_uppercase()
+                );
+            }
             let arguments = lowered.aggregate.expressions();
             let order_bys = &lowered.order_bys;
             let sorted = if name == "nth_value" {
-                // DataFusion's NTH_VALUE accumulator ignores DISTINCT and only takes a
-                // literal n; refuse both before the job runs rather than return a wrong
-                // answer or fail when the first rows arrive.
-                if lowered.aggregate.is_distinct() {
-                    bail!("NTH_VALUE(DISTINCT ...) is not supported");
-                }
+                // DataFusion's NTH_VALUE accumulator only takes a literal n; refuse
+                // anything else before the job runs rather than fail when the first rows
+                // arrive.
                 let keep = keep_rows(&arguments)?;
                 // Its accumulator keeps the first (or last) n rows it is given, so its
-                // rows must arrive in its ORDER BY's order: Koral sorts each update, and
-                // merges states as DataFusion merges one partition per sort.
-                (!order_bys.is_empty()).then(|| SortedInput {
+                // rows must arrive in its ordering's order (its own, then arrival): Koral
+                // sorts each update, and merges states as DataFusion merges one sorted
+                // partition per partition.
+                Some(SortedInput {
                     first: arguments.len(),
                     options: order_bys.iter().map(|order| order.options).collect(),
                     keep,
                 })
             } else {
                 None
+            };
+            // DataFusion's distinct collection only orders its values when its ORDER BY is
+            // the value itself; anything else fails when the first batch arrives, so
+            // refuse it before the job runs.
+            if lowered.aggregate.is_distinct()
+                && matches!(name, "array_agg" | "string_agg")
+                && !order_bys.is_empty()
+                && !(order_bys.len() == 1 && order_bys[0].expr.eq(&arguments[0]))
+            {
+                bail!(
+                    "{}: with DISTINCT, ORDER BY must be the argument itself",
+                    name.to_uppercase()
+                );
+            }
+            // A STRING_AGG delimiter is a literal, as DataFusion requires; a computed one
+            // otherwise fails when the first batch arrives.
+            let delimiter = if name == "string_agg" {
+                match arguments
+                    .get(1)
+                    .and_then(|argument| argument.downcast_ref::<datafusion::physical_expr::expressions::Literal>())
+                {
+                    // DataFusion takes a NULL literal as the empty delimiter.
+                    Some(literal) => match literal.value() {
+                        ScalarValue::Null => Some(String::new()),
+                        value => match value.try_as_str() {
+                            Some(delimiter) => Some(delimiter.unwrap_or_default().to_string()),
+                            None => bail!("STRING_AGG's delimiter must be a string literal"),
+                        },
+                    },
+                    None => bail!("STRING_AGG's delimiter must be a string literal"),
+                }
+            } else {
+                None
+            };
+            // A DISTINCT aggregate whose values' order matters is combined in a fixed
+            // order so a restart cannot change it.
+            let ordered = match arguments.first() {
+                Some(argument) => crate::distinct::Spec::of(
+                    name,
+                    lowered.aggregate.is_distinct(),
+                    &argument.data_type(&out.schema)?,
+                    !order_bys.is_empty(),
+                    lowered.aggregate.ignore_nulls(),
+                    delimiter.as_deref(),
+                )?,
+                None => None,
             };
             let mut inputs = arguments;
             inputs.extend(order_bys.iter().map(|order| order.expr.clone()));
@@ -251,13 +354,15 @@ impl Aggregates {
             // number (order_by_event_time), so merging buckets in any order agrees.
             let order_sensitive = matches!(name, "array_agg" | "string_agg" | "nth_value");
             // A float sum or average merges an empty state exactly; others (variances,
-            // covariances, approximate percentiles, DISTINCT sets of floats) may rebuild
-            // their state in a way that changes the last digits (a DISTINCT set is
-            // rebuilt in another order).
-            out.empty_merge_inert &= batchable || (matches!(name, "sum" | "avg") && !lowered.aggregate.is_distinct());
+            // covariances, approximate percentiles) may rebuild their state in a way that
+            // changes the last digits. A DISTINCT aggregate Koral keeps in a fixed order
+            // merges an empty state without changing anything.
+            out.empty_merge_inert &=
+                batchable || ordered.is_some() || (matches!(name, "sum" | "avg") && !lowered.aggregate.is_distinct());
             out.batchable.push(batchable);
             out.order_sensitive.push(order_sensitive);
             out.sorted.push(sorted);
+            out.ordered.push(ordered);
             out.funcs.push(lowered.aggregate);
             out.inputs.push(inputs);
             out.filters.push(lowered.filter);
@@ -266,11 +371,7 @@ impl Aggregates {
     }
 
     pub(crate) fn accumulators(&self) -> Result<Vec<Box<dyn Accumulator>>> {
-        Ok(self
-            .funcs
-            .iter()
-            .map(|f| f.create_accumulator())
-            .collect::<datafusion::common::Result<_>>()?)
+        (0..self.len()).map(|a| self.create(a)).collect()
     }
 
     /// Evaluate the aggregates' inputs for rows with these event times, numbering the
@@ -370,10 +471,17 @@ impl Aggregates {
         self.batchable[a] && !self.order_sensitive[a]
     }
 
-    /// Whether an aggregate takes its rows in its `ORDER BY`'s order (a sorted
-    /// `NTH_VALUE`, [`SortedInput`]), so the state Koral stores holds that ordering.
-    pub(crate) fn has_sorted(&self) -> bool {
-        self.sorted.iter().any(Option::is_some)
+    /// Whether a collection or `NTH_VALUE` here takes its rows in arrival order without
+    /// an `ORDER BY`: its stored state holds their arrival numbers, so state written
+    /// before that ordering is refused.
+    pub(crate) fn arrival_ordered(&self) -> bool {
+        self.arrival_ordered
+    }
+
+    /// Whether a `NTH_VALUE` here has an `ORDER BY` of its own, whose state has held the
+    /// arrival number last since KOR-71.
+    pub(crate) fn nth_ordered(&self) -> bool {
+        self.nth_ordered
     }
 
     /// Aggregate `a`'s Koral-native form, if it has one ([`crate::native`]).
@@ -396,9 +504,13 @@ impl Aggregates {
         self.funcs[a].field().data_type().clone()
     }
 
-    /// A new accumulator for aggregate `a`.
+    /// A new accumulator for aggregate `a`: Koral's fixed-order one for a `DISTINCT`
+    /// aggregate whose combination order matters, DataFusion's otherwise.
     pub(crate) fn create(&self, a: usize) -> Result<Box<dyn Accumulator>> {
-        Ok(self.funcs[a].create_accumulator()?)
+        Ok(match &self.ordered[a] {
+            Some(ordered) => Box::new(ordered.accumulator()),
+            None => self.funcs[a].create_accumulator()?,
+        })
     }
 
     /// The types of aggregate `a`'s state values.
@@ -441,7 +553,9 @@ impl Aggregates {
 
     /// Cut aggregate `a` back to the rows its result can still need after a merge: a
     /// sorted `NTH_VALUE` keeps the first `n` rows in order, or the last for a negative
-    /// `n`, so its state does not grow with each update or walk.
+    /// `n`, so its state does not grow with each update or walk. Its state is already in
+    /// the ordering's order: DataFusion merges partial states with `merge_ordered_arrays`,
+    /// and every run Koral adds is sorted first (`update_sorted`).
     fn trim(&self, a: usize, acc: &mut Box<dyn Accumulator>) -> Result<()> {
         let Some(SortedInput { keep, .. }) = &self.sorted[a] else {
             return Ok(());
@@ -499,13 +613,13 @@ impl Aggregates {
     /// accumulator is rebuilt from the state it returned and stays usable.
     pub(crate) fn state(&self, accumulators: &mut [Box<dyn Accumulator>]) -> Result<Vec<ScalarValue>> {
         let mut out = Vec::new();
-        for (acc, func) in accumulators.iter_mut().zip(&self.funcs) {
+        for (a, acc) in accumulators.iter_mut().enumerate() {
             let state = acc.state()?;
             let arrays = state
                 .iter()
                 .map(|v| v.to_array())
                 .collect::<datafusion::common::Result<Vec<_>>>()?;
-            let mut rebuilt = func.create_accumulator()?;
+            let mut rebuilt = self.create(a)?;
             rebuilt.merge_batch(&arrays)?;
             *acc = rebuilt;
             out.extend(state);
@@ -530,13 +644,24 @@ impl Aggregates {
     }
 }
 
-/// The order an aggregate's own `ORDER BY` adds to: grouped `FIRST_VALUE`/`LAST_VALUE`
-/// order by event time first and arrival last (SQL.md "Grouped first and last values");
-/// `NTH_VALUE` with an `ORDER BY` gets the arrival number last, so the ties its ordering
-/// leaves keep arrival order.
-fn order_rows(expr: &Expr, timed: bool) -> Result<Expr> {
+/// The order a grouped selector or collection takes its rows in. Grouped
+/// `FIRST_VALUE`/`LAST_VALUE` order by event time first and arrival last (SQL.md "Grouped
+/// first and last values"); `NTH_VALUE` with an `ORDER BY` gets the arrival number last,
+/// so the ties its ordering leaves keep arrival order; and `NTH_VALUE`, `ARRAY_AGG` and
+/// `STRING_AGG` without an `ORDER BY` take their rows in arrival order, the order the rows
+/// arrived in (their `DISTINCT` forms keep the values' own order instead).
+///
+/// Returns the expression and what ordering it gave it ([`Ordering`]), which the stored
+/// definition records: an aggregate that gained the arrival numbers refuses state written
+/// before them, while KOR-71's ordered `NTH_VALUE` keeps the marker it already had (see
+/// `pipeline`).
+fn order_rows(expr: &Expr, timed: bool) -> Result<(Expr, Ordering)> {
+    let column = || Expr::Column(datafusion::common::Column::from_name(ARRIVAL));
     Ok(match expr {
-        Expr::Alias(alias) => order_rows(&alias.expr, timed)?.alias(alias.name.clone()),
+        Expr::Alias(alias) => {
+            let (expr, ordering) = order_rows(&alias.expr, timed)?;
+            (expr.alias(alias.name.clone()), ordering)
+        }
         Expr::AggregateFunction(f) if matches!(f.func.name(), "first_value" | "last_value") => {
             if !timed && f.params.order_by.is_empty() {
                 bail!(
@@ -545,28 +670,57 @@ fn order_rows(expr: &Expr, timed: bool) -> Result<Expr> {
                 );
             }
             let mut f = f.clone();
-            let column = |name| Expr::Column(datafusion::common::Column::from_name(name));
             let mut order = Vec::new();
             if timed {
-                order.push(Sort::new(column(EVENT_TIME), true, false));
-            }
-            order.append(&mut f.params.order_by);
-            order.push(Sort::new(column(ARRIVAL), true, false));
-            f.params.order_by = order;
-            Expr::AggregateFunction(f)
-        }
-        Expr::AggregateFunction(f) if f.func.name() == "nth_value" => {
-            let mut f = f.clone();
-            if !f.params.order_by.is_empty() {
-                f.params.order_by.push(Sort::new(
-                    Expr::Column(datafusion::common::Column::from_name(ARRIVAL)),
+                order.push(Sort::new(
+                    Expr::Column(datafusion::common::Column::from_name(EVENT_TIME)),
                     true,
                     false,
                 ));
             }
-            Expr::AggregateFunction(f)
+            order.append(&mut f.params.order_by);
+            order.push(Sort::new(column(), true, false));
+            f.params.order_by = order;
+            (Expr::AggregateFunction(f), Ordering::default())
         }
-        other => other.clone(),
+        Expr::AggregateFunction(f) if f.func.name() == "nth_value" => {
+            // Its accumulator keeps the first (or last) n rows it is given, so its rows
+            // must arrive in its ordering's order: Koral sorts each update and merges
+            // sorted states.
+            let mut f = f.clone();
+            let ordering = if f.params.order_by.is_empty() {
+                Ordering {
+                    arrived: true,
+                    nth_ordered: false,
+                }
+            } else {
+                Ordering {
+                    arrived: false,
+                    nth_ordered: true,
+                }
+            };
+            f.params.order_by.push(Sort::new(column(), true, false));
+            (Expr::AggregateFunction(f), ordering)
+        }
+        Expr::AggregateFunction(f)
+            if matches!(f.func.name(), "array_agg" | "string_agg")
+                && !f.params.distinct
+                && f.params.order_by.is_empty() =>
+        {
+            // A collection without an ORDER BY lists its rows in arrival order. (A
+            // DISTINCT one keeps its values in a fixed order or DataFusion's, so its rows
+            // are not added in arrival order.)
+            let mut f = f.clone();
+            f.params.order_by.push(Sort::new(column(), true, false));
+            (
+                Expr::AggregateFunction(f),
+                Ordering {
+                    arrived: true,
+                    nth_ordered: false,
+                },
+            )
+        }
+        other => (other.clone(), Ordering::default()),
     })
 }
 
@@ -847,8 +1001,7 @@ const BATCH_INVARIANT: &[&str] = &[
 
 /// Add rows `offset..offset + len` of aggregate `a`'s inputs, with the result of adding
 /// them one at a time: sorted and merged where its accumulator takes them in order (a
-/// `NTH_VALUE` with an `ORDER BY`), one call where the aggregate is batchable, otherwise
-/// one call per row.
+/// `NTH_VALUE`), one call where the aggregate is batchable, otherwise one call per row.
 pub(crate) fn update_in_order(
     aggregates: &Aggregates,
     a: usize,
