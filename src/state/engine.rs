@@ -214,17 +214,21 @@ impl Engine {
         Ok(ks.get(key_hash(key))?.map(|value| value.to_vec()))
     }
 
-    /// One consistent view for all keys.
+    /// One consistent view for all keys, with the results in the caller's order.
     pub fn get_many(&self, table: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
         let Some(ks) = self.existing(&state_name(table))? else {
             return Ok(keys.iter().map(|_| None).collect());
         };
         let snapshot = self.db.snapshot();
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            out.push(snapshot.get(&ks, key_hash(key))?.map(|value| value.to_vec()));
+        // Hash once, probe in hash order (the key table's order), and answer in input
+        // order. Sorted probes walk the key table forwards instead of seeking at random.
+        let mut entries: Vec<(Hash, usize)> = keys.iter().enumerate().map(|(i, key)| (key_hash(key), i)).collect();
+        entries.sort_unstable_by_key(|entry| entry.0);
+        let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        for (hash, i) in entries {
+            values[i] = snapshot.get(&ks, hash)?.map(|value| value.to_vec());
         }
-        Ok(out)
+        Ok(values)
     }
 
     /// Committed rows with their real keys, sorted by real key.
@@ -299,6 +303,10 @@ impl Engine {
         if !changes.offsets.is_empty() {
             let ks = self.create(OFFSETS)?;
             for (source, partitions) in changes.offsets {
+                // No key may be empty: fjall refuses one.
+                if source.is_empty() {
+                    bail!("a source table's name is empty; the state store needs a name");
+                }
                 check_len(&format_args!("a source name"), source.len(), MAX_KEY)?;
                 batch.insert(&ks, source.as_bytes(), serde_json::to_vec(partitions)?);
             }
@@ -313,6 +321,10 @@ impl Engine {
         if !changes.meta.is_empty() {
             let ks = self.create(META)?;
             for (key, value) in changes.meta {
+                // No key may be empty: fjall refuses one.
+                if key.is_empty() {
+                    bail!("a meta key is empty; the state store needs a key");
+                }
                 check_len(&format_args!("a meta key"), key.len(), MAX_KEY)?;
                 check_len(&format_args!("a meta value"), value.len(), MAX_VALUE)?;
                 batch.insert(&ks, key.as_bytes(), value.as_slice());
@@ -411,6 +423,42 @@ mod tests {
         assert!(engine.scan("never").unwrap().is_empty());
         assert!(!engine.db.keyspace_exists("state/never"));
         assert!(!engine.db.keyspace_exists("keys/never"));
+    }
+
+    #[test]
+    fn get_many_returns_results_in_input_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        // Ask in the reverse of hash order, so the probes run in a different order from the
+        // caller's keys and the results must still come back in the caller's order.
+        let mut keys: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i]).collect();
+        keys.sort_unstable_by_key(|key| key_hash(key));
+        let rows: Rows = HashMap::from([(
+            "t".to_string(),
+            keys.iter().map(|key| (key.clone(), Some(key.clone()))).collect(),
+        )]);
+        commit(&mut engine, &rows);
+        let mut asked = keys;
+        asked.reverse();
+        let refs: Vec<&[u8]> = asked.iter().map(|key| key.as_slice()).collect();
+        let expected: Vec<Option<Vec<u8>>> = asked.iter().map(|key| Some(key.clone())).collect();
+        assert_eq!(engine.get_many("t", &refs).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_empty_source_or_meta_key_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        let rows = Rows::new();
+        let layouts = HashMap::new();
+        let offsets = Offsets::from([(String::new(), BTreeMap::from([(0, 1)]))]);
+        let err = engine.commit(&changes(&rows, &offsets, &layouts, &[])).unwrap_err();
+        assert!(format!("{err:#}").contains("source table's name is empty"), "{err:#}");
+        let meta = [(String::new(), b"v".to_vec())];
+        let err = engine
+            .commit(&changes(&rows, &Offsets::new(), &layouts, &meta))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("meta key is empty"), "{err:#}");
     }
 
     #[test]
