@@ -140,6 +140,10 @@ fn process_cpu() -> Duration {
     time(usage.ru_utime) + time(usage.ru_stime)
 }
 
+// libc deprecates mach_task_self() in favour of the mach2 crate; this benchmark-only
+// helper needs nothing else from Mach, so it keeps the binding rather than a new
+// dependency.
+#[allow(deprecated)]
 #[cfg(target_os = "macos")]
 fn process_cpu() -> Duration {
     #[repr(C)]
