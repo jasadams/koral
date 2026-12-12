@@ -255,8 +255,8 @@ async fn float_statistics_of_sessions_are_those_of_adding_rows_one_at_a_time() {
         INSERT INTO out SELECT k, w.start, n, var, dev, cov, corr, slope, dsum FROM windows;"
     );
     pinned(&script, EXPECTED_STATISTICS).await;
-    // A DISTINCT set of floats is rebuilt in another order by that merge, so its sum
-    // changes in the last digits on its own too.
+    // A DISTINCT set of floats is summed in the values' own order (KOR-77), so it is the
+    // same whatever order a merge rebuilds it in.
     let distinct = format!(
         "{SOURCE}
         CREATE TABLE out (k STRING, s TIMESTAMP(3), dsum DOUBLE, davg DOUBLE)
@@ -290,21 +290,21 @@ async fn pinned(script: &str, pins: &[(u64, (usize, u64))]) {
 
 /// Per stream seed: the number of windows and the hash of their lines.
 const EXPECTED_DISTINCT: &[(u64, (usize, u64))] = &[
-    (1, (295, 5_992_450_608_663_840_493)),
-    (2, (1264, 2_149_560_348_588_754_822)),
+    (1, (295, 4_166_038_274_167_311_884)),
+    (2, (1264, 15_820_187_264_647_138_942)),
     (3, (1473, 10_931_967_979_875_837_313)),
-    (4, (45, 14_215_314_860_467_590_399)),
-    (5, (1256, 10_284_158_728_174_939_388)),
-    (6, (868, 12_996_534_791_646_244_011)),
+    (4, (45, 16_282_916_018_414_396_576)),
+    (5, (1256, 7_875_423_818_582_374_612)),
+    (6, (868, 15_753_100_672_830_645_947)),
 ];
 
 const EXPECTED_STATISTICS: &[(u64, (usize, u64))] = &[
-    (1, (295, 2_253_423_172_868_889_748)),
-    (2, (1264, 385_534_846_059_355_811)),
+    (1, (295, 12_386_175_286_981_454_149)),
+    (2, (1264, 13_260_059_180_156_979_105)),
     (3, (1473, 15_370_322_669_823_344_676)),
-    (4, (45, 12_690_777_546_302_062_904)),
-    (5, (1256, 1_687_844_895_597_653_047)),
-    (6, (868, 4_642_857_214_982_645_094)),
+    (4, (45, 13_248_448_728_539_430_255)),
+    (5, (1256, 12_564_027_398_022_966_877)),
+    (6, (868, 16_993_967_447_056_847_582)),
 ];
 
 /// A GROUP BY over a window column refuses a NULL one, before adding any of its rows.

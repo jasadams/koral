@@ -479,3 +479,61 @@ async fn a_rolling_collection_does_not_depend_on_how_the_input_was_batched() {
         }
     }
 }
+
+fn distinct_script() -> String {
+    format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, ds STRING, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         INSERT INTO out SELECT k, SUM(DISTINCT d), AVG(DISTINCT d),
+           ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(d AS STRING)), ',') FROM events GROUP BY k;"
+    )
+}
+
+/// The distinct script through [`process_batches`], ending at the end of time.
+async fn distinct_run(
+    events: &[(&'static str, f64, i64)],
+    sizes: &[usize],
+    then_sizes: &[usize],
+    cache: usize,
+    restart: bool,
+) -> Vec<String> {
+    process_batches(
+        &distinct_script(),
+        rows,
+        events,
+        sizes,
+        then_sizes,
+        cache,
+        restart,
+        true,
+    )
+    .await
+}
+
+/// A `DISTINCT` aggregate's values are kept in the order DataFusion's hash set happens to
+/// iterate, which a restart or cache eviction rebuilds in another order: a float `SUM`
+/// then differs in its last digits and `ARRAY_AGG(DISTINCT ...)` lists its values in a
+/// different order. Every key's final row must be the uninterrupted run's, byte for byte,
+/// whatever the batches and the cache, including across a restart.
+#[tokio::test]
+async fn distinct_aggregates_give_the_rows_of_an_uninterrupted_run() {
+    let events = events();
+    for cache in [koral::group::CACHE_GROUPS, 0] {
+        let whole = latest(&distinct_run(&events, &[events.len()], &[events.len()], cache, false).await);
+        for sizes in [
+            vec![1],
+            vec![7],
+            vec![64, 3, 1, 200],
+            random_sizes(0x5eed_5eed, events.len()),
+        ] {
+            let batched = latest(&distinct_run(&events, &sizes, &sizes, cache, false).await);
+            assert_eq!(batched, whole, "cache {cache}, batches {sizes:?}");
+            let restarted = latest(&distinct_run(&events, &sizes, &[31], cache, true).await);
+            assert_eq!(
+                restarted, whole,
+                "cache {cache}, batches {sizes:?} then [31]: restarted final rows"
+            );
+        }
+    }
+}

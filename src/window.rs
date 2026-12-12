@@ -165,6 +165,9 @@ pub struct Aggregates {
     /// ([`order_rows`]): its state holds their arrival numbers, so state stored before
     /// that is refused (see `pipeline`'s stored definition).
     arrival_ordered: bool,
+    /// Per aggregate: Koral's fixed-order accumulator for a `DISTINCT` aggregate whose
+    /// result depends on the order its values are combined in ([`crate::distinct`]).
+    ordered: Vec<Option<crate::distinct::Spec>>,
     /// Whether merging an empty accumulator into each aggregate's changes nothing, so a
     /// window with no rows can be folded without merging (see `WindowAggregate::fold`).
     empty_merge_inert: bool,
@@ -203,6 +206,7 @@ impl Aggregates {
             order_sensitive: Vec::new(),
             sorted: Vec::new(),
             arrival_ordered: false,
+            ordered: Vec::new(),
             empty_merge_inert: true,
             next_arrival: 0,
         };
@@ -252,6 +256,16 @@ impl Aggregates {
             };
             // A DISTINCT float sum or average, and a DISTINCT collection without its own
             // order, are combined in a fixed order so a restart cannot change them.
+            let ordered = match arguments.first() {
+                Some(argument) => crate::distinct::Spec::of(
+                    name,
+                    lowered.aggregate.is_distinct(),
+                    &argument.data_type(&out.schema)?,
+                    !order_bys.is_empty(),
+                    lowered.aggregate.ignore_nulls(),
+                )?,
+                None => None,
+            };
             let mut inputs = arguments;
             inputs.extend(order_bys.iter().map(|order| order.expr.clone()));
             let floats = inputs.iter().try_fold(false, |floats, e| -> Result<bool> {
@@ -273,10 +287,12 @@ impl Aggregates {
             // covariances, approximate percentiles, DISTINCT sets of floats) may rebuild
             // their state in a way that changes the last digits (a DISTINCT set is
             // rebuilt in another order).
-            out.empty_merge_inert &= batchable || (matches!(name, "sum" | "avg") && !lowered.aggregate.is_distinct());
+            out.empty_merge_inert &=
+                batchable || ordered.is_some() || (matches!(name, "sum" | "avg") && !lowered.aggregate.is_distinct());
             out.batchable.push(batchable);
             out.order_sensitive.push(order_sensitive);
             out.sorted.push(sorted);
+            out.ordered.push(ordered);
             out.funcs.push(lowered.aggregate);
             out.inputs.push(inputs);
             out.filters.push(lowered.filter);
@@ -285,11 +301,7 @@ impl Aggregates {
     }
 
     pub(crate) fn accumulators(&self) -> Result<Vec<Box<dyn Accumulator>>> {
-        Ok(self
-            .funcs
-            .iter()
-            .map(|f| f.create_accumulator())
-            .collect::<datafusion::common::Result<_>>()?)
+        (0..self.len()).map(|a| self.create(a)).collect()
     }
 
     /// Evaluate the aggregates' inputs for rows with these event times, numbering the
@@ -415,9 +427,13 @@ impl Aggregates {
         self.funcs[a].field().data_type().clone()
     }
 
-    /// A new accumulator for aggregate `a`.
+    /// A new accumulator for aggregate `a`: Koral's fixed-order one for a `DISTINCT`
+    /// aggregate whose combination order matters, DataFusion's otherwise.
     pub(crate) fn create(&self, a: usize) -> Result<Box<dyn Accumulator>> {
-        Ok(self.funcs[a].create_accumulator()?)
+        Ok(match &self.ordered[a] {
+            Some(ordered) => Box::new(ordered.accumulator()),
+            None => self.funcs[a].create_accumulator()?,
+        })
     }
 
     /// The types of aggregate `a`'s state values.
@@ -558,13 +574,13 @@ impl Aggregates {
     /// accumulator is rebuilt from the state it returned and stays usable.
     pub(crate) fn state(&self, accumulators: &mut [Box<dyn Accumulator>]) -> Result<Vec<ScalarValue>> {
         let mut out = Vec::new();
-        for (acc, func) in accumulators.iter_mut().zip(&self.funcs) {
+        for (a, acc) in accumulators.iter_mut().enumerate() {
             let state = acc.state()?;
             let arrays = state
                 .iter()
                 .map(|v| v.to_array())
                 .collect::<datafusion::common::Result<Vec<_>>>()?;
-            let mut rebuilt = func.create_accumulator()?;
+            let mut rebuilt = self.create(a)?;
             rebuilt.merge_batch(&arrays)?;
             *acc = rebuilt;
             out.extend(state);
