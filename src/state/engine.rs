@@ -67,9 +67,12 @@ fn key_hash(key: &[u8]) -> Hash {
     xxhash_rust::xxh3::xxh3_128(key).to_be_bytes()
 }
 
-/// Refuse a state table name too long for the store (a 255-byte keyspace name, less
-/// `state/`).
+/// Refuse a state table name the store cannot use: empty, or too long for a keyspace
+/// name (255 bytes, less `state/`).
 pub(super) fn check_table_name(table: &str) -> Result<()> {
+    if table.is_empty() {
+        bail!("a state table's name is empty; the state store needs a name");
+    }
     let max = MAX_NAME - "state/".len();
     if table.len() > max {
         bail!(
@@ -561,6 +564,9 @@ mod tests {
     fn a_table_name_too_long_for_the_store_is_refused() {
         let err = check_table_name(&"t".repeat(250)).unwrap_err();
         assert!(err.to_string().contains("at most 249"), "{err}");
+        // No key may be empty: fjall refuses one, so an empty name is refused first.
+        let err = check_table_name("").unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path()).unwrap();
         let name = "t".repeat(249);

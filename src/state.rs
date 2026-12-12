@@ -941,4 +941,16 @@ mod tests {
         assert_eq!(store.get(&table, b"k").unwrap(), Some(b"v".to_vec()));
         assert_eq!(store.written("0.0").unwrap(), vec![b"k".to_vec()]);
     }
+
+    #[test]
+    fn an_empty_state_table_name_is_refused_not_a_panic() {
+        use datafusion::arrow::datatypes::Field;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+        let err = store.check_layout("", &schema, &[0]).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        // The refused layout was not recorded, so the checkpoint has no empty key to write.
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+    }
 }
