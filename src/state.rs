@@ -1,15 +1,19 @@
 //! Durable job state: state-table rows, window state, source offsets and watermarks
-//! in one `redb` file.
+//! in one state store.
 //!
 //! Writes between checkpoints stay in an in-memory overlay that reads see first.
-//! A checkpoint commits the overlay, the window state and the source positions in
-//! one transaction, so after a crash the state always matches the offsets the job
-//! resumes from.
+//! A checkpoint writes the overlay, the window state and the source positions as one
+//! atomic, synced batch in the state store, so after a crash the state always matches
+//! the offsets the job resumes from. [`engine`] is the storage layer; this module keeps
+//! everything above it: the overlay, the wave journal, the written-key logs and the
+//! checkpoint order.
+
+mod engine;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::common::ScalarValue;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use engine::{Changes, Engine};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -18,18 +22,13 @@ use std::path::{Path, PathBuf};
 /// Next offset per source table and partition.
 pub type Offsets = BTreeMap<String, BTreeMap<i32, i64>>;
 
-const OFFSETS: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/offsets");
-/// Each state table's column layout, so a changed declaration is caught, not misread.
-const LAYOUTS: TableDefinition<&str, &str> = TableDefinition::new("koral/layouts");
-/// Whole values replaced at each checkpoint: window state and source watermarks.
-const META: TableDefinition<&str, &[u8]> = TableDefinition::new("koral/meta");
-
 /// A write recorded by the journal: its table and key, and what the overlay held for the
 /// key before it (`None`: nothing).
 type Written = (String, Vec<u8>, Option<Option<Vec<u8>>>);
 
 pub struct StateStore {
-    db: Database,
+    /// The storage engine: the only part that knows about fjall and hashed keys.
+    engine: Engine,
     /// Rows written since the last checkpoint: `None` is a delete.
     /// Per table, written key -> value.
     overlay: HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>,
@@ -43,16 +42,10 @@ pub struct StateStore {
     journal: Option<Vec<Written>>,
 }
 
-fn table_name(table: &str) -> String {
-    format!("state/{table}")
-}
-
 impl StateStore {
     pub fn open(dir: &Path) -> Result<Self> {
-        let path = dir.join("state.redb");
-        let db = Database::create(&path).with_context(|| format!("open {}", path.display()))?;
         Ok(StateStore {
-            db,
+            engine: Engine::open(dir)?,
             overlay: HashMap::new(),
             new_layouts: HashMap::new(),
             dir: dir.to_path_buf(),
@@ -63,23 +56,13 @@ impl StateStore {
 
     /// The source offsets of the last checkpoint, if there is one.
     pub fn offsets(&self) -> Result<Offsets> {
-        let txn = self.db.begin_read()?;
-        let table = match txn.open_table(OFFSETS) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Offsets::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut offsets = Offsets::new();
-        for entry in table.iter()? {
-            let (source, value) = entry?;
-            offsets.insert(source.value().to_string(), serde_json::from_slice(value.value())?);
-        }
-        Ok(offsets)
+        self.engine.offsets()
     }
 
     /// Check a state table's declared layout against the one its stored rows were written
     /// with. Rows are stored by position, so any change would misread them.
     pub fn check_layout(&mut self, table: &str, schema: &Schema, primary_key: &[usize]) -> Result<()> {
+        engine::check_table_name(table)?;
         let layout = serde_json::to_string(&(
             schema
                 .fields()
@@ -88,12 +71,7 @@ impl StateStore {
                 .collect::<Vec<_>>(),
             primary_key,
         ))?;
-        let txn = self.db.begin_read()?;
-        let stored = match txn.open_table(LAYOUTS) {
-            Ok(t) => t.get(table)?.map(|v| v.value().to_string()),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(e) => return Err(e.into()),
-        };
+        let stored = self.engine.layout(table)?;
         match stored {
             Some(stored) if stored != layout => bail!(
                 "state table {table} is declared differently from when its state was stored \
@@ -109,87 +87,44 @@ impl StateStore {
 
     /// A value stored by the last checkpoint's `meta`.
     pub fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let txn = self.db.begin_read()?;
-        match txn.open_table(META) {
-            Ok(t) => Ok(t.get(key)?.map(|v| v.value().to_vec())),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.engine.meta(key)
     }
 
     /// The keys stored by checkpoints' `meta` that start with `prefix`.
     pub fn meta_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let txn = self.db.begin_read()?;
-        let table = match txn.open_table(META) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut out = Vec::new();
-        for entry in table.range(prefix..)? {
-            let (key, _) = entry?;
-            let key = key.value();
-            if !key.starts_with(prefix) {
-                break;
-            }
-            out.push(key.to_string());
-        }
-        Ok(out)
+        self.engine.meta_keys(prefix)
     }
 
     pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if let Some(value) = self.overlay.get(table).and_then(|t| t.get(key)) {
             return Ok(value.clone());
         }
-        let txn = self.db.begin_read()?;
-        let name = table_name(table);
-        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(&name);
-        match txn.open_table(definition) {
-            Ok(t) => Ok(t.get(key)?.map(|v| v.value().to_vec())),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.engine.get(table, key)
     }
 
     /// Every committed row of a table, in key order.
     pub fn scan(&self, table: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let txn = self.db.begin_read()?;
-        let name = table_name(table);
-        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(&name);
-        let t = match txn.open_table(definition) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut out = Vec::new();
-        for entry in t.iter()? {
-            let (k, v) = entry?;
-            out.push((k.value().to_vec(), v.value().to_vec()));
-        }
-        Ok(out)
+        self.engine.scan(table)
     }
 
     /// Read several keys of one table in a single read transaction.
     pub fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        let txn = self.db.begin_read()?;
-        let name = table_name(table);
-        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(&name);
-        let stored = match txn.open_table(definition) {
-            Ok(t) => Some(t),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(e) => return Err(e.into()),
-        };
         let written = self.overlay.get(table);
         let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(value) = written.and_then(|t| t.get(key)) {
-                out.push(value.clone());
-                continue;
+        let mut missing: Vec<&[u8]> = Vec::new();
+        let mut missing_at = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            match written.and_then(|t| t.get(key)) {
+                Some(value) => out.push(value.clone()),
+                None => {
+                    out.push(None);
+                    missing.push(key);
+                    missing_at.push(i);
+                }
             }
-            out.push(match &stored {
-                Some(t) => t.get(key.as_slice())?.map(|v| v.value().to_vec()),
-                None => None,
-            });
+        }
+        for (i, value) in missing_at.into_iter().zip(self.engine.get_many(table, &missing)?) {
+            out[i] = value;
         }
         Ok(out)
     }
@@ -340,9 +275,9 @@ impl StateStore {
     }
 
     /// Forget every logged key, durably: each log is truncated to empty, removed, and the
-    /// directory synced. A checkpoint does so after its commit. A crash between the commit
-    /// and this leaves keys whose re-emit sends the checkpoint's own rows, which is
-    /// harmless and correct.
+    /// directory synced. A checkpoint does so after the engine has committed and synced
+    /// the batch. A crash between the commit and this leaves keys whose re-emit sends the
+    /// checkpoint's own rows, which is harmless and correct.
     pub fn clear_written(&mut self) -> Result<()> {
         self.logs.clear();
         let entries = match std::fs::read_dir(self.log_dir()) {
@@ -362,39 +297,29 @@ impl StateStore {
     /// Commit the pending writes, the source offsets and `meta` values atomically and
     /// durably.
     pub fn checkpoint(&mut self, offsets: &Offsets, meta: &[(String, Vec<u8>)]) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            for (table, rows) in &self.overlay {
-                let name = table_name(table);
-                let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(&name);
-                let mut t = txn.open_table(definition)?;
-                // In key order, so the tree is built by appending, not by random inserts.
-                let mut rows: Vec<_> = rows.iter().collect();
-                rows.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                for (key, value) in rows {
-                    match value {
-                        Some(v) => t.insert(key.as_slice(), v.as_slice())?,
-                        None => t.remove(key.as_slice())?,
-                    };
-                }
-            }
-            let mut t = txn.open_table(OFFSETS)?;
-            for (source, partitions) in offsets {
-                t.insert(source.as_str(), serde_json::to_vec(partitions)?.as_slice())?;
-            }
-            let mut t = txn.open_table(LAYOUTS)?;
-            for (table, layout) in &self.new_layouts {
-                t.insert(table.as_str(), layout.as_str())?;
-            }
-            let mut t = txn.open_table(META)?;
-            for (key, value) in meta {
-                t.insert(key.as_str(), value.as_slice())?;
-            }
-        }
-        txn.commit()?;
+        self.engine.commit(&Changes {
+            rows: &self.overlay,
+            offsets,
+            layouts: &self.new_layouts,
+            meta,
+        })?;
         self.overlay.clear();
         self.new_layouts.clear();
         self.clear_written()
+    }
+
+    /// The number of entries a checkpoint of the pending writes would write.
+    #[cfg(test)]
+    fn batch_len(&self) -> usize {
+        let empty = Offsets::new();
+        self.engine
+            .batch_len(&Changes {
+                rows: &self.overlay,
+                offsets: &empty,
+                layouts: &self.new_layouts,
+                meta: &[],
+            })
+            .unwrap()
     }
 }
 
@@ -877,5 +802,143 @@ mod tests {
         store.put("t", b"a".to_vec(), Some(b"6".to_vec()));
         store.undo_journal();
         assert_eq!(store.get("t", b"a").unwrap(), None);
+    }
+
+    #[test]
+    fn a_new_key_writes_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
+        assert_eq!(store.batch_len(), 2);
+    }
+
+    #[test]
+    fn an_update_of_a_key_the_last_checkpoint_wrote_writes_the_row_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v2".to_vec()));
+        assert_eq!(store.batch_len(), 1);
+    }
+
+    #[test]
+    fn an_update_after_a_reopen_writes_the_row_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        drop(store);
+        // `stored_last` is empty after open, so this probes the committed key table.
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v2".to_vec()));
+        assert_eq!(store.batch_len(), 1);
+    }
+
+    #[test]
+    fn a_blind_put_of_a_never_read_key_writes_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
+        assert_eq!(store.batch_len(), 2);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        drop(store);
+        let store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(store.scan("t").unwrap(), vec![(b"k".to_vec(), b"v".to_vec())]);
+    }
+
+    #[test]
+    fn a_stored_key_deleted_and_put_again_in_one_interval_writes_the_row_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        store.put("t", b"k".to_vec(), None);
+        store.put("t", b"k".to_vec(), Some(b"v2".to_vec()));
+        assert_eq!(store.batch_len(), 1);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        drop(store);
+        let store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(store.scan("t").unwrap(), vec![(b"k".to_vec(), b"v2".to_vec())]);
+    }
+
+    #[test]
+    fn a_delete_then_an_insert_at_the_next_checkpoint_writes_the_key_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        store.put("t", b"k".to_vec(), None);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        store.put("t", b"k".to_vec(), Some(b"v2".to_vec()));
+        assert_eq!(store.batch_len(), 2);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        drop(store);
+        let store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(store.scan("t").unwrap(), vec![(b"k".to_vec(), b"v2".to_vec())]);
+    }
+
+    #[test]
+    fn an_undone_journal_write_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.start_journal();
+        store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
+        store.undo_journal();
+        assert_eq!(store.batch_len(), 0);
+    }
+
+    #[test]
+    fn deletes_are_applied_at_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        for key in [b"a", b"b", b"c"] {
+            store.put("t", key.to_vec(), Some(key.to_vec()));
+        }
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        store.put("t", b"b".to_vec(), None);
+        store.put("t", b"d".to_vec(), Some(b"d".to_vec()));
+        store.put("t", b"z".to_vec(), None);
+        let keys = [
+            b"a".to_vec(),
+            b"b".to_vec(),
+            b"c".to_vec(),
+            b"d".to_vec(),
+            b"z".to_vec(),
+        ];
+        assert_eq!(
+            store.get_many("t", &keys).unwrap(),
+            vec![
+                Some(b"a".to_vec()),
+                None,
+                Some(b"c".to_vec()),
+                Some(b"d".to_vec()),
+                None,
+            ]
+        );
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        drop(store);
+        let store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.scan("t").unwrap(),
+            vec![
+                (b"a".to_vec(), b"a".to_vec()),
+                (b"c".to_vec(), b"c".to_vec()),
+                (b"d".to_vec(), b"d".to_vec()),
+            ]
+        );
+        assert_eq!(store.get("t", b"b").unwrap(), None);
+    }
+
+    #[test]
+    fn a_failed_checkpoint_keeps_the_overlay_and_the_written_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.log_written("0.0", "q", &[b"k".to_vec()]).unwrap();
+        let table = "x".repeat(250);
+        store.put(&table, b"k".to_vec(), Some(b"v".to_vec()));
+        assert!(store.checkpoint(&Offsets::new(), &[]).is_err());
+        assert_eq!(store.get(&table, b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(store.written("0.0").unwrap(), vec![b"k".to_vec()]);
     }
 }
