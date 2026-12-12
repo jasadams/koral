@@ -5,9 +5,11 @@
 //! - the key columns are converted to Arrow's row format and the rows are grouped in
 //!   one pass, then every aggregate input is reordered so each group's rows are
 //!   contiguous;
-//! - each group's aggregates are updated once, with its slice: `COUNT`, `SUM`, `MIN`,
-//!   `MAX` and `AVG` with Koral's own state ([`crate::native`], two numbers updated in
-//!   place), the others with DataFusion's accumulators;
+//! - each group's aggregates are updated with its rows: in one call where the aggregate's
+//!   result does not depend on how the rows are split into calls, one row at a time where
+//!   it does (see `Aggregates::batchable`): `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` with
+//!   Koral's own state ([`crate::native`], two numbers updated in place), the others with
+//!   DataFusion's accumulators;
 //! - each group the batch changed emits one row: its key and current aggregates. As
 //!   in Flink's mini-batch mode, a group changed by several rows of one batch emits
 //!   once; the final result is the same as emitting per row.
@@ -17,8 +19,13 @@
 //! exact range of trigger times. Rows sharing a range share an accumulator (a bucket:
 //! for day ranges, one per day). A key is evaluated as of its trigger: an event's own
 //! time, or the watermark for an event behind it. The buckets whose range holds that
-//! time are combined once and the combination is kept, so later events only update it;
-//! it is rebuilt only when the set of buckets in range changes.
+//! time are combined against the trigger and the combination is kept, so later events only
+//! update it; it is rebuilt when the set of buckets in range changes, and, for an aggregate
+//! whose value depends on the order its rows are added (a non-batchable one: a float `SUM`
+//! or `AVG`, an approximate percentile; or an order-sensitive one: `ARRAY_AGG`,
+//! `STRING_AGG`, `NTH_VALUE`), whenever a batch puts rows in a bucket in range: merging the
+//! buckets in their own order is what makes its value independent of how the input was
+//! batched.
 //!
 //! **Quiet keys.** A key's result changes only when a bucket's range starts or ends, or a
 //! comparison with the clock in the select list or HAVING flips. Each key records the
@@ -132,6 +139,18 @@ impl Aggs {
         self.natives.len()
     }
 
+    /// Whether aggregate `a` gives the same result however its rows are split into update
+    /// calls (see [`crate::window`]'s `BATCH_INVARIANT`).
+    fn batchable(&self, a: usize) -> bool {
+        self.inner.batchable(a)
+    }
+
+    /// Whether a rolling range may add rows to the combination it keeps for aggregate `a`
+    /// as they arrive (see [`crate::window::Aggregates::combination_batchable`]).
+    fn combination_batchable(&self, a: usize) -> bool {
+        self.inner.combination_batchable(a)
+    }
+
     /// The batch's inputs, with native aggregates' cast to the type they compute in.
     fn inputs(&mut self, batch: &RecordBatch, times: Option<&Int64Array>) -> Result<Vec<Inputs>> {
         let mut inputs = self.inner.evaluate_inputs(batch, times)?;
@@ -150,11 +169,22 @@ impl Aggs {
         })
     }
 
-    /// Add rows `offset..offset + len` of `input` (from [`Self::inputs`]).
+    /// Add rows `offset..offset + len` of `input` (from [`Self::inputs`]), with the result
+    /// of adding them one at a time where the aggregate is not batchable: the same rule
+    /// windows use ([`crate::window`]), so a GROUP BY's result does not depend on where
+    /// the input was cut into batches.
     fn update(&self, a: usize, acc: &mut Acc, input: &Inputs, offset: usize, len: usize) -> Result<()> {
         match (acc, self.natives[a]) {
-            (Acc::Native(s), Some(native)) => native.update(s, &input.values[0], input.filter.as_ref(), offset, len),
-            (Acc::Df(acc), None) => Aggregates::update_one(acc, input, offset, len),
+            (Acc::Native(s), Some(native)) if self.batchable(a) => {
+                native.update(s, &input.values[0], input.filter.as_ref(), offset, len)
+            }
+            (Acc::Native(s), Some(native)) => {
+                for row in offset..offset + len {
+                    native.update(s, &input.values[0], input.filter.as_ref(), row, 1)?;
+                }
+                Ok(())
+            }
+            (Acc::Df(acc), None) => crate::window::update_in_order(&self.inner, a, acc, input, offset, len),
             _ => unreachable!("an aggregate's state is always of its kind"),
         }
     }
@@ -294,7 +324,9 @@ impl Pane {
 /// of `at`, as rows `offset..offset + len` of `input` reach a pane whose range is
 /// `range` (`new`: the pane was just made). While the combination is valid at `at` it
 /// stays so: rows in range there are added to it too, and a new pane narrows the times
-/// it is valid for, so no merge is needed.
+/// it is valid for, so no merge is needed. A non-batchable or order-sensitive aggregate (a
+/// float `SUM` or `AVG`, an approximate percentile, a collection or `NTH_VALUE`) is not
+/// added to here (see below): it is rebuilt from its panes when the key is evaluated.
 #[allow(clippy::too_many_arguments)]
 fn keep_current(
     current: &mut Option<Current>,
@@ -329,7 +361,16 @@ fn keep_current(
         }
     }
     if in_range {
-        aggregates.update(a, &mut c.combined, input, offset, len)?;
+        if aggregates.combination_batchable(a) {
+            aggregates.update(a, &mut c.combined, input, offset, len)?;
+        } else {
+            // A batch adds the rows of its panes in clock order, but across batches they
+            // arrive in event order, so a sum added as they come would depend on the
+            // split, and a collection's elements would be in a different order. Rebuild
+            // the combination from the panes when the key is next evaluated: they are
+            // merged in one order, whatever the batches.
+            *current = None;
+        }
     }
     Ok(())
 }
@@ -2092,11 +2133,14 @@ mod tests {
                 let mut reference = [df(aggs.inner.create(a).unwrap()), df(aggs.inner.create(a).unwrap())];
                 for &(offset, len) in &slices {
                     let b = random.below(2) as usize;
+                    // Koral's native update and DataFusion's accumulator get the same
+                    // calls: the native side applies the one-row rule itself, and
+                    // update_in_order gives DataFusion's the same one.
                     aggs.update(a, &mut native[b], &native_inputs[a], offset, len).unwrap();
                     let Acc::Df(acc) = &mut reference[b] else {
                         unreachable!()
                     };
-                    Aggregates::update_one(acc, &df_inputs[a], offset, len).unwrap();
+                    crate::window::update_in_order(&aggs.inner, a, acc, &df_inputs[a], offset, len).unwrap();
                     if random.below(4) == 0 {
                         let mut stored = Vec::new();
                         aggs.write_state(a, &mut native[b], &mut stored).unwrap();

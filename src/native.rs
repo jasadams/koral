@@ -7,8 +7,10 @@
 //! bucket. Every other aggregate keeps using DataFusion's. The results are DataFusion's
 //! exactly: the same input types (DataFusion casts `SUM` and `AVG` inputs to `BIGINT`,
 //! `BIGINT UNSIGNED` or `DOUBLE`), integer sums that wrap, floating-point sums taken with
-//! Arrow's kernel over the same rows, and `MIN`/`MAX` of `DOUBLE` in IEEE total order.
-//! The tests compare them with DataFusion's own engine.
+//! Arrow's kernel over the rows of one update call, and `MIN`/`MAX` of `DOUBLE` in IEEE
+//! total order. A continuously updated GROUP BY gives a float sum or average one row at a
+//! time, as windows do, so its result does not depend on where a batch was cut. The tests
+//! compare them with DataFusion's own engine.
 
 use anyhow::Result;
 use datafusion::arrow::array::{
