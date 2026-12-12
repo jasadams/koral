@@ -123,7 +123,14 @@ pub(crate) async fn timed<F: std::future::Future>(future: F) -> (F::Output, Time
     (output, Timed { wall, cpu })
 }
 
-/// The calling process's user and system CPU time so far (`getrusage(RUSAGE_SELF)`).
+/// The calling process's user and system CPU time so far, summed over all its threads.
+///
+/// Linux's `getrusage(RUSAGE_SELF)` counts every thread. macOS's counts one thread only
+/// (two one-second busy threads report about one second), so there this sums each live
+/// thread's own user and system time from Mach instead. The threads a job uses belong to
+/// the test's tokio runtime and its blocking pool, which are alive for the whole section,
+/// so none of the counted CPU is lost when a task ends.
+#[cfg(not(target_os = "macos"))]
 fn process_cpu() -> Duration {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
@@ -131,6 +138,75 @@ fn process_cpu() -> Duration {
     let usage = unsafe { usage.assume_init() };
     let time = |t: libc::timeval| Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64);
     time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+#[cfg(target_os = "macos")]
+fn process_cpu() -> Duration {
+    #[repr(C)]
+    struct TimeValue {
+        seconds: i32,
+        microseconds: i32,
+    }
+    #[repr(C)]
+    struct ThreadBasicInfo {
+        user_time: TimeValue,
+        system_time: TimeValue,
+        cpu_usage: i32,
+        policy: i32,
+        run_state: i32,
+        flags: i32,
+        suspend_count: i32,
+        sleep_time: i32,
+    }
+    const THREAD_BASIC_INFO: libc::c_int = 3;
+    // sizeof(thread_basic_info): two time values and six integer fields, in natural_t.
+    const THREAD_BASIC_INFO_COUNT: u32 = 10;
+    const KERN_SUCCESS: libc::kern_return_t = 0;
+    unsafe extern "C" {
+        fn task_threads(
+            task: libc::mach_port_t,
+            threads: *mut *mut libc::mach_port_t,
+            count: *mut u32,
+        ) -> libc::kern_return_t;
+        fn thread_info(
+            thread: libc::mach_port_t,
+            flavor: libc::c_int,
+            info: *mut libc::c_int,
+            count: *mut u32,
+        ) -> libc::kern_return_t;
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
+        fn vm_deallocate(
+            target: libc::mach_port_t,
+            address: libc::vm_address_t,
+            size: libc::vm_size_t,
+        ) -> libc::kern_return_t;
+    }
+    let task = unsafe { libc::mach_task_self() };
+    let mut threads: *mut libc::mach_port_t = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    let status = unsafe { task_threads(task, &mut threads, &mut count) };
+    assert_eq!(status, KERN_SUCCESS, "task_threads");
+    let time = |t: TimeValue| Duration::from_secs(t.seconds as u64) + Duration::from_micros(t.microseconds as u64);
+    let mut cpu = Duration::ZERO;
+    for i in 0..count {
+        let thread = unsafe { *threads.add(i as usize) };
+        let mut info = std::mem::MaybeUninit::<ThreadBasicInfo>::uninit();
+        let mut size = THREAD_BASIC_INFO_COUNT;
+        let status = unsafe { thread_info(thread, THREAD_BASIC_INFO, info.as_mut_ptr().cast(), &mut size) };
+        if status == KERN_SUCCESS {
+            let info = unsafe { info.assume_init() };
+            cpu += time(info.user_time) + time(info.system_time);
+        }
+        unsafe { mach_port_deallocate(task, thread) };
+    }
+    unsafe {
+        vm_deallocate(
+            task,
+            threads as libc::vm_address_t,
+            (count as usize * std::mem::size_of::<libc::mach_port_t>()) as libc::vm_size_t,
+        )
+    };
+    cpu
 }
 
 #[tokio::test]
