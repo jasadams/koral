@@ -1,0 +1,624 @@
+//! The state store's storage engine: every fjall call lives here.
+//!
+//! Each state table `T` is two keyspaces: `state/T` holds rows under the 16-byte
+//! XXH3-128 hash of their encoded key, and `keys/T` holds each hash to its encoded key
+//! exactly while the row exists. Rows are therefore stored in hash order; the real key
+//! order `scan` returns comes from sorting in memory.
+//!
+//! Newness is decided only at a checkpoint: `stored_last` remembers the hashes the last
+//! successful commit wrote with a value, and any other key is probed in the committed key
+//! table. Koral is the only writer, so that probe is exact whatever the in-memory history.
+//! A checkpoint is one atomic cross-keyspace batch, synced before it returns.
+
+use anyhow::{Context, Result, bail};
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
+use std::fs::File;
+use std::path::Path;
+
+use super::Offsets;
+
+pub(super) type Hash = [u8; 16];
+
+/// What a checkpoint writes. Rows are real encoded keys: `None` deletes.
+pub(super) struct Changes<'a> {
+    pub rows: &'a HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    pub offsets: &'a Offsets,
+    pub layouts: &'a HashMap<String, String>,
+    pub meta: &'a [(String, Vec<u8>)],
+}
+
+pub(super) struct Engine {
+    db: Database,
+    /// Per state table, the hashes the last successful commit wrote with a value.
+    /// Replaced wholesale after each commit and sync, never on an error; empty after open.
+    stored_last: HashMap<String, HashSet<Hash>>,
+}
+
+const OFFSETS: &str = "koral/offsets";
+const LAYOUTS: &str = "koral/layouts";
+const META: &str = "koral/meta";
+/// fjall refuses a keyspace name longer than this, so a table name plus `state/` may
+/// not exceed it.
+const MAX_NAME: usize = 255;
+/// fjall refuses a key longer than this.
+const MAX_KEY: usize = 65_535;
+/// fjall refuses a value this large or larger.
+const MAX_VALUE: usize = u32::MAX as usize;
+
+const STORE: &str = "store";
+const STORE_NEW: &str = "store.new";
+const REDB: &str = "state.redb";
+
+fn state_name(table: &str) -> String {
+    format!("state/{table}")
+}
+
+fn keys_name(table: &str) -> String {
+    format!("keys/{table}")
+}
+
+/// XXH3-128 (xxHash 0.8 spec, seed 0, default secret) of the encoded key, big-endian:
+/// a fixed published hash, so stored state never depends on a library's version.
+/// Two keys with one hash would share a row; with n keys the chance is about n²/2^129
+/// (1.5e-21 for a billion keys), so no read checks for it (owner's decision).
+fn key_hash(key: &[u8]) -> Hash {
+    xxhash_rust::xxh3::xxh3_128(key).to_be_bytes()
+}
+
+/// Refuse a state table name the store cannot use: empty, or too long for a keyspace
+/// name (255 bytes, less `state/`).
+pub(super) fn check_table_name(table: &str) -> Result<()> {
+    if table.is_empty() {
+        bail!("a state table's name is empty; the state store needs a name");
+    }
+    let max = MAX_NAME - "state/".len();
+    if table.len() > max {
+        bail!(
+            "state table {table}: its name is {} bytes, and the state store allows at most {max}",
+            table.len()
+        );
+    }
+    Ok(())
+}
+
+fn check_len(what: &dyn Display, len: usize, max: usize) -> Result<()> {
+    if len > max {
+        bail!("{what} is {len} bytes; the state store allows at most {max}");
+    }
+    Ok(())
+}
+
+/// One row of a checkpoint: its hash, its real key and its value (`None` deletes).
+type Entry<'a> = (Hash, &'a Vec<u8>, &'a Option<Vec<u8>>);
+
+impl Engine {
+    pub fn open(dir: &Path) -> Result<Engine> {
+        let redb = dir.join(REDB);
+        if redb
+            .try_exists()
+            .with_context(|| format!("check for {}", redb.display()))?
+        {
+            bail!(
+                "{} holds state written by an older version of Koral (state.redb), \
+                 which this version cannot read; run the job with a new --state-dir",
+                dir.display()
+            );
+        }
+        let path = dir.join(STORE);
+        if !path
+            .try_exists()
+            .with_context(|| format!("check for {}", path.display()))?
+        {
+            let fresh = dir.join(STORE_NEW);
+            if fresh
+                .try_exists()
+                .with_context(|| format!("check for {}", fresh.display()))?
+            {
+                // An earlier creation that did not finish; Koral never writes state into
+                // it, it only creates and renames it.
+                std::fs::remove_dir_all(&fresh)
+                    .with_context(|| format!("remove the unfinished state store {}", fresh.display()))?;
+            }
+            drop(
+                Database::builder(&fresh)
+                    .open()
+                    .with_context(|| format!("create the state store {}", fresh.display()))?,
+            );
+            std::fs::rename(&fresh, &path)
+                .with_context(|| format!("move the new state store to {}", path.display()))?;
+            // The rename must be durable before any checkpoint is written into `store/`,
+            // or a power loss could bring back `store.new`, which the next start would
+            // delete.
+            File::open(dir)
+                .with_context(|| format!("open the state directory {}", dir.display()))?
+                .sync_all()
+                .with_context(|| format!("sync the state directory {}", dir.display()))?;
+        }
+        let db = Database::builder(&path)
+            .open()
+            .with_context(|| format!("open the state store {}", path.display()))?;
+        Ok(Engine {
+            db,
+            stored_last: HashMap::new(),
+        })
+    }
+
+    /// The keyspace `name` if it exists; never creates one.
+    fn existing(&self, name: &str) -> Result<Option<Keyspace>> {
+        if self.db.keyspace_exists(name) {
+            Ok(Some(
+                self.db
+                    .keyspace(name, KeyspaceCreateOptions::default)
+                    .with_context(|| format!("open keyspace {name}"))?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn create(&self, name: &str) -> Result<Keyspace> {
+        self.db
+            .keyspace(name, KeyspaceCreateOptions::default)
+            .with_context(|| format!("create keyspace {name}"))
+    }
+
+    pub fn offsets(&self) -> Result<Offsets> {
+        let Some(ks) = self.existing(OFFSETS)? else {
+            return Ok(Offsets::new());
+        };
+        let snapshot = self.db.snapshot();
+        let mut offsets = Offsets::new();
+        for entry in snapshot.iter(&ks) {
+            let (source, value) = entry.into_inner()?;
+            offsets.insert(String::from_utf8(source.to_vec())?, serde_json::from_slice(&value)?);
+        }
+        Ok(offsets)
+    }
+
+    pub fn layout(&self, table: &str) -> Result<Option<String>> {
+        let Some(ks) = self.existing(LAYOUTS)? else {
+            return Ok(None);
+        };
+        match ks.get(table)? {
+            Some(layout) => Ok(Some(String::from_utf8(layout.to_vec())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let Some(ks) = self.existing(META)? else {
+            return Ok(None);
+        };
+        Ok(ks.get(key)?.map(|value| value.to_vec()))
+    }
+
+    /// The keys of committed `meta` values that start with `prefix`, in bytewise order.
+    pub fn meta_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let Some(ks) = self.existing(META)? else {
+            return Ok(Vec::new());
+        };
+        let snapshot = self.db.snapshot();
+        let mut out = Vec::new();
+        for entry in snapshot.prefix(&ks, prefix) {
+            out.push(String::from_utf8(entry.key()?.to_vec())?);
+        }
+        Ok(out)
+    }
+
+    pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(ks) = self.existing(&state_name(table))? else {
+            return Ok(None);
+        };
+        Ok(ks.get(key_hash(key))?.map(|value| value.to_vec()))
+    }
+
+    /// One consistent view for all keys, with the results in the caller's order.
+    pub fn get_many(&self, table: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
+        let Some(ks) = self.existing(&state_name(table))? else {
+            return Ok(keys.iter().map(|_| None).collect());
+        };
+        let snapshot = self.db.snapshot();
+        // Hash once, probe in hash order (the key table's order), and answer in input
+        // order. Sorted probes walk the key table forwards instead of seeking at random.
+        let mut entries: Vec<(Hash, usize)> = keys.iter().enumerate().map(|(i, key)| (key_hash(key), i)).collect();
+        entries.sort_unstable_by_key(|entry| entry.0);
+        let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        for (hash, i) in entries {
+            values[i] = snapshot.get(&ks, hash)?.map(|value| value.to_vec());
+        }
+        Ok(values)
+    }
+
+    /// Committed rows with their real keys, sorted by real key.
+    pub fn scan(&self, table: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let snapshot = self.db.snapshot();
+        let state = self.existing(&state_name(table))?;
+        let keys = self.existing(&keys_name(table))?;
+        let mut rows = state.iter().flat_map(|ks| snapshot.iter(ks));
+        let mut saved = keys.iter().flat_map(|ks| snapshot.iter(ks));
+        let mut out = Vec::new();
+        loop {
+            match (rows.next(), saved.next()) {
+                (None, None) => break,
+                (Some(row), Some(key)) => {
+                    let (h, value) = row.into_inner()?;
+                    let (saved_hash, key) = key.into_inner()?;
+                    if h != saved_hash {
+                        bail!("the state of table {table} is damaged: a row and its key do not match");
+                    }
+                    out.push((key.to_vec(), value.to_vec()));
+                }
+                _ => bail!("the state of table {table} is damaged: a row and its key do not match"),
+            }
+        }
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// The batch a checkpoint of `changes` writes, and the hashes it writes with a value
+    /// per table. Changes nothing in the engine (it may create empty key spaces).
+    pub fn checkpoint_batch(&self, changes: &Changes) -> Result<(OwnedWriteBatch, HashMap<String, HashSet<Hash>>)> {
+        let snapshot = self.db.snapshot();
+        let mut batch = self.db.batch();
+        let mut wrote = HashMap::new();
+        for (table, rows) in changes.rows {
+            if rows.is_empty() {
+                continue;
+            }
+            check_table_name(table)?;
+            let fresh = !self.db.keyspace_exists(&keys_name(table));
+            let state = self.create(&state_name(table))?;
+            let keys = self.create(&keys_name(table))?;
+            // Each key is hashed once, and the probes run in key-table order.
+            let mut entries: Vec<Entry> = rows.iter().map(|(key, value)| (key_hash(key), key, value)).collect();
+            entries.sort_unstable_by_key(|entry| entry.0);
+            let last = self.stored_last.get(table);
+            let mut hashes = HashSet::new();
+            for (h, key, value) in entries {
+                match value {
+                    None => {
+                        batch.remove(&state, &h[..]);
+                        batch.remove(&keys, &h[..]);
+                    }
+                    Some(value) => {
+                        check_len(&format_args!("a row of state table {table}"), value.len(), MAX_VALUE)?;
+                        batch.insert(&state, &h[..], value.as_slice());
+                        let known = !fresh
+                            && (last.is_some_and(|saved| saved.contains(&h))
+                                || snapshot.contains_key(&keys, &h[..])?);
+                        if !known {
+                            // The real key is a value of `keys/T`, so it may be as long as
+                            // any value, not limited to fjall's key length.
+                            check_len(&format_args!("a key of state table {table}"), key.len(), MAX_VALUE)?;
+                            batch.insert(&keys, &h[..], key.as_slice());
+                        }
+                        hashes.insert(h);
+                    }
+                }
+            }
+            wrote.insert(table.clone(), hashes);
+        }
+        if !changes.offsets.is_empty() {
+            let ks = self.create(OFFSETS)?;
+            for (source, partitions) in changes.offsets {
+                // No key may be empty: fjall refuses one.
+                if source.is_empty() {
+                    bail!("a source table's name is empty; the state store needs a name");
+                }
+                check_len(&format_args!("a source name"), source.len(), MAX_KEY)?;
+                batch.insert(&ks, source.as_bytes(), serde_json::to_vec(partitions)?);
+            }
+        }
+        if !changes.layouts.is_empty() {
+            let ks = self.create(LAYOUTS)?;
+            for (table, layout) in changes.layouts {
+                check_len(&format_args!("a state table's name"), table.len(), MAX_KEY)?;
+                batch.insert(&ks, table.as_bytes(), layout.as_bytes());
+            }
+        }
+        if !changes.meta.is_empty() {
+            let ks = self.create(META)?;
+            for (key, value) in changes.meta {
+                // No key may be empty: fjall refuses one.
+                if key.is_empty() {
+                    bail!("a meta key is empty; the state store needs a key");
+                }
+                check_len(&format_args!("a meta key"), key.len(), MAX_KEY)?;
+                check_len(&format_args!("a meta value"), value.len(), MAX_VALUE)?;
+                batch.insert(&ks, key.as_bytes(), value.as_slice());
+            }
+        }
+        Ok((batch, wrote))
+    }
+
+    /// Write `changes` atomically and durably: batch, commit, persist(SyncAll), then
+    /// `stored_last`.
+    pub fn commit(&mut self, changes: &Changes) -> Result<()> {
+        let (batch, wrote) = self.checkpoint_batch(changes)?;
+        batch.commit().context("commit the checkpoint to the state store")?;
+        self.db
+            .persist(PersistMode::SyncAll)
+            .context("sync the checkpoint to disk")?;
+        self.stored_last = wrote;
+        Ok(())
+    }
+
+    /// The number of entries the checkpoint batch of `changes` would hold.
+    #[cfg(test)]
+    pub(super) fn batch_len(&self, changes: &Changes) -> Result<usize> {
+        Ok(self.checkpoint_batch(changes)?.0.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    type Rows = HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>;
+
+    fn changes<'a>(
+        rows: &'a Rows,
+        offsets: &'a Offsets,
+        layouts: &'a HashMap<String, String>,
+        meta: &'a [(String, Vec<u8>)],
+    ) -> Changes<'a> {
+        Changes {
+            rows,
+            offsets,
+            layouts,
+            meta,
+        }
+    }
+
+    fn commit(engine: &mut Engine, rows: &Rows) {
+        let offsets = Offsets::new();
+        let layouts = HashMap::new();
+        engine.commit(&changes(rows, &offsets, &layouts, &[])).unwrap();
+    }
+
+    fn one_row(table: &str, key: &[u8], value: &[u8]) -> Rows {
+        HashMap::from([(table.to_string(), HashMap::from([(key.to_vec(), Some(value.to_vec()))]))])
+    }
+
+    fn reopen(dir: &Path) -> Engine {
+        Engine::open(dir).unwrap()
+    }
+
+    #[test]
+    fn the_key_hash_is_xxh3_128() {
+        assert_eq!(key_hash(b""), 0x99aa06d3014798d86001c324468d497f_u128.to_be_bytes());
+        assert_eq!(
+            key_hash(&[3, 0, 0, 0, 0, 0, 0, 0, 42]),
+            0xdd27f3cf9f9bfb0f1b3ab5a5c638d317_u128.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn scan_returns_one_tables_real_keys_in_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        let rows: Rows = [
+            ("t", vec![0x80]),
+            ("t/due", vec![0x01, 0xff]),
+            ("group/0.0/1", vec![0x01]),
+            ("My Table/é", vec![0x02]),
+        ]
+        .into_iter()
+        .map(|(table, key)| (table.to_string(), HashMap::from([(key.clone(), Some(key))])))
+        .collect();
+        commit(&mut engine, &rows);
+        drop(engine);
+        let engine = reopen(dir.path());
+        assert_eq!(engine.scan("t").unwrap(), vec![(vec![0x80], vec![0x80])]);
+        assert_eq!(
+            engine.scan("t/due").unwrap(),
+            vec![(vec![0x01, 0xff], vec![0x01, 0xff])]
+        );
+        assert_eq!(engine.scan("group/0.0/1").unwrap(), vec![(vec![0x01], vec![0x01])]);
+        assert_eq!(engine.scan("My Table/é").unwrap(), vec![(vec![0x02], vec![0x02])]);
+        assert!(engine.scan("never").unwrap().is_empty());
+        assert!(!engine.db.keyspace_exists("state/never"));
+        assert!(!engine.db.keyspace_exists("keys/never"));
+    }
+
+    #[test]
+    fn get_many_returns_results_in_input_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        // Ask in the reverse of hash order, so the probes run in a different order from the
+        // caller's keys and the results must still come back in the caller's order.
+        let mut keys: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i]).collect();
+        keys.sort_unstable_by_key(|key| key_hash(key));
+        let rows: Rows = HashMap::from([(
+            "t".to_string(),
+            keys.iter().map(|key| (key.clone(), Some(key.clone()))).collect(),
+        )]);
+        commit(&mut engine, &rows);
+        let mut asked = keys;
+        asked.reverse();
+        let refs: Vec<&[u8]> = asked.iter().map(|key| key.as_slice()).collect();
+        let expected: Vec<Option<Vec<u8>>> = asked.iter().map(|key| Some(key.clone())).collect();
+        assert_eq!(engine.get_many("t", &refs).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_empty_source_or_meta_key_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        let rows = Rows::new();
+        let layouts = HashMap::new();
+        let offsets = Offsets::from([(String::new(), BTreeMap::from([(0, 1)]))]);
+        let err = engine.commit(&changes(&rows, &offsets, &layouts, &[])).unwrap_err();
+        assert!(format!("{err:#}").contains("source table's name is empty"), "{err:#}");
+        let meta = [(String::new(), b"v".to_vec())];
+        let err = engine
+            .commit(&changes(&rows, &Offsets::new(), &layouts, &meta))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("meta key is empty"), "{err:#}");
+    }
+
+    #[test]
+    fn meta_keys_offsets_and_layouts_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        let meta: Vec<(String, Vec<u8>)> = [
+            "window/0.0/1",
+            "window/0.0/1/definition",
+            "window/0.0/10",
+            "watermarks/events",
+            "windo",
+        ]
+        .into_iter()
+        .map(|key| (key.to_string(), key.as_bytes().to_vec()))
+        .collect();
+        let offsets = Offsets::from([("events".to_string(), BTreeMap::from([(0, 7)]))]);
+        let layouts = HashMap::from([("t".to_string(), "L".to_string())]);
+        let rows = Rows::new();
+        engine.commit(&changes(&rows, &offsets, &layouts, &meta)).unwrap();
+        drop(engine);
+        let engine = reopen(dir.path());
+        assert_eq!(
+            engine.meta_keys("window/").unwrap(),
+            vec!["window/0.0/1", "window/0.0/1/definition", "window/0.0/10"]
+        );
+        assert_eq!(engine.meta_keys("watermarks/").unwrap(), vec!["watermarks/events"]);
+        assert_eq!(engine.offsets().unwrap(), offsets);
+        assert_eq!(engine.layout("t").unwrap(), Some("L".to_string()));
+    }
+
+    #[test]
+    fn a_row_without_its_key_is_reported_as_damaged() {
+        let h = key_hash(b"k");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        engine
+            .db
+            .keyspace(&state_name("t"), KeyspaceCreateOptions::default)
+            .unwrap()
+            .insert(&h[..], b"v")
+            .unwrap();
+        let err = engine.scan("t").unwrap_err();
+        assert!(format!("{err:#}").contains("damaged"), "{err:#}");
+        drop(engine);
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        engine
+            .db
+            .keyspace(&keys_name("t"), KeyspaceCreateOptions::default)
+            .unwrap()
+            .insert(&h[..], b"k")
+            .unwrap();
+        let err = engine.scan("t").unwrap_err();
+        assert!(format!("{err:#}").contains("damaged"), "{err:#}");
+    }
+
+    #[test]
+    fn a_key_longer_than_65535_bytes_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        let key = vec![7u8; 100_000];
+        let value = b"v".to_vec();
+        commit(&mut engine, &one_row("t", &key, &value));
+        drop(engine);
+        let mut engine = reopen(dir.path());
+        assert_eq!(engine.get("t", &key).unwrap(), Some(value.clone()));
+        assert_eq!(engine.get_many("t", &[&key[..]]).unwrap(), vec![Some(value.clone())]);
+        assert_eq!(engine.scan("t").unwrap(), vec![(key.clone(), value)]);
+        let delete: Rows = HashMap::from([("t".to_string(), HashMap::from([(key, None)]))]);
+        commit(&mut engine, &delete);
+        assert!(engine.scan("t").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_value_too_large_for_the_store_is_an_error() {
+        let err = check_len(&"a value", MAX_VALUE + 1, MAX_VALUE).unwrap_err();
+        assert!(err.to_string().contains("4294967295"), "{err}");
+        assert!(check_len(&"a value", MAX_VALUE, MAX_VALUE).is_ok());
+    }
+
+    #[test]
+    fn a_state_directory_written_by_redb_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(REDB), b"redb").unwrap();
+        let err = match Engine::open(dir.path()) {
+            Ok(_) => panic!("a redb state directory was opened"),
+            Err(err) => err,
+        };
+        let text = format!("{err:#}");
+        assert!(text.contains("older version of Koral"), "{text}");
+        assert!(text.contains("--state-dir"), "{text}");
+        assert_eq!(std::fs::read(dir.path().join(REDB)).unwrap(), b"redb");
+        assert!(!dir.path().join(STORE).exists());
+        assert!(!dir.path().join(STORE_NEW).exists());
+    }
+
+    #[test]
+    fn a_store_that_fails_to_open_names_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        let err = match Engine::open(dir.path()) {
+            Ok(_) => panic!("the store was opened twice"),
+            Err(err) => err,
+        };
+        let text = format!("{err:#}");
+        assert!(text.contains(&format!("{}/{STORE}", dir.path().display())), "{text}");
+        assert!(text.contains("Locked"), "{text}");
+        commit(&mut engine, &one_row("t", b"k", b"v"));
+        drop(engine);
+        let engine = reopen(dir.path());
+        assert_eq!(engine.get("t", b"k").unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn fjall_cannot_open_a_half_created_store() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("keyspaces")).unwrap();
+        std::fs::write(dir.path().join("lock"), b"").unwrap();
+        std::fs::write(dir.path().join("0.jnl"), b"").unwrap();
+        // No `version` marker: an earlier creation that never finished. fjall sees the
+        // existing files and fails rather than finishing it. If a future fjall makes this
+        // pass, the staging in `Engine::open` is no longer needed and this test says so.
+        let err = match Database::builder(dir.path()).open() {
+            Ok(_) => panic!("fjall opened a half-created store"),
+            Err(err) => err,
+        };
+        let fjall::Error::Io(err) = err else {
+            panic!("expected an I/O error, got {err:?}");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    }
+
+    #[test]
+    fn a_leftover_store_new_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join(STORE_NEW);
+        std::fs::create_dir_all(fresh.join("keyspaces")).unwrap();
+        std::fs::write(fresh.join("lock"), b"").unwrap();
+        std::fs::write(fresh.join("0.jnl"), b"").unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        assert!(!fresh.exists());
+        commit(&mut engine, &one_row("t", b"k", b"v"));
+        drop(engine);
+        let engine = reopen(dir.path());
+        assert_eq!(engine.get("t", b"k").unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn a_table_name_too_long_for_the_store_is_refused() {
+        let err = check_table_name(&"t".repeat(250)).unwrap_err();
+        assert!(err.to_string().contains("at most 249"), "{err}");
+        // No key may be empty: fjall refuses one, so an empty name is refused first.
+        let err = check_table_name("").unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        let name = "t".repeat(249);
+        commit(&mut engine, &one_row(&name, b"k", b"v"));
+        assert_eq!(engine.scan(&name).unwrap(), vec![(b"k".to_vec(), b"v".to_vec())]);
+    }
+}
