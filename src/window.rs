@@ -649,7 +649,7 @@ impl Aggregates {
 /// first and last values"); `NTH_VALUE` with an `ORDER BY` gets the arrival number last,
 /// so the ties its ordering leaves keep arrival order; and `NTH_VALUE`, `ARRAY_AGG` and
 /// `STRING_AGG` without an `ORDER BY` take their rows in arrival order, the order the rows
-/// arrived in.
+/// arrived in (their `DISTINCT` forms keep the values' own order instead).
 ///
 /// Returns the expression and what ordering it gave it ([`Ordering`]), which the stored
 /// definition records: an aggregate that gained the arrival numbers refuses state written
