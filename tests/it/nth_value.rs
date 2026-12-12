@@ -157,37 +157,43 @@ async fn group_nth_value_with_order_by_survives_a_restart() {
     assert_eq!(text(&out), ["a|4|400|300|200"]);
 }
 
-/// A checkpoint written before Koral ordered `NTH_VALUE`'s rows has no arrival number in
-/// its ordering state; it is refused like a changed query, not misread.
+/// A checkpoint written before `NTH_VALUE`'s rows were ordered by arrival has no arrival
+/// numbers in its state; it is refused as stored by an earlier version, not misread. So is
+/// one written with KOR-71's `NTH_VALUE`-only marker.
 #[tokio::test]
 async fn state_stored_before_nth_value_was_ordered_is_refused() {
-    const MARKER: &str = "\nNTH_VALUE ordered: arrival last";
+    const MARKER: &str = "\naggregates ordered by arrival last";
+    const KOR_71_MARKER: &str = "\nNTH_VALUE ordered: arrival last";
     for script in [script("SESSION(INTERVAL '30 minutes')"), grouped()] {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let mut pipeline = pipeline(&script).await.unwrap();
-            let mut store = StateStore::open(dir.path()).unwrap();
-            pipeline.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
-            let mut meta = pipeline.snapshot(&mut store).unwrap();
-            let mut stripped = false;
-            for (key, value) in &mut meta {
-                if !key.ends_with("/definition") {
-                    continue;
+        for older in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let mut pipeline = pipeline(&script).await.unwrap();
+                let mut store = StateStore::open(dir.path()).unwrap();
+                pipeline.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
+                let mut meta = pipeline.snapshot(&mut store).unwrap();
+                let mut stripped = false;
+                for (key, value) in &mut meta {
+                    if !key.ends_with("/definition") {
+                        continue;
+                    }
+                    let definition = String::from_utf8(value.clone()).unwrap();
+                    if definition.contains(MARKER) {
+                        // Before arrival ordered these aggregates, or as KOR-71 wrote it.
+                        let marker = if older { KOR_71_MARKER } else { "" };
+                        *value = definition.replacen(MARKER, marker, 1).into_bytes();
+                        stripped = true;
+                    }
                 }
-                let definition = String::from_utf8(value.clone()).unwrap();
-                if definition.contains(MARKER) {
-                    *value = definition.replacen(MARKER, "", 1).into_bytes();
-                    stripped = true;
-                }
+                assert!(stripped, "the definition says its aggregates are ordered by arrival");
+                store.checkpoint(&Default::default(), &meta).unwrap();
             }
-            assert!(stripped, "the definition says its NTH_VALUE is ordered");
-            store.checkpoint(&Default::default(), &meta).unwrap();
+            let store = StateStore::open(dir.path()).unwrap();
+            let mut pipeline = pipeline(&script).await.unwrap();
+            let error = pipeline.restore(&store).unwrap_err().to_string();
+            assert!(error.contains("earlier version of Koral"), "{error}");
+            assert!(error.contains("needs a new state directory"), "{error}");
         }
-        let store = StateStore::open(dir.path()).unwrap();
-        let mut pipeline = pipeline(&script).await.unwrap();
-        let error = pipeline.restore(&store).unwrap_err().to_string();
-        assert!(error.contains("earlier version of Koral"), "{error}");
-        assert!(error.contains("needs a new state directory"), "{error}");
     }
 }
 

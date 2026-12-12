@@ -124,6 +124,37 @@ fn script(window: &str) -> String {
     )
 }
 
+/// A session a late row bridges: `NTH_VALUE`, `ARRAY_AGG` and `STRING_AGG` without an
+/// `ORDER BY` list its rows in arrival order, the same for every batching.
+#[tokio::test]
+async fn a_bridged_session_lists_its_rows_in_arrival_order_for_every_batching() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT, second BIGINT, vs STRING, joined STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          NTH_VALUE(v, 2) AS second, ARRAY_TO_STRING(ARRAY_AGG(v), ',') AS vs,
+          STRING_AGG(CAST(v AS STRING), ',') AS joined
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n, second, vs, joined FROM w;"
+    );
+    // A row at 45 minutes, then one at 10, then one at 30 that bridges them.
+    let stream = Stream {
+        events: vec![
+            ("k0".to_string(), 1, 45 * MIN),
+            ("k0".to_string(), 2, 10 * MIN),
+            ("k0".to_string(), 3, 30 * MIN),
+        ],
+        // No row is late: the watermark stays before them until the end.
+        watermarks: vec![i64::MIN, i64::MIN, i64::MIN],
+    };
+    for sizes in [&[1][..], &[3], &[2, 1], &[1, 2]] {
+        let (out, late) = run(&script, &stream, sizes).await;
+        assert_eq!(out, ["k0|3|2|1,2,3|1,2,3"], "batches {sizes:?}");
+        assert_eq!(late, 0, "batches {sizes:?}");
+    }
+}
+
 /// A continuously updated GROUP BY over the windows as they close.
 fn closed(window: &str) -> String {
     format!(

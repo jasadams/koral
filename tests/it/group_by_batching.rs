@@ -439,11 +439,11 @@ async fn collection_run(
     .await
 }
 
-/// A rolling collection's elements are in the order its rows were added, and its
-/// combination is rebuilt from its panes (in day order) rather than appended to as rows
-/// arrive: the elements must be in the same order whatever the batching, including across
-/// restarts. The `ORDER BY tie` variants tie on every row, so their order is the insertion
-/// order too. `NTH_VALUE` picks the nth row in that order.
+/// A rolling collection without an `ORDER BY` takes its rows in arrival order, and its
+/// combination is rebuilt from its panes rather than appended to as rows arrive: the
+/// elements must be in arrival order whatever the batching, including across restarts. The
+/// `ORDER BY tie` variants tie on every row, so their order is the bucket order (day by
+/// day). `NTH_VALUE` picks the nth row in arrival order.
 #[tokio::test]
 async fn a_rolling_collection_does_not_depend_on_how_the_input_was_batched() {
     let day = 10 * DAY;
@@ -459,14 +459,15 @@ async fn a_rolling_collection_does_not_depend_on_how_the_input_was_batched() {
     ];
     for cache in [koral::group::CACHE_GROUPS, 0] {
         let expected = latest(&collection_run(&events, &[events.len()], &[events.len()], cache, false).await);
-        // The rows of days 8, 9 and 10 are in the combined result in day order; day 7 is
-        // out of range. 1.3 is the second row in that order.
+        // In arrival order the rows of days 8, 9 and 10 are 1.1, 1.2, 1.3, 1.5 and 1.6
+        // (day 7's 1.4 is out of range); an `ORDER BY tie` whose keys all tie keeps the
+        // bucket order, day by day.
         assert!(
-            expected["c"].starts_with("c|6|1.2,1.3,1.1,1.5,1.6|1.2,1.3,1.1,1.5,1.6|"),
+            expected["c"].starts_with("c|6|1.1,1.2,1.3,1.5,1.6|1.2,1.3,1.1,1.5,1.6|"),
             "{}",
             expected["c"]
         );
-        assert!(expected["c"].ends_with("|1.3"), "{}", expected["c"]);
+        assert!(expected["c"].ends_with("|1.2"), "{}", expected["c"]);
         for (before, after) in [(vec![1], vec![3]), (vec![3], vec![1]), (vec![2], vec![4, 1])] {
             let batched = latest(&collection_run(&events, &before, &before, cache, false).await);
             assert_eq!(batched, expected, "cache {cache}, batches {before:?}");
