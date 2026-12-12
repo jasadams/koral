@@ -1,3 +1,5 @@
+//! The `koral` command line.
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
