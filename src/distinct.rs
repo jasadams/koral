@@ -1,7 +1,7 @@
 //! Koral's accumulator for the `DISTINCT` aggregates whose result depends on the order
-//! their distinct values are combined in: a float `SUM` or `AVG` adds the distinct values
-//! up, so the order changes the last digits; `ARRAY_AGG(DISTINCT ...)` lists them, so the
-//! order is the list's.
+//! their distinct values are combined in: a float `SUM`, `AVG` or variance adds the
+//! distinct values up, so the order changes the last digits; `ARRAY_AGG(DISTINCT ...)` and
+//! `STRING_AGG(DISTINCT ...)` list or join them, so the order is the result's.
 //!
 //! DataFusion keeps the values in a hash set whose iteration order depends on how the set
 //! grew and merged: a group rebuilt from its stored state, or after a cache eviction, can
@@ -24,32 +24,51 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The aggregate a fixed-order accumulator computes, and how it treats nulls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     /// `SUM(DISTINCT x)` over `DOUBLE`: the sum of the distinct values, in order.
     Sum,
     /// `AVG(DISTINCT x)` over `DOUBLE`: that sum divided by their number, as DataFusion's
     /// `AVG` computes it.
     Avg,
+    /// `VAR_SAMP(DISTINCT x)` or `VAR_POP(DISTINCT x)` over `DOUBLE`: the variance of the
+    /// distinct values, in order, as DataFusion computes it (the mean, then the squared
+    /// distances from it, divided by n - 1 or n).
+    Var { sample: bool },
     /// `ARRAY_AGG(DISTINCT x)`: the distinct values, in order. A null is one value unless
     /// the aggregate ignores nulls.
     Array { ignore_nulls: bool },
+    /// `STRING_AGG(DISTINCT x, delimiter)`: the distinct values in order, joined.
+    StringAgg { delimiter: String },
 }
 
 impl Kind {
-    /// Which of these Koral keeps for aggregate `name`, if any: a `DISTINCT` `SUM` or
-    /// `AVG` over floats (adding floats depends on their order), or `ARRAY_AGG(DISTINCT
-    /// ...)` (whose elements' order is its result). `ordered` is whether the aggregate has
-    /// an `ORDER BY` of its own: DataFusion's distinct collection sorts by it, so Koral
-    /// leaves that one alone.
-    pub fn of(name: &str, distinct: bool, input: &DataType, ordered: bool, ignore_nulls: bool) -> Option<Kind> {
+    /// Which of these Koral keeps for aggregate `name`, if any: a `DISTINCT` float `SUM`,
+    /// `AVG` or variance (whose additions depend on their order), or `ARRAY_AGG`/
+    /// `STRING_AGG` with `DISTINCT` and no `ORDER BY` of their own (whose elements' order
+    /// is their result). `ordered` is whether the aggregate has an `ORDER BY` of its own:
+    /// DataFusion's distinct collection sorts by it, so Koral leaves that one alone.
+    pub fn of(
+        name: &str,
+        distinct: bool,
+        input: &DataType,
+        ordered: bool,
+        ignore_nulls: bool,
+        delimiter: Option<&str>,
+    ) -> Option<Kind> {
         if !distinct {
             return None;
         }
+        let string = matches!(input, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
         match name {
             "sum" if *input == DataType::Float64 => Some(Kind::Sum),
             "avg" if *input == DataType::Float64 => Some(Kind::Avg),
+            "var" if *input == DataType::Float64 => Some(Kind::Var { sample: true }),
+            "var_pop" if *input == DataType::Float64 => Some(Kind::Var { sample: false }),
             "array_agg" if !ordered => Some(Kind::Array { ignore_nulls }),
+            "string_agg" if !ordered && string => Some(Kind::StringAgg {
+                delimiter: delimiter.unwrap_or_default().to_string(),
+            }),
             _ => None,
         }
     }
@@ -66,9 +85,16 @@ pub struct Spec {
 
 impl Spec {
     /// Koral's accumulator for aggregate `name` with `DISTINCT` over `input`, if it needs
-    /// one.
-    pub fn of(name: &str, distinct: bool, input: &DataType, ordered: bool, ignore_nulls: bool) -> Result<Option<Spec>> {
-        let Some(kind) = Kind::of(name, distinct, input, ordered, ignore_nulls) else {
+    /// one; `delimiter` is `STRING_AGG`'s literal separator.
+    pub fn of(
+        name: &str,
+        distinct: bool,
+        input: &DataType,
+        ordered: bool,
+        ignore_nulls: bool,
+        delimiter: Option<&str>,
+    ) -> Result<Option<Spec>> {
+        let Some(kind) = Kind::of(name, distinct, input, ordered, ignore_nulls, delimiter) else {
             return Ok(None);
         };
         Ok(Some(Spec {
@@ -80,7 +106,7 @@ impl Spec {
 
     pub fn accumulator(&self) -> Ordered {
         Ordered {
-            kind: self.kind,
+            kind: self.kind.clone(),
             input: self.input.clone(),
             converter: self.converter.clone(),
             values: BTreeSet::new(),
@@ -106,11 +132,13 @@ impl Ordered {
         }
         let rows = self.converter.convert_columns(std::slice::from_ref(column))?;
         for row in 0..rows.num_rows() {
-            let counts = match self.kind {
-                // A sum or an average never counts a NULL.
-                Kind::Sum | Kind::Avg => false,
-                // A collection keeps it as one value unless told to ignore nulls.
-                Kind::Array { ignore_nulls } => !ignore_nulls,
+            let counts = match &self.kind {
+                // A sum, an average or a variance never counts a NULL.
+                Kind::Sum | Kind::Avg | Kind::Var { .. } => false,
+                // A collection keeps it as one value unless told to ignore nulls;
+                // `STRING_AGG` drops it when it joins the values, as DataFusion does.
+                Kind::Array { ignore_nulls } => !*ignore_nulls,
+                Kind::StringAgg { .. } => false,
             };
             if column.is_null(row) && !counts {
                 continue;
@@ -166,7 +194,7 @@ impl Accumulator for Ordered {
     }
 
     fn evaluate(&mut self) -> DfResult<ScalarValue> {
-        match self.kind {
+        match &self.kind {
             Kind::Sum | Kind::Avg => {
                 let column = self.column()?;
                 let Some(values) = column.as_any().downcast_ref::<Float64Array>() else {
@@ -180,12 +208,27 @@ impl Accumulator for Ordered {
                     sum = Some(sum.unwrap_or(0.0) + value);
                     count += 1;
                 }
-                Ok(match (self.kind, sum) {
+                Ok(match (self.kind.clone(), sum) {
                     (_, None) => ScalarValue::Float64(None),
                     (Kind::Sum, Some(sum)) => ScalarValue::Float64(Some(sum)),
                     (Kind::Avg, Some(sum)) => ScalarValue::Float64(Some(sum / count as f64)),
-                    (Kind::Array { .. }, _) => unreachable!("a collection has no sum"),
+                    _ => unreachable!("only a sum or an average adds values"),
                 })
+            }
+            Kind::Var { sample } => {
+                let column = self.column()?;
+                let Some(values) = column.as_any().downcast_ref::<Float64Array>() else {
+                    return Err(internal_datafusion_err!("a DISTINCT variance's values are not floats"));
+                };
+                let values: Vec<f64> = values.iter().flatten().collect();
+                let count = values.len();
+                if count == 0 || (count == 1 && *sample) {
+                    return Ok(ScalarValue::Float64(None));
+                }
+                let mean = values.iter().sum::<f64>() / count as f64;
+                let m2 = values.iter().map(|value| (value - mean) * (value - mean)).sum::<f64>();
+                let count = if *sample { count - 1 } else { count };
+                Ok(ScalarValue::Float64(Some(m2 / count as f64)))
             }
             Kind::Array { .. } => {
                 if self.values.is_empty() {
@@ -193,6 +236,18 @@ impl Accumulator for Ordered {
                     return Ok(ScalarValue::new_null_list(self.input.clone(), true, 1));
                 }
                 self.list()
+            }
+            Kind::StringAgg { delimiter } => {
+                let column = self.column()?;
+                let strings = datafusion::arrow::compute::cast(&column, &DataType::Utf8)?;
+                let strings = strings.as_string::<i32>();
+                let joined = strings.iter().flatten().collect::<Vec<_>>().join(delimiter);
+                Ok(if joined.is_empty() {
+                    // As DataFusion's `STRING_AGG(DISTINCT ...)` gives no values.
+                    ScalarValue::LargeUtf8(None)
+                } else {
+                    ScalarValue::LargeUtf8(Some(joined))
+                })
             }
         }
     }
@@ -225,20 +280,26 @@ mod tests {
     #[test]
     fn a_distinct_set_is_the_same_whatever_its_history() {
         let values = [1e16, -1e16, 0.1, 1.0, 3.25, 7.0, -0.5, 2.0, 0.3, 1e-9, -1e16, 0.1, 7.0];
-        for kind in [Kind::Sum, Kind::Avg, Kind::Array { ignore_nulls: false }] {
-            let mut reference = ordered(kind, DataType::Float64);
+        for kind in [
+            Kind::Sum,
+            Kind::Avg,
+            Kind::Var { sample: true },
+            Kind::Var { sample: false },
+            Kind::Array { ignore_nulls: false },
+        ] {
+            let mut reference = ordered(kind.clone(), DataType::Float64);
             reference.add(&floats(&values)).unwrap();
             let state = reference.state().unwrap();
             let result = reference.evaluate().unwrap();
             for split in 1..values.len() {
-                let mut first = ordered(kind, DataType::Float64);
-                let mut second = ordered(kind, DataType::Float64);
+                let mut first = ordered(kind.clone(), DataType::Float64);
+                let mut second = ordered(kind.clone(), DataType::Float64);
                 first.add(&floats(&values[..split])).unwrap();
                 second.add(&floats(&values[split..])).unwrap();
                 second
                     .merge_batch(&[first.state().unwrap()[0].to_array().unwrap()])
                     .unwrap();
-                let mut restored = ordered(kind, DataType::Float64);
+                let mut restored = ordered(kind.clone(), DataType::Float64);
                 restored
                     .merge_batch(&[second.state().unwrap()[0].to_array().unwrap()])
                     .unwrap();
@@ -272,8 +333,8 @@ mod tests {
         assert_eq!(list.value(0).len(), 3, "0.0, -0.0 and NaN");
     }
 
-    /// A collection keeps a null unless it ignores them; a sum and an average never count
-    /// one.
+    /// A collection keeps a null unless it ignores them; a sum, an average or a variance
+    /// never counts one.
     #[test]
     fn nulls_are_kept_or_left_out() {
         let values: ArrayRef = Arc::new(Int64Array::from(vec![Some(2), None, Some(1), None]));
@@ -285,21 +346,63 @@ mod tests {
         assert_eq!(ignored.values.len(), 2);
     }
 
-    /// An empty `ARRAY_AGG(DISTINCT ...)` is a NULL list, as DataFusion's is, and an empty
-    /// sum or average is NULL.
+    /// An empty `ARRAY_AGG(DISTINCT ...)` is a NULL list, as DataFusion's is; an empty sum,
+    /// average, variance or string aggregation is NULL.
     #[test]
     fn empty_aggregates_are_null() {
         let mut collection = ordered(Kind::Array { ignore_nulls: true }, DataType::Int64);
         let values: ArrayRef = Arc::new(Int64Array::from(vec![None]));
         collection.add(&values).unwrap();
         assert!(collection.evaluate().unwrap().is_null());
-        for kind in [Kind::Sum, Kind::Avg] {
+        for kind in [
+            Kind::Sum,
+            Kind::Avg,
+            Kind::Var { sample: true },
+            Kind::Var { sample: false },
+        ] {
             let mut aggregate = ordered(kind, DataType::Float64);
             assert_eq!(aggregate.evaluate().unwrap(), ScalarValue::Float64(None));
         }
+        let mut joined = ordered(
+            Kind::StringAgg {
+                delimiter: ",".to_string(),
+            },
+            DataType::Utf8,
+        );
+        let values: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>]));
+        joined.add(&values).unwrap();
+        assert_eq!(joined.evaluate().unwrap(), ScalarValue::LargeUtf8(None));
     }
 
-    /// The state is a list of the values in row format order, whatever their type.
+    /// A variance and a joined string are DataFusion's values: the mean, then the squared
+    /// distances from it, divided by n - 1 or n; the strings joined in order.
+    #[test]
+    fn a_variance_and_a_joined_string_are_their_own_values() {
+        let mut sample = ordered(Kind::Var { sample: true }, DataType::Float64);
+        sample.add(&floats(&[3.0, 1.0, 2.0])).unwrap();
+        assert_eq!(sample.evaluate().unwrap(), ScalarValue::Float64(Some(1.0)));
+        let mut population = ordered(Kind::Var { sample: false }, DataType::Float64);
+        population.add(&floats(&[3.0, 1.0, 2.0])).unwrap();
+        assert_eq!(population.evaluate().unwrap(), ScalarValue::Float64(Some(2.0 / 3.0)));
+        let mut one = ordered(Kind::Var { sample: true }, DataType::Float64);
+        one.add(&floats(&[7.0])).unwrap();
+        assert_eq!(one.evaluate().unwrap(), ScalarValue::Float64(None));
+
+        let mut joined = ordered(
+            Kind::StringAgg {
+                delimiter: ",".to_string(),
+            },
+            DataType::Utf8,
+        );
+        joined.add(&values_array(&["b", "a", "c", "b"])).unwrap();
+        assert_eq!(
+            joined.evaluate().unwrap(),
+            ScalarValue::LargeUtf8(Some("a,b,c".to_string()))
+        );
+    }
+
+    /// The state is a list of the values in row format order, whatever their type, and
+    /// `STRING_AGG` joins them in that order.
     #[test]
     fn the_state_is_a_list_of_the_values_in_order() {
         let mut strings = ordered(Kind::Array { ignore_nulls: false }, DataType::Utf8);
@@ -313,5 +416,21 @@ mod tests {
             .map(|i| values.as_any().downcast_ref::<StringArray>().unwrap().value(i))
             .collect();
         assert_eq!(values, ["a", "b", "c"]);
+
+        let mut joined = ordered(
+            Kind::StringAgg {
+                delimiter: ",".to_string(),
+            },
+            DataType::Utf8,
+        );
+        joined.add(&values_array(&["b", "a", "c", "b"])).unwrap();
+        assert_eq!(
+            joined.evaluate().unwrap(),
+            ScalarValue::LargeUtf8(Some("a,b,c".to_string()))
+        );
+    }
+
+    fn values_array(values: &[&str]) -> ArrayRef {
+        Arc::new(StringArray::from(values.to_vec()))
     }
 }

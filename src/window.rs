@@ -303,8 +303,24 @@ impl Aggregates {
                     name.to_uppercase()
                 );
             }
-            // A DISTINCT float sum or average, and a DISTINCT collection without its own
-            // order, are combined in a fixed order so a restart cannot change them.
+            // A STRING_AGG delimiter is a literal, as DataFusion requires; a computed one
+            // otherwise fails when the first batch arrives.
+            let delimiter = if name == "string_agg" {
+                match arguments
+                    .get(1)
+                    .and_then(|argument| argument.downcast_ref::<datafusion::physical_expr::expressions::Literal>())
+                {
+                    Some(literal) => match literal.value().try_as_str() {
+                        Some(delimiter) => Some(delimiter.unwrap_or_default().to_string()),
+                        None => bail!("STRING_AGG's delimiter must be a string literal"),
+                    },
+                    None => bail!("STRING_AGG's delimiter must be a string literal"),
+                }
+            } else {
+                None
+            };
+            // A DISTINCT aggregate whose values' order matters is combined in a fixed
+            // order so a restart cannot change it.
             let ordered = match arguments.first() {
                 Some(argument) => crate::distinct::Spec::of(
                     name,
@@ -312,6 +328,7 @@ impl Aggregates {
                     &argument.data_type(&out.schema)?,
                     !order_bys.is_empty(),
                     lowered.aggregate.ignore_nulls(),
+                    delimiter.as_deref(),
                 )?,
                 None => None,
             };

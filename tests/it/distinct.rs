@@ -198,3 +198,73 @@ async fn a_distinct_collections_order_by_must_be_its_value() {
         }
     }
 }
+
+/// A `STRING_AGG` with a computed delimiter is refused before the job runs: DataFusion
+/// needs a literal separator and would fail on the first batch.
+#[tokio::test]
+async fn a_string_aggs_delimiter_must_be_a_literal() {
+    for expr in [
+        "STRING_AGG(CAST(v AS STRING), CAST(v AS STRING))",
+        "STRING_AGG(DISTINCT CAST(v AS STRING), CAST(v AS STRING))",
+    ] {
+        let error = pipeline(&window_script(expr, "STRING"))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{expr} is refused"))
+            .to_string();
+        assert!(error.contains("delimiter must be a string literal"), "{expr}: {error}");
+    }
+}
+
+/// What DataFusion's accumulator returned for these aggregates before Koral refused them,
+/// on the rows Koral's tests use: over 1, 1, 2 and 3 the approximate median is 1.5 with or
+/// without DISTINCT (the distinct median of 1, 2 and 3 is 2), and `STDDEV(DISTINCT ...)`
+/// fails when its first row arrives. Koral removes DataFusion's single-DISTINCT rewrite, as this
+/// test does, so the accumulator sees the flag; Koral then refuses these before the job
+/// runs.
+#[tokio::test]
+async fn datafusion_alone_ignores_distinct_for_the_refused_aggregates() {
+    use datafusion::arrow::array::{Int64Array, RecordBatch};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::SessionContext;
+    use std::sync::Arc;
+
+    let context = SessionContext::new();
+    assert!(context.remove_optimizer_rule("single_distinct_aggregation_to_group_by"));
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from(vec![1, 1, 2, 3]))],
+    )
+    .unwrap();
+    context
+        .register_table(
+            "t",
+            Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+    let collect = |sql: &'static str| {
+        let context = context.clone();
+        async move {
+            let batches = context.sql(sql).await?.collect().await?;
+            let mut values = Vec::new();
+            for batch in batches {
+                for row in 0..batch.num_rows() {
+                    values.push(datafusion::common::ScalarValue::try_from_array(batch.column(0), row)?);
+                }
+            }
+            Ok::<_, datafusion::common::DataFusionError>(values)
+        }
+    };
+    let plain = collect("SELECT APPROX_PERCENTILE_CONT(v, 0.5) FROM t").await.unwrap();
+    let distinct = collect("SELECT APPROX_PERCENTILE_CONT(DISTINCT v, 0.5) FROM t")
+        .await
+        .unwrap();
+    assert_eq!(plain, distinct, "DataFusion ignores DISTINCT here");
+    assert_eq!(plain, [datafusion::common::ScalarValue::Float64(Some(1.5))]);
+    let error = collect("SELECT STDDEV(DISTINCT v) FROM t")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not available"), "{error}");
+}

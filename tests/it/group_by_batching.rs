@@ -483,10 +483,13 @@ async fn a_rolling_collection_does_not_depend_on_how_the_input_was_batched() {
 fn distinct_script() -> String {
     format!(
         "{SOURCE}
-         CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, ds STRING, PRIMARY KEY (k) NOT ENFORCED)
+         CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, dvar DOUBLE, dvar_pop DOUBLE,
+           ds STRING, dstr STRING, PRIMARY KEY (k) NOT ENFORCED)
            WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
          INSERT INTO out SELECT k, SUM(DISTINCT d), AVG(DISTINCT d),
-           ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(d AS STRING)), ',') FROM events GROUP BY k;"
+           VAR_SAMP(DISTINCT d), VAR_POP(DISTINCT d),
+           ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(d AS STRING)), ','),
+           STRING_AGG(DISTINCT CAST(d AS STRING), ',') FROM events GROUP BY k;"
     )
 }
 
@@ -540,11 +543,14 @@ async fn distinct_aggregates_give_the_rows_of_an_uninterrupted_run() {
 fn rolling_distinct_script() -> String {
     format!(
         "{ROLLING_SOURCE}
-         CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, PRIMARY KEY (k) NOT ENFORCED)
+         CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, dvar DOUBLE, dstr STRING,
+           PRIMARY KEY (k) NOT ENFORCED)
            WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
          INSERT INTO out SELECT k,
            SUM(DISTINCT d) FILTER (WHERE day BETWEEN EVENT_DATE() - INTERVAL '2' DAY AND EVENT_DATE()),
-           AVG(DISTINCT d) FILTER (WHERE day BETWEEN EVENT_DATE() - INTERVAL '2' DAY AND EVENT_DATE())
+           AVG(DISTINCT d) FILTER (WHERE day BETWEEN EVENT_DATE() - INTERVAL '2' DAY AND EVENT_DATE()),
+           VAR_SAMP(DISTINCT d) FILTER (WHERE day BETWEEN EVENT_DATE() - INTERVAL '2' DAY AND EVENT_DATE()),
+           STRING_AGG(DISTINCT CAST(d AS STRING), ',') FILTER (WHERE day BETWEEN EVENT_DATE() - INTERVAL '2' DAY AND EVENT_DATE())
            FROM events GROUP BY k;"
     )
 }
@@ -592,6 +598,94 @@ async fn a_rolling_distinct_aggregate_gives_the_rows_of_an_uninterrupted_run() {
             let batched = latest(&rolling_distinct_run(&events, &before, &before, cache, false).await);
             assert_eq!(batched, whole, "cache {cache}, batches {before:?}");
             let restarted = latest(&rolling_distinct_run(&events, &before, &after, cache, true).await);
+            assert_eq!(
+                restarted, whole,
+                "cache {cache}, batches {before:?} then {after:?}: restarted final rows"
+            );
+        }
+    }
+}
+
+/// Summing a `DISTINCT` float set in the order a hash set iterates changes the result's
+/// last digits: these magnitudes make the addition order matter, so this fails if a
+/// restart or an eviction rebuilds the set in another order.
+#[tokio::test]
+async fn distinct_float_sums_survive_a_restart_and_eviction() {
+    let values = [
+        1e16, -1e16, 1e15, -1e15, 1.0, 2.0, 3.25, 0.1, 0.3, -0.5, 7.0, 1e-9, 11.5, 0.7, 1.1, 4.4, 5.5, 6.6, 8.8, 9.9,
+        1.0, 2.0, 3.25,
+    ];
+    let events: Vec<(&'static str, f64, i64)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, d)| ("s", *d, i as i64 * MIN))
+        .collect();
+    for cache in [koral::group::CACHE_GROUPS, 0] {
+        let whole = latest(&distinct_run(&events, &[events.len()], &[events.len()], cache, false).await);
+        for (before, after) in [(vec![1], vec![3]), (vec![3], vec![1]), (vec![2], vec![4, 1])] {
+            let batched = latest(&distinct_run(&events, &before, &before, cache, false).await);
+            assert_eq!(batched, whole, "cache {cache}, batches {before:?}");
+            let restarted = latest(&distinct_run(&events, &before, &after, cache, true).await);
+            assert_eq!(
+                restarted, whole,
+                "cache {cache}, batches {before:?} then {after:?}: restarted final rows"
+            );
+        }
+    }
+}
+
+fn variance_and_string_script() -> String {
+    format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, dvar DOUBLE, dvarp DOUBLE, dstr STRING, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         INSERT INTO out SELECT k, VAR_SAMP(DISTINCT d), VAR_POP(DISTINCT d),
+           STRING_AGG(DISTINCT CAST(d AS STRING), ',') FROM events GROUP BY k;"
+    )
+}
+
+async fn variance_and_string_run(
+    events: &[(&'static str, f64, i64)],
+    sizes: &[usize],
+    then_sizes: &[usize],
+    cache: usize,
+    restart: bool,
+) -> Vec<String> {
+    process_batches(
+        &variance_and_string_script(),
+        rows,
+        events,
+        sizes,
+        then_sizes,
+        cache,
+        restart,
+        true,
+    )
+    .await
+}
+
+/// A `DISTINCT` variance sums its values in the order the set holds them and a `DISTINCT`
+/// `STRING_AGG` joins them in it: a restart, or every group evicted and read back, must
+/// give the uninterrupted run's row.
+#[tokio::test]
+async fn distinct_variance_and_string_aggregate_survive_a_restart_and_eviction() {
+    // Mixed magnitudes: the variance's mean and squared distances are summed in the order
+    // the set holds, and the joined strings follow it, so a hash-set order can change both.
+    let values = [
+        1e16, -1e16, 1e15, -1e15, 1.0, 2.0, 3.25, 0.1, 0.3, -0.5, 7.0, 1e-9, 11.5, 0.7, 1.1, 4.4, 5.5, 6.6, 8.8, 9.9,
+        1.0, 2.0, 3.25,
+    ];
+    let events: Vec<(&'static str, f64, i64)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, d)| ("s", *d, i as i64 * MIN))
+        .collect();
+    for cache in [koral::group::CACHE_GROUPS, 0] {
+        let whole = latest(&variance_and_string_run(&events, &[events.len()], &[events.len()], cache, false).await);
+        for (before, after) in [(vec![1], vec![3]), (vec![3], vec![1]), (vec![2], vec![4, 1])] {
+            let batched = latest(&variance_and_string_run(&events, &before, &before, cache, false).await);
+            assert_eq!(batched, whole, "cache {cache}, batches {before:?}");
+            let restarted = latest(&variance_and_string_run(&events, &before, &after, cache, true).await);
             assert_eq!(
                 restarted, whole,
                 "cache {cache}, batches {before:?} then {after:?}: restarted final rows"

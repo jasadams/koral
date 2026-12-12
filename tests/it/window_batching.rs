@@ -299,6 +299,15 @@ const EXPECTED_DISTINCT: &[(u64, (usize, u64))] = &[
     (6, (868, 15_753_100_672_830_645_947)),
 ];
 
+const EXPECTED_STATISTICS_WITHOUT_DISTINCT: &[(u64, (usize, u64))] = &[
+    (1, (295, 14_205_321_863_676_632_565)),
+    (2, (1264, 17_625_442_113_114_256_078)),
+    (3, (1473, 6_392_289_389_225_647_830)),
+    (4, (45, 15_347_214_262_109_764_965)),
+    (5, (1256, 5_631_288_470_645_649_997)),
+    (6, (868, 4_561_794_844_902_951_366)),
+];
+
 const EXPECTED_STATISTICS: &[(u64, (usize, u64))] = &[
     (1, (295, 12_386_175_286_981_454_149)),
     (2, (1264, 13_260_059_180_156_979_105)),
@@ -467,13 +476,15 @@ async fn restored_windows_close_as_they_would_without_the_restart() {
 async fn a_windows_distinct_aggregates_are_the_same_after_a_restart() {
     let script = format!(
         "{SOURCE}
-        CREATE TABLE out (k STRING, n BIGINT, dsum DOUBLE, davg DOUBLE, ds STRING)
+        CREATE TABLE out (k STRING, n BIGINT, dsum DOUBLE, davg DOUBLE, dvar DOUBLE, ds STRING, dstr STRING)
           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
         CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
           SUM(DISTINCT CAST(v AS DOUBLE) / 7) AS dsum, AVG(DISTINCT CAST(v AS DOUBLE) / 7) AS davg,
-          ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(v AS STRING)), ',') AS ds
+          VAR_SAMP(DISTINCT CAST(v AS DOUBLE) / 7) AS dvar,
+          ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(v AS STRING)), ',') AS ds,
+          STRING_AGG(DISTINCT CAST(v AS STRING), ',') AS dstr
           FROM events GROUP BY k, w;
-        INSERT INTO out SELECT k, n, dsum, davg, ds FROM w;"
+        INSERT INTO out SELECT k, n, dsum, davg, dvar, ds, dstr FROM w;"
     );
     let first = [("a", 1, 0), ("a", 3, MIN)];
     let second = [("a", 5, 2 * MIN), ("a", 7, 3 * MIN)];
@@ -557,4 +568,25 @@ mod broker {
         run_bounded(&job(&input, &output, true), dir.path()).await;
         assert_eq!(read_all(&client, &output).await, whole);
     }
+}
+
+/// The variance, covariance, correlation and regression columns of the statistics script
+/// are the ones the engine has always given: re-pinning the DISTINCT sum above must not
+/// hide a change in them.
+#[tokio::test]
+async fn float_statistics_without_the_distinct_sum_are_unchanged() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), n BIGINT, var DOUBLE, dev DOUBLE, cov DOUBLE,
+          corr DOUBLE, slope DOUBLE)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW windows AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          VAR_SAMP(CAST(v AS DOUBLE) / 7) AS var, STDDEV(CAST(v AS DOUBLE) / 3) AS dev,
+          COVAR_SAMP(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS cov,
+          CORR(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS corr,
+          REGR_SLOPE(CAST(v AS DOUBLE) / 7, CAST(ts AS DOUBLE)) AS slope
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, w.start, n, var, dev, cov, corr, slope FROM windows;"
+    );
+    pinned(&script, EXPECTED_STATISTICS_WITHOUT_DISTINCT).await;
 }
