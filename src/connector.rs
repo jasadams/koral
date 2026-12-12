@@ -1844,13 +1844,17 @@ mod tests {
     /// A sink writer with a test's produce step, so the test controls when a send
     /// completes; the writer task, its queue and its flush handling are the real ones.
     fn test_sink(produce: Produce) -> KafkaSink {
+        test_sink_with_key(produce, None)
+    }
+
+    fn test_sink_with_key(produce: Produce, key: Option<Vec<usize>>) -> KafkaSink {
         start_sink(SinkWriter {
             table: "test".to_string(),
             format: Format::Json,
             partitions: 1,
             round_robin: false,
             next_partition: 0,
-            key: None,
+            key,
             queued: BTreeMap::new(),
             queued_batches: 0,
             in_flight: None,
@@ -1908,6 +1912,68 @@ mod tests {
         assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
         let err = sink.write(&test_batch(2), None).await.unwrap_err();
         assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
+    }
+
+    /// The writer stops receiving at its queue bound, and a write still waiting to be
+    /// taken is answered with the failure of the send round that held it.
+    #[tokio::test]
+    async fn a_queued_write_is_bounded_and_told_when_its_send_fails() {
+        let (started, mut sends) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let produce: Produce = {
+            let (started, release) = (started.clone(), release.clone());
+            Arc::new(move |by_partition| {
+                let (started, release) = (started.clone(), release.clone());
+                let rows: usize = by_partition.values().map(Vec::len).sum();
+                tokio::spawn(async move {
+                    let _ = started.send(rows);
+                    release.notified().await;
+                    anyhow::bail!("produce failed")
+                })
+            })
+        };
+        let sink = test_sink(produce);
+        sink.write(&test_batch(2), None).await.unwrap();
+        assert_eq!(sends.recv().await, Some(2), "the writer starts its send");
+        // Four more batches fill the writer's queue; the next one waits for the writer
+        // to take commands again, because it stops receiving at the queue bound.
+        for _ in 0..4 {
+            sink.write(&test_batch(1), None).await.unwrap();
+        }
+        let queued_batch = test_batch(1);
+        let queued = sink.write(&queued_batch, None);
+        tokio::pin!(queued);
+        tokio::select! {
+            result = &mut queued => panic!("a write completed while the writer was at its queue bound: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        // The held send fails: the queued write is told so, as are the flush and the
+        // writes after it.
+        release.notify_one();
+        let err = queued.await.unwrap_err();
+        assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
+        let err = sink.flush().await.unwrap_err();
+        assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
+        let err = sink.write(&test_batch(1), None).await.unwrap_err();
+        assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
+    }
+
+    /// A batch the writer takes but cannot encode fails at the next flush, and every
+    /// later write fails too: the acknowledgement only means the writer took the batch.
+    #[tokio::test]
+    async fn an_encoding_failure_fails_the_flush_and_every_later_write() {
+        let produce: Produce = Arc::new(|_| tokio::spawn(async { Ok(()) }));
+        // A key column this batch does not have: the writer cannot encode its keys.
+        let sink = test_sink_with_key(produce, Some(vec![7]));
+        sink.write(&test_batch(2), None).await.unwrap();
+        assert!(
+            sink.flush().await.is_err(),
+            "the encoding failure surfaces at the flush"
+        );
+        assert!(
+            sink.write(&test_batch(2), None).await.is_err(),
+            "and at every later write"
+        );
     }
 
     #[test]
