@@ -142,6 +142,9 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(200),
         group_cache: koral::group::CACHE_GROUPS,
+        cores: std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1),
     }
 }
 
@@ -345,7 +348,7 @@ mod broker {
     /// Throughput, for the PR: `cargo test --release --test it identity_throughput -- --ignored --nocapture`.
     /// The output must equal the Flink job's model for every event, so a broken run cannot
     /// report a fast number.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn identity_throughput() {
         let client = Client::new(&broker());

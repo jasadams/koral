@@ -28,7 +28,17 @@ enum Command {
         /// read from the state store when needed.
         #[arg(long, env = "KORAL_GROUP_CACHE", default_value_t = koral::group::CACHE_GROUPS)]
         group_cache: usize,
+        /// How many cores the job may use (default: every core available).
+        #[arg(long, env = "KORAL_CORES", default_value_t = available_cores())]
+        cores: usize,
     },
+}
+
+/// The cores available to this process, the default for `--cores`.
+fn available_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|cores| cores.get())
+        .unwrap_or(1)
 }
 
 #[tokio::main]
@@ -45,6 +55,7 @@ async fn main() -> Result<()> {
             state_dir,
             checkpoint_interval_ms,
             group_cache,
+            cores,
         } => {
             let text = std::fs::read_to_string(&script).with_context(|| format!("read {}", script.display()))?;
             let job = koral::plan(&text).await?;
@@ -52,6 +63,7 @@ async fn main() -> Result<()> {
                 state_dir,
                 checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
                 group_cache,
+                cores,
             };
             let (stop, stopped) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {

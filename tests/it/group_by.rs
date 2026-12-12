@@ -680,7 +680,7 @@ mod broker {
     }
 
     /// Throughput, for the PR: `cargo test --release --test it group_by::broker::throughput -- --ignored --nocapture`.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn throughput() {
         let client = Client::new(&broker());

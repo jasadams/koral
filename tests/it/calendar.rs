@@ -480,7 +480,7 @@ mod broker {
     }
 
     /// Throughput, for the PR: `cargo test --release --test it calendar_throughput -- --ignored --nocapture`.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn calendar_throughput() {
         let client = Client::new(&broker());

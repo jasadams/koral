@@ -3,6 +3,7 @@
 //! Set KORAL_TEST_BROKER to its address, for example `localhost:9092`.
 
 use bytes::{Bytes, BytesMut};
+use datafusion::arrow::array::{RecordBatch, StringArray};
 use koral::kafka::{Client, Record, StartOffset};
 use std::time::Duration;
 
@@ -81,6 +82,9 @@ pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfi
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(interval_ms),
         group_cache: koral::group::CACHE_GROUPS,
+        cores: std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1),
     }
 }
 
@@ -675,6 +679,103 @@ async fn reads_record_metadata_and_generated_columns() {
             serde_json::json!({"event_id": "e1", "shouting": "T1", "seq": 0, "part": 0, "written": written}),
             serde_json::json!({"event_id": "e2", "shouting": "T2", "seq": 1, "part": 0, "written": written}),
         ]
+    );
+}
+
+/// Readers run one per source partition: every input row arrives once, and each source
+/// partition's rows keep their order in the sink (checked with `partition` and `offset`).
+#[tokio::test]
+async fn a_partitioned_source_keeps_each_partitions_order() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("ordered"));
+    create_topic(&input, 3).await;
+    for partition in 0..3 {
+        let records: Vec<Record> = (0..40)
+            .map(|i| Record {
+                offset: 0,
+                timestamp: crate::now_ms(),
+                key: None,
+                value: Some(Bytes::from(event(partition as u64 * 100 + i, "click").to_string())),
+            })
+            .collect();
+        client.produce(&input, partition, &records).await.unwrap();
+    }
+    let b = broker();
+    let script = format!(
+        "CREATE TEMPORARY TABLE events (
+           event_id STRING NOT NULL, part INT METADATA FROM 'partition' VIRTUAL,
+           seq BIGINT METADATA FROM 'offset'
+         ) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TEMPORARY TABLE out (event_id STRING NOT NULL, part INT NOT NULL, seq BIGINT NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO out SELECT event_id, part, seq FROM events;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bounded(&script, dir.path()).await;
+    assert_eq!(report.rows_read, 120);
+    assert_eq!(report.rows_written, 120);
+    let rows = read_all(&client, &output).await;
+    assert_eq!(rows.len(), 120, "every input row arrives once");
+    for partition in 0..3 {
+        let expected: Vec<String> = (0..40).map(|i| format!("e{}", partition * 100 + i)).collect();
+        let seen: Vec<String> = rows
+            .iter()
+            .filter(|r| r["part"].as_i64() == Some(partition))
+            .map(|r| r["event_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(seen, expected, "partition {partition} keeps its order");
+    }
+}
+
+/// `--cores 0` is refused before the job opens anything.
+#[tokio::test]
+async fn zero_cores_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = koral::plan(&script(&topic("unused"), &topic("unused"), true))
+        .await
+        .unwrap();
+    let mut job_config = config(dir.path(), 100);
+    job_config.cores = 0;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let err = koral::run(job, &job_config, stopped).await.unwrap_err();
+    assert!(format!("{err:#}").contains("--cores must be at least 1"), "{err:#}");
+}
+
+/// A send the broker refuses (a record over its maximum message size) fails the flush
+/// and every later write, against a real broker.
+#[tokio::test]
+async fn a_send_the_broker_refuses_fails_the_flush_and_every_later_write() {
+    let (input, output) = (topic("events"), topic("refused"));
+    let b = broker();
+    let script = format!(
+        "CREATE TEMPORARY TABLE events (event_id STRING NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE TEMPORARY TABLE out (event_id STRING NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO out SELECT event_id FROM events;"
+    );
+    let job = koral::plan(&script).await.unwrap();
+    let mut clients = koral::connector::Clients::default();
+    let sink = koral::connector::KafkaSink::open(&job.tables["out"], &mut clients)
+        .await
+        .unwrap();
+    let schema = job.tables["out"].schema.clone();
+    let values = StringArray::from(vec!["x".repeat(2 * 1024 * 1024)]);
+    let values = datafusion::arrow::compute::cast(&values, schema.field(0).data_type()).unwrap();
+    let batch = RecordBatch::try_new(schema, vec![values]).unwrap();
+    sink.write(&batch, None).await.unwrap();
+    let err = sink.flush().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("produce"),
+        "the refused send fails the flush: {err:#}"
+    );
+    let err = sink.write(&batch, None).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("produce"),
+        "every later write fails: {err:#}"
     );
 }
 

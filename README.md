@@ -136,6 +136,11 @@ The job runs until its bounded sources are read or it receives Ctrl-C or SIGTERM
 writes a final checkpoint, and the next run with the same `--state-dir` resumes from there.
 `--checkpoint-interval-ms` sets how often it checkpoints while running (default 10 s), and
 `--group-cache` how many keys of each continuously updated `GROUP BY` stay in memory.
+`--cores` (env `KORAL_CORES`) says how many cores the job may use, defaulting to every
+core available; 0 is refused. Each source partition is read and each sink is written by
+its own task, and a fetch's records are decoded in chunks on the blocking pool, at most
+`--cores` chunks at once in the job, so reading and writing do not compete with the
+operators for one core.
 
 An unbounded source whose topic does not exist yet is waited for, so a job may start before
 whatever writes its input; a bounded source's topic must exist when the job starts.
@@ -171,6 +176,16 @@ src/
   connector.rs     Kafka sources and sinks, JSON and raw formats
   kafka.rs         a small pure-Rust Kafka client (metadata, offsets, fetch, produce)
 ```
+
+A job runs in three stages, as [src/job.rs](src/job.rs) describes: one reader task per
+source partition fetches and decodes (a fetch is decoded in chunks of about
+`FETCH_MAX_BYTES / --cores` bytes of record values, at most `--cores` chunks at once in
+the job), the job loop takes the decoded batches, stamps each row with the watermark the
+rows before it set, keeps the source offsets, runs the pipelines and checkpoints, and one
+writer task per sink encodes and sends, adding batches queued while a send is in flight
+to its next send. A batch's input is counted as taken only when the loop takes it, and a
+checkpoint flushes every sink first, so it never records input whose output was not
+acknowledged.
 
 Koral keeps source positions itself, like Flink, so it needs no Kafka consumer groups.
 

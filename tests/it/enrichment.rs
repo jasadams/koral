@@ -130,7 +130,7 @@ async fn an_enrichment_job_joins_every_event_with_its_row() {
 /// Throughput, for the PR: `cargo test --release --test it enrichment_throughput -- --ignored --nocapture`.
 /// Every output row is checked against the join computed here, so a broken run cannot
 /// report a fast number.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn enrichment_throughput() {
     enrich(500_000, "LEFT", "enrichment").await;
