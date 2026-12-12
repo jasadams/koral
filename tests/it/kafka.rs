@@ -3,6 +3,7 @@
 //! Set KORAL_TEST_BROKER to its address, for example `localhost:9092`.
 
 use bytes::{Bytes, BytesMut};
+use datafusion::arrow::array::{RecordBatch, StringArray};
 use koral::kafka::{Client, Record, StartOffset};
 use std::time::Duration;
 
@@ -81,6 +82,9 @@ pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfi
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(interval_ms),
         group_cache: koral::group::CACHE_GROUPS,
+        cores: std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1),
     }
 }
 
@@ -91,6 +95,122 @@ pub(crate) async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::J
         .await
         .expect("bounded job should finish")
         .unwrap()
+}
+
+/// A benchmark's timed section: its wall time and the process's user+system CPU time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timed {
+    pub wall: Duration,
+    pub cpu: Duration,
+}
+
+impl Timed {
+    /// CPU time divided by wall time: the cores the process used on average.
+    pub fn cores(&self) -> f64 {
+        self.cpu.as_secs_f64() / self.wall.as_secs_f64()
+    }
+}
+
+/// Time `future` with its wall time and the process's user+system CPU time, so a
+/// benchmark's CPU/wall covers exactly the section that gives its events-per-second
+/// figure, not the setup or fill before it.
+pub(crate) async fn timed<F: std::future::Future>(future: F) -> (F::Output, Timed) {
+    let before = process_cpu();
+    let started = std::time::Instant::now();
+    let output = future.await;
+    let wall = started.elapsed();
+    let cpu = process_cpu().saturating_sub(before);
+    (output, Timed { wall, cpu })
+}
+
+/// The calling process's user and system CPU time so far, summed over all its threads.
+///
+/// Linux's `getrusage(RUSAGE_SELF)` counts every thread. macOS's counts one thread only
+/// (two one-second busy threads report about one second), so there this sums each live
+/// thread's own user and system time from Mach instead. The threads a job uses belong to
+/// the test's tokio runtime and its blocking pool, which are alive for the whole section,
+/// so none of the counted CPU is lost when a task ends.
+#[cfg(not(target_os = "macos"))]
+fn process_cpu() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    assert_eq!(status, 0, "getrusage(RUSAGE_SELF) failed");
+    let usage = unsafe { usage.assume_init() };
+    let time = |t: libc::timeval| Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64);
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+// libc deprecates mach_task_self() in favour of the mach2 crate; this benchmark-only
+// helper needs nothing else from Mach, so it keeps the binding rather than a new
+// dependency.
+#[allow(deprecated)]
+#[cfg(target_os = "macos")]
+fn process_cpu() -> Duration {
+    #[repr(C)]
+    struct TimeValue {
+        seconds: i32,
+        microseconds: i32,
+    }
+    #[repr(C)]
+    struct ThreadBasicInfo {
+        user_time: TimeValue,
+        system_time: TimeValue,
+        cpu_usage: i32,
+        policy: i32,
+        run_state: i32,
+        flags: i32,
+        suspend_count: i32,
+        sleep_time: i32,
+    }
+    const THREAD_BASIC_INFO: libc::c_int = 3;
+    // sizeof(thread_basic_info): two time values and six integer fields, in natural_t.
+    const THREAD_BASIC_INFO_COUNT: u32 = 10;
+    const KERN_SUCCESS: libc::kern_return_t = 0;
+    unsafe extern "C" {
+        fn task_threads(
+            task: libc::mach_port_t,
+            threads: *mut *mut libc::mach_port_t,
+            count: *mut u32,
+        ) -> libc::kern_return_t;
+        fn thread_info(
+            thread: libc::mach_port_t,
+            flavor: libc::c_int,
+            info: *mut libc::c_int,
+            count: *mut u32,
+        ) -> libc::kern_return_t;
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
+        fn vm_deallocate(
+            target: libc::mach_port_t,
+            address: libc::vm_address_t,
+            size: libc::vm_size_t,
+        ) -> libc::kern_return_t;
+    }
+    let task = unsafe { libc::mach_task_self() };
+    let mut threads: *mut libc::mach_port_t = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    let status = unsafe { task_threads(task, &mut threads, &mut count) };
+    assert_eq!(status, KERN_SUCCESS, "task_threads");
+    let time = |t: TimeValue| Duration::from_secs(t.seconds as u64) + Duration::from_micros(t.microseconds as u64);
+    let mut cpu = Duration::ZERO;
+    for i in 0..count {
+        let thread = unsafe { *threads.add(i as usize) };
+        let mut info = std::mem::MaybeUninit::<ThreadBasicInfo>::uninit();
+        let mut size = THREAD_BASIC_INFO_COUNT;
+        let status = unsafe { thread_info(thread, THREAD_BASIC_INFO, info.as_mut_ptr().cast(), &mut size) };
+        if status == KERN_SUCCESS {
+            let info = unsafe { info.assume_init() };
+            cpu += time(info.user_time) + time(info.system_time);
+        }
+        unsafe { mach_port_deallocate(task, thread) };
+    }
+    unsafe {
+        vm_deallocate(
+            task,
+            threads as libc::vm_address_t,
+            (count as usize * std::mem::size_of::<libc::mach_port_t>()) as libc::vm_size_t,
+        )
+    };
+    cpu
 }
 
 #[tokio::test]
@@ -221,6 +341,34 @@ async fn a_restarted_job_resumes_from_its_checkpoint() {
         .collect();
     let expected: Vec<serde_json::Value> = (0..15).map(|i| format!("e{i}").into()).collect();
     assert_eq!(ids, expected, "every row exactly once after a clean stop");
+}
+
+/// A quiet job still checkpoints on its interval: its last batch's input is committed
+/// while no new input arrives, so a crash right after does not read it again.
+#[tokio::test]
+async fn a_quiet_job_still_checkpoints_on_its_interval() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    produce_json(&client, &input, &(0..10).map(|i| event(i, "click")).collect::<Vec<_>>()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&input, &output, false)).await.unwrap();
+    let job_config = config(dir.path(), 10_000);
+    let running = tokio::spawn(async move { koral::run(job, &job_config, stopped).await });
+    while read_all(&client, &output).await.len() < 10 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // No further input: the 10 s interval must commit the batch taken above. Opening the
+    // job takes far less than 10 s, so only a wake while quiet can checkpoint it.
+    tokio::time::sleep(Duration::from_millis(12_000)).await;
+    running.abort();
+    let _ = running.await;
+    drop(stop);
+
+    // A restarted bounded job resumes after the quiet checkpoint, so it reads nothing.
+    let second = run_bounded(&script(&input, &output, true), dir.path()).await;
+    assert_eq!(second.rows_read, 0, "the quiet checkpoint covered every row");
+    assert_eq!(read_all(&client, &output).await.len(), 10, "no row is written again");
 }
 
 #[tokio::test]
@@ -678,6 +826,103 @@ async fn reads_record_metadata_and_generated_columns() {
     );
 }
 
+/// Readers run one per source partition: every input row arrives once, and each source
+/// partition's rows keep their order in the sink (checked with `partition` and `offset`).
+#[tokio::test]
+async fn a_partitioned_source_keeps_each_partitions_order() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("ordered"));
+    create_topic(&input, 3).await;
+    for partition in 0..3 {
+        let records: Vec<Record> = (0..40)
+            .map(|i| Record {
+                offset: 0,
+                timestamp: crate::now_ms(),
+                key: None,
+                value: Some(Bytes::from(event(partition as u64 * 100 + i, "click").to_string())),
+            })
+            .collect();
+        client.produce(&input, partition, &records).await.unwrap();
+    }
+    let b = broker();
+    let script = format!(
+        "CREATE TEMPORARY TABLE events (
+           event_id STRING NOT NULL, part INT METADATA FROM 'partition' VIRTUAL,
+           seq BIGINT METADATA FROM 'offset'
+         ) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TEMPORARY TABLE out (event_id STRING NOT NULL, part INT NOT NULL, seq BIGINT NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO out SELECT event_id, part, seq FROM events;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bounded(&script, dir.path()).await;
+    assert_eq!(report.rows_read, 120);
+    assert_eq!(report.rows_written, 120);
+    let rows = read_all(&client, &output).await;
+    assert_eq!(rows.len(), 120, "every input row arrives once");
+    for partition in 0..3 {
+        let expected: Vec<String> = (0..40).map(|i| format!("e{}", partition * 100 + i)).collect();
+        let seen: Vec<String> = rows
+            .iter()
+            .filter(|r| r["part"].as_i64() == Some(partition))
+            .map(|r| r["event_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(seen, expected, "partition {partition} keeps its order");
+    }
+}
+
+/// `--cores 0` is refused before the job opens anything.
+#[tokio::test]
+async fn zero_cores_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = koral::plan(&script(&topic("unused"), &topic("unused"), true))
+        .await
+        .unwrap();
+    let mut job_config = config(dir.path(), 100);
+    job_config.cores = 0;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let err = koral::run(job, &job_config, stopped).await.unwrap_err();
+    assert!(format!("{err:#}").contains("--cores must be at least 1"), "{err:#}");
+}
+
+/// A send the broker refuses (a record over its maximum message size) fails the flush
+/// and every later write, against a real broker.
+#[tokio::test]
+async fn a_send_the_broker_refuses_fails_the_flush_and_every_later_write() {
+    let (input, output) = (topic("events"), topic("refused"));
+    let b = broker();
+    let script = format!(
+        "CREATE TEMPORARY TABLE events (event_id STRING NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE TEMPORARY TABLE out (event_id STRING NOT NULL)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO out SELECT event_id FROM events;"
+    );
+    let job = koral::plan(&script).await.unwrap();
+    let mut clients = koral::connector::Clients::default();
+    let sink = koral::connector::KafkaSink::open(&job.tables["out"], &mut clients)
+        .await
+        .unwrap();
+    let schema = job.tables["out"].schema.clone();
+    let values = StringArray::from(vec!["x".repeat(2 * 1024 * 1024)]);
+    let values = datafusion::arrow::compute::cast(&values, schema.field(0).data_type()).unwrap();
+    let batch = RecordBatch::try_new(schema, vec![values]).unwrap();
+    sink.write(&batch, None).await.unwrap();
+    let err = sink.flush().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("produce"),
+        "the refused send fails the flush: {err:#}"
+    );
+    let err = sink.write(&batch, None).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("produce"),
+        "every later write fails: {err:#}"
+    );
+}
+
 async fn produce_to(client: &Client, topic: &str, partition: i32, values: &[serde_json::Value]) {
     let records: Vec<Record> = values
         .iter()
@@ -841,6 +1086,111 @@ async fn restored_windows_close_when_the_source_is_already_finished() {
     assert!(read_all(&client, &output).await.is_empty(), "the session is still open");
     run_bounded(&window_job(&input, &output, group, true), dir.path()).await;
     assert_eq!(read_all(&client, &output).await, [window_row("a", 2, "10:00")]);
+}
+
+/// A restored window emitted by a run that starts at its bounded end is checkpointed
+/// with that run: a third run must not emit it again.
+#[tokio::test]
+async fn restored_windows_are_checkpointed_once_emitted() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    produce_json(&client, &input, &[at("a", 0), at("a", 5)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let group = "SESSION(INTERVAL '30 minutes')";
+    run_then_stop(&window_job(&input, &output, group, false), dir.path(), 2).await;
+    assert!(read_all(&client, &output).await.is_empty(), "the session is still open");
+    let second = run_bounded(&window_job(&input, &output, group, true), dir.path()).await;
+    assert_eq!(second.rows_written, 1);
+    assert_eq!(read_all(&client, &output).await, [window_row("a", 2, "10:00")]);
+    let third = run_bounded(&window_job(&input, &output, group, true), dir.path()).await;
+    assert_eq!(
+        third.rows_written, 0,
+        "the emitted window was checkpointed with its run"
+    );
+    assert_eq!(
+        read_all(&client, &output).await,
+        [window_row("a", 2, "10:00")],
+        "the window was emitted again on the third run"
+    );
+}
+
+/// Restored windows close as soon as their own source is at its end, even while
+/// another source of the same job still runs and has no data.
+#[tokio::test]
+async fn restored_windows_close_while_another_source_runs() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    produce_json(&client, &input, &[at("a", 0), at("a", 5)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let group = "SESSION(INTERVAL '30 minutes')";
+    run_then_stop(&window_job(&input, &output, group, false), dir.path(), 2).await;
+    assert!(read_all(&client, &output).await.is_empty(), "the session is still open");
+    // The same window INSERT, already at its bounded end, plus a second source with no
+    // data: the window must close while that source is still idle.
+    let (idle, idle_out) = (topic("idle"), topic("idle-out"));
+    // An unbounded source waits for its topic, so create the quiet one before starting.
+    client.partitions(&idle, true).await.unwrap();
+    let b = broker();
+    let mut script = window_job(&input, &output, group, true);
+    script.push_str(&format!(
+        " CREATE TABLE idle_events (k STRING NOT NULL)
+            WITH ('connector' = 'kafka', 'topic' = '{idle}', 'format' = 'json',
+                  'properties.bootstrap.servers' = '{b}');
+          CREATE TABLE idle_out (k STRING)
+            WITH ('connector' = 'kafka', 'topic' = '{idle_out}', 'format' = 'json',
+                  'properties.bootstrap.servers' = '{b}');
+          INSERT INTO idle_out SELECT k FROM idle_events;"
+    ));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script).await.unwrap();
+    let job_config = config(dir.path(), 10_000);
+    let running = tokio::spawn(async move { koral::run(job, &job_config, stopped).await });
+    let mut emitted = Vec::new();
+    for _ in 0..100 {
+        emitted = read_all(&client, &output).await;
+        if !emitted.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        emitted,
+        [window_row("a", 2, "10:00")],
+        "the restored window closes while the other source is idle"
+    );
+    let _ = stop.send(true);
+    running.await.unwrap().unwrap();
+}
+
+/// One record through a caught-up job on an 8-partition topic stays quick: an idle
+/// partition's long poll must not hold up another partition's fetch or the sink's send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_through_a_caught_up_partitioned_job_is_quick() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    create_topic(&input, 8).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&input, &output, false)).await.unwrap();
+    let job_config = config(dir.path(), 10_000);
+    let running = tokio::spawn(async move { koral::run(job, &job_config, stopped).await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for i in 0..4u64 {
+        let started = std::time::Instant::now();
+        produce_to(&client, &input, (i % 8) as i32, &[event(i, "click")]).await;
+        while read_all(&client, &output).await.len() < (i + 1) as usize {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "record {i} took {elapsed:?}: an idle partition must not stall a caught-up job"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let _ = stop.send(true);
+    let report = running.await.unwrap().unwrap();
+    assert_eq!(report.rows_read, 4);
 }
 
 /// Two INSERTs into one sink keep their window state apart across a restart.

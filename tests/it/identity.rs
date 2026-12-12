@@ -142,6 +142,9 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(200),
         group_cache: koral::group::CACHE_GROUPS,
+        cores: std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1),
     }
 }
 
@@ -288,6 +291,7 @@ async fn identity_state_survives_a_restart() {
 
 mod broker {
     use super::*;
+    use crate::kafka::timed;
 
     /// Realistic traffic: a few tenants, visitors that return (70% of events), a quarter of
     /// visitors with an account, a fifth of those accounts also used from a second device, and
@@ -345,7 +349,7 @@ mod broker {
     /// Throughput, for the PR: `cargo test --release --test it identity_throughput -- --ignored --nocapture`.
     /// The output must equal the Flink job's model for every event, so a broken run cannot
     /// report a fast number.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn identity_throughput() {
         let client = Client::new(&broker());
@@ -359,13 +363,15 @@ mod broker {
         assert!(merges > 100, "{merges} merges");
         produce(&client, &input, &events).await;
         let dir = tempfile::tempdir().unwrap();
-        let started = std::time::Instant::now();
-        let report = run_bounded(&job(&input, &output, true), dir.path()).await;
-        let elapsed = started.elapsed();
+        let (report, timed) = timed(run_bounded(&job(&input, &output, true), dir.path())).await;
         eprintln!(
-            "identity: {} events in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",
+            "identity: {} events in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} rows written, {} checkpoints",
             report.rows_read,
-            report.rows_read as f64 / elapsed.as_secs_f64(),
+            timed.wall,
+            report.rows_read as f64 / timed.wall.as_secs_f64(),
+            timed.cores(),
+            timed.cpu,
+            timed.wall,
             report.rows_written,
             report.checkpoints
         );

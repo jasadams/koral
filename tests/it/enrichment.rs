@@ -6,7 +6,7 @@
 //!
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
 
-use crate::kafka::{broker, produce_json, read_all, run_bounded, topic};
+use crate::kafka::{broker, produce_json, read_all, run_bounded, timed, topic};
 use koral::kafka::Client;
 
 const CUSTOMERS: usize = 50_000;
@@ -98,13 +98,15 @@ async fn enrich(n: usize, join: &str, label: &str) {
         events.iter().map(|(id, k)| serde_json::json!({"id": id, "k": k})),
     )
     .await;
-    let started = std::time::Instant::now();
-    let report = run_bounded(&enrich_job(&input, &output, join), dir.path()).await;
-    let elapsed = started.elapsed();
+    let (report, timed) = timed(run_bounded(&enrich_job(&input, &output, join), dir.path())).await;
     eprintln!(
-        "{label}: {} events in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",
+        "{label}: {} events in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} rows written, {} checkpoints",
         report.rows_read,
-        report.rows_read as f64 / elapsed.as_secs_f64(),
+        timed.wall,
+        report.rows_read as f64 / timed.wall.as_secs_f64(),
+        timed.cores(),
+        timed.cpu,
+        timed.wall,
         report.rows_written,
         report.checkpoints
     );
@@ -130,7 +132,7 @@ async fn an_enrichment_job_joins_every_event_with_its_row() {
 /// Throughput, for the PR: `cargo test --release --test it enrichment_throughput -- --ignored --nocapture`.
 /// Every output row is checked against the join computed here, so a broken run cannot
 /// report a fast number.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn enrichment_throughput() {
     enrich(500_000, "LEFT", "enrichment").await;

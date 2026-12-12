@@ -238,6 +238,9 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(200),
         group_cache: koral::group::CACHE_GROUPS,
+        cores: std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1),
     }
 }
 
@@ -499,6 +502,7 @@ async fn open_sessions_survive_a_restart() {
 
 mod broker {
     use super::*;
+    use crate::kafka::timed;
 
     /// Realistic traffic: 500 sessions open at a time, each ending after about 40 events and
     /// replaced by a new one, events a second apart on average and up to 4 seconds out of
@@ -569,7 +573,7 @@ mod broker {
     /// Throughput, for the PR: `cargo test --release --test it session_throughput -- --ignored --nocapture`.
     /// The sessions written must equal the model's for every event, so a broken run cannot
     /// report a fast number.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn session_throughput() {
         let client = Client::new(&broker());
@@ -586,14 +590,16 @@ mod broker {
         assert!(returns > 100, "{returns} returns to ended sessions");
         assert!(expected.len() - resumed.len() >= returns, "returns open second windows");
         let dir = tempfile::tempdir().unwrap();
-        let started = std::time::Instant::now();
-        let report = run_bounded(&job(&input, &output, true), dir.path()).await;
-        let elapsed = started.elapsed();
+        let (report, timed) = timed(run_bounded(&job(&input, &output, true), dir.path())).await;
         eprintln!(
-            "sessions: {} events into {} sessions in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",
+            "sessions: {} events into {} sessions in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} rows written, {} checkpoints",
             report.rows_read,
             expected.len(),
-            report.rows_read as f64 / elapsed.as_secs_f64(),
+            timed.wall,
+            report.rows_read as f64 / timed.wall.as_secs_f64(),
+            timed.cores(),
+            timed.cpu,
+            timed.wall,
             report.rows_written,
             report.checkpoints
         );

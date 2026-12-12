@@ -1,21 +1,28 @@
 //! Running a planned job: read, process, write, checkpoint.
 //!
-//! A job runs in one task. Each loop reads a batch from a source, runs it
-//! through every pipeline reading that source and waits for the sinks to
-//! acknowledge the results. Only then does the source position count as done,
-//! so a checkpoint never records input whose output was not written: after a
-//! crash the job resumes from its last checkpoint and may write some rows again
-//! (at-least-once delivery).
+//! A job runs in three stages. One reader task per source partition fetches and decodes
+//! (a fetch is decoded in chunks of about `FETCH_MAX_BYTES / --cores` bytes of record
+//! values, at most `--cores` chunks at once in the job). The job loop takes the decoded
+//! batches, stamps each row with the watermark the rows before it set, keeps the source
+//! offsets, runs the pipelines and checkpoints. One writer task per sink encodes and
+//! sends rows, adding batches queued while a send is in flight to its next send.
+//!
+//! The job loop counts a batch's input as taken only when it takes the batch, and the
+//! sink acknowledges its output before a checkpoint records its offset, so a checkpoint
+//! never records input whose output was not written: after a crash the job resumes from
+//! its last checkpoint and may write some rows again (at-least-once delivery).
 
 use crate::connector::{Clients, KafkaSink, KafkaSource, wait_for_topic};
-use crate::pipeline::{Pipeline, Rows};
+use crate::pipeline::{Changes, Pipeline};
 use crate::sql::Job;
 use crate::state::{Offsets, StateStore};
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::BooleanArray;
 use datafusion::arrow::compute::concat_batches;
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -28,6 +35,9 @@ pub struct JobConfig {
     /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
     /// changed since the last checkpoint; the rest stay in the state store.
     pub group_cache: usize,
+    /// How many cores the job may use: the chunks of one fetch decoded at once now,
+    /// and the core threads later tickets run the pipelines on. 0 is refused.
+    pub cores: usize,
 }
 
 /// What a job did, returned when it stops.
@@ -40,6 +50,9 @@ pub struct JobReport {
 
 /// Run a job until every source is finished (bounded sources) or `stop` is set.
 pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) -> Result<JobReport> {
+    if config.cores == 0 {
+        bail!("--cores must be at least 1: 0 cores leaves a job nothing to run on");
+    }
     std::fs::create_dir_all(&config.state_dir)
         .with_context(|| format!("create state directory {}", config.state_dir.display()))?;
     let mut store = StateStore::open(&config.state_dir)?;
@@ -90,6 +103,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             sinks.insert(name.clone(), KafkaSink::open(&job.tables[&name], &mut clients).await?);
         }
     }
+    // One budget of decoding chunks for the whole job: however many partitions fetch
+    // together, at most `--cores` chunks decode at once.
+    let decoding = Arc::new(tokio::sync::Semaphore::new(config.cores));
     let mut sources = Vec::new();
     for name in pipelines
         .iter()
@@ -105,7 +121,18 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             tracing::info!("job stopped while waiting for its source topics");
             return Ok(JobReport::default());
         }
-        sources.push(KafkaSource::open(table, &mut clients, restored.get(&name), watermarks.as_ref(), &state).await?);
+        sources.push(
+            KafkaSource::open(
+                table,
+                &mut clients,
+                restored.get(&name),
+                watermarks.as_ref(),
+                &state,
+                config.cores,
+                decoding.clone(),
+            )
+            .await?,
+        );
     }
     // Restored windows resume under the restored watermarks: the first pass advances
     // each pipeline to its source's watermark, emitting what that closes.
@@ -148,69 +175,24 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
 
     let mut last_checkpoint = Instant::now();
     let mut dirty = false;
-    // Wait less per fetch when several partitions share the loop.
-    let partitions: usize = sources.iter().map(|s| s.offsets.len()).sum();
-    let max_wait = Duration::from_millis((500 / partitions.max(1)).max(20) as u64);
+    // Which source partition the wait starts at, rotated each time so several ready
+    // partitions are taken in turn rather than the lowest one always winning.
+    let mut take_round = 0usize;
+    // Sources whose end-of-time advance has run. A source that is already finished (a
+    // resumed bounded source) gets it at once, not when every other source ends too.
+    let mut ended = vec![false; sources.len()];
     loop {
         if *stop.borrow() {
             break;
         }
-        for source in &mut sources {
-            let polled = source.poll(max_wait).await?;
-            if let Some(polled) = &polled {
-                report.rows_read += polled.batch.num_rows() as u64;
-                source.offsets.insert(polled.partition, polled.next);
-                dirty = true;
-            }
-            let watermark = source.watermark();
-            for pipeline in pipelines.iter_mut().filter(|p| p.source == source.table) {
-                let mut out = Vec::new();
-                if let Some(polled) = &polled {
-                    let rows = Rows {
-                        batch: polled.batch.clone(),
-                        times: polled.times.clone(),
-                        watermarks: polled.watermarks.clone(),
-                        judged: None,
-                    };
-                    out = pipeline
-                        .process(rows, &mut store)
-                        .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
-                }
-                // Each row was judged against the watermark before it; now the windows
-                // the batch's last row closes are emitted. A source reaching its bounded
-                // end moves the watermark to the end of time, closing them all.
-                if let Some(watermark) = watermark {
-                    out.extend(
-                        pipeline
-                            .advance(watermark, &mut store)
-                            .with_context(|| format!("INSERT INTO {}", pipeline.sink))?,
-                    );
-                }
-                // One write per poll, however many windows closed.
-                // Taken every step, so keys of rows nothing was sent for are not kept.
-                let written = pipeline.take_written();
-                if let Some(batch) = merged_batch(&out)? {
-                    // The keys about to be sent are recorded durably first, so that after
-                    // a crash the sink's rows for them can be set to the checkpoint's.
-                    pipeline.log_written(&mut store, written)?;
-                    sinks
-                        .get_mut(&pipeline.sink)
-                        .unwrap()
-                        .write(&batch.0, batch.1.as_ref())
-                        .await?;
-                    let batch = batch.0;
-                    report.rows_written += batch.num_rows() as u64;
-                    dirty = true;
-                }
-            }
-        }
-        // A continuously updated GROUP BY over its cache checkpoints early, which saves
-        // its groups and trims the cache, so its memory stays bounded.
+        // A checkpoint due while the job waits for more input must still happen on time:
+        // a quiet source does not postpone it, and a sink that failed after the last
+        // batch is found here, by the flush, instead of when the next batch arrives.
         let due =
             last_checkpoint.elapsed() >= config.checkpoint_interval || pipelines.iter().any(Pipeline::over_capacity);
         if dirty && due {
             // Offsets count as done only once their output is acknowledged.
-            for sink in sinks.values_mut() {
+            for sink in sinks.values() {
                 sink.flush().await?;
             }
             checkpoint(&sources, &mut pipelines, &mut store)?;
@@ -218,16 +200,108 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             last_checkpoint = Instant::now();
             dirty = false;
         }
-        // Checked after a pass, so a source that is already finished still closes its
-        // windows (its watermark is at the end of time).
-        if !sources.is_empty() && sources.iter().all(|s| s.finished()) {
-            break;
+        // A source at its bounded end gets the end-of-time advance as soon as it is
+        // there, even while another source is still running; a resumed source may
+        // already be finished, and its restored windows must close without waiting.
+        for (i, source) in sources.iter().enumerate() {
+            if ended[i] || !source.finished() {
+                continue;
+            }
+            ended[i] = true;
+            let Some(watermark) = source.watermark() else {
+                continue;
+            };
+            for pipeline in pipelines.iter_mut().filter(|p| p.source == source.table) {
+                let out = pipeline
+                    .advance(watermark, &mut store)
+                    .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
+                emit(pipeline, &out, &sinks, &mut store, &mut report, &mut dirty).await?;
+            }
         }
-        if stop.has_changed().unwrap_or(true) && *stop.borrow_and_update() {
+        // Wait on every partition's reader at once and take the first batch to arrive.
+        // The loop takes one batch at a time and processes it whole before taking the
+        // next, so a batch's input, the order within its partition, the state and a
+        // checkpoint's offsets all stay in step.
+        let mut waiting = FuturesUnordered::new();
+        let mut places = Vec::new();
+        for (i, source) in sources.iter_mut().enumerate() {
+            if source.finished() {
+                continue;
+            }
+            for (partition, batches) in source.open_readers() {
+                places.push((i, partition, batches));
+            }
+        }
+        let places_len = places.len();
+        if places_len > 0 {
+            places.rotate_left(take_round % places_len);
+        }
+        take_round = take_round.wrapping_add(1);
+        for (i, partition, batches) in places {
+            waiting.push(async move { (i, partition, batches.recv().await) });
+        }
+        // Waking when a checkpoint is due is what keeps the interval while a source is
+        // quiet; the loop then checkpoints before waiting again. Without anything taken
+        // there is nothing to commit, so the loop waits for input instead of spinning.
+        let checkpoint_in = config.checkpoint_interval.saturating_sub(last_checkpoint.elapsed());
+        let next = tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(checkpoint_in), if dirty => continue,
+            next = waiting.next() => next,
+        };
+        drop(waiting);
+        let Some((i, partition, batch)) = next else {
+            // No reader is open. Every source has reached its end, and the loop's
+            // end-of-time advance above has already emitted what that closes.
+            if !sources.iter().all(KafkaSource::finished) {
+                bail!("a source's readers stopped before its bounded end");
+            }
             break;
+        };
+        let Some(batch) = batch else {
+            // A reader ended its partition: every record of it was taken before, so the
+            // loop's offset is at its end.
+            if !sources[i].partition_finished(partition) {
+                bail!(
+                    "the reader for {} partition {partition} stopped before its end",
+                    sources[i].table
+                );
+            }
+            sources[i].close(partition);
+            continue;
+        };
+        let source = &mut sources[i];
+        let rows = match batch {
+            Ok(batch) => source.take(partition, batch),
+            Err(e) => return Err(e),
+        };
+        report.rows_read += rows.batch.num_rows() as u64;
+        dirty = true;
+        let watermark = source.watermark();
+        for pipeline in pipelines.iter_mut().filter(|p| p.source == source.table) {
+            let mut out = pipeline
+                .process(rows.clone(), &mut store)
+                .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
+            // Each row was judged against the watermark before it; now the windows the
+            // batch's last row closes are emitted. A source reaching its bounded end
+            // moves the watermark to the end of time, closing them all.
+            if let Some(watermark) = watermark {
+                out.extend(
+                    pipeline
+                        .advance(watermark, &mut store)
+                        .with_context(|| format!("INSERT INTO {}", pipeline.sink))?,
+                );
+            }
+            // One write per taken batch, however many windows closed.
+            emit(pipeline, &out, &sinks, &mut store, &mut report, &mut dirty).await?;
         }
     }
-    for sink in sinks.values_mut() {
+    for sink in sinks.values() {
         sink.flush().await?;
     }
     if dirty {
@@ -238,10 +312,36 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     Ok(report)
 }
 
+/// Log the keys about to be written, then hand the pipeline's rows to its sink.
+async fn emit(
+    pipeline: &mut Pipeline,
+    out: &[Changes],
+    sinks: &BTreeMap<String, KafkaSink>,
+    store: &mut StateStore,
+    report: &mut JobReport,
+    dirty: &mut bool,
+) -> Result<()> {
+    // Taken every step, so keys of rows nothing was sent for are not kept.
+    let written = pipeline.take_written();
+    if let Some((batch, deleted)) = merged_batch(out)? {
+        // The keys about to be sent are recorded durably first, so that after a crash
+        // the sink's rows for them can be set to the checkpoint's.
+        pipeline.log_written(store, written)?;
+        sinks
+            .get(&pipeline.sink)
+            .unwrap()
+            .write(&batch, deleted.as_ref())
+            .await?;
+        report.rows_written += batch.num_rows() as u64;
+        // A checkpoint must record what these rows belong to, even when no new input
+        // was taken (a restored window emitted at the end of a source).
+        *dirty = true;
+    }
+    Ok(())
+}
+
 /// The rows of `out` as one batch for a sink, with which of them are deletes.
-fn merged_batch(
-    out: &[crate::pipeline::Changes],
-) -> Result<Option<(datafusion::arrow::array::RecordBatch, Option<BooleanArray>)>> {
+fn merged_batch(out: &[Changes]) -> Result<Option<(datafusion::arrow::array::RecordBatch, Option<BooleanArray>)>> {
     let Some(first) = out.first() else {
         return Ok(None);
     };

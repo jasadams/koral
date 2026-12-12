@@ -223,7 +223,7 @@ async fn refuses_conditions_on_the_event_time_it_cannot_keep_current() {
 
 mod broker {
     use super::{DAY, HOUR, MIN};
-    use crate::kafka::{broker, config, create_topic, topic};
+    use crate::kafka::{broker, config, create_topic, timed, topic};
     use bytes::Bytes;
     use koral::kafka::{Client, Record, StartOffset};
     use std::collections::{BTreeMap, HashMap};
@@ -480,7 +480,7 @@ mod broker {
     }
 
     /// Throughput, for the PR: `cargo test --release --test it calendar_throughput -- --ignored --nocapture`.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn calendar_throughput() {
         let client = Client::new(&broker());
@@ -533,13 +533,16 @@ mod broker {
         let dir = tempfile::tempdir().unwrap();
         let job = koral::plan(&script).await.unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let started = std::time::Instant::now();
-        let report = koral::run(job, &config(dir.path(), 10_000), stopped).await.unwrap();
-        let elapsed = started.elapsed();
+        let (report, timed) = timed(koral::run(job, &config(dir.path(), 10_000), stopped)).await;
+        let report = report.unwrap();
         eprintln!(
-            "calendar GROUP BY: {} events over {keys} keys and 90 days in {elapsed:?}: {:.0} events/s, {} rows written (including every key aged to the end of time), {} checkpoints",
+            "calendar GROUP BY: {} events over {keys} keys and 90 days in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} rows written (including every key aged to the end of time), {} checkpoints",
             report.rows_read,
-            report.rows_read as f64 / elapsed.as_secs_f64(),
+            timed.wall,
+            report.rows_read as f64 / timed.wall.as_secs_f64(),
+            timed.cores(),
+            timed.cpu,
+            timed.wall,
             report.rows_written,
             report.checkpoints
         );
