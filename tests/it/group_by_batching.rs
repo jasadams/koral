@@ -634,6 +634,60 @@ async fn distinct_float_sums_survive_a_restart_and_eviction() {
     }
 }
 
+fn variance_script() -> String {
+    format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, dvar DOUBLE, dvarp DOUBLE, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         INSERT INTO out SELECT k, VAR_SAMP(DISTINCT d), VAR_POP(DISTINCT d) FROM events GROUP BY k;"
+    )
+}
+
+async fn variance_run(
+    events: &[(&'static str, f64, i64)],
+    sizes: &[usize],
+    then_sizes: &[usize],
+    cache: usize,
+    restart: bool,
+) -> Vec<String> {
+    process_batches(
+        &variance_script(),
+        rows,
+        events,
+        sizes,
+        then_sizes,
+        cache,
+        restart,
+        true,
+    )
+    .await
+}
+
+/// A `DISTINCT` variance's last digits depend on the order its mean and squared distances
+/// are summed in: these magnitudes make that order matter, so this fails if a restart or
+/// an eviction rebuilds the set in another order.
+#[tokio::test]
+async fn distinct_variances_survive_a_restart_and_eviction() {
+    let values = [1e8, -1e8, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0];
+    let events: Vec<(&'static str, f64, i64)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, d)| ("v", *d, i as i64 * MIN))
+        .collect();
+    for cache in [koral::group::CACHE_GROUPS, 0] {
+        let whole = latest(&variance_run(&events, &[events.len()], &[events.len()], cache, false).await);
+        for (before, after) in [(vec![1], vec![3]), (vec![3], vec![1]), (vec![2], vec![4, 1])] {
+            let batched = latest(&variance_run(&events, &before, &before, cache, false).await);
+            assert_eq!(batched, whole, "cache {cache}, batches {before:?}");
+            let restarted = latest(&variance_run(&events, &before, &after, cache, true).await);
+            assert_eq!(
+                restarted, whole,
+                "cache {cache}, batches {before:?} then {after:?}: restarted final rows"
+            );
+        }
+    }
+}
+
 fn variance_and_string_script() -> String {
     format!(
         "{SOURCE}
@@ -669,8 +723,9 @@ async fn variance_and_string_run(
 /// give the uninterrupted run's row.
 #[tokio::test]
 async fn distinct_variance_and_string_aggregate_survive_a_restart_and_eviction() {
-    // Mixed magnitudes: the variance's mean and squared distances are summed in the order
-    // the set holds, and the joined strings follow it, so a hash-set order can change both.
+    // The joined strings follow the set's order, so a hash-set order changes them; the
+    // variance columns ride along, and `distinct_variances_survive_a_restart_and_eviction`
+    // uses magnitudes whose last digits depend on the summation order.
     let values = [
         1e16, -1e16, 1e15, -1e15, 1.0, 2.0, 3.25, 0.1, 0.3, -0.5, 7.0, 1e-9, 11.5, 0.7, 1.1, 4.4, 5.5, 6.6, 8.8, 9.9,
         1.0, 2.0, 3.25,
