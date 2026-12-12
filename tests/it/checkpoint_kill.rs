@@ -79,8 +79,8 @@ fn parse_line(line: &str) -> Option<Line> {
     Some(Line::Checkpoint(line.strip_prefix("checkpoint ")?.parse().ok()?))
 }
 
-/// A deterministic random source: xorshift64, so a failure can be replayed from its
-/// seed if it is ever printed, and no dependency is added for two delays.
+/// A deterministic random source: xorshift64, seeded from the clock and printed once, so
+/// a failure can be replayed from its seed, and no dependency is added for two delays.
 struct XorShift(u64);
 
 impl XorShift {
@@ -152,36 +152,44 @@ fn expected_rows(n: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// Open the store after a kill, which must succeed, and return the checkpoint `n` every
 /// part of it agrees on: the offsets, the meta value and every table's rows. A torn
 /// checkpoint fails here, including one where a key table disagrees with its rows.
-fn agreed(dir: &Path) -> u64 {
-    let store = StateStore::open(dir).expect("the store reopens after the kill");
-    let offsets = store.offsets().expect("read the offsets");
+/// `context` names the round, the kill timing and the last reported checkpoint, so every
+/// failure says which kill it followed.
+fn agreed(dir: &Path, context: &str) -> u64 {
+    let store =
+        StateStore::open(dir).unwrap_or_else(|e| panic!("{context}; the store does not reopen after the kill: {e:#}"));
+    let offsets = store
+        .offsets()
+        .unwrap_or_else(|e| panic!("{context}; read the offsets: {e:#}"));
     let n = offsets
         .get("events")
         .and_then(|partitions| partitions.get(&0))
         .copied()
         .unwrap_or(0);
-    assert!(n >= 0, "the offsets hold a negative checkpoint {n}");
+    assert!(n >= 0, "{context}; the offsets hold a negative checkpoint {n}");
     let n = n as u64;
-    let meta = store.meta("window/0.0/0").expect("read the meta").map(|value| {
-        let bytes: [u8; 8] = value
-            .as_slice()
-            .try_into()
-            .unwrap_or_else(|_| panic!("the meta value is {} bytes, not a checkpoint", value.len()));
-        u64::from_be_bytes(bytes)
-    });
+    let meta = store
+        .meta("window/0.0/0")
+        .unwrap_or_else(|e| panic!("{context}; read the meta: {e:#}"))
+        .map(|value| {
+            let bytes: [u8; 8] = value
+                .as_slice()
+                .try_into()
+                .unwrap_or_else(|_| panic!("{context}; the meta value is {} bytes, not a checkpoint", value.len()));
+            u64::from_be_bytes(bytes)
+        });
     let expected_meta = if n == 0 { None } else { Some(n) };
     assert_eq!(
         meta, expected_meta,
-        "the offsets hold checkpoint {n} but the meta holds {meta:?}"
+        "{context}; the offsets hold checkpoint {n} but the meta holds {meta:?}"
     );
     for table in TABLES {
         let rows = store
             .scan(table)
-            .unwrap_or_else(|e| panic!("scan table {table} after the kill: {e:#}"));
+            .unwrap_or_else(|e| panic!("{context}; scan table {table} after the kill: {e:#}"));
         assert_eq!(
             rows,
             expected_rows(n),
-            "table {table} does not hold checkpoint {n}'s rows in key order"
+            "{context}; table {table} does not hold checkpoint {n}'s rows in key order"
         );
     }
     drop(store);
@@ -195,13 +203,14 @@ fn a_checkpoint_is_all_or_nothing_under_a_process_kill() {
     }
 
     let dir = tempfile::tempdir().expect("a temporary state directory");
-    let mut random = XorShift(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("the clock is after 1970")
-            .as_nanos() as u64
-            | 1,
-    );
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_nanos() as u64
+        | 1;
+    // Printed so a failure's kill timings can be replayed from the same seed.
+    eprintln!("checkpoint kill test: seed {seed}");
+    let mut random = XorShift(seed);
     let mut last = 0;
     for round in 0..ROUNDS {
         let even = round % 2 == 0;
@@ -250,22 +259,18 @@ fn a_checkpoint_is_all_or_nothing_under_a_process_kill() {
             }
         }
 
-        let n = agreed(dir.path());
         let mode = if even { "first checkpoint" } else { "opening" };
+        let context = format!("round {round} (killed {delay} ms after the {mode}); reported {reported}");
+        let n = agreed(dir.path(), &context);
         assert!(
             n == reported || n == reported + 1,
-            "round {round} (killed {delay} ms after the {mode}): the store holds \
-             checkpoint {n} but the child reported {reported}"
+            "{context}; the store holds checkpoint {n}"
         );
         assert!(
             n >= last,
-            "round {round} (killed {delay} ms after the {mode}): the store went back \
-             from checkpoint {last} to {n}"
+            "{context}; the store went back from checkpoint {last} to {n}"
         );
-        eprintln!(
-            "round {round}: killed {delay} ms after the {mode}; reported {reported}, \
-             store holds {n}"
-        );
+        eprintln!("{context}; store holds {n}");
         last = n;
     }
     assert!(
