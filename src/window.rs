@@ -631,7 +631,9 @@ impl Aggregates {
 /// arrived in.
 ///
 /// Returns the expression and what ordering it gave it ([`Ordering`]), which the stored
-/// definition records so state written before it is refused.
+/// definition records: an aggregate that gained the arrival numbers refuses state written
+/// before them, while KOR-71's ordered `NTH_VALUE` keeps the marker it already had (see
+/// `pipeline`).
 fn order_rows(expr: &Expr, timed: bool) -> Result<(Expr, Ordering)> {
     let column = || Expr::Column(datafusion::common::Column::from_name(ARRIVAL));
     Ok(match expr {
