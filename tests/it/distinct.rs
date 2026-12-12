@@ -1,10 +1,11 @@
 //! `DISTINCT` is computed by DataFusion's accumulator (Koral's own fixed-order one for a
-//! float `SUM` or `AVG` and `ARRAY_AGG`, see `src/distinct.rs`), except for the aggregates
+//! float `SUM` or `AVG` and `ARRAY_AGG` without `ORDER BY`, see `src/distinct.rs`), except for the aggregates
 //! DataFusion says it cannot make distinct (`DistinctHandling::Unsupported`) and
-//! `LAST_VALUE`: those are refused before the job runs rather than fail at the first row
-//! or return the non-distinct answer. `FIRST_VALUE`, `LAST_VALUE` and `ANY_VALUE` are tagged
-//! `Sensitive` although their accumulators ignore `DISTINCT`; `FIRST_VALUE` and `ANY_VALUE`
-//! give the same answer anyway, but `LAST_VALUE` can pick a row deduplication would drop.
+//! `FIRST_VALUE`/`LAST_VALUE`: those are refused before the job runs rather than fail at
+//! the first row or return the non-distinct answer. The first and last values are tagged
+//! `Sensitive` although their accumulators ignore `DISTINCT`; deduplication could drop the
+//! row Koral's ordering would pick, so both are refused. `ANY_VALUE` keeps its DISTINCT:
+//! any of the values is a valid answer.
 //!
 //! Before this refusal, `STDDEV(DISTINCT d)`, `STDDEV_POP`, `COVAR_SAMP`, `COVAR_POP`,
 //! `CORR`, every `REGR_*`, `APPROX_MEDIAN` and `APPROX_PERCENTILE_CONT_WITH_WEIGHT` failed
@@ -84,9 +85,9 @@ fn events() -> Rows {
 }
 
 /// Aggregates over (`v` BIGINT, `d` DOUBLE) that DataFusion 56 tags
-/// `DistinctHandling::Unsupported`, or (LAST_VALUE) whose accumulator ignores DISTINCT
-/// and whose last row deduplication could change, with the name each is refused by.
-const UNSUPPORTED: &[&str] = &[
+/// `DistinctHandling::Unsupported`, or whose accumulator ignores DISTINCT and whose row
+/// deduplication could change (FIRST_VALUE, LAST_VALUE), with the name each is refused by.
+const REFUSED: &[&str] = &[
     "STDDEV(DISTINCT d)",
     "STDDEV_POP(DISTINCT d)",
     "COVAR_SAMP(DISTINCT d, d)",
@@ -109,13 +110,13 @@ const UNSUPPORTED: &[&str] = &[
     "LAST_VALUE(DISTINCT v)",
 ];
 
-/// Every aggregate whose accumulator does not read `DISTINCT` is refused by its name,
-/// before any row is added, in a window and in a continuously updated `GROUP BY`.
-/// `FIRST_VALUE` and `ANY_VALUE` are not refused: deduplication keeps the first row, and
-/// any value is a valid `ANY_VALUE`, so their answer cannot change.
+/// Every aggregate whose accumulator does not read `DISTINCT`, and whose answer would
+/// differ for the rows deduplication drops, is refused by its name before any row is added,
+/// in a window and in a continuously updated `GROUP BY`. `ANY_VALUE` is not refused: any of
+/// the values is a valid answer, deduplicated or not.
 #[tokio::test]
-async fn an_aggregate_datafusion_cannot_make_distinct_is_refused() {
-    for expr in UNSUPPORTED {
+async fn an_aggregate_whose_distinct_result_would_differ_is_refused() {
+    for expr in REFUSED {
         let name = expr.split('(').next().expect("an aggregate call");
         let expected = format!("{name}(DISTINCT ...) is not supported");
         for script in [window_script(expr, "DOUBLE"), group_script(expr, "DOUBLE")] {
@@ -143,8 +144,7 @@ async fn an_aggregate_datafusion_makes_distinct_still_runs() {
         ("ARRAY_AGG(DISTINCT v)", "ARRAY<BIGINT>"),
         ("ARRAY_AGG(DISTINCT v ORDER BY v)", "ARRAY<BIGINT>"),
         ("STRING_AGG(DISTINCT CAST(v AS STRING), ',')", "STRING"),
-        // Tagged Sensitive and ignoring DISTINCT, but the answer cannot change.
-        ("FIRST_VALUE(DISTINCT v)", "BIGINT"),
+        // Tagged Sensitive and ignoring DISTINCT, but any of the values is a valid answer.
         ("ANY_VALUE(DISTINCT v)", "BIGINT"),
         ("VAR_SAMP(DISTINCT d)", "DOUBLE"),
         ("VAR_POP(DISTINCT d)", "DOUBLE"),
@@ -180,11 +180,11 @@ async fn an_aggregate_datafusion_makes_distinct_still_runs() {
 /// first batch.
 #[tokio::test]
 async fn a_distinct_collections_order_by_must_be_its_value() {
-    for expr in [
-        "ARRAY_AGG(DISTINCT v ORDER BY ts)",
-        "STRING_AGG(DISTINCT CAST(v AS STRING), ',' ORDER BY ts)",
+    for (expr, column) in [
+        ("ARRAY_AGG(DISTINCT v ORDER BY ts)", "ARRAY<BIGINT>"),
+        ("STRING_AGG(DISTINCT CAST(v AS STRING), ',' ORDER BY ts)", "STRING"),
     ] {
-        for script in [window_script(expr, "STRING"), group_script(expr, "STRING")] {
+        for script in [window_script(expr, column), group_script(expr, column)] {
             let error = pipeline(&script)
                 .await
                 .err()

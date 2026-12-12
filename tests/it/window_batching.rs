@@ -475,7 +475,6 @@ async fn a_windows_distinct_aggregates_are_the_same_after_a_restart() {
           FROM events GROUP BY k, w;
         INSERT INTO out SELECT k, n, dsum, davg, ds FROM w;"
     );
-    let rows = |values: &[(&'static str, i64, i64)]| crate::windows::rows(values);
     let first = [("a", 1, 0), ("a", 3, MIN)];
     let second = [("a", 5, 2 * MIN), ("a", 7, 3 * MIN)];
     let mut whole = pipeline(&script).await.unwrap();
@@ -502,7 +501,7 @@ async fn a_windows_distinct_aggregates_are_the_same_after_a_restart() {
     );
 }
 
-mod distinct_broker {
+mod broker {
     use crate::kafka::{broker, produce_json, read_all, run_bounded, run_then_stop, topic};
     use koral::kafka::Client;
 

@@ -212,10 +212,10 @@ async fn an_ordered_nth_values_kor_71_marker_still_describes_its_state() {
         INSERT INTO out SELECT k, NTH_VALUE(v, 2 ORDER BY y) FROM events GROUP BY k;"
     );
     let dir = tempfile::tempdir().unwrap();
-    let mut pipeline = pipeline(&script).await.unwrap();
+    let mut first = pipeline(&script).await.unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
-    pipeline.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
-    let meta = pipeline.snapshot(&mut store).unwrap();
+    first.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
+    let meta = first.snapshot(&mut store).unwrap();
     let definition = meta
         .iter()
         .find(|(key, _)| key.ends_with("/definition"))
@@ -229,7 +229,14 @@ async fn an_ordered_nth_values_kor_71_marker_still_describes_its_state() {
         !definition.contains("\naggregates ordered by arrival last"),
         "an ordered NTH_VALUE did not gain an ordering: {definition}"
     );
-    let out = pipeline.process(events(&OUT_OF_ORDER[2..]), &mut store).unwrap();
+    // The checkpoint is read: the same definition means the same ordering state.
+    let meta = first.snapshot(&mut store).unwrap();
+    store.checkpoint(&Default::default(), &meta).unwrap();
+    drop(store);
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut restored = pipeline(&script).await.unwrap();
+    restored.restore(&store).unwrap();
+    let out = restored.process(events(&OUT_OF_ORDER[2..]), &mut store).unwrap();
     assert_eq!(text(&out), ["a|400"]);
 }
 

@@ -574,7 +574,7 @@ async fn rolling_distinct_run(
 /// values' fixed order, so they are the same whatever the batching, after a restart and
 /// with every group evicted and read back: the panes' state restores into the same set.
 #[tokio::test]
-async fn a_rolling_distinct_sum_gives_the_rows_of_an_uninterrupted_run() {
+async fn a_rolling_distinct_aggregate_gives_the_rows_of_an_uninterrupted_run() {
     let day = 10 * DAY;
     let events = [
         // day 10: the trigger date, so the evaluation point does not move.

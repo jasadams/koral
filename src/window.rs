@@ -4,7 +4,8 @@
 //! windows by their event time. A window's aggregates use DataFusion's own
 //! accumulators, so `FIRST_VALUE(x ORDER BY y) FILTER (WHERE ...)`, `ARRAY_AGG` and the
 //! rest behave exactly as in DataFusion, except a `DISTINCT` float `SUM` or `AVG` and
-//! `ARRAY_AGG(DISTINCT ...)`, which combine their values in a fixed order
+//! `ARRAY_AGG(DISTINCT ...)` without an `ORDER BY`, which combine their values in a fixed
+//! order
 //! ([`crate::distinct`]) so a restart or a merge cannot change them. A window is emitted
 //! once the watermark passes
 //! its end. A row behind the watermark still joins a window that is open; a row whose
@@ -127,8 +128,8 @@ pub fn window_kind(expr: &Expr) -> Result<Option<WindowKind>> {
 const EVENT_TIME: &str = crate::event_time::COLUMN;
 const ARRIVAL: &str = "__koral_arrival";
 
-/// What ordering [`order_rows`] gave an aggregate, for the stored definition: state
-/// written before it is refused (see `pipeline`).
+/// What ordering [`order_rows`] gave an aggregate, for the stored definition: `arrived`
+/// refuses state written before it; `nth_ordered` describes state KOR-71 already wrote.
 #[derive(Default, Clone, Copy)]
 struct Ordering {
     /// It now takes its rows in arrival order without being asked to (a collection or
@@ -256,13 +257,18 @@ impl Aggregates {
                     name.to_uppercase()
                 );
             }
-            // DataFusion cannot tag LAST_VALUE: its accumulator never reads DISTINCT, but
-            // deduplicating the rows first would change which row is last when the last
-            // row repeats an earlier value. FIRST_VALUE (the first row is kept by the
-            // deduplication) and ANY_VALUE (any of the values) give the same answer
-            // without DISTINCT, so they are left alone.
-            if name == "last_value" && lowered.aggregate.is_distinct() {
-                bail!("LAST_VALUE(DISTINCT ...) is not supported: it cannot compute a distinct result");
+            // DataFusion cannot tag the first and last values: their accumulators never
+            // read DISTINCT. Deduplicating the rows first would remove one of two rows
+            // with the same value, and which one survives is unspecified, so either the
+            // first or the last row in Koral's order (event time first, then arrival) can
+            // be the one dropped. Refuse both rather than return a row deduplication would
+            // not have picked. ANY_VALUE needs no refusal: any of the values is a valid
+            // answer, deduplicated or not.
+            if matches!(name, "first_value" | "last_value") && lowered.aggregate.is_distinct() {
+                bail!(
+                    "{}(DISTINCT ...) is not supported: it cannot compute a distinct result",
+                    name.to_uppercase()
+                );
             }
             let arguments = lowered.aggregate.expressions();
             let order_bys = &lowered.order_bys;
@@ -283,8 +289,6 @@ impl Aggregates {
             } else {
                 None
             };
-            // A DISTINCT float sum or average, and a DISTINCT collection without its own
-            // order, are combined in a fixed order so a restart cannot change them.
             // DataFusion's distinct collection only orders its values when its ORDER BY is
             // the value itself; anything else fails when the first batch arrives, so
             // refuse it before the job runs.
@@ -527,7 +531,9 @@ impl Aggregates {
 
     /// Cut aggregate `a` back to the rows its result can still need after a merge: a
     /// sorted `NTH_VALUE` keeps the first `n` rows in order, or the last for a negative
-    /// `n`, so its state does not grow with each update or walk.
+    /// `n`, so its state does not grow with each update or walk. Its state is already in
+    /// the ordering's order: DataFusion merges partial states with `merge_ordered_arrays`,
+    /// and every run Koral adds is sorted first (`update_sorted`).
     fn trim(&self, a: usize, acc: &mut Box<dyn Accumulator>) -> Result<()> {
         let Some(SortedInput { keep, .. }) = &self.sorted[a] else {
             return Ok(());
