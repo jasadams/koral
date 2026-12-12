@@ -360,6 +360,12 @@ impl Aggregates {
         self.batchable[a] && !self.order_sensitive[a]
     }
 
+    /// Whether an aggregate takes its rows in its `ORDER BY`'s order (a sorted
+    /// `NTH_VALUE`, [`SortedInput`]), so the state Koral stores holds that ordering.
+    pub(crate) fn has_sorted(&self) -> bool {
+        self.sorted.iter().any(Option::is_some)
+    }
+
     /// Aggregate `a`'s Koral-native form, if it has one ([`crate::native`]).
     pub(crate) fn native(&self, a: usize) -> Result<Option<crate::native::Native>> {
         let func = &self.funcs[a];

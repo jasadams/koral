@@ -147,6 +147,39 @@ async fn group_nth_value_with_order_by_survives_a_restart() {
     assert_eq!(text(&out), ["a|4|400|300|200"]);
 }
 
+/// A checkpoint written before Koral ordered `NTH_VALUE`'s rows has no arrival number in
+/// its ordering state; it is refused like a changed query, not misread.
+#[tokio::test]
+async fn state_stored_before_nth_value_was_ordered_is_refused() {
+    const MARKER: &str = "\nNTH_VALUE ordered: arrival last";
+    for script in [script("SESSION(INTERVAL '30 minutes')"), grouped()] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut pipeline = pipeline(&script).await.unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            pipeline.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
+            let mut meta = pipeline.snapshot(&mut store).unwrap();
+            let mut stripped = false;
+            for (key, value) in &mut meta {
+                if !key.ends_with("/definition") {
+                    continue;
+                }
+                let definition = String::from_utf8(value.clone()).unwrap();
+                if definition.contains(MARKER) {
+                    *value = definition.replacen(MARKER, "", 1).into_bytes();
+                    stripped = true;
+                }
+            }
+            assert!(stripped, "the definition says its NTH_VALUE is ordered");
+            store.checkpoint(&Default::default(), &meta).unwrap();
+        }
+        let store = StateStore::open(dir.path()).unwrap();
+        let mut pipeline = pipeline(&script).await.unwrap();
+        let error = pipeline.restore(&store).unwrap_err().to_string();
+        assert!(error.contains("query changed"), "{error}");
+    }
+}
+
 /// A `GROUP BY` over another `GROUP BY`'s changing result rebuilds each group's
 /// aggregate from its members; the ordered `nth` is the same whichever way they arrive.
 #[tokio::test]
@@ -182,6 +215,31 @@ async fn a_group_by_over_changes_takes_the_nth_value_in_order_by_order() {
     let mut batch_store = StateStore::open(dir.path()).unwrap();
     let out = batched.process(events(&rows), &mut batch_store).unwrap();
     assert_eq!(text(&out), ["a|3"]);
+}
+
+/// A rolling range shares panes by day; its ordered `nth` combines them by the `ORDER BY`,
+/// and losing a pane to expiry can change it.
+#[tokio::test]
+async fn a_rolling_range_takes_the_nth_value_in_order_by_order() {
+    const DAY: i64 = 86_400_000;
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, second BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        INSERT INTO out SELECT k, NTH_VALUE(v, 2 ORDER BY y) FILTER (WHERE CAST(ts AS DATE)
+            BETWEEN EVENT_DATE() - INTERVAL '1' DAY AND EVENT_DATE())
+          FROM events GROUP BY k;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    // Yesterday's v=100 (y=30) and today's v=200 (y=10): the second by y is v=100.
+    let out = pipeline
+        .process(events(&[("a", 100, 30, DAY), ("a", 200, 10, 2 * DAY)]), &mut store)
+        .unwrap();
+    assert_eq!(text(&out), ["a|100"]);
+    // On the third day yesterday's pane is out of range: only one row is left.
+    assert_eq!(text(&pipeline.advance(3 * DAY, &mut store).unwrap()), ["a|NULL"]);
 }
 
 mod broker {

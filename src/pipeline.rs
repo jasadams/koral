@@ -2258,6 +2258,7 @@ impl Builder<'_> {
             crate::json::check(expr)?;
         }
         let aggregates = window::Aggregates::compile(self.state, &aggr_exprs, input, self.event_time)?;
+        let ordered_nth = aggregates.has_sorted();
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
         let op = match (kind, window_key) {
             (Some(kind), _) => Op::Window(WindowAggregate::new(kind, keys, window_at, aggregates, schema)),
@@ -2288,6 +2289,13 @@ impl Builder<'_> {
         // Event time changes how grouped FIRST_VALUE/LAST_VALUE store their state.
         if matches!(op, Op::Group(_)) {
             description.push_str(&format!("\nevent time: {timed}"));
+        }
+        // A sorted NTH_VALUE's state holds its rows' ordering values, the arrival number
+        // last; state stored before Koral ordered them has one fewer field, and
+        // DataFusion would compare only the fields the two have in common. Refuse it as a
+        // changed query rather than misread it.
+        if ordered_nth {
+            description.push_str("\nNTH_VALUE ordered: arrival last");
         }
         let window = !matches!(op, Op::Group(_));
         self.definitions.push((ops.len(), description));
