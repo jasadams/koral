@@ -8,8 +8,9 @@
 //! - each group's aggregates are updated with its rows: in one call where the aggregate's
 //!   result does not depend on how the rows are split into calls, one row at a time where
 //!   it does (see `Aggregates::batchable`): `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` with
-//!   Koral's own state ([`crate::native`], two numbers updated in place), the others with
-//!   DataFusion's accumulators;
+//!   Koral's own state ([`crate::native`], two numbers updated in place), a `DISTINCT`
+//!   float `SUM` or `AVG` and `ARRAY_AGG(DISTINCT ...)` with Koral's fixed-order one
+//!   ([`crate::distinct`]), the others with DataFusion's accumulators;
 //! - each group the batch changed emits one row: its key and current aggregates. As
 //!   in Flink's mini-batch mode, a group changed by several rows of one batch emits
 //!   once; the final result is the same as emitting per row.

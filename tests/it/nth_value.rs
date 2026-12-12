@@ -157,15 +157,17 @@ async fn group_nth_value_with_order_by_survives_a_restart() {
     assert_eq!(text(&out), ["a|4|400|300|200"]);
 }
 
-/// A checkpoint written before `NTH_VALUE`'s rows were ordered by arrival has no arrival
-/// numbers in its state; it is refused as stored by an earlier version, not misread. So is
-/// one written with KOR-71's `NTH_VALUE`-only marker.
+/// A checkpoint written before a collection or unordered `NTH_VALUE` took the arrival key
+/// has no arrival numbers in its state; it is refused as stored by an earlier version, not
+/// misread. KOR-71 wrote the ordered `NTH_VALUE`'s marker, which strips too.
 #[tokio::test]
 async fn state_stored_before_nth_value_was_ordered_is_refused() {
     const MARKER: &str = "\naggregates ordered by arrival last";
     const KOR_71_MARKER: &str = "\nNTH_VALUE ordered: arrival last";
     for script in [script("SESSION(INTERVAL '30 minutes')"), grouped()] {
-        for older in [true, false] {
+        // KOR-71's definition: its ordered NTH_VALUE's marker stayed, the arrival marker
+        // was not written. Before KOR-71: neither marker.
+        for older in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             {
                 let mut pipeline = pipeline(&script).await.unwrap();
@@ -179,9 +181,11 @@ async fn state_stored_before_nth_value_was_ordered_is_refused() {
                     }
                     let definition = String::from_utf8(value.clone()).unwrap();
                     if definition.contains(MARKER) {
-                        // Before arrival ordered these aggregates, or as KOR-71 wrote it.
-                        let marker = if older { KOR_71_MARKER } else { "" };
-                        *value = definition.replacen(MARKER, marker, 1).into_bytes();
+                        let mut definition = definition.replacen(MARKER, "", 1);
+                        if older {
+                            definition = definition.replacen(KOR_71_MARKER, "", 1);
+                        }
+                        *value = definition.into_bytes();
                         stripped = true;
                     }
                 }
@@ -195,6 +199,38 @@ async fn state_stored_before_nth_value_was_ordered_is_refused() {
             assert!(error.contains("needs a new state directory"), "{error}");
         }
     }
+}
+
+/// An ordered `NTH_VALUE`'s state is the one KOR-71 stored: its definition keeps KOR-71's
+/// marker and does not gain the arrival marker, so a checkpoint written then is still read.
+#[tokio::test]
+async fn an_ordered_nth_values_kor_71_marker_still_describes_its_state() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, second BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        INSERT INTO out SELECT k, NTH_VALUE(v, 2 ORDER BY y) FROM events GROUP BY k;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    pipeline.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
+    let meta = pipeline.snapshot(&mut store).unwrap();
+    let definition = meta
+        .iter()
+        .find(|(key, _)| key.ends_with("/definition"))
+        .map(|(_, value)| String::from_utf8(value.clone()).unwrap())
+        .expect("the operator stores its definition");
+    assert!(
+        definition.contains("\nNTH_VALUE ordered: arrival last"),
+        "KOR-71's marker is kept"
+    );
+    assert!(
+        !definition.contains("\naggregates ordered by arrival last"),
+        "an ordered NTH_VALUE did not gain an ordering: {definition}"
+    );
+    let out = pipeline.process(events(&OUT_OF_ORDER[2..]), &mut store).unwrap();
+    assert_eq!(text(&out), ["a|400"]);
 }
 
 /// DataFusion's `NTH_VALUE` accumulator ignores `DISTINCT`; Koral refuses it before the

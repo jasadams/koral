@@ -1772,12 +1772,14 @@ impl Pipeline {
                 continue;
             };
             if stored != definition.as_bytes() {
-                // The same query, stored before one of these orderings existed, has the
-                // same definition without their marker lines.
+                // The same query, stored before the arrival ordering, has the same
+                // definition without its marker line (KOR-71's NTH_VALUE marker, which is
+                // still written for a sorted NTH_VALUE whose state it already described,
+                // strips too).
                 let query = |text: &str| text.replacen(ARRIVAL_ORDERED, "", 1).replacen(NTH_VALUE_ORDERED, "", 1);
                 if query(&String::from_utf8_lossy(&stored)) == query(&definition) {
                     bail!(
-                        "INSERT INTO {}: its state was stored by an earlier version of Koral, which did not order ARRAY_AGG, STRING_AGG and NTH_VALUE by arrival; it needs a new state directory",
+                        "INSERT INTO {}: its state was stored by an earlier version of Koral, which did not keep ARRAY_AGG, STRING_AGG and NTH_VALUE's rows in arrival order; it needs a new state directory",
                         self.sink
                     );
                 }
@@ -2279,6 +2281,7 @@ impl Builder<'_> {
         }
         let aggregates = window::Aggregates::compile(self.state, &aggr_exprs, input, self.event_time)?;
         let arrival_ordered = aggregates.arrival_ordered();
+        let nth_ordered = aggregates.nth_ordered();
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
         let op = match (kind, window_key) {
             (Some(kind), _) => Op::Window(WindowAggregate::new(kind, keys, window_at, aggregates, schema)),
@@ -2313,6 +2316,9 @@ impl Builder<'_> {
         // These aggregates' state holds their rows' arrival numbers; state stored before
         // they had them has fewer fields, and DataFusion would compare only the fields the
         // two have in common. Refuse it as a changed query rather than misread it.
+        if nth_ordered {
+            description.push_str(NTH_VALUE_ORDERED);
+        }
         if arrival_ordered {
             description.push_str(ARRIVAL_ORDERED);
         }

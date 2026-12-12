@@ -1,7 +1,10 @@
-//! `DISTINCT` is computed by DataFusion's accumulator, except for the aggregates
-//! DataFusion says it cannot make distinct (`DistinctHandling::Unsupported`): those are
-//! refused before the job runs rather than fail at the first row or return the
-//! non-distinct answer.
+//! `DISTINCT` is computed by DataFusion's accumulator (Koral's own fixed-order one for a
+//! float `SUM` or `AVG` and `ARRAY_AGG`, see `src/distinct.rs`), except for the aggregates
+//! DataFusion says it cannot make distinct (`DistinctHandling::Unsupported`) and
+//! `LAST_VALUE`: those are refused before the job runs rather than fail at the first row
+//! or return the non-distinct answer. `FIRST_VALUE`, `LAST_VALUE` and `ANY_VALUE` are tagged
+//! `Sensitive` although their accumulators ignore `DISTINCT`; `FIRST_VALUE` and `ANY_VALUE`
+//! give the same answer anyway, but `LAST_VALUE` can pick a row deduplication would drop.
 //!
 //! Before this refusal, `STDDEV(DISTINCT d)`, `STDDEV_POP`, `COVAR_SAMP`, `COVAR_POP`,
 //! `CORR`, every `REGR_*`, `APPROX_MEDIAN` and `APPROX_PERCENTILE_CONT_WITH_WEIGHT` failed
@@ -81,7 +84,8 @@ fn events() -> Rows {
 }
 
 /// Aggregates over (`v` BIGINT, `d` DOUBLE) that DataFusion 56 tags
-/// `DistinctHandling::Unsupported`, and the name each is refused by.
+/// `DistinctHandling::Unsupported`, or (LAST_VALUE) whose accumulator ignores DISTINCT
+/// and whose last row deduplication could change, with the name each is refused by.
 const UNSUPPORTED: &[&str] = &[
     "STDDEV(DISTINCT d)",
     "STDDEV_POP(DISTINCT d)",
@@ -101,10 +105,14 @@ const UNSUPPORTED: &[&str] = &[
     "APPROX_PERCENTILE_CONT(DISTINCT v, 0.5)",
     "APPROX_PERCENTILE_CONT_WITH_WEIGHT(DISTINCT d, d, 0.5)",
     "NTH_VALUE(DISTINCT v, 2)",
+    // Tagged Sensitive, but its deduplicated last row can differ.
+    "LAST_VALUE(DISTINCT v)",
 ];
 
 /// Every aggregate whose accumulator does not read `DISTINCT` is refused by its name,
 /// before any row is added, in a window and in a continuously updated `GROUP BY`.
+/// `FIRST_VALUE` and `ANY_VALUE` are not refused: deduplication keeps the first row, and
+/// any value is a valid `ANY_VALUE`, so their answer cannot change.
 #[tokio::test]
 async fn an_aggregate_datafusion_cannot_make_distinct_is_refused() {
     for expr in UNSUPPORTED {
@@ -133,7 +141,11 @@ async fn an_aggregate_datafusion_makes_distinct_still_runs() {
         ("MIN(DISTINCT v)", "BIGINT"),
         ("MAX(DISTINCT v)", "BIGINT"),
         ("ARRAY_AGG(DISTINCT v)", "ARRAY<BIGINT>"),
+        ("ARRAY_AGG(DISTINCT v ORDER BY v)", "ARRAY<BIGINT>"),
         ("STRING_AGG(DISTINCT CAST(v AS STRING), ',')", "STRING"),
+        // Tagged Sensitive and ignoring DISTINCT, but the answer cannot change.
+        ("FIRST_VALUE(DISTINCT v)", "BIGINT"),
+        ("ANY_VALUE(DISTINCT v)", "BIGINT"),
         ("VAR_SAMP(DISTINCT d)", "DOUBLE"),
         ("VAR_POP(DISTINCT d)", "DOUBLE"),
         ("MEDIAN(DISTINCT d)", "DOUBLE"),
@@ -159,6 +171,29 @@ async fn an_aggregate_datafusion_makes_distinct_still_runs() {
             );
             emitted.extend(text(&pipeline.advance(i64::MAX, &mut store).unwrap()));
             assert!(!emitted.is_empty(), "{expr} in a {what} produced a row");
+        }
+    }
+}
+
+/// A `DISTINCT` collection's `ORDER BY` must be the collected value itself, as DataFusion
+/// requires; anything else is refused before the job runs rather than failing on the
+/// first batch.
+#[tokio::test]
+async fn a_distinct_collections_order_by_must_be_its_value() {
+    for expr in [
+        "ARRAY_AGG(DISTINCT v ORDER BY ts)",
+        "STRING_AGG(DISTINCT CAST(v AS STRING), ',' ORDER BY ts)",
+    ] {
+        for script in [window_script(expr, "STRING"), group_script(expr, "STRING")] {
+            let error = pipeline(&script)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{expr} is refused"))
+                .to_string();
+            assert!(
+                error.contains("with DISTINCT, ORDER BY must be the argument itself"),
+                "{expr}: {error}"
+            );
         }
     }
 }

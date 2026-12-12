@@ -1,7 +1,7 @@
 //! A continuously updated GROUP BY must give the same result for the same input however
 //! Kafka cut it into batches, and whether it was restarted: the values of a float total,
-//! an average and an approximate percentile, and a rolling collection's order, must not
-//! depend on where a batch happened to end. These tests feed one stream whole, one row at
+//! an average, an approximate percentile and a DISTINCT set, and a rolling collection's
+//! order, must not depend on where a batch happened to end. These tests feed one stream whole, one row at
 //! a time, in fixed chunks and in random chunks, compare every key's final row byte for
 //! byte, and recover from a checkpoint after each chunk (with different chunks before and
 //! after the restart) to compare the final rows with a run that never stopped.
@@ -511,11 +511,10 @@ async fn distinct_run(
     .await
 }
 
-/// A `DISTINCT` aggregate's values are kept in the order DataFusion's hash set happens to
-/// iterate, which a restart or cache eviction rebuilds in another order: a float `SUM`
-/// then differs in its last digits and `ARRAY_AGG(DISTINCT ...)` lists its values in a
-/// different order. Every key's final row must be the uninterrupted run's, byte for byte,
-/// whatever the batches and the cache, including across a restart.
+/// A `DISTINCT` aggregate's values are combined in one fixed order, so every key's final
+/// row is the uninterrupted run's, byte for byte, whatever the batches and the cache,
+/// including across a restart. (Before KOR-77, DataFusion's hash-set order made a float
+/// `SUM` differ in its last digits and listed `ARRAY_AGG(DISTINCT ...)` differently.)
 #[tokio::test]
 async fn distinct_aggregates_give_the_rows_of_an_uninterrupted_run() {
     let events = events();
@@ -533,6 +532,69 @@ async fn distinct_aggregates_give_the_rows_of_an_uninterrupted_run() {
             assert_eq!(
                 restarted, whole,
                 "cache {cache}, batches {sizes:?} then [31]: restarted final rows"
+            );
+        }
+    }
+}
+
+fn rolling_distinct_script() -> String {
+    format!(
+        "{ROLLING_SOURCE}
+         CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         INSERT INTO out SELECT k,
+           SUM(DISTINCT d) FILTER (WHERE day BETWEEN EVENT_DATE() - INTERVAL '2' DAY AND EVENT_DATE()),
+           AVG(DISTINCT d) FILTER (WHERE day BETWEEN EVENT_DATE() - INTERVAL '2' DAY AND EVENT_DATE())
+           FROM events GROUP BY k;"
+    )
+}
+
+/// The rolling distinct script through [`process_batches`], without advancing time.
+async fn rolling_distinct_run(
+    events: &[(&'static str, f64, i32, i64)],
+    sizes: &[usize],
+    then_sizes: &[usize],
+    cache: usize,
+    restart: bool,
+) -> Vec<String> {
+    process_batches(
+        &rolling_distinct_script(),
+        rolling_rows,
+        events,
+        sizes,
+        then_sizes,
+        cache,
+        restart,
+        false,
+    )
+    .await
+}
+
+/// A rolling range's DISTINCT sums and averages are rebuilt from its per-day panes in the
+/// values' fixed order, so they are the same whatever the batching, after a restart and
+/// with every group evicted and read back: the panes' state restores into the same set.
+#[tokio::test]
+async fn a_rolling_distinct_sum_gives_the_rows_of_an_uninterrupted_run() {
+    let day = 10 * DAY;
+    let events = [
+        // day 10: the trigger date, so the evaluation point does not move.
+        ("r", 1.0, 10, day),
+        ("r", 1e16, 8, day + MIN),
+        ("r", -1e16, 9, day + 2 * MIN),
+        ("r", 0.5, 10, day + 3 * MIN),
+        ("r", -0.5, 10, day + 4 * MIN),
+        // A day already out of range narrows the valid interval of the combination.
+        ("r", 5e15, 7, day + 5 * MIN),
+    ];
+    for cache in [koral::group::CACHE_GROUPS, 0] {
+        let whole = latest(&rolling_distinct_run(&events, &[events.len()], &[events.len()], cache, false).await);
+        for (before, after) in [(vec![1], vec![3]), (vec![3], vec![1]), (vec![2], vec![4, 1])] {
+            let batched = latest(&rolling_distinct_run(&events, &before, &before, cache, false).await);
+            assert_eq!(batched, whole, "cache {cache}, batches {before:?}");
+            let restarted = latest(&rolling_distinct_run(&events, &before, &after, cache, true).await);
+            assert_eq!(
+                restarted, whole,
+                "cache {cache}, batches {before:?} then {after:?}: restarted final rows"
             );
         }
     }

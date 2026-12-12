@@ -233,11 +233,12 @@ async fn windows_added_in_runs_equal_windows_added_a_row_at_a_time() {
 }
 
 /// Variances, covariances and DISTINCT sums of floats of sessions that extend and merge,
-/// pinned to what the engine gave when it added rows to windows one at a time (commit
-/// 498f8c6): these aggregates rebuild their state when an empty one is merged into
-/// them, which changes the last digits of their results some of the time, so a window's
-/// results are only the same if the same merges are made. Each stream's output is
-/// pinned as the FNV-1a hash of its lines.
+/// pinned to what the engine gave when it added rows to windows one at a time: the
+/// variances and covariances rebuild their state when an empty one is merged into them,
+/// which changes the last digits of their results some of the time, so a window's results
+/// are only the same if the same merges are made; a DISTINCT float sum is taken in its
+/// values' own order (KOR-77), so it is the same whatever the merges. Each stream's output
+/// is pinned as the FNV-1a hash of its lines.
 #[tokio::test]
 async fn float_statistics_of_sessions_are_those_of_adding_rows_one_at_a_time() {
     let script = format!(
@@ -457,5 +458,104 @@ async fn restored_windows_close_as_they_would_without_the_restart() {
             "{name}: late rows"
         );
         assert_eq!(out_restart, out_first, "{name}: windows and order");
+    }
+}
+
+/// A window's DISTINCT aggregates keep their fixed-order state (a list of the values)
+/// across a checkpoint and restart, so the window's row is the uninterrupted run's.
+#[tokio::test]
+async fn a_windows_distinct_aggregates_are_the_same_after_a_restart() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, n BIGINT, dsum DOUBLE, davg DOUBLE, ds STRING)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n,
+          SUM(DISTINCT CAST(v AS DOUBLE) / 7) AS dsum, AVG(DISTINCT CAST(v AS DOUBLE) / 7) AS davg,
+          ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(v AS STRING)), ',') AS ds
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, n, dsum, davg, ds FROM w;"
+    );
+    let rows = |values: &[(&'static str, i64, i64)]| crate::windows::rows(values);
+    let first = [("a", 1, 0), ("a", 3, MIN)];
+    let second = [("a", 5, 2 * MIN), ("a", 7, 3 * MIN)];
+    let mut whole = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    whole.process(rows(&[first, second].concat()), &mut store).unwrap();
+    let expected = text(&whole.advance(i64::MAX, &mut store).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut first_run = pipeline(&script).await.unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        first_run.process(rows(&first), &mut store).unwrap();
+        let meta = first_run.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut restored = pipeline(&script).await.unwrap();
+    restored.restore(&store).unwrap();
+    restored.process(rows(&second), &mut store).unwrap();
+    assert_eq!(
+        text(&restored.advance(i64::MAX, &mut store).unwrap()),
+        expected,
+        "the restarted window's DISTINCT aggregates"
+    );
+}
+
+mod distinct_broker {
+    use crate::kafka::{broker, produce_json, read_all, run_bounded, run_then_stop, topic};
+    use koral::kafka::Client;
+
+    fn job(input: &str, output: &str, bounded: bool) -> String {
+        let b = broker();
+        let bounded = if bounded {
+            ", 'scan.bounded.mode' = 'latest-offset'"
+        } else {
+            ""
+        };
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, d DOUBLE, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, ds STRING)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w,
+               SUM(DISTINCT d) AS dsum, AVG(DISTINCT d) AS davg,
+               ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(d AS STRING)), ',') AS ds
+               FROM events GROUP BY k, w;
+             INSERT INTO out SELECT k, dsum, davg, ds FROM w;"
+        )
+    }
+
+    fn event(d: f64, minute: u32) -> serde_json::Value {
+        serde_json::json!({
+            "k": "a", "d": d,
+            "ts": format!("2026-12-09T10:{minute:02}:00"),
+        })
+    }
+
+    /// A window's DISTINCT aggregates give the row an uninterrupted run gives after the
+    /// job stops with the session open and resumes.
+    #[tokio::test]
+    async fn a_windows_distinct_aggregates_survive_a_broker_restart() {
+        let client = Client::new(&broker());
+        let events = [event(0.1, 0), event(1e16, 10), event(-1e16, 20), event(3.25, 30)];
+        // The uninterrupted run.
+        let (whole_input, whole_output) = (topic("events"), topic("windows"));
+        produce_json(&client, &whole_input, &events).await;
+        let dir = tempfile::tempdir().unwrap();
+        run_bounded(&job(&whole_input, &whole_output, true), dir.path()).await;
+        let whole = read_all(&client, &whole_output).await;
+        assert_eq!(whole.len(), 1, "one session");
+        // Stopped with the session open after two rows, restarted for the rest.
+        let (input, output) = (topic("events"), topic("windows"));
+        produce_json(&client, &input, &events[..2]).await;
+        let dir = tempfile::tempdir().unwrap();
+        run_then_stop(&job(&input, &output, false), dir.path(), 2).await;
+        assert!(read_all(&client, &output).await.is_empty(), "the session is still open");
+        produce_json(&client, &input, &events[2..]).await;
+        run_bounded(&job(&input, &output, true), dir.path()).await;
+        assert_eq!(read_all(&client, &output).await, whole);
     }
 }

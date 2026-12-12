@@ -261,8 +261,7 @@ mod tests {
         );
     }
 
-    /// `-0.0` and `0.0` are different values, as DataFusion's distinct set holds them, and
-    /// a NaN is one value whatever its payload.
+    /// `-0.0` and `0.0` are different values, as DataFusion's distinct set holds them.
     #[test]
     fn a_collection_keeps_the_values_distinct() {
         let mut collection = ordered(Kind::Array { ignore_nulls: false }, DataType::Float64);

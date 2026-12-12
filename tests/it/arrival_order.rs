@@ -33,17 +33,7 @@ fn expected() -> &'static str {
     "a|2|1,2,3|1,2,3|1970-01-01T00:10:00|1970-01-01T01:15:00"
 }
 
-/// The three rows in one batch.
-#[tokio::test]
-async fn a_session_bridged_by_a_late_row_lists_its_rows_in_arrival_order() {
-    let mut pipeline = pipeline(&script()).await.unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = StateStore::open(dir.path()).unwrap();
-    pipeline.process(rows(BRIDGE), &mut store).unwrap();
-    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), [expected()]);
-}
-
-/// The same rows one at a time, and in the batches `[2, 1]` and `[1, 2]`.
+/// The three rows whole, one at a time and in mixed batches: arrival order.
 #[tokio::test]
 async fn a_bridged_session_lists_its_rows_in_arrival_order_however_it_was_batched() {
     for batches in [vec![3], vec![1, 1, 1], vec![2, 1], vec![1, 2]] {
