@@ -257,13 +257,14 @@ impl Aggregates {
                     name.to_uppercase()
                 );
             }
-            // DataFusion cannot tag the first and last values: their accumulators never
-            // read DISTINCT. Deduplicating the rows first would remove one of two rows
-            // with the same value, and which one survives is unspecified, so either the
-            // first or the last row in Koral's order (event time first, then arrival) can
-            // be the one dropped. Refuse both rather than return a row deduplication would
-            // not have picked. ANY_VALUE needs no refusal: any of the values is a valid
-            // answer, deduplicated or not.
+            // DataFusion leaves the first and last values at DistinctHandling::Sensitive
+            // although their accumulators never read DISTINCT. Deduplicating the rows first
+            // would remove one of two rows with the same value, and which one survives is
+            // unspecified, so either the first or the last row in Koral's order (event time
+            // first when the source declares it, then its own ORDER BY and arrival) can be
+            // the one dropped. Refuse both rather than return a row deduplication would not
+            // have picked. ANY_VALUE needs no refusal: any of the values is a valid answer,
+            // deduplicated or not.
             if matches!(name, "first_value" | "last_value") && lowered.aggregate.is_distinct() {
                 bail!(
                     "{}(DISTINCT ...) is not supported: it cannot compute a distinct result",

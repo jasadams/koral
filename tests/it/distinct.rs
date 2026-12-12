@@ -106,7 +106,8 @@ const REFUSED: &[&str] = &[
     "APPROX_PERCENTILE_CONT(DISTINCT v, 0.5)",
     "APPROX_PERCENTILE_CONT_WITH_WEIGHT(DISTINCT d, d, 0.5)",
     "NTH_VALUE(DISTINCT v, 2)",
-    // Tagged Sensitive, but its deduplicated last row can differ.
+    // Tagged Sensitive, but deduplication could drop the row Koral's ordering picks.
+    "FIRST_VALUE(DISTINCT v)",
     "LAST_VALUE(DISTINCT v)",
 ];
 

@@ -230,7 +230,6 @@ async fn an_ordered_nth_values_kor_71_marker_still_describes_its_state() {
         "an ordered NTH_VALUE did not gain an ordering: {definition}"
     );
     // The checkpoint is read: the same definition means the same ordering state.
-    let meta = first.snapshot(&mut store).unwrap();
     store.checkpoint(&Default::default(), &meta).unwrap();
     drop(store);
     let mut store = StateStore::open(dir.path()).unwrap();
