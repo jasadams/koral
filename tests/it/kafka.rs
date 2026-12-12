@@ -263,6 +263,34 @@ async fn a_restarted_job_resumes_from_its_checkpoint() {
     assert_eq!(ids, expected, "every row exactly once after a clean stop");
 }
 
+/// A quiet job still checkpoints on its interval: its last batch's input is committed
+/// while no new input arrives, so a crash right after does not read it again.
+#[tokio::test]
+async fn a_quiet_job_still_checkpoints_on_its_interval() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    produce_json(&client, &input, &(0..10).map(|i| event(i, "click")).collect::<Vec<_>>()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&input, &output, false)).await.unwrap();
+    let job_config = config(dir.path(), 10_000);
+    let running = tokio::spawn(async move { koral::run(job, &job_config, stopped).await });
+    while read_all(&client, &output).await.len() < 10 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // No further input: the 10 s interval must commit the batch taken above. Opening the
+    // job takes far less than 10 s, so only a wake while quiet can checkpoint it.
+    tokio::time::sleep(Duration::from_millis(12_000)).await;
+    running.abort();
+    let _ = running.await;
+    drop(stop);
+
+    // A restarted bounded job resumes after the quiet checkpoint, so it reads nothing.
+    let second = run_bounded(&script(&input, &output, true), dir.path()).await;
+    assert_eq!(second.rows_read, 0, "the quiet checkpoint covered every row");
+    assert_eq!(read_all(&client, &output).await.len(), 10, "no row is written again");
+}
+
 #[tokio::test]
 async fn a_crashed_job_loses_nothing() {
     let client = Client::new(&broker());

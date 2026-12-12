@@ -681,8 +681,14 @@ fn decode_raw(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
 
 /// The commands the job loop sends a sink's writer task.
 enum SinkCommand {
-    /// Rows to write, with which of them are deletes.
-    Write(RecordBatch, Option<BooleanArray>),
+    /// Rows to write, with which of them are deletes; the writer replies when it takes
+    /// the command (or with the send failure it already has), then encodes while the
+    /// job loop goes on.
+    Write(
+        RecordBatch,
+        Option<BooleanArray>,
+        tokio::sync::oneshot::Sender<Result<()>>,
+    ),
     /// Reply once every batch handed over before this is acknowledged.
     Flush(tokio::sync::oneshot::Sender<Result<()>>),
 }
@@ -751,6 +757,7 @@ impl KafkaSink {
             next_partition: 0,
             key: table.upsert_key.clone(),
             queued: BTreeMap::new(),
+            queued_batches: 0,
             in_flight: None,
             error: None,
             produce,
@@ -769,10 +776,12 @@ impl KafkaSink {
             bail!("table {}: deletes need a PRIMARY KEY", self.table);
         }
         self.check_error()?;
+        let (ack, accepted) = tokio::sync::oneshot::channel();
         self.commands
-            .send(SinkCommand::Write(batch.clone(), deleted.cloned()))
+            .send(SinkCommand::Write(batch.clone(), deleted.cloned(), ack))
             .await
-            .map_err(|_| anyhow!("the writer task for {} stopped", self.table))
+            .map_err(|_| self.command_error())?;
+        accepted.await.map_err(|_| self.command_error())?
     }
 
     /// Wait until every batch handed over before this is acknowledged by Kafka.
@@ -782,18 +791,24 @@ impl KafkaSink {
         self.commands
             .send(SinkCommand::Flush(ack))
             .await
-            .map_err(|_| anyhow!("the writer task for {} stopped", self.table))?;
-        flushed
-            .await
-            .map_err(|_| anyhow!("the writer task for {} stopped", self.table))?
+            .map_err(|_| self.command_error())?;
+        flushed.await.map_err(|_| self.command_error())?
     }
 
     /// The writer's first send error, if a send has failed: every later write fails too.
     fn check_error(&self) -> Result<()> {
-        if let Some(error) = self.error.lock().unwrap().clone() {
-            bail!("{error}");
+        match self.error.lock().unwrap().clone() {
+            Some(error) => bail!("{error}"),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Why the writer is gone: its first send error, or a stopped task.
+    fn command_error(&self) -> anyhow::Error {
+        match self.error.lock().unwrap().clone() {
+            Some(error) => anyhow!("{error}"),
+            None => anyhow!("the writer task for {} stopped", self.table),
+        }
     }
 }
 
@@ -830,6 +845,9 @@ struct SinkWriter {
     key: Option<Vec<usize>>,
     /// Records encoded and waiting for the next send round, per partition, in order.
     queued: BTreeMap<i32, Vec<Record>>,
+    /// Batches in `queued`: the writer stops receiving at [`SINK_CHANNEL`] while a send
+    /// is in flight, so the channel and this queue together bound the backlog.
+    queued_batches: usize,
     /// The send round in flight.
     in_flight: Option<tokio::task::JoinHandle<Result<()>>>,
     /// The first send error; every later write and flush fails with it.
@@ -874,6 +892,7 @@ impl SinkWriter {
                 value,
             });
         }
+        self.queued_batches += 1;
         Ok(())
     }
 
@@ -883,6 +902,7 @@ impl SinkWriter {
             return;
         }
         let by_partition = std::mem::take(&mut self.queued);
+        self.queued_batches = 0;
         self.in_flight = Some((self.produce)(by_partition));
     }
 
@@ -898,9 +918,19 @@ impl SinkWriter {
         // The queued records were handed over but not sent; the job stops and its input
         // is read again, as for any unacknowledged send.
         self.queued.clear();
+        self.queued_batches = 0;
     }
 
-    fn enqueue_command(&mut self, batch: RecordBatch, deleted: Option<BooleanArray>) {
+    /// Take a batch: reply before encoding it, so the job loop runs meanwhile, then
+    /// encode it into the queue. An encoding error is recorded for the next write or
+    /// flush, which fails with it, and the batch is not sent.
+    fn accept(
+        &mut self,
+        batch: RecordBatch,
+        deleted: Option<BooleanArray>,
+        ack: tokio::sync::oneshot::Sender<Result<()>>,
+    ) {
+        let _ = ack.send(Ok(()));
         if let Err(e) = self.enqueue(&batch, deleted.as_ref()) {
             self.error.get_or_insert(e);
         }
@@ -936,8 +966,10 @@ async fn sink_task(
                 let _ = ack.send(Err(anyhow!("{failure}")));
             }
             match commands.recv().await {
-                // The handle fails every later write itself, through the same slot.
-                Some(SinkCommand::Write(_, _)) => {}
+                // A batch accepted only now is never sent: tell its writer of the failure.
+                Some(SinkCommand::Write(_, _, ack)) => {
+                    let _ = ack.send(Err(anyhow!("{failure}")));
+                }
                 Some(SinkCommand::Flush(ack)) => {
                     let _ = ack.send(Err(anyhow!("{failure}")));
                 }
@@ -955,7 +987,7 @@ async fn sink_task(
                 let _ = ack.send(Ok(()));
             }
             match commands.recv().await {
-                Some(SinkCommand::Write(batch, deleted)) => writer.enqueue_command(batch, deleted),
+                Some(SinkCommand::Write(batch, deleted, ack)) => writer.accept(batch, deleted, ack),
                 Some(SinkCommand::Flush(ack)) => waiters.push(ack),
                 None => return,
             }
@@ -965,8 +997,10 @@ async fn sink_task(
             unreachable!("a started send round is in flight until it finishes")
         };
         tokio::select! {
-            command = commands.recv() => match command {
-                Some(SinkCommand::Write(batch, deleted)) => writer.enqueue_command(batch, deleted),
+            // Stop receiving while enough batches are queued for the next send round:
+            // the channel then backs up and bounds the writer's memory.
+            command = commands.recv(), if writer.queued_batches < SINK_CHANNEL => match command {
+                Some(SinkCommand::Write(batch, deleted, ack)) => writer.accept(batch, deleted, ack),
                 Some(SinkCommand::Flush(ack)) => waiters.push(ack),
                 None => return,
             },
@@ -1818,6 +1852,7 @@ mod tests {
             next_partition: 0,
             key: None,
             queued: BTreeMap::new(),
+            queued_batches: 0,
             in_flight: None,
             error: None,
             produce,

@@ -175,23 +175,54 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
 
     let mut last_checkpoint = Instant::now();
     let mut dirty = false;
+    // Which source partition the wait starts at, rotated each time so several ready
+    // partitions are taken in turn rather than the lowest one always winning.
+    let mut take_round = 0usize;
     loop {
         if *stop.borrow() {
             break;
+        }
+        // A checkpoint due while the job waits for more input must still happen on time:
+        // a quiet source does not postpone it, and a sink that failed after the last
+        // batch is found here, by the flush, instead of when the next batch arrives.
+        let due =
+            last_checkpoint.elapsed() >= config.checkpoint_interval || pipelines.iter().any(Pipeline::over_capacity);
+        if dirty && due {
+            // Offsets count as done only once their output is acknowledged.
+            for sink in sinks.values() {
+                sink.flush().await?;
+            }
+            checkpoint(&sources, &mut pipelines, &mut store)?;
+            report.checkpoints += 1;
+            last_checkpoint = Instant::now();
+            dirty = false;
         }
         // Wait on every partition's reader at once and take the first batch to arrive.
         // The loop takes one batch at a time and processes it whole before taking the
         // next, so a batch's input, the order within its partition, the state and a
         // checkpoint's offsets all stay in step.
         let mut waiting = FuturesUnordered::new();
+        let mut places = Vec::new();
         for (i, source) in sources.iter_mut().enumerate() {
             if source.finished() {
                 continue;
             }
             for (partition, batches) in source.open_readers() {
-                waiting.push(async move { (i, partition, batches.recv().await) });
+                places.push((i, partition, batches));
             }
         }
+        let places_len = places.len();
+        if places_len > 0 {
+            places.rotate_left(take_round % places_len);
+        }
+        take_round = take_round.wrapping_add(1);
+        for (i, partition, batches) in places {
+            waiting.push(async move { (i, partition, batches.recv().await) });
+        }
+        // Waking when a checkpoint is due is what keeps the interval while a source is
+        // quiet; the loop then checkpoints before waiting again. Without anything taken
+        // there is nothing to commit, so the loop waits for input instead of spinning.
+        let checkpoint_in = config.checkpoint_interval.saturating_sub(last_checkpoint.elapsed());
         let next = tokio::select! {
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
@@ -199,6 +230,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 }
                 continue;
             }
+            _ = tokio::time::sleep(checkpoint_in), if dirty => continue,
             next = waiting.next() => next,
         };
         drop(waiting);
@@ -258,20 +290,6 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             }
             // One write per taken batch, however many windows closed.
             emit(pipeline, &out, &sinks, &mut store, &mut report).await?;
-        }
-        // A continuously updated GROUP BY over its cache checkpoints early, which saves
-        // its groups and trims the cache, so its memory stays bounded.
-        let due =
-            last_checkpoint.elapsed() >= config.checkpoint_interval || pipelines.iter().any(Pipeline::over_capacity);
-        if dirty && due {
-            // Offsets count as done only once their output is acknowledged.
-            for sink in sinks.values() {
-                sink.flush().await?;
-            }
-            checkpoint(&sources, &mut pipelines, &mut store)?;
-            report.checkpoints += 1;
-            last_checkpoint = Instant::now();
-            dirty = false;
         }
     }
     for sink in sinks.values() {
