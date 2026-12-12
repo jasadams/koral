@@ -131,9 +131,8 @@ struct SortedInput {
     first: usize,
     options: Vec<SortOptions>,
     /// `NTH_VALUE`'s `n`: it only ever returns the first `n` rows in order, or the last
-    /// `abs(n)` for a negative `n`, so no more need be kept after a merge. `None` when
-    /// `n` is not a literal, which the accumulator itself refuses when it is made.
-    keep: Option<KeepRows>,
+    /// `abs(n)` for a negative `n`, so no more need be kept after a merge.
+    keep: KeepRows,
 }
 
 struct KeepRows {
@@ -215,14 +214,25 @@ impl Aggregates {
             let name = lowered.aggregate.fun().name();
             let arguments = lowered.aggregate.expressions();
             let order_bys = &lowered.order_bys;
-            // `NTH_VALUE`'s accumulator keeps the first (or last) n rows it is given, so
-            // its rows must arrive in its ORDER BY's order: Koral sorts each update, and
-            // merges states as DataFusion merges one partition per sort.
-            let sorted = (name == "nth_value" && !order_bys.is_empty()).then(|| SortedInput {
-                first: arguments.len(),
-                options: order_bys.iter().map(|order| order.options).collect(),
-                keep: keep_of(&arguments),
-            });
+            let sorted = if name == "nth_value" {
+                // DataFusion's NTH_VALUE accumulator ignores DISTINCT and only takes a
+                // literal n; refuse both before the job runs rather than return a wrong
+                // answer or fail when the first rows arrive.
+                if lowered.aggregate.is_distinct() {
+                    bail!("NTH_VALUE(DISTINCT ...) is not supported");
+                }
+                let keep = keep_rows(&arguments)?;
+                // Its accumulator keeps the first (or last) n rows it is given, so its
+                // rows must arrive in its ORDER BY's order: Koral sorts each update, and
+                // merges states as DataFusion merges one partition per sort.
+                (!order_bys.is_empty()).then(|| SortedInput {
+                    first: arguments.len(),
+                    options: order_bys.iter().map(|order| order.options).collect(),
+                    keep,
+                })
+            } else {
+                None
+            };
             let mut inputs = arguments;
             inputs.extend(order_bys.iter().map(|order| order.expr.clone()));
             let floats = inputs.iter().try_fold(false, |floats, e| -> Result<bool> {
@@ -433,7 +443,7 @@ impl Aggregates {
     /// sorted `NTH_VALUE` keeps the first `n` rows in order, or the last for a negative
     /// `n`, so its state does not grow with each update or walk.
     fn trim(&self, a: usize, acc: &mut Box<dyn Accumulator>) -> Result<()> {
-        let Some(SortedInput { keep: Some(keep), .. }) = &self.sorted[a] else {
+        let Some(SortedInput { keep, .. }) = &self.sorted[a] else {
             return Ok(());
         };
         let state = acc.state()?;
@@ -560,15 +570,20 @@ fn order_rows(expr: &Expr, timed: bool) -> Result<Expr> {
     })
 }
 
-/// `NTH_VALUE`'s literal `n`, as the rows its accumulator can still need.
-fn keep_of(arguments: &[Arc<dyn PhysicalExpr>]) -> Option<KeepRows> {
+/// `NTH_VALUE`'s `n`, as the rows its accumulator can still need. It must be a non-zero
+/// integer constant, which DataFusion's accumulator also requires; refusing it here makes
+/// the job fail before it runs, not when its first rows arrive.
+fn keep_rows(arguments: &[Arc<dyn PhysicalExpr>]) -> Result<KeepRows> {
     let literal = arguments
-        .get(1)?
-        .downcast_ref::<datafusion::physical_expr::expressions::Literal>()?;
-    let ScalarValue::Int64(Some(n)) = literal.value() else {
-        return None;
+        .get(1)
+        .and_then(|argument| argument.downcast_ref::<datafusion::physical_expr::expressions::Literal>());
+    let Some(ScalarValue::Int64(Some(n))) = literal.map(|literal| literal.value()) else {
+        bail!("NTH_VALUE's n must be a constant integer");
     };
-    Some(KeepRows {
+    if *n == 0 {
+        bail!("NTH_VALUE's n must not be 0");
+    }
+    Ok(KeepRows {
         rows: usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX),
         from_end: *n < 0,
     })
@@ -842,8 +857,8 @@ pub(crate) fn update_in_order(
     offset: usize,
     len: usize,
 ) -> Result<()> {
-    if let Some(sorted) = &aggregates.sorted[a] {
-        return update_sorted(aggregates, a, acc, input, offset, len, sorted);
+    if aggregates.sorted[a].is_some() {
+        return update_sorted(aggregates, a, acc, input, offset, len);
     }
     if aggregates.batchable[a] {
         return Aggregates::update_one(acc, input, offset, len);
@@ -858,7 +873,6 @@ pub(crate) fn update_in_order(
 /// already sorted: sort this run by its ordering values (the arrival number last breaks
 /// ties), then merge its partial state as DataFusion merges one partition per sort, so a
 /// window's rows can arrive in any number of batches.
-#[allow(clippy::too_many_arguments)]
 fn update_sorted(
     aggregates: &Aggregates,
     a: usize,
@@ -866,8 +880,10 @@ fn update_sorted(
     input: &Inputs,
     offset: usize,
     len: usize,
-    sorted: &SortedInput,
 ) -> Result<()> {
+    let Some(sorted) = &aggregates.sorted[a] else {
+        unreachable!("update_sorted is only called for a sorted aggregate")
+    };
     if len == 0 {
         return Ok(());
     }

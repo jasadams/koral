@@ -37,6 +37,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// The stored-definition line saying a sorted `NTH_VALUE`'s state holds the arrival number
+/// last among its ordering values. State stored before Koral ordered its rows has no such
+/// field, and DataFusion would compare only the fields both have, so it is refused.
+const NTH_VALUE_ORDERED: &str = "\nNTH_VALUE ordered: arrival last";
+
 /// A stream joined with a state table on the table's whole primary key.
 struct Lookup {
     table: TableDef,
@@ -1761,6 +1766,13 @@ impl Pipeline {
                 continue;
             };
             if stored != definition.as_bytes() {
+                let without_ordering = definition.replacen(NTH_VALUE_ORDERED, "", 1);
+                if stored == without_ordering.as_bytes() {
+                    bail!(
+                        "INSERT INTO {}: its NTH_VALUE state was stored by an earlier version of Koral, which did not order it by the function's ORDER BY; it needs a new state directory",
+                        self.sink
+                    );
+                }
                 bail!(
                     "INSERT INTO {}: its query changed since its state was stored; it needs a new state directory",
                     self.sink
@@ -2295,7 +2307,7 @@ impl Builder<'_> {
         // DataFusion would compare only the fields the two have in common. Refuse it as a
         // changed query rather than misread it.
         if ordered_nth {
-            description.push_str("\nNTH_VALUE ordered: arrival last");
+            description.push_str(NTH_VALUE_ORDERED);
         }
         let window = !matches!(op, Op::Group(_));
         self.definitions.push((ops.len(), description));

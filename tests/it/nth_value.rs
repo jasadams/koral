@@ -120,6 +120,16 @@ fn grouped() -> String {
     )
 }
 
+/// A continuously updated `GROUP BY` with one aggregate expression.
+fn single(expr: &str) -> String {
+    format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, x BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        INSERT INTO out SELECT k, {expr} FROM events GROUP BY k;"
+    )
+}
+
 #[tokio::test]
 async fn a_group_by_takes_the_nth_value_in_order_by_order() {
     let mut pipeline = pipeline(&grouped()).await.unwrap();
@@ -176,7 +186,40 @@ async fn state_stored_before_nth_value_was_ordered_is_refused() {
         let store = StateStore::open(dir.path()).unwrap();
         let mut pipeline = pipeline(&script).await.unwrap();
         let error = pipeline.restore(&store).unwrap_err().to_string();
-        assert!(error.contains("query changed"), "{error}");
+        assert!(error.contains("earlier version of Koral"), "{error}");
+        assert!(error.contains("needs a new state directory"), "{error}");
+    }
+}
+
+/// DataFusion's `NTH_VALUE` accumulator ignores `DISTINCT`; Koral refuses it before the
+/// job runs rather than return the non-distinct answer.
+#[tokio::test]
+async fn nth_value_with_distinct_is_refused() {
+    let error = pipeline(&single("NTH_VALUE(DISTINCT v, 2 ORDER BY y)"))
+        .await
+        .err()
+        .expect("NTH_VALUE(DISTINCT ...) is refused")
+        .to_string();
+    assert!(error.contains("NTH_VALUE(DISTINCT ...) is not supported"), "{error}");
+}
+
+/// `NTH_VALUE`'s `n` is refused when it cannot be evaluated, before the job runs.
+#[tokio::test]
+async fn nth_value_refuses_an_n_it_cannot_evaluate() {
+    for (expr, message) in [
+        ("NTH_VALUE(v, 0)", "NTH_VALUE's n must not be 0"),
+        ("NTH_VALUE(v, v + 1)", "NTH_VALUE's n must be a constant integer"),
+        (
+            "NTH_VALUE(v, v + 1 ORDER BY y)",
+            "NTH_VALUE's n must be a constant integer",
+        ),
+    ] {
+        let error = pipeline(&single(expr))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{expr} is refused"))
+            .to_string();
+        assert!(error.contains(message), "{expr}: {error}");
     }
 }
 
