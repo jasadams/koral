@@ -1008,6 +1008,111 @@ async fn restored_windows_close_when_the_source_is_already_finished() {
     assert_eq!(read_all(&client, &output).await, [window_row("a", 2, "10:00")]);
 }
 
+/// A restored window emitted by a run that starts at its bounded end is checkpointed
+/// with that run: a third run must not emit it again.
+#[tokio::test]
+async fn restored_windows_are_checkpointed_once_emitted() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    produce_json(&client, &input, &[at("a", 0), at("a", 5)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let group = "SESSION(INTERVAL '30 minutes')";
+    run_then_stop(&window_job(&input, &output, group, false), dir.path(), 2).await;
+    assert!(read_all(&client, &output).await.is_empty(), "the session is still open");
+    let second = run_bounded(&window_job(&input, &output, group, true), dir.path()).await;
+    assert_eq!(second.rows_written, 1);
+    assert_eq!(read_all(&client, &output).await, [window_row("a", 2, "10:00")]);
+    let third = run_bounded(&window_job(&input, &output, group, true), dir.path()).await;
+    assert_eq!(
+        third.rows_written, 0,
+        "the emitted window was checkpointed with its run"
+    );
+    assert_eq!(
+        read_all(&client, &output).await,
+        [window_row("a", 2, "10:00")],
+        "the window was emitted again on the third run"
+    );
+}
+
+/// Restored windows close as soon as their own source is at its end, even while
+/// another source of the same job still runs and has no data.
+#[tokio::test]
+async fn restored_windows_close_while_another_source_runs() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    produce_json(&client, &input, &[at("a", 0), at("a", 5)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let group = "SESSION(INTERVAL '30 minutes')";
+    run_then_stop(&window_job(&input, &output, group, false), dir.path(), 2).await;
+    assert!(read_all(&client, &output).await.is_empty(), "the session is still open");
+    // The same window INSERT, already at its bounded end, plus a second source with no
+    // data: the window must close while that source is still idle.
+    let (idle, idle_out) = (topic("idle"), topic("idle-out"));
+    // An unbounded source waits for its topic, so create the quiet one before starting.
+    client.partitions(&idle, true).await.unwrap();
+    let b = broker();
+    let mut script = window_job(&input, &output, group, true);
+    script.push_str(&format!(
+        " CREATE TABLE idle_events (k STRING NOT NULL)
+            WITH ('connector' = 'kafka', 'topic' = '{idle}', 'format' = 'json',
+                  'properties.bootstrap.servers' = '{b}');
+          CREATE TABLE idle_out (k STRING)
+            WITH ('connector' = 'kafka', 'topic' = '{idle_out}', 'format' = 'json',
+                  'properties.bootstrap.servers' = '{b}');
+          INSERT INTO idle_out SELECT k FROM idle_events;"
+    ));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script).await.unwrap();
+    let job_config = config(dir.path(), 10_000);
+    let running = tokio::spawn(async move { koral::run(job, &job_config, stopped).await });
+    let mut emitted = Vec::new();
+    for _ in 0..100 {
+        emitted = read_all(&client, &output).await;
+        if !emitted.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        emitted,
+        [window_row("a", 2, "10:00")],
+        "the restored window closes while the other source is idle"
+    );
+    let _ = stop.send(true);
+    running.await.unwrap().unwrap();
+}
+
+/// One record through a caught-up job on an 8-partition topic stays quick: an idle
+/// partition's long poll must not hold up another partition's fetch or the sink's send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_through_a_caught_up_partitioned_job_is_quick() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    create_topic(&input, 8).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&input, &output, false)).await.unwrap();
+    let job_config = config(dir.path(), 10_000);
+    let running = tokio::spawn(async move { koral::run(job, &job_config, stopped).await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for i in 0..4u64 {
+        let started = std::time::Instant::now();
+        produce_to(&client, &input, (i % 8) as i32, &[event(i, "click")]).await;
+        while read_all(&client, &output).await.len() < (i + 1) as usize {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "record {i} took {elapsed:?}: an idle partition must not stall a caught-up job"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let _ = stop.send(true);
+    let report = running.await.unwrap().unwrap();
+    assert_eq!(report.rows_read, 4);
+}
+
 /// Two INSERTs into one sink keep their window state apart across a restart.
 #[tokio::test]
 async fn inserts_into_one_sink_keep_their_own_window_state() {

@@ -178,6 +178,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     // Which source partition the wait starts at, rotated each time so several ready
     // partitions are taken in turn rather than the lowest one always winning.
     let mut take_round = 0usize;
+    // Sources whose end-of-time advance has run. A source that is already finished (a
+    // resumed bounded source) gets it at once, not when every other source ends too.
+    let mut ended = vec![false; sources.len()];
     loop {
         if *stop.borrow() {
             break;
@@ -196,6 +199,24 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             report.checkpoints += 1;
             last_checkpoint = Instant::now();
             dirty = false;
+        }
+        // A source at its bounded end gets the end-of-time advance as soon as it is
+        // there, even while another source is still running; a resumed source may
+        // already be finished, and its restored windows must close without waiting.
+        for (i, source) in sources.iter().enumerate() {
+            if ended[i] || !source.finished() {
+                continue;
+            }
+            ended[i] = true;
+            let Some(watermark) = source.watermark() else {
+                continue;
+            };
+            for pipeline in pipelines.iter_mut().filter(|p| p.source == source.table) {
+                let out = pipeline
+                    .advance(watermark, &mut store)
+                    .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
+                emit(pipeline, &out, &sinks, &mut store, &mut report, &mut dirty).await?;
+            }
         }
         // Wait on every partition's reader at once and take the first batch to arrive.
         // The loop takes one batch at a time and processes it whole before taking the
@@ -235,22 +256,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         };
         drop(waiting);
         let Some((i, partition, batch)) = next else {
-            // No reader is open. Every source has reached its end; a source that was
-            // already there on resume still gets the advance that emits the open
-            // windows the checkpoint restored.
+            // No reader is open. Every source has reached its end, and the loop's
+            // end-of-time advance above has already emitted what that closes.
             if !sources.iter().all(KafkaSource::finished) {
                 bail!("a source's readers stopped before its bounded end");
-            }
-            for source in &sources {
-                let Some(watermark) = source.watermark() else {
-                    continue;
-                };
-                for pipeline in pipelines.iter_mut().filter(|p| p.source == source.table) {
-                    let out = pipeline
-                        .advance(watermark, &mut store)
-                        .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
-                    emit(pipeline, &out, &sinks, &mut store, &mut report).await?;
-                }
             }
             break;
         };
@@ -289,7 +298,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 );
             }
             // One write per taken batch, however many windows closed.
-            emit(pipeline, &out, &sinks, &mut store, &mut report).await?;
+            emit(pipeline, &out, &sinks, &mut store, &mut report, &mut dirty).await?;
         }
     }
     for sink in sinks.values() {
@@ -310,6 +319,7 @@ async fn emit(
     sinks: &BTreeMap<String, KafkaSink>,
     store: &mut StateStore,
     report: &mut JobReport,
+    dirty: &mut bool,
 ) -> Result<()> {
     // Taken every step, so keys of rows nothing was sent for are not kept.
     let written = pipeline.take_written();
@@ -323,6 +333,9 @@ async fn emit(
             .write(&batch, deleted.as_ref())
             .await?;
         report.rows_written += batch.num_rows() as u64;
+        // A checkpoint must record what these rows belong to, even when no new input
+        // was taken (a restored window emitted at the end of a source).
+        *dirty = true;
     }
     Ok(())
 }

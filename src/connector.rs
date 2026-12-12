@@ -171,7 +171,6 @@ struct PartitionReader {
 /// What a source's readers share: its declaration and the expressions a fetch's rows
 /// need. A reader decodes with nothing from the job loop.
 struct SourceReader {
-    client: Arc<Client>,
     topic: String,
     schema: SchemaRef,
     format: Format,
@@ -271,8 +270,8 @@ impl KafkaSource {
             Some(e) => Some((e.column, state.create_physical_expr(e.watermark.clone(), &df_schema)?)),
             None => None,
         };
+        let servers = table.option("properties.bootstrap.servers")?.to_string();
         let reader = Arc::new(SourceReader {
-            client,
             topic,
             schema: table.schema.clone(),
             format,
@@ -288,8 +287,13 @@ impl KafkaSource {
         let mut readers = BTreeMap::new();
         for p in 0..partitions {
             let (channel, batches) = tokio::sync::mpsc::channel(READER_CHANNEL);
+            // Each reader has its own client and so its own connection: an idle
+            // partition's long poll then cannot hold up a fetch of another partition,
+            // nor a producer's send of the sink (they share no connection with this).
+            let client = Arc::new(Client::new(&servers));
             let task = tokio::spawn(read_partition(
                 reader.clone(),
+                client,
                 decoding.clone(),
                 p,
                 offsets[&p],
@@ -501,6 +505,7 @@ impl SourceReader {
 /// partition's end, the job stops (the channel closes), or a fetch or decode fails.
 async fn read_partition(
     reader: Arc<SourceReader>,
+    client: Arc<Client>,
     decoding: Arc<tokio::sync::Semaphore>,
     partition: i32,
     start: i64,
@@ -512,8 +517,7 @@ async fn read_partition(
         if end.is_some_and(|end| offset >= end) {
             return;
         }
-        let fetched = match reader
-            .client
+        let fetched = match client
             .fetch(&reader.topic, partition, offset, FETCH_MAX_BYTES, READER_FETCH_WAIT)
             .await
         {
