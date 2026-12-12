@@ -172,7 +172,7 @@ impl Aggs {
     /// Add rows `offset..offset + len` of `input` (from [`Self::inputs`]), with the result
     /// of adding them one at a time where the aggregate is not batchable: the same rule
     /// windows use ([`crate::window`]), so a GROUP BY's result does not depend on where
-    /// the input was cut into batches.
+    /// the input was cut into batches. An ordered `NTH_VALUE` is sorted and merged.
     fn update(&self, a: usize, acc: &mut Acc, input: &Inputs, offset: usize, len: usize) -> Result<()> {
         match (acc, self.natives[a]) {
             (Acc::Native(s), Some(native)) if self.batchable(a) => {

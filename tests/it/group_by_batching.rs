@@ -56,6 +56,7 @@ fn rows(rows: &[(&str, f64, i64)]) -> Rows {
         batch,
         times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
         watermarks: None,
+        judged: None,
     }
 }
 
@@ -297,6 +298,7 @@ fn rolling_rows(rows: &[(&str, f64, i32, i64)]) -> Rows {
         batch,
         times: Some(Int64Array::from(rows.iter().map(|r| r.3).collect::<Vec<_>>())),
         watermarks: None,
+        judged: None,
     }
 }
 
@@ -412,6 +414,7 @@ fn collection_rows(rows: &[(&str, f64, i64, i32, i64)]) -> Rows {
         batch,
         times: Some(Int64Array::from(rows.iter().map(|r| r.4).collect::<Vec<_>>())),
         watermarks: None,
+        judged: None,
     }
 }
 

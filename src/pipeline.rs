@@ -37,6 +37,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// The stored-definition line saying a sorted `NTH_VALUE`'s state holds the arrival number
+/// last among its ordering values. State stored before Koral ordered its rows has no such
+/// field, and DataFusion would compare only the fields both have, so it is refused.
+const NTH_VALUE_ORDERED: &str = "\nNTH_VALUE ordered: arrival last";
+
 /// A stream joined with a state table on the table's whole primary key.
 struct Lookup {
     table: TableDef,
@@ -1761,6 +1766,13 @@ impl Pipeline {
                 continue;
             };
             if stored != definition.as_bytes() {
+                let without_ordering = definition.replacen(NTH_VALUE_ORDERED, "", 1);
+                if stored == without_ordering.as_bytes() {
+                    bail!(
+                        "INSERT INTO {}: its NTH_VALUE state was stored by an earlier version of Koral, which did not order it by the function's ORDER BY; it needs a new state directory",
+                        self.sink
+                    );
+                }
                 bail!(
                     "INSERT INTO {}: its query changed since its state was stored; it needs a new state directory",
                     self.sink
@@ -2258,6 +2270,7 @@ impl Builder<'_> {
             crate::json::check(expr)?;
         }
         let aggregates = window::Aggregates::compile(self.state, &aggr_exprs, input, self.event_time)?;
+        let ordered_nth = aggregates.has_sorted();
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
         let op = match (kind, window_key) {
             (Some(kind), _) => Op::Window(WindowAggregate::new(kind, keys, window_at, aggregates, schema)),
@@ -2288,6 +2301,13 @@ impl Builder<'_> {
         // Event time changes how grouped FIRST_VALUE/LAST_VALUE store their state.
         if matches!(op, Op::Group(_)) {
             description.push_str(&format!("\nevent time: {timed}"));
+        }
+        // A sorted NTH_VALUE's state holds its rows' ordering values, the arrival number
+        // last; state stored before Koral ordered them has one fewer field, and
+        // DataFusion would compare only the fields the two have in common. Refuse it as a
+        // changed query rather than misread it.
+        if ordered_nth {
+            description.push_str(NTH_VALUE_ORDERED);
         }
         let window = !matches!(op, Op::Group(_));
         self.definitions.push((ops.len(), description));

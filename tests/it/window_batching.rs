@@ -103,7 +103,8 @@ fn script(window: &str) -> String {
         CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT, total BIGINT, first_v BIGINT,
           last_v BIGINT, first_arrived BIGINT, last_arrived BIGINT, distinct_v BIGINT, big BIGINT, vs ARRAY<BIGINT>, dsum DOUBLE, davg DOUBLE, p50 BIGINT,
           joined STRING, joined_by_time STRING, med BIGINT, all_big BOOLEAN, any_big BOOLEAN, bit_a BIGINT,
-          bit_o BIGINT, bit_x BIGINT, second BIGINT, dec_sum DECIMAL(18, 3), ties ARRAY<BIGINT>, dmin DOUBLE)
+          bit_o BIGINT, bit_x BIGINT, second BIGINT, dec_sum DECIMAL(18, 3), ties ARRAY<BIGINT>, dmin DOUBLE,
+          second_by_y BIGINT)
           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
         CREATE VIEW windows AS SELECT k, {window} AS w, COUNT(*) AS n, SUM(v) AS total,
           FIRST_VALUE(v ORDER BY ts) AS first_v, LAST_VALUE(v ORDER BY ts) AS last_v,
@@ -114,11 +115,12 @@ fn script(window: &str) -> String {
           STRING_AGG(CAST(v AS STRING), ',' ORDER BY v % 3, ts) AS joined_by_time, MEDIAN(v) AS med,
           BOOL_AND(v > 3) AS all_big, BOOL_OR(v > 18) AS any_big, BIT_AND(v + 1) AS bit_a, BIT_OR(v) AS bit_o,
           BIT_XOR(v) AS bit_x, NTH_VALUE(v, 2) AS second, SUM(CAST(v AS DECIMAL(18, 3)) + CAST(0.125 AS DECIMAL(18, 3))) AS dec_sum,
-          ARRAY_AGG(v ORDER BY v % 3) AS ties, MIN(CAST(v AS DOUBLE) / 7) AS dmin
+          ARRAY_AGG(v ORDER BY v % 3) AS ties, MIN(CAST(v AS DOUBLE) / 7) AS dmin,
+          NTH_VALUE(v, 2 ORDER BY v % 7, ts) AS second_by_y
           FROM events GROUP BY k, w;
         INSERT INTO out SELECT k, w.start, w.end, n, total, first_v, last_v, first_arrived, last_arrived,
           distinct_v, big, vs, dsum, davg, p50, joined, joined_by_time, med, all_big, any_big, bit_a, bit_o, bit_x,
-          second, dec_sum, ties, dmin FROM windows;"
+          second, dec_sum, ties, dmin, second_by_y FROM windows;"
     )
 }
 
@@ -153,12 +155,12 @@ fn windows_over_windows() -> String {
 fn regrouped() -> String {
     format!(
         "{SOURCE}
-        CREATE TABLE out (s TIMESTAMP(3), keys BIGINT, total BIGINT, first_v BIGINT, vs ARRAY<BIGINT>)
+        CREATE TABLE out (s TIMESTAMP(3), keys BIGINT, total BIGINT, first_v BIGINT, vs ARRAY<BIGINT>, second BIGINT)
           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
         CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, SUM(v) AS total,
           FIRST_VALUE(v) AS first_v FROM events GROUP BY k, w;
-        INSERT INTO out SELECT w.start, COUNT(*), SUM(total), FIRST_VALUE(first_v), ARRAY_AGG(total)
-          FROM per_key GROUP BY w;"
+        INSERT INTO out SELECT w.start, COUNT(*), SUM(total), FIRST_VALUE(first_v), ARRAY_AGG(total),
+          NTH_VALUE(total, 2 ORDER BY total DESC) FROM per_key GROUP BY w;"
     )
 }
 

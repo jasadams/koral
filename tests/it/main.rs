@@ -13,6 +13,7 @@ mod join;
 mod kafka;
 mod merge;
 mod merge_changes;
+mod nth_value;
 mod replay;
 mod sessions;
 mod window_batching;
