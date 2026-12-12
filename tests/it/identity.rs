@@ -291,6 +291,7 @@ async fn identity_state_survives_a_restart() {
 
 mod broker {
     use super::*;
+    use crate::kafka::timed;
 
     /// Realistic traffic: a few tenants, visitors that return (70% of events), a quarter of
     /// visitors with an account, a fifth of those accounts also used from a second device, and
@@ -362,13 +363,15 @@ mod broker {
         assert!(merges > 100, "{merges} merges");
         produce(&client, &input, &events).await;
         let dir = tempfile::tempdir().unwrap();
-        let started = std::time::Instant::now();
-        let report = run_bounded(&job(&input, &output, true), dir.path()).await;
-        let elapsed = started.elapsed();
+        let (report, timed) = timed(run_bounded(&job(&input, &output, true), dir.path())).await;
         eprintln!(
-            "identity: {} events in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",
+            "identity: {} events in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} rows written, {} checkpoints",
             report.rows_read,
-            report.rows_read as f64 / elapsed.as_secs_f64(),
+            timed.wall,
+            report.rows_read as f64 / timed.wall.as_secs_f64(),
+            timed.cores(),
+            timed.cpu,
+            timed.wall,
             report.rows_written,
             report.checkpoints
         );

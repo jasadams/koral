@@ -97,6 +97,42 @@ pub(crate) async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::J
         .unwrap()
 }
 
+/// A benchmark's timed section: its wall time and the process's user+system CPU time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timed {
+    pub wall: Duration,
+    pub cpu: Duration,
+}
+
+impl Timed {
+    /// CPU time divided by wall time: the cores the process used on average.
+    pub fn cores(&self) -> f64 {
+        self.cpu.as_secs_f64() / self.wall.as_secs_f64()
+    }
+}
+
+/// Time `future` with its wall time and the process's user+system CPU time, so a
+/// benchmark's CPU/wall covers exactly the section that gives its events-per-second
+/// figure, not the setup or fill before it.
+pub(crate) async fn timed<F: std::future::Future>(future: F) -> (F::Output, Timed) {
+    let before = process_cpu();
+    let started = std::time::Instant::now();
+    let output = future.await;
+    let wall = started.elapsed();
+    let cpu = process_cpu().saturating_sub(before);
+    (output, Timed { wall, cpu })
+}
+
+/// The calling process's user and system CPU time so far (`getrusage(RUSAGE_SELF)`).
+fn process_cpu() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    assert_eq!(status, 0, "getrusage(RUSAGE_SELF) failed");
+    let usage = unsafe { usage.assume_init() };
+    let time = |t: libc::timeval| Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64);
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
 #[tokio::test]
 async fn filters_and_projects_json_events() {
     let client = Client::new(&broker());

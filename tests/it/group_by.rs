@@ -583,11 +583,11 @@ mod over_changes {
 }
 
 mod broker {
-    use crate::kafka::{broker, config, topic};
+    use crate::kafka::{broker, config, timed, topic};
     use bytes::Bytes;
     use koral::kafka::{Client, Record, StartOffset};
     use std::collections::{BTreeMap, HashMap};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn job(input: &str, output: &str, bounded: bool) -> String {
         let b = broker();
@@ -696,13 +696,16 @@ mod broker {
             let (_stop, stopped) = tokio::sync::watch::channel(false);
             let mut config = config(dir.path(), interval_ms);
             config.group_cache = cache;
-            let started = Instant::now();
-            let report = koral::run(job, &config, stopped).await.unwrap();
-            let elapsed = started.elapsed();
+            let (report, timed) = timed(koral::run(job, &config, stopped)).await;
+            let report = report.unwrap();
             eprintln!(
-                "GROUP BY, cache {cache}, checkpoint every {interval_ms} ms: {} events over {keys} keys in {elapsed:?}: {:.0} events/s, {} rows written, {} checkpoints",
+                "GROUP BY, cache {cache}, checkpoint every {interval_ms} ms: {} events over {keys} keys in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} rows written, {} checkpoints",
                 report.rows_read,
-                report.rows_read as f64 / elapsed.as_secs_f64(),
+                timed.wall,
+                report.rows_read as f64 / timed.wall.as_secs_f64(),
+                timed.cores(),
+                timed.cpu,
+                timed.wall,
                 report.rows_written,
                 report.checkpoints
             );
