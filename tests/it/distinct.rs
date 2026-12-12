@@ -1,5 +1,6 @@
 //! `DISTINCT` is computed by DataFusion's accumulator (Koral's own fixed-order one for a
-//! float `SUM` or `AVG` and `ARRAY_AGG` without `ORDER BY`, see `src/distinct.rs`), except for the aggregates
+//! float `SUM`, `AVG` or variance and `ARRAY_AGG`/`STRING_AGG` without `ORDER BY`, see
+//! `src/distinct.rs`), except for the aggregates
 //! DataFusion says it cannot make distinct (`DistinctHandling::Unsupported`) and
 //! `FIRST_VALUE`/`LAST_VALUE`: those are refused before the job runs rather than fail at
 //! the first row or return the non-distinct answer. The first and last values are tagged
@@ -207,13 +208,28 @@ async fn a_string_aggs_delimiter_must_be_a_literal() {
         "STRING_AGG(CAST(v AS STRING), CAST(v AS STRING))",
         "STRING_AGG(DISTINCT CAST(v AS STRING), CAST(v AS STRING))",
     ] {
-        let error = pipeline(&window_script(expr, "STRING"))
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("{expr} is refused"))
-            .to_string();
-        assert!(error.contains("delimiter must be a string literal"), "{expr}: {error}");
+        for script in [window_script(expr, "STRING"), group_script(expr, "STRING")] {
+            let error = pipeline(&script)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{expr} is refused"))
+                .to_string();
+            assert!(error.contains("delimiter must be a string literal"), "{expr}: {error}");
+        }
     }
+}
+
+/// A NULL delimiter is DataFusion's empty string, not a refusal: the values are joined
+/// with nothing between them.
+#[tokio::test]
+async fn a_string_aggs_null_delimiter_joins_with_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipeline = pipeline(&group_script("STRING_AGG(DISTINCT CAST(v AS STRING), NULL)", "STRING"))
+        .await
+        .unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let emitted = text(&pipeline.process(events(), &mut store).unwrap());
+    assert_eq!(emitted, ["a|123"]);
 }
 
 /// What DataFusion's accumulator returned for these aggregates before Koral refused them,

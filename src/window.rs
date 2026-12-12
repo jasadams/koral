@@ -3,9 +3,9 @@
 //! `GROUP BY keys, SESSION(INTERVAL '30 minutes')` (or `TUMBLE(...)`) groups rows into
 //! windows by their event time. A window's aggregates use DataFusion's own
 //! accumulators, so `FIRST_VALUE(x ORDER BY y) FILTER (WHERE ...)`, `ARRAY_AGG` and the
-//! rest behave exactly as in DataFusion, except a `DISTINCT` float `SUM` or `AVG` and
-//! `ARRAY_AGG(DISTINCT ...)` without an `ORDER BY`, which combine their values in a fixed
-//! order
+//! rest behave exactly as in DataFusion, except a `DISTINCT` float `SUM`, `AVG` or
+//! variance and `ARRAY_AGG`/`STRING_AGG(DISTINCT ...)` without an `ORDER BY`, which
+//! combine their values in a fixed order
 //! ([`crate::distinct`]) so a restart or a merge cannot change them. A window is emitted
 //! once the watermark passes
 //! its end. A row behind the watermark still joins a window that is open; a row whose
@@ -310,9 +310,13 @@ impl Aggregates {
                     .get(1)
                     .and_then(|argument| argument.downcast_ref::<datafusion::physical_expr::expressions::Literal>())
                 {
-                    Some(literal) => match literal.value().try_as_str() {
-                        Some(delimiter) => Some(delimiter.unwrap_or_default().to_string()),
-                        None => bail!("STRING_AGG's delimiter must be a string literal"),
+                    // DataFusion takes a NULL literal as the empty delimiter.
+                    Some(literal) => match literal.value() {
+                        ScalarValue::Null => Some(String::new()),
+                        value => match value.try_as_str() {
+                            Some(delimiter) => Some(delimiter.unwrap_or_default().to_string()),
+                            None => bail!("STRING_AGG's delimiter must be a string literal"),
+                        },
                     },
                     None => bail!("STRING_AGG's delimiter must be a string literal"),
                 }
@@ -351,8 +355,8 @@ impl Aggregates {
             let order_sensitive = matches!(name, "array_agg" | "string_agg" | "nth_value");
             // A float sum or average merges an empty state exactly; others (variances,
             // covariances, approximate percentiles) may rebuild their state in a way that
-            // changes the last digits. A DISTINCT float sum or average keeps its values in
-            // a fixed order, so merging an empty one changes nothing.
+            // changes the last digits. A DISTINCT aggregate Koral keeps in a fixed order
+            // merges an empty state without changing anything.
             out.empty_merge_inert &=
                 batchable || ordered.is_some() || (matches!(name, "sum" | "avg") && !lowered.aggregate.is_distinct());
             out.batchable.push(batchable);

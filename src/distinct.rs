@@ -124,8 +124,8 @@ pub struct Ordered {
 }
 
 impl Ordered {
-    /// Add the values of `column` not held yet: no null for a `SUM` or `AVG`, and none for
-    /// a collection that ignores them.
+    /// Add the values of `column` not held yet: no null for a `SUM`, `AVG` or variance,
+    /// and none for a collection that ignores them.
     fn add(&mut self, column: &ArrayRef) -> DfResult<()> {
         if column.is_empty() {
             return Ok(());
@@ -238,16 +238,16 @@ impl Accumulator for Ordered {
                 self.list()
             }
             Kind::StringAgg { delimiter } => {
+                if self.values.is_empty() {
+                    // As DataFusion's `STRING_AGG(DISTINCT ...)` gives no values; one empty
+                    // string is a value, joined to "".
+                    return Ok(ScalarValue::LargeUtf8(None));
+                }
                 let column = self.column()?;
                 let strings = datafusion::arrow::compute::cast(&column, &DataType::Utf8)?;
                 let strings = strings.as_string::<i32>();
                 let joined = strings.iter().flatten().collect::<Vec<_>>().join(delimiter);
-                Ok(if joined.is_empty() {
-                    // As DataFusion's `STRING_AGG(DISTINCT ...)` gives no values.
-                    ScalarValue::LargeUtf8(None)
-                } else {
-                    ScalarValue::LargeUtf8(Some(joined))
-                })
+                Ok(ScalarValue::LargeUtf8(Some(joined)))
             }
         }
     }
@@ -372,6 +372,26 @@ mod tests {
         let values: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>]));
         joined.add(&values).unwrap();
         assert_eq!(joined.evaluate().unwrap(), ScalarValue::LargeUtf8(None));
+        // One empty string is a value: DataFusion joins it to "" rather than NULL.
+        let mut empty = ordered(
+            Kind::StringAgg {
+                delimiter: ",".to_string(),
+            },
+            DataType::Utf8,
+        );
+        empty.add(&values_array(&[""])).unwrap();
+        assert_eq!(empty.evaluate().unwrap(), ScalarValue::LargeUtf8(Some(String::new())));
+        // A null is dropped before the join, so nulls beside an empty string still join
+        // to "".
+        let mut mixed = ordered(
+            Kind::StringAgg {
+                delimiter: ",".to_string(),
+            },
+            DataType::Utf8,
+        );
+        let values: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>, Some("")]));
+        mixed.add(&values).unwrap();
+        assert_eq!(mixed.evaluate().unwrap(), ScalarValue::LargeUtf8(Some(String::new())));
     }
 
     /// A variance and a joined string are DataFusion's values: the mean, then the squared

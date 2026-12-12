@@ -5,8 +5,9 @@
 //! DataFusion's columnar accumulators reset when read, so they cannot hold state that is
 //! read after every batch; its row accumulators are boxed objects, one per group and
 //! bucket. Every other aggregate keeps using DataFusion's, except a `DISTINCT` float
-//! `SUM` or `AVG` and `ARRAY_AGG(DISTINCT ...)` without an `ORDER BY`, whose fixed-order
-//! accumulator is [`crate::distinct`]'s. The results of these native aggregates are
+//! `SUM`, `AVG` or variance and `ARRAY_AGG`/`STRING_AGG(DISTINCT ...)` without an
+//! `ORDER BY`, whose fixed-order accumulator is [`crate::distinct`]'s. The results of
+//! these native aggregates are
 //! DataFusion's exactly: the same input types (DataFusion casts `SUM` and `AVG` inputs to
 //! `BIGINT`, `BIGINT UNSIGNED` or `DOUBLE`), integer sums that wrap, floating-point sums
 //! taken with Arrow's kernel over the rows of one update call, and `MIN`/`MAX` of `DOUBLE`

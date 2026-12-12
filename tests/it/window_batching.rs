@@ -527,14 +527,17 @@ mod broker {
             "CREATE TABLE events (k STRING NOT NULL, d DOUBLE, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
                WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
                      'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
-             CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, ds STRING)
+             CREATE TABLE out (k STRING, dsum DOUBLE, davg DOUBLE, dvar DOUBLE, dvarp DOUBLE,
+               ds STRING, dstr STRING)
                WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
                      'properties.bootstrap.servers' = '{b}');
              CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w,
                SUM(DISTINCT d) AS dsum, AVG(DISTINCT d) AS davg,
-               ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(d AS STRING)), ',') AS ds
+               VAR_SAMP(DISTINCT d) AS dvar, VAR_POP(DISTINCT d) AS dvarp,
+               ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CAST(d AS STRING)), ',') AS ds,
+               STRING_AGG(DISTINCT CAST(d AS STRING), ',') AS dstr
                FROM events GROUP BY k, w;
-             INSERT INTO out SELECT k, dsum, davg, ds FROM w;"
+             INSERT INTO out SELECT k, dsum, davg, dvar, dvarp, ds, dstr FROM w;"
         )
     }
 
