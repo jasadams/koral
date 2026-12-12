@@ -4,6 +4,7 @@
 
 mod calendar;
 mod checkpoint_kill;
+mod distinct;
 mod enrichment;
 mod event_time;
 mod formats;

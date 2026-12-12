@@ -25,8 +25,8 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{
-    Accumulator, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr as Sort,
-    Volatility,
+    Accumulator, ColumnarValue, DistinctHandling, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    SortExpr as Sort, Volatility,
 };
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
@@ -212,15 +212,25 @@ impl Aggregates {
             )
             .build()?;
             let name = lowered.aggregate.fun().name();
+            // An accumulator that does not implement DISTINCT either returns the
+            // non-distinct answer (APPROX_PERCENTILE_CONT) or fails when its first row
+            // arrives (STDDEV, COVAR_*, CORR, REGR_*, APPROX_MEDIAN, NTH_VALUE). DataFusion
+            // says which; refuse every one before the job runs rather than pretend
+            // (AGENTS.md).
+            if lowered.aggregate.is_distinct()
+                && lowered.aggregate.fun().distinct_handling() == DistinctHandling::Unsupported
+            {
+                bail!(
+                    "{}(DISTINCT ...) is not supported: it cannot compute a distinct result",
+                    name.to_uppercase()
+                );
+            }
             let arguments = lowered.aggregate.expressions();
             let order_bys = &lowered.order_bys;
             let sorted = if name == "nth_value" {
-                // DataFusion's NTH_VALUE accumulator ignores DISTINCT and only takes a
-                // literal n; refuse both before the job runs rather than return a wrong
-                // answer or fail when the first rows arrive.
-                if lowered.aggregate.is_distinct() {
-                    bail!("NTH_VALUE(DISTINCT ...) is not supported");
-                }
+                // DataFusion's NTH_VALUE accumulator only takes a literal n; refuse
+                // anything else before the job runs rather than fail when the first rows
+                // arrive.
                 let keep = keep_rows(&arguments)?;
                 // Its accumulator keeps the first (or last) n rows it is given, so its
                 // rows must arrive in its ORDER BY's order: Koral sorts each update, and
