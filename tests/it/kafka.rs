@@ -750,6 +750,49 @@ async fn tumbling_windows_close_as_event_time_passes() {
     );
 }
 
+/// Two windows over bounded input: the first window's last closes reach the second window
+/// when the input ends, instead of being judged against the end of time and dropped.
+#[tokio::test]
+async fn a_bounded_input_closes_windows_through_a_second_window() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    produce_json(
+        &client,
+        &input,
+        &[at("a", 0), at("b", 0), at("a", 1), at("a", 2), at("b", 45), at("a", 60)],
+    )
+    .await;
+    let script = format!(
+        "CREATE TABLE events (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TABLE out (k STRING, s STRING, e STRING, n BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
+           FROM events GROUP BY k, w;
+         CREATE VIEW second AS SELECT k, SESSION(INTERVAL '30 minutes') AS w2, SUM(n) AS n
+           FROM first GROUP BY k, w2;
+         INSERT INTO out SELECT k, CAST(w2.start AS STRING), CAST(w2.end AS STRING), n FROM second;",
+        b = broker()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bounded(&script, dir.path()).await;
+    assert_eq!(report.rows_read, 6);
+    assert_eq!(report.rows_written, 4);
+    let row = |k: &str, s: &str, e: &str, n: i64| serde_json::json!({"k": k, "s": s, "e": e, "n": n});
+    assert_eq!(
+        sorted(read_all(&client, &output).await),
+        sorted(vec![
+            row("b", "2026-12-09T10:29:59.999", "2026-12-09T10:59:59.999", 1),
+            row("a", "2026-12-09T10:31:59.999", "2026-12-09T11:01:59.999", 3),
+            row("b", "2026-12-09T11:14:59.999", "2026-12-09T11:44:59.999", 1),
+            row("a", "2026-12-09T11:29:59.999", "2026-12-09T11:59:59.999", 1),
+        ])
+    );
+}
+
 /// A partition that has had no data yet holds the watermark back, so a backlog in one
 /// partition does not make another partition's rows late.
 #[tokio::test]

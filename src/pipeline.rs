@@ -125,9 +125,14 @@ impl Op {
 pub struct Rows {
     pub batch: RecordBatch,
     pub times: Option<Int64Array>,
-    /// The watermark before each row, from the source. `None` for rows a window emitted,
-    /// which all follow the watermark that emitted them.
+    /// The watermark before each row, from the source.
     pub watermarks: Option<Int64Array>,
+    /// The watermark each row is judged against, when it is a window's output: the
+    /// watermark from before the advance that closed the window. A window's rows reach the
+    /// operators after it before that advance's watermark, so a window after it judges
+    /// them at the earlier one (as in Flink). `None` for source rows, which `watermarks`
+    /// judges.
+    pub judged: Option<Int64Array>,
 }
 
 impl Rows {
@@ -136,6 +141,7 @@ impl Rows {
             batch,
             times: self.times.as_ref().map(&f).transpose()?,
             watermarks: self.watermarks.as_ref().map(&f).transpose()?,
+            judged: self.judged.as_ref().map(&f).transpose()?,
         })
     }
 
@@ -144,6 +150,7 @@ impl Rows {
             batch: self.batch.slice(offset, len),
             times: self.times.as_ref().map(|t| t.slice(offset, len)),
             watermarks: self.watermarks.as_ref().map(|t| t.slice(offset, len)),
+            judged: self.judged.as_ref().map(|j| j.slice(offset, len)),
         }
     }
 }
@@ -965,6 +972,7 @@ impl Pipeline {
             batch: group.absent_rows(key_columns.clone())?,
             times: Some(Int64Array::from(vec![0; keys.len()])),
             watermarks: None,
+            judged: None,
         };
         for op in &self.ops[i + 1..] {
             match op {
@@ -1046,6 +1054,7 @@ impl Pipeline {
                 batch: concat_batches(&first.schema(), &applied)?,
                 times: None,
                 watermarks: None,
+                judged: None,
             };
             for (j, op) in merged.tail.iter().enumerate() {
                 rows = self.run_op(op, rows, store, j + 1 == merged.tail.len())?;
@@ -1125,6 +1134,7 @@ impl Pipeline {
             times: Some(Int64Array::from(vec![0; batch.num_rows()])),
             batch,
             watermarks: None,
+            judged: None,
         };
         for j in 0..self.ops.len() {
             // NOT NULL is checked afterwards, on the rows in the result: a delete
@@ -1183,28 +1193,45 @@ impl Pipeline {
         if watermark <= self.watermark {
             return Ok(Vec::new());
         }
+        // The rows a window emits reach the operators after it before this advance's
+        // watermark (as in Flink), and are judged at the watermark from before it.
+        let before = self.watermark;
         self.watermark = watermark;
         let mut out = Vec::new();
         for i in start..self.ops.len() {
-            self.advance_op(i, watermark, store, &mut out)?;
+            self.advance_op(i, watermark, before, store, &mut out)?;
         }
         Ok(out)
     }
 
     /// Advance one operator at `watermark`: emit what it closes, run those rows through
     /// the operators after it, and re-evaluate a continuously updated GROUP BY's keys
-    /// whose result changes by this watermark.
-    fn advance_op(&mut self, i: usize, watermark: i64, store: &mut StateStore, out: &mut Vec<Changes>) -> Result<()> {
+    /// whose result changes by this watermark. The rows it emits are judged at `before`,
+    /// the watermark from before this advance.
+    fn advance_op(
+        &mut self,
+        i: usize,
+        watermark: i64,
+        before: i64,
+        store: &mut StateStore,
+        out: &mut Vec<Changes>,
+    ) -> Result<()> {
         let emitted = match &mut self.ops[i] {
             Op::Window(w) => w.flush(watermark)?,
             Op::GroupBy(g) => g.flush(watermark)?,
             _ => None,
         };
         if let Some((batch, times)) = emitted {
+            // A window's results reach the operators after it before the watermark that
+            // closed it, so a window after it that this advance also closes is still open
+            // for them: they are judged at the watermark from before this advance, not at
+            // the one that closed them.
+            let judged = Int64Array::from(vec![before; times.len()]);
             let rows = Rows {
                 batch,
                 times: Some(times),
                 watermarks: None,
+                judged: Some(judged),
             };
             out.extend(self.run_from(i + 1, rows, store)?);
         }
@@ -1223,18 +1250,25 @@ impl Pipeline {
     /// Run the windows one input batch closed, recorded from operator `i` by
     /// [`Self::buffer`], through the operators after it, then advance the ones after it at
     /// the last close's watermark. Only closes [`closes_merge`] allows to run together are
-    /// recorded, so this is the one-batch form of the advances each close would make.
+    /// recorded, so this is the one-batch form of the advances each close would make. Each
+    /// close's rows are judged at the watermark from before that close, as they would be
+    /// if the closes ran one at a time.
     fn replay_closes(
         &mut self,
         i: usize,
-        closes: Vec<(i64, Vec<window::Closed>)>,
+        closes: Vec<(i64, i64, Vec<window::Closed>)>,
         store: &mut StateStore,
     ) -> Result<Vec<Changes>> {
-        let Some(&(last, _)) = closes.last() else {
+        let Some(&(_, last, _)) = closes.last() else {
             return Ok(Vec::new());
         };
+        // The merged closes are one advance from the watermark before the first close to
+        // the last one's, so the operators after the window are advanced from there.
+        let replay_before = closes.first().map_or(self.watermark, |close| close.0);
         let mut closed = Vec::new();
-        for (_, windows) in closes {
+        let mut judged = Vec::new();
+        for (before, _, windows) in closes {
+            judged.extend(std::iter::repeat_n(before, windows.len()));
             closed.extend(windows);
         }
         let Some((batch, times)) = self.emit_closed(i, closed)? else {
@@ -1246,10 +1280,11 @@ impl Pipeline {
             batch,
             times: Some(times),
             watermarks: None,
+            judged: Some(Int64Array::from(judged)),
         };
         let mut out = self.run_from(i + 1, rows, store)?;
         for j in i + 1..self.ops.len() {
-            self.advance_op(j, last, store, &mut out)?;
+            self.advance_op(j, last, replay_before, store, &mut out)?;
         }
         self.watermark = saved;
         Ok(out)
@@ -1275,6 +1310,7 @@ impl Pipeline {
             batch: evaluated.batch,
             times: Some(evaluated.times),
             watermarks: None,
+            judged: None,
         };
         let mut present: Option<BooleanArray> = evaluated.present;
         for j in i + 1..end {
@@ -1390,6 +1426,7 @@ impl Pipeline {
                 let mut batches = Vec::with_capacity(waves.len());
                 let mut times = Vec::with_capacity(rows.batch.num_rows());
                 let mut watermarks = Vec::with_capacity(rows.batch.num_rows());
+                let mut judged = Vec::with_capacity(rows.batch.num_rows());
                 for wave in waves {
                     for one in self.run_wave(i, end, rows.slice(wave.start, wave.len()), store, last)? {
                         if one.batch.num_rows() > 0 {
@@ -1398,6 +1435,9 @@ impl Pipeline {
                             }
                             if let Some(w) = &one.watermarks {
                                 watermarks.extend(w.values().iter().copied());
+                            }
+                            if let Some(j) = &one.judged {
+                                judged.extend(j.values().iter().copied());
                             }
                             batches.push(one.batch);
                         }
@@ -1410,6 +1450,7 @@ impl Pipeline {
                     batch: concat_batches(&first.schema(), &batches)?,
                     times: rows.times.as_ref().map(|_| Int64Array::from(times)),
                     watermarks: rows.watermarks.as_ref().map(|_| Int64Array::from(watermarks)),
+                    judged: rows.judged.as_ref().map(|_| Int64Array::from(judged)),
                 };
                 i = end;
                 continue;
@@ -1487,10 +1528,11 @@ impl Pipeline {
         }
     }
 
-    /// Give rows to buffering operator `i`. Each row is judged against the watermark
+    /// Give rows to buffering operator `i`. A source row is judged against the watermark
     /// before it, so where that rises far enough to close a window, the windows are
-    /// emitted before the row is added. Between those rows the batch is added in runs,
-    /// with the result of adding its rows one at a time.
+    /// emitted before the row is added; the rows a window emitted carry the watermark from
+    /// before the advance that closed the window ([`Rows::judged`]). Between those rows
+    /// the batch is added in runs, with the result of adding its rows one at a time.
     fn buffer(&mut self, i: usize, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
         let times = rows
             .times
@@ -1502,14 +1544,19 @@ impl Pipeline {
             _ => unreachable!(),
         };
         let rows_in = rows.batch.num_rows();
-        // The watermark each row is judged against: the highest seen up to and
-        // including the row.
-        let mut judged = vec![self.watermark; rows_in];
+        // The watermark each row is judged against: for source rows, the highest seen up
+        // to and including the row; for the rows a window emitted, the watermark from
+        // before the advance that closed the window.
+        let mut judged = match &rows.judged {
+            Some(judged) => judged.values().to_vec(),
+            None => vec![self.watermark; rows_in],
+        };
         let mut out = Vec::new();
         // The windows operator `i` closed in this batch, waiting until its rows have all
         // been added: their rows are final, and evaluating and running them together
-        // gives the same rows and order where [`closes_merge`] holds.
-        let mut closes: Vec<(i64, Vec<window::Closed>)> = Vec::new();
+        // gives the same rows and order where [`closes_merge`] holds. Each is recorded
+        // with the watermark from before its close, which judges its rows downstream.
+        let mut closes: Vec<(i64, i64, Vec<window::Closed>)> = Vec::new();
         let mut late = 0;
         let mut lo = 0;
         // The row after a possible close point has been advanced for, so it starts the
@@ -1558,8 +1605,9 @@ impl Pipeline {
                             _ => unreachable!(),
                         };
                         if !closed.is_empty() {
+                            let before = self.watermark;
                             self.watermark = watermark;
-                            closes.push((watermark, closed));
+                            closes.push((before, watermark, closed));
                         }
                     } else {
                         // A close whose rows must reach the operators after it now, or no
@@ -3043,6 +3091,7 @@ mod tests {
             batch: RecordBatch::try_new(schema, columns).unwrap(),
             times: None,
             watermarks: None,
+            judged: None,
         }
     }
 
@@ -3227,6 +3276,7 @@ mod tests {
             batch: RecordBatch::try_new(schema, columns).unwrap(),
             times: Some(Int64Array::from(times)),
             watermarks: Some(Int64Array::from(watermarks)),
+            judged: None,
         }
     }
 
@@ -3305,6 +3355,7 @@ mod tests {
             .unwrap(),
             times: None,
             watermarks: None,
+            judged: None,
         }
     }
 

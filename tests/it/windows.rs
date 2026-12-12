@@ -48,6 +48,7 @@ pub(crate) fn rows(rows: &[(&str, i64, i64)]) -> Rows {
         batch,
         times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
         watermarks: None,
+        judged: None,
     }
 }
 
@@ -79,10 +80,10 @@ pub(crate) fn rows_with_null_key(rows: &[(Option<&str>, i64, i64)]) -> Rows {
         batch,
         times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
         watermarks: None,
+        judged: None,
     }
 }
 
-/// Each output row as text, columns joined by '|'.
 /// Each output row as text, columns joined by '|'; a deleted key's row starts with "-".
 pub(crate) fn text(changes: &[Changes]) -> Vec<String> {
     let mut out = Vec::new();
@@ -461,6 +462,395 @@ async fn a_window_over_a_window_closes_as_its_rows_arrive() {
         )
         .unwrap();
     assert_eq!(text(&out), ["a|1970-01-01T00:29:59.999|1970-01-01T00:59:59.999|1"]);
+}
+
+/// One poll of a source: the events, the watermark before each of them, and the source's
+/// watermark after the poll, which the job advances the pipeline to. Returns the sink's
+/// rows from the poll's process and its following advance.
+fn poll(
+    pipeline: &mut Pipeline,
+    store: &mut StateStore,
+    events: &[(&str, i64, i64)],
+    watermarks: &[i64],
+    after: i64,
+) -> Vec<String> {
+    let mut batch = rows(events);
+    batch.watermarks = Some(Int64Array::from(watermarks.to_vec()));
+    let mut out = text(&pipeline.process(batch, store).unwrap());
+    out.extend(text(&pipeline.advance(after, store).unwrap()));
+    out
+}
+
+/// The last row emitted for each key of a keyed result, in key order.
+fn latest(out: &[String]) -> Vec<String> {
+    let mut latest: std::collections::BTreeMap<&str, &String> = std::collections::BTreeMap::new();
+    for line in out {
+        latest.insert(line.split('|').next().expect("a column"), line);
+    }
+    latest.into_values().cloned().collect()
+}
+
+/// A bounded input's last windows must flow through a second window: the first window's
+/// rows reach the operators after it before the advance that closed them, so the second
+/// window judges them at the earlier watermark and closes them too. The result is the same
+/// as when the input is followed by events far enough in the future to close every window.
+#[tokio::test]
+async fn a_bounded_input_closes_a_window_over_a_window_through_the_second_window() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
+          FROM events WHERE k <> 'tick' GROUP BY k, w;
+        CREATE VIEW second AS SELECT k, SESSION(INTERVAL '30 minutes') AS w2, SUM(n) AS n
+          FROM first GROUP BY k, w2;
+        INSERT INTO out SELECT k, w2.start, w2.end, n FROM second;"
+    );
+    // Two keys, two sessions each: a's first session is three events, the others one.
+    let events = [
+        ("a", 1, 0),
+        ("b", 1, 0),
+        ("a", 1, MIN),
+        ("a", 1, 2 * MIN),
+        ("b", 1, 45 * MIN),
+        ("a", 1, 60 * MIN),
+    ];
+    // The watermark before each row, and the source's watermark (60 min) after the poll.
+    let marks = [i64::MIN, 0, 0, MIN, 2 * MIN, 45 * MIN];
+    // b's first window closes while the input runs (at 60 min); the rest are open when it
+    // ends, and the second window's sessions are all closed by the final advance.
+    let expected = [
+        "b|1970-01-01T00:29:59.999|1970-01-01T00:59:59.999|1",
+        "a|1970-01-01T00:31:59.999|1970-01-01T01:01:59.999|3",
+        "b|1970-01-01T01:14:59.999|1970-01-01T01:44:59.999|1",
+        "a|1970-01-01T01:29:59.999|1970-01-01T01:59:59.999|1",
+    ];
+
+    let mut bounded = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = poll(&mut bounded, &mut store, &events, &marks, 60 * MIN);
+    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(
+        bounded.late_rows(),
+        0,
+        "no row of the input or of a closed window is late"
+    );
+    assert_eq!(out, expected);
+
+    // The same input, followed by events far enough in the future to close every window:
+    // one filtered tick per close moves the watermark the way a running input does, so
+    // each window closes at its own end and its rows reach the window after it in time.
+    let mut carried_on = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut reference = poll(&mut carried_on, &mut store, &events, &marks, 60 * MIN);
+    for (at, before) in [
+        (90 * MIN, 60 * MIN),
+        (104 * MIN + 59_999, 90 * MIN),
+        (119 * MIN + 59_999, 104 * MIN + 59_999),
+    ] {
+        reference.extend(poll(&mut carried_on, &mut store, &[("tick", 0, at)], &[before], at));
+    }
+    reference.extend(text(&carried_on.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(carried_on.late_rows(), 0);
+    assert_eq!(
+        reference, expected,
+        "the bounded input gives the carried-on input's windows"
+    );
+}
+
+/// A session's last row falls on a tumbling window's own close: the session [30 min, 1 h)
+/// emits at 59:59.999, which belongs to the tumble [0, 1 h) whose close is that same
+/// instant. The row reaches the tumble before the watermark that closed the session, so
+/// the tumble takes it and is emitted instead of dropping it as late.
+#[tokio::test]
+async fn a_session_flowing_into_a_tumbling_window_at_its_end_is_not_late() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
+          FROM events GROUP BY k, w;
+        CREATE VIEW second AS SELECT k, TUMBLE(INTERVAL '60 minutes') AS w2, SUM(n) AS n
+          FROM first GROUP BY k, w2;
+        INSERT INTO out SELECT w2.start, w2.end, n FROM second;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let out = poll(&mut pipeline, &mut store, &[("a", 1, 30 * MIN)], &[i64::MIN], 30 * MIN);
+    assert!(out.is_empty());
+    assert_eq!(
+        text(&pipeline.advance(i64::MAX, &mut store).unwrap()),
+        ["1970-01-01T00:00:00|1970-01-01T01:00:00|1"]
+    );
+    assert_eq!(pipeline.late_rows(), 0);
+}
+
+/// Equal-size tumbling windows: the first window's row at 9:59.999 belongs to the second
+/// window [0, 10 min) whose close is the same instant. It reaches the second window before
+/// the watermark that closed the first, so the second window opens and is emitted, both as
+/// the input runs and when it ends.
+#[tokio::test]
+async fn equal_size_tumbling_windows_flow_through_each_other() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT, total BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, COUNT(*) AS n, SUM(v) AS total
+          FROM events GROUP BY k, w;
+        CREATE VIEW second AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w2, SUM(n) AS n, SUM(total) AS total
+          FROM first GROUP BY k, w2;
+        INSERT INTO out SELECT w2.start, w2.end, n, total FROM second;"
+    );
+    let events = [
+        ("a", 1, 0),
+        ("a", 1, MIN),
+        ("a", 1, 10 * MIN),
+        ("a", 1, 11 * MIN),
+        ("a", 1, 20 * MIN),
+    ];
+    let marks = [i64::MIN, 0, MIN, 10 * MIN, 11 * MIN];
+    let expected = [
+        "1970-01-01T00:00:00|1970-01-01T00:10:00|2|2",
+        "1970-01-01T00:10:00|1970-01-01T00:20:00|2|2",
+        "1970-01-01T00:20:00|1970-01-01T00:30:00|1|1",
+    ];
+
+    // Each event's poll moves the watermark to its time, so the windows close as the input
+    // runs: [0, 10 min) at 10 min, [10, 20 min) at 20 min, then the last at the end.
+    let mut running = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = Vec::new();
+    for (row, &mark) in events.iter().zip(&marks) {
+        let at = row.2;
+        out.extend(poll(&mut running, &mut store, &[*row], &[mark], at));
+    }
+    out.extend(text(&running.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(out, expected);
+    assert_eq!(running.late_rows(), 0);
+
+    // The same input in one poll, closed by its watermark and the end of input, gives the
+    // same windows.
+    let mut bounded = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = poll(&mut bounded, &mut store, &events, &marks, 20 * MIN);
+    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(out, expected);
+    assert_eq!(bounded.late_rows(), 0);
+}
+
+/// A bounded input followed by one far-future event gives the same final windows as the
+/// bounded input alone: both close the first window's last rows against the watermark from
+/// before the advance, so the second window gets them either way.
+#[tokio::test]
+async fn a_bounded_input_gives_the_same_windows_as_one_far_future_event() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
+          FROM events WHERE k <> 'tick' GROUP BY k, w;
+        CREATE VIEW second AS SELECT k, SESSION(INTERVAL '30 minutes') AS w2, SUM(n) AS n
+          FROM first GROUP BY k, w2;
+        INSERT INTO out SELECT k, w2.start, w2.end, n FROM second;"
+    );
+    let events = [
+        ("a", 1, 0),
+        ("b", 1, 0),
+        ("a", 1, MIN),
+        ("a", 1, 2 * MIN),
+        ("b", 1, 45 * MIN),
+        ("a", 1, 60 * MIN),
+    ];
+    let marks = [i64::MIN, 0, 0, MIN, 2 * MIN, 45 * MIN];
+    let expected = [
+        "b|1970-01-01T00:29:59.999|1970-01-01T00:59:59.999|1",
+        "a|1970-01-01T00:31:59.999|1970-01-01T01:01:59.999|3",
+        "b|1970-01-01T01:14:59.999|1970-01-01T01:44:59.999|1",
+        "a|1970-01-01T01:29:59.999|1970-01-01T01:59:59.999|1",
+    ];
+
+    let mut bounded = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = poll(&mut bounded, &mut store, &events, &marks, 60 * MIN);
+    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(out, expected);
+    assert_eq!(bounded.late_rows(), 0);
+
+    let mut followed = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut after = poll(&mut followed, &mut store, &events, &marks, 60 * MIN);
+    after.extend(poll(
+        &mut followed,
+        &mut store,
+        &[("tick", 0, 600 * MIN)],
+        &[60 * MIN],
+        600 * MIN,
+    ));
+    after.extend(text(&followed.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(after, expected);
+    assert_eq!(followed.late_rows(), 0);
+}
+
+/// An aligned 5-to-10 minute tumble cascade: the first upstream window [5 min, 10 min)
+/// emits its row at 9:59.999, which opens the downstream [0, 10 min) window whose close is
+/// the same instant. The row arrives before that window closes, so the downstream window
+/// opens and is emitted rather than being lost as late.
+#[tokio::test]
+async fn an_aligned_tumble_opens_the_window_after_it() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, TUMBLE(INTERVAL '5 minutes') AS w, COUNT(*) AS n
+          FROM events GROUP BY k, w;
+        CREATE VIEW second AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w2, SUM(n) AS n
+          FROM first GROUP BY k, w2;
+        INSERT INTO out SELECT w2.start, w2.end, n FROM second;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    // No events in [0, 5 min), so nothing opened the downstream [0, 10 min) before the
+    // upstream [5 min, 10 min) row arrives at its own close.
+    let out = poll(
+        &mut pipeline,
+        &mut store,
+        &[("a", 1, 6 * MIN), ("a", 1, 7 * MIN)],
+        &[i64::MIN, 6 * MIN],
+        7 * MIN,
+    );
+    assert!(out.is_empty());
+    assert_eq!(
+        text(&pipeline.advance(10 * MIN, &mut store).unwrap()),
+        ["1970-01-01T00:00:00|1970-01-01T00:10:00|2"]
+    );
+    assert_eq!(pipeline.late_rows(), 0);
+}
+
+/// A window feeding a continuously updated GROUP BY: the input's last windows still reach
+/// the group when the input is bounded, so its final rows count every closed window.
+#[tokio::test]
+async fn a_bounded_input_closes_windows_through_a_continuously_updated_group_by() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, sessions BIGINT, events BIGINT, total BIGINT, latest TIMESTAMP(3),
+          PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n, SUM(v) AS total
+          FROM events WHERE k <> 'tick' GROUP BY k, w;
+        INSERT INTO out SELECT k, COUNT(*), SUM(n), SUM(total), MAX(w.end) FROM sessions GROUP BY k;"
+    );
+    let events = [
+        ("a", 1, 0),
+        ("b", 1, 0),
+        ("a", 1, MIN),
+        ("a", 1, 2 * MIN),
+        ("b", 1, 45 * MIN),
+        ("a", 1, 60 * MIN),
+    ];
+    let marks = [i64::MIN, 0, 0, MIN, 2 * MIN, 45 * MIN];
+    let expected = ["a|2|4|4|1970-01-01T01:30:00", "b|2|2|2|1970-01-01T01:15:00"];
+
+    let mut bounded = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = poll(&mut bounded, &mut store, &events, &marks, 60 * MIN);
+    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(latest(&out), expected);
+    assert_eq!(bounded.late_rows(), 0);
+
+    // The same input carried on past every window's end gives the same final rows.
+    let mut carried_on = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut reference = poll(&mut carried_on, &mut store, &events, &marks, 60 * MIN);
+    for (at, before) in [
+        (90 * MIN, 60 * MIN),
+        (104 * MIN + 59_999, 90 * MIN),
+        (119 * MIN + 59_999, 104 * MIN + 59_999),
+    ] {
+        reference.extend(poll(&mut carried_on, &mut store, &[("tick", 0, at)], &[before], at));
+    }
+    reference.extend(text(&carried_on.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(latest(&reference), expected);
+    assert_eq!(latest(&out), latest(&reference));
+    assert_eq!(carried_on.late_rows(), 0);
+}
+
+/// A window feeding a GROUP BY on the window column: the input's last windows are still
+/// grouped and emitted when the input is bounded.
+#[tokio::test]
+async fn a_bounded_input_closes_windows_through_a_window_group_by() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (s TIMESTAMP(3), keys BIGINT, total BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, COUNT(*) AS n, SUM(v) AS total
+          FROM events WHERE k <> 'tick' GROUP BY k, w;
+        INSERT INTO out SELECT w.start, COUNT(*), SUM(total) FROM per_key GROUP BY w;"
+    );
+    let events = [
+        ("a", 1, 0),
+        ("b", 1, 0),
+        ("a", 1, MIN),
+        ("a", 1, 2 * MIN),
+        ("b", 1, 45 * MIN),
+        ("a", 1, 60 * MIN),
+    ];
+    let marks = [i64::MIN, 0, 0, MIN, 2 * MIN, 45 * MIN];
+    let mut bounded = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = poll(&mut bounded, &mut store, &events, &marks, 60 * MIN);
+    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    assert_eq!(
+        out,
+        [
+            "1970-01-01T00:00:00|2|4",
+            "1970-01-01T00:40:00|1|1",
+            "1970-01-01T01:00:00|1|1",
+        ]
+    );
+    assert_eq!(bounded.late_rows(), 0);
+}
+
+/// Rows that are genuinely late (their window was emitted before the row arrived) are
+/// still dropped and counted, whatever a later window does with what the window emits.
+#[tokio::test]
+async fn late_input_rows_are_still_dropped_and_counted() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
+          FROM events GROUP BY k, w;
+        CREATE VIEW second AS SELECT k, SESSION(INTERVAL '30 minutes') AS w2, SUM(n) AS n
+          FROM first GROUP BY k, w2;
+        INSERT INTO out SELECT k, w2.start, w2.end, n FROM second;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    assert!(text(&pipeline.process(rows(&[("a", 1, 0)]), &mut store).unwrap()).is_empty());
+    // a's session [0, 30 min) closes at 30 min.
+    assert!(text(&pipeline.advance(30 * MIN, &mut store).unwrap()).is_empty());
+    // A row whose session has already been emitted is late: dropped and counted.
+    let mut late = rows(&[("a", 2, 0)]);
+    late.watermarks = Some(Int64Array::from(vec![30 * MIN]));
+    assert!(text(&pipeline.process(late, &mut store).unwrap()).is_empty());
+    assert_eq!(pipeline.late_rows(), 1);
+    // The second window still closes the session the first window emitted.
+    assert_eq!(
+        text(&pipeline.advance(i64::MAX, &mut store).unwrap()),
+        ["a|1970-01-01T00:29:59.999|1970-01-01T00:59:59.999|1"]
+    );
 }
 
 /// A cut with no window of its own to close does not raise the pipeline's watermark: the

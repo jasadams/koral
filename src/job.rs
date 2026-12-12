@@ -170,6 +170,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                         batch: polled.batch.clone(),
                         times: polled.times.clone(),
                         watermarks: polled.watermarks.clone(),
+                        judged: None,
                     };
                     out = pipeline
                         .process(rows, &mut store)
