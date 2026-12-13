@@ -780,6 +780,29 @@ impl GroupAggregate {
         Ok(())
     }
 
+    /// The column of the rows it sends that each of its keys is, when every key is one of
+    /// their columns unchanged (`None` when a key is computed).
+    pub fn key_columns(&self) -> Option<Vec<usize>> {
+        self.keys.iter().map(crate::window::column_index).collect()
+    }
+
+    /// Rows of key values (in its key order) in Arrow's row format.
+    pub fn encode_keys(&self, rows: &[Vec<ScalarValue>]) -> Result<Vec<Key>> {
+        let Some(first) = rows.first() else {
+            return Ok(Vec::new());
+        };
+        let columns: Vec<ArrayRef> = (0..first.len())
+            .map(|c| {
+                let array = ScalarValue::iter_to_array(rows.iter().map(|row| row[c].clone()))?;
+                Ok(cast(&array, &self.key_types[c])?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let encoded = self.converter.convert_columns(&columns)?;
+        Ok((0..encoded.num_rows())
+            .map(|r| Key::from(encoded.row(r).data()))
+            .collect())
+    }
+
     /// Keys in row format as columns, of the key types.
     pub fn decode_keys(&self, keys: &[Key]) -> Result<Vec<ArrayRef>> {
         let parser = self.converter.parser();
@@ -933,7 +956,7 @@ impl GroupAggregate {
     /// is not); if so, it is no longer scheduled. `Some(held)` when due: `held` is true
     /// for a key out of memory, whose time the store still holds until the key's group,
     /// loaded to be evaluated, is checkpointed.
-    fn take_due(&mut self, key: &[u8], time: i64) -> Option<bool> {
+    fn take_scheduled(&mut self, key: &[u8], time: i64) -> Option<bool> {
         let current = match self.groups.get(key) {
             Some(&id) => &mut self.slots[id as usize].as_mut().expect("in memory").due,
             None => match self.due_of.get_mut(key) {
@@ -1173,12 +1196,14 @@ impl GroupAggregate {
         })
     }
 
-    /// Re-evaluate the keys whose result changes by `watermark`, each as of its last change
-    /// point, and return their rows.
-    pub fn maintain(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<Option<Evaluated>> {
+    /// The keys whose result changes by `watermark`, taken from the schedule: each with the
+    /// time the store still holds for it (`None` for a key in memory), which a checkpoint
+    /// must remove. Empty when none are due. The keys are returned as they will be
+    /// evaluated, so a caller may hand them back to [`Self::maintain`] in chunks of its
+    /// own: no key is scheduled twice, and nothing is evaluated here.
+    pub fn take_due(&mut self, watermark: i64) -> Vec<(Key, Option<i64>)> {
         self.watermark = self.watermark.max(watermark);
-        let mut due: Vec<Key> = Vec::new();
-        let mut stored: Vec<Option<i64>> = Vec::new();
+        let mut due = Vec::new();
         while let Some(entry) = self.index.first_entry() {
             if *entry.key() > watermark {
                 break;
@@ -1186,12 +1211,24 @@ impl GroupAggregate {
             let (time, keys) = entry.remove_entry();
             self.entries -= keys.len();
             for key in keys {
-                if let Some(held) = self.take_due(&key, time) {
-                    due.push(key);
-                    stored.push(held.then_some(time));
+                if let Some(held) = self.take_scheduled(&key, time) {
+                    due.push((key, held.then_some(time)));
                 }
             }
         }
+        due
+    }
+
+    /// Re-evaluate the keys [`Self::take_due`] returned, each as of its last change point,
+    /// and return their rows: one per key, in the order `due` gave them.
+    pub fn maintain(
+        &mut self,
+        due: &[(Key, Option<i64>)],
+        watermark: i64,
+        store: &StateStore,
+        table: &str,
+    ) -> Result<Option<Evaluated>> {
+        self.watermark = self.watermark.max(watermark);
         if due.is_empty() {
             return Ok(None);
         }
@@ -1199,15 +1236,15 @@ impl GroupAggregate {
         let parser = self.converter.parser();
         let key_columns = self
             .converter
-            .convert_rows(due.iter().map(|k| parser.parse(k)))?
+            .convert_rows(due.iter().map(|(k, _)| parser.parse(k)))?
             .iter()
             .zip(&self.key_types)
             .map(|(c, t)| Ok(cast(c, t)?))
             .collect::<Result<Vec<_>>>()?;
-        let due_rows: Vec<&[u8]> = due.iter().map(|k| k.as_ref()).collect();
+        let due_rows: Vec<&[u8]> = due.iter().map(|(k, _)| k.as_ref()).collect();
         let ids = self.resolve(&due_rows, &key_columns, store, table)?;
         // A group loaded for a change the store holds: its checkpoint removes it.
-        for (&id, held) in ids.iter().zip(&stored) {
+        for (&id, (_, held)) in ids.iter().zip(due) {
             if held.is_some() {
                 self.slot(id).saved_due = *held;
             }

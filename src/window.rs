@@ -22,6 +22,7 @@ use datafusion::arrow::array::{
     UInt32Array,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::sort::{SortColumn, SortOptions, lexsort_to_indices};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
@@ -841,6 +842,8 @@ pub struct WindowAggregate {
     next_serial: u64,
     /// Row format of the keys, made when the first batch arrives.
     converter: Option<RowConverter>,
+    /// The types of its keys, in key order, to encode a closed window's key from its values.
+    key_types: Vec<DataType>,
 }
 
 /// An open window while a run of rows is added. Its rows not yet given to the
@@ -872,6 +875,13 @@ pub struct Closed {
     end: i64,
     row: Vec<ScalarValue>,
     accumulators: Accumulators,
+}
+
+impl Closed {
+    /// Its key values, with the window's value among them at the operator's window column.
+    pub fn row(&self) -> &[ScalarValue] {
+        &self.row
+    }
 }
 
 /// Evaluate closed windows' accumulators and emit their rows, in the order given.
@@ -1105,6 +1115,27 @@ pub struct WindowGroupBy {
     next_serial: u64,
     /// Row format of the keys, made when the first batch arrives.
     converter: Option<RowConverter>,
+    /// The types of its keys, in key order, to encode a closed window's key from its values.
+    key_types: Vec<DataType>,
+}
+
+/// Each closed window's key in Arrow's row format, in the key types of the operator that
+/// closed it, so a step can order its keys before it evaluates them.
+pub fn key_rows(key_types: &[DataType], closed: &[Closed]) -> Result<Vec<crate::group::Key>> {
+    let Some(first) = closed.first() else {
+        return Ok(Vec::new());
+    };
+    let columns: Vec<ArrayRef> = (0..first.row.len())
+        .map(|c| {
+            let array = ScalarValue::iter_to_array(closed.iter().map(|w| w.row[c].clone()))?;
+            Ok(cast(&array, &key_types[c])?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let converter = RowConverter::new(key_types.iter().cloned().map(SortField::new).collect())?;
+    let rows = converter.convert_columns(&columns)?;
+    Ok((0..rows.num_rows())
+        .map(|r| crate::group::Key::from(rows.row(r).data()))
+        .collect())
 }
 
 fn key_of(arrays: &[ArrayRef], row: usize) -> Result<Vec<ScalarValue>> {
@@ -1189,6 +1220,7 @@ impl WindowAggregate {
         window_at: usize,
         aggregates: Aggregates,
         schema: SchemaRef,
+        key_types: Vec<DataType>,
     ) -> Self {
         WindowAggregate {
             kind,
@@ -1200,7 +1232,13 @@ impl WindowAggregate {
             closing: Closing::default(),
             next_serial: 0,
             converter: None,
+            key_types,
         }
+    }
+
+    /// The types of its keys, in key order.
+    pub fn key_types(&self) -> &[DataType] {
+        &self.key_types
     }
 
     /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
@@ -1556,7 +1594,13 @@ impl WindowGroupBy {
         self.aggregates.next_arrival = next;
     }
 
-    pub fn new(keys: Vec<Arc<dyn PhysicalExpr>>, window_key: usize, aggregates: Aggregates, schema: SchemaRef) -> Self {
+    pub fn new(
+        keys: Vec<Arc<dyn PhysicalExpr>>,
+        window_key: usize,
+        aggregates: Aggregates,
+        schema: SchemaRef,
+        key_types: Vec<DataType>,
+    ) -> Self {
         WindowGroupBy {
             keys,
             window_key,
@@ -1566,7 +1610,13 @@ impl WindowGroupBy {
             closing: Closing::default(),
             next_serial: 0,
             converter: None,
+            key_types,
         }
+    }
+
+    /// The types of its keys, in key order.
+    pub fn key_types(&self) -> &[DataType] {
+        &self.key_types
     }
 
     /// Evaluate a batch's keys and aggregate inputs, before its rows are added.

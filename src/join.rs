@@ -86,8 +86,9 @@ impl Join {
     }
 
     /// Each key in `keys` (row format of side `s`'s own GROUP BY keys) as a join key, in
-    /// the join's row format.
-    fn join_keys(&self, s: usize, keys: &[Key]) -> Result<Vec<Vec<u8>>> {
+    /// the join's row format. Every side of a step takes the same ranges of these, so a
+    /// key's rows from all sides are computed in one chunk.
+    pub(crate) fn join_keys(&self, s: usize, keys: &[Key]) -> Result<Vec<Vec<u8>>> {
         // The first side's keys are the join's.
         if s == 0 {
             return Ok(keys.iter().map(|k| k.to_vec()).collect());
