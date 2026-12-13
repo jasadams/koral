@@ -742,29 +742,41 @@ impl Taken {
     }
 
     /// Its items as the step's chunks, each in the chunk its key in `order` falls in: every
-    /// side of a join takes the same key ranges.
-    fn chunks(self, order: &[Key], bounds: &[Key]) -> Vec<Work> {
-        let chunk = |key: &[u8]| bounds.partition_point(|bound| &bound[..] <= key) - 1;
+    /// side of a join takes the same key ranges. A key below the first chunk cannot be
+    /// placed: the side's operators are not all keyed by its result key (the plan marks
+    /// such a side `OneChunk`, so the chunked path should never see it), and that drift is
+    /// an error, never an underflow.
+    fn chunks(self, order: &[Key], bounds: &[Key]) -> Result<Vec<Work>> {
+        let chunk_of = |key: &[u8]| {
+            bounds
+                .partition_point(|bound| &bound[..] <= key)
+                .checked_sub(1)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "a join step's key is below every chunk: a side's operators are not all keyed by its result key"
+                    )
+                })
+        };
         match self {
             Taken::Due(due) => {
                 let mut chunks: Vec<Work> = (0..bounds.len()).map(|_| Work::Due(Vec::new())).collect();
-                for (due, order) in due.into_iter().zip(order) {
-                    let Work::Due(chunk) = &mut chunks[chunk(order)] else {
+                for (due, key) in due.into_iter().zip(order) {
+                    let Work::Due(chunk) = &mut chunks[chunk_of(key)?] else {
                         unreachable!("a due key's chunk is due")
                     };
                     chunk.push(due);
                 }
-                chunks
+                Ok(chunks)
             }
             Taken::Closes(closed) => {
                 let mut chunks: Vec<Work> = (0..bounds.len()).map(|_| Work::Closes(Vec::new())).collect();
-                for (closed, order) in closed.into_iter().zip(order) {
-                    let Work::Closes(chunk) = &mut chunks[chunk(order)] else {
+                for (closed, key) in closed.into_iter().zip(order) {
+                    let Work::Closes(chunk) = &mut chunks[chunk_of(key)?] else {
                         unreachable!("a closed window's chunk is closed")
                     };
                     chunk.push(closed);
                 }
-                chunks
+                Ok(chunks)
             }
         }
     }
@@ -1075,7 +1087,7 @@ impl<'a> Step<'a> {
                                 .into_iter()
                                 .map(Key::from)
                                 .collect();
-                            let mut chunks = taken.taken.chunks(&order, bounds);
+                            let mut chunks = taken.taken.chunks(&order, bounds)?;
                             // Every operator that hands rows on reaches the side's result
                             // key through key_source; a side whose key does not trace is
                             // OneChunk (plan_step_chunks) and never takes this path, so a
@@ -1658,20 +1670,21 @@ impl Pipeline {
         all.dedup();
         // Each chunk starts at a whole key, so a key is never split between chunks.
         let bounds: Vec<Key> = all.iter().step_by(self.chunk_keys).cloned().collect();
-        let lanes = taken
-            .into_iter()
-            .map(|(side, before, work)| Lane {
+        let mut lanes = Vec::with_capacity(taken.len());
+        for (side, before, work) in taken {
+            let mut producers = Vec::with_capacity(work.len());
+            for work in work {
+                producers.push(Producer {
+                    op: work.op,
+                    chunks: work.taken.chunks(&work.order, &bounds)?,
+                });
+            }
+            lanes.push(Lane {
                 side,
                 before,
-                producers: work
-                    .into_iter()
-                    .map(|work| Producer {
-                        op: work.op,
-                        chunks: work.taken.chunks(&work.order, &bounds),
-                    })
-                    .collect(),
-            })
-            .collect();
+                producers,
+            });
+        }
         Ok(Step {
             pipeline: self,
             store,
@@ -4601,6 +4614,51 @@ mod tests {
             concat_batches(&schema, &got).unwrap(),
             "the rows of the parked, restored step"
         );
+    }
+
+    /// A key above the last bound is in the last chunk, which has no upper bound: the
+    /// mapping stays in range for every key at or above the first chunk's key.
+    #[test]
+    fn a_join_step_s_key_above_the_last_bound_is_in_the_last_chunk() {
+        let key = |bytes: &[u8]| Key::from(bytes);
+        let taken = Taken::Due(vec![
+            group::Due {
+                key: key(b"b"),
+                time: 0,
+                held: false,
+            },
+            group::Due {
+                key: key(b"z"),
+                time: 0,
+                held: false,
+            },
+        ]);
+        let bounds = vec![key(b"b"), key(b"d")];
+        let order = vec![key(b"b"), key(b"z")];
+        let chunks = taken.chunks(&order, &bounds).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert!(!chunks[0].is_empty(), "the bound's own key is in the first chunk");
+        assert!(!chunks[1].is_empty(), "a key above the last bound is in the last chunk");
+    }
+
+    /// A key below a join step's first chunk cannot be placed. Before the fix the slice
+    /// subtraction in `Taken::chunks` underflowed (panic in debug) instead of reporting
+    /// the key drift the chunk loop's `ensure!` exists for.
+    #[test]
+    fn a_key_below_a_join_step_s_first_chunk_is_an_error() {
+        let key = |bytes: &[u8]| Key::from(bytes);
+        let taken = Taken::Due(vec![group::Due {
+            key: key(b"a"),
+            time: 0,
+            held: false,
+        }]);
+        let bounds = vec![key(b"b"), key(b"d")];
+        let order = vec![key(b"a")];
+        let error = match taken.chunks(&order, &bounds) {
+            Ok(_) => panic!("a key below every chunk must be an error"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("chunk"), "{error}");
     }
 
     /// A restarted pipeline reads its first batch at the restored watermark, not at the
