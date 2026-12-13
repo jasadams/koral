@@ -1040,3 +1040,47 @@ async fn a_window_side_keyed_by_a_computed_column_steps_like_one_batch() {
     assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
     assert!(chunks.iter().any(|row| row == "A|1"), "the step wrote {chunks:?}");
 }
+
+/// A window side keyed after a state-table lookup: the lookup keeps the left row's
+/// columns where they were, so the step still reads the GROUP BY's key from it.
+#[tokio::test]
+async fn a_window_side_keyed_through_a_state_table_lookup_steps_like_one_batch() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, sessions BIGINT, region STRING, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE STATE TABLE dim (k STRING, region STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+           FROM events GROUP BY k, w;
+         CREATE VIEW enriched AS SELECT s.k, s.n, d.region FROM sessions s LEFT JOIN dim d ON d.k = s.k;
+         CREATE VIEW per AS SELECT k, COUNT(*) AS sessions, MAX(region) AS region FROM enriched GROUP BY k;
+         INSERT INTO out SELECT k, sessions, region FROM per;"
+    );
+    let batch = [("a", 1, MIN), ("b", 2, MIN), ("a", 2, 2 * MIN)];
+    let chunks = stepped(&script, &batch, 1).await;
+    assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
+    assert!(chunks.iter().any(|row| row == "a|1|NULL"), "the step wrote {chunks:?}");
+}
+
+/// A computed key evaluated through a WHERE: a close the filter drops is dropped before
+/// the key's expression runs, so an expression that only holds for the rows the query
+/// keeps does not fail.
+#[tokio::test]
+async fn a_computed_key_through_a_filter_evaluates_only_the_rows_the_query_keeps() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (uk STRING, md BIGINT, PRIMARY KEY (uk) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+           FROM events GROUP BY k, w;
+         CREATE VIEW filtered AS SELECT k, 1 / (n - 1) AS d FROM sessions WHERE n > 1;
+         CREATE VIEW per AS SELECT UPPER(k) AS uk, MAX(d) AS md FROM filtered GROUP BY UPPER(k);
+         CREATE VIEW core AS SELECT UPPER(k) AS uk, COUNT(*) AS c FROM events GROUP BY UPPER(k);
+         INSERT INTO out SELECT c.uk, p.md FROM core c LEFT JOIN per p ON p.uk = c.uk;"
+    );
+    // a's single event is one session; 1 / (n - 1) is only valid after the filter.
+    let batch = [("a", 1, MIN), ("b", 2, MIN), ("b", 3, 2 * MIN)];
+    let chunks = stepped(&script, &batch, 1).await;
+    assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
+    assert!(chunks.iter().any(|row| row == "B|1"), "the step wrote {chunks:?}");
+}

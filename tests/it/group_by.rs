@@ -1295,3 +1295,26 @@ async fn a_group_is_stored_as_fixed_width_numbers() {
     }
     assert_eq!(bytes[13 + row..], expected);
 }
+
+/// A step cuts a keyed result by its key. A key computed from another GROUP BY's
+/// aggregate cannot be read from that GROUP BY's due keys, so the job is refused before
+/// it runs rather than splitting the key across chunks.
+#[tokio::test]
+async fn a_step_refuses_a_key_computed_from_another_group_bys_aggregate() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (uses BIGINT, n BIGINT, PRIMARY KEY (uses) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW counts AS SELECT k,
+           COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS uses
+           FROM events GROUP BY k;
+         CREATE VIEW top AS SELECT uses, COUNT(*) AS n FROM counts GROUP BY uses;
+         INSERT INTO out SELECT uses, n FROM top;"
+    );
+    let err = pipeline(&script)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+        .expect("a key the step cannot read is refused");
+    assert!(err.contains("computed from its aggregate"), "{err}");
+}
