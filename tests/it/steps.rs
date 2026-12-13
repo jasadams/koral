@@ -429,3 +429,73 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
         "the checkpoint cleared the log"
     );
 }
+
+/// A job killed between two chunks of one step: the logged chunks' keys re-emit on
+/// restart, the step replays, and the final rows are an uninterrupted run's.
+#[tokio::test]
+async fn a_crash_between_a_step_s_chunks_re_emits_and_ends_with_the_same_rows() {
+    let client = Client::new(&broker());
+    let (input, updates) = (topic("events"), topic("updates"));
+    create_topic(&input, 1).await;
+    create_topic(&updates, 1).await;
+    let keys = KEYS;
+    // Small enough that the day-rollover step is many chunks, so a poll can stop the job
+    // between two of them.
+    let chunk = 5_000;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = config(dir.path(), 24 * 3_600_000, chunk);
+
+    // The inserts are written and checkpointed, so the restart's re-emit has their rows.
+    produce(&client, &input, &events(0, keys, D0 + HOUR)).await;
+    let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
+    let (stop1, stopped1) = tokio::sync::watch::channel(false);
+    let first = settings.clone();
+    let mut running = tokio::spawn(async move { koral::run(job, &first, stopped1).await });
+    until_rows_while(&client, &updates, keys as i64, &mut running).await;
+    stop1.send(true).unwrap();
+    let first = running.await.unwrap().unwrap();
+    assert!(first.checkpoints > 0, "the clean stop checkpointed: {first:?}");
+
+    // The tick moves the watermark a day on, so every key changes in one step. Stop once
+    // the first chunk of that step is written, before the step finishes.
+    produce(&client, &input, &[tick(D0 + DAY + 2 * HOUR)]).await;
+    let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
+    let (stop2, stopped2) = tokio::sync::watch::channel(false);
+    let second = settings.clone();
+    let mut running = tokio::spawn(async move { koral::run(job, &second, stopped2).await });
+    until_rows_while(&client, &updates, (keys + chunk) as i64, &mut running).await;
+    running.abort();
+    let _ = running.await;
+    let _ = stop2.send(true);
+    let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap();
+    assert!(
+        !logged.is_empty() && logged.len() < keys,
+        "the step wrote {} of {keys} keys: it must have been stopped part-way",
+        logged.len()
+    );
+
+    // The restart re-emits the logged chunks (their checkpoint rows), replays the tick and
+    // runs the step again.
+    let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
+    let (stop3, stopped3) = tokio::sync::watch::channel(false);
+    let third = settings.clone();
+    let mut restart = tokio::spawn(async move { koral::run(job, &third, stopped3).await });
+    until_rows_while(&client, &updates, 2 * keys as i64, &mut restart).await;
+    let _ = stop3.send(true);
+    restart.await.unwrap().unwrap();
+
+    // An uninterrupted run of the same job writes the same rows per key.
+    let (again_input, again_updates) = (topic("events"), topic("updates"));
+    create_topic(&again_input, 1).await;
+    create_topic(&again_updates, 1).await;
+    let mut all = events(0, keys, D0 + HOUR);
+    all.push(tick(D0 + DAY + 2 * HOUR));
+    produce(&client, &again_input, &all).await;
+    let again = tempfile::tempdir().unwrap();
+    run_bounded(&calendar_job(&again_input, &again_updates, true), again.path(), chunk).await;
+    assert_eq!(
+        keyed_table(&client, &updates).await,
+        keyed_table(&client, &again_updates).await,
+        "every key's final row"
+    );
+}

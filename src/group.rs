@@ -50,8 +50,10 @@
 //! Changed groups are written back at each checkpoint, and then, beyond the cache's size
 //! ([`CACHE_GROUPS`] by default), the least recently used (all of them saved) are dropped
 //! from memory. When a batch takes the groups in memory past the cache's size, the job
-//! checkpoints early, so memory stays bounded by the cache plus one batch's groups (and
-//! the index of scheduled changes, one entry per key with a change to come).
+//! checkpoints early. A step is one batch for this purpose: it can load more groups than
+//! the cache before the next checkpoint (a step is not checkpointed part-way), so a step's
+//! groups and the checkpoint's writes are not bounded by the cache alone. The index of
+//! scheduled changes holds one entry per key with a change to come.
 
 use crate::clock::{self, Term};
 use crate::native::{self, Native};
@@ -785,6 +787,34 @@ impl GroupAggregate {
     /// changes when rows reach it.
     pub fn can_be_due(&self) -> bool {
         !self.clocks.is_empty() || !self.watches.is_empty()
+    }
+
+    /// Its output schema: the keys, then the aggregates.
+    pub fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
+        &self.schema
+    }
+
+    /// Its key expressions, in key order.
+    pub fn keys(&self) -> &[std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>] {
+        &self.keys
+    }
+
+    /// A batch of its key values, evaluated on `batch`'s rows in its key order.
+    pub fn key_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let columns = self
+            .keys
+            .iter()
+            .zip(&self.key_types)
+            .map(|(key, ty)| {
+                let value = key.evaluate(batch)?;
+                Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fields = self.schema.fields()[..self.key_types.len()].to_vec();
+        Ok(RecordBatch::try_new(
+            std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(fields)),
+            columns,
+        )?)
     }
 
     /// The column of the rows it sends that each of its keys is, when every key is one of

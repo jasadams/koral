@@ -60,9 +60,6 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     if config.cores == 0 {
         bail!("--cores must be at least 1: 0 cores leaves a job nothing to run on");
     }
-    if config.chunk_keys == 0 {
-        bail!("the step chunk size must be at least 1 key");
-    }
     std::fs::create_dir_all(&config.state_dir)
         .with_context(|| format!("create state directory {}", config.state_dir.display()))?;
     let mut store = StateStore::open(&config.state_dir)?;
@@ -77,6 +74,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         for (b, branch) in crate::pipeline::branches(&insert.plan)?.iter().enumerate() {
             let (mut pipeline, used) = Pipeline::build(&state, &job, branch, &job.tables[&insert.sink])?;
             pipeline.set_insert(format!("{i}.{b}"));
+            if let Some(reason) = pipeline.unchunked_reason() {
+                tracing::warn!("INSERT INTO {}: a step runs as one batch: {reason}", insert.sink);
+            }
             // Each state table and MERGE view belongs to one INSERT for now, so writes
             // happen in one order. Sharing them between INSERTs comes in a later milestone.
             for name in used {
@@ -96,6 +96,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             }
             pipeline.set_group_cache(config.group_cache);
             pipeline.set_chunk_keys(config.chunk_keys);
+            if let Some(reason) = pipeline.unchunked_reason() {
+                tracing::warn!("INSERT INTO {}: a step runs as one batch: {reason}", pipeline.sink);
+            }
             pipelines.push(pipeline);
         }
     }

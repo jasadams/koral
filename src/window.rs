@@ -19,7 +19,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StructArray,
-    UInt32Array,
+    UInt32Array, new_null_array,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::cast;
@@ -1265,6 +1265,39 @@ impl WindowAggregate {
         &self.key_types
     }
 
+    /// Its output schema: the keys (with the window among them) and the aggregates.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// Its key expressions over its input rows, in key order.
+    pub fn keys(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.keys
+    }
+
+    /// A batch of the key values its rows would emit, in its output key order (the window
+    /// at `window_at` is a null of its type; a key read from it is refused elsewhere).
+    pub fn key_batch(&self, batch: &RecordBatch, times: Option<&Int64Array>) -> Result<RecordBatch> {
+        let eval = match times {
+            Some(times) => crate::event_time::batch_with(batch, times)?,
+            None => batch.clone(),
+        };
+        let n = batch.num_rows();
+        let mut columns = Vec::with_capacity(self.key_types.len());
+        let mut keys = self.keys.iter();
+        for j in 0..self.key_types.len() {
+            if j == self.window_at {
+                columns.push(new_null_array(&self.key_types[j], n));
+            } else {
+                let key = keys.next().expect("one key per non-window position");
+                let value = key.evaluate(&eval)?.into_array(n)?;
+                columns.push(cast(&value, &self.key_types[j])?);
+            }
+        }
+        let fields = self.schema.fields()[..self.key_types.len()].to_vec();
+        Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+    }
+
     /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
     pub fn prepare(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Prepared> {
         let mut prepared = prepare(&self.keys, &mut self.converter, &mut self.aggregates, batch, times)?;
@@ -1652,6 +1685,36 @@ impl WindowGroupBy {
     /// The types of its keys, in key order.
     pub fn key_types(&self) -> &[DataType] {
         &self.key_types
+    }
+
+    /// Its output schema: the keys and the aggregates.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// Its key expressions over its input rows, in key order.
+    pub fn keys(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.keys
+    }
+
+    /// A batch of the key values its rows would emit, in its output key order.
+    pub fn key_batch(&self, batch: &RecordBatch, times: Option<&Int64Array>) -> Result<RecordBatch> {
+        let eval = match times {
+            Some(times) => crate::event_time::batch_with(batch, times)?,
+            None => batch.clone(),
+        };
+        let n = batch.num_rows();
+        let columns = self
+            .keys
+            .iter()
+            .zip(&self.key_types)
+            .map(|(key, ty)| {
+                let value = key.evaluate(&eval)?.into_array(n)?;
+                Ok(cast(&value, ty)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fields = self.schema.fields()[..self.keys.len()].to_vec();
+        Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
     }
 
     /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
