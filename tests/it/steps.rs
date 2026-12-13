@@ -137,6 +137,29 @@ fn config(dir: &std::path::Path, interval_ms: u64, chunk_keys: usize) -> koral::
     config
 }
 
+/// The shared configuration with the test's chunk size and group cache.
+fn config_with(dir: &std::path::Path, interval_ms: u64, chunk_keys: usize, cache: usize) -> koral::JobConfig {
+    let mut config = config(dir, interval_ms, chunk_keys);
+    config.group_cache = cache;
+    config
+}
+
+/// Start an unbounded job whose state is in `dir`, with the test's chunk size and cache.
+async fn start_unbounded(
+    script: &str,
+    dir: &std::path::Path,
+    cache: usize,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<koral::Result<koral::JobReport>>,
+) {
+    let job = koral::plan(script).await.unwrap();
+    let settings = config_with(dir, 24 * 3_600_000, STEP_CHUNK_KEYS, cache);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
+    (stop, running)
+}
+
 /// Run a bounded job to its end.
 async fn run_bounded(script: &str, dir: &std::path::Path, chunk_keys: usize) -> koral::JobReport {
     let (_stop, stopped) = tokio::sync::watch::channel(false);
@@ -427,6 +450,151 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
     assert!(
         StateStore::open(dir.path()).unwrap().written("0.0").unwrap().is_empty(),
         "the checkpoint cleared the log"
+    );
+}
+
+/// A step over more keys than the cache holds keeps the groups in memory within the cache
+/// plus one chunk per side, the state writes within a chunk's keys times the writers per
+/// key, and checkpoints between its chunks: the second run's day-rollover step changes
+/// every key at once.
+#[tokio::test]
+async fn a_step_over_many_keys_keeps_groups_and_pending_writes_within_the_cache_and_one_chunk() {
+    use datafusion::arrow::datatypes::DataType;
+    let client = Client::new(&broker());
+    let (input, updates) = (topic("events"), topic("updates"));
+    create_topic(&input, 1).await;
+    create_topic(&updates, 1).await;
+    const CACHE: usize = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let script = calendar_job(&input, &updates, false);
+
+    // First run: every key's insert is written and checkpointed, then the job stops.
+    produce(&client, &input, &events(0, KEYS, D0 + HOUR)).await;
+    let (stop1, mut running) = start_unbounded(&script, dir.path(), CACHE).await;
+    until_rows_while(&client, &updates, KEYS as i64, &mut running).await;
+    stop1.send(true).unwrap();
+    let first = running.await.unwrap().unwrap();
+    assert!(first.checkpoints > 0, "the clean stop checkpointed: {first:?}");
+
+    // The tick moves the watermark a day on: every key changes at one step, and the two
+    // group sides hold ten chunks of keys, each larger than the cache.
+    produce(&client, &input, &[tick(D0 + DAY + 2 * HOUR)]).await;
+    let (stop2, mut running) = start_unbounded(&script, dir.path(), CACHE).await;
+    until_rows_while(&client, &updates, 2 * KEYS as i64, &mut running).await;
+    stop2.send(true).unwrap();
+    let step = running.await.unwrap().unwrap();
+
+    // Two group sides: each holds at most the cache plus one chunk of groups.
+    assert!(
+        step.most_groups_in_memory <= 2 * (CACHE + STEP_CHUNK_KEYS),
+        "the step held {} groups in memory",
+        step.most_groups_in_memory
+    );
+    // Each key's chunk writes its calendar group and due row, its sums group row and its
+    // MERGE target row: five writers, a few of which do not write for every key.
+    assert!(
+        step.most_pending_writes <= 5 * STEP_CHUNK_KEYS + 1_000,
+        "the step held {} pending writes",
+        step.most_pending_writes
+    );
+    assert!(
+        step.checkpoints >= 9,
+        "the step committed only {} checkpoints between its ten chunks",
+        step.checkpoints
+    );
+
+    // The rows are the same job's run as one batch over the whole input.
+    let (one_input, one_updates) = (topic("events"), topic("updates"));
+    create_topic(&one_input, 1).await;
+    create_topic(&one_updates, 1).await;
+    let mut all = events(0, KEYS, D0 + HOUR);
+    all.push(tick(D0 + DAY + 2 * HOUR));
+    produce(&client, &one_input, &all).await;
+    let one = tempfile::tempdir().unwrap();
+    run_bounded(&calendar_job(&one_input, &one_updates, true), one.path(), ONE_BATCH).await;
+    assert_eq!(
+        keyed_table(&client, &updates).await,
+        keyed_table(&client, &one_updates).await,
+        "every key's final row"
+    );
+    assert_eq!(
+        snapshot(dir.path(), &[DataType::Utf8, DataType::Int64, DataType::Int64]),
+        snapshot(one.path(), &[DataType::Utf8, DataType::Int64, DataType::Int64]),
+        "the snapshot's rows"
+    );
+}
+
+/// A job whose day step re-evaluates every key to the row it already has: a page's day
+/// count changes at the boundary, but the user's row (the lifetime maximum) does not.
+fn unchanged_day_job(input: &str, updates: &str) -> String {
+    format!(
+        "CREATE TABLE events (u STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset');
+         CREATE TABLE updates (u STRING, action STRING, total BIGINT, big BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{updates}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE STATE TABLE profile_snapshot (u STRING, total BIGINT, big BIGINT, PRIMARY KEY (u));
+         CREATE VIEW per_page AS SELECT u, v, SUM(v) AS total,
+             COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS today
+           FROM events WHERE u <> 'tick' GROUP BY u, v;
+         CREATE VIEW per_user AS SELECT u, MAX(total) AS total,
+             COUNT(*) FILTER (WHERE today > 100) AS big
+           FROM per_page GROUP BY u;
+         CREATE VIEW applied AS MERGE INTO profile_snapshot AS target USING per_user AS source
+           ON target.u = source.u
+           WHEN MATCHED THEN UPDATE SET total = source.total, big = source.big
+           WHEN NOT MATCHED THEN INSERT (u, total, big) VALUES (source.u, source.total, source.big)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         INSERT INTO updates SELECT r.source.u, r.action, r.new.total, r.new.big FROM applied r;",
+        b = broker()
+    )
+}
+
+/// A step whose due keys re-evaluate to the rows they already have still returns its
+/// chunks (which carry no rows), so the job checkpoints between them and bounds memory.
+#[tokio::test]
+async fn a_step_with_empty_chunks_still_checkpoints_and_bounds_memory() {
+    let client = Client::new(&broker());
+    let (input, updates) = (topic("events"), topic("updates"));
+    create_topic(&input, 1).await;
+    create_topic(&updates, 1).await;
+    const CACHE: usize = 1_000;
+    const KEYS: usize = 30_000;
+    let dir = tempfile::tempdir().unwrap();
+    let script = unchanged_day_job(&input, &updates);
+
+    // The inserts: each user's lifetime maximum is written.
+    produce(&client, &input, &events(0, KEYS, D0 + HOUR)).await;
+    let (stop, mut running) = start_unbounded(&script, dir.path(), CACHE).await;
+    until_rows_while(&client, &updates, KEYS as i64, &mut running).await;
+    stop.send(true).unwrap();
+    running.await.unwrap().unwrap();
+
+    // The next day's rollover changes each page's day count, so every user's group is
+    // re-evaluated; the row it selects stays the same, so each chunk is empty and the
+    // cache rule still checkpoints after it.
+    produce(&client, &input, &[tick(D0 + DAY + 2 * HOUR)]).await;
+    let (stop, running) = start_unbounded(&script, dir.path(), CACHE).await;
+    for _ in 0..600 {
+        if running.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.send(true).unwrap();
+    let day = running.await.unwrap().unwrap();
+    assert_eq!(day.rows_written, 0, "the day's step changed no user: {day:?}");
+    assert!(
+        day.checkpoints >= 2,
+        "the step committed {} checkpoints between its three chunks: {day:?}",
+        day.checkpoints
+    );
+    assert!(
+        day.most_groups_in_memory <= 2 * (CACHE + STEP_CHUNK_KEYS),
+        "the empty step held {} groups in memory",
+        day.most_groups_in_memory
     );
 }
 

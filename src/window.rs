@@ -16,7 +16,7 @@
 //! window's rows again after `UNNEST`) groups per window and is emitted when that
 //! window is complete.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StructArray,
     UInt32Array, new_null_array,
@@ -873,6 +873,11 @@ type Accumulators = Vec<Box<dyn Accumulator>>;
 /// be evaluated and emitted together.
 pub struct Closed {
     end: i64,
+    /// The number the key entered the open map with: giving the window back uses it so a
+    /// re-take closes windows in the same order.
+    serial: u64,
+    /// The window's start, for a window aggregate (a window group's row carries it).
+    start: Option<i64>,
     row: Vec<ScalarValue>,
     accumulators: Accumulators,
 }
@@ -1558,7 +1563,7 @@ impl WindowAggregate {
         // entered the open map.
         let closed = self.closing.take_closed(watermark);
         let mut out = Vec::with_capacity(closed.len());
-        for (end, _, key) in closed {
+        for (end, serial, key) in closed {
             let at = {
                 let windows = self.open.get_mut(&key).expect("a closing window is open");
                 // A key's windows are disjoint and kept in start order, so their ends are
@@ -1587,11 +1592,43 @@ impl WindowAggregate {
             row.insert(self.window_at, window_value(w.start, w.end));
             out.push(Closed {
                 end,
+                serial,
+                start: Some(w.start),
                 row,
                 accumulators: w.accumulators,
             });
         }
         Ok(out)
+    }
+
+    /// Put closed windows back into the open set and the closing index exactly as
+    /// [`Self::take_closed`] found them, so a checkpoint stores them and a later step runs
+    /// them again. The inverse of `take_closed`; called between the chunks of a parked step.
+    pub fn give_back(&mut self, closed: Vec<Closed>) -> Result<()> {
+        for window in closed {
+            let start = window.start.expect("a window aggregate's close has a start");
+            let mut key = window.row;
+            key.remove(self.window_at);
+            let entry = self.open.entry(key.clone()).or_insert_with(|| KeyWindows {
+                serial: window.serial,
+                windows: Vec::new(),
+            });
+            ensure!(
+                entry.serial == window.serial,
+                "a window given back under a key's other serial"
+            );
+            let at = entry.windows.partition_point(|w| w.start < start);
+            entry.windows.insert(
+                at,
+                Open {
+                    start,
+                    end: window.end,
+                    accumulators: window.accumulators,
+                },
+            );
+            self.closing.add(window.end, window.serial, &key);
+        }
+        Ok(())
     }
 
     /// Evaluate and emit the windows [`Self::take_closed`] returned.
@@ -1815,15 +1852,38 @@ impl WindowGroupBy {
         let mut closed = self.closing.take_closed(watermark);
         closed.sort_by_key(|(_, serial, _)| *serial);
         let mut out = Vec::with_capacity(closed.len());
-        for (_, _, key) in closed {
+        for (_, serial, key) in closed {
             let group = self.groups.swap_remove(&key).expect("a closing group is open");
             out.push(Closed {
                 end: group.end,
+                serial,
+                start: None,
                 row: key,
                 accumulators: group.accumulators,
             });
         }
         Ok(out)
+    }
+
+    /// Put closed window groups back into the open groups and the closing index exactly
+    /// as [`Self::take_closed`] found them. The inverse of `take_closed`.
+    pub fn give_back(&mut self, closed: Vec<Closed>) -> Result<()> {
+        for window in closed {
+            ensure!(
+                !self.groups.contains_key(&window.row),
+                "a window group given back was already open"
+            );
+            self.closing.add(window.end, window.serial, &window.row);
+            self.groups.insert(
+                window.row,
+                GroupState {
+                    serial: window.serial,
+                    end: window.end,
+                    accumulators: window.accumulators,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Evaluate and emit the groups [`Self::take_closed`] returned.

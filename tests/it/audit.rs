@@ -173,7 +173,8 @@ async fn a_join_of_a_window_over_a_window_writes_main_s_rows() {
 }
 
 /// The same join with more than one key and one key per chunk: the second window's closes
-/// span chunks, so the step must run as one batch (as main does) rather than fail.
+/// span chunks, so a chunk holds one key's work in every operator of its side, and the join
+/// writes each key once, as main does.
 #[tokio::test]
 async fn a_join_of_a_window_over_a_window_across_chunks_writes_main_s_rows() {
     let script = format!(
@@ -211,4 +212,180 @@ async fn a_join_of_a_window_over_a_window_across_chunks_writes_main_s_rows() {
         ]),
         "main's rows"
     );
+    assert_eq!(
+        pipeline.largest_step_batch(),
+        1,
+        "a chunk held both keys' rows, so the join's step was not run a key at a time"
+    );
+}
+
+/// A join side with a window over a window whose two windows close at one watermark,
+/// joined with a calendar GROUP BY whose day rollover falls at the same watermark: the
+/// step's chunks write main's rows, a key at a time.
+#[tokio::test]
+async fn a_join_side_with_window_and_calendar_work_at_one_watermark_runs_in_chunks_with_main_s_rows() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, today BIGINT, hours BIGINT, total BIGINT, strs STRING, arr STRING,
+             first BIGINT, second BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n,
+             STRING_AGG(CAST(v AS STRING), ',' ORDER BY v) AS str
+           FROM events GROUP BY k, w;
+         CREATE VIEW hrs AS SELECT k, TUMBLE(INTERVAL '60' MINUTE) AS w2, SUM(n) AS m,
+             STRING_AGG(str, ';' ORDER BY w) AS strs,
+             ARRAY_TO_STRING(ARRAY_AGG(CAST(n AS STRING) ORDER BY w), '/') AS arr,
+             FIRST_VALUE(n) AS first, NTH_VALUE(n, 2) AS second
+           FROM tens GROUP BY k, w2;
+         CREATE VIEW per AS SELECT k, COUNT(*) AS hours, SUM(m) AS total, MIN(strs) AS strs,
+             MIN(arr) AS arr, SUM(first) AS first, SUM(second) AS second FROM hrs GROUP BY k;
+         CREATE VIEW core AS SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS today
+           FROM events GROUP BY k;
+         CREATE VIEW combined AS SELECT c.k, c.today, p.hours, p.total, p.strs, p.arr, p.first, p.second
+           FROM core c LEFT JOIN per p ON p.k = c.k;
+         INSERT INTO out SELECT k, today, hours, total, strs, arr, first, second FROM combined;"
+    );
+    let keys: Vec<String> = (0..20).map(|i| format!("k{i:02}")).collect();
+    let batch = |values: &dyn Fn(usize) -> i64, ts: i64| -> Vec<(String, i64, i64)> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), values(i), ts))
+            .collect()
+    };
+    fn input(batch: &[(String, i64, i64)]) -> Vec<(&str, i64, i64)> {
+        batch.iter().map(|(k, v, t)| (k.as_str(), *v, *t)).collect()
+    }
+    // Main's rows (4ad064b): each key's two batches, then the rollover step that closes
+    // both tens windows, the hour, and the day at once.
+    let want: Vec<String> = [
+        "k00|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k01|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k02|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k03|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k04|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k05|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k06|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k07|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k08|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k09|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k10|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k11|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k12|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k13|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k14|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k15|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k16|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k17|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k18|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k19|1|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k00|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k01|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k02|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k03|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k04|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k05|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k06|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k07|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k08|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k09|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k10|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k11|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k12|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k13|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k14|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k15|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k16|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k17|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k18|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k19|2|NULL|NULL|NULL|NULL|NULL|NULL",
+        "k00|0|1|2|10;1|1/1|1|1",
+        "k01|0|1|2|11;4|1/1|1|1",
+        "k02|0|1|2|12;7|1/1|1|1",
+        "k03|0|1|2|13;3|1/1|1|1",
+        "k04|0|1|2|14;6|1/1|1|1",
+        "k05|0|1|2|10;2|1/1|1|1",
+        "k06|0|1|2|11;5|1/1|1|1",
+        "k07|0|1|2|12;1|1/1|1|1",
+        "k08|0|1|2|13;4|1/1|1|1",
+        "k09|0|1|2|14;7|1/1|1|1",
+        "k10|0|1|2|10;3|1/1|1|1",
+        "k11|0|1|2|11;6|1/1|1|1",
+        "k12|0|1|2|12;2|1/1|1|1",
+        "k13|0|1|2|13;5|1/1|1|1",
+        "k14|0|1|2|14;1|1/1|1|1",
+        "k15|0|1|2|10;4|1/1|1|1",
+        "k16|0|1|2|11;7|1/1|1|1",
+        "k17|0|1|2|12;3|1/1|1|1",
+        "k18|0|1|2|13;6|1/1|1|1",
+        "k19|0|1|2|14;2|1/1|1|1",
+    ]
+    .iter()
+    .map(|row| row.to_string())
+    .collect();
+
+    // One batch: main's rows.
+    let mut one = pipeline(&script).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let a = batch(&|i| 10 + (i as i64 % 5), D0 + 5 * MIN);
+    let first = one.process(rows(&input(&a)), &mut store).unwrap();
+    let mut out = text(&first);
+    let b = batch(&|i| 1 + (i as i64 * 3 % 7), D0 + 50 * MIN);
+    let second = one.process(rows(&input(&b)), &mut store).unwrap();
+    out.extend(text(&second));
+    out.extend(try_advance(&mut one, D0 + DAY + 2 * 60 * MIN, &mut store).unwrap());
+    assert_eq!(out, want, "main's rows, one batch");
+    assert!(
+        one.largest_step_batch() >= 20,
+        "the one-batch step held only {} rows",
+        one.largest_step_batch()
+    );
+
+    // A key per chunk, a few keys per chunk, and seven, parking after every chunk: each
+    // key's rows and their order are main's.
+    fn per_key(rows: &[String]) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut map: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        for row in rows {
+            map.entry(row.split('|').next().unwrap().to_string())
+                .or_default()
+                .push(row.clone());
+        }
+        map
+    }
+    for chunk in [1, 3, 7] {
+        let mut pipe = pipeline(&script).await.unwrap();
+        pipe.set_chunk_keys(chunk);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let a = batch(&|i| 10 + (i as i64 % 5), D0 + 5 * MIN);
+        let first = pipe.process(rows(&input(&a)), &mut store).unwrap();
+        let mut got = text(&first);
+        let b = batch(&|i| 1 + (i as i64 * 3 % 7), D0 + 50 * MIN);
+        let second = pipe.process(rows(&input(&b)), &mut store).unwrap();
+        got.extend(text(&second));
+        let watermark = D0 + DAY + 2 * 60 * MIN;
+        loop {
+            let step = pipe.advance(watermark, &mut store).unwrap();
+            let mut step = step;
+            match step.chunk().unwrap() {
+                Some(chunk_rows) => got.extend(text(&chunk_rows)),
+                None => break,
+            }
+            step.park().unwrap();
+            let meta = pipe.snapshot(&mut store).unwrap();
+            store.checkpoint(&Default::default(), &meta).unwrap();
+        }
+        assert_eq!(
+            per_key(&got),
+            per_key(&want),
+            "chunk {chunk}: every key's rows, in order"
+        );
+        if chunk == 1 {
+            assert!(
+                pipe.largest_step_batch() <= 8,
+                "a chunk of one key held {} rows",
+                pipe.largest_step_batch()
+            );
+        }
+    }
 }
