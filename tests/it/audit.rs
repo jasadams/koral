@@ -389,3 +389,135 @@ async fn a_join_side_with_window_and_calendar_work_at_one_watermark_runs_in_chun
         }
     }
 }
+
+const OUT3: &str = "CREATE TABLE out (a STRING, n BIGINT, t BIGINT, PRIMARY KEY (a) NOT ENFORCED)
+    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
+const OUT4: &str =
+    "CREATE TABLE out (uk STRING, hours BIGINT, total BIGINT, strs STRING, PRIMARY KEY (uk) NOT ENFORCED)
+    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
+const OUT5: &str =
+    "CREATE TABLE out (uk STRING, today BIGINT, hours BIGINT, total BIGINT, strs STRING, PRIMARY KEY (uk) NOT ENFORCED)
+    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
+
+/// A filter after a window reads its aggregate, which a key-only batch does not carry:
+/// main runs it, and the step runs as one batch (logged), with main's rows (not the empty
+/// result a filter on the key batch's missing column gave).
+#[tokio::test]
+async fn a_filter_after_a_window_runs_as_one_batch_with_main_s_rows() {
+    let (pipeline, rows) = shape(&format!(
+        "{SOURCE} {OUT3}
+        CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+        CREATE VIEW hrs AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w2, SUM(n) AS m FROM tens GROUP BY k, w2;
+        CREATE VIEW small AS SELECT k, m FROM hrs WHERE m < 3;
+        CREATE VIEW per AS SELECT SUBSTR(k, 1, 2) AS uk, COUNT(*) AS c, SUM(m) AS t FROM small GROUP BY SUBSTR(k, 1, 2);
+        INSERT INTO out SELECT uk, c, t FROM per;"
+    ))
+    .await;
+    assert_eq!(
+        rows,
+        BTreeMap::from([
+            ("a".to_string(), "a|1|2".to_string()),
+            ("b".to_string(), "b|1|1".to_string())
+        ]),
+        "main's rows"
+    );
+    let reason = pipeline
+        .unchunked_reason()
+        .expect("the filter makes the step one batch");
+    assert!(reason.contains("filter"), "{reason}");
+}
+
+/// A projection after a later window reads its aggregates; the key is only a key column, so
+/// the key batch is padded with typed nulls for the rest and the step stays chunked. Main's
+/// rows (the old key-only batch made the projection read past its 3-column schema and fail).
+#[tokio::test]
+async fn a_key_through_a_later_window_s_projection_keeps_main_s_rows() {
+    let (pipeline, rows) = shape(&format!(
+        "{SOURCE} {OUT4}
+        CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n,
+            STRING_AGG(CAST(v AS STRING), ',' ORDER BY v) AS str FROM events GROUP BY k, w;
+        CREATE VIEW hrs AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w2, SUM(n) AS m,
+            STRING_AGG(str, ';' ORDER BY w) AS strs FROM tens GROUP BY k, w2;
+        CREATE VIEW per AS SELECT SUBSTR(k, 1, 2) AS uk, COUNT(*) AS hours, SUM(m) AS total,
+            MAX(strs) AS strs FROM hrs GROUP BY SUBSTR(k, 1, 2);
+        INSERT INTO out SELECT uk, hours, total, strs FROM per;"
+    ))
+    .await;
+    assert_eq!(
+        rows,
+        BTreeMap::from([
+            ("a".to_string(), "a|1|2|1,3".to_string()),
+            ("b".to_string(), "b|1|1|2".to_string())
+        ]),
+        "main's rows"
+    );
+    assert!(
+        pipeline.unchunked_reason().is_none(),
+        "the projection's key is a key column, so it chunks"
+    );
+}
+
+/// The join version of the filter-after-a-window shape: the side with the filter runs as
+/// one batch and the join writes main's rows.
+#[tokio::test]
+async fn a_join_with_a_filter_after_a_window_runs_as_one_batch_with_main_s_rows() {
+    let (pipeline, rows) = shape(&format!(
+        "{SOURCE} {OUT5}
+        CREATE VIEW core AS SELECT k AS uk, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS today
+          FROM events GROUP BY k;
+        CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n,
+            STRING_AGG(CAST(v AS STRING), ',' ORDER BY v) AS str FROM events GROUP BY k, w;
+        CREATE VIEW big AS SELECT k, w, n, str FROM tens WHERE n > 1 OR k > 'k10';
+        CREATE VIEW hrs AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w2, SUM(n) AS m,
+            STRING_AGG(str, ';' ORDER BY w) AS strs FROM big GROUP BY k, w2;
+        CREATE VIEW per AS SELECT k AS uk, COUNT(*) AS hours, SUM(m) AS total,
+            MAX(strs) AS strs FROM hrs GROUP BY k;
+        INSERT INTO out SELECT c.uk, c.today, p.hours, p.total, p.strs
+          FROM core c LEFT JOIN per p ON p.uk = c.uk;"
+    ))
+    .await;
+    assert_eq!(
+        rows,
+        BTreeMap::from([
+            ("a".to_string(), "a|0|1|2|1,3".to_string()),
+            ("b".to_string(), "b|0|NULL|NULL|NULL".to_string())
+        ]),
+        "main's rows"
+    );
+    assert!(
+        pipeline.unchunked_reason().is_some(),
+        "the filter makes the side one batch"
+    );
+}
+
+/// The join version of the projection shape: the side's key is read through a later
+/// window's projection, the step stays chunked, and the join writes main's rows.
+#[tokio::test]
+async fn a_join_side_keyed_through_a_later_window_s_projection_keeps_main_s_rows() {
+    let (pipeline, rows) = shape(&format!(
+        "{SOURCE} {OUT5}
+        CREATE VIEW core AS SELECT SUBSTR(k, 1, 2) AS uk, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS today
+          FROM events GROUP BY SUBSTR(k, 1, 2);
+        CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n,
+            STRING_AGG(CAST(v AS STRING), ',' ORDER BY v) AS str FROM events GROUP BY k, w;
+        CREATE VIEW hrs AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w2, SUM(n) AS m,
+            STRING_AGG(str, ';' ORDER BY w) AS strs FROM tens GROUP BY k, w2;
+        CREATE VIEW per AS SELECT SUBSTR(k, 1, 2) AS uk, COUNT(*) AS hours, SUM(m) AS total,
+            MAX(strs) AS strs FROM hrs GROUP BY SUBSTR(k, 1, 2);
+        INSERT INTO out SELECT c.uk, c.today, p.hours, p.total, p.strs
+          FROM core c LEFT JOIN per p ON p.uk = c.uk;"
+    ))
+    .await;
+    assert_eq!(
+        rows,
+        BTreeMap::from([
+            ("a".to_string(), "a|0|1|2|1,3".to_string()),
+            ("b".to_string(), "b|0|1|1|2".to_string())
+        ]),
+        "main's rows"
+    );
+    assert!(
+        pipeline.unchunked_reason().is_none(),
+        "the join side's key is a key column, so it chunks"
+    );
+}

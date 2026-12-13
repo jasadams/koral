@@ -22,7 +22,7 @@ use crate::state::{self, StateStore};
 use crate::window::{self, WindowAggregate, WindowGroupBy};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
+    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
 };
 use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, take};
 use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
@@ -894,6 +894,27 @@ fn split_by_keys<T>(items: Vec<(Key, T)>, chunk_keys: usize) -> Vec<Vec<T>> {
         chunks.push(chunk);
     }
     chunks
+}
+
+/// Pad a key-only batch to the full output schema of the operator that produced it: the
+/// key columns keep their values, and the rest (a window's value and aggregates, a
+/// GROUP BY's aggregates) are typed nulls. A projection or lookup after the operator then
+/// evaluates against the schema it was planned on; a key or filter that needs one of those
+/// values is refused before this (`OneChunk`), so a null there is never read as a value.
+fn pad_key_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let n = batch.num_rows();
+    let mut fields: Vec<_> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone().with_nullable(true))
+        .collect();
+    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+    for field in schema.fields().iter().skip(columns.len()) {
+        fields.push(field.as_ref().clone().with_nullable(true));
+        columns.push(new_null_array(field.data_type(), n));
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 /// How the rows an operator hands on give the key of the keyed result they end in.
@@ -1881,6 +1902,14 @@ impl Pipeline {
             return KeySource::Own;
         };
         let width = self.op_key_types(producer).len();
+        // A filter selects rows by columns a key-only batch does not carry (a window's
+        // aggregate, for example), so the keys it would make due are not the rows that
+        // reach the result. Run such a step as one batch, as main does.
+        if (producer + 1..at).any(|i| matches!(self.ops[i], Op::Filter(_))) {
+            return KeySource::OneChunk(
+                "a filter between the operator and its key cannot be read from its due keys".to_string(),
+            );
+        }
         if let Some(columns) = self.trace_key_columns(producer, at)
             && columns.iter().all(|&c| c < width)
         {
@@ -1971,8 +2000,9 @@ impl Pipeline {
             }
             Op::Window(window) => {
                 let batch = window.key_batch(&rows.batch, rows.times.as_ref())?;
+                let schema = window.schema().clone();
                 *rows = Rows {
-                    batch,
+                    batch: pad_key_batch(batch, &schema)?,
                     times: rows.times.clone(),
                     watermarks: None,
                     judged: None,
@@ -1980,8 +2010,9 @@ impl Pipeline {
             }
             Op::GroupBy(group) => {
                 let batch = group.key_batch(&rows.batch, rows.times.as_ref())?;
+                let schema = group.schema().clone();
                 *rows = Rows {
-                    batch,
+                    batch: pad_key_batch(batch, &schema)?,
                     times: rows.times.clone(),
                     watermarks: None,
                     judged: None,
@@ -1989,8 +2020,9 @@ impl Pipeline {
             }
             Op::Group(group) => {
                 let batch = group.key_batch(&rows.batch)?;
+                let schema = group.schema().clone();
                 *rows = Rows {
-                    batch,
+                    batch: pad_key_batch(batch, &schema)?,
                     times: rows.times.clone(),
                     watermarks: None,
                     judged: None,
