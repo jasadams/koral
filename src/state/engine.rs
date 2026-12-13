@@ -36,12 +36,14 @@ pub(super) struct Engine {
     stored_last: HashMap<String, HashSet<Hash>>,
 }
 
-/// fjall's total memtable budget and journal size. Its defaults (a 64 MiB memtable per
-/// keyspace, no total cap, a 512 MiB journal) let one job's many keyspaces hold more than
-/// a gigabyte of memtables; the Arcstream profile job's store grew by ~0.3 GiB that way
-/// after its warm-up. Bounding both keeps the store's memory flat, at the cost of
-/// flushing and rotating the journal earlier.
-const WRITE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+/// fjall's per-keyspace memtable and journal. Its defaults (a 64 MiB memtable per
+/// keyspace and a 512 MiB journal) let one job's many keyspaces hold more than a
+/// gigabyte of memtables; the Arcstream profile job's store grew by ~0.3 GiB that way
+/// after its warm-up. New keyspaces get a smaller memtable, and each checkpoint rotates
+/// the memtables it wrote, so an existing store's 64 MiB keyspaces are flushed instead of
+/// accumulating. fjall 3.1.13's total write-buffer cap is deprecated and unimplemented,
+/// so the journal is the DB-level bound it does apply.
+const MEMTABLE_BYTES: u64 = 16 * 1024 * 1024;
 const JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
 
 const OFFSETS: &str = "koral/offsets";
@@ -102,10 +104,6 @@ fn check_len(what: &dyn Display, len: usize, max: usize) -> Result<()> {
 type Entry<'a> = (Hash, &'a Vec<u8>, &'a Option<Vec<u8>>);
 
 impl Engine {
-    // The total memtable cap is fjall's deprecated `max_write_buffer_size`; it is the
-    // only total cap in fjall 3.1.13, and the per-keyspace default (64 MiB each) is not
-    // bounded across a job's keyspaces.
-    #[allow(deprecated)]
     pub fn open(dir: &Path) -> Result<Engine> {
         let redb = dir.join(REDB);
         if redb
@@ -135,7 +133,6 @@ impl Engine {
             }
             drop(
                 Database::builder(&fresh)
-                    .max_write_buffer_size(Some(WRITE_BUFFER_BYTES))
                     .max_journaling_size(JOURNAL_BYTES)
                     .open()
                     .with_context(|| format!("create the state store {}", fresh.display()))?,
@@ -151,7 +148,6 @@ impl Engine {
                 .with_context(|| format!("sync the state directory {}", dir.display()))?;
         }
         let db = Database::builder(&path)
-            .max_write_buffer_size(Some(WRITE_BUFFER_BYTES))
             .max_journaling_size(JOURNAL_BYTES)
             .open()
             .with_context(|| format!("open the state store {}", path.display()))?;
@@ -176,7 +172,9 @@ impl Engine {
 
     fn create(&self, name: &str) -> Result<Keyspace> {
         self.db
-            .keyspace(name, KeyspaceCreateOptions::default)
+            .keyspace(name, || {
+                KeyspaceCreateOptions::default().max_memtable_size(MEMTABLE_BYTES)
+            })
             .with_context(|| format!("create keyspace {name}"))
     }
 
@@ -358,6 +356,36 @@ impl Engine {
             .persist(PersistMode::SyncAll)
             .context("sync the checkpoint to disk")?;
         self.stored_last = wrote;
+        // Seal the memtables this checkpoint wrote so their memory is flushed to disk now,
+        // instead of a store's 64 MiB-per-keyspace active memtables filling as the job
+        // runs (the Arcstream profile job's store grew ~0.3 GiB after warm-up that way).
+        // A rotation failure only forfeits that trim; the checkpoint is already durable.
+        let mut touched: Vec<String> = changes
+            .rows
+            .iter()
+            .filter(|(_, rows)| !rows.is_empty())
+            .flat_map(|(table, _)| [state_name(table), keys_name(table)])
+            .collect();
+        if !changes.offsets.is_empty() {
+            touched.push(OFFSETS.to_string());
+        }
+        if !changes.layouts.is_empty() {
+            touched.push(LAYOUTS.to_string());
+        }
+        if !changes.meta.is_empty() {
+            touched.push(META.to_string());
+        }
+        for name in touched {
+            match self.existing(&name) {
+                Ok(Some(keyspace)) => {
+                    if let Err(error) = keyspace.rotate_memtable() {
+                        tracing::warn!(keyspace = name, %error, "could not rotate the memtable");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(keyspace = name, %error, "could not open the keyspace to rotate"),
+            }
+        }
         Ok(())
     }
 
