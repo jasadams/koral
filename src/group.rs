@@ -1285,18 +1285,16 @@ impl GroupAggregate {
             let time = due.time;
             match self.groups.get(&due.key) {
                 Some(&id) => {
-                    {
-                        let slot = self.slots[id as usize].as_mut().expect("in memory");
-                        ensure!(slot.due.is_none(), "a due key given back was already scheduled again");
-                        slot.due = Some(time);
-                        if due.held {
-                            slot.saved_due = Some(time);
-                        }
+                    let slot = self.slots[id as usize].as_mut().expect("in memory");
+                    ensure!(slot.due.is_none(), "a due key given back was already scheduled again");
+                    slot.due = Some(time);
+                    if due.held {
+                        slot.saved_due = Some(time);
                     }
-                    // A checkpoint writes only the groups changed since the last one: the
-                    // key's due time must be one of them, or a mid-step checkpoint would
-                    // store its group without the work still to do.
-                    self.touch(id);
+                    // A slot that was clean when it was taken had its due time written by
+                    // that checkpoint, and one that was dirty is written by the next; the
+                    // group itself is not rewritten by the give-back (the re-plan's
+                    // maintain does that for the chunk it runs).
                 }
                 None => {
                     ensure!(

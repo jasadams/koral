@@ -124,6 +124,24 @@ fn shapes() -> Vec<Shape> {
             ),
         },
         Shape {
+            name: "session window to GROUP BY on a computed key",
+            keyed: true,
+            script: format!(
+                "{SOURCE}{}
+                 CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n,
+                     SUM(v) AS total, STRING_AGG(CAST(v AS STRING), ',' ORDER BY v) AS str,
+                     FIRST_VALUE(v) AS first, NTH_VALUE(v, 2) AS second
+                   FROM events GROUP BY k, w;
+                 CREATE VIEW per AS SELECT UPPER(k) AS uk, COUNT(*) AS sessions, SUM(total) AS total,
+                     MIN(str) AS str, SUM(first) AS first, SUM(second) AS second
+                   FROM sessions GROUP BY UPPER(k);
+                 INSERT INTO out SELECT uk, sessions, total, str, first, second FROM per;",
+                "CREATE TABLE out (uk STRING, sessions BIGINT, total BIGINT, str STRING, first BIGINT, second BIGINT,
+                     PRIMARY KEY (uk) NOT ENFORCED)
+                   WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');"
+            ),
+        },
+        Shape {
             name: "window over window",
             keyed: true,
             script: format!(
@@ -267,7 +285,7 @@ fn run(job: &Job, mode: Mode, chunk: usize) -> Ran {
                     if restart {
                         // The checkpoint must hold the work the step had not done, so the
                         // restart's drain can finish it.
-                        ran.held |= stored_work(&store) > 0;
+                        ran.held |= stored_work(&store, w) > 0;
                         drop(store);
                         store = StateStore::open(dir.path()).unwrap();
                         pipeline = build(job);
@@ -283,9 +301,10 @@ fn run(job: &Job, mode: Mode, chunk: usize) -> Ran {
     ran
 }
 
-/// The unfinished work a checkpointed store holds: a GROUP BY's scheduled changes, here in
-/// any of the job's group tables, and any non-empty window snapshot.
-fn stored_work(store: &StateStore) -> usize {
+/// The unfinished work a checkpointed store holds at a step to `watermark`: due keys at
+/// or below it (a finished step's next changes are all above it), here in any of the job's
+/// group tables, and any non-empty window snapshot.
+fn stored_work(store: &StateStore, watermark: i64) -> usize {
     let mut due = 0;
     let mut tables = Vec::new();
     for insert in ["0.0", "0.0.s0", "0.0.s1", "0.0.s2"] {
@@ -294,7 +313,12 @@ fn stored_work(store: &StateStore) -> usize {
         }
     }
     for table in tables {
-        due += store.scan(&table).unwrap().len();
+        for (_, value) in store.scan(&table).unwrap() {
+            let time: [u8; 8] = value.as_slice().try_into().expect("an 8-byte due time");
+            if i64::from_be_bytes(time) <= watermark {
+                due += 1;
+            }
+        }
     }
     let windows = store
         .meta_keys("window/")

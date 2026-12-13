@@ -490,8 +490,10 @@ async fn a_step_over_many_keys_keeps_groups_and_pending_writes_within_the_cache_
         "the step held {} groups in memory",
         step.most_groups_in_memory
     );
-    // Each key's chunk writes its calendar group and due row, its sums group row and its
-    // MERGE target row: five writers, a few of which do not write for every key.
+    // At this point (after the chunk, before its hand-off and the checkpoint that
+    // follows) the overlay holds the MERGE target's rows; the group rows and due rows are
+    // added by that checkpoint's snapshot. The bound allows for every per-key writer
+    // whether measured before or after it, and the observed value is one chunk.
     assert!(
         step.most_pending_writes <= 5 * STEP_CHUNK_KEYS + 1_000,
         "the step held {} pending writes",
@@ -595,6 +597,43 @@ async fn a_step_with_empty_chunks_still_checkpoints_and_bounds_memory() {
         day.most_groups_in_memory <= 2 * (CACHE + STEP_CHUNK_KEYS),
         "the empty step held {} groups in memory",
         day.most_groups_in_memory
+    );
+}
+
+/// A batch that changes a GROUP BY but writes no row still reaches a checkpoint: a
+/// `HAVING` that hides every row must not leave the cache and the offsets unrecorded.
+#[tokio::test]
+async fn a_batch_that_writes_no_row_still_checkpoints() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("out"));
+    create_topic(&input, 1).await;
+    create_topic(&output, 1).await;
+    const KEYS: usize = 5_000;
+    // Five events for each key: no key can satisfy COUNT(*) < 4, so no row is written.
+    let mut all = Vec::new();
+    for _ in 0..5 {
+        all.extend(events(0, KEYS, D0 + HOUR));
+    }
+    produce(&client, &input, &all).await;
+    let script = format!(
+        "CREATE TABLE events (u STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TABLE out (u STRING, n BIGINT, PRIMARY KEY (u) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO out SELECT u, COUNT(*) AS n FROM events GROUP BY u HAVING COUNT(*) < 4;",
+        b = broker()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bounded(&script, dir.path(), STEP_CHUNK_KEYS).await;
+    assert_eq!(report.rows_read, 5 * KEYS as u64, "every event was read");
+    assert_eq!(report.rows_written, 0, "no key satisfies the HAVING");
+    assert!(
+        report.checkpoints > 0,
+        "the batch changed every group but the job never checkpointed: {report:?}"
     );
 }
 

@@ -189,7 +189,9 @@ fn kill(child: &mut std::process::Child) {
     child.wait().expect("wait for the child");
 }
 
-/// The last row written for each key, in key order.
+/// The last row written for each key, in key order. The key column is `u` in these
+/// jobs; the row's text is its values in the JSON's (sorted) field order, which is the
+/// same for both runs compared.
 fn keyed(rows: &[serde_json::Value]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for row in rows {
@@ -202,7 +204,12 @@ fn keyed(rows: &[serde_json::Value]) -> BTreeMap<String, String> {
             })
             .collect::<Vec<_>>()
             .join("|");
-        out.insert(row.values().next().unwrap().to_string(), text);
+        let key = row
+            .get("u")
+            .and_then(|value| value.as_str())
+            .expect("a u column")
+            .to_string();
+        out.insert(key, text);
     }
     out
 }
@@ -225,14 +232,30 @@ fn snapshot(dir: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The unfinished work a killed run's store holds: due keys of any of the job's group
-/// tables. A checkpoint taken inside a step stores the keys the step had not run.
-fn due_keys(dir: &Path) -> usize {
+/// The checkpoint's own source watermark (`watermarks/events/source`), which the start-up
+/// drain advances to and a parked key's due time is at or below.
+fn checkpoint_watermark(dir: &Path) -> Option<i64> {
+    let store = StateStore::open(dir).unwrap();
+    store
+        .meta("watermarks/events/source")
+        .unwrap()
+        .and_then(|bytes| serde_json::from_slice::<Option<i64>>(&bytes).unwrap())
+}
+
+/// The unfinished work a killed run's store holds at a step to `watermark`: due keys at
+/// or below it in any of the job's group tables. A checkpoint taken inside a step stores
+/// the keys the step had not run; a finished step's next changes are all above it.
+fn due_keys(dir: &Path, watermark: i64) -> usize {
     let store = StateStore::open(dir).unwrap();
     let mut due = 0;
     for insert in ["0.0", "0.0.s0", "0.0.s1", "0.0.1"] {
         for i in 0..8 {
-            due += store.scan(&format!("group/{insert}/{i}/due")).unwrap().len();
+            for (_, value) in store.scan(&format!("group/{insert}/{i}/due")).unwrap() {
+                let time: [u8; 8] = value.as_slice().try_into().expect("an 8-byte due time");
+                if i64::from_be_bytes(time) <= watermark {
+                    due += 1;
+                }
+            }
         }
     }
     due
@@ -304,9 +327,9 @@ async fn keyed_table(client: &Client, output: &str) -> BTreeMap<String, String> 
 
 /// The first few keys two keyed results differ on, so a failure names them instead of
 /// printing every row.
-fn assert_keyed(got: BTreeMap<String, String>, want: BTreeMap<String, String>, context: &str) {
+fn assert_keyed(got: &BTreeMap<String, String>, want: &BTreeMap<String, String>, context: &str) {
     let mut diffs: Vec<String> = Vec::new();
-    for (key, row) in &got {
+    for (key, row) in got {
         match want.get(key) {
             Some(other) if other == row => {}
             Some(other) => diffs.push(format!("{key}: {row} != {other}")),
@@ -358,17 +381,25 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
     let want = KEYS as i64 + 3 * CHUNK as i64 + random.below(CHUNK as u64) as i64;
     wait_rows(&client, &output, want, &mut child, "round A").await;
     kill(&mut child);
-    {
+    let offset = {
         let store = StateStore::open(dir.path()).unwrap();
-        let offsets = store.offsets().unwrap();
-        let offset = offsets.get("events").and_then(|p| p.get(&0)).copied().unwrap_or(0);
-        assert!(
-            offset > KEYS as i64,
-            "the checkpoint's offset {offset} is not past the tick at {KEYS}: no checkpoint was taken inside the step"
-        );
-        drop(store);
-        assert!(due_keys(dir.path()) > 0, "the checkpoint holds no unfinished due keys");
-    }
+        store
+            .offsets()
+            .unwrap()
+            .get("events")
+            .and_then(|p| p.get(&0))
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(
+        offset > KEYS as i64,
+        "the checkpoint's offset {offset} is not past the tick at {KEYS}: no checkpoint was taken inside the step"
+    );
+    let w = checkpoint_watermark(dir.path()).expect("the checkpoint stored its source watermark");
+    assert!(
+        due_keys(dir.path(), w) > 0,
+        "the checkpoint holds no unfinished due keys"
+    );
 
     // Round B: kill inside the restart's re-emit and drain.
     let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap().len();
@@ -409,8 +440,8 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
     )
     .await;
     assert_keyed(
-        keyed_table(&client, &output).await,
-        keyed_table(&client, &again_output).await,
+        &keyed_table(&client, &output).await,
+        &keyed_table(&client, &again_output).await,
         "the calendar job's rows",
     );
     assert_eq!(snapshot(dir.path()), snapshot(again.path()), "the snapshot's rows");
@@ -447,17 +478,25 @@ async fn a_step_that_checkpoints_mid_way_leaves_the_other_insert_s_batch_for_the
     let want = KEYS as i64 + 3 * CHUNK as i64 + random.below(CHUNK as u64) as i64;
     wait_rows(&client, &first, want, &mut child, "two INSERTs").await;
     kill(&mut child);
-    {
+    let offset = {
         let store = StateStore::open(dir.path()).unwrap();
-        let offsets = store.offsets().unwrap();
-        let offset = offsets.get("events").and_then(|p| p.get(&0)).copied().unwrap_or(0);
-        assert!(
-            offset > KEYS as i64,
-            "the checkpoint's offset {offset} is not past the whole batch: no checkpoint was taken inside the first step"
-        );
-        drop(store);
-        assert!(due_keys(dir.path()) > 0, "the checkpoint holds no unfinished due keys");
-    }
+        store
+            .offsets()
+            .unwrap()
+            .get("events")
+            .and_then(|p| p.get(&0))
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(
+        offset > KEYS as i64,
+        "the checkpoint's offset {offset} is not past the whole batch: no checkpoint was taken inside the first step"
+    );
+    let w = checkpoint_watermark(dir.path()).expect("the checkpoint stored its source watermark");
+    assert!(
+        due_keys(dir.path(), w) > 0,
+        "the checkpoint holds no unfinished due keys"
+    );
 
     // The restart finishes both INSERTs' steps and replays the batch they may not have
     // processed.
@@ -477,18 +516,22 @@ async fn a_step_that_checkpoints_mid_way_leaves_the_other_insert_s_batch_for_the
         &again_first,
     )
     .await;
+    let first_rows = keyed_table(&client, &first).await;
+    let second_rows = keyed_table(&client, &second).await;
     assert_keyed(
-        keyed_table(&client, &first).await,
-        keyed_table(&client, &again_first).await,
+        &first_rows,
+        &keyed_table(&client, &again_first).await,
         "the first INSERT's rows",
     );
     assert_keyed(
-        keyed_table(&client, &second).await,
-        keyed_table(&client, &again_second).await,
+        &second_rows,
+        &keyed_table(&client, &again_second).await,
         "the second INSERT's rows",
     );
     assert!(
-        keyed_table(&client, &first).await.len() > KEYS,
-        "both INSERTs wrote the tick's key"
+        first_rows.contains_key("tick") && second_rows.contains_key("tick"),
+        "both INSERTs wrote the tick's key (first {}, second {})",
+        first_rows.contains_key("tick"),
+        second_rows.contains_key("tick")
     );
 }

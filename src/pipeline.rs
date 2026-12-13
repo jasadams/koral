@@ -1076,6 +1076,10 @@ impl<'a> Step<'a> {
                                 .map(Key::from)
                                 .collect();
                             let mut chunks = taken.taken.chunks(&order, bounds);
+                            // Every operator that hands rows on reaches the side's result
+                            // key through key_source; a side whose key does not trace is
+                            // OneChunk (plan_step_chunks) and never takes this path, so a
+                            // result key's work cannot fall outside its chunk.
                             ensure!(
                                 chunks.iter().enumerate().all(|(j, work)| j == which || work.is_empty()),
                                 "a side of a join made a step's work due outside the chunk of the keys that made it due"
@@ -2230,8 +2234,12 @@ impl Pipeline {
         }
     }
 
-    /// Give work a step took for `op` back to its operator. Empty work is skipped.
+    /// Give work a step took for `op` back to its operator. Empty work is skipped, so a
+    /// placeholder of any kind is harmless.
     fn give_back(&mut self, op: usize, work: Work) -> Result<()> {
+        if work.is_empty() {
+            return Ok(());
+        }
         match work {
             Work::Due(due) => match &mut self.ops[op] {
                 Op::Group(group) => group.give_back(due),
@@ -4439,6 +4447,136 @@ mod tests {
             .unwrap();
         let row = (0..keys.len()).find(|&r| keys.value(r) == key).expect("the key's row");
         evaluated.times.value(row)
+    }
+
+    /// Giving a step's due keys back leaves the schedule exactly as it was: a second take
+    /// returns the same keys and times, and so does a take after the checkpoint and a
+    /// restore (the keys out of memory keep the times the store holds).
+    #[tokio::test]
+    async fn due_keys_given_back_are_taken_again_the_same_in_memory_and_after_a_restore() {
+        const HOUR: i64 = 3_600_000;
+        /// 2026-12-10 00:00 UTC.
+        const D0: i64 = 1_796_860_800_000;
+        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (k STRING, today BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');";
+        let insert = "INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE())
+             FROM events GROUP BY k;";
+        let w = D0 + 24 * HOUR;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut pipe = build_in(tables, insert).await;
+        // No group stays in memory: the take reads the stored schedule (held keys).
+        pipe.set_group_cache(0);
+        pipe.process(
+            event_rows(&[("a", 1, D0 + 10 * HOUR), ("b", 1, D0 + 10 * HOUR)]),
+            &mut store,
+        )
+        .unwrap();
+        let meta = pipe.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        let i = pipe.ops.iter().position(|op| matches!(op, Op::Group(_))).unwrap();
+        let Op::Group(group) = &mut pipe.ops[i] else {
+            unreachable!()
+        };
+        let due = group.take_due(w);
+        assert_eq!(due.len(), 2, "both keys are due");
+        assert!(due.iter().all(|due| due.held), "both keys come from the store");
+        group.give_back(due.clone()).unwrap();
+        assert_eq!(group.take_due(w), due, "the in-memory schedule is unchanged");
+        group.give_back(due.clone()).unwrap();
+        let meta = pipe.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+
+        // A fresh pipeline sees the same keys and times from the store.
+        let mut fresh = build_in(tables, insert).await;
+        fresh.set_group_cache(0);
+        fresh.restore(&store).unwrap();
+        let j = fresh.ops.iter().position(|op| matches!(op, Op::Group(_))).unwrap();
+        let Op::Group(group) = &mut fresh.ops[j] else {
+            unreachable!()
+        };
+        let mut again = group.take_due(w);
+        let mut want = due;
+        let order = |due: &group::Due| (due.key.to_vec(), due.time);
+        again.sort_by_key(order);
+        want.sort_by_key(order);
+        assert_eq!(again, want, "the restored schedule is the same");
+    }
+
+    /// Windows given back close again the same: a session key whose later session is still
+    /// open is re-inserted at its start, the snapshot keeps the order, and the restored
+    /// pipeline emits the rows an unparked one did.
+    #[tokio::test]
+    async fn closed_windows_given_back_close_again_the_same() {
+        const MIN: i64 = 60_000;
+        /// 2026-12-10 00:00 UTC.
+        const D0: i64 = 1_796_860_800_000;
+        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (k STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');";
+        let insert = "CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+             FROM events GROUP BY k, w;
+             INSERT INTO out SELECT k, w.start, w.end, n FROM sessions;";
+        // Each key has two sessions: the first closes at the step, the second stays open.
+        let events = event_rows(&[
+            ("a", 1, D0 + 5 * MIN),
+            ("a", 2, D0 + 50 * MIN),
+            ("b", 1, D0 + 5 * MIN),
+            ("b", 2, D0 + 50 * MIN),
+        ]);
+        let w = D0 + 61 * MIN;
+        let collect = |batches: &mut Vec<RecordBatch>, changes: Vec<Changes>| {
+            batches.extend(changes.into_iter().map(|change| change.batch));
+        };
+
+        // The same step with no park, one key a chunk.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut plain = build_in(tables, insert).await;
+        plain.set_chunk_keys(1);
+        plain.process(events.clone(), &mut store).unwrap();
+        let mut want = Vec::new();
+        let mut step = plain.advance(w, &mut store).unwrap();
+        while let Some(chunk) = step.chunk().unwrap() {
+            collect(&mut want, chunk);
+        }
+        assert!(!want.is_empty(), "the step closes a window");
+
+        // Run one chunk, give the rest back, checkpoint, restore, and finish.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut parked = build_in(tables, insert).await;
+        parked.set_chunk_keys(1);
+        parked.process(events, &mut store).unwrap();
+        let mut got = Vec::new();
+        let mut step = parked.advance(w, &mut store).unwrap();
+        collect(&mut got, step.chunk().unwrap().expect("a chunk"));
+        step.park().unwrap();
+        let meta = parked.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        drop(parked);
+        let mut again = build_in(tables, insert).await;
+        again.set_chunk_keys(1);
+        again.restore(&store).unwrap();
+        let mut step = again.advance(w, &mut store).unwrap();
+        while let Some(chunk) = step.chunk().unwrap() {
+            collect(&mut got, chunk);
+        }
+        let schema = want[0].schema();
+        assert_eq!(
+            concat_batches(&schema, &want).unwrap(),
+            concat_batches(&schema, &got).unwrap(),
+            "the rows of the parked, restored step"
+        );
     }
 
     /// A restarted pipeline reads its first batch at the restored watermark, not at the

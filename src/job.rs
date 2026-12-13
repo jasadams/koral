@@ -200,7 +200,15 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     // On state whose steps all finished, there is no work at or below the restored
     // watermark, so this only sets the watermarks.
     for source in &sources {
-        let Some(watermark) = source.watermark() else {
+        // The checkpoint's own source watermark, so a partition added while the job was
+        // down (which lowers the live watermark to MIN) does not skip the drain. State
+        // written before this key existed falls back to the live watermark.
+        let stored = store
+            .meta(&source_watermark_key(&source.table))?
+            .map(|bytes| serde_json::from_slice::<Option<i64>>(&bytes))
+            .transpose()?;
+        let watermark = stored.unwrap_or_else(|| source.watermark());
+        let Some(watermark) = watermark else {
             continue;
         };
         for p in 0..pipelines.len() {
@@ -330,6 +338,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             Err(e) => return Err(e),
         };
         progress.report.rows_read += rows.batch.num_rows() as u64;
+        // The batch changed state even when it writes no row (a group whose row the sink
+        // already holds, or a key a HAVING keeps out): it must still reach a checkpoint,
+        // or the cache and the offsets would wait for a later batch that writes one.
+        progress.dirty = true;
         let watermark = source.watermark();
         let table = source.table.clone();
         // Every pipeline on the source runs the batch before any of their steps: a
@@ -479,6 +491,10 @@ fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut S
     let mut meta = Vec::new();
     for source in sources {
         meta.push((watermark_key(&source.table), serde_json::to_vec(&source.watermarks)?));
+        // The step drain target: the source watermark this checkpoint recorded, which a
+        // partition added while the job is down would otherwise lower to MIN.
+        let at = source.watermark();
+        meta.push((source_watermark_key(&source.table), serde_json::to_vec(&at)?));
     }
     for pipeline in pipelines.iter_mut() {
         meta.extend(pipeline.snapshot(store)?);
@@ -514,11 +530,10 @@ async fn checkpoint_now(
 /// next is computed, and between chunks the job checkpoints when one is due (the interval
 /// has passed, or a GROUP BY is over its cache), parking the step first and resuming it
 /// after. The same function drains a checkpoint's unfinished step at start-up, before any
-/// input is read; the source watermark it is given is the one the checkpoint restored, so
-/// that drain is only exact when the topic's partitions have not changed since (a new
-/// partition starts without a watermark, which holds the source's watermark down to the
-/// beginning of time and makes the drain a no-op; the replayed input still computes the
-/// same rows).
+/// input is read; its caller gives it the source watermark the checkpoint stored, not the
+/// live one, so a partition added while the job was down (which lowers the live watermark
+/// to the beginning of time) does not skip the drain. A source whose state predates that
+/// key falls back to its live watermark.
 async fn run_step(
     p: usize,
     watermark: i64,
@@ -565,6 +580,11 @@ async fn run_step(
 
 fn watermark_key(table: &str) -> String {
     format!("watermarks/{table}")
+}
+
+/// The source watermark a checkpoint recorded, which the start-up drain advances to.
+fn source_watermark_key(table: &str) -> String {
+    format!("watermarks/{table}/source")
 }
 
 /// Refuse to resume when the stored operator state does not belong to this job's
