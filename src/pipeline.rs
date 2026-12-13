@@ -4467,10 +4467,30 @@ mod tests {
         let insert = "INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE())
              FROM events GROUP BY k;";
         let w = D0 + 24 * HOUR;
+        // A key in memory: take, give back, take gives the same items, untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut memory = build_in(tables, insert).await;
+        memory
+            .process(
+                event_rows(&[("a", 1, D0 + 10 * HOUR), ("b", 1, D0 + 10 * HOUR)]),
+                &mut store,
+            )
+            .unwrap();
+        let i = memory.ops.iter().position(|op| matches!(op, Op::Group(_))).unwrap();
+        let Op::Group(group) = &mut memory.ops[i] else {
+            unreachable!()
+        };
+        let due = group.take_due(w);
+        assert_eq!(due.len(), 2, "both keys are due in memory");
+        assert!(due.iter().all(|due| !due.held), "both groups are in memory");
+        group.give_back(due.clone()).unwrap();
+        assert_eq!(group.take_due(w), due, "the in-memory take is unchanged");
+
+        // No group stays in memory: the take reads the stored schedule (held keys).
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         let mut pipe = build_in(tables, insert).await;
-        // No group stays in memory: the take reads the stored schedule (held keys).
         pipe.set_group_cache(0);
         pipe.process(
             event_rows(&[("a", 1, D0 + 10 * HOUR), ("b", 1, D0 + 10 * HOUR)]),
@@ -4506,6 +4526,10 @@ mod tests {
         again.sort_by_key(order);
         want.sort_by_key(order);
         assert_eq!(again, want, "the restored schedule is the same");
+        // The in-memory `held` branch (a held key whose group was loaded after the take)
+        // has no reachable test path: no operator between a take and a park loads a later
+        // chunk's group, so the group is either still out of memory or dirty from a chunk
+        // that ran; give_back handles both.
     }
 
     /// Windows given back close again the same: a session key whose later session is still

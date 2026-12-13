@@ -206,8 +206,16 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         let stored = store
             .meta(&source_watermark_key(&source.table))?
             .map(|bytes| serde_json::from_slice::<Option<i64>>(&bytes))
-            .transpose()?;
-        let watermark = stored.unwrap_or_else(|| source.watermark());
+            .transpose()?
+            .flatten();
+        // A stored end of time is a bounded source that was finished; if records were
+        // added since, it is no longer finished and the drain must not pin the pipeline
+        // at MAX (no window would close again). The live watermark is then the target.
+        // A stored end of time is a bounded source that was finished; if records were
+        // added since, it is no longer finished and the drain must not pin the pipeline
+        // at MAX (no window would close again). The live watermark is then the target.
+        let stored = stored.filter(|watermark| *watermark != i64::MAX || source.finished());
+        let watermark = stored.or_else(|| source.watermark());
         let Some(watermark) = watermark else {
             continue;
         };
@@ -491,9 +499,27 @@ fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut S
     let mut meta = Vec::new();
     for source in sources {
         meta.push((watermark_key(&source.table), serde_json::to_vec(&source.watermarks)?));
-        // The step drain target: the source watermark this checkpoint recorded, which a
-        // partition added while the job is down would otherwise lower to MIN.
-        let at = source.watermark();
+        // The step drain target: the highest source watermark a checkpoint has recorded.
+        // It only moves up, so a checkpoint taken during a drain (whose live watermark a
+        // partition added while the job was down holds at MIN) keeps the parked step's W.
+        // A stored MAX is a finished bounded source's end of time; if records were added
+        // since, the source is no longer finished and the live watermark is the one to
+        // use, or the pipeline would stay advanced to MAX and never close a window again.
+        let previous = store
+            .meta(&source_watermark_key(&source.table))?
+            .map(|bytes| serde_json::from_slice::<Option<i64>>(&bytes))
+            .transpose()?
+            .flatten();
+        let at = match source.watermark() {
+            None => previous,
+            Some(live) => {
+                let base = match previous {
+                    Some(previous) if previous != i64::MAX || source.finished() => previous,
+                    _ => live,
+                };
+                Some(base.max(live))
+            }
+        };
         meta.push((source_watermark_key(&source.table), serde_json::to_vec(&at)?));
     }
     for pipeline in pipelines.iter_mut() {

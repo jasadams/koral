@@ -628,12 +628,84 @@ async fn a_batch_that_writes_no_row_still_checkpoints() {
         b = broker()
     );
     let dir = tempfile::tempdir().unwrap();
-    let report = run_bounded(&script, dir.path(), STEP_CHUNK_KEYS).await;
+    // A cache below the key count: the cache rule must checkpoint a batch that wrote no
+    // row, or the groups would grow past it with nothing trimming them.
+    let config = config_with(dir.path(), 3_600_000, STEP_CHUNK_KEYS, 1_000);
+    let job = koral::plan(&script).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let report = koral::run(job, &config, stopped).await.unwrap();
     assert_eq!(report.rows_read, 5 * KEYS as u64, "every event was read");
     assert_eq!(report.rows_written, 0, "no key satisfies the HAVING");
     assert!(
-        report.checkpoints > 0,
-        "the batch changed every group but the job never checkpointed: {report:?}"
+        report.checkpoints >= 1,
+        "the batch changed every group but the job did not checkpoint and trim: {report:?}"
+    );
+}
+
+/// A completed bounded run checkpoints the end of time; records added after it must
+/// still be processed and their windows closed on the next run, not suppressed by the
+/// pipeline watermark left at MAX.
+#[tokio::test]
+async fn a_restart_after_a_finished_bounded_run_reads_records_added_later() {
+    use datafusion::arrow::datatypes::DataType;
+    let client = Client::new(&broker());
+    let (input, updates) = (topic("events"), topic("updates"));
+    create_topic(&input, 1).await;
+    create_topic(&updates, 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    // First wave: one session per key, then the bounded source finishes and its end of
+    // time closes every session.
+    produce(&client, &input, &events(0, KEYS, D0 + HOUR)).await;
+    run_bounded(&session_job(&input, &updates), dir.path(), STEP_CHUNK_KEYS).await;
+    assert_eq!(
+        keyed_table(&client, &updates).await.len(),
+        KEYS,
+        "the first wave's keys are written"
+    );
+    // Second wave: new keys, appended after the checkpoint.
+    produce(&client, &input, &events(KEYS, 2 * KEYS, D0 + 2 * HOUR)).await;
+    run_bounded(&session_job(&input, &updates), dir.path(), STEP_CHUNK_KEYS).await;
+
+    // A fresh run over both waves is the comparison.
+    let (again_input, again_updates) = (topic("events"), topic("updates"));
+    create_topic(&again_input, 1).await;
+    create_topic(&again_updates, 1).await;
+    let mut all = events(0, KEYS, D0 + HOUR);
+    all.extend(events(KEYS, 2 * KEYS, D0 + 2 * HOUR));
+    produce(&client, &again_input, &all).await;
+    let again = tempfile::tempdir().unwrap();
+    run_bounded(
+        &session_job(&again_input, &again_updates),
+        again.path(),
+        STEP_CHUNK_KEYS,
+    )
+    .await;
+    // The MERGE's action differs by history (a key the first run inserted is updated by
+    // the second), so compare the row's values: its key, sessions and average.
+    let values = |rows: BTreeMap<String, String>| {
+        rows.into_iter()
+            .map(|(key, row)| {
+                let fields: Vec<&str> = row.split('|').collect();
+                (key, format!("{}|{}|{}", fields[0], fields[2], fields[3]))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let got = values(keyed_table(&client, &updates).await);
+    let want = values(keyed_table(&client, &again_updates).await);
+    let diff: Vec<_> = got
+        .iter()
+        .filter(|(k, v)| want.get(*k) != Some(*v))
+        .take(3)
+        .map(|(k, v)| (k.clone(), v.clone(), want.get(k).cloned()))
+        .collect();
+    assert_eq!(
+        got, want,
+        "every key's final row, including the keys added after the first run finished; first differences: {diff:?}"
+    );
+    assert_eq!(
+        snapshot(dir.path(), &[DataType::Utf8, DataType::Int64, DataType::Float64]),
+        snapshot(again.path(), &[DataType::Utf8, DataType::Int64, DataType::Float64]),
+        "the snapshot's rows"
     );
 }
 
