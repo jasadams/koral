@@ -2002,6 +2002,9 @@ impl Pipeline {
                     None => rows.batch.clone(),
                 };
                 let (batch, kept) = lookup.run(&rows.batch, &eval, store, true)?;
+                // An inner lookup is `OneChunk` (`needed_columns` refuses it), so this
+                // walk cannot see one; the mask and row-count guards keep a future key
+                // path from misaligning the items if it ever does.
                 if kept.is_some() || batch.num_rows() != rows.batch.num_rows() {
                     bail!("a lookup between a window and its key dropped rows a step cannot key");
                 }
