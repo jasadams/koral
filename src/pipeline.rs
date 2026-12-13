@@ -897,10 +897,11 @@ fn split_by_keys<T>(items: Vec<(Key, T)>, chunk_keys: usize) -> Vec<Vec<T>> {
 }
 
 /// Pad a key-only batch to the full output schema of the operator that produced it: the
-/// key columns keep their values, and the rest (a window's value and aggregates, a
-/// GROUP BY's aggregates) are typed nulls. A projection or lookup after the operator then
-/// evaluates against the schema it was planned on; a key or filter that needs one of those
-/// values is refused before this (`OneChunk`), so a null there is never read as a value.
+/// key columns keep their values, and the rest (a window's aggregates, a GROUP BY's
+/// aggregates) are typed nulls. A projection or lookup after the operator then evaluates
+/// against the schema it was planned on; a key that needs one of those values is refused
+/// before this (`OneChunk`), and a filter on the key path is refused too, so a null there
+/// is never read as a value.
 fn pad_key_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let n = batch.num_rows();
     let mut fields: Vec<_> = batch
@@ -1832,7 +1833,6 @@ impl Pipeline {
         for i in (producer + 1..at).rev() {
             let mut next = Vec::new();
             match &self.ops[i] {
-                Op::Filter(_) => next = cols,
                 Op::Project { exprs, .. } => {
                     for &c in &cols {
                         next.extend(expr_columns(exprs.get(c)?));
@@ -1896,24 +1896,26 @@ impl Pipeline {
     }
 
     /// How the rows a producer hands on give the key of the keyed result they end in, or
-    /// why a step cannot read it from them.
+    /// why a step cannot read it from them. A key evaluated through later operators runs
+    /// on batches padded to each operator's planned schema (see [`pad_key_batch`]), so
+    /// every path that lets it read a padded column must be `OneChunk`.
     fn key_source(&self, producer: usize) -> KeySource {
         let Some(at) = self.terminal_after(producer) else {
             return KeySource::Own;
         };
         let width = self.op_key_types(producer).len();
-        // A filter selects rows by columns a key-only batch does not carry (a window's
-        // aggregate, for example), so the keys it would make due are not the rows that
-        // reach the result. Run such a step as one batch, as main does.
-        if (producer + 1..at).any(|i| matches!(self.ops[i], Op::Filter(_))) {
-            return KeySource::OneChunk(
-                "a filter between the operator and its key cannot be read from its due keys".to_string(),
-            );
-        }
         if let Some(columns) = self.trace_key_columns(producer, at)
             && columns.iter().all(|&c| c < width)
         {
             return KeySource::Columns(at, columns);
+        }
+        // A key evaluated from the rows cannot be evaluated through a filter: the filter
+        // selects rows by columns a key-only batch does not carry (a window's aggregate,
+        // for example). Run such a step as one batch, as main does. A key read from the
+        // operator's own key columns above is unaffected: the filter runs on the real
+        // rows when the chunk does.
+        if (producer + 1..at).any(|i| matches!(self.ops[i], Op::Filter(_))) {
+            return KeySource::OneChunk("a filter between the operator and a key evaluated from its rows".to_string());
         }
         let producer_group = matches!(self.ops[producer], Op::Group(_));
         // A GROUP BY's due values are only its key row: a lookup over its aggregates
@@ -1962,8 +1964,10 @@ impl Pipeline {
     }
 
     /// Run one operator between a producer and its terminal GROUP BY in the key's
-    /// evaluation, keeping `alive` (the original row of each row still in `rows`).
-    fn key_step(&mut self, i: usize, rows: &mut Rows, alive: &mut Vec<usize>, store: &mut StateStore) -> Result<()> {
+    /// evaluation. The rows are padded to each operator's planned schema (see
+    /// [`pad_key_batch`]); a filter never reaches here, because `key_source` makes a step
+    /// with one run as one batch.
+    fn key_step(&mut self, i: usize, rows: &mut Rows, store: &mut StateStore) -> Result<()> {
         match &self.ops[i] {
             Op::Project { .. } | Op::Lookup(_) => {
                 let next = self.run_op(&self.ops[i], rows.clone(), store, false)?;
@@ -1972,31 +1976,8 @@ impl Pipeline {
                 }
                 *rows = next;
             }
-            Op::Filter(predicate) => {
-                let eval = match &rows.times {
-                    Some(times) => event_time::batch_with(&rows.batch, times)?,
-                    None => rows.batch.clone(),
-                };
-                let value = predicate.evaluate(&eval)?.into_array(rows.batch.num_rows())?;
-                let Some(mask) = value.as_any().downcast_ref::<BooleanArray>() else {
-                    bail!("WHERE condition is not a boolean");
-                };
-                *alive = alive
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(row, &at)| (mask.is_valid(row) && mask.value(row)).then_some(at))
-                    .collect();
-                let batch = filter_record_batch(&rows.batch, mask)?;
-                let times = match &rows.times {
-                    Some(times) => Some(int64(filter(times, mask)?)),
-                    None => None,
-                };
-                *rows = Rows {
-                    batch,
-                    times,
-                    watermarks: None,
-                    judged: None,
-                };
+            Op::Filter(_) => {
+                bail!("a filter between an operator and an evaluated key was not planned as one batch")
             }
             Op::Window(window) => {
                 let batch = window.key_batch(&rows.batch, rows.times.as_ref())?;
@@ -2067,24 +2048,14 @@ impl Pipeline {
                         watermarks: None,
                         judged: None,
                     };
-                    let mut alive: Vec<usize> = (0..block.len()).collect();
                     for i in producer + 1..at {
-                        self.key_step(i, &mut rows, &mut alive, store)?;
+                        self.key_step(i, &mut rows, store)?;
                     }
                     let Op::Group(group) = &self.ops[at] else {
                         unreachable!("a terminal key is a GROUP BY's")
                     };
                     keys.extend(group.encode_batch_keys(&rows.batch)?);
-                    let mut keep = vec![false; block.len()];
-                    for at in alive {
-                        keep[at] = true;
-                    }
-                    kept.extend(
-                        block
-                            .into_iter()
-                            .zip(keep)
-                            .filter_map(|(window, keep)| keep.then_some(window)),
-                    );
+                    kept.extend(block);
                 }
                 drop(rest);
                 *closed = kept;
@@ -2097,46 +2068,24 @@ impl Pipeline {
                 let keys: Vec<Key> = due.iter().map(|due| due.key.clone()).collect();
                 let decoded = producer_group.decode_keys(&keys)?;
                 let schema = producer_group.schema().clone();
-                let fields = schema
-                    .fields()
+                let key_fields = schema.fields()[..decoded.len()]
                     .iter()
                     .map(|field| field.as_ref().clone().with_nullable(true))
                     .collect::<Vec<_>>();
-                let mut columns: Vec<ArrayRef> = Vec::with_capacity(fields.len());
-                for (c, field) in fields.iter().enumerate() {
-                    match decoded.get(c) {
-                        Some(column) => columns.push(column.clone()),
-                        None => {
-                            columns.push(ScalarValue::new_default(field.data_type())?.to_array_of_size(keys.len())?)
-                        }
-                    }
-                }
-                let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+                let key_batch = RecordBatch::try_new(Arc::new(Schema::new(key_fields)), decoded)?;
                 let mut rows = Rows {
-                    batch,
+                    batch: pad_key_batch(key_batch, &schema)?,
                     times: None,
                     watermarks: None,
                     judged: None,
                 };
-                let mut alive: Vec<usize> = (0..keys.len()).collect();
                 for i in producer + 1..at {
-                    self.key_step(i, &mut rows, &mut alive, store)?;
+                    self.key_step(i, &mut rows, store)?;
                 }
                 let Op::Group(group) = &self.ops[at] else {
                     unreachable!("a terminal key is a GROUP BY's")
                 };
                 let keys = group.encode_batch_keys(&rows.batch)?;
-                if alive.len() != due.len() {
-                    let mut keep = vec![false; due.len()];
-                    for i in alive {
-                        keep[i] = true;
-                    }
-                    *due = std::mem::take(due)
-                        .into_iter()
-                        .zip(keep)
-                        .filter_map(|(due, keep)| keep.then_some(due))
-                        .collect();
-                }
                 Ok(keys)
             }
         }

@@ -42,7 +42,9 @@ pub(super) struct Engine {
 /// after its warm-up. New keyspaces get a smaller memtable, and each checkpoint rotates
 /// the memtables it wrote, so an existing store's 64 MiB keyspaces are flushed instead of
 /// accumulating. fjall 3.1.13's total write-buffer cap is deprecated and unimplemented,
-/// so the journal is the DB-level bound it does apply.
+/// so the journal is the DB-level bound it does apply. `Keyspace::rotate_memtable` is
+/// marked test-only in fjall's docs (though it is public and the flush machinery's own
+/// path); re-check it on an upgrade.
 const MEMTABLE_BYTES: u64 = 16 * 1024 * 1024;
 const JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -131,9 +133,10 @@ impl Engine {
                 std::fs::remove_dir_all(&fresh)
                     .with_context(|| format!("remove the unfinished state store {}", fresh.display()))?;
             }
+            // This database only creates the keyspaces' metadata and is dropped before
+            // the rename; the real open below sets the journal bound.
             drop(
                 Database::builder(&fresh)
-                    .max_journaling_size(JOURNAL_BYTES)
                     .open()
                     .with_context(|| format!("create the state store {}", fresh.display()))?,
             );

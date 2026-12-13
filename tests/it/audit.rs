@@ -15,6 +15,14 @@ const OUT: &str = "CREATE TABLE out (a STRING, n BIGINT, PRIMARY KEY (a) NOT ENF
     WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
 const OUTN: &str = "CREATE TABLE out (a BIGINT, n BIGINT, PRIMARY KEY (a) NOT ENFORCED)
     WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
+const OUT3: &str = "CREATE TABLE out (a STRING, n BIGINT, t BIGINT, PRIMARY KEY (a) NOT ENFORCED)
+    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
+const OUT4: &str =
+    "CREATE TABLE out (uk STRING, hours BIGINT, total BIGINT, strs STRING, PRIMARY KEY (uk) NOT ENFORCED)
+    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
+const OUT5: &str =
+    "CREATE TABLE out (uk STRING, today BIGINT, hours BIGINT, total BIGINT, strs STRING, PRIMARY KEY (uk) NOT ENFORCED)
+    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
 
 /// The last row written for each key: main's rows for a key, whatever their order.
 fn latest(rows: &[String]) -> BTreeMap<String, String> {
@@ -390,15 +398,6 @@ async fn a_join_side_with_window_and_calendar_work_at_one_watermark_runs_in_chun
     }
 }
 
-const OUT3: &str = "CREATE TABLE out (a STRING, n BIGINT, t BIGINT, PRIMARY KEY (a) NOT ENFORCED)
-    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
-const OUT4: &str =
-    "CREATE TABLE out (uk STRING, hours BIGINT, total BIGINT, strs STRING, PRIMARY KEY (uk) NOT ENFORCED)
-    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
-const OUT5: &str =
-    "CREATE TABLE out (uk STRING, today BIGINT, hours BIGINT, total BIGINT, strs STRING, PRIMARY KEY (uk) NOT ENFORCED)
-    WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');";
-
 /// A filter after a window reads its aggregate, which a key-only batch does not carry:
 /// main runs it, and the step runs as one batch (logged), with main's rows (not the empty
 /// result a filter on the key batch's missing column gave).
@@ -484,9 +483,12 @@ async fn a_join_with_a_filter_after_a_window_runs_as_one_batch_with_main_s_rows(
         ]),
         "main's rows"
     );
+    // The side's key is a column of the producer's rows, read from its own key columns:
+    // the filter is applied to the real rows when the chunk runs, so the step stays
+    // chunked (narrowing the one-batch rule to evaluated keys).
     assert!(
-        pipeline.unchunked_reason().is_some(),
-        "the filter makes the side one batch"
+        pipeline.unchunked_reason().is_none(),
+        "a column key with a filter still chunks"
     );
 }
 
