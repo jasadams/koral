@@ -19,6 +19,7 @@ mod merge_changes;
 mod nth_value;
 mod replay;
 mod sessions;
+mod steps;
 mod window_batching;
 mod windows;
 

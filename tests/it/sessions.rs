@@ -241,6 +241,7 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
         cores: std::thread::available_parallelism()
             .map(|cores| cores.get())
             .unwrap_or(1),
+        chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
     }
 }
 

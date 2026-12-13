@@ -1,7 +1,7 @@
 //! `NTH_VALUE(x, n ORDER BY y)` keeps its ordering: the nth value in `y` order, ties in
 //! arrival order, in session and tumbling windows and in a continuously updated `GROUP BY`.
 
-use crate::windows::{MIN, pipeline, text};
+use crate::windows::{MIN, advance, pipeline, text};
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use koral::pipeline::Rows;
@@ -78,7 +78,7 @@ async fn session_windows_take_the_nth_value_in_order_by_order() {
     let mut store = StateStore::open(dir.path()).unwrap();
     // A batch's rows are added as a run; the order keys decide, not arrival.
     pipeline.process(events(OUT_OF_ORDER), &mut store).unwrap();
-    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), [EXPECTED]);
+    assert_eq!(advance(&mut pipeline, i64::MAX, &mut store), [EXPECTED]);
 }
 
 #[tokio::test]
@@ -87,7 +87,7 @@ async fn tumbling_windows_take_the_nth_value_in_order_by_order() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     pipeline.process(events(OUT_OF_ORDER), &mut store).unwrap();
-    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), [EXPECTED]);
+    assert_eq!(advance(&mut pipeline, i64::MAX, &mut store), [EXPECTED]);
 }
 
 /// A checkpointed window keeps the ordering of the rows it already holds.
@@ -105,7 +105,7 @@ async fn window_nth_value_with_order_by_survives_a_restart() {
     let mut pipeline = pipeline(&script("SESSION(INTERVAL '30 minutes')")).await.unwrap();
     pipeline.restore(&store).unwrap();
     pipeline.process(events(&OUT_OF_ORDER[2..]), &mut store).unwrap();
-    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), [EXPECTED]);
+    assert_eq!(advance(&mut pipeline, i64::MAX, &mut store), [EXPECTED]);
 }
 
 const GROUPED: &str = "CREATE TABLE out (k STRING, n BIGINT, n2 BIGINT, n2_desc BIGINT, no_order BIGINT,
@@ -330,7 +330,7 @@ async fn a_rolling_range_takes_the_nth_value_in_order_by_order() {
         .unwrap();
     assert_eq!(text(&out), ["a|100"]);
     // On the third day yesterday's pane is out of range: only one row is left.
-    assert_eq!(text(&pipeline.advance(3 * DAY, &mut store).unwrap()), ["a|NULL"]);
+    assert_eq!(advance(&mut pipeline, 3 * DAY, &mut store), ["a|NULL"]);
 }
 
 mod broker {

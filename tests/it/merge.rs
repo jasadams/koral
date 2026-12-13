@@ -253,6 +253,7 @@ async fn a_state_table_shared_by_two_inserts_is_refused() {
         cores: std::thread::available_parallelism()
             .map(|cores| cores.get())
             .unwrap_or(1),
+        chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
     };
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let err = koral::run(job, &config, stopped).await.unwrap_err();

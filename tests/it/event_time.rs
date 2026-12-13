@@ -1,6 +1,6 @@
 //! `EVENT_TIMESTAMP()` and `EVENT_DATE()`, run directly on rows (no broker).
 
-use crate::windows::{MIN, SOURCE, pipeline, rows, text};
+use crate::windows::{MIN, SOURCE, advance, pipeline, rows, text};
 use koral::state::StateStore;
 
 const OUT: &str = "CREATE TABLE out (k STRING, at TIMESTAMP(3), day DATE)
@@ -86,7 +86,7 @@ async fn a_window_aggregates_its_events_times() {
         )
         .unwrap();
     // One session over both days: COUNT(DISTINCT) does not split it by date.
-    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|2"]);
+    assert_eq!(advance(&mut pipeline, i64::MAX, &mut store), ["a|2"]);
 }
 
 #[tokio::test]

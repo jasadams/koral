@@ -1,7 +1,7 @@
 //! Calendar maintenance: rolling time ranges in a continuously updated GROUP BY, kept
 //! current as event time passes, including for keys with no new events (no broker).
 
-use crate::windows::{MIN, SOURCE, pipeline, rows, text};
+use crate::windows::{MIN, SOURCE, advance, pipeline, rows, text};
 use koral::state::StateStore;
 
 const HOUR: i64 = 60 * MIN;
@@ -35,15 +35,15 @@ async fn day_ranges_age_for_keys_with_no_new_events() {
         .unwrap();
     assert_eq!(text(&out), ["a|2|2|2|3", "b|1|1|1|5"]);
     // Nothing changes before midnight.
-    assert!(text(&pipeline.advance(D0 + 20 * HOUR, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, D0 + 20 * HOUR, &mut store).is_empty());
     // Past midnight, without any new event: "today" falls to 0 for both.
     assert_eq!(
-        text(&pipeline.advance(D0 + DAY + 5 * HOUR, &mut store).unwrap()),
+        advance(&mut pipeline, D0 + DAY + 5 * HOUR, &mut store),
         ["a|2|0|2|3", "b|1|0|1|5"]
     );
     // A week on, the week is empty too: COUNT is 0, SUM of no rows is NULL.
     assert_eq!(
-        text(&pipeline.advance(D0 + 7 * DAY, &mut store).unwrap()),
+        advance(&mut pipeline, D0 + 7 * DAY, &mut store),
         ["a|2|0|0|NULL", "b|1|0|0|NULL"]
     );
     // The lifetime total stays; a new event counts in its own day.
@@ -65,7 +65,7 @@ async fn scheduled_changes_survive_a_restart() {
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut pipeline = pipeline(&days()).await.unwrap();
     pipeline.restore(&store).unwrap();
-    assert_eq!(text(&pipeline.advance(D0 + DAY, &mut store).unwrap()), ["a|1|0|1|1"]);
+    assert_eq!(advance(&mut pipeline, D0 + DAY, &mut store), ["a|1|0|1|1"]);
 }
 
 #[tokio::test]
@@ -86,12 +86,9 @@ async fn keys_out_of_memory_keep_their_scheduled_changes() {
     pipeline.process(rows(&[("b", 3, D0 + 2 * HOUR)]), &mut store).unwrap();
     checkpoint(&mut pipeline, &mut store);
     // Each changes once at midnight: a read back for it, b with the schedule it kept.
-    assert_eq!(
-        text(&pipeline.advance(D0 + DAY, &mut store).unwrap()),
-        ["a|1|0|1|1", "b|2|0|2|5"]
-    );
+    assert_eq!(advance(&mut pipeline, D0 + DAY, &mut store), ["a|1|0|1|1", "b|2|0|2|5"]);
     checkpoint(&mut pipeline, &mut store);
-    assert!(text(&pipeline.advance(D0 + DAY + HOUR, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, D0 + DAY + HOUR, &mut store).is_empty());
 }
 
 /// The scheduled changes the store holds, over every GROUP BY of the job.
@@ -117,14 +114,11 @@ async fn changes_taken_for_keys_out_of_memory_leave_the_stored_schedule() {
     checkpoint(&mut pipeline, &mut store);
     assert_eq!(stored_changes(&store), 1);
     // Today ends: the next change is when the week ends.
-    pipeline.advance(D0 + DAY + HOUR, &mut store).unwrap();
+    advance(&mut pipeline, D0 + DAY + HOUR, &mut store);
     checkpoint(&mut pipeline, &mut store);
     assert_eq!(stored_changes(&store), 1);
     // The week ends: nothing is left to change.
-    assert_eq!(
-        text(&pipeline.advance(D0 + 8 * DAY, &mut store).unwrap()),
-        ["a|1|0|0|NULL"]
-    );
+    assert_eq!(advance(&mut pipeline, D0 + 8 * DAY, &mut store), ["a|1|0|0|NULL"]);
     checkpoint(&mut pipeline, &mut store);
     assert_eq!(stored_changes(&store), 0);
 }
@@ -151,7 +145,7 @@ async fn a_schedule_rebuilt_keeps_each_change_once() {
         let batch: Vec<(&str, i64, i64)> = keys.iter().map(|k| (k.as_str(), 1, D0 + minute * MIN)).collect();
         pipeline.process(rows(&batch), &mut store).unwrap();
     }
-    let out = text(&pipeline.advance(D0 + 45 * MIN, &mut store).unwrap());
+    let out = advance(&mut pipeline, D0 + 45 * MIN, &mut store);
     assert_eq!(out.len(), keys.len());
     let distinct: std::collections::BTreeSet<&String> = out.iter().collect();
     assert_eq!(distinct.len(), keys.len());
@@ -165,18 +159,18 @@ async fn conditions_on_results_flip_as_time_passes_and_having_deletes() {
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap();
     assert_eq!(text(&out), ["a|2026-12-10T00:00:00|true"]);
-    assert!(text(&pipeline.advance(D0 + 29 * MIN, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, D0 + 29 * MIN, &mut store).is_empty());
     // Thirty minutes after its last event, the key is no longer active...
     assert_eq!(
-        text(&pipeline.advance(D0 + 45 * MIN, &mut store).unwrap()),
+        advance(&mut pipeline, D0 + 45 * MIN, &mut store),
         ["a|2026-12-10T00:00:00|false"]
     );
     // ...and after an hour it leaves the result: the sink deletes it.
     assert_eq!(
-        text(&pipeline.advance(D0 + 2 * HOUR, &mut store).unwrap()),
+        advance(&mut pipeline, D0 + 2 * HOUR, &mut store),
         ["-a|2026-12-10T00:00:00|false"]
     );
-    assert!(text(&pipeline.advance(D0 + 3 * HOUR, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, D0 + 3 * HOUR, &mut store).is_empty());
     // It comes back with its next event.
     let out = pipeline.process(rows(&[("a", 1, D0 + 4 * HOUR)]), &mut store).unwrap();
     assert_eq!(text(&out), ["a|2026-12-10T04:00:00|true"]);
@@ -188,7 +182,7 @@ async fn a_late_event_counts_in_its_own_day_as_of_the_watermark() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     pipeline.process(rows(&[("a", 1, D0 + 2 * DAY)]), &mut store).unwrap();
-    pipeline.advance(D0 + 2 * DAY, &mut store).unwrap();
+    advance(&mut pipeline, D0 + 2 * DAY, &mut store);
     // An event two days behind the watermark: it counts in its own day (inside the
     // week), and the key is evaluated as of the watermark's day, not the event's.
     let mut late = rows(&[("a", 4, D0 + 10 * MIN)]);
@@ -551,7 +545,7 @@ mod broker {
 
 mod review {
     use super::{D0, DAY};
-    use crate::windows::{SOURCE, pipeline, rows, text};
+    use crate::windows::{SOURCE, advance, pipeline, rows, text};
     use koral::state::StateStore;
 
     fn sink(columns: &str) -> String {
@@ -576,7 +570,7 @@ mod review {
             text(&pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap()),
             ["a|1"]
         );
-        assert_eq!(text(&pipeline.advance(D0 + DAY, &mut store).unwrap()), ["-a|NULL"]);
+        assert_eq!(advance(&mut pipeline, D0 + DAY, &mut store), ["-a|NULL"]);
 
         // A key still in the result with a NULL there fails clearly.
         let kept = script.replace(
@@ -587,7 +581,9 @@ mod review {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap();
-        let err = pipeline.advance(D0 + DAY, &mut store).unwrap_err().to_string();
+        let err = crate::windows::try_advance(&mut pipeline, D0 + DAY, &mut store)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("NOT NULL"), "{err}");
     }
 
@@ -630,7 +626,7 @@ mod review {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap();
-        assert_eq!(text(&pipeline.advance(D0 + DAY, &mut store).unwrap()), ["a|NULL"]);
+        assert_eq!(advance(&mut pipeline, D0 + DAY, &mut store), ["a|NULL"]);
         let meta = pipeline.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
         assert_eq!(
@@ -655,6 +651,6 @@ mod review {
             text(&pipeline.process(rows(&[("a", 1, D0)]), &mut store).unwrap()),
             ["a|1|1"]
         );
-        assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|1|0"]);
+        assert_eq!(advance(&mut pipeline, i64::MAX, &mut store), ["a|1|0"]);
     }
 }

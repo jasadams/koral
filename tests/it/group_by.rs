@@ -1,6 +1,6 @@
 //! Continuously updated GROUP BY, run directly on rows (no broker).
 
-use crate::windows::{MIN, SOURCE, pipeline, rows, text};
+use crate::windows::{MIN, SOURCE, advance, pipeline, rows, text};
 use koral::state::StateStore;
 
 const OUT: &str = "CREATE TABLE out (
@@ -360,8 +360,8 @@ mod over_changes {
             .unwrap();
         assert_eq!(text(&out), ["a|3"]);
         // Day 1's events count through day 2 and not on day 3: both of a's values change.
-        assert!(text(&pipeline.advance(2 * DAY, &mut store).unwrap()).is_empty());
-        assert_eq!(text(&pipeline.advance(3 * DAY, &mut store).unwrap()), ["a|0"]);
+        assert!(advance(&mut pipeline, 2 * DAY, &mut store).is_empty());
+        assert_eq!(advance(&mut pipeline, 3 * DAY, &mut store), ["a|0"]);
     }
 
     /// The results of `select` over `counts` for each key, after each way of feeding the
@@ -476,7 +476,7 @@ mod over_changes {
             let meta = pipeline.snapshot(&mut store).unwrap();
             store.checkpoint(&Default::default(), &meta).unwrap();
             assert_eq!(
-                text(&pipeline.advance(3 * DAY, &mut store).unwrap()),
+                advance(&mut pipeline, 3 * DAY, &mut store),
                 ["a|1|2|0"],
                 "cache {cache}"
             );

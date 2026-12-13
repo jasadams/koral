@@ -116,6 +116,21 @@ pub(crate) fn text(changes: &[Changes]) -> Vec<String> {
     out
 }
 
+/// Every chunk of a step, as text: an error in any chunk is the step's.
+pub(crate) fn try_advance(pipe: &mut Pipeline, watermark: i64, store: &mut StateStore) -> koral::Result<Vec<String>> {
+    let mut step = pipe.advance(watermark, store)?;
+    let mut out = Vec::new();
+    while let Some(chunk) = step.chunk()? {
+        out.extend(text(&chunk));
+    }
+    Ok(out)
+}
+
+/// Every chunk of a step, as text.
+pub(crate) fn advance(pipe: &mut Pipeline, watermark: i64, store: &mut StateStore) -> Vec<String> {
+    try_advance(pipe, watermark, store).unwrap()
+}
+
 #[tokio::test]
 async fn sessions_close_when_the_watermark_passes_their_end() {
     let script = format!(
@@ -135,14 +150,14 @@ async fn sessions_close_when_the_watermark_passes_their_end() {
         .unwrap();
     assert!(text(&out).is_empty());
     // b's session ends at 35 min: closed when the watermark reaches 35 min - 1 ms.
-    assert!(text(&pipeline.advance(35 * MIN - 2, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, 35 * MIN - 2, &mut store).is_empty());
     assert_eq!(
-        text(&pipeline.advance(35 * MIN - 1, &mut store).unwrap()),
+        advance(&mut pipeline, 35 * MIN - 1, &mut store),
         ["b|1|10|10|1970-01-01T00:05:00|1970-01-01T00:35:00"]
     );
     // a ends at 50 min.
     assert_eq!(
-        text(&pipeline.advance(50 * MIN, &mut store).unwrap()),
+        advance(&mut pipeline, 50 * MIN, &mut store),
         ["a|2|3|1|1970-01-01T00:00:00|1970-01-01T00:50:00"]
     );
 }
@@ -173,17 +188,17 @@ async fn a_group_by_over_closed_sessions_keeps_per_key_figures_current() {
     );
     // b's session closes at 35 min, a's at 50 min.
     assert_eq!(
-        text(&pipeline.advance(35 * MIN - 1, &mut store).unwrap()),
+        advance(&mut pipeline, 35 * MIN - 1, &mut store),
         ["b|1|1.0|10|1970-01-01T00:35:00"]
     );
     assert_eq!(
-        text(&pipeline.advance(50 * MIN, &mut store).unwrap()),
+        advance(&mut pipeline, 50 * MIN, &mut store),
         ["a|1|2.0|3|1970-01-01T00:50:00"]
     );
     // A second session of a, one event, closes at 130 min: two sessions of 2 and 1 events.
     pipeline.process(rows(&[("a", 4, 100 * MIN)]), &mut store).unwrap();
     assert_eq!(
-        text(&pipeline.advance(130 * MIN, &mut store).unwrap()),
+        advance(&mut pipeline, 130 * MIN, &mut store),
         ["a|2|1.5|7|1970-01-01T02:10:00"]
     );
 }
@@ -210,7 +225,7 @@ async fn a_row_between_two_sessions_merges_them_and_only_rows_of_closed_windows_
         .unwrap();
     // b's session (0 to 30 min) closes; a's (0 to 70 min) stays open.
     assert_eq!(
-        text(&pipeline.advance(40 * MIN, &mut store).unwrap()),
+        advance(&mut pipeline, 40 * MIN, &mut store),
         ["b|1|1000|1970-01-01T00:00:00|1970-01-01T00:30:00"]
     );
     // Both rows are behind the watermark. a's joins its open session, as in Flink; b's
@@ -219,7 +234,7 @@ async fn a_row_between_two_sessions_merges_them_and_only_rows_of_closed_windows_
         .process(rows(&[("a", 100, 5 * MIN), ("b", 2000, 2 * MIN)]), &mut store)
         .unwrap();
     assert_eq!(
-        text(&pipeline.advance(i64::MAX, &mut store).unwrap()),
+        advance(&mut pipeline, i64::MAX, &mut store),
         ["a|4|107|1970-01-01T00:00:00|1970-01-01T01:10:00"]
     );
 }
@@ -244,11 +259,11 @@ async fn tumbling_windows_and_a_second_group_by_on_the_window() {
         )
         .unwrap();
     assert_eq!(
-        text(&pipeline.advance(10 * MIN, &mut store).unwrap()),
+        advance(&mut pipeline, 10 * MIN, &mut store),
         ["all|1970-01-01T00:00:00|2|11"]
     );
     assert_eq!(
-        text(&pipeline.advance(i64::MAX, &mut store).unwrap()),
+        advance(&mut pipeline, i64::MAX, &mut store),
         ["all|1970-01-01T00:10:00|1|4"]
     );
 }
@@ -280,7 +295,7 @@ async fn window_state_is_restored_and_a_changed_query_is_refused() {
     restored.restore(&store).unwrap();
     let mut store = store;
     restored.process(rows(&[("a", 1, 2 * MIN)]), &mut store).unwrap();
-    assert_eq!(text(&restored.advance(i64::MAX, &mut store).unwrap()), ["a|3"]);
+    assert_eq!(advance(&mut restored, i64::MAX, &mut store), ["a|3"]);
 
     let mut changed = pipeline(&script("20 minutes")).await.unwrap();
     let err = changed.restore(&store).unwrap_err().to_string();
@@ -361,7 +376,7 @@ async fn grouped_first_and_last_values_order_by_event_time_then_arrival() {
         .unwrap();
     // Earliest event time 5 min: rows 2 and 4, first arrival 2. Latest 10 min: rows 1 and
     // 3, latest arrival 3. Among rows 2 and 4, v DESC picks 4. ARRAY_AGG keeps arrival order.
-    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|2|3|4|1"]);
+    assert_eq!(advance(&mut pipeline, i64::MAX, &mut store), ["a|2|3|4|1"]);
 }
 
 /// A checkpoint in the middle of a window does not disturb it: DataFusion lets an
@@ -386,7 +401,7 @@ async fn a_checkpoint_does_not_disturb_open_windows() {
     let meta = pipeline.snapshot(&mut store).unwrap();
     store.checkpoint(&Default::default(), &meta).unwrap();
     pipeline.process(rows(&[("a", 3, 2 * MIN)]), &mut store).unwrap();
-    assert_eq!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()), ["a|3|1,2,3"]);
+    assert_eq!(advance(&mut pipeline, i64::MAX, &mut store), ["a|3|1,2,3"]);
 }
 
 /// A window's closes are held only where batching gives the same rows; with a window after
@@ -410,7 +425,7 @@ async fn a_window_after_a_window_closes_when_only_it_is_due() {
     // One row opens a first window [0, 30 min); advancing closes it, and the second
     // window over its emitted row [30 min - 1, 60 min - 1) stays open.
     pipeline.process(rows(&[("a", 1, 0)]), &mut store).unwrap();
-    assert!(text(&pipeline.advance(30 * MIN - 1, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, 30 * MIN - 1, &mut store).is_empty());
     // A row whose watermark has reached the end of time is a cut; the first window has
     // nothing left to close, so the second window must still be closed now.
     let mut batch = rows(&[("a", 2, 0)]);
@@ -449,7 +464,7 @@ async fn a_window_over_a_window_closes_as_its_rows_arrive() {
             &mut store,
         )
         .unwrap();
-    assert!(text(&pipeline.advance(0, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, 0, &mut store).is_empty());
     // The cut at 40 min closes a's first window, whose row opens a second window
     // [30 min - 1, 60 min - 1); the cut at 60 min must close that one in this batch.
     let out = pipeline
@@ -477,7 +492,7 @@ fn poll(
     let mut batch = rows(events);
     batch.watermarks = Some(Int64Array::from(watermarks.to_vec()));
     let mut out = text(&pipeline.process(batch, store).unwrap());
-    out.extend(text(&pipeline.advance(after, store).unwrap()));
+    out.extend(advance(pipeline, after, store));
     out
 }
 
@@ -530,7 +545,7 @@ async fn a_bounded_input_closes_a_window_over_a_window_through_the_second_window
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut out = poll(&mut bounded, &mut store, &events, &marks, 60 * MIN);
-    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    out.extend(advance(&mut bounded, i64::MAX, &mut store));
     assert_eq!(
         bounded.late_rows(),
         0,
@@ -552,7 +567,7 @@ async fn a_bounded_input_closes_a_window_over_a_window_through_the_second_window
     ] {
         reference.extend(poll(&mut carried_on, &mut store, &[("tick", 0, at)], &[before], at));
     }
-    reference.extend(text(&carried_on.advance(i64::MAX, &mut store).unwrap()));
+    reference.extend(advance(&mut carried_on, i64::MAX, &mut store));
     assert_eq!(carried_on.late_rows(), 0);
     assert_eq!(
         reference, expected,
@@ -582,7 +597,7 @@ async fn a_session_flowing_into_a_tumbling_window_at_its_end_is_not_late() {
     let out = poll(&mut pipeline, &mut store, &[("a", 1, 30 * MIN)], &[i64::MIN], 30 * MIN);
     assert!(out.is_empty());
     assert_eq!(
-        text(&pipeline.advance(i64::MAX, &mut store).unwrap()),
+        advance(&mut pipeline, i64::MAX, &mut store),
         ["1970-01-01T00:00:00|1970-01-01T01:00:00|1"]
     );
     assert_eq!(pipeline.late_rows(), 0);
@@ -628,7 +643,7 @@ async fn equal_size_tumbling_windows_flow_through_each_other() {
         let at = row.2;
         out.extend(poll(&mut running, &mut store, &[*row], &[mark], at));
     }
-    out.extend(text(&running.advance(i64::MAX, &mut store).unwrap()));
+    out.extend(advance(&mut running, i64::MAX, &mut store));
     assert_eq!(out, expected);
     assert_eq!(running.late_rows(), 0);
 
@@ -638,7 +653,7 @@ async fn equal_size_tumbling_windows_flow_through_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut out = poll(&mut bounded, &mut store, &events, &marks, 20 * MIN);
-    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    out.extend(advance(&mut bounded, i64::MAX, &mut store));
     assert_eq!(out, expected);
     assert_eq!(bounded.late_rows(), 0);
 }
@@ -678,7 +693,7 @@ async fn a_bounded_input_gives_the_same_windows_as_one_far_future_event() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut out = poll(&mut bounded, &mut store, &events, &marks, 60 * MIN);
-    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    out.extend(advance(&mut bounded, i64::MAX, &mut store));
     assert_eq!(out, expected);
     assert_eq!(bounded.late_rows(), 0);
 
@@ -693,7 +708,7 @@ async fn a_bounded_input_gives_the_same_windows_as_one_far_future_event() {
         &[60 * MIN],
         600 * MIN,
     ));
-    after.extend(text(&followed.advance(i64::MAX, &mut store).unwrap()));
+    after.extend(advance(&mut followed, i64::MAX, &mut store));
     assert_eq!(after, expected);
     assert_eq!(followed.late_rows(), 0);
 }
@@ -728,7 +743,7 @@ async fn an_aligned_tumble_opens_the_window_after_it() {
     );
     assert!(out.is_empty());
     assert_eq!(
-        text(&pipeline.advance(10 * MIN, &mut store).unwrap()),
+        advance(&mut pipeline, 10 * MIN, &mut store),
         ["1970-01-01T00:00:00|1970-01-01T00:10:00|2"]
     );
     assert_eq!(pipeline.late_rows(), 0);
@@ -762,7 +777,7 @@ async fn a_bounded_input_closes_windows_through_a_continuously_updated_group_by(
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut out = poll(&mut bounded, &mut store, &events, &marks, 60 * MIN);
-    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    out.extend(advance(&mut bounded, i64::MAX, &mut store));
     assert_eq!(latest(&out), expected);
     assert_eq!(bounded.late_rows(), 0);
 
@@ -778,7 +793,7 @@ async fn a_bounded_input_closes_windows_through_a_continuously_updated_group_by(
     ] {
         reference.extend(poll(&mut carried_on, &mut store, &[("tick", 0, at)], &[before], at));
     }
-    reference.extend(text(&carried_on.advance(i64::MAX, &mut store).unwrap()));
+    reference.extend(advance(&mut carried_on, i64::MAX, &mut store));
     assert_eq!(latest(&reference), expected);
     assert_eq!(latest(&out), latest(&reference));
     assert_eq!(carried_on.late_rows(), 0);
@@ -809,7 +824,7 @@ async fn a_bounded_input_closes_windows_through_a_window_group_by() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut out = poll(&mut bounded, &mut store, &events, &marks, 60 * MIN);
-    out.extend(text(&bounded.advance(i64::MAX, &mut store).unwrap()));
+    out.extend(advance(&mut bounded, i64::MAX, &mut store));
     assert_eq!(
         out,
         [
@@ -840,7 +855,7 @@ async fn late_input_rows_are_still_dropped_and_counted() {
     let mut store = StateStore::open(dir.path()).unwrap();
     assert!(text(&pipeline.process(rows(&[("a", 1, 0)]), &mut store).unwrap()).is_empty());
     // a's session [0, 30 min) closes at 30 min.
-    assert!(text(&pipeline.advance(30 * MIN, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, 30 * MIN, &mut store).is_empty());
     // A row whose session has already been emitted is late: dropped and counted.
     let mut late = rows(&[("a", 2, 0)]);
     late.watermarks = Some(Int64Array::from(vec![30 * MIN]));
@@ -848,7 +863,7 @@ async fn late_input_rows_are_still_dropped_and_counted() {
     assert_eq!(pipeline.late_rows(), 1);
     // The second window still closes the session the first window emitted.
     assert_eq!(
-        text(&pipeline.advance(i64::MAX, &mut store).unwrap()),
+        advance(&mut pipeline, i64::MAX, &mut store),
         ["a|1970-01-01T00:29:59.999|1970-01-01T00:59:59.999|1"]
     );
 }
@@ -880,5 +895,5 @@ async fn a_cut_with_nothing_to_close_judges_each_row_against_its_own_watermark()
     let out = pipeline.process(batch, &mut store).unwrap();
     assert!(text(&out).is_empty());
     assert_eq!(pipeline.late_rows(), 2);
-    assert!(text(&pipeline.advance(i64::MAX, &mut store).unwrap()).is_empty());
+    assert!(advance(&mut pipeline, i64::MAX, &mut store).is_empty());
 }

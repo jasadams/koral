@@ -1,7 +1,7 @@
 //! Joins of continuously updated results on their shared key, run directly on rows
 //! (no broker).
 
-use crate::windows::{MIN, SOURCE, pipeline, rows, text};
+use crate::windows::{MIN, SOURCE, advance, pipeline, rows, text};
 use koral::pipeline::Changes;
 use koral::state::StateStore;
 use std::collections::BTreeMap;
@@ -292,12 +292,9 @@ async fn calendar_maintenance_on_one_side_updates_the_combined_row() {
             )
             .unwrap();
         assert_eq!(text(&out), ["a|2|3", "b|1|5"]);
-        assert!(text(&pipeline.advance(D0 + 20 * MIN, &mut store).unwrap()).is_empty());
+        assert!(advance(&mut pipeline, D0 + 20 * MIN, &mut store).is_empty());
         // Past midnight, with no new event: today's count falls to 0 for both.
-        assert_eq!(
-            text(&pipeline.advance(D0 + DAY + MIN, &mut store).unwrap()),
-            ["a|0|3", "b|0|5"]
-        );
+        assert_eq!(advance(&mut pipeline, D0 + DAY + MIN, &mut store), ["a|0|3", "b|0|5"]);
         // The other side changes later and the maintained side's row is current.
         let out = pipeline
             .process(rows(&[("a", 10, D0 + DAY + 2 * MIN)]), &mut store)
