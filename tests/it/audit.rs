@@ -171,3 +171,44 @@ async fn a_join_of_a_window_over_a_window_writes_main_s_rows() {
     out.extend(try_advance(&mut pipeline, D0 + 2 * 60 * MIN, &mut store).unwrap());
     assert_eq!(out, ["a|NULL|NULL", "a|1|2"], "main's rows");
 }
+
+/// The same join with more than one key and one key per chunk: the second window's closes
+/// span chunks, so the step must run as one batch (as main does) rather than fail.
+#[tokio::test]
+async fn a_join_of_a_window_over_a_window_across_chunks_writes_main_s_rows() {
+    let script = format!(
+        "{SOURCE}
+        CREATE TABLE out (k STRING, hours BIGINT, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+        CREATE VIEW hrs AS SELECT k, TUMBLE(INTERVAL '60' MINUTE) AS w2, SUM(n) AS m FROM tens GROUP BY k, w2;
+        CREATE VIEW per AS SELECT k, COUNT(*) AS hours, SUM(m) AS total FROM hrs GROUP BY k;
+        CREATE VIEW core AS SELECT k, COUNT(*) AS c FROM events GROUP BY k;
+        INSERT INTO out SELECT c.k, p.hours, p.total FROM core c LEFT JOIN per p ON p.k = c.k;"
+    );
+    let mut pipeline = pipeline(&script).await.unwrap();
+    pipeline.set_chunk_keys(1);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = text(
+        &pipeline
+            .process(rows(&[("a", 1, D0 + 5 * MIN), ("b", 1, D0 + 5 * MIN)]), &mut store)
+            .unwrap(),
+    );
+    out.extend(try_advance(&mut pipeline, D0 + 15 * MIN, &mut store).unwrap());
+    out.extend(text(
+        &pipeline
+            .process(rows(&[("a", 1, D0 + 50 * MIN), ("b", 1, D0 + 50 * MIN)]), &mut store)
+            .unwrap(),
+    ));
+    out.extend(try_advance(&mut pipeline, D0 + 51 * MIN, &mut store).unwrap());
+    out.extend(try_advance(&mut pipeline, D0 + 2 * 60 * MIN, &mut store).unwrap());
+    assert_eq!(
+        latest(&out),
+        BTreeMap::from([
+            ("a".to_string(), "a|1|2".to_string()),
+            ("b".to_string(), "b|1|2".to_string())
+        ]),
+        "main's rows"
+    );
+}

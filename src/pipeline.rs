@@ -345,8 +345,6 @@ fn resolve(expr: &Arc<dyn PhysicalExpr>, columns: &[Lineage], time: &Lineage) ->
     Lineage::Other
 }
 
-/// `expr` over the segment's input columns, if it is a function of them alone: each
-/// column it names is one of them, unchanged, and it calls no volatile function.
 /// The input columns an expression reads.
 fn expr_columns(expr: &Arc<dyn PhysicalExpr>) -> Vec<usize> {
     let mut columns = Vec::new();
@@ -359,6 +357,8 @@ fn expr_columns(expr: &Arc<dyn PhysicalExpr>) -> Vec<usize> {
     columns
 }
 
+/// `expr` over the segment's input columns, if it is a function of them alone: each
+/// column it names is one of them, unchanged, and it calls no volatile function.
 fn over_input(expr: &Arc<dyn PhysicalExpr>, columns: &[Lineage], time: &Lineage) -> Option<Arc<dyn PhysicalExpr>> {
     if expr.is_volatile_node() {
         return None;
@@ -1503,6 +1503,33 @@ impl Pipeline {
                 },
             });
         };
+        // A later operator with work at this watermark needs the rows before it for the
+        // whole step before it can run: main takes the operators in order. Such a step is
+        // one batch; a step whose only work is the earliest operator is chunked.
+        let mut one_step = false;
+        'sides: for side in &join.sides {
+            if watermark <= side.watermark {
+                continue;
+            }
+            let mut seen = false;
+            for i in 0..side.ops.len() {
+                if !side.has_step_work(i, watermark) {
+                    continue;
+                }
+                if seen {
+                    one_step = true;
+                    break 'sides;
+                }
+                seen = true;
+            }
+        }
+        if one_step {
+            return Ok(Step {
+                pipeline: self,
+                store,
+                kind: Kind::One { watermark, done: false },
+            });
+        }
         // A join: take every side's work at once, so each chunk is the same range of keys on
         // every side and the join writes a key once, as one batch would.
         let mut taken: Vec<(usize, i64, Vec<TakenWork>)> = Vec::new();
@@ -1759,37 +1786,27 @@ impl Pipeline {
         {
             return KeySource::Columns(at, columns);
         }
-        let one = |reason: &str| KeySource::OneChunk(reason.to_string());
         let producer_group = matches!(self.ops[producer], Op::Group(_));
         // A GROUP BY's due values are only its key row: a lookup over its aggregates
         // cannot be run from them.
         if producer_group && (producer + 1..at).any(|i| matches!(self.ops[i], Op::Lookup(_))) {
-            return one("the key is computed through a lookup over a GROUP BY's aggregates");
+            return KeySource::OneChunk(
+                "the key is computed through a lookup over a GROUP BY's aggregates".to_string(),
+            );
         }
         let refs = self.terminal_key_refs(at);
-        let Some(needed) = self.needed_columns(producer, at, &refs) else {
-            return one(if producer_group {
-                "the key of the GROUP BY after another is computed from its aggregate"
-            } else {
-                "the key cannot be read from the rows that make it due"
-            });
-        };
-        let available = match &self.ops[producer] {
-            Op::Window(window) => Some(window.schema().fields().len()),
-            Op::GroupBy(group) => Some(group.schema().fields().len()),
-            Op::Group(group) => Some(group.key_types().len()),
-            _ => None,
-        };
-        if let Some(available) = available
-            && needed.iter().all(|&c| c < available)
-        {
+        if self.needed_columns(producer, at, &refs).is_some() {
             return KeySource::Evaluate(at);
         }
-        one(if producer_group {
+        let having = (producer + 1..at).any(|i| matches!(self.ops[i], Op::Having(_)));
+        let reason = if producer_group && having {
+            "a HAVING between the GROUP BY and its result cannot be read from its due keys"
+        } else if producer_group {
             "the key of the GROUP BY after another is computed from its aggregate"
         } else {
             "the key cannot be read from the rows that make it due"
-        })
+        };
+        KeySource::OneChunk(reason.to_string())
     }
 
     /// The key of each row a producer hands on, in the format of the keyed result it ends
@@ -2022,6 +2039,18 @@ impl Pipeline {
     /// Why this pipeline's steps run as one batch, when they do: the job logs it at start.
     pub fn unchunked_reason(&self) -> Option<&str> {
         self.one_chunk.as_deref()
+    }
+
+    /// Whether operator `i` has work at `watermark`, read without taking it: a later
+    /// operator's step work means a join's step cannot be cut by the earliest operator's
+    /// keys, and runs as one batch as main did.
+    fn has_step_work(&self, i: usize, watermark: i64) -> bool {
+        match &self.ops[i] {
+            Op::Window(window) => window.next_close() <= watermark,
+            Op::GroupBy(group) => group.next_close() <= watermark,
+            Op::Group(group) => group.has_due(watermark),
+            _ => false,
+        }
     }
 
     /// The work operator `i` makes due at `watermark`, taken but not evaluated.

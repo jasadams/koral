@@ -74,9 +74,6 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         for (b, branch) in crate::pipeline::branches(&insert.plan)?.iter().enumerate() {
             let (mut pipeline, used) = Pipeline::build(&state, &job, branch, &job.tables[&insert.sink])?;
             pipeline.set_insert(format!("{i}.{b}"));
-            if let Some(reason) = pipeline.unchunked_reason() {
-                tracing::warn!("INSERT INTO {}: a step runs as one batch: {reason}", insert.sink);
-            }
             // Each state table and MERGE view belongs to one INSERT for now, so writes
             // happen in one order. Sharing them between INSERTs comes in a later milestone.
             for name in used {

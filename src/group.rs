@@ -785,6 +785,10 @@ impl GroupAggregate {
     /// Whether a watermark can make any of its keys due: a calendar range or a watched
     /// comparison can change a key's row with no input. A GROUP BY with neither only
     /// changes when rows reach it.
+    pub fn has_due(&self, watermark: i64) -> bool {
+        self.index.first_key_value().is_some_and(|(time, _)| *time <= watermark)
+    }
+
     pub fn can_be_due(&self) -> bool {
         !self.clocks.is_empty() || !self.watches.is_empty()
     }
