@@ -4527,9 +4527,9 @@ mod tests {
         want.sort_by_key(order);
         assert_eq!(again, want, "the restored schedule is the same");
         // The in-memory `held` branch (a held key whose group was loaded after the take)
-        // has no reachable test path: no operator between a take and a park loads a later
-        // chunk's group, so the group is either still out of memory or dirty from a chunk
-        // that ran; give_back handles both.
+        // has no reachable test path: between the take and the park no operator runs, so
+        // the group is either still out of memory or in memory and dirty from the input
+        // batch; give_back handles both.
     }
 
     /// Windows given back close again the same: a session key whose later session is still

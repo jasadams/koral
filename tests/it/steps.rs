@@ -680,8 +680,10 @@ async fn a_restart_after_a_finished_bounded_run_reads_records_added_later() {
         STEP_CHUNK_KEYS,
     )
     .await;
-    // The MERGE's action differs by history (a key the first run inserted is updated by
-    // the second), so compare the row's values: its key, sessions and average.
+    // The MERGE's action differs by history: the first run's keys get their final row
+    // from its end-of-time step (an update), while the fresh run closes the first wave's
+    // sessions inside the input batch (an insert). Compare the row's values: its key,
+    // sessions and average.
     let values = |rows: BTreeMap<String, String>| {
         rows.into_iter()
             .map(|(key, row)| {

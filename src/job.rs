@@ -211,9 +211,6 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         // A stored end of time is a bounded source that was finished; if records were
         // added since, it is no longer finished and the drain must not pin the pipeline
         // at MAX (no window would close again). The live watermark is then the target.
-        // A stored end of time is a bounded source that was finished; if records were
-        // added since, it is no longer finished and the drain must not pin the pipeline
-        // at MAX (no window would close again). The live watermark is then the target.
         let stored = stored.filter(|watermark| *watermark != i64::MAX || source.finished());
         let watermark = stored.or_else(|| source.watermark());
         let Some(watermark) = watermark else {
@@ -500,8 +497,9 @@ fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut S
     for source in sources {
         meta.push((watermark_key(&source.table), serde_json::to_vec(&source.watermarks)?));
         // The step drain target: the highest source watermark a checkpoint has recorded.
-        // It only moves up, so a checkpoint taken during a drain (whose live watermark a
-        // partition added while the job was down holds at MIN) keeps the parked step's W.
+        // It only moves up (except when a stored end of time is no longer the source's
+        // end), so a checkpoint taken during a drain (whose live watermark a partition
+        // added while the job was down holds at MIN) keeps the parked step's W.
         // A stored MAX is a finished bounded source's end of time; if records were added
         // since, the source is no longer finished and the live watermark is the one to
         // use, or the pipeline would stay advanced to MAX and never close a window again.
@@ -559,7 +557,8 @@ async fn checkpoint_now(
 /// input is read; its caller gives it the source watermark the checkpoint stored, not the
 /// live one, so a partition added while the job was down (which lowers the live watermark
 /// to the beginning of time) does not skip the drain. A source whose state predates that
-/// key falls back to its live watermark.
+/// key falls back to its live watermark, and so does a stored end of time when the
+/// bounded source is no longer finished.
 async fn run_step(
     p: usize,
     watermark: i64,

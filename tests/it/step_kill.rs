@@ -190,8 +190,8 @@ fn kill(child: &mut std::process::Child) {
 }
 
 /// The last row written for each key, in key order. The key column is `u` in these
-/// jobs; the row's text is its values in the JSON's (sorted) field order, which is the
-/// same for both runs compared.
+/// jobs; the row's text is its values in the sink's column order, the same for both runs
+/// compared.
 fn keyed(rows: &[serde_json::Value]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for row in rows {
