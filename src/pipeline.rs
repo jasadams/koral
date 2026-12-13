@@ -1996,12 +1996,21 @@ impl Pipeline {
                     judged: None,
                 };
             }
-            Op::Lookup(_) => {
-                let next = self.run_op(&self.ops[i], rows.clone(), store, false)?;
-                if next.batch.num_rows() != rows.batch.num_rows() {
+            Op::Lookup(lookup) => {
+                let eval = match &rows.times {
+                    Some(times) => event_time::batch_with(&rows.batch, times)?,
+                    None => rows.batch.clone(),
+                };
+                let (batch, kept) = lookup.run(&rows.batch, &eval, store, true)?;
+                if kept.is_some() || batch.num_rows() != rows.batch.num_rows() {
                     bail!("a lookup between a window and its key dropped rows a step cannot key");
                 }
-                *rows = next;
+                *rows = Rows {
+                    batch,
+                    times: rows.times.clone(),
+                    watermarks: None,
+                    judged: None,
+                };
             }
             Op::Filter(_) => {
                 bail!("a filter between an operator and an evaluated key was not planned as one batch")
@@ -3259,6 +3268,8 @@ impl Pipeline {
                 // A NULL condition does not keep the row (three-valued logic).
                 rows.map(filter_record_batch(batch, mask)?, |t| Ok(int64(filter(t, mask)?)))?
             }
+            // Keep the expression evaluation in step with `key_step`'s Project arm, which
+            // builds the same columns with a nullable output schema for the key walk.
             Op::Project { exprs, schema } => {
                 let columns = exprs
                     .iter()
@@ -3280,7 +3291,7 @@ impl Pipeline {
             }
             Op::Lookup(lookup) => {
                 // An INNER JOIN leaves out the rows without a match.
-                let (looked_up, kept) = lookup.run(batch, &eval, store)?;
+                let (looked_up, kept) = lookup.run(batch, &eval, store, false)?;
                 match kept {
                     Some(kept) => rows.map(looked_up, |t| Ok(int64(filter(t, &kept)?)))?,
                     None => rows.map(looked_up, |t| Ok(t.clone()))?,
@@ -3393,6 +3404,7 @@ impl Lookup {
         batch: &RecordBatch,
         eval: &RecordBatch,
         store: &StateStore,
+        nullable: bool,
     ) -> Result<(RecordBatch, Option<BooleanArray>)> {
         let n = batch.num_rows();
         let types: Vec<DataType> = self
@@ -3475,10 +3487,21 @@ impl Lookup {
             None => n,
         };
         let options = RecordBatchOptions::new().with_row_count(Some(rows));
-        Ok((
-            RecordBatch::try_new_with_options(self.schema.clone(), joined, &options)?,
-            kept,
-        ))
+        // The key walk may hand a padded batch whose left columns hold typed nulls where
+        // the plan says a column (an aggregate) is not null; its lookup's output fields
+        // are made nullable for that walk. The rows themselves are unchanged.
+        let schema = if nullable {
+            Arc::new(Schema::new(
+                self.schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.as_ref().clone().with_nullable(true))
+                    .collect::<Vec<_>>(),
+            ))
+        } else {
+            self.schema.clone()
+        };
+        Ok((RecordBatch::try_new_with_options(schema, joined, &options)?, kept))
     }
 }
 

@@ -525,6 +525,32 @@ async fn a_filter_after_a_group_by_before_an_evaluated_key_runs_as_one_batch_wit
     assert!(reason.contains("filter") || reason.contains("HAVING"), "{reason}");
 }
 
+/// A lookup after a later window, whose COUNT column is padded with a null on the key
+/// walk: the walk's lookup builds its output fields nullable (as the projection does), so
+/// the step stays chunked and writes main's rows (an empty dim leaves one NULL-key group).
+#[tokio::test]
+async fn a_lookup_after_a_later_window_keeps_main_s_rows() {
+    let (pipeline, rows) = shape(&format!(
+        "{SOURCE} {OUT}
+        CREATE STATE TABLE dim (k STRING, region STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+        CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+        CREATE VIEW hrs AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w2, COUNT(*) AS c FROM tens GROUP BY k, w2;
+        CREATE VIEW enriched AS SELECT h.k, h.c, d.region FROM hrs h LEFT JOIN dim d ON d.k = h.k;
+        CREATE VIEW per AS SELECT region, SUM(c) AS n FROM enriched GROUP BY region;
+        INSERT INTO out SELECT region, n FROM per;"
+    ))
+    .await;
+    assert_eq!(
+        rows,
+        BTreeMap::from([("NULL".to_string(), "NULL|2".to_string())]),
+        "main's rows"
+    );
+    assert!(
+        pipeline.unchunked_reason().is_none(),
+        "a looked-up key evaluated through a later window is chunked"
+    );
+}
+
 /// The join version of the projection shape: the side's key is read through a later
 /// window's projection, the step stays chunked, and the join writes main's rows.
 #[tokio::test]

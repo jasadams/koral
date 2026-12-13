@@ -350,10 +350,9 @@ impl Engine {
         Ok((batch, wrote))
     }
 
-    /// Write `changes` atomically and durably: batch, commit, persist(SyncAll), then
-    /// `stored_last`.
-    /// Commit the checkpoint's writes and offsets, sync them, then rotate the memtables
-    /// the checkpoint touched (the memory bound).
+    /// Write `changes` atomically and durably: the batch, its commit and a full sync,
+    /// then `stored_last`, and rotate the memtables the checkpoint wrote (the memory
+    /// bound). A rotation failure only forfeits the trim.
     pub fn commit(&mut self, changes: &Changes) -> Result<()> {
         let (batch, wrote) = self.checkpoint_batch(changes)?;
         batch.commit().context("commit the checkpoint to the state store")?;
