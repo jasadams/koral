@@ -35,21 +35,27 @@ pub(super) struct Engine {
     /// Replaced wholesale after each commit and sync, never on an error; empty after open.
     stored_last: HashMap<String, HashSet<Hash>>,
     /// Bytes written per keyspace since its last memtable rotation, so a keyspace's
-    /// unflushed memtable stays within [`ROTATE_BYTES`].
+    /// active memtable stays about [`ROTATE_BYTES`] (see its doc for the approximation).
     pending: HashMap<String, u64>,
 }
 
-/// How many bytes a keyspace may take at most between memtable rotations. fjall's
+/// About how many bytes a keyspace may take between memtable rotations. fjall's
 /// defaults (a 64 MiB memtable per keyspace and no total write-buffer cap) let a job with
 /// many keyspaces hold a gigabyte or more; an Arcstream profile job's store grew by
 /// ~0.3 GiB after warm-up that way. Rotating a keyspace's memtable once its writes since
-/// the last rotation reach this bound seals and flushes it, so each one holds a bounded
-/// amount of unflushed data; rotating every checkpoint regardless is unnecessarily
-/// expensive (a small L0 file and syncs per keyspace per checkpoint). The bound is per
-/// keyspace: about 20 keyspaces hold at most ~320 MiB of memtables. fjall 3.1.13's total
-/// write-buffer cap is deprecated and unimplemented, so this rotation is the bound the
-/// store applies. `Keyspace::rotate_memtable` is marked test-only in fjall's docs (though
-/// it is public and the flush machinery's own path); re-check it on an upgrade.
+/// the last rotation reach this bound seals it, so each one holds a bounded amount of
+/// unflushed data; rotating every checkpoint regardless is unnecessarily expensive (a
+/// small L0 file and syncs per keyspace per checkpoint). The rotation runs after the
+/// commit that crosses the bound, so an active memtable holds about this much plus that
+/// commit's writes (and a recovered one after a restart); the state count adds the
+/// logical key where the store keeps the 16-byte hash, so it over-counts, and it can be
+/// a little low only if the fixed 16 bytes does not cover fjall's per-entry overhead.
+/// The bound is approximate, not exact. About 20 keyspaces
+/// hold a few hundred MiB of active memtables; sealed ones flush asynchronously. fjall
+/// 3.1.13's total write-buffer cap is deprecated and unimplemented, so this rotation is
+/// the bound the store applies. `Keyspace::rotate_memtable` is marked test-only in
+/// fjall's docs (though it is public and the flush machinery's own path); re-check it on
+/// an upgrade.
 const ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 
 const OFFSETS: &str = "koral/offsets";
@@ -369,19 +375,35 @@ impl Engine {
                 continue;
             }
             let keyspace = self
-                .existing(&name)?
-                .ok_or_else(|| anyhow!("keyspace {name} is missing while rotating its memtable"))?;
-            keyspace
-                .rotate_memtable()
-                .with_context(|| format!("rotate the memtable of keyspace {name}"))?;
+                .existing(&name)
+                .with_context(|| {
+                    format!(
+                        "the checkpoint was committed and synced, but opening keyspace \
+                         {name} to rotate its memtable failed"
+                    )
+                })?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "the checkpoint was committed and synced, but keyspace {name} is \
+                         missing while rotating its memtable"
+                    )
+                })?;
+            keyspace.rotate_memtable().with_context(|| {
+                format!(
+                    "the checkpoint was committed and synced, but rotating the memtable \
+                     of keyspace {name} failed"
+                )
+            })?;
             self.pending.insert(name, 0);
         }
         Ok(())
     }
 
     /// The bytes each keyspace of `changes` takes, to bound its memtable. An estimate is
-    /// enough: the keys table only takes a fresh key, and a slightly high count rotates a
-    /// little earlier.
+    /// enough: the keys table only takes a fresh key and the state table a 16-byte hash,
+    /// while the count uses the logical key for both, so it over-counts and rotates a
+    /// little earlier; only a fixed 16 bytes that does not cover fjall's per-entry
+    /// overhead can make it a little low.
     fn written_bytes(&self, changes: &Changes) -> HashMap<String, u64> {
         let mut bytes: HashMap<String, u64> = HashMap::new();
         for (table, rows) in changes.rows {
@@ -467,23 +489,35 @@ mod tests {
     }
 
     /// A keyspace's memtable is sealed only once its writes since the last rotation
-    /// reach the threshold: a small commit stays active, a big one is flushed.
+    /// reach the threshold: two half-threshold commits leave it active after the first
+    /// and rotate it on the second, so a count reset at every commit would fail.
     #[test]
-    fn a_commit_rotates_a_keyspace_s_memtable_once_its_writes_pass_the_threshold() {
+    fn a_commit_rotates_a_keyspace_s_memtable_once_its_writes_reach_the_threshold() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path()).unwrap();
-        commit(&mut engine, &one_row("t", b"k", b"v"));
-        let state = engine.existing("state/t").unwrap().unwrap();
+        // Two commits of about half the threshold each: the first leaves the memtable
+        // active, the second takes the pending count past the threshold and rotates it.
+        // Neither commit alone is larger than the threshold, so a count reset at every
+        // commit would leave the memtable active and fail the second assertion.
+        let value = vec![7u8; (ROTATE_BYTES / 2) as usize];
+        let name = state_name("t");
+        commit(&mut engine, &one_row("t", b"k1", &value));
+        let pending = |engine: &Engine| engine.pending.get(&name).copied().unwrap_or(0);
+        let first = pending(&engine);
         assert!(
-            state.rotate_memtable().unwrap(),
-            "a small commit's memtable is still active"
+            first > 0 && first < ROTATE_BYTES,
+            "the first commit is under the threshold: {first}"
         );
-        let big = one_row("t", b"k2", &vec![7u8; (ROTATE_BYTES + 1) as usize]);
-        commit(&mut engine, &big);
-        let state = engine.existing("state/t").unwrap().unwrap();
+        commit(&mut engine, &one_row("t", b"k2", &value));
+        assert_eq!(
+            pending(&engine),
+            0,
+            "the second commit crossed the threshold and rotated the memtable"
+        );
+        let state = engine.existing(&name).unwrap().unwrap();
         assert!(
             !state.rotate_memtable().unwrap(),
-            "the commit that crossed the threshold sealed the memtable"
+            "the crossing commit sealed the memtable"
         );
     }
 
