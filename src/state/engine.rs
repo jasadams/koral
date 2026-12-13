@@ -36,6 +36,14 @@ pub(super) struct Engine {
     stored_last: HashMap<String, HashSet<Hash>>,
 }
 
+/// fjall's total memtable budget and journal size. Its defaults (a 64 MiB memtable per
+/// keyspace, no total cap, a 512 MiB journal) let one job's many keyspaces hold more than
+/// a gigabyte of memtables; the Arcstream profile job's store grew by ~0.3 GiB that way
+/// after its warm-up. Bounding both keeps the store's memory flat, at the cost of
+/// flushing and rotating the journal earlier.
+const WRITE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+const JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
+
 const OFFSETS: &str = "koral/offsets";
 const LAYOUTS: &str = "koral/layouts";
 const META: &str = "koral/meta";
@@ -94,6 +102,10 @@ fn check_len(what: &dyn Display, len: usize, max: usize) -> Result<()> {
 type Entry<'a> = (Hash, &'a Vec<u8>, &'a Option<Vec<u8>>);
 
 impl Engine {
+    // The total memtable cap is fjall's deprecated `max_write_buffer_size`; it is the
+    // only total cap in fjall 3.1.13, and the per-keyspace default (64 MiB each) is not
+    // bounded across a job's keyspaces.
+    #[allow(deprecated)]
     pub fn open(dir: &Path) -> Result<Engine> {
         let redb = dir.join(REDB);
         if redb
@@ -123,6 +135,8 @@ impl Engine {
             }
             drop(
                 Database::builder(&fresh)
+                    .max_write_buffer_size(Some(WRITE_BUFFER_BYTES))
+                    .max_journaling_size(JOURNAL_BYTES)
                     .open()
                     .with_context(|| format!("create the state store {}", fresh.display()))?,
             );
@@ -137,6 +151,8 @@ impl Engine {
                 .with_context(|| format!("sync the state directory {}", dir.display()))?;
         }
         let db = Database::builder(&path)
+            .max_write_buffer_size(Some(WRITE_BUFFER_BYTES))
+            .max_journaling_size(JOURNAL_BYTES)
             .open()
             .with_context(|| format!("open the state store {}", path.display()))?;
         Ok(Engine {
