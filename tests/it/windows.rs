@@ -897,3 +897,35 @@ async fn a_cut_with_nothing_to_close_judges_each_row_against_its_own_watermark()
     assert_eq!(pipeline.late_rows(), 2);
     assert!(advance(&mut pipeline, i64::MAX, &mut store).is_empty());
 }
+
+/// A GROUP BY over closed sessions, keyed by the session's user: two sessions of one user
+/// closing at the same step are one chunk, so the group writes one row for the user, as
+/// one unbounded batch does.
+#[tokio::test]
+async fn a_group_by_over_closed_sessions_chunks_by_the_sink_key() {
+    let script = "
+        CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+            WATERMARK FOR ts AS ts - INTERVAL '2' HOUR)
+          WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json');
+        CREATE TABLE out (k STRING, sessions BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+        CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+          FROM events GROUP BY k, w;
+        INSERT INTO out SELECT k, COUNT(*) FROM sessions GROUP BY k;";
+    // Each user has two sessions (a 40-minute gap), both still open at the end of time.
+    let batch = [("a", 1, 0), ("b", 2, 0), ("a", 2, 40 * MIN), ("b", 3, 40 * MIN)];
+    let mut chunked = pipeline(script).await.unwrap();
+    chunked.set_chunk_keys(1);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut step = text(&chunked.process(rows(&batch), &mut store).unwrap());
+    step.extend(advance(&mut chunked, i64::MAX, &mut store));
+    let mut one = pipeline(script).await.unwrap();
+    one.set_chunk_keys(1_000_000);
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut store2 = StateStore::open(dir2.path()).unwrap();
+    let mut whole = text(&one.process(rows(&batch), &mut store2).unwrap());
+    whole.extend(advance(&mut one, i64::MAX, &mut store2));
+    assert_eq!(step, whole, "the chunked step's rows");
+    assert_eq!(step, ["a|2", "b|2"], "one row per user, not one per session");
+}

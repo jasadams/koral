@@ -884,19 +884,27 @@ impl Closed {
     }
 }
 
+/// A closed window's emitted row: its key values, its window, and its aggregates' values.
+fn emitted_row(window: &mut Closed) -> Result<Vec<ScalarValue>> {
+    let mut row = window.row.clone();
+    row.extend(Aggregates::values(&mut window.accumulators)?);
+    Ok(row)
+}
+
+/// The rows `closed` emit, evaluated without taking them, so a step can read their keys
+/// before it runs them.
+pub(crate) fn emitted_rows(schema: &SchemaRef, closed: &mut [Closed]) -> Result<(RecordBatch, Int64Array)> {
+    let rows = closed.iter_mut().map(emitted_row).collect::<Result<Vec<_>>>()?;
+    let times = closed.iter().map(|window| window.end - 1).collect::<Vec<_>>();
+    output(schema, rows, times)
+}
+
 /// Evaluate closed windows' accumulators and emit their rows, in the order given.
-fn emit_closed(schema: &SchemaRef, closed: Vec<Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
+fn emit_closed(schema: &SchemaRef, mut closed: Vec<Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
     if closed.is_empty() {
         return Ok(None);
     }
-    let mut rows = Vec::with_capacity(closed.len());
-    let mut times = Vec::with_capacity(closed.len());
-    for mut window in closed {
-        window.row.extend(Aggregates::values(&mut window.accumulators)?);
-        rows.push(window.row);
-        times.push(window.end - 1);
-    }
-    Ok(Some(output(schema, rows, times)?))
+    Ok(Some(emitted_rows(schema, &mut closed)?))
 }
 
 /// A batch's evaluated keys and aggregate inputs.
@@ -1122,19 +1130,35 @@ pub struct WindowGroupBy {
 /// Each closed window's key in Arrow's row format, in the key types of the operator that
 /// closed it, so a step can order its keys before it evaluates them.
 pub fn key_rows(key_types: &[DataType], closed: &[Closed]) -> Result<Vec<crate::group::Key>> {
-    let Some(first) = closed.first() else {
+    let rows: Vec<Vec<ScalarValue>> = closed.iter().map(|window| window.row.clone()).collect();
+    encode_key_rows(key_types, &rows)
+}
+
+/// Rows of key values (each with `types.len()` columns, in the key's order) as columns of
+/// the key types they are read as.
+pub(crate) fn key_columns(types: &[DataType], rows: &[Vec<ScalarValue>]) -> Result<Vec<ArrayRef>> {
+    let Some(first) = rows.first() else {
         return Ok(Vec::new());
     };
-    let columns: Vec<ArrayRef> = (0..first.row.len())
+    if first.len() != types.len() {
+        bail!("a key has {} columns, not {}", first.len(), types.len());
+    }
+    (0..types.len())
         .map(|c| {
-            let array = ScalarValue::iter_to_array(closed.iter().map(|w| w.row[c].clone()))?;
-            Ok(cast(&array, &key_types[c])?)
+            let array = ScalarValue::iter_to_array(rows.iter().map(|row| row[c].clone()))?;
+            Ok(cast(&array, &types[c])?)
         })
-        .collect::<Result<Vec<_>>>()?;
-    let converter = RowConverter::new(key_types.iter().cloned().map(SortField::new).collect())?;
-    let rows = converter.convert_columns(&columns)?;
-    Ok((0..rows.num_rows())
-        .map(|r| crate::group::Key::from(rows.row(r).data()))
+        .collect()
+}
+
+/// Rows of key values (each with `types.len()` columns, in the key's order) in Arrow's row
+/// format, in the key types they are read as.
+pub(crate) fn encode_key_rows(types: &[DataType], rows: &[Vec<ScalarValue>]) -> Result<Vec<crate::group::Key>> {
+    let columns = key_columns(types, rows)?;
+    let converter = RowConverter::new(types.iter().cloned().map(SortField::new).collect())?;
+    let encoded = converter.convert_columns(&columns)?;
+    Ok((0..encoded.num_rows())
+        .map(|r| crate::group::Key::from(encoded.row(r).data()))
         .collect())
 }
 
@@ -1475,6 +1499,23 @@ impl WindowAggregate {
         self.window_at
     }
 
+    /// The column of its input rows that each of its keys is, when every key is one of
+    /// them unchanged (`None` when a key is computed).
+    pub fn key_columns(&self) -> Option<Vec<usize>> {
+        self.keys.iter().map(column_index).collect()
+    }
+
+    /// Where the window's value sits among the key values it emits.
+    pub fn window_at(&self) -> usize {
+        self.window_at
+    }
+
+    /// The rows these closes emit, without evaluating them for the step: a step reads
+    /// their keys before it runs them.
+    pub fn emitted(&self, closed: &mut [Closed]) -> Result<(RecordBatch, Int64Array)> {
+        emitted_rows(&self.schema, closed)
+    }
+
     /// Take the windows whose end the watermark has reached, without evaluating them.
     pub fn take_closed(&mut self, watermark: i64) -> Result<Vec<Closed>> {
         if self.closing.next_close() > watermark {
@@ -1523,12 +1564,6 @@ impl WindowAggregate {
     /// Evaluate and emit the windows [`Self::take_closed`] returned.
     pub fn emit(&self, closed: Vec<Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
         emit_closed(&self.schema, closed)
-    }
-
-    /// Emit the windows whose end the watermark has reached.
-    pub fn flush(&mut self, watermark: i64) -> Result<Option<(RecordBatch, Int64Array)>> {
-        let closed = self.take_closed(watermark)?;
-        self.emit(closed)
     }
 
     /// The open windows, to checkpoint them, in the order their keys entered `open`, so a
@@ -1695,6 +1730,18 @@ impl WindowGroupBy {
             .collect()
     }
 
+    /// The column of its input rows that each of its keys is, when every key is one of
+    /// them unchanged (`None` when a key is computed).
+    pub fn key_columns(&self) -> Option<Vec<usize>> {
+        self.keys.iter().map(column_index).collect()
+    }
+
+    /// The rows these closes emit, without evaluating them for the step: a step reads
+    /// their keys before it runs them.
+    pub fn emitted(&self, closed: &mut [Closed]) -> Result<(RecordBatch, Int64Array)> {
+        emitted_rows(&self.schema, closed)
+    }
+
     /// Take the groups whose window the watermark has reached, without evaluating them.
     pub fn take_closed(&mut self, watermark: i64) -> Result<Vec<Closed>> {
         if self.closing.next_close() > watermark {
@@ -1719,11 +1766,6 @@ impl WindowGroupBy {
     /// Evaluate and emit the groups [`Self::take_closed`] returned.
     pub fn emit(&self, closed: Vec<Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
         emit_closed(&self.schema, closed)
-    }
-
-    pub fn flush(&mut self, watermark: i64) -> Result<Option<(RecordBatch, Int64Array)>> {
-        let closed = self.take_closed(watermark)?;
-        self.emit(closed)
     }
 
     pub fn snapshot(&mut self) -> Result<Vec<Vec<ScalarValue>>> {

@@ -342,21 +342,33 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
     let (input, updates) = (topic("events"), topic("updates"));
     create_topic(&input, 1).await;
     create_topic(&updates, 1).await;
-    // More keys than one chunk holds, so the re-emit needs several chunks.
     let keys = CRASH_KEYS;
-    produce(&client, &input, &events(0, keys, D0 + HOUR)).await;
     let dir = tempfile::tempdir().unwrap();
     let settings = config(dir.path(), 24 * 3_600_000, STEP_CHUNK_KEYS);
-    // Unbounded, so it keeps running until it is killed, and it never checkpoints.
+
+    // The first wave is written, then the job stops cleanly and checkpoints: the
+    // checkpoint holds every key's row, so the restart's re-emit writes rows for them.
+    produce(&client, &input, &events(0, keys, D0 + HOUR)).await;
     let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
-    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let (stop1, stopped1) = tokio::sync::watch::channel(false);
     let first = settings.clone();
-    let mut running = tokio::spawn(async move { koral::run(job, &first, stopped).await });
-    // Every key's row is written as its event is read: once the sink holds one row per key,
-    // their keys are in the log and no checkpoint has cleared it.
+    let mut running = tokio::spawn(async move { koral::run(job, &first, stopped1).await });
     until_rows_while(&client, &updates, keys as i64, &mut running).await;
+    stop1.send(true).unwrap();
+    let first = running.await.unwrap().unwrap();
+    assert!(first.checkpoints > 0, "the clean stop checkpointed: {first:?}");
+
+    // A second wave of the same keys is read after that checkpoint and before any other:
+    // each key's row in the checkpoint, and its key in the log.
+    produce(&client, &input, &events(0, keys, D0 + 2 * HOUR)).await;
+    let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
+    let (stop2, stopped2) = tokio::sync::watch::channel(false);
+    let second = settings.clone();
+    let mut running = tokio::spawn(async move { koral::run(job, &second, stopped2).await });
+    until_rows_while(&client, &updates, 2 * keys as i64, &mut running).await;
     running.abort();
     let _ = running.await;
+    let _ = stop2.send(true);
     let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap();
     assert!(
         logged.len() > STEP_CHUNK_KEYS,
@@ -364,16 +376,18 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
         logged.len()
     );
 
-    // The restart re-emits every logged key in chunks, then replays the input, whose last
-    // event moves the watermark a day on and changes every key at one step.
-    produce(&client, &input, &[tick(D0 + DAY + 2 * HOUR)]).await;
+    // The restart writes the checkpoint's row for every logged key in chunks, replays the
+    // second wave, and then the tick moves the watermark a day on and changes every key
+    // at one step.
+    produce(&client, &input, &[tick(D0 + DAY + 3 * HOUR)]).await;
     let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
-    let second = settings.clone();
-    let (stop2, stopped2) = tokio::sync::watch::channel(false);
-    let mut restart = tokio::spawn(async move { koral::run(job, &second, stopped2).await });
-    // The crashed run's inserts, the replay's own inserts, and the replay's step.
-    until_rows_while(&client, &updates, 3 * keys as i64, &mut restart).await;
-    let _ = stop2.send(true);
+    let (stop3, stopped3) = tokio::sync::watch::channel(false);
+    let third = settings.clone();
+    let mut restart = tokio::spawn(async move { koral::run(job, &third, stopped3).await });
+    // The first wave's inserts, the second's updates, the re-emit, the replay and the
+    // step.
+    until_rows_while(&client, &updates, 5 * keys as i64, &mut restart).await;
+    let _ = stop3.send(true);
     let restart = match restart.await.unwrap() {
         Ok(report) => report,
         Err(error) => panic!("the restarted job failed: {error:#}"),
@@ -384,7 +398,8 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
     create_topic(&again_input, 1).await;
     create_topic(&again_updates, 1).await;
     let mut all = events(0, keys, D0 + HOUR);
-    all.push(tick(D0 + DAY + 2 * HOUR));
+    all.extend(events(0, keys, D0 + 2 * HOUR));
+    all.push(tick(D0 + DAY + 3 * HOUR));
     produce(&client, &again_input, &all).await;
     let again = tempfile::tempdir().unwrap();
     run_bounded(

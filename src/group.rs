@@ -780,6 +780,13 @@ impl GroupAggregate {
         Ok(())
     }
 
+    /// Whether a watermark can make any of its keys due: a calendar range or a watched
+    /// comparison can change a key's row with no input. A GROUP BY with neither only
+    /// changes when rows reach it.
+    pub fn can_be_due(&self) -> bool {
+        !self.clocks.is_empty() || !self.watches.is_empty()
+    }
+
     /// The column of the rows it sends that each of its keys is, when every key is one of
     /// their columns unchanged (`None` when a key is computed).
     pub fn key_columns(&self) -> Option<Vec<usize>> {
@@ -788,16 +795,27 @@ impl GroupAggregate {
 
     /// Rows of key values (in its key order) in Arrow's row format.
     pub fn encode_keys(&self, rows: &[Vec<ScalarValue>]) -> Result<Vec<Key>> {
-        let Some(first) = rows.first() else {
-            return Ok(Vec::new());
-        };
-        let columns: Vec<ArrayRef> = (0..first.len())
-            .map(|c| {
-                let array = ScalarValue::iter_to_array(rows.iter().map(|row| row[c].clone()))?;
-                Ok(cast(&array, &self.key_types[c])?)
+        let columns = crate::window::key_columns(&self.key_types, rows)?;
+        self.encode_columns(&columns)
+    }
+
+    /// The keys of `batch`'s rows, evaluating the GROUP BY's own key expressions on it: a
+    /// step reads the key its rows are for from the rows themselves, computed or not.
+    pub fn encode_batch_keys(&self, batch: &RecordBatch) -> Result<Vec<Key>> {
+        let columns = self
+            .keys
+            .iter()
+            .zip(&self.key_types)
+            .map(|(key, ty)| {
+                let value = key.evaluate(batch)?;
+                Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
             })
             .collect::<Result<Vec<_>>>()?;
-        let encoded = self.converter.convert_columns(&columns)?;
+        self.encode_columns(&columns)
+    }
+
+    fn encode_columns(&self, columns: &[ArrayRef]) -> Result<Vec<Key>> {
+        let encoded = self.converter.convert_columns(columns)?;
         Ok((0..encoded.num_rows())
             .map(|r| Key::from(encoded.row(r).data()))
             .collect())

@@ -50,8 +50,6 @@ pub struct JobReport {
     pub rows_read: u64,
     pub rows_written: u64,
     pub checkpoints: u64,
-    /// The most rows one batch handed to a sink.
-    pub largest_batch: usize,
     /// The most rows one batch of a step held on its way to the sink, across every pipeline
     /// (see [`crate::pipeline::Pipeline::largest_step_batch`]).
     pub largest_step_batch: usize,
@@ -63,7 +61,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         bail!("--cores must be at least 1: 0 cores leaves a job nothing to run on");
     }
     if config.chunk_keys == 0 {
-        bail!("the step chunk size must be at least 1 key: 0 leaves a step no key to send");
+        bail!("the step chunk size must be at least 1 key");
     }
     std::fs::create_dir_all(&config.state_dir)
         .with_context(|| format!("create state directory {}", config.state_dir.display()))?;
@@ -167,7 +165,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         logged = true;
         let sink = pipeline.sink.clone();
         let mut step = pipeline
-            .reemit(&keys, &mut store)
+            .reemit(keys, &mut store)
             .with_context(|| format!("INSERT INTO {sink}"))?;
         emit_step(&mut step, &sinks, &sink, &mut report, &mut dirty).await?;
     }
@@ -295,7 +293,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             let out = pipeline
                 .process(rows.clone(), &mut store)
                 .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
-            // One write per taken batch, however many windows closed.
+            // The input batch's rows go to the sink first; the step's chunks follow.
             emit(pipeline, &out, &sinks, &mut store, &mut report, &mut dirty).await?;
             // Each row was judged against the watermark before it; now the windows the
             // batch's last row closes are emitted and the keys the watermark makes due are
@@ -385,7 +383,6 @@ async fn hand(
 ) -> Result<()> {
     sink.write(batch, deleted).await?;
     report.rows_written += batch.num_rows() as u64;
-    report.largest_batch = report.largest_batch.max(batch.num_rows());
     // A checkpoint must record what these rows belong to, even when no new input was
     // taken (a restored window emitted at the end of a source).
     *dirty = true;

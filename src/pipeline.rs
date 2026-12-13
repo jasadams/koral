@@ -20,7 +20,7 @@ use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
 use crate::window::{self, WindowAggregate, WindowGroupBy};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
 };
@@ -529,6 +529,11 @@ pub struct Pipeline {
     /// written in one checkpoint interval, which the interval and the early checkpoints
     /// of a pipeline over its cache already bound.
     logged: std::collections::HashSet<Vec<u8>>,
+    /// The rows are a continuously updated result's: the current row per key. A keyed
+    /// result's step cuts its rows into chunks of the result's keys, so every row a key
+    /// changes is in one chunk (see [`Self::sink_key_columns`]). A stream sink's rows have
+    /// no key, and are cut by the producing operator's own key.
+    keyed: bool,
     /// How many keys one chunk of a step carries: [`STEP_CHUNK_KEYS`], or what a test set.
     chunk_keys: usize,
     /// The most rows one batch of a step has held so far, for [`Self::largest_step_batch`].
@@ -563,7 +568,7 @@ pub const STEP_CHUNK_KEYS: usize = 10_000;
 /// A step's rows for the sink, one bounded chunk of keys at a time (see
 /// [`STEP_CHUNK_KEYS`]): the rows a watermark makes due at its operators, or the rows a
 /// crashed run's logged keys need at start-up. Each chunk is appended to the written-key
-/// log and synced before [`Self::next`] returns it, and the caller hands it to the sink
+/// log and synced before [`Self::chunk`] returns it, and the caller hands it to the sink
 /// before asking for the next one, so no batch of a step holds more than one chunk's keys.
 ///
 /// A step has no checkpoint of its own: it is drained between the job loop's polls, so no
@@ -732,6 +737,88 @@ impl Taken {
         }
     }
 
+    /// The key of each item in the format of the GROUP BY `group` keys in: a window's
+    /// closes are the values at `columns` of their row; a GROUP BY's due keys are decoded
+    /// from `producer` and re-read at `columns`. `columns` index the row the producing
+    /// operator hands back; all of them are in that row's key values.
+    fn keys_at(
+        &self,
+        columns: &[usize],
+        group: &GroupAggregate,
+        producer: Option<&GroupAggregate>,
+    ) -> Result<Vec<Key>> {
+        match self {
+            Taken::Due(due) => {
+                let Some(producer) = producer else {
+                    bail!("a due key comes from a continuously updated GROUP BY");
+                };
+                let keys: Vec<Key> = due.iter().map(|(key, _)| key.clone()).collect();
+                let decoded = producer.decode_keys(&keys)?;
+                let rows = (0..keys.len())
+                    .map(|r| {
+                        columns
+                            .iter()
+                            .map(|&c| {
+                                decoded.get(c).map(|column| ScalarValue::try_from_array(column, r)).transpose()?.ok_or_else(|| {
+                                    anyhow!(
+                                        "a GROUP BY's key has {} columns, and the result's key is read from column {c}",
+                                        decoded.len()
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                group.encode_keys(&rows)
+            }
+            Taken::Closes(closed, _) => {
+                let rows: Vec<Vec<ScalarValue>> = closed
+                    .iter()
+                    .map(|window| {
+                        columns
+                            .iter()
+                            .map(|&c| {
+                                window.row().get(c).cloned().ok_or_else(|| {
+                                    anyhow!(
+                                        "a window's key has {} columns, and the result's key is read from column {c}",
+                                        window.row().len()
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                group.encode_keys(&rows)
+            }
+        }
+    }
+
+    /// Its items as chunks of the result's keys: each key's rows in one chunk, in key
+    /// order, at most `chunk_keys` keys a chunk. A window's closes of one key stay
+    /// together and in their own order, so the rows the group they feed changes are the
+    /// rows one unbounded batch changes.
+    fn chunks_by_keys(self, keys: Vec<Key>, chunk_keys: usize) -> VecDeque<Work> {
+        let chunk_keys = chunk_keys.max(1);
+        let mut chunks = VecDeque::new();
+        match self {
+            Taken::Due(due) => {
+                let mut items: Vec<(Key, (Key, Option<i64>))> = keys.into_iter().zip(due).collect();
+                items.sort_by(|a, b| a.0.cmp(&b.0));
+                for chunk in split_by_keys(items, chunk_keys) {
+                    chunks.push_back(Work::Due(chunk));
+                }
+            }
+            Taken::Closes(closed, _) => {
+                let mut items: Vec<(Key, window::Closed)> = keys.into_iter().zip(closed).collect();
+                items.sort_by(|a, b| a.0.cmp(&b.0));
+                for chunk in split_by_keys(items, chunk_keys) {
+                    chunks.push_back(Work::Closes(chunk));
+                }
+            }
+        }
+        chunks
+    }
+
     /// Its items as one work, all of them: the whole step at once, for the closes an input
     /// batch makes and the advance they lead to, which are not cut into chunks.
     fn whole(self) -> Work {
@@ -742,11 +829,37 @@ impl Taken {
     }
 }
 
+/// The items of `items` (each with its key, sorted by it) in chunks of at most `chunk_keys`
+/// keys: a chunk ends only where the key changes, so a key's rows are in one chunk.
+fn split_by_keys<T>(items: Vec<(Key, T)>, chunk_keys: usize) -> Vec<Vec<T>> {
+    let mut chunks = Vec::new();
+    let mut chunk = Vec::new();
+    let mut keys = 0;
+    let mut last: Option<Key> = None;
+    for (key, item) in items {
+        if last.as_ref() != Some(&key) {
+            if keys >= chunk_keys {
+                chunks.push(std::mem::take(&mut chunk));
+                keys = 0;
+            }
+            keys += 1;
+        }
+        last = Some(key);
+        chunk.push(item);
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
 /// What one operator took for a step, and the keys that order it, until a join's step is
 /// cut into chunks.
 struct TakenWork {
     op: usize,
     taken: Taken,
+    /// Each item's key in the result's own key format.
+    keys: Vec<Key>,
     /// Each item's key in the join's key order.
     order: Vec<Key>,
 }
@@ -783,6 +896,7 @@ impl<'a> Step<'a> {
                 if let Ok(out) = &out {
                     pipeline.saw_changes(out);
                 }
+                let out = out.and_then(|out| pipeline.merge(out, store));
                 pipeline.set_stepping(false);
                 Ok(Some(out?))
             }
@@ -818,15 +932,23 @@ impl<'a> Step<'a> {
                     return Ok(Some(out));
                 }
                 // Ask the next operator for its work: those before it have run, so a
-                // window's rows have reached it and its own closes are taken too.
+                // window's rows have reached it and its own closes are taken too. A keyed
+                // result's rows are cut by its keys, so no key's rows are split; a stream
+                // sink's rows have no key, and are cut in the operator's own order.
                 let mut mine = None;
                 while *next < pipeline.ops.len() {
                     let i = *next;
                     *next += 1;
-                    let Some(taken) = pipeline.take_op(i, *watermark)? else {
+                    let Some(mut taken) = pipeline.take_op(i, *watermark)? else {
                         continue;
                     };
-                    mine = Some((i, VecDeque::from(taken.taken.in_order_chunks(pipeline.chunk_keys))));
+                    let chunks = if pipeline.keyed {
+                        let keys = pipeline.producer_keys(i, &mut taken.taken, store)?;
+                        taken.taken.chunks_by_keys(keys, pipeline.chunk_keys)
+                    } else {
+                        VecDeque::from(taken.taken.in_order_chunks(pipeline.chunk_keys))
+                    };
+                    mine = Some((i, chunks));
                     break;
                 }
                 match mine {
@@ -847,18 +969,41 @@ impl<'a> Step<'a> {
                     let mut out = Vec::new();
                     for lane in lanes.iter_mut() {
                         let (side, before) = (lane.side, lane.before);
-                        for producer in &mut lane.producers {
-                            let work = std::mem::replace(&mut producer.chunks[which], Work::Due(Vec::new()));
-                            if work.is_empty() {
-                                continue;
+                        let ops = pipeline.lane(Some(side)).ops.len();
+                        for i in 0..ops {
+                            // The work this chunk took from the operator at the step's
+                            // start, run in operator order.
+                            if let Some(producer) = lane.producers.iter_mut().find(|p| p.op == i) {
+                                let work = std::mem::replace(&mut producer.chunks[which], Work::Due(Vec::new()));
+                                if !work.is_empty() {
+                                    out.extend(pipeline.lane(Some(side)).run_work(i, before, *watermark, work, store)?);
+                                }
                             }
-                            out.extend(pipeline.lane(Some(side)).run_work(
-                                producer.op,
-                                before,
-                                *watermark,
-                                work,
-                                store,
-                            )?);
+                            // The work the operators before it just made due for this
+                            // chunk's keys: a window the earlier rows closed, or a key
+                            // their changes made due. It belongs to this chunk, and runs
+                            // before the next operator's.
+                            let Some(mut taken) = pipeline.lane(Some(side)).take_op(i, *watermark)? else {
+                                continue;
+                            };
+                            let keys = pipeline.lane(Some(side)).producer_keys(i, &mut taken.taken, store)?;
+                            let order: Vec<Key> = pipeline
+                                .join
+                                .as_ref()
+                                .expect("a join")
+                                .join_keys(side, &keys)?
+                                .into_iter()
+                                .map(Key::from)
+                                .collect();
+                            let mut chunks = taken.taken.chunks(&order, bounds);
+                            let work = std::mem::replace(&mut chunks[which], Work::Due(Vec::new()));
+                            ensure!(
+                                chunks.iter().all(Work::is_empty),
+                                "a side of a join made a step's work due outside the chunk of the keys that made it due"
+                            );
+                            if !work.is_empty() {
+                                out.extend(pipeline.lane(Some(side)).run_work(i, before, *watermark, work, store)?);
+                            }
                         }
                     }
                     // The sides of the join changed these keys: their combined rows are
@@ -1169,6 +1314,9 @@ impl Pipeline {
             );
         }
         let waves = plan_waves(&ops);
+        // The rows are a continuously updated result's current row per key, not an
+        // append-only window's: the sink's key alone does not make them one.
+        let keyed = builder.updated.is_some() || merged.is_some() || builder.join.is_some();
         let mut pipeline = Pipeline {
             source,
             sink: sink.name.clone(),
@@ -1187,6 +1335,7 @@ impl Pipeline {
             written: Vec::new(),
             query: String::new(),
             logged: std::collections::HashSet::new(),
+            keyed,
             chunk_keys: STEP_CHUNK_KEYS,
             largest: 0,
             in_step: false,
@@ -1203,6 +1352,7 @@ impl Pipeline {
             query.push_str(&format!("\nmerge:\n{}", merged.merge.definition));
         }
         pipeline.seal(&query, None);
+        pipeline.check_step_chunks()?;
         pipeline.query = query.clone();
         if let Some(join) = &mut pipeline.join {
             for (s, side) in join.sides.iter_mut().enumerate() {
@@ -1283,34 +1433,21 @@ impl Pipeline {
                 continue;
             }
             side.watermark = watermark;
-            taken.push((s, before, side.take_work(0, watermark)?));
+            let mut work = side.take_work(0, watermark)?;
+            // Each side's items in its own result's key format (see
+            // [`Self::producer_keys`]).
+            for taken in &mut work {
+                taken.keys = side.producer_keys(taken.op, &mut taken.taken, store)?;
+            }
+            taken.push((s, before, work));
         }
-        // Order every key by the join's key, which orders the combined rows. A window's
-        // closed row is the window operator's key, which is the side's GROUP BY key when
-        // that groups over the window's own key columns (a GROUP BY over closed sessions);
-        // a key the side computes another way is ordered by the window's own key.
+        // Order every key by the join's key, which orders the combined rows.
         let join = self.join.as_ref().expect("a join");
         let mut all: Vec<Key> = Vec::new();
         for (side, _, work) in &mut taken {
-            let group = join.sides[*side].group();
-            let columns = group.key_columns();
-            for work in work.iter_mut() {
-                let keys: Vec<Key> = match (&work.taken, &columns) {
-                    (Taken::Closes(closed, window_keys), Some(columns))
-                        if closed
-                            .iter()
-                            .all(|window| columns.iter().all(|&c| c < window.row().len())) =>
-                    {
-                        let rows: Vec<Vec<datafusion::common::ScalarValue>> = closed
-                            .iter()
-                            .map(|window| columns.iter().map(|&c| window.row()[c].clone()).collect())
-                            .collect();
-                        group.encode_keys(&rows)?
-                    }
-                    _ => work.taken.keys(),
-                };
-                work.order = join.join_keys(*side, &keys)?.into_iter().map(Key::from).collect();
-                all.extend(work.order.iter().cloned());
+            for taken in work {
+                taken.order = join.join_keys(*side, &taken.keys)?.into_iter().map(Key::from).collect();
+                all.extend(taken.order.iter().cloned());
             }
         }
         all.sort_unstable();
@@ -1341,6 +1478,208 @@ impl Pipeline {
                 at: 0,
             },
         })
+    }
+
+    /// The last continuously updated GROUP BY after operator `producer`: the keyed result
+    /// its rows end in.
+    fn terminal_after(&self, producer: usize) -> Option<usize> {
+        (producer + 1..self.ops.len()).rfind(|&i| matches!(self.ops[i], Op::Group(_)))
+    }
+
+    /// The number of key values operator `producer` hands back: a window's or GROUP BY's
+    /// key row, before any aggregate values are appended.
+    fn key_row_width(&self, producer: usize) -> usize {
+        match &self.ops[producer] {
+            Op::Window(window) => window.key_types().len(),
+            Op::GroupBy(group) => group.key_types().len(),
+            Op::Group(group) => group.key_types().len(),
+            _ => 0,
+        }
+    }
+
+    /// The columns of the rows operator `producer` hands on that hold the terminal GROUP
+    /// BY's key, traced back through the operators between them: projections and filters
+    /// pass a key column on, and a GROUP BY or window hands its own keys on. `None` when a
+    /// key is computed (a projection's expression, an operator's aggregate), which the
+    /// rows themselves must be searched for ([`Self::evaluate_keys`]).
+    fn trace_key_columns(&self, producer: usize, at: usize) -> Option<Vec<usize>> {
+        let Op::Group(group) = &self.ops[at] else {
+            return None;
+        };
+        let mut columns = group.key_columns()?;
+        for i in (producer + 1..at).rev() {
+            columns = match &self.ops[i] {
+                Op::Filter(_) | Op::Having(_) => columns,
+                Op::Project { exprs, .. } => columns
+                    .into_iter()
+                    .map(|c| window::column_index(&exprs[c]))
+                    .collect::<Option<Vec<_>>>()?,
+                Op::Group(group) => {
+                    let keys = group.key_columns()?;
+                    columns
+                        .into_iter()
+                        .map(|c| keys.get(c).copied())
+                        .collect::<Option<Vec<_>>>()?
+                }
+                Op::GroupBy(group) => {
+                    let keys = group.key_columns()?;
+                    let width = group.key_types().len();
+                    columns
+                        .into_iter()
+                        .map(|c| (c < width).then(|| keys.get(c)).flatten().copied())
+                        .collect::<Option<Vec<_>>>()?
+                }
+                Op::Window(window) => {
+                    let keys = window.key_columns()?;
+                    let at_window = window.window_at();
+                    columns
+                        .into_iter()
+                        .map(|c| match c.cmp(&at_window) {
+                            std::cmp::Ordering::Less => keys.get(c).copied(),
+                            std::cmp::Ordering::Equal => None,
+                            std::cmp::Ordering::Greater => keys.get(c - 1).copied(),
+                        })
+                        .collect::<Option<Vec<_>>>()?
+                }
+                _ => return None,
+            };
+        }
+        Some(columns)
+    }
+
+    /// The key of each row a producer hands on, in the format of the keyed result it ends
+    /// in (a join side's own key; [`Join::join_keys`] maps it to the join's).
+    fn producer_keys(&mut self, producer: usize, taken: &mut Taken, store: &mut StateStore) -> Result<Vec<Key>> {
+        let Some(at) = self.terminal_after(producer) else {
+            return Ok(taken.keys());
+        };
+        let width = self.key_row_width(producer);
+        if let Some(columns) = self.trace_key_columns(producer, at)
+            && columns.iter().all(|&c| c < width)
+        {
+            let Op::Group(group) = &self.ops[at] else {
+                unreachable!("a terminal key is a GROUP BY's")
+            };
+            let producer_group = match &self.ops[producer] {
+                Op::Group(group) => Some(group.as_ref()),
+                _ => None,
+            };
+            return taken.keys_at(&columns, group, producer_group);
+        }
+        self.evaluate_keys(producer, at, taken, store)
+    }
+
+    /// The terminal GROUP BY's key evaluated on the rows `producer` hands back, for a key
+    /// that is not a column of them unchanged (a computed key, or a projection's
+    /// expression). A closed window's rows are evaluated a block at a time, so a step
+    /// never holds more than a block's.
+    fn evaluate_keys(
+        &mut self,
+        producer: usize,
+        at: usize,
+        taken: &mut Taken,
+        store: &mut StateStore,
+    ) -> Result<Vec<Key>> {
+        if !matches!(taken, Taken::Closes(..)) {
+            bail!(
+                "INSERT INTO {}: a step cuts a keyed result's rows into chunks of its keys, and the key of the GROUP BY after another is computed from its aggregate, which a step cannot read from its keys",
+                self.sink
+            );
+        }
+        for i in producer + 1..at {
+            if !matches!(self.ops[i], Op::Project { .. } | Op::Filter(_)) {
+                bail!(
+                    "INSERT INTO {}: a step cuts a keyed result's rows into chunks of its keys, and the key of the GROUP BY after a window is computed through the operator before it, which a step cannot read from the window's rows",
+                    self.sink
+                );
+            }
+        }
+        const BLOCK: usize = 4_096;
+        let Taken::Closes(closed, _) = taken else {
+            unreachable!("checked above")
+        };
+        let mut keys = Vec::with_capacity(closed.len());
+        let mut start = 0;
+        while start < closed.len() {
+            let end = (start + BLOCK).min(closed.len());
+            let block = &mut closed[start..end];
+            let (batch, times) = match &self.ops[producer] {
+                Op::Window(window) => window.emitted(block)?,
+                Op::GroupBy(group) => group.emitted(block)?,
+                _ => unreachable!("only a window hands closed rows back"),
+            };
+            let mut rows = Rows {
+                batch,
+                times: Some(times),
+                watermarks: None,
+                judged: None,
+            };
+            for i in producer + 1..at {
+                if let Op::Project { .. } = &self.ops[i] {
+                    rows = self.run_op(&self.ops[i], rows, store, false)?;
+                }
+            }
+            let Op::Group(group) = &self.ops[at] else {
+                unreachable!("a terminal key is a GROUP BY's")
+            };
+            keys.extend(group.encode_batch_keys(&rows.batch)?);
+            start = end;
+        }
+        Ok(keys)
+    }
+
+    /// A keyed result's step reads each row's key from the row itself (see
+    /// [`Self::producer_keys`]): check, before the job runs, that every operator that
+    /// hands rows on at a watermark can.
+    fn check_step_chunks(&self) -> Result<()> {
+        if !self.keyed {
+            return Ok(());
+        }
+        for i in 0..self.ops.len() {
+            match &self.ops[i] {
+                Op::Window(_) | Op::GroupBy(_) => {
+                    let Some(at) = self.terminal_after(i) else {
+                        bail!(
+                            "INSERT INTO {}: a step cuts a keyed result's rows into chunks of its keys, and a window that ends the query has no keyed result after it",
+                            self.sink
+                        );
+                    };
+                    if let Some(columns) = self.trace_key_columns(i, at)
+                        && columns.iter().all(|&c| c < self.key_row_width(i))
+                    {
+                        continue;
+                    }
+                    for j in i + 1..at {
+                        if !matches!(self.ops[j], Op::Project { .. } | Op::Filter(_)) {
+                            bail!(
+                                "INSERT INTO {}: a step cuts a keyed result's rows into chunks of its keys, and the key of the GROUP BY after a window is computed through the operator before it, which a step cannot read from the window's rows",
+                                self.sink
+                            );
+                        }
+                    }
+                }
+                Op::Group(group) => {
+                    let Some(at) = self.terminal_after(i) else {
+                        continue;
+                    };
+                    if !group.can_be_due() {
+                        // Its rows only change when input reaches it, not at a step.
+                        continue;
+                    }
+                    if let Some(columns) = self.trace_key_columns(i, at)
+                        && columns.iter().all(|&c| c < self.key_row_width(i))
+                    {
+                        continue;
+                    }
+                    bail!(
+                        "INSERT INTO {}: a step cuts a keyed result's rows into chunks of its keys, and the key of the GROUP BY after another is computed from its aggregate, which a step cannot read from its keys",
+                        self.sink
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The work each operator from `start` on makes due at `watermark`, in operator order,
@@ -1385,6 +1724,7 @@ impl Pipeline {
         Ok(Some(TakenWork {
             op: i,
             taken,
+            keys: Vec::new(),
             order: Vec::new(),
         }))
     }
@@ -1471,7 +1811,7 @@ impl Pipeline {
     /// The most rows one batch of a step has held: a producer's rows as it made them, the
     /// operators after it, the join's images and rows, and the chunk handed on (which is
     /// also the MERGE's rows). A step that makes its keys due in chunks keeps it within
-    /// [`STEP_CHUNK_KEYS`], whatever the number of keys.
+    /// `chunk_keys` keys' rows (see [`Self::set_chunk_keys`]), whatever the number of keys.
     pub fn largest_step_batch(&self) -> usize {
         let sides = self.join.as_ref().map_or(0, |join| {
             join.sides.iter().map(Pipeline::largest_step_batch).max().unwrap_or(0)
@@ -1527,31 +1867,27 @@ impl Pipeline {
     /// where the key is in the result, a delete where it is not (a MERGE applies the rows
     /// and skips the deletes). Called before any input is processed, with the state
     /// restored, for the keys the crashed run may have written.
-    pub fn reemit<'a>(&'a mut self, keys: &[Vec<u8>], store: &'a mut StateStore) -> Result<Step<'a>> {
+    pub fn reemit<'a>(&'a mut self, keys: Vec<Vec<u8>>, store: &'a mut StateStore) -> Result<Step<'a>> {
         Ok(Step {
             pipeline: self,
             store,
-            kind: Kind::Reemit {
-                keys: keys.to_vec(),
-                at: 0,
-            },
+            kind: Kind::Reemit { keys, at: 0 },
         })
     }
 
     /// The rows of one chunk of a re-emit: see [`Self::reemit`].
     fn reemit_chunk(&mut self, keys: &[Vec<u8>], store: &mut StateStore) -> Result<Vec<Changes>> {
-        let changes = if let Some(join) = &mut self.join {
+        if let Some(join) = &mut self.join {
             let images = join.current(keys, store)?;
             let new = self.after_join(images.new, store)?;
             let deleted = BooleanArray::from_iter(images.new_present.iter().map(|p| p.map(|p| !p)));
-            vec![Changes {
+            Ok(vec![Changes {
                 batch: new.batch,
                 deleted: Some(deleted),
-            }]
+            }])
         } else {
-            self.reemit_group(keys, store)?
-        };
-        self.merge(changes, store)
+            self.reemit_group(keys, store)
+        }
     }
 
     fn reemit_group(&mut self, keys: &[Vec<u8>], store: &mut StateStore) -> Result<Vec<Changes>> {
@@ -3253,11 +3589,13 @@ impl Builder<'_> {
             written: Vec::new(),
             query: String::new(),
             logged: std::collections::HashSet::new(),
+            keyed: true,
             chunk_keys: STEP_CHUNK_KEYS,
             largest: 0,
             in_step: false,
         };
         side.read_by_join(plan.schema().as_arrow())?;
+        side.check_step_chunks()?;
         Ok((source, side))
     }
 
