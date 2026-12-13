@@ -133,8 +133,8 @@ impl Engine {
                 std::fs::remove_dir_all(&fresh)
                     .with_context(|| format!("remove the unfinished state store {}", fresh.display()))?;
             }
-            // This database only creates the keyspaces' metadata and is dropped before
-            // the rename; the real open below sets the journal bound.
+            // This database only creates the store and is dropped before the rename; the
+            // real open below sets the journal bound.
             drop(
                 Database::builder(&fresh)
                     .open()
@@ -352,6 +352,8 @@ impl Engine {
 
     /// Write `changes` atomically and durably: batch, commit, persist(SyncAll), then
     /// `stored_last`.
+    /// Commit the checkpoint's writes and offsets, sync them, then rotate the memtables
+    /// the checkpoint touched (the memory bound).
     pub fn commit(&mut self, changes: &Changes) -> Result<()> {
         let (batch, wrote) = self.checkpoint_batch(changes)?;
         batch.commit().context("commit the checkpoint to the state store")?;

@@ -456,10 +456,11 @@ async fn a_key_through_a_later_window_s_projection_keeps_main_s_rows() {
     );
 }
 
-/// The join version of the filter-after-a-window shape: the side with the filter runs as
-/// one batch and the join writes main's rows.
+/// The join version of the filter-after-a-window shape: the side's key is a column of
+/// the producer's rows, so the side stays chunked (the filter runs on the real rows) and
+/// the join writes main's rows.
 #[tokio::test]
-async fn a_join_with_a_filter_after_a_window_runs_as_one_batch_with_main_s_rows() {
+async fn a_join_with_a_filter_after_a_window_stays_chunked_with_main_s_rows() {
     let (pipeline, rows) = shape(&format!(
         "{SOURCE} {OUT5}
         CREATE VIEW core AS SELECT k AS uk, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS today
@@ -490,6 +491,38 @@ async fn a_join_with_a_filter_after_a_window_runs_as_one_batch_with_main_s_rows(
         pipeline.unchunked_reason().is_none(),
         "a column key with a filter still chunks"
     );
+}
+
+/// The filter on a key evaluated from a GROUP BY's rows: `uses` is an aggregate, so the
+/// key-only batch cannot evaluate the filter; the step runs as one batch (logged) and
+/// writes main's rows, including the deletes when the day's `uses` falls to zero.
+#[tokio::test]
+async fn a_filter_after_a_group_by_before_an_evaluated_key_runs_as_one_batch_with_main_s_rows() {
+    let (pipeline, rows) = shape(&format!(
+        "{SOURCE} {OUT}
+        CREATE VIEW counts AS SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS uses
+          FROM events GROUP BY k;
+        CREATE VIEW active AS SELECT k, uses FROM counts WHERE uses > 0;
+        CREATE VIEW top AS SELECT UPPER(k) AS uk, SUM(uses) AS n FROM active GROUP BY UPPER(k);
+        INSERT INTO out SELECT uk, n FROM top;"
+    ))
+    .await;
+    assert_eq!(
+        rows,
+        BTreeMap::from([
+            ("A".to_string(), "A|2".to_string()),
+            ("B".to_string(), "B|1".to_string()),
+            ("-A".to_string(), "-A|NULL".to_string()),
+            ("-B".to_string(), "-B|NULL".to_string())
+        ]),
+        "main's rows"
+    );
+    // The planner turns `WHERE uses > 0` on a GROUP BY's output into a HAVING; either
+    // way the step cannot read the selected keys from the due rows, so it is one batch.
+    let reason = pipeline
+        .unchunked_reason()
+        .expect("the filter before an evaluated key is one batch");
+    assert!(reason.contains("filter") || reason.contains("HAVING"), "{reason}");
 }
 
 /// The join version of the projection shape: the side's key is read through a later

@@ -900,8 +900,8 @@ fn split_by_keys<T>(items: Vec<(Key, T)>, chunk_keys: usize) -> Vec<Vec<T>> {
 /// key columns keep their values, and the rest (a window's aggregates, a GROUP BY's
 /// aggregates) are typed nulls. A projection or lookup after the operator then evaluates
 /// against the schema it was planned on; a key that needs one of those values is refused
-/// before this (`OneChunk`), and a filter on the key path is refused too, so a null there
-/// is never read as a value.
+/// before this (`OneChunk`), and a filter before a key evaluated from the rows is refused
+/// too, so a null there is never read as a value.
 fn pad_key_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let n = batch.num_rows();
     let mut fields: Vec<_> = batch
@@ -1969,7 +1969,34 @@ impl Pipeline {
     /// with one run as one batch.
     fn key_step(&mut self, i: usize, rows: &mut Rows, store: &mut StateStore) -> Result<()> {
         match &self.ops[i] {
-            Op::Project { .. } | Op::Lookup(_) => {
+            // The padded columns may be null where the planned projection's schema says a
+            // column is not: only the key is meant here, so the projection's fields are
+            // made nullable for the key walk (the terminal key reads the real columns).
+            Op::Project { exprs, schema } => {
+                let eval = match &rows.times {
+                    Some(times) => event_time::batch_with(&rows.batch, times)?,
+                    None => rows.batch.clone(),
+                };
+                let columns = exprs
+                    .iter()
+                    .map(|e| e.evaluate(&eval)?.into_array(rows.batch.num_rows()))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                let nullable = Arc::new(Schema::new(
+                    schema
+                        .fields()
+                        .iter()
+                        .map(|field| field.as_ref().clone().with_nullable(true))
+                        .collect::<Vec<_>>(),
+                ));
+                let options = RecordBatchOptions::new().with_row_count(Some(rows.batch.num_rows()));
+                *rows = Rows {
+                    batch: RecordBatch::try_new_with_options(nullable, columns, &options)?,
+                    times: rows.times.clone(),
+                    watermarks: None,
+                    judged: None,
+                };
+            }
+            Op::Lookup(_) => {
                 let next = self.run_op(&self.ops[i], rows.clone(), store, false)?;
                 if next.batch.num_rows() != rows.batch.num_rows() {
                     bail!("a lookup between a window and its key dropped rows a step cannot key");
@@ -2094,8 +2121,8 @@ impl Pipeline {
     /// A keyed result's step reads each row's key from the row itself (see
     /// [`Self::key_source`]): decide before the job runs whether every operator that
     /// hands rows on at a watermark can. A key the rows cannot give (one computed from
-    /// another GROUP BY's aggregate) makes the pipeline's steps run as one batch, as
-    /// before this change, and is logged at start.
+    /// another GROUP BY's aggregate, or an evaluated key behind a filter) makes the
+    /// pipeline's steps run as one batch, as before this change, and is logged at start.
     fn plan_step_chunks(&mut self) {
         if !self.keyed {
             return;
