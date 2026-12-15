@@ -1,7 +1,7 @@
 //! Joins of continuously updated results on their shared key, run directly on rows
 //! (no broker).
 
-use crate::windows::{MIN, SOURCE, pipeline, rows, text};
+use crate::windows::{MIN, SOURCE, advance, pipeline, rows, text, try_advance};
 use koral::pipeline::Changes;
 use koral::state::StateStore;
 use std::collections::BTreeMap;
@@ -292,12 +292,9 @@ async fn calendar_maintenance_on_one_side_updates_the_combined_row() {
             )
             .unwrap();
         assert_eq!(text(&out), ["a|2|3", "b|1|5"]);
-        assert!(text(&pipeline.advance(D0 + 20 * MIN, &mut store).unwrap()).is_empty());
+        assert!(advance(&mut pipeline, D0 + 20 * MIN, &mut store).is_empty());
         // Past midnight, with no new event: today's count falls to 0 for both.
-        assert_eq!(
-            text(&pipeline.advance(D0 + DAY + MIN, &mut store).unwrap()),
-            ["a|0|3", "b|0|5"]
-        );
+        assert_eq!(advance(&mut pipeline, D0 + DAY + MIN, &mut store), ["a|0|3", "b|0|5"]);
         // The other side changes later and the maintained side's row is current.
         let out = pipeline
             .process(rows(&[("a", 10, D0 + DAY + 2 * MIN)]), &mut store)
@@ -968,4 +965,122 @@ async fn keys_of_several_columns_join_whatever_their_order() {
     // Only a's (1) has a second event: its other side's row appears, and b's stays.
     let out = pipeline.process(rows(&[("a", 1, 2 * MIN)]), &mut store).unwrap();
     assert_eq!(text(&out), ["a|1|2|120000"]);
+}
+
+/// The rows a job writes for `batch` and then for the end-of-time advance, with the
+/// chunk size given: the job's step rows.
+async fn stepped(script: &str, batch: &[(&str, i64, i64)], chunk: usize) -> Vec<String> {
+    let mut pipeline = pipeline(script).await.unwrap();
+    pipeline.set_chunk_keys(chunk);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut out = text(&pipeline.process(rows(batch), &mut store).unwrap());
+    out.extend(try_advance(&mut pipeline, i64::MAX, &mut store).unwrap());
+    out
+}
+
+/// A window side whose key is reached through a projection that reorders the columns: the
+/// step cuts the side's closes by the GROUP BY's key, as one batch does.
+#[tokio::test]
+async fn a_window_side_keyed_through_a_projection_steps_like_one_batch() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, mx BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+           FROM events GROUP BY k, w;
+         CREATE VIEW per AS SELECT k, MAX(n) AS mx FROM (SELECT n, k FROM sessions) GROUP BY k;
+         CREATE VIEW core AS SELECT k, COUNT(*) AS c FROM events GROUP BY k;
+         INSERT INTO out SELECT c.k, p.mx FROM core c LEFT JOIN per p ON p.k = c.k;"
+    );
+    let batch = [("a", 1, MIN), ("b", 2, MIN), ("a", 2, 2 * MIN)];
+    let chunks = stepped(&script, &batch, 1).await;
+    assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
+    assert!(chunks.iter().any(|row| row == "a|2"), "the step wrote {chunks:?}");
+}
+
+/// A side with two windows in a row still takes the second window's closes at the step: a
+/// window the first one's closes opened, closed by the same step, reaches the GROUP BY.
+#[tokio::test]
+async fn a_window_over_a_window_side_closes_its_groups_at_one_step() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+           FROM events GROUP BY k, w;
+         CREATE VIEW second AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w2, SUM(n) AS m
+           FROM first GROUP BY k, w2;
+         CREATE VIEW per AS SELECT k, SUM(m) AS total FROM second GROUP BY k;
+         CREATE VIEW core AS SELECT k, COUNT(*) AS c FROM events GROUP BY k;
+         INSERT INTO out SELECT c.k, p.total FROM core c LEFT JOIN per p ON p.k = c.k;"
+    );
+    let batch = [("a", 1, MIN), ("b", 2, MIN), ("a", 2, 20 * MIN)];
+    let chunks = stepped(&script, &batch, 1).await;
+    assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
+    assert!(chunks.iter().any(|row| row == "a|2"), "the step wrote {chunks:?}");
+}
+
+/// A window side whose GROUP BY key is computed, not a column of the window's row: the
+/// key is evaluated on the closes and the step matches one batch.
+#[tokio::test]
+async fn a_window_side_keyed_by_a_computed_column_steps_like_one_batch() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (uk STRING, n BIGINT, PRIMARY KEY (uk) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+           FROM events GROUP BY k, w;
+         CREATE VIEW per AS SELECT UPPER(k) AS uk, COUNT(*) AS n FROM sessions GROUP BY UPPER(k);
+         CREATE VIEW core AS SELECT UPPER(k) AS uk, COUNT(*) AS c FROM events GROUP BY UPPER(k);
+         INSERT INTO out SELECT c.uk, p.n FROM core c LEFT JOIN per p ON p.uk = c.uk;"
+    );
+    let batch = [("a", 1, MIN), ("b", 2, MIN), ("a", 2, 2 * MIN)];
+    let chunks = stepped(&script, &batch, 1).await;
+    assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
+    assert!(chunks.iter().any(|row| row == "A|1"), "the step wrote {chunks:?}");
+}
+
+/// A window side keyed after a state-table lookup: the lookup keeps the left row's
+/// columns where they were, so the step still reads the GROUP BY's key from it.
+#[tokio::test]
+async fn a_window_side_keyed_through_a_state_table_lookup_steps_like_one_batch() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, sessions BIGINT, region STRING, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE STATE TABLE dim (k STRING, region STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+           FROM events GROUP BY k, w;
+         CREATE VIEW enriched AS SELECT s.k, s.n, d.region FROM sessions s LEFT JOIN dim d ON d.k = s.k;
+         CREATE VIEW per AS SELECT k, COUNT(*) AS sessions, MAX(region) AS region FROM enriched GROUP BY k;
+         INSERT INTO out SELECT k, sessions, region FROM per;"
+    );
+    let batch = [("a", 1, MIN), ("b", 2, MIN), ("a", 2, 2 * MIN)];
+    let chunks = stepped(&script, &batch, 1).await;
+    assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
+    assert!(chunks.iter().any(|row| row == "a|1|NULL"), "the step wrote {chunks:?}");
+}
+
+/// A computed key evaluated through a WHERE: a close the filter drops is dropped before
+/// the key's expression runs, so an expression that only holds for the rows the query
+/// keeps does not fail.
+#[tokio::test]
+async fn a_computed_key_through_a_filter_evaluates_only_the_rows_the_query_keeps() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (uk STRING, md BIGINT, PRIMARY KEY (uk) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+           FROM events GROUP BY k, w;
+         CREATE VIEW filtered AS SELECT k, 1 / (n - 1) AS d FROM sessions WHERE n > 1;
+         CREATE VIEW per AS SELECT UPPER(k) AS uk, MAX(d) AS md FROM filtered GROUP BY UPPER(k);
+         CREATE VIEW core AS SELECT UPPER(k) AS uk, COUNT(*) AS c FROM events GROUP BY UPPER(k);
+         INSERT INTO out SELECT c.uk, p.md FROM core c LEFT JOIN per p ON p.uk = c.uk;"
+    );
+    // a's single event is one session; 1 / (n - 1) is only valid after the filter.
+    let batch = [("a", 1, MIN), ("b", 2, MIN), ("b", 3, 2 * MIN)];
+    let chunks = stepped(&script, &batch, 1).await;
+    assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
+    assert!(chunks.iter().any(|row| row == "B|1"), "the step wrote {chunks:?}");
 }

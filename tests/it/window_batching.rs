@@ -3,7 +3,7 @@
 //! merges and many keys, to a pipeline one row at a time and in batches of several
 //! sizes, and requires identical windows (and order) and identical late-drop counts.
 
-use super::windows::{MIN, SOURCE, pipeline, rows, text};
+use super::windows::{MIN, SOURCE, advance, pipeline, rows, text};
 use koral::pipeline::Rows;
 use koral::state::StateStore;
 
@@ -93,7 +93,7 @@ async fn run(script: &str, stream: &Stream, sizes: &[usize]) -> (Vec<String>, u6
         out.extend(text(&pipeline.process(batch(stream, at..end), &mut store).unwrap()));
         at = end;
     }
-    out.extend(text(&pipeline.advance(i64::MAX, &mut store).unwrap()));
+    out.extend(advance(&mut pipeline, i64::MAX, &mut store));
     (out, pipeline.late_rows())
 }
 
@@ -332,7 +332,7 @@ async fn a_group_by_over_a_null_window_column_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     pipeline.process(rows(&[("a", 1, 0), ("b", 9, 1)]), &mut store).unwrap();
-    let error = pipeline.advance(i64::MAX, &mut store).unwrap_err();
+    let error = crate::windows::try_advance(&mut pipeline, i64::MAX, &mut store).unwrap_err();
     assert!(error.to_string().contains("window column is NULL"), "{error:#}");
 }
 
@@ -443,14 +443,14 @@ async fn restored_windows_close_as_they_would_without_the_restart() {
         // its late count starts again, so compare what each drops from here on.
         let watermark = events.watermarks[at];
         let late_before = first.late_rows();
-        out_first.extend(text(&first.advance(watermark, &mut first_store).unwrap()));
+        out_first.extend(advance(&mut first, watermark, &mut first_store));
         let meta = restart.snapshot(&mut restart_store).unwrap();
         restart_store.checkpoint(&Default::default(), &meta).unwrap();
         drop(restart_store);
         let mut restart_store = StateStore::open(&restart_dir).unwrap();
         let mut restored = pipeline(&script).await.unwrap();
         restored.restore(&restart_store).unwrap();
-        out_restart.extend(text(&restored.advance(watermark, &mut restart_store).unwrap()));
+        out_restart.extend(advance(&mut restored, watermark, &mut restart_store));
         while at < events.events.len() {
             let end = (at + sizes[step % sizes.len()]).min(events.events.len());
             step += 1;
@@ -459,8 +459,8 @@ async fn restored_windows_close_as_they_would_without_the_restart() {
             out_restart.extend(text(&restored.process(batch, &mut restart_store).unwrap()));
             at = end;
         }
-        out_first.extend(text(&first.advance(i64::MAX, &mut first_store).unwrap()));
-        out_restart.extend(text(&restored.advance(i64::MAX, &mut restart_store).unwrap()));
+        out_first.extend(advance(&mut first, i64::MAX, &mut first_store));
+        out_restart.extend(advance(&mut restored, i64::MAX, &mut restart_store));
         assert_eq!(
             restored.late_rows(),
             first.late_rows() - late_before,
@@ -492,7 +492,7 @@ async fn a_windows_distinct_aggregates_are_the_same_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     whole.process(rows(&[first, second].concat()), &mut store).unwrap();
-    let expected = text(&whole.advance(i64::MAX, &mut store).unwrap());
+    let expected = advance(&mut whole, i64::MAX, &mut store);
     let dir = tempfile::tempdir().unwrap();
     {
         let mut first_run = pipeline(&script).await.unwrap();
@@ -506,7 +506,7 @@ async fn a_windows_distinct_aggregates_are_the_same_after_a_restart() {
     restored.restore(&store).unwrap();
     restored.process(rows(&second), &mut store).unwrap();
     assert_eq!(
-        text(&restored.advance(i64::MAX, &mut store).unwrap()),
+        advance(&mut restored, i64::MAX, &mut store),
         expected,
         "the restarted window's DISTINCT aggregates"
     );

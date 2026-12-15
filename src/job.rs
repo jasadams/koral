@@ -10,14 +10,17 @@
 //! The job loop counts a batch's input as taken only when it takes the batch, and the
 //! sink acknowledges its output before a checkpoint records its offset, so a checkpoint
 //! never records input whose output was not written: after a crash the job resumes from
-//! its last checkpoint and may write some rows again (at-least-once delivery).
+//! its last checkpoint and may write some rows again (at-least-once delivery). A batch is
+//! run through every `INSERT` on its source before any `INSERT`'s watermark step; the
+//! rows each `INSERT` made are held until every one has run, so that phase's memory grows
+//! with the number of INSERTs on the source, bounded by the fetch's batch.
 
 use crate::connector::{Clients, KafkaSink, KafkaSource, wait_for_topic};
-use crate::pipeline::{Changes, Pipeline};
+use crate::pipeline::{Changes, Pipeline, Step};
 use crate::sql::Job;
 use crate::state::{Offsets, StateStore};
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::BooleanArray;
+use datafusion::arrow::array::{BooleanArray, RecordBatch};
 use datafusion::arrow::compute::concat_batches;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::BTreeMap;
@@ -38,6 +41,10 @@ pub struct JobConfig {
     /// How many cores the job may use: the chunks of one fetch decoded at once now,
     /// and the core threads later tickets run the pipelines on. 0 is refused.
     pub cores: usize,
+    /// The keys one chunk of a step carries, at most: [`crate::pipeline::STEP_CHUNK_KEYS`]
+    /// in production. A test sets it above a job's key count to run the same job as one
+    /// unbounded batch, and compares the rows.
+    pub chunk_keys: usize,
 }
 
 /// What a job did, returned when it stops.
@@ -46,6 +53,22 @@ pub struct JobReport {
     pub rows_read: u64,
     pub rows_written: u64,
     pub checkpoints: u64,
+    /// The most rows one batch of a step held on its way to the sink, across every pipeline
+    /// (see [`crate::pipeline::Pipeline::largest_step_batch`]).
+    pub largest_step_batch: usize,
+    /// The most GROUPs held in memory after a chunk of a step, before its hand-off and
+    /// any checkpoint.
+    pub most_groups_in_memory: usize,
+    /// The most state writes pending after a chunk of a step, before its hand-off and
+    /// any checkpoint.
+    pub most_pending_writes: usize,
+}
+
+/// The job's mutable progress between checkpoints.
+struct Progress {
+    report: JobReport,
+    dirty: bool,
+    last_checkpoint: Instant,
 }
 
 /// Run a job until every source is finished (bounded sources) or `stop` is set.
@@ -85,6 +108,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 }
             }
             pipeline.set_group_cache(config.group_cache);
+            pipeline.set_chunk_keys(config.chunk_keys);
+            if let Some(reason) = pipeline.unchunked_reason() {
+                tracing::warn!("INSERT INTO {}: a step runs as one batch: {reason}", pipeline.sink);
+            }
             pipelines.push(pipeline);
         }
     }
@@ -140,10 +167,14 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         pipeline.restore(&store)?;
     }
     check_state_matches(&pipelines, &store, &restored)?;
+    let mut progress = Progress {
+        report: JobReport::default(),
+        dirty: false,
+        last_checkpoint: Instant::now(),
+    };
     // The crashed run may have sent the sink rows after the last checkpoint, for the keys
     // it logged. Set the sink's rows for them to the checkpoint's before any input is
     // processed, so the replay starts from what the state says the sink holds.
-    let mut report = JobReport::default();
     let mut logged = false;
     for pipeline in &mut pipelines {
         let keys = store.written(&pipeline.insert)?;
@@ -151,17 +182,11 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             continue;
         }
         logged = true;
-        let out = pipeline
-            .reemit(&keys, &mut store)
-            .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
-        if let Some((batch, deleted)) = merged_batch(&out)? {
-            sinks
-                .get_mut(&pipeline.sink)
-                .unwrap()
-                .write(&batch, deleted.as_ref())
-                .await?;
-            report.rows_written += batch.num_rows() as u64;
-        }
+        let sink = pipeline.sink.clone();
+        let mut step = pipeline
+            .reemit(keys, &mut store)
+            .with_context(|| format!("INSERT INTO {sink}"))?;
+        emit_step(&mut step, &sinks, &sink, &mut progress.report, &mut progress.dirty).await?;
     }
     if logged {
         for sink in sinks.values_mut() {
@@ -171,10 +196,43 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     // Every log goes, valid keys or not: this run starts fresh files, and never appends
     // after the bad tail of a crashed run's.
     store.clear_written()?;
+    // A checkpoint may have left a step unfinished: finish it before reading any input.
+    // On state whose steps all finished, there is no work at or below the restored
+    // watermark, so this only sets the watermarks.
+    for source in &sources {
+        // The checkpoint's own source watermark, so a partition added while the job was
+        // down (which lowers the live watermark to MIN) does not skip the drain. State
+        // written before this key existed falls back to the live watermark.
+        let stored = store
+            .meta(&source_watermark_key(&source.table))?
+            .map(|bytes| serde_json::from_slice::<Option<i64>>(&bytes))
+            .transpose()?
+            .flatten();
+        // A stored end of time is a bounded source that was finished; if records were
+        // added since, it is no longer finished and the drain must not pin the pipeline
+        // at MAX (no window would close again). The live watermark is then the target.
+        let stored = stored.filter(|watermark| *watermark != i64::MAX || source.finished());
+        let watermark = stored.or_else(|| source.watermark());
+        let Some(watermark) = watermark else {
+            continue;
+        };
+        for p in 0..pipelines.len() {
+            if pipelines[p].source == source.table {
+                run_step(
+                    p,
+                    watermark,
+                    &mut pipelines,
+                    &sources,
+                    &mut store,
+                    &sinks,
+                    &mut progress,
+                    config.checkpoint_interval,
+                )
+                .await?;
+            }
+        }
+    }
     tracing::info!(sources = sources.len(), sinks = sinks.len(), "job started");
-
-    let mut last_checkpoint = Instant::now();
-    let mut dirty = false;
     // Which source partition the wait starts at, rotated each time so several ready
     // partitions are taken in turn rather than the lowest one always winning.
     let mut take_round = 0usize;
@@ -188,17 +246,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         // A checkpoint due while the job waits for more input must still happen on time:
         // a quiet source does not postpone it, and a sink that failed after the last
         // batch is found here, by the flush, instead of when the next batch arrives.
-        let due =
-            last_checkpoint.elapsed() >= config.checkpoint_interval || pipelines.iter().any(Pipeline::over_capacity);
-        if dirty && due {
-            // Offsets count as done only once their output is acknowledged.
-            for sink in sinks.values() {
-                sink.flush().await?;
-            }
-            checkpoint(&sources, &mut pipelines, &mut store)?;
-            report.checkpoints += 1;
-            last_checkpoint = Instant::now();
-            dirty = false;
+        let due = progress.last_checkpoint.elapsed() >= config.checkpoint_interval
+            || pipelines.iter().any(Pipeline::over_capacity);
+        if progress.dirty && due {
+            checkpoint_now(&sources, &mut pipelines, &mut store, &sinks, &mut progress).await?;
         }
         // A source at its bounded end gets the end-of-time advance as soon as it is
         // there, even while another source is still running; a resumed source may
@@ -211,11 +262,20 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             let Some(watermark) = source.watermark() else {
                 continue;
             };
-            for pipeline in pipelines.iter_mut().filter(|p| p.source == source.table) {
-                let out = pipeline
-                    .advance(watermark, &mut store)
-                    .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
-                emit(pipeline, &out, &sinks, &mut store, &mut report, &mut dirty).await?;
+            for p in 0..pipelines.len() {
+                if pipelines[p].source == source.table {
+                    run_step(
+                        p,
+                        watermark,
+                        &mut pipelines,
+                        &sources,
+                        &mut store,
+                        &sinks,
+                        &mut progress,
+                        config.checkpoint_interval,
+                    )
+                    .await?;
+                }
             }
         }
         // Wait on every partition's reader at once and take the first batch to arrive.
@@ -243,7 +303,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         // Waking when a checkpoint is due is what keeps the interval while a source is
         // quiet; the loop then checkpoints before waiting again. Without anything taken
         // there is nothing to commit, so the loop waits for input instead of spinning.
-        let checkpoint_in = config.checkpoint_interval.saturating_sub(last_checkpoint.elapsed());
+        let checkpoint_in = config
+            .checkpoint_interval
+            .saturating_sub(progress.last_checkpoint.elapsed());
         let next = tokio::select! {
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
@@ -251,7 +313,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 }
                 continue;
             }
-            _ = tokio::time::sleep(checkpoint_in), if dirty => continue,
+            _ = tokio::time::sleep(checkpoint_in), if progress.dirty => continue,
             next = waiting.next() => next,
         };
         drop(waiting);
@@ -280,36 +342,63 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             Ok(batch) => source.take(partition, batch),
             Err(e) => return Err(e),
         };
-        report.rows_read += rows.batch.num_rows() as u64;
-        dirty = true;
+        progress.report.rows_read += rows.batch.num_rows() as u64;
+        // The batch changed state even when it writes no row (a group whose row the sink
+        // already holds, or a key a HAVING keeps out): it must still reach a checkpoint,
+        // or the cache and the offsets would wait for a later batch that writes one.
+        progress.dirty = true;
         let watermark = source.watermark();
-        for pipeline in pipelines.iter_mut().filter(|p| p.source == source.table) {
-            let mut out = pipeline
+        let table = source.table.clone();
+        // Every pipeline on the source runs the batch before any of their steps: a
+        // checkpoint taken inside one pipeline's step then records offsets whose batch
+        // every other pipeline has already processed.
+        let indices: Vec<usize> = (0..pipelines.len()).filter(|&p| pipelines[p].source == table).collect();
+        let mut outs = Vec::with_capacity(indices.len());
+        for &p in &indices {
+            let out = pipelines[p]
                 .process(rows.clone(), &mut store)
-                .with_context(|| format!("INSERT INTO {}", pipeline.sink))?;
-            // Each row was judged against the watermark before it; now the windows the
-            // batch's last row closes are emitted. A source reaching its bounded end
-            // moves the watermark to the end of time, closing them all.
-            if let Some(watermark) = watermark {
-                out.extend(
-                    pipeline
-                        .advance(watermark, &mut store)
-                        .with_context(|| format!("INSERT INTO {}", pipeline.sink))?,
-                );
+                .with_context(|| format!("INSERT INTO {}", pipelines[p].sink))?;
+            outs.push(out);
+        }
+        for (j, &p) in indices.iter().enumerate() {
+            emit(
+                &mut pipelines[p],
+                &outs[j],
+                &sinks,
+                &mut store,
+                &mut progress.report,
+                &mut progress.dirty,
+            )
+            .await?;
+        }
+        // Each row was judged against the watermark before it; now the windows the
+        // batch's last row closes are emitted and the keys the watermark makes due are
+        // re-evaluated, in chunks that checkpoint between them when one is due.
+        if let Some(watermark) = watermark {
+            for &p in &indices {
+                run_step(
+                    p,
+                    watermark,
+                    &mut pipelines,
+                    &sources,
+                    &mut store,
+                    &sinks,
+                    &mut progress,
+                    config.checkpoint_interval,
+                )
+                .await?;
             }
-            // One write per taken batch, however many windows closed.
-            emit(pipeline, &out, &sinks, &mut store, &mut report, &mut dirty).await?;
         }
     }
     for sink in sinks.values() {
         sink.flush().await?;
     }
-    if dirty {
-        checkpoint(&sources, &mut pipelines, &mut store)?;
-        report.checkpoints += 1;
+    if progress.dirty {
+        checkpoint_now(&sources, &mut pipelines, &mut store, &sinks, &mut progress).await?;
     }
-    tracing::info!(?report, "job stopped");
-    Ok(report)
+    progress.report.largest_step_batch = pipelines.iter().map(Pipeline::largest_step_batch).max().unwrap_or(0);
+    tracing::info!(?progress.report, "job stopped");
+    Ok(progress.report)
 }
 
 /// Log the keys about to be written, then hand the pipeline's rows to its sink.
@@ -323,20 +412,60 @@ async fn emit(
 ) -> Result<()> {
     // Taken every step, so keys of rows nothing was sent for are not kept.
     let written = pipeline.take_written();
-    if let Some((batch, deleted)) = merged_batch(out)? {
-        // The keys about to be sent are recorded durably first, so that after a crash
-        // the sink's rows for them can be set to the checkpoint's.
-        pipeline.log_written(store, written)?;
-        sinks
-            .get(&pipeline.sink)
-            .unwrap()
-            .write(&batch, deleted.as_ref())
-            .await?;
-        report.rows_written += batch.num_rows() as u64;
-        // A checkpoint must record what these rows belong to, even when no new input
-        // was taken (a restored window emitted at the end of a source).
-        *dirty = true;
+    let Some((batch, deleted)) = merged_batch(out)? else {
+        return Ok(());
+    };
+    // The keys about to be sent are recorded durably first, so that after a crash the
+    // sink's rows for them can be set to the checkpoint's.
+    pipeline.log_written(store, written)?;
+    hand(
+        sinks.get(&pipeline.sink).expect("a sink per INSERT"),
+        &batch,
+        deleted.as_ref(),
+        report,
+        dirty,
+    )
+    .await
+}
+
+/// Drain a step's chunks, handing each to its sink before the next is computed. Each
+/// chunk's keys were logged by the step, before it could leave.
+async fn emit_step(
+    step: &mut Step<'_>,
+    sinks: &BTreeMap<String, KafkaSink>,
+    sink: &str,
+    report: &mut JobReport,
+    dirty: &mut bool,
+) -> Result<()> {
+    while let Some(chunk) = step.chunk()? {
+        let Some((batch, deleted)) = merged_batch(&chunk)? else {
+            continue;
+        };
+        hand(
+            sinks.get(sink).expect("a sink per INSERT"),
+            &batch,
+            deleted.as_ref(),
+            report,
+            dirty,
+        )
+        .await?;
     }
+    Ok(())
+}
+
+/// Hand a batch of rows to a sink, and count it.
+async fn hand(
+    sink: &KafkaSink,
+    batch: &RecordBatch,
+    deleted: Option<&BooleanArray>,
+    report: &mut JobReport,
+    dirty: &mut bool,
+) -> Result<()> {
+    sink.write(batch, deleted).await?;
+    report.rows_written += batch.num_rows() as u64;
+    // A checkpoint must record what these rows belong to, even when no new input was
+    // taken (a restored window emitted at the end of a source).
+    *dirty = true;
     Ok(())
 }
 
@@ -367,6 +496,29 @@ fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut S
     let mut meta = Vec::new();
     for source in sources {
         meta.push((watermark_key(&source.table), serde_json::to_vec(&source.watermarks)?));
+        // The step drain target: the highest source watermark a checkpoint has recorded.
+        // It only moves up (except when a stored end of time is no longer the source's
+        // end), so a checkpoint taken during a drain (whose live watermark a partition
+        // added while the job was down holds at MIN) keeps the parked step's W.
+        // A stored MAX is a finished bounded source's end of time; if records were added
+        // since, the source is no longer finished and the live watermark is the one to
+        // use, or the pipeline would stay advanced to MAX and never close a window again.
+        let previous = store
+            .meta(&source_watermark_key(&source.table))?
+            .map(|bytes| serde_json::from_slice::<Option<i64>>(&bytes))
+            .transpose()?
+            .flatten();
+        let at = match source.watermark() {
+            None => previous,
+            Some(live) => {
+                let base = match previous {
+                    Some(previous) if previous != i64::MAX || source.finished() => previous,
+                    _ => live,
+                };
+                Some(base.max(live))
+            }
+        };
+        meta.push((source_watermark_key(&source.table), serde_json::to_vec(&at)?));
     }
     for pipeline in pipelines.iter_mut() {
         meta.extend(pipeline.snapshot(store)?);
@@ -378,8 +530,86 @@ fn checkpoint(sources: &[KafkaSource], pipelines: &mut [Pipeline], store: &mut S
     Ok(())
 }
 
+/// Flush every sink, commit the checkpoint, and count it.
+async fn checkpoint_now(
+    sources: &[KafkaSource],
+    pipelines: &mut [Pipeline],
+    store: &mut StateStore,
+    sinks: &BTreeMap<String, KafkaSink>,
+    progress: &mut Progress,
+) -> Result<()> {
+    for sink in sinks.values() {
+        sink.flush().await?;
+    }
+    checkpoint(sources, pipelines, store)?;
+    progress.report.checkpoints += 1;
+    progress.last_checkpoint = Instant::now();
+    progress.dirty = false;
+    tracing::info!(checkpoint = progress.report.checkpoints, "checkpoint committed");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Run pipeline `p`'s step to `watermark`: each chunk is handed to its sink before the
+/// next is computed, and between chunks the job checkpoints when one is due (the interval
+/// has passed, or a GROUP BY is over its cache), parking the step first and resuming it
+/// after. The same function drains a checkpoint's unfinished step at start-up, before any
+/// input is read; its caller gives it the source watermark the checkpoint stored, not the
+/// live one, so a partition added while the job was down (which lowers the live watermark
+/// to the beginning of time) does not skip the drain. A source whose state predates that
+/// key falls back to its live watermark, and so does a stored end of time when the
+/// bounded source is no longer finished.
+async fn run_step(
+    p: usize,
+    watermark: i64,
+    pipelines: &mut [Pipeline],
+    sources: &[KafkaSource],
+    store: &mut StateStore,
+    sinks: &BTreeMap<String, KafkaSink>,
+    progress: &mut Progress,
+    interval: Duration,
+) -> Result<()> {
+    loop {
+        let sink = pipelines[p].sink.clone();
+        let mut step = pipelines[p]
+            .advance(watermark, store)
+            .with_context(|| format!("INSERT INTO {sink}"))?;
+        let mut parked = false;
+        while let Some(chunk) = step.chunk()? {
+            progress.report.most_groups_in_memory = progress.report.most_groups_in_memory.max(step.groups_in_memory());
+            progress.report.most_pending_writes = progress.report.most_pending_writes.max(step.pending_writes());
+            progress.dirty = true;
+            if let Some((batch, deleted)) = merged_batch(&chunk)? {
+                hand(
+                    sinks.get(&sink).expect("a sink per INSERT"),
+                    &batch,
+                    deleted.as_ref(),
+                    &mut progress.report,
+                    &mut progress.dirty,
+                )
+                .await?;
+            }
+            if step.can_park() && (progress.last_checkpoint.elapsed() >= interval || step.over_capacity()) {
+                step.park()?;
+                parked = true;
+                tracing::info!(watermark, "a step is parked for a checkpoint");
+                break;
+            }
+        }
+        if !parked {
+            return Ok(());
+        }
+        checkpoint_now(sources, pipelines, store, sinks, progress).await?;
+    }
+}
+
 fn watermark_key(table: &str) -> String {
     format!("watermarks/{table}")
+}
+
+/// The source watermark a checkpoint recorded, which the start-up drain advances to.
+fn source_watermark_key(table: &str) -> String {
+    format!("watermarks/{table}/source")
 }
 
 /// Refuse to resume when the stored operator state does not belong to this job's

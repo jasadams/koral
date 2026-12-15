@@ -294,6 +294,11 @@ impl StateStore {
         Ok(())
     }
 
+    /// The number of writes waiting for the next checkpoint.
+    pub fn pending_writes(&self) -> usize {
+        self.overlay.values().map(std::collections::HashMap::len).sum()
+    }
+
     /// Commit the pending writes, the source offsets and `meta` values atomically and
     /// durably.
     pub fn checkpoint(&mut self, offsets: &Offsets, meta: &[(String, Vec<u8>)]) -> Result<()> {

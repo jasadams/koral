@@ -16,7 +16,7 @@
 //! 2. `NTH_VALUE(DISTINCT ...)` was already refused by hand; it is now refused by the same
 //! check.
 
-use crate::windows::{MIN, pipeline, text};
+use crate::windows::{MIN, advance, pipeline, text};
 use datafusion::arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use koral::pipeline::Rows;
@@ -171,7 +171,7 @@ async fn an_aggregate_datafusion_makes_distinct_still_runs() {
                     .process(events(), &mut store)
                     .unwrap_or_else(|e| panic!("{expr} in a {what} runs: {e}")),
             );
-            emitted.extend(text(&pipeline.advance(i64::MAX, &mut store).unwrap()));
+            emitted.extend(advance(&mut pipeline, i64::MAX, &mut store));
             assert!(!emitted.is_empty(), "{expr} in a {what} produced a row");
         }
     }

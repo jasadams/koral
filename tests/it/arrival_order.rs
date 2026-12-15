@@ -3,7 +3,7 @@
 //! bridges two sessions: the merged window's rows are in arrival order, whatever the
 //! batches and across a restart.
 
-use crate::windows::{MIN, SOURCE, pipeline, rows, text};
+use crate::windows::{MIN, SOURCE, advance, pipeline, rows, text};
 use koral::state::StateStore;
 
 /// The operator definition says its aggregates are ordered by arrival, so state stored
@@ -48,7 +48,7 @@ async fn a_bridged_session_lists_its_rows_in_arrival_order_however_it_was_batche
             ));
             at += size;
         }
-        out.extend(text(&pipeline.advance(i64::MAX, &mut store).unwrap()));
+        out.extend(advance(&mut pipeline, i64::MAX, &mut store));
         assert_eq!(out, [expected()]);
     }
 }
@@ -69,7 +69,7 @@ async fn a_bridged_session_lists_its_rows_in_arrival_order_across_a_restart() {
     let mut restored = pipeline(&script()).await.unwrap();
     restored.restore(&store).unwrap();
     restored.process(rows(&BRIDGE[2..]), &mut store).unwrap();
-    assert_eq!(text(&restored.advance(i64::MAX, &mut store).unwrap()), [expected()]);
+    assert_eq!(advance(&mut restored, i64::MAX, &mut store), [expected()]);
 }
 
 /// A continuously updated `GROUP BY` over the same rows orders its collections by arrival

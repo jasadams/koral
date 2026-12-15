@@ -50,14 +50,16 @@
 //! Changed groups are written back at each checkpoint, and then, beyond the cache's size
 //! ([`CACHE_GROUPS`] by default), the least recently used (all of them saved) are dropped
 //! from memory. When a batch takes the groups in memory past the cache's size, the job
-//! checkpoints early, so memory stays bounded by the cache plus one batch's groups (and
-//! the index of scheduled changes, one entry per key with a change to come).
+//! checkpoints early. A step is one batch for this purpose: it can load more groups than
+//! the cache before the next checkpoint (a step is not checkpointed part-way), so a step's
+//! groups and the checkpoint's writes are not bounded by the cache alone. The index of
+//! scheduled changes holds one entry per key with a change to come.
 
 use crate::clock::{self, Term};
 use crate::native::{self, Native};
 use crate::state::{self, StateStore};
 use crate::window::{Aggregates, Inputs};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
     Array, ArrayBuilder, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
 };
@@ -435,6 +437,16 @@ fn combine_family(
 /// group and the schedule.
 pub type Key = Arc<[u8]>;
 
+/// A key [`GroupAggregate::take_due`] took for a step: its scheduled time, and whether the
+/// group was out of memory (so the store still holds the time until the group is
+/// checkpointed). [`GroupAggregate::give_back`] puts it back exactly as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Due {
+    pub key: Key,
+    pub time: i64,
+    pub held: bool,
+}
+
 /// Hash maps over keys the job itself produced (no untrusted input chooses the hashing).
 type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 
@@ -780,6 +792,75 @@ impl GroupAggregate {
         Ok(())
     }
 
+    /// Whether a watermark can make any of its keys due: a calendar range or a watched
+    /// comparison can change a key's row with no input. A GROUP BY with neither only
+    /// changes when rows reach it.
+    pub fn can_be_due(&self) -> bool {
+        !self.clocks.is_empty() || !self.watches.is_empty()
+    }
+
+    /// Its output schema: the keys, then the aggregates.
+    pub fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
+        &self.schema
+    }
+
+    /// Its key expressions, in key order.
+    pub fn keys(&self) -> &[std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>] {
+        &self.keys
+    }
+
+    /// A batch of its key values, evaluated on `batch`'s rows in its key order.
+    pub fn key_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let columns = self
+            .keys
+            .iter()
+            .zip(&self.key_types)
+            .map(|(key, ty)| {
+                let value = key.evaluate(batch)?;
+                Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fields = self.schema.fields()[..self.key_types.len()].to_vec();
+        Ok(RecordBatch::try_new(
+            std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(fields)),
+            columns,
+        )?)
+    }
+
+    /// The column of the rows it sends that each of its keys is, when every key is one of
+    /// their columns unchanged (`None` when a key is computed).
+    pub fn key_columns(&self) -> Option<Vec<usize>> {
+        self.keys.iter().map(crate::window::column_index).collect()
+    }
+
+    /// Rows of key values (in its key order) in Arrow's row format.
+    pub fn encode_keys(&self, rows: &[Vec<ScalarValue>]) -> Result<Vec<Key>> {
+        let columns = crate::window::key_columns(&self.key_types, rows)?;
+        self.encode_columns(&columns)
+    }
+
+    /// The keys of `batch`'s rows, evaluating the GROUP BY's own key expressions on it: a
+    /// step reads the key its rows are for from the rows themselves, computed or not.
+    pub fn encode_batch_keys(&self, batch: &RecordBatch) -> Result<Vec<Key>> {
+        let columns = self
+            .keys
+            .iter()
+            .zip(&self.key_types)
+            .map(|(key, ty)| {
+                let value = key.evaluate(batch)?;
+                Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.encode_columns(&columns)
+    }
+
+    fn encode_columns(&self, columns: &[ArrayRef]) -> Result<Vec<Key>> {
+        let encoded = self.converter.convert_columns(columns)?;
+        Ok((0..encoded.num_rows())
+            .map(|r| Key::from(encoded.row(r).data()))
+            .collect())
+    }
+
     /// Keys in row format as columns, of the key types.
     pub fn decode_keys(&self, keys: &[Key]) -> Result<Vec<ArrayRef>> {
         let parser = self.converter.parser();
@@ -933,7 +1014,7 @@ impl GroupAggregate {
     /// is not); if so, it is no longer scheduled. `Some(held)` when due: `held` is true
     /// for a key out of memory, whose time the store still holds until the key's group,
     /// loaded to be evaluated, is checkpointed.
-    fn take_due(&mut self, key: &[u8], time: i64) -> Option<bool> {
+    fn take_scheduled(&mut self, key: &[u8], time: i64) -> Option<bool> {
         let current = match self.groups.get(key) {
             Some(&id) => &mut self.slots[id as usize].as_mut().expect("in memory").due,
             None => match self.due_of.get_mut(key) {
@@ -1173,12 +1254,13 @@ impl GroupAggregate {
         })
     }
 
-    /// Re-evaluate the keys whose result changes by `watermark`, each as of its last change
-    /// point, and return their rows.
-    pub fn maintain(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<Option<Evaluated>> {
+    /// The keys whose result changes by `watermark`, taken from the schedule. Empty when
+    /// none are due. The keys are returned as they will be evaluated, so a caller may hand
+    /// them back to [`Self::give_back`] or [`Self::maintain`]: no key is scheduled twice,
+    /// and nothing is evaluated here.
+    pub fn take_due(&mut self, watermark: i64) -> Vec<Due> {
         self.watermark = self.watermark.max(watermark);
-        let mut due: Vec<Key> = Vec::new();
-        let mut stored: Vec<Option<i64>> = Vec::new();
+        let mut due = Vec::new();
         while let Some(entry) = self.index.first_entry() {
             if *entry.key() > watermark {
                 break;
@@ -1186,12 +1268,59 @@ impl GroupAggregate {
             let (time, keys) = entry.remove_entry();
             self.entries -= keys.len();
             for key in keys {
-                if let Some(held) = self.take_due(&key, time) {
-                    due.push(key);
-                    stored.push(held.then_some(time));
+                if let Some(held) = self.take_scheduled(&key, time) {
+                    due.push(Due { key, time, held });
                 }
             }
         }
+        due
+    }
+
+    /// Put keys [`Self::take_due`] returned back in the schedule exactly as they were
+    /// before it took them, so a checkpoint stores them as due and a later `take_due`
+    /// returns them again with the same times. The inverse of `take_due`; called between
+    /// the chunks of a parked step.
+    pub fn give_back(&mut self, due: Vec<Due>) -> Result<()> {
+        for due in due {
+            let time = due.time;
+            match self.groups.get(&due.key) {
+                Some(&id) => {
+                    let slot = self.slots[id as usize].as_mut().expect("in memory");
+                    ensure!(slot.due.is_none(), "a due key given back was already scheduled again");
+                    slot.due = Some(time);
+                    if due.held {
+                        slot.saved_due = Some(time);
+                    }
+                    // A slot that was clean when it was taken had its due time written by
+                    // that checkpoint, and one that was dirty is written by the next; the
+                    // group itself is not rewritten by the give-back (the re-plan's
+                    // maintain does that for the chunk it runs).
+                }
+                None => {
+                    ensure!(
+                        due.held,
+                        "a due key whose group was in memory left memory while its step held it"
+                    );
+                    self.due_of.insert(due.key.clone(), time);
+                }
+            }
+            self.index.entry(time).or_default().push(due.key);
+            self.entries += 1;
+            self.scheduled += 1;
+        }
+        Ok(())
+    }
+
+    /// Re-evaluate the keys [`Self::take_due`] returned, each as of its last change point,
+    /// and return their rows: one per key, in the order `due` gave them.
+    pub fn maintain(
+        &mut self,
+        due: &[Due],
+        watermark: i64,
+        store: &StateStore,
+        table: &str,
+    ) -> Result<Option<Evaluated>> {
+        self.watermark = self.watermark.max(watermark);
         if due.is_empty() {
             return Ok(None);
         }
@@ -1199,17 +1328,17 @@ impl GroupAggregate {
         let parser = self.converter.parser();
         let key_columns = self
             .converter
-            .convert_rows(due.iter().map(|k| parser.parse(k)))?
+            .convert_rows(due.iter().map(|d| parser.parse(&d.key)))?
             .iter()
             .zip(&self.key_types)
             .map(|(c, t)| Ok(cast(c, t)?))
             .collect::<Result<Vec<_>>>()?;
-        let due_rows: Vec<&[u8]> = due.iter().map(|k| k.as_ref()).collect();
+        let due_rows: Vec<&[u8]> = due.iter().map(|d| d.key.as_ref()).collect();
         let ids = self.resolve(&due_rows, &key_columns, store, table)?;
         // A group loaded for a change the store holds: its checkpoint removes it.
-        for (&id, held) in ids.iter().zip(&stored) {
-            if held.is_some() {
-                self.slot(id).saved_due = *held;
+        for (&id, due) in ids.iter().zip(due) {
+            if due.held {
+                self.slot(id).saved_due = Some(due.time);
             }
         }
         // In the order the groups are held, so memory is read ahead of use.
@@ -1637,12 +1766,21 @@ impl GroupAggregate {
     /// Write the groups changed since the last checkpoint and their scheduled changes
     /// into `store`, then trim the groups kept in memory to the cache's size.
     pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<()> {
+        // A key parked for a step is due at the earliest index time at or below the
+        // watermark; pruning past that would drop a pane its evaluation needs (and the
+        // trigger time it stores). Prune only where no parked key can still count.
+        let pending = self
+            .index
+            .first_key_value()
+            .map(|(time, _)| time.saturating_sub(1))
+            .unwrap_or(i64::MAX);
+        let prune_at = self.watermark.min(pending);
         for id in std::mem::take(&mut self.dirty) {
             let Some(slot) = self.slots[id as usize].as_mut() else {
                 continue;
             };
             slot.dirty = false;
-            slot.prune_all(self.watermark);
+            slot.prune_all(prune_at);
             // A key still in the result keeps its record of the row the sink holds.
             let due = Self::due_table(table);
             if slot.due != slot.saved_due {

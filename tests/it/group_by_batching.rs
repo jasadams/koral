@@ -186,7 +186,7 @@ where
         }
     }
     if advance {
-        out.extend(text(&pipe.advance(i64::MAX, &mut store).unwrap()));
+        out.extend(crate::windows::advance(&mut pipe, i64::MAX, &mut store));
     }
     out
 }

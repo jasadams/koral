@@ -64,6 +64,7 @@ async fn main() -> Result<()> {
                 checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
                 group_cache,
                 cores,
+                chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
             };
             let (stop, stopped) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {
