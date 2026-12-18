@@ -49,6 +49,8 @@ use std::sync::Arc;
 /// State stored before that has no such field, and DataFusion would compare only the fields
 /// both have, so it is refused.
 pub mod physical;
+#[cfg(test)]
+mod stages_tests;
 
 const ARRIVAL_ORDERED: &str = "\naggregates ordered by arrival last";
 
@@ -111,17 +113,6 @@ enum Op {
 pub struct Changes {
     pub batch: RecordBatch,
     pub deleted: Option<BooleanArray>,
-}
-
-/// What leaves a stage for the next one, in the order the stage emitted it: the rows that
-/// reached the operators after it, with the watermark the stage held when it emitted them
-/// (the operators after it run at that watermark, as they would in one list), and an
-/// advance of the watermark that the operators after it must follow, with the watermark
-/// from before it.
-#[derive(Debug)]
-pub enum Exit {
-    Rows { rows: Rows, watermark: i64 },
-    Advance { watermark: i64, before: i64 },
 }
 
 impl Op {
@@ -537,7 +528,7 @@ pub struct Pipeline {
     /// [`closes_merge`]).
     merge_closes: Vec<bool>,
     /// The watermark the pipeline has seen; rows behind it are late for windows.
-    watermark: i64,
+    watermark: Arc<std::sync::atomic::AtomicI64>,
     /// Rows windows dropped because their window had already closed.
     late_rows: u64,
     /// A join of continuously updated results: its sides run side by side from the
@@ -580,12 +571,16 @@ pub struct Pipeline {
     /// In memory only: after a restart the drain re-plans with `before = MIN`, which
     /// gives the same rows.
     step_before: Option<i64>,
-    /// Where this stage's operators end: the operators from here on belong to later stages
-    /// (see [`physical`]), and what reaches them leaves as an [`Exit`]. Every pipeline is
-    /// still one stage: this is the operator count.
+    /// Where this stage's operators end: the operators from here on belong to the stages
+    /// after it (see [`physical`]), and what reaches them goes to `downstream`.
     stage_end: usize,
-    /// What left the stage since [`Self::take_exits`], in the order it was emitted.
-    exits: Vec<Exit>,
+    /// Where this stage's operators begin.
+    stage_start: usize,
+    /// The next stage, which what leaves this one goes on in at once, at the call that
+    /// would have run it in one list: so the stages run in the order, and read the state,
+    /// that one list gives (a window's close time depends on the windows after it). The
+    /// first stage, which the job drives, holds the rest of the chain.
+    downstream: Option<Box<Pipeline>>,
 }
 
 /// A MERGE that reads a continuously updated result (a GROUP BY, a GROUP BY over changes
@@ -644,6 +639,8 @@ enum Kind {
         watermark: i64,
         /// The watermark from before the step, which the rows a window emits are judged at.
         before: i64,
+        /// Which stage the step is in: 0 is the pipeline's first, then the stages after it.
+        depth: usize,
         /// The next operator to ask for work.
         next: usize,
         /// The operator whose chunks are pending, if any, and its chunks.
@@ -978,6 +975,7 @@ impl<'a> Step<'a> {
             kind: Kind::Ops {
                 watermark,
                 before: watermark,
+                depth: 0,
                 next: usize::MAX,
                 current: None,
             },
@@ -1003,6 +1001,9 @@ impl<'a> Step<'a> {
                     }
                     pipeline.join_step(store)?
                 } else {
+                    // Every stage holds the watermark one list would, and each operator's
+                    // rows go through the stages after it before the next operator takes
+                    // its work, as in one list.
                     pipeline.advance_from(0, *watermark, store)?
                 };
                 let out = pipeline.merge(changes, store);
@@ -1038,6 +1039,7 @@ impl<'a> Step<'a> {
             Kind::Ops {
                 watermark,
                 before,
+                depth,
                 next,
                 current,
             } => loop {
@@ -1048,7 +1050,11 @@ impl<'a> Step<'a> {
                     };
                     let at = *at;
                     pipeline.set_stepping(true);
+                    // The chunk's rows run through the rest of this stage, and what leaves
+                    // it runs through the stages after it (in order, each exit fully)
+                    // before the chunk is done: a chunk is still all of a key's rows.
                     let out = pipeline
+                        .stage_mut(*depth)
                         .run_work(at, *before, *watermark, work, store)
                         .and_then(|out| pipeline.merge(out, store));
                     if let Ok(out) = &out {
@@ -1072,21 +1078,30 @@ impl<'a> Step<'a> {
                 // result's rows are cut by its keys, so no key's rows are split; a stream
                 // sink's rows have no key, and are cut in the operator's own order.
                 let mut mine = None;
-                while *next < pipeline.stage_end {
+                loop {
+                    let stage = pipeline.stage_mut(*depth);
+                    if *next < stage.stage_start {
+                        *next = stage.stage_start;
+                    }
+                    if *next >= stage.stage_end {
+                        // This stage's work is done: the next stage's begins.
+                        if *depth + 1 < pipeline.stages() {
+                            *depth += 1;
+                            *next = 0;
+                            continue;
+                        }
+                        break;
+                    }
                     let i = *next;
                     *next += 1;
-                    let Some(mut taken) = pipeline.take_op(i, *watermark)? else {
+                    let Some(mut taken) = stage.take_op(i, *watermark)? else {
                         continue;
                     };
-                    let chunks = if pipeline.keyed {
-                        let keys = pipeline.producer_keys(i, &mut taken.taken, store)?;
-                        taken.taken.chunks_by_keys(keys, pipeline.chunk_keys)
+                    let chunks = if stage.keyed {
+                        let keys = stage.producer_keys(i, &mut taken.taken, store)?;
+                        taken.taken.chunks_by_keys(keys, stage.chunk_keys)
                     } else {
-                        VecDeque::from(
-                            taken
-                                .taken
-                                .in_order_chunks(pipeline.op_key_types(i), pipeline.chunk_keys)?,
-                        )
+                        VecDeque::from(taken.taken.in_order_chunks(stage.op_key_types(i), stage.chunk_keys)?)
                     };
                     mine = Some((i, chunks));
                     break;
@@ -1191,11 +1206,12 @@ impl<'a> Step<'a> {
         match self.kind {
             Kind::Ops {
                 current: Some((at, chunks)),
+                depth,
                 ..
             } => {
                 for work in chunks {
                     if !work.is_empty() {
-                        self.pipeline.give_back(at, work)?;
+                        self.pipeline.stage_mut(depth).give_back(at, work)?;
                     }
                 }
                 Ok(())
@@ -1434,6 +1450,36 @@ impl Pipeline {
         job: &Job,
         plan: &LogicalPlan,
         sink: &TableDef,
+    ) -> Result<(Pipeline, BTreeSet<String>)> {
+        let (mut head, used) = Self::build_whole(state, job, plan, sink)?;
+        if head.join.is_none() {
+            let stages = physical::plan(&head).stages;
+            // Each stage is its own instance of the pipeline, running only its operators;
+            // state keeps the names of the whole list. The last stage is built first, so
+            // each stage can own the one after it.
+            let mut next: Option<Box<Pipeline>> = None;
+            for stage in stages.iter().skip(1).rev() {
+                let range = stage.parts[0].ops.clone();
+                let (mut instance, _) = Self::build_whole(state, job, plan, sink)?;
+                instance.watermark = head.watermark.clone();
+                instance.stage_start = range.start;
+                instance.stage_end = range.end;
+                instance.downstream = next.take();
+                next = Some(Box::new(instance));
+            }
+            head.downstream = next;
+            if let Some(first) = stages.first() {
+                head.stage_end = first.parts[0].ops.end;
+            }
+        }
+        Ok((head, used))
+    }
+
+    fn build_whole(
+        state: &SessionState,
+        job: &Job,
+        plan: &LogicalPlan,
+        sink: &TableDef,
     ) -> Result<(Self, BTreeSet<String>)> {
         let mut builder = Builder {
             state,
@@ -1533,7 +1579,7 @@ impl Pipeline {
             not_null,
             definitions,
             merge_closes,
-            watermark: i64::MIN,
+            watermark: Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)),
             late_rows: 0,
             join: builder.join.take(),
             side: false,
@@ -1549,7 +1595,8 @@ impl Pipeline {
             one_chunk: None,
             step_before: None,
             stage_end,
-            exits: Vec::new(),
+            stage_start: 0,
+            downstream: None,
         };
         pipeline.set_insert("0.0".to_string());
         // A GROUP BY's stored state is read through everything after it (its last-sent
@@ -1600,6 +1647,9 @@ impl Pipeline {
                 side.insert = format!("{insert}.s{s}");
             }
         }
+        if let Some(next) = &mut self.downstream {
+            next.set_insert(insert.clone());
+        }
         self.insert = insert;
     }
 
@@ -1613,10 +1663,6 @@ impl Pipeline {
         } else {
             self.run_from(0, rows, store)?
         };
-        debug_assert!(
-            self.stage_end < self.ops.len() || self.exits.is_empty(),
-            "a pipeline that is one whole stage has nothing to exit"
-        );
         self.merge(changes, store)
     }
 
@@ -1641,9 +1687,9 @@ impl Pipeline {
         let Some(join) = &self.join else {
             if let Some(before) = self.step_before {
                 ensure!(
-                    watermark == self.watermark,
+                    watermark == self.wm(),
                     "a step to {} was resumed at {watermark}",
-                    self.watermark
+                    self.wm()
                 );
                 return Ok(Step {
                     pipeline: self,
@@ -1651,23 +1697,32 @@ impl Pipeline {
                     kind: Kind::Ops {
                         watermark,
                         before,
+                        depth: 0,
                         next: 0,
                         current: None,
                     },
                 });
             }
-            if watermark <= self.watermark {
+            if watermark <= self.wm() {
                 return Ok(Step::nothing(self, store, watermark));
             }
-            let before = self.watermark;
-            self.watermark = watermark;
+            let before = self.wm();
+            self.set_watermark(watermark);
             self.step_before = Some(before);
+            // Every stage holds the watermark one list would: the stages after this one
+            // begin the step now, so rows that reach them run at it.
+            let mut stage = &mut self.downstream;
+            while let Some(next) = stage {
+                next.step_before = Some(before);
+                stage = &mut next.downstream;
+            }
             return Ok(Step {
                 pipeline: self,
                 store,
                 kind: Kind::Ops {
                     watermark,
                     before,
+                    depth: 0,
                     next: 0,
                     current: None,
                 },
@@ -1681,18 +1736,18 @@ impl Pipeline {
             let before = match side.step_before {
                 Some(before) => {
                     ensure!(
-                        watermark == side.watermark,
+                        watermark == side.wm(),
                         "a side's step to {} was resumed at {watermark}",
-                        side.watermark
+                        side.wm()
                     );
                     before
                 }
                 None => {
-                    if watermark <= side.watermark {
+                    if watermark <= side.wm() {
                         continue;
                     }
-                    let before = side.watermark;
-                    side.watermark = watermark;
+                    let before = side.wm();
+                    side.set_watermark(watermark);
                     side.step_before = Some(before);
                     before
                 }
@@ -2194,24 +2249,87 @@ impl Pipeline {
         self.one_chunk.as_deref()
     }
 
-    /// Take what left the stage since the last call, in order.
-    pub fn take_exits(&mut self) -> Vec<Exit> {
-        std::mem::take(&mut self.exits)
-    }
-
-    /// Run `rows` through the operators from `k` on: those of this stage, and what is left
-    /// to the stages after it leaves as an exit, with the watermark held now.
+    /// Run `rows` through the operators from `k` on: those of this stage, and the rest in
+    /// the stages after it.
     fn continue_at(&mut self, k: usize, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
-        if k < self.stage_end || self.stage_end == self.ops.len() {
+        if k < self.stage_end {
             return self.run_from(k, rows, store);
         }
-        if rows.batch.num_rows() > 0 {
-            self.exits.push(Exit::Rows {
-                rows,
-                watermark: self.watermark,
-            });
+        self.pass_on(rows, store)
+    }
+
+    /// Rows that have left this stage go on in the next one, if there is one: they reach
+    /// it at the watermark this stage holds, which the stage holds too.
+    fn pass_on(&mut self, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
+        match &mut self.downstream {
+            Some(next) => {
+                if rows.batch.num_rows() == 0 {
+                    return Ok(Vec::new());
+                }
+                next.run_from(next.stage_start, rows, store)
+            }
+            None => self.run_from(self.stage_end, rows, store),
         }
-        Ok(Vec::new())
+    }
+
+    /// A GROUP BY's changes arrive at the GROUP BY over them, which begins this stage.
+    fn enter_updates(&mut self, updates: group::Updates, store: &mut StateStore) -> Result<Option<Changes>> {
+        let j = self.stage_start;
+        let table = self.group_table(j);
+        let Op::Group(over) = &mut self.ops[j] else {
+            unreachable!("a stage entered by changes begins with a GROUP BY over them")
+        };
+        let evaluated = over.process_changes(&updates, store, &table)?;
+        self.finish_group(j, evaluated, store)
+    }
+
+    /// The watermark the pipeline has seen. Every stage of a chain reads and writes the
+    /// same one, as the operators of one list share a single field.
+    fn wm(&self) -> i64 {
+        self.watermark.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_watermark(&mut self, watermark: i64) {
+        self.watermark.store(watermark, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Operator `i` of the list, in the stage that runs it.
+    #[cfg(test)]
+    fn op_mut(&mut self, i: usize) -> &mut Op {
+        if i < self.stage_end || self.downstream.is_none() {
+            return &mut self.ops[i];
+        }
+        self.downstream.as_mut().expect("checked").op_mut(i)
+    }
+
+    /// The stage `depth` stages after this one (0 is this one).
+    fn stage_mut(&mut self, depth: usize) -> &mut Pipeline {
+        if depth == 0 {
+            return self;
+        }
+        self.downstream
+            .as_mut()
+            .expect("a step is in a stage that exists")
+            .stage_mut(depth - 1)
+    }
+
+    /// How many stages the chain from this one has.
+    fn stages(&self) -> usize {
+        1 + self.downstream.as_ref().map_or(0, |next| next.stages())
+    }
+
+    /// Advance the stages after this one at `watermark` (`before` is the watermark from
+    /// before the advance), as the operators after this stage's own are advanced in one list.
+    fn advance_downstream(&mut self, watermark: i64, before: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
+        let Some(next) = &mut self.downstream else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for i in next.stage_start..next.stage_end {
+            next.advance_op(i, watermark, before, store, &mut out)?;
+        }
+        out.extend(next.advance_downstream(watermark, before, store)?);
+        Ok(out)
     }
 
     /// The work operator `i` makes due at `watermark`, taken but not evaluated.
@@ -2313,6 +2431,9 @@ impl Pipeline {
     /// End the step: a later `advance` starts a new one, and none is parked.
     fn end_step(&mut self) {
         self.step_before = None;
+        if let Some(next) = &mut self.downstream {
+            next.end_step();
+        }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
                 side.step_before = None;
@@ -2359,13 +2480,16 @@ impl Pipeline {
                 _ => 0,
             })
             .sum();
-        own + sides
+        own + sides + self.downstream.as_ref().map_or(0, |next| next.groups_in_memory())
     }
 
     /// Say whether a step, or a re-emit, is running: its batches are counted, and an input
     /// batch's are not.
     fn set_stepping(&mut self, on: bool) {
         self.in_step = on;
+        if let Some(next) = &mut self.downstream {
+            next.set_stepping(on);
+        }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
                 side.set_stepping(on);
@@ -2387,7 +2511,9 @@ impl Pipeline {
         let sides = self.join.as_ref().map_or(0, |join| {
             join.sides.iter().map(Pipeline::largest_step_batch).max().unwrap_or(0)
         });
-        self.largest.max(sides)
+        self.largest
+            .max(sides)
+            .max(self.downstream.as_ref().map_or(0, |next| next.largest_step_batch()))
     }
 
     /// Set how many keys one chunk of a step carries: [`STEP_CHUNK_KEYS`] in production; a
@@ -2399,11 +2525,17 @@ impl Pipeline {
             }
         }
         self.chunk_keys = keys.max(1);
+        if let Some(next) = &mut self.downstream {
+            next.set_chunk_keys(keys);
+        }
     }
 
     /// The keys written to the sink (or applied by the MERGE) since the last call.
     pub fn take_written(&mut self) -> Vec<Vec<u8>> {
         let mut keys = std::mem::take(&mut self.written);
+        if let Some(next) = &mut self.downstream {
+            keys.extend(next.take_written());
+        }
         keys.sort();
         keys.dedup();
         keys
@@ -2448,6 +2580,10 @@ impl Pipeline {
 
     /// The rows of one chunk of a re-emit: see [`Self::reemit`].
     fn reemit_chunk(&mut self, keys: &[Vec<u8>], store: &mut StateStore) -> Result<Vec<Changes>> {
+        // The terminal GROUP BY, which holds the keys' rows, is in the last stage.
+        if let Some(next) = &mut self.downstream {
+            return next.reemit_chunk(keys, store);
+        }
         if let Some(join) = &mut self.join {
             let images = join.current(keys, store)?;
             let new = self.after_join(images.new, store)?;
@@ -2697,20 +2833,18 @@ impl Pipeline {
     /// reach no buffering operator before the first, so that is where the watermark
     /// matters.
     fn advance_from(&mut self, start: usize, watermark: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
-        if watermark <= self.watermark {
+        if watermark <= self.wm() {
             return Ok(Vec::new());
         }
         // The rows a window emits reach the operators after it before this advance's
         // watermark (as in Flink), and are judged at the watermark from before it.
-        let before = self.watermark;
-        self.watermark = watermark;
+        let before = self.wm();
+        self.set_watermark(watermark);
         let mut out = Vec::new();
         for i in start..self.stage_end {
             self.advance_op(i, watermark, before, store, &mut out)?;
         }
-        if self.stage_end < self.ops.len() {
-            self.exits.push(Exit::Advance { watermark, before });
-        }
+        out.extend(self.advance_downstream(watermark, before, store)?);
         Ok(out)
     }
 
@@ -2751,7 +2885,7 @@ impl Pipeline {
         };
         // The merged closes are one advance from the watermark before the first close to
         // the last one's, so the operators after the window are advanced from there.
-        let replay_before = closes.first().map_or(self.watermark, |close| close.0);
+        let replay_before = closes.first().map_or(self.wm(), |close| close.0);
         let mut closed = Vec::new();
         let mut judged = Vec::new();
         for (before, _, windows) in closes {
@@ -2762,8 +2896,8 @@ impl Pipeline {
             return Ok(Vec::new());
         };
         self.saw(batch.num_rows());
-        let saved = self.watermark;
-        self.watermark = last;
+        let saved = self.wm();
+        self.set_watermark(last);
         let rows = Rows {
             batch,
             times: Some(times),
@@ -2774,13 +2908,8 @@ impl Pipeline {
         for j in i + 1..self.stage_end {
             self.advance_op(j, last, replay_before, store, &mut out)?;
         }
-        if self.stage_end < self.ops.len() {
-            self.exits.push(Exit::Advance {
-                watermark: last,
-                before: replay_before,
-            });
-        }
-        self.watermark = saved;
+        out.extend(self.advance_downstream(last, replay_before, store)?);
+        self.set_watermark(saved);
         Ok(out)
     }
 
@@ -2799,7 +2928,8 @@ impl Pipeline {
     /// finished in turn; otherwise they are the sink's.
     fn finish_group(&mut self, i: usize, evaluated: Evaluated, store: &mut StateStore) -> Result<Option<Changes>> {
         let next = (i + 1..self.ops.len()).find(|&j| matches!(self.ops[j], Op::Group(_)));
-        let end = next.unwrap_or(self.ops.len());
+        // A GROUP BY over changes may begin the next stage: it is then fed there.
+        let end = next.map_or(self.stage_end, |j| j.min(self.stage_end));
         let mut rows = Rows {
             batch: evaluated.batch,
             times: Some(evaluated.times),
@@ -2844,6 +2974,12 @@ impl Pipeline {
             // A key that fails a condition between the two GROUP BYs is a delete: the
             // condition judges each image on its own (SQL.md).
             let updates = group.updates(settled, &rows.batch, rows.times.as_ref().expect("set above"))?;
+            if j >= self.stage_end {
+                return match &mut self.downstream {
+                    Some(next) => next.enter_updates(updates, store),
+                    None => unreachable!("a GROUP BY over changes begins the stage after this one"),
+                };
+            }
             let table = self.group_table(j);
             let Op::Group(over) = &mut self.ops[j] else {
                 unreachable!()
@@ -2891,7 +3027,7 @@ impl Pipeline {
             }
             if matches!(self.ops[i], Op::Group(_)) {
                 let table = self.group_table(i);
-                let watermark = self.watermark;
+                let watermark = self.wm();
                 let eval = match &rows.times {
                     Some(times) => event_time::batch_with(&rows.batch, times)?,
                     None => rows.batch.clone(),
@@ -2954,11 +3090,7 @@ impl Pipeline {
         }
         if self.stage_end < self.ops.len() {
             // The rows go on in the next stage.
-            self.exits.push(Exit::Rows {
-                rows,
-                watermark: self.watermark,
-            });
-            return Ok(Vec::new());
+            return self.pass_on(rows, store);
         }
         Ok(vec![Changes {
             batch: rows.batch,
@@ -3051,7 +3183,7 @@ impl Pipeline {
         // before the advance that closed the window.
         let mut judged = match &rows.judged {
             Some(judged) => judged.values().to_vec(),
-            None => vec![self.watermark; rows_in],
+            None => vec![self.wm(); rows_in],
         };
         let mut out = Vec::new();
         // The windows operator `i` closed in this batch, waiting until its rows have all
@@ -3072,7 +3204,7 @@ impl Pipeline {
                 // bound that may be lower than the real one, never higher. A row
                 // already behind the watermark opens no window, only joins one.
                 let mut bound = self.next_close(i);
-                let mut seen = self.watermark;
+                let mut seen = self.wm();
                 hi = lo;
                 while hi < rows_in {
                     let watermark = watermarks.value(hi);
@@ -3087,7 +3219,7 @@ impl Pipeline {
                     }
                     hi += 1;
                 }
-                self.watermark = seen;
+                self.set_watermark(seen);
             }
             late += self.add_run(i, &prepared, lo..hi, &judged)?;
             advanced = hi < rows_in;
@@ -3096,7 +3228,7 @@ impl Pipeline {
                 // a time. It is added with the next run.
                 let watermark = rows.watermarks.as_ref().expect("a run ends at a watermark").value(hi);
                 if watermark >= self.next_close(i) {
-                    if watermark > self.watermark && self.merge_closes[i] && watermark >= self.own_close(i) {
+                    if watermark > self.wm() && self.merge_closes[i] && watermark >= self.own_close(i) {
                         // A window of operator `i` closes, and running this batch's closes
                         // together gives the same rows in the same order (see
                         // [`closes_merge`]): take it now, and emit and run it after the
@@ -3107,8 +3239,8 @@ impl Pipeline {
                             _ => unreachable!(),
                         };
                         if !closed.is_empty() {
-                            let before = self.watermark;
-                            self.watermark = watermark;
+                            let before = self.wm();
+                            self.set_watermark(watermark);
                             closes.push((before, watermark, closed));
                         }
                     } else {
@@ -3119,7 +3251,7 @@ impl Pipeline {
                         out.extend(self.advance_from(i, watermark, store)?);
                     }
                 } else {
-                    self.watermark = self.watermark.max(watermark);
+                    self.set_watermark(self.wm().max(watermark));
                 }
             }
             lo = hi;
@@ -3158,12 +3290,16 @@ impl Pipeline {
 
     /// How many rows windows dropped as late.
     pub fn late_rows(&self) -> u64 {
-        self.late_rows
+        self.late_rows + self.downstream.as_ref().map_or(0, |next| next.late_rows())
     }
 
     /// The lowest watermark that closes a window in the operators from `start` on.
     fn next_close(&self, start: usize) -> i64 {
-        self.ops[start..]
+        let later = self
+            .downstream
+            .as_ref()
+            .map_or(i64::MAX, |next| next.next_close(next.stage_start));
+        self.ops[start.min(self.stage_end)..self.stage_end]
             .iter()
             .filter_map(|op| match op {
                 Op::Window(w) => Some(w.next_close()),
@@ -3172,14 +3308,17 @@ impl Pipeline {
             })
             .min()
             .unwrap_or(i64::MAX)
+            .min(later)
     }
 
     /// Window state to checkpoint: (key, bytes) per window operator.
     /// A continuously updated GROUP BY holds more groups than its cache: checkpoint now.
     pub fn over_capacity(&self) -> bool {
-        self.ops
-            .iter()
-            .any(|op| matches!(op, Op::Group(g) if g.over_capacity()))
+        self.downstream.as_ref().is_some_and(|next| next.over_capacity())
+            || self
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Group(g) if g.over_capacity()))
             || self
                 .join
                 .as_ref()
@@ -3211,18 +3350,28 @@ impl Pipeline {
                 g.set_capacity(groups);
             }
         }
+        if let Some(next) = &mut self.downstream {
+            next.set_group_cache(groups);
+        }
     }
 
     /// Write the groups a maintained GROUP BY changed into `store`, and return the window
     /// state to checkpoint with it: (key, bytes) per window operator.
     pub fn snapshot(&mut self, store: &mut StateStore) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
+        if let Some(next) = &mut self.downstream {
+            out.extend(next.snapshot(store)?);
+        }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
                 out.extend(side.snapshot(store)?);
             }
         }
         for (i, definition) in self.definitions.clone() {
+            // A stage keeps the state of its own operators only.
+            if !(self.stage_start..self.stage_end).contains(&i) {
+                continue;
+            }
             let key = format!("window/{}/{i}", self.insert);
             let table = self.group_table(i);
             let (rows, next_arrival) = match &mut self.ops[i] {
@@ -3252,12 +3401,18 @@ impl Pipeline {
     /// Restore window state written by [`Self::snapshot`]. A changed query is refused,
     /// as its stored state would be misread.
     pub fn restore(&mut self, store: &StateStore) -> Result<()> {
+        if let Some(next) = &mut self.downstream {
+            next.restore(store)?;
+        }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
                 side.restore(store)?;
             }
         }
         for (i, definition) in self.definitions.clone() {
+            if !(self.stage_start..self.stage_end).contains(&i) {
+                continue;
+            }
             let key = format!("window/{}/{i}", self.insert);
             let Some(stored) = store.meta(&format!("{key}/definition"))? else {
                 continue;
@@ -4183,7 +4338,7 @@ impl Builder<'_> {
             not_null: Vec::new(),
             definitions: builder.definitions,
             merge_closes,
-            watermark: i64::MIN,
+            watermark: Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)),
             late_rows: 0,
             join: None,
             side: true,
@@ -4199,7 +4354,8 @@ impl Builder<'_> {
             one_chunk: None,
             step_before: None,
             stage_end,
-            exits: Vec::new(),
+            stage_start: 0,
+            downstream: None,
         };
         side.read_by_join(plan.schema().as_arrow())?;
         side.plan_step_chunks();
@@ -4598,7 +4754,7 @@ mod tests {
             )
             .unwrap();
         let i = memory.ops.iter().position(|op| matches!(op, Op::Group(_))).unwrap();
-        let Op::Group(group) = &mut memory.ops[i] else {
+        let Op::Group(group) = memory.op_mut(i) else {
             unreachable!()
         };
         let due = group.take_due(w);
@@ -4620,7 +4776,7 @@ mod tests {
         let meta = pipe.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
         let i = pipe.ops.iter().position(|op| matches!(op, Op::Group(_))).unwrap();
-        let Op::Group(group) = &mut pipe.ops[i] else {
+        let Op::Group(group) = pipe.op_mut(i) else {
             unreachable!()
         };
         let due = group.take_due(w);
@@ -4637,7 +4793,7 @@ mod tests {
         fresh.set_group_cache(0);
         fresh.restore(&store).unwrap();
         let j = fresh.ops.iter().position(|op| matches!(op, Op::Group(_))).unwrap();
-        let Op::Group(group) = &mut fresh.ops[j] else {
+        let Op::Group(group) = fresh.op_mut(j) else {
             unreachable!()
         };
         let mut again = group.take_due(w);
@@ -4799,10 +4955,10 @@ mod tests {
 
         let mut again = build_in(tables, insert).await;
         again.restore(&store).unwrap();
-        assert_eq!(again.watermark, i64::MIN, "a restore starts at the beginning of time");
+        assert_eq!(again.wm(), i64::MIN, "a restore starts at the beginning of time");
         let mut step = again.advance(w, &mut store).unwrap();
         while step.chunk().unwrap().is_some() {}
-        assert_eq!(again.watermark, w, "the drain sets the restored watermark");
+        assert_eq!(again.wm(), w, "the drain sets the restored watermark");
         let mut step = again.advance(w, &mut store).unwrap();
         assert!(
             step.chunk().unwrap().is_none(),
@@ -4841,7 +4997,7 @@ mod tests {
         let mut whole = build_in(tables, insert).await;
         whole.process(events(), &mut whole_store).unwrap();
         let (i, table) = table_of(&whole);
-        let Op::Group(group) = &mut whole.ops[i] else {
+        let Op::Group(group) = whole.op_mut(i) else {
             unreachable!()
         };
         let due = group.take_due(w);
@@ -4856,7 +5012,7 @@ mod tests {
         let mut parked = build_in(tables, insert).await;
         parked.process(events(), &mut store).unwrap();
         let (i, table) = table_of(&parked);
-        let Op::Group(group) = &mut parked.ops[i] else {
+        let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
         let due = group.take_due(w);
@@ -4876,7 +5032,7 @@ mod tests {
         group.give_back(rest).unwrap();
         let meta = parked.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
-        let Op::Group(group) = &mut parked.ops[i] else {
+        let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
         let due = group.take_due(w);
