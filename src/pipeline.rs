@@ -12,6 +12,13 @@
 //! time. Window operators buffer rows and emit closed windows when the watermark advances
 //! (see [`crate::window`]).
 //! Rows carry their event times alongside them.
+//!
+//! A pipeline is also planned into *stages* ([`physical`]): ranges of its operator list
+//! that one instance can run as a chain, joined by forward edges and by hash exchanges by
+//! each keyed operator's own key (for a GROUP BY over another's changes with another key,
+//! an exchange that may send a change as two halves, one for the group it leaves and one
+//! for the group it joins). The plan is logged at start-up; the operators are not renumbered,
+//! so a stage's state keeps its names. Every stage still runs on the one job loop.
 
 use crate::event_time;
 use crate::group::{self, CACHE_GROUPS, Due, Evaluated, GroupAggregate, Key, KeyChange, RangeTerm, Rolling, Watch};
@@ -41,6 +48,8 @@ use std::sync::Arc;
 /// numbers: a collection or `NTH_VALUE` without an `ORDER BY` takes them in arrival order.
 /// State stored before that has no such field, and DataFusion would compare only the fields
 /// both have, so it is refused.
+pub mod physical;
+
 const ARRIVAL_ORDERED: &str = "\naggregates ordered by arrival last";
 
 /// The line KOR-71 wrote when a sorted `NTH_VALUE` first put the arrival number last among

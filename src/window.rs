@@ -1543,6 +1543,11 @@ impl WindowAggregate {
         self.keys.iter().map(column_index).collect()
     }
 
+    /// Whether the windows are sessions (otherwise tumbling).
+    pub fn is_session(&self) -> bool {
+        matches!(self.kind, WindowKind::Session { .. })
+    }
+
     /// Where the window's value sits among the key values it emits.
     pub fn window_at(&self) -> usize {
         self.window_at

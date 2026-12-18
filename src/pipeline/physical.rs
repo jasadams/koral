@@ -1,0 +1,842 @@
+//! The physical plan of an INSERT: where its rows can stay on one instance and where they
+//! must be re-sorted by key, as Flink plans a job (KOR-83, section 2).
+//!
+//! [`plan`] cuts a built [`Pipeline`] into *stages*. A stage is a range of the pipeline's
+//! operator list (nothing is renumbered, so stored state keeps its names) that one
+//! instance runs as a chain. Stages are joined by edges:
+//!
+//! - **forward**: the next stage's instance reads the same key groups as the one before;
+//! - **keyed**: a hash exchange by the next operator's own routing key (Flink's strict
+//!   rule: an exchange unless the rows are already hashed by exactly that key);
+//! - **half-changes**: a keyed edge between two GROUP BYs whose keys differ, which carries
+//!   a GROUP BY's changes so that a change moving a key between two groups may be sent as
+//!   two halves, one to each group's owner;
+//! - **single**: every row to the one instance of a stage that has no usable key.
+//!
+//! The routing key of an operator is its own key; of a row-wise segment (a MERGE together
+//! with the lookups of the tables its MERGEs write) the columns common to the keys of all
+//! its operators, because the segment is one serial state owner: every state key it
+//! touches contains them, so each key's events run in order on one instance. Stateless
+//! operators, lookups of tables nothing writes, a HAVING after a keyed operator and the
+//! sink hand-off are chained onto the stage before them.
+//!
+//! A cut never separates a MERGE from a lookup of the table it writes: the two would
+//! share one state table across stages. Such operators are fused into one stage that
+//! runs at parallelism 1, with the reason printed.
+//!
+//! The plan describes how the job is meant to run at `--cores` instances per stage. Which
+//! stages the engine runs at that width is the runtime's business (KOR-92 and later): at
+//! the stage this module belongs to, every stage runs as one instance.
+
+use super::{Op, Pipeline, segment_end};
+use crate::window;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+
+// A stage's pipeline moves to a thread of its own in the runtime that follows this plan.
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Pipeline>();
+};
+
+/// The plan of one pipeline (one `INSERT`, or one branch of its `UNION ALL`).
+#[derive(Debug)]
+pub struct Plan {
+    /// The position of the INSERT in the script and of its branch ("2.0").
+    pub insert: String,
+    pub sink: String,
+    pub source: String,
+    /// In order: a stage's inputs are earlier stages.
+    pub stages: Vec<Stage>,
+}
+
+#[derive(Debug)]
+pub struct Stage {
+    pub id: usize,
+    /// The operators the stage runs, by lane. The source stage's parts may be empty.
+    pub parts: Vec<Part>,
+    /// The operators in order, as the log prints them.
+    pub description: String,
+    pub parallelism: Parallelism,
+    pub inputs: Vec<Edge>,
+}
+
+/// A range of one lane's operators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub lane: Lane,
+    pub ops: Range<usize>,
+}
+
+/// Which operator list a [`Part`] is a range of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// The pipeline's own operators (after the join, for a join of results).
+    Main,
+    /// A side of a join of results.
+    Side(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parallelism {
+    /// One instance per core.
+    Instances,
+    /// One instance, for the reason given.
+    One(String),
+}
+
+#[derive(Debug)]
+pub struct Edge {
+    /// The stage the rows come from; `None` is the source.
+    pub from: Option<usize>,
+    pub kind: EdgeKind,
+}
+
+#[derive(Debug)]
+pub enum EdgeKind {
+    Forward,
+    Keyed(Key),
+    HalfChanges(Key),
+    Single,
+}
+
+/// A routing key: expressions over the rows entering the stage.
+#[derive(Debug, Clone)]
+pub struct Key {
+    pub exprs: Vec<Arc<dyn PhysicalExpr>>,
+}
+
+impl Key {
+    fn names(&self) -> Vec<String> {
+        self.exprs.iter().map(expr_name).collect()
+    }
+}
+
+fn expr_name(expr: &Arc<dyn PhysicalExpr>) -> String {
+    match expr.downcast_ref::<Column>() {
+        Some(column) => column.name().to_string(),
+        None => expr.to_string(),
+    }
+}
+
+/// What a stage's entry needs of its rows.
+enum Need {
+    /// Hashed by these columns of the rows entering (and these expressions, for display
+    /// and later routing).
+    Columns(Vec<usize>, Key),
+    /// Hashed by a computed key: always an exchange.
+    Computed(Key),
+    /// No usable key.
+    Single(String),
+}
+
+/// A keyed operator, or a row-wise segment, found at some position of a lane.
+struct Keyed {
+    end: usize,
+    need: Need,
+    /// A GROUP BY over another GROUP BY's changes.
+    half_changes: bool,
+    /// Which columns of the rows it hands on hold the key it is hashed by.
+    out: Option<Vec<usize>>,
+}
+
+/// A stage of one lane before it has an id.
+struct Cut {
+    start: usize,
+    end: usize,
+    entry: Entry,
+    parallelism: Parallelism,
+}
+
+enum Entry {
+    Source,
+    Keyed(Key),
+    HalfChanges(Key),
+    Single,
+}
+
+/// Plan one pipeline.
+pub fn plan(pipeline: &Pipeline) -> Plan {
+    let mut stages: Vec<Stage> = Vec::new();
+    let mut tail = Vec::new();
+    if let Some(merged) = &pipeline.merged {
+        tail.push(format!("merge {}", merged.merge.target.name));
+        tail.extend(merged.tail.iter().map(op_name));
+    }
+    match &pipeline.join {
+        None => {
+            let (cuts, _) = lane_cuts(pipeline, &pipeline.ops, pipeline.ops.len());
+            let last = cuts.len() - 1;
+            for (n, cut) in cuts.into_iter().enumerate() {
+                let from = (n > 0).then(|| n - 1);
+                let mut items = names(&pipeline.ops, &(cut.start..cut.end));
+                if n == last {
+                    items.extend(tail.iter().cloned());
+                }
+                stages.push(Stage {
+                    id: n,
+                    parts: vec![Part {
+                        lane: Lane::Main,
+                        ops: cut.start..cut.end,
+                    }],
+                    description: items.join(", "),
+                    parallelism: cut.parallelism,
+                    inputs: vec![Edge {
+                        from,
+                        kind: cut.entry.into_edge(),
+                    }],
+                });
+            }
+        }
+        Some(join) => {
+            // The source stage holds every side's leading stateless operators; each
+            // side's later stages follow; the join stage runs every side's last GROUP BY,
+            // the join, and what follows it.
+            stages.push(Stage {
+                id: 0,
+                parts: Vec::new(),
+                description: String::new(),
+                parallelism: Parallelism::Instances,
+                inputs: vec![Edge {
+                    from: None,
+                    kind: EdgeKind::Forward,
+                }],
+            });
+            let mut inputs = Vec::new();
+            let mut parts = Vec::new();
+            let mut items_join: Vec<String> = Vec::new();
+            for (s, side) in join.sides.iter().enumerate() {
+                let terminal = side.terminal();
+                let (cuts, part) = lane_cuts(side, &side.ops, terminal);
+                let mut last = 0;
+                for (n, cut) in cuts.into_iter().enumerate() {
+                    let items = names(&side.ops, &(cut.start..cut.end));
+                    if n == 0 {
+                        stages[0].parts.push(Part {
+                            lane: Lane::Side(s),
+                            ops: cut.start..cut.end,
+                        });
+                        if !items.is_empty() {
+                            let first = &mut stages[0].description;
+                            if !first.is_empty() {
+                                first.push_str("; ");
+                            }
+                            first.push_str(&format!("side {s}: {}", items.join(", ")));
+                        }
+                        continue;
+                    }
+                    let id = stages.len();
+                    stages.push(Stage {
+                        id,
+                        parts: vec![Part {
+                            lane: Lane::Side(s),
+                            ops: cut.start..cut.end,
+                        }],
+                        description: format!("side {s}: {}", items.join(", ")),
+                        parallelism: cut.parallelism,
+                        inputs: vec![Edge {
+                            from: Some(last),
+                            kind: cut.entry.into_edge(),
+                        }],
+                    });
+                    last = id;
+                }
+                let Op::Group(group) = &side.ops[terminal] else {
+                    unreachable!("a side ends in a GROUP BY")
+                };
+                let key = Key {
+                    exprs: group.keys().to_vec(),
+                };
+                let kind = match group.key_columns() {
+                    Some(columns) if same(&part, &columns) => EdgeKind::Forward,
+                    _ if group.reads_changes() => EdgeKind::HalfChanges(key),
+                    _ => EdgeKind::Keyed(key),
+                };
+                inputs.push(Edge { from: Some(last), kind });
+                parts.push(Part {
+                    lane: Lane::Side(s),
+                    ops: terminal..side.ops.len(),
+                });
+                items_join.push(format!(
+                    "side {s}: {}",
+                    names(&side.ops, &(terminal..side.ops.len())).join(", ")
+                ));
+            }
+            items_join.push("join".to_string());
+            items_join.extend(names(&pipeline.ops, &(0..pipeline.ops.len())));
+            items_join.extend(tail);
+            parts.push(Part {
+                lane: Lane::Main,
+                ops: 0..pipeline.ops.len(),
+            });
+            let id = stages.len();
+            stages.push(Stage {
+                id,
+                parts,
+                description: items_join.join("; "),
+                parallelism: Parallelism::Instances,
+                inputs,
+            });
+        }
+    }
+    Plan {
+        insert: pipeline.insert.clone(),
+        sink: pipeline.sink.clone(),
+        source: pipeline.source.clone(),
+        stages,
+    }
+}
+
+impl Entry {
+    fn into_edge(self) -> EdgeKind {
+        match self {
+            Entry::Source => EdgeKind::Forward,
+            Entry::Keyed(key) => EdgeKind::Keyed(key),
+            Entry::HalfChanges(key) => EdgeKind::HalfChanges(key),
+            Entry::Single => EdgeKind::Single,
+        }
+    }
+}
+
+/// Cut one lane's operators `0..upto` into stages, and say which columns of the rows
+/// after the last operator hold the key they are hashed by.
+fn lane_cuts(owner: &Pipeline, ops: &[Op], upto: usize) -> (Vec<Cut>, Option<Vec<usize>>) {
+    let fused = fused_boundaries(ops, upto);
+    let mut cuts = vec![Cut {
+        start: 0,
+        end: upto,
+        entry: Entry::Source,
+        parallelism: Parallelism::Instances,
+    }];
+    let mut part: Option<Vec<usize>> = None;
+    let mut i = 0;
+    while i < upto {
+        let Some(keyed) = keyed_at(owner, ops, i, upto) else {
+            part = after(part, &ops[i]);
+            i += 1;
+            continue;
+        };
+        let exchange = match &keyed.need {
+            Need::Columns(columns, _) => !same(&part, columns),
+            Need::Computed(_) | Need::Single(_) => true,
+        };
+        if exchange {
+            if let Some(table) = fused.get(&i) {
+                // The operators on both sides use one state table: they stay together,
+                // on one instance.
+                let stage = cuts.last_mut().expect("a stage");
+                stage.parallelism = Parallelism::One(format!(
+                    "state table {table} is used by operators on both sides of a keyed operator"
+                ));
+                if !matches!(stage.entry, Entry::Source) {
+                    stage.entry = Entry::Single;
+                }
+            } else {
+                cuts.last_mut().expect("a stage").end = i;
+                let (entry, parallelism) = match keyed.need {
+                    Need::Columns(_, key) | Need::Computed(key) => (
+                        if keyed.half_changes {
+                            Entry::HalfChanges(key)
+                        } else {
+                            Entry::Keyed(key)
+                        },
+                        Parallelism::Instances,
+                    ),
+                    Need::Single(reason) => (Entry::Single, Parallelism::One(reason)),
+                };
+                cuts.push(Cut {
+                    start: i,
+                    end: upto,
+                    entry,
+                    parallelism,
+                });
+            }
+        }
+        part = keyed.out;
+        i = keyed.end;
+    }
+    (cuts, part)
+}
+
+/// Whether rows hashed by `part` are hashed by exactly `columns`.
+fn same(part: &Option<Vec<usize>>, columns: &[usize]) -> bool {
+    part.as_ref()
+        .is_some_and(|part| part.iter().collect::<BTreeSet<_>>() == columns.iter().collect::<BTreeSet<_>>())
+}
+
+/// The boundaries (an operator index a stage would start at) that may not be cut because
+/// a state table is used by row-wise operators on both sides of it, with the table.
+fn fused_boundaries(ops: &[Op], upto: usize) -> BTreeMap<usize, String> {
+    let mut used: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for (i, op) in ops.iter().enumerate().take(upto) {
+        if op.row_wise()
+            && let Some(table) = op.state_table()
+        {
+            let at = used.entry(table).or_insert((i, i));
+            at.1 = i;
+        }
+    }
+    let mut fused = BTreeMap::new();
+    for (table, (first, last)) in used {
+        for boundary in first + 1..=last {
+            fused.entry(boundary).or_insert_with(|| table.to_string());
+        }
+    }
+    fused
+}
+
+/// Which columns of the rows an operator hands on hold the key the rows entering it were
+/// hashed by (`part`, over the rows entering).
+fn after(part: Option<Vec<usize>>, op: &Op) -> Option<Vec<usize>> {
+    let part = part?;
+    match op {
+        Op::Filter(_) | Op::Having(_) | Op::Lookup(_) => Some(part),
+        Op::Project { exprs, .. } => part
+            .into_iter()
+            .map(|c| (0..exprs.len()).find(|&j| window::column_index(&exprs[j]) == Some(c)))
+            .collect(),
+        Op::Unnest(unnest) => part
+            .into_iter()
+            .map(|c| {
+                unnest
+                    .dependencies
+                    .iter()
+                    .enumerate()
+                    .find(|&(j, &from)| j != unnest.column && from == c)
+                    .map(|(j, _)| j)
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// The keyed operator or row-wise segment that starts at operator `i`, if one does.
+fn keyed_at(owner: &Pipeline, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
+    match &ops[i] {
+        Op::Window(window) => {
+            let exprs = window.keys().to_vec();
+            let width = exprs.len();
+            let need = match window.key_columns() {
+                _ if exprs.is_empty() => Need::Single("a window with no key".to_string()),
+                Some(columns) => Need::Columns(columns, Key { exprs }),
+                None => Need::Computed(Key { exprs }),
+            };
+            // The window column sits among the keys it emits.
+            let at = window.window_at();
+            Some(Keyed {
+                end: i + 1,
+                need,
+                half_changes: false,
+                out: Some((0..width).map(|k| if k < at { k } else { k + 1 }).collect()),
+            })
+        }
+        Op::GroupBy(group) => {
+            let exprs = group.keys().to_vec();
+            let need = match group.key_columns() {
+                Some(columns) => Need::Columns(columns, Key { exprs }),
+                None => Need::Computed(Key { exprs }),
+            };
+            Some(Keyed {
+                end: i + 1,
+                need,
+                half_changes: false,
+                out: Some((0..group.key_types().len()).collect()),
+            })
+        }
+        Op::Group(group) => {
+            let exprs = group.keys().to_vec();
+            let need = match group.key_columns() {
+                Some(columns) => Need::Columns(columns, Key { exprs }),
+                None => Need::Computed(Key { exprs }),
+            };
+            Some(Keyed {
+                end: i + 1,
+                need,
+                half_changes: group.reads_changes(),
+                out: Some((0..group.key_types().len()).collect()),
+            })
+        }
+        op if op.row_wise() => {
+            let end = segment_end(ops, i).min(upto);
+            let need = match owner.waves.get(&i) {
+                None => Need::Single(
+                    "the segment's keys do not all come from the rows that enter it (a key is a value an operator of the segment produced, or it calls a volatile function)"
+                        .to_string(),
+                ),
+                Some(waves) => common_key(waves, &input_names(ops, i)),
+            };
+            Some(Keyed {
+                end,
+                need,
+                half_changes: false,
+                out: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The columns of the segment's input that every one of its row-wise operators' keys holds
+/// unchanged.
+fn common_key(waves: &super::Waves, names: &[String]) -> Need {
+    let mut common: Option<BTreeMap<usize, Arc<dyn PhysicalExpr>>> = None;
+    for operator in &waves.keys {
+        let columns: BTreeMap<usize, Arc<dyn PhysicalExpr>> = operator
+            .exprs
+            .iter()
+            .filter_map(|e| e.downcast_ref::<Column>().map(|c| (c.index(), e.clone())))
+            .collect();
+        common = Some(match common {
+            None => columns,
+            Some(common) => common.into_iter().filter(|(c, _)| columns.contains_key(c)).collect(),
+        });
+    }
+    match common {
+        Some(common) if !common.is_empty() => {
+            let columns: Vec<usize> = common.keys().copied().collect();
+            // The key's columns, named as the rows entering the segment name them.
+            let exprs = columns
+                .iter()
+                .map(|&c| {
+                    let name = names.get(c).cloned().unwrap_or_else(|| format!("#{c}"));
+                    Arc::new(Column::new(&name, c)) as Arc<dyn PhysicalExpr>
+                })
+                .collect();
+            Need::Columns(columns, Key { exprs })
+        }
+        _ => Need::Single("the keys of the segment's operators have no column in common".to_string()),
+    }
+}
+
+/// The names of the columns of the rows entering operator `i`, read from the nearest
+/// operator before it that says what its rows look like.
+fn input_names(ops: &[Op], i: usize) -> Vec<String> {
+    let of = |schema: &datafusion::arrow::datatypes::Schema| -> Vec<String> {
+        schema.fields().iter().map(|f| f.name().clone()).collect()
+    };
+    for op in ops[..i].iter().rev() {
+        match op {
+            Op::Project { schema, .. } => return of(schema),
+            Op::Lookup(lookup) => return of(&lookup.schema),
+            Op::Unnest(unnest) => return of(&unnest.schema),
+            Op::Window(window) => return of(window.schema()),
+            Op::GroupBy(group) => return of(group.schema()),
+            Op::Group(group) => return of(group.schema()),
+            _ => {}
+        }
+    }
+    match &ops[i] {
+        Op::Lookup(lookup) => of(&lookup.schema)[..lookup.schema.fields().len() - lookup.columns.len()].to_vec(),
+        Op::Merge(merge) => merge.source_names(),
+        _ => Vec::new(),
+    }
+}
+
+/// The names of a range of operators; a run of projections or filters is one name.
+fn names(ops: &[Op], range: &Range<usize>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in ops[range.clone()].iter().map(op_name) {
+        if matches!(name.as_str(), "project" | "filter") && out.last() == Some(&name) {
+            continue;
+        }
+        out.push(name);
+    }
+    out
+}
+
+fn op_name(op: &Op) -> String {
+    match op {
+        Op::Filter(_) => "filter".to_string(),
+        Op::Project { .. } => "project".to_string(),
+        Op::Lookup(lookup) => format!("lookup {}", lookup.table.name),
+        Op::Merge(merge) => format!("merge {}", merge.target.name),
+        Op::Unnest(_) => "unnest".to_string(),
+        Op::Window(window) => if window.is_session() {
+            "session window"
+        } else {
+            "tumble window"
+        }
+        .to_string(),
+        Op::GroupBy(_) => "group by window".to_string(),
+        Op::Group(group) => if group.reads_changes() {
+            "group by over changes"
+        } else {
+            "group by"
+        }
+        .to_string(),
+        Op::Having(_) => "having".to_string(),
+    }
+}
+
+impl Plan {
+    /// The plan as the job logs it at start-up, one line per stage.
+    pub fn lines(&self) -> Vec<String> {
+        self.to_string().lines().map(str::to_string).collect()
+    }
+}
+
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "INSERT {} INTO {} reads {}", self.insert, self.sink, self.source)?;
+        for stage in &self.stages {
+            writeln!(f)?;
+            write!(f, "  stage {}:", stage.id)?;
+            if stage.description.is_empty() {
+                write!(f, " (no operators)")?;
+            } else {
+                write!(f, " {}", stage.description)?;
+            }
+            let inputs: Vec<String> = stage.inputs.iter().map(|e| e.describe(&self.source)).collect();
+            write!(f, "; {}", inputs.join(", "))?;
+            match &stage.parallelism {
+                Parallelism::Instances => write!(f, "; parallelism N")?,
+                Parallelism::One(reason) => write!(f, "; parallelism 1 ({reason})")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Edge {
+    fn describe(&self, source: &str) -> String {
+        let from = match self.from {
+            None => format!("source {source}"),
+            Some(stage) => format!("stage {stage}"),
+        };
+        match &self.kind {
+            EdgeKind::Forward if self.from.is_none() => from,
+            EdgeKind::Forward => format!("forward from {from}"),
+            EdgeKind::Keyed(key) => format!("hash({}) from {from}", key.names().join(", ")),
+            EdgeKind::HalfChanges(key) => format!("half-changes hash({}) from {from}", key.names().join(", ")),
+            EdgeKind::Single => format!("all rows from {from}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TABLES: &str = "
+        CREATE TABLE events (tenant STRING NOT NULL, user_id STRING NOT NULL, page STRING NOT NULL,
+                             session_id STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                             WATERMARK FOR ts AS ts)
+          WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+        CREATE STATE TABLE customers (user_id STRING, name STRING NOT NULL, PRIMARY KEY (user_id)) PARTITION BY user_id;
+    ";
+
+    /// The plans of a script's INSERTs (a `UNION ALL` branch each), as the job logs them.
+    async fn plans(script: &str) -> Vec<String> {
+        let job = crate::plan(script).await.unwrap();
+        let mut out = Vec::new();
+        for (i, insert) in job.inserts.iter().enumerate() {
+            for (b, branch) in crate::pipeline::branches(&insert.plan).unwrap().iter().enumerate() {
+                let (mut pipeline, _) =
+                    Pipeline::build(&job.context.state(), &job, branch, &job.tables[&insert.sink]).unwrap();
+                pipeline.set_insert(format!("{i}.{b}"));
+                out.push(plan(&pipeline).to_string());
+            }
+        }
+        out
+    }
+
+    async fn plan_of(script: &str) -> String {
+        let mut all = plans(script).await;
+        assert_eq!(all.len(), 1);
+        all.remove(0)
+    }
+
+    const OUT: &str = "CREATE TABLE out (user_id STRING, n BIGINT, PRIMARY KEY (user_id) NOT ENFORCED)
+          WITH ('connector' = 'kafka', 'topic' = 'o', 'format' = 'json', 'properties.bootstrap.servers' = 'x');";
+
+    /// The lines of a plan, for comparing with the design (KOR-83 section 2.3).
+    fn lines(plan: &str) -> Vec<&str> {
+        plan.lines().collect()
+    }
+
+    async fn plan_in(query: &str) -> String {
+        plan_of(&format!("{TABLES}{OUT}{query}")).await
+    }
+
+    #[tokio::test]
+    async fn identity_is_a_source_stage_then_one_serial_state_owner_hashed_by_tenant() {
+        let plan = plan_of(include_str!("../../examples/arcstream/identity.sql")).await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO identity_capture reads raw_events",
+                "  stage 0: project; source raw_events; parallelism N",
+                // The lookup of anonymous_bindings and the two MERGEs share one state owner,
+                // whose keys (tenant, anonymous), (tenant, user) and (tenant, anonymous) have
+                // only the tenant in common.
+                "  stage 1: lookup anonymous_bindings, project, merge user_bindings, project, merge anonymous_bindings, project; hash(tenant_id) from stage 0; parallelism N",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn enrichment_is_one_chained_stage_with_no_exchange() {
+        let plan = plan_in(
+            "CREATE TABLE enriched (user_id STRING, name STRING, ts TIMESTAMP(3))
+               WITH ('connector' = 'kafka', 'topic' = 'e', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             INSERT INTO enriched SELECT e.user_id, c.name, e.ts FROM events e LEFT JOIN customers c ON c.user_id = e.user_id;",
+        )
+        .await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO enriched reads events",
+                "  stage 0: project, lookup customers, project; source events; parallelism N",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_by_over_changes_on_the_same_key_is_chained_onto_the_group_by_below_it() {
+        let plan = plan_in(
+            "CREATE VIEW per AS SELECT user_id, COUNT(*) AS c FROM events GROUP BY user_id;
+             INSERT INTO out SELECT user_id, SUM(c) FROM per GROUP BY user_id;",
+        )
+        .await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; parallelism N",
+                "  stage 1: group by, project, group by over changes, project; hash(user_id) from stage 0; parallelism N",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_by_over_changes_on_another_key_is_fed_half_changes() {
+        let plan = plan_in(
+            "CREATE VIEW per AS SELECT user_id, page, COUNT(*) AS c FROM events GROUP BY user_id, page;
+             INSERT INTO out SELECT user_id, MAX(c) FROM per GROUP BY user_id;",
+        )
+        .await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; parallelism N",
+                "  stage 1: group by, project; hash(user_id, page) from stage 0; parallelism N",
+                "  stage 2: group by over changes, project; half-changes hash(user_id) from stage 1; parallelism N",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_then_a_group_by_window_are_hashed_by_user_then_by_window() {
+        let plan = plan_of(&format!(
+            "{TABLES}
+             CREATE VIEW s AS SELECT user_id, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY user_id, w;
+             CREATE TABLE out2 (w STRUCT<start TIMESTAMP(3), end TIMESTAMP(3)>, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'o2', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             INSERT INTO out2 SELECT w, COUNT(*) FROM s GROUP BY w;"
+        ))
+        .await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO out2 reads events",
+                "  stage 0: project; source events; parallelism N",
+                "  stage 1: session window, project; hash(user_id) from stage 0; parallelism N",
+                "  stage 2: group by window, project; hash(w) from stage 1; parallelism N",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_profile_shape_runs_its_sides_in_stages_that_end_in_one_join_stage() {
+        let plan = plan_in(
+            "CREATE TABLE profile (tenant STRING, user_id STRING, visits BIGINT, top BIGINT, avg_n DOUBLE,
+                      PRIMARY KEY (tenant, user_id) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'p', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             CREATE VIEW core AS SELECT tenant, user_id, COUNT(*) AS visits FROM events GROUP BY tenant, user_id;
+             CREATE VIEW page_counts AS SELECT tenant, user_id, page, COUNT(*) AS n FROM events GROUP BY tenant, user_id, page;
+             CREATE VIEW top_pages AS SELECT tenant, user_id, MAX(n) AS top FROM page_counts GROUP BY tenant, user_id;
+             CREATE VIEW closed AS SELECT tenant, user_id, session_id, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+               FROM events GROUP BY tenant, user_id, session_id, w;
+             CREATE VIEW session_average AS SELECT tenant, user_id, AVG(n) AS avg_n FROM closed GROUP BY tenant, user_id;
+             INSERT INTO profile SELECT c.tenant, c.user_id, c.visits, t.top, s.avg_n FROM core c
+               LEFT JOIN top_pages t ON t.tenant = c.tenant AND t.user_id = c.user_id
+               LEFT JOIN session_average s ON s.tenant = c.tenant AND s.user_id = c.user_id;",
+        )
+        .await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO profile reads events",
+                "  stage 0: side 0: project; side 1: project; side 2: project; source events; parallelism N",
+                // top_pages' GROUP BY (tenant, user, page) is hashed by all three.
+                "  stage 1: side 1: group by, project; hash(tenant, user_id, page) from stage 0; parallelism N",
+                // closed sessions are hashed by (tenant, user, session), which the window keys on.
+                "  stage 2: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; parallelism N",
+                // Each side's last GROUP BY runs in the join stage, hashed by (tenant, user):
+                // core directly from the source, top_pages as half-changes, the sessions'
+                // result rows by their own key.
+                "  stage 3: side 0: group by, project; side 1: group by over changes, project; side 2: group by, project; join; project; hash(tenant, user_id) from stage 0, half-changes hash(tenant, user_id) from stage 1, hash(tenant, user_id) from stage 2; parallelism N",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_segment_whose_operators_share_no_key_column_runs_at_one_instance_with_its_reason() {
+        let plan = plan_in(
+            "CREATE STATE TABLE a (k STRING, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+             CREATE VIEW looked AS SELECT e.user_id, e.page, t.v AS prior FROM events e LEFT JOIN a t ON t.k = e.page;
+             CREATE VIEW ma AS MERGE INTO a AS target USING looked AS source ON target.k = source.user_id
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.user_id, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.page, 1 FROM ma r;",
+        )
+        .await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; parallelism N",
+                // It looks up `a` by page and writes it by user: no column in common.
+                "  stage 1: lookup a, project, merge a, project; all rows from stage 0; parallelism 1 (the keys of the segment's operators have no column in common)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn operators_that_share_a_state_table_across_a_keyed_operator_are_never_cut_apart() {
+        let plan = plan_in(
+            "CREATE STATE TABLE a (k STRING, v STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+             CREATE VIEW looked AS SELECT e.user_id, e.ts, t.v AS prior FROM events e LEFT JOIN a t ON t.k = e.user_id;
+             CREATE VIEW sess AS SELECT user_id, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM looked GROUP BY user_id, w;
+             CREATE VIEW ma AS MERGE INTO a AS target USING sess AS source ON target.k = source.user_id
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.user_id, 'x')
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.user_id, 1 FROM ma r;",
+        )
+        .await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; parallelism N",
+                // The lookup of `a` before the window and the MERGE into `a` after it stay one stage.
+                "  stage 1: lookup a, project, session window, project, merge a, project; all rows from stage 0; parallelism 1 (state table a is used by operators on both sides of a keyed operator)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_log_has_a_line_for_the_insert_and_one_for_each_stage() {
+        let plan = plan_in(
+            "CREATE VIEW per AS SELECT user_id, page, COUNT(*) AS c FROM events GROUP BY user_id, page;
+             INSERT INTO out SELECT user_id, MAX(c) FROM per GROUP BY user_id;",
+        )
+        .await;
+        assert_eq!(plan.lines().count(), 4);
+    }
+}
