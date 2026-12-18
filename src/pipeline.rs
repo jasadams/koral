@@ -1133,15 +1133,19 @@ impl<'a> Step<'a> {
                         for producer in &mut lane.producers {
                             let work = std::mem::replace(&mut producer.chunks[which], Work::empty());
                             if !work.is_empty() {
-                                pipeline.lane(Some(side)).give_back(producer.op, work)?;
+                                pipeline
+                                    .lane_owner(Some(side), producer.op)
+                                    .give_back(producer.op, work)?;
                             }
                         }
                         let ops = pipeline.lane(Some(side)).ops.len();
                         for i in 0..ops {
-                            let Some(mut taken) = pipeline.lane(Some(side)).take_op(i, *watermark)? else {
+                            let Some(mut taken) = pipeline.lane_owner(Some(side), i).take_op(i, *watermark)? else {
                                 continue;
                             };
-                            let keys = pipeline.lane(Some(side)).producer_keys(i, &mut taken.taken, store)?;
+                            let keys = pipeline
+                                .lane_owner(Some(side), i)
+                                .producer_keys(i, &mut taken.taken, store)?;
                             let order: Vec<Key> = pipeline
                                 .join
                                 .as_ref()
@@ -1161,7 +1165,11 @@ impl<'a> Step<'a> {
                             );
                             let work = std::mem::replace(&mut chunks[which], Work::empty());
                             if !work.is_empty() {
-                                out.extend(pipeline.lane(Some(side)).run_work(i, before, *watermark, work, store)?);
+                                out.extend(
+                                    pipeline
+                                        .lane_owner(Some(side), i)
+                                        .run_work(i, before, *watermark, work, store)?,
+                                );
                             }
                         }
                     }
@@ -1452,7 +1460,33 @@ impl Pipeline {
         sink: &TableDef,
     ) -> Result<(Pipeline, BTreeSet<String>)> {
         let (mut head, used) = Self::build_whole(state, job, plan, sink)?;
-        if head.join.is_none() {
+        if head.join.is_some() {
+            // Each side is cut into stages like any pipeline; the join, which reads each
+            // side's last GROUP BY, finds it in the side's last stage.
+            let stages = physical::plan(&head).stages;
+            let sides = head.join.as_ref().map_or(0, |join| join.sides.len());
+            for s in 0..sides {
+                let ranges: Vec<Range<usize>> = stages
+                    .iter()
+                    .flat_map(|stage| stage.parts.iter())
+                    .filter(|part| part.lane == physical::Lane::Side(s))
+                    .map(|part| part.ops.clone())
+                    .collect();
+                let mut next: Option<Box<Pipeline>> = None;
+                for range in ranges.iter().skip(1).rev() {
+                    let (mut rebuilt, _) = Self::build_whole(state, job, plan, sink)?;
+                    let mut instance = rebuilt.join.take().expect("a join").sides.swap_remove(s);
+                    instance.watermark = head.join.as_ref().expect("a join").sides[s].watermark.clone();
+                    instance.stage_start = range.start;
+                    instance.stage_end = range.end;
+                    instance.downstream = next.take();
+                    next = Some(Box::new(instance));
+                }
+                let side = &mut head.join.as_mut().expect("a join").sides[s];
+                side.stage_end = ranges[0].end;
+                side.downstream = next;
+            }
+        } else {
             let stages = physical::plan(&head).stages;
             // Each stage is its own instance of the pipeline, running only its operators;
             // state keeps the names of the whole list. The last stage is built first, so
@@ -1644,7 +1678,7 @@ impl Pipeline {
     pub fn set_insert(&mut self, insert: String) {
         if let Some(join) = &mut self.join {
             for (s, side) in join.sides.iter_mut().enumerate() {
-                side.insert = format!("{insert}.s{s}");
+                side.set_insert(format!("{insert}.s{s}"));
             }
         }
         if let Some(next) = &mut self.downstream {
@@ -1748,7 +1782,7 @@ impl Pipeline {
                     }
                     let before = side.wm();
                     side.set_watermark(watermark);
-                    side.step_before = Some(before);
+                    side.set_step_before(Some(before));
                     before
                 }
             };
@@ -1756,14 +1790,16 @@ impl Pipeline {
             // share back and run the side's operators in order for its keys.
             let mut work = Vec::new();
             for i in 0..side.ops.len() {
-                if let Some(taken) = side.take_op(i, watermark)? {
+                if let Some(taken) = side.owner_mut(i).take_op(i, watermark)? {
                     work.push(taken);
                 }
             }
             // Each side's items in its own result's key format (see
             // [`Self::producer_keys`]).
             for taken in &mut work {
-                taken.keys = side.producer_keys(taken.op, &mut taken.taken, store)?;
+                taken.keys = side
+                    .owner_mut(taken.op)
+                    .producer_keys(taken.op, &mut taken.taken, store)?;
             }
             taken.push((s, before, work));
         }
@@ -2293,13 +2329,38 @@ impl Pipeline {
         self.watermark.store(watermark, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The stage that runs operator `i` of the list: this one, or one after it.
+    fn owner_mut(&mut self, i: usize) -> &mut Pipeline {
+        if i < self.stage_end || self.downstream.is_none() {
+            return self;
+        }
+        self.downstream.as_mut().expect("checked").owner_mut(i)
+    }
+
     /// Operator `i` of the list, in the stage that runs it.
     #[cfg(test)]
     fn op_mut(&mut self, i: usize) -> &mut Op {
-        if i < self.stage_end || self.downstream.is_none() {
-            return &mut self.ops[i];
+        &mut self.owner_mut(i).ops[i]
+    }
+
+    /// The last stage of the chain, which holds a side's last GROUP BY.
+    fn tail(&self) -> &Pipeline {
+        self.downstream.as_ref().map_or(self, |next| next.tail())
+    }
+
+    fn tail_mut(&mut self) -> &mut Pipeline {
+        if self.downstream.is_none() {
+            return self;
         }
-        self.downstream.as_mut().expect("checked").op_mut(i)
+        self.downstream.as_mut().expect("checked").tail_mut()
+    }
+
+    /// Mark every stage of the chain as in a step that began from `before`.
+    fn set_step_before(&mut self, before: Option<i64>) {
+        self.step_before = before;
+        if let Some(next) = &mut self.downstream {
+            next.set_step_before(before);
+        }
     }
 
     /// The stage `depth` stages after this one (0 is this one).
@@ -2412,6 +2473,11 @@ impl Pipeline {
         Ok(changes)
     }
 
+    /// The stage that runs operator `i` of a step's lane.
+    fn lane_owner(&mut self, side: Option<usize>, i: usize) -> &mut Pipeline {
+        self.lane(side).owner_mut(i)
+    }
+
     /// The pipeline of a step's lane: a side of its join, or the pipeline itself.
     fn lane(&mut self, side: Option<usize>) -> &mut Pipeline {
         match side {
@@ -2436,7 +2502,7 @@ impl Pipeline {
         }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
-                side.step_before = None;
+                side.end_step();
             }
         }
     }
@@ -2462,7 +2528,7 @@ impl Pipeline {
 
     /// Give work for a join's side back to its operator.
     fn give_back_to(&mut self, side: usize, op: usize, work: Work) -> Result<()> {
-        self.lane(Some(side)).give_back(op, work)
+        self.lane_owner(Some(side), op).give_back(op, work)
     }
 
     /// The groups the pipeline and its join's sides hold in memory.
@@ -2807,7 +2873,8 @@ impl Pipeline {
     }
 
     pub(crate) fn group(&self) -> &GroupAggregate {
-        let Op::Group(group) = &self.ops[self.terminal()] else {
+        let this = self.tail();
+        let Op::Group(group) = &this.ops[this.terminal()] else {
             unreachable!()
         };
         group
@@ -2816,9 +2883,10 @@ impl Pipeline {
     /// The row this side of a join last sent for each key (`None` if the key is not in
     /// its result).
     pub(crate) fn emitted(&mut self, keys: &[ArrayRef], store: &StateStore) -> Result<Vec<Option<Vec<u8>>>> {
-        let i = self.terminal();
-        let table = self.group_table(i);
-        let Op::Group(group) = &mut self.ops[i] else {
+        let this = self.tail_mut();
+        let i = this.terminal();
+        let table = this.group_table(i);
+        let Op::Group(group) = &mut this.ops[i] else {
             unreachable!()
         };
         group.emitted(keys, store, &table)
@@ -2826,7 +2894,7 @@ impl Pipeline {
 
     /// What this side of a join changed since the last call.
     pub(crate) fn take_changed(&mut self) -> BTreeMap<Key, KeyChange> {
-        std::mem::take(&mut self.changed)
+        std::mem::take(&mut self.tail_mut().changed)
     }
 
     /// Advance the watermark for the operators from `start` on. Rows from the source

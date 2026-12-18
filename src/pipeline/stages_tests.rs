@@ -258,3 +258,73 @@ async fn a_step_that_runs_as_one_batch_runs_stage_by_stage_as_in_one_list() {
     )
     .await;
 }
+
+const PROFILE: &str = "
+    CREATE TABLE profile (k STRING, visits BIGINT, top BIGINT, avg_n DOUBLE, PRIMARY KEY (k) NOT ENFORCED)
+      WITH ('connector' = 'kafka', 'topic' = 'p', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+    CREATE VIEW core AS SELECT k, COUNT(*) AS visits FROM events GROUP BY k;
+    CREATE VIEW per AS SELECT k, v, COUNT(*) AS n FROM events GROUP BY k, v;
+    CREATE VIEW top_pages AS SELECT k, MAX(n) AS top FROM per GROUP BY k;
+    CREATE VIEW closed AS SELECT k, v, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, v, w;
+    CREATE VIEW session_average AS SELECT k, AVG(n) AS avg_n FROM closed GROUP BY k;
+";
+
+/// The profile job's shape: a calendar-free core, a GROUP BY over changes on another key,
+/// and a session window then a GROUP BY, joined on the key.
+const PROFILE_JOIN: &str = "INSERT INTO profile SELECT c.k, c.visits, t.top, s.avg_n FROM core c
+    LEFT JOIN top_pages t ON t.k = c.k LEFT JOIN session_average s ON s.k = c.k;";
+
+#[tokio::test]
+async fn a_join_whose_sides_are_cut_into_stages_gives_the_rows_of_one_list() {
+    let query = format!("{PROFILE}{PROFILE_JOIN}");
+    for chunk_keys in [1, 2, 3, 1000] {
+        for seed in 0..4u64 {
+            for parked in [false, true] {
+                let (mut whole, mut staged) = pair(&query, "profile", chunk_keys).await;
+                let sides = &staged.join.as_ref().expect("a join").sides;
+                assert!(
+                    sides.iter().any(|side| side.stages() > 1),
+                    "a side is cut into stages: {:?}",
+                    sides.iter().map(Pipeline::stages).collect::<Vec<_>>()
+                );
+                let want = run(&mut whole, &script(seed, false));
+                let got = run(&mut staged, &script(seed, parked));
+                assert!(!want.is_empty(), "the script writes rows");
+                assert_eq!(
+                    got, want,
+                    "seed {seed}, chunk_keys {chunk_keys}, parked {parked}: the rows differ from one list's"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_merge_of_a_cut_join_returns_the_rows_of_one_list() {
+    // The RETURNING stream of a MERGE from the join's result: its rows are the same, at
+    // a chunk of one key and at one chunk, and after a parked join step resumed.
+    let query = format!(
+        "{PROFILE}
+         CREATE STATE TABLE snapshot (k STRING, visits BIGINT NOT NULL, top BIGINT, avg_n DOUBLE, PRIMARY KEY (k)) PARTITION BY k;
+         CREATE VIEW joined AS SELECT c.k, c.visits, t.top, s.avg_n FROM core c
+           LEFT JOIN top_pages t ON t.k = c.k LEFT JOIN session_average s ON s.k = c.k;
+         CREATE VIEW applied AS MERGE INTO snapshot AS target USING joined AS source ON target.k = source.k
+           WHEN MATCHED THEN UPDATE SET visits = source.visits, top = source.top, avg_n = source.avg_n
+           WHEN NOT MATCHED THEN INSERT (k, visits, top, avg_n) VALUES (source.k, source.visits, source.top, source.avg_n)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         CREATE TABLE updates (k STRING, action STRING, visits BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = 'u', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+         INSERT INTO updates SELECT r.source.k, r.action, r.new.visits FROM applied r;"
+    );
+    for chunk_keys in [1, 3, 1000] {
+        for seed in 0..3u64 {
+            for parked in [false, true] {
+                let (mut whole, mut staged) = pair(&query, "updates", chunk_keys).await;
+                let want = run(&mut whole, &script(seed, false));
+                let got = run(&mut staged, &script(seed, parked));
+                assert!(!want.is_empty(), "the script writes rows");
+                assert_eq!(got, want, "seed {seed}, chunk_keys {chunk_keys}, parked {parked}");
+            }
+        }
+    }
+}
