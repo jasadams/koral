@@ -1,24 +1,28 @@
-//! Running a planned job: read, process, write, checkpoint.
+//! Starting a planned job: its stages as instances, and the coordinator that runs them.
 //!
-//! A job runs in three stages. One reader task per source partition fetches and decodes
-//! (a fetch is decoded in chunks of about `FETCH_MAX_BYTES / --cores` bytes of record
-//! values, at most `--cores` chunks at once in the job). The job loop takes the decoded
-//! batches, stamps each row with the watermark the rows before it set, keeps the source
-//! offsets, runs the pipelines and checkpoints. One writer task per sink encodes and
-//! sends rows, adding batches queued while a send is in flight to its next send.
+//! A job runs as parallel instances on threads of their own ([`crate::runtime`]). One
+//! reader task per source partition fetches and decodes (a fetch is decoded in chunks of
+//! about `FETCH_MAX_BYTES / --cores` bytes of record values, at most `--cores` chunks at
+//! once in the job) and puts the batches in the inbox of the *source instance* that owns the
+//! partition (`p % --cores`). A source instance stamps each row with the watermark the rows
+//! before it set, keeps the offsets of its partitions and runs the first stage of every
+//! `INSERT` on its table; each later stage is one instance that reads a channel from each
+//! instance before it. Every instance that hands rows to a sink has a writer task of its own
+//! (`--cores` writers per sink), which encodes and sends, adding batches queued while a send
+//! is in flight to its next send.
 //!
-//! The job loop counts a batch's input as taken only when it takes the batch, and the
-//! sink acknowledges its output before a checkpoint records its offset, so a checkpoint
-//! never records input whose output was not written: after a crash the job resumes from
-//! its last checkpoint and may write some rows again (at-least-once delivery). A batch is
-//! run through every `INSERT` on its source before any `INSERT`'s watermark step; the
-//! rows each `INSERT` made are held until every one has run, so that phase's memory grows
-//! with the number of INSERTs on the source, bounded by the fetch's batch.
+//! An instance counts a batch's input as taken when it takes it, and checkpoints are
+//! aligned barriers (see [`crate::runtime`]): an instance flushes its sinks before it
+//! acknowledges a barrier, and one commit follows every acknowledgement, so a checkpoint
+//! never records input whose output was not written: after a crash the job resumes from its
+//! last checkpoint and may write some rows again (at-least-once delivery). A step that runs
+//! while a checkpoint is pending is parked between chunks, and the input its instance reads
+//! ahead is stored with the checkpoint.
 //!
 //! Each `INSERT` is run as its stages (see [`crate::pipeline::physical`]); the log prints
-//! the plan at start. The job loop drives each INSERT's executor
-//! ([`crate::pipeline::Pipeline`]), which runs its stages in turn, so the loop, its
-//! checkpoints and its recovery are those of a pipeline in one list.
+//! the plan at start. [`run`] opens the store and the topics, builds every instance, and
+//! hands them to the coordinator, which starts them in phases: re-emit what a crashed run
+//! may have written, finish a step the checkpoint left unfinished (the drain), and read.
 
 use crate::connector::{Clients, Decoding, KafkaSink, KafkaSource, wait_for_topic};
 use crate::pipeline::Pipeline;

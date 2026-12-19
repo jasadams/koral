@@ -465,3 +465,35 @@ fn commit(
     });
     (handle, result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever ends an instance's thread, the coordinator hears of it as its exit.
+    #[tokio::test]
+    async fn a_panic_an_error_and_a_clean_end_are_each_reported_as_the_instances_exit() {
+        let (events, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        guarded(1, &events, || panic!("a stage went wrong"));
+        guarded(2, &events, || Err(anyhow!("a decode failed")));
+        guarded(3, &events, || Ok(Report::default()));
+        let mut exits = Vec::new();
+        for _ in 0..3 {
+            let Some(Event::Exited(id, result)) = heard.recv().await else {
+                panic!("an exit comes first");
+            };
+            exits.push((id, result.map(|_| ()).map_err(|e| e.to_string())));
+        }
+        assert_eq!(exits[0].0, 1);
+        assert!(
+            exits[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .contains("panicked: a stage went wrong"),
+            "{exits:?}"
+        );
+        assert_eq!(exits[1].1.as_ref().unwrap_err(), "a decode failed");
+        assert!(exits[2].1.is_ok());
+    }
+}

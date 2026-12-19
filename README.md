@@ -38,7 +38,7 @@ realistic example workloads along the way:
   - `properties.bootstrap.servers`;
   - `scan.startup.mode` (`earliest-offset` or `latest-offset`);
   - `scan.bounded.mode` (`latest-offset`, for jobs that finish);
-  - `sink.partitioner` (`fixed`, Flink's default, or `round-robin`);
+  - `sink.partitioner`: without it, a row with no key goes to every partition of the topic in turn, as Kafka's own partitioner spreads keyless records, and Flink's `default` does (Flink's `fixed` is not its default). Koral's writer is sticky per produce request: all the keyless rows of one send go to one partition and the next send goes to the next, with writer `i` starting at partition `i % P`. It is a simplification of Kafka's rule (KIP-794), which switches partitions after about 16 KiB and weighs them by broker load, as Koral's writer sees neither. `fixed` sends writer `i`'s rows to partition `i % P` (every row to partition 0 at one core), and `round-robin` spreads rows one at a time;
   - `PRIMARY KEY (columns) NOT ENFORCED`, as Flink's upsert sinks declare it: each record's key is those columns as JSON, and Kafka's default partitioner (murmur2 of the key) chooses its partition, so a key's updates stay in order.
 - **Source columns:** besides the columns its records hold, a table that is read may declare
   - computed columns: `name TYPE GENERATED ALWAYS AS (expression) STORED`, computed from the record's fields and metadata;
@@ -93,7 +93,7 @@ realistic example workloads along the way:
   - When a partition's leader is not ready or moves, or a connection drops (for example during a broker restart), requests are retried for up to 30 seconds. A retried write may appear twice, which at-least-once allows.
   - **At-least-once delivery:** source offsets are checkpointed only after the rows they produced have been acknowledged by Kafka. A job restarted after a crash may write some rows again.
   - **A step's rows move in bounded chunks.** A watermark that makes many keys due at once — calendar maintenance over every key, or the windows it closes — is worked through in chunks of at most 10,000 keys (`pipeline::STEP_CHUNK_KEYS`): each chunk is evaluated, run through the operators after it, the join and the `MERGE`, and written to the sink before the next chunk is computed, so no batch of a step holds more than one chunk's keys. A key is never split between chunks: a keyed result's chunks are cut by its keys, so each key's rows are the ones one unbounded batch writes for it, in the same order; a stream sink's rows keep the order one batch writes them in. A step whose chunk key cannot be read from the rows that make it due (a `GROUP BY` key computed from another `GROUP BY`'s aggregate, a `HAVING` between `GROUP BY`s, a lookup over aggregates, or, for a key evaluated from the operator's rows, a filter between them) runs as one batch, as it did before chunks, and the job logs it at start. A batch is run through every `INSERT` on its source before any of their watermark steps, so when two `INSERT`s write the same sink a batch's rows from different `INSERT`s interleave differently, and if both write the same key of a keyed sink that key's final row can be the other `INSERT`'s; each `INSERT`'s own rows keep their order (a `UNION ALL` branch is its own pipeline, so the same holds between two branches). Between chunks the job checkpoints when one is due (the interval has passed, or a chunk took a `GROUP BY` past its cache): the step's untaken work is part of its operators' checkpointed state (a `GROUP BY`'s due keys, a window's closed windows), and a restart first finishes the step before it reads input. A window's checkpoint writes all its open windows, the given-back closes among them, so a step that closes *n* windows and checkpoints every *k* keys writes about *n*²/2*k* window rows over its life; the profile job's sessions keep this small, and a bounded input that closes many sessions at its end pays it when its cache forces checkpoints inside that step.
-  - **A continuously updated result is right after a crash.** The sink may hold rows written after the last checkpoint, which the checkpoint's state cannot reproduce (a key may have moved between groups, or a side of a join changed under an equal row). So before a step's rows (of a continuously updated `GROUP BY`, a `GROUP BY` over changes, a join, or the result a `MERGE` of one applies) go to the sink, the keys about to be written are appended to a log file of their own in the state directory (`written/<insert>.log`, led by the query's text) and synced: one append and sync per chunk of a step that writes a key not yet logged since the checkpoint, none otherwise or for pipelines that write no keyed rows. A checkpoint, which follows the sink's acknowledgement, removes the logs once its batch is committed and synced (a crash in between only re-sends the checkpoint's own rows); each append is one record with a length and a checksum, and a tail that is cut short, zeroed or fails its checksum is dropped, as its rows were never sent; a restart always removes every log, so no run appends after a bad tail. After a crash, the restart first sends the sink, for each recorded key, the row the checkpoint holds (a delete if the key was not in the result, so also for a job that crashed before its first checkpoint; a `MERGE` applies the row again and skips the delete), flushes, and clears the record, then finishes any step the checkpoint left unfinished, and only then reads input. Then the sink equals the checkpoint for every key that could have changed, and the replay proceeds as an uninterrupted run would, with identical rows skipped as usual. The extra writes are exactly the recorded keys, once each; a clean stop (which checkpoints) and a run with no restart write nothing extra.
+  - **A continuously updated result is right after a crash.** The sink may hold rows written after the last checkpoint, which the checkpoint's state cannot reproduce (a key may have moved between groups, or a side of a join changed under an equal row). So before a step's rows (of a continuously updated `GROUP BY`, a `GROUP BY` over changes, a join, or the result a `MERGE` of one applies) go to the sink, the keys about to be written are appended to a log file of their own in the state directory (`written/<insert>/<instance>.<epoch>.log`, led by the query's text) and synced: one append and sync per chunk of a step that writes a key not yet logged since the checkpoint, none otherwise or for pipelines that write no keyed rows. A checkpoint, which follows the sink's acknowledgement, removes the logs once its batch is committed and synced (a crash in between only re-sends the checkpoint's own rows); each append is one record with a length and a checksum, and a tail that is cut short, zeroed or fails its checksum is dropped, as its rows were never sent; a restart always removes every log, so no run appends after a bad tail. After a crash, the restart first sends the sink, for each recorded key, the row the checkpoint holds (a delete if the key was not in the result, so also for a job that crashed before its first checkpoint; a `MERGE` applies the row again and skips the delete), flushes, and clears the record, then finishes any step the checkpoint left unfinished, and only then reads input. Then the sink equals the checkpoint for every key that could have changed, and the replay proceeds as an uninterrupted run would, with identical rows skipped as usual. The extra writes are exactly the recorded keys, once each; a clean stop (which checkpoints) and a run with no restart write nothing extra.
   - State-table rows, open windows, watermarks and source offsets are written together in one atomic batch to the state store, a [fjall](https://github.com/fjall-rs/fjall) database in the state directory's `store/` folder (its `*.jnl` journals, `keyspaces/`, `version` and `lock`), and synced to disk before the checkpoint completes, so after a crash the state always matches the position the job resumes from. Each state row is stored under the 128-bit XXH3 hash of its key, with the key itself kept once in a second table while the row exists, so keys of any length are stored; rows are listed in key order by sorting in memory. Two different keys with the same hash would share a row; with *n* keys the chance is about n²/2^129 (about 1 in 10²¹ for a billion keys), so Koral does not check for it. Each checkpoint rotates the memtable of a keyspace once the writes it has taken since its last rotation reach about 16 MiB, so every keyspace keeps a bounded amount of unflushed data; fjall's default (a 64 MiB memtable per keyspace with no total cap) otherwise lets a job with many state tables hold a gigabyte or more. A window query changed since its state was stored is refused. A state directory written by an older Koral (one holding `state.redb`) is refused and needs a new `--state-dir`.
   - After a clean stop it resumes exactly where it stopped.
   - **A source table's declaration is not stored with the state.** An edit that leaves the plan of the stateful operators as it was, such as a computed column's expression, is not checked when a restart resumes from stored state, as in Flink, whose savepoints restore each operator's state by ID and not the query's expressions. Stored state keeps the values the old expression gave while new rows carry the new one's, so open windows and grouped aggregates can hold both; start from a fresh state directory after such an edit when they must not mix. An edit that changes the stored plan (for example a referenced column's type) is refused like any changed window or `GROUP BY` query, and a state table declared with different columns is refused too.
@@ -163,10 +163,11 @@ writes a final checkpoint, and the next run with the same `--state-dir` resumes 
 `--checkpoint-interval-ms` sets how often it checkpoints while running (default 10 s), and
 `--group-cache` how many keys of each continuously updated `GROUP BY` stay in memory.
 `--cores` (env `KORAL_CORES`) says how many cores the job may use, defaulting to every
-core available; 0 is refused. Each source partition is read and each sink is written by
-its own task, and a fetch's records are decoded in chunks on the blocking pool, at most
-`--cores` chunks at once in the job, so reading and writing do not compete with the
-operators for one core.
+core available; 0 is refused. A job runs each operator as `--cores` parallel instances
+(source partition `p` is read by instance `p % --cores`), and a job may restart with a different
+`--cores`. Each source partition is read and each sink writer runs as its own task, and a
+fetch's records are decoded in chunks on the blocking pool, at most `--cores` chunks at once in
+the job, so reading and writing do not compete with the operators for one core.
 
 An unbounded source whose topic does not exist yet is waited for, so a job may start before
 whatever writes its input; a bounded source's topic must exist when the job starts.
@@ -198,22 +199,50 @@ src/
   json.rs          JSON_VALUE and JSON_QUERY
   state.rs         the state store: in-memory writes, the sink-key logs and checkpoints
   state/engine.rs  rows in fjall under hashed keys, committed and synced as one batch
-  job.rs           the run loop and checkpoints
+  job.rs           planning a job's instances and starting them
+  runtime/         the instances: threads, channels, watermark valve, barriers, the coordinator
   connector.rs     Kafka sources and sinks, JSON and raw formats
   kafka.rs         a small pure-Rust Kafka client (metadata, offsets, fetch, produce)
 ```
 
-A job runs in three stages, as [src/job.rs](src/job.rs) describes: one reader task per
-source partition fetches and decodes (a fetch is decoded in chunks of about
-`FETCH_MAX_BYTES / --cores` bytes of record values, at most `--cores` chunks at once in
-the job), the job loop takes the decoded batches, stamps each row with the watermark the
-rows before it set, keeps the source offsets, runs the pipelines and checkpoints, and one
-writer task per sink encodes and sends, adding batches queued while a send is in flight
-to its next send. A batch's input is counted as taken only when the loop takes it, and a
-checkpoint flushes every sink first, so it never records input whose output was not
-acknowledged.
+A job runs as parallel **instances** on threads of their own (`src/runtime/`), started by
+[src/job.rs](src/job.rs). One reader task per source partition fetches and decodes (a fetch is
+decoded in chunks of about `FETCH_MAX_BYTES / --cores` bytes of record values, at most `--cores`
+chunks at once in the job) and puts the batches in the inbox of its **source instance**: instance
+`i` of `--cores` owns the partitions `p % --cores == i`, stamps each row with the watermark the
+rows before it set, keeps its partitions' offsets and runs the first stage of every `INSERT` on
+the table; an instance with no partition is idle and holds nobody back. Each later stage is one
+instance (one thread) that reads a bounded channel (two messages) from each instance before it,
+judges rows and watermarks by Flink's rule (the lowest watermark of the channels that are not
+idle; a row at the lower of its stamp and the other channels' watermarks) and sends what its
+operators make to the next stage or to a sink. Each instance that hands rows to a sink has a
+writer task of its own (`--cores` writers per sink), which encodes and sends, adding batches
+queued while a send is in flight to its next send. A join of results and the stages of its
+sides share one thread for now (the log says so): separate threads would make the order the join
+reads its sides depend on timing.
 
-Each `INSERT` is planned into **stages** (`src/pipeline/physical.rs`), as Flink plans a job, and the start-up log prints the plan: a source stage; stateless operators and lookups of tables nothing writes chained onto the stage before them; a hash exchange before every keyed operator by that operator's own key (a coarser key only for a chain of state-table reads and writes, a MERGE with the lookups of the tables it writes, whose keys must share a column); a GROUP BY over another GROUP BY's changes on a different key fed through an exchange that may send a change as two halves, one for the group it leaves and one for the group it joins; and the sink hand-off chained. A stage that has no usable key, or whose operators share a state table across a keyed operator, runs at parallelism 1, and the log says why. Every stage is built as an instance (`Stage`) that runs its own range of the operator list, and an executor (`Pipeline`) per INSERT delivers what a stage sends the next (its rows, the watermark it holds, the advance of the watermark, a GROUP BY's changes) in order; no stage reads another's state, and a stage that has time-driven stages after it sends every rise of the watermark. The job loop runs the stages in turn on one thread (the log says "runs at 1" for each), so a job behaves as it did before it was planned into stages; stored state keeps the names of the whole operator list. Key groups (`src/keygroup.rs`) place keyed state: `xxh3_64` of the encoded key modulo 32,768, handed to instances by Flink's formulas, so a later change that runs stages on several threads can restart with another number of instances. `JobConfig::key_group_owners` is a test setting that runs a GROUP BY over changes as several owners, in turn.
+**A checkpoint does not stop the job.** The coordinator (an async task) triggers one when the
+interval has passed and the job has taken input or written rows. Each source instance cuts its
+input at its next batch boundary, records its partitions' offsets and watermarks and sends a
+barrier on every channel; an instance that has every channel's barrier flushes its sinks,
+snapshots its operators' state, sets its writes aside as the checkpoint's epoch, passes the
+barrier on and acknowledges; instances meanwhile go on with the rows after the barrier. With
+every acknowledgement in, one commit writes every instance's rows, the offsets and the state
+in one atomic, synced batch, and then each instance removes its written-key logs of that epoch.
+A checkpoint never records input whose output was not acknowledged: the offsets are the
+sources' positions at the barrier, every row made from earlier input reached a writer before
+its instance's barrier, and every instance flushed before it acknowledged. **A step that
+cannot reach the barrier** (a watermark that makes many keys due runs for a long time, and an
+instance reads no input while it runs) is parked between its chunks: the instance reads
+every channel up to its barrier, without running anything, into a queue of the messages it will
+run (each stored with the watermark its rows are judged against), stores the queue in the same
+commit, then finishes the step and runs the queue. After a crash the instance restores the
+queue, finishes the step to the stored watermark, and runs the queue before it reads anything
+new. A failed commit, or an error or panic in any instance, ends the job: no later checkpoint
+is committed, the writers and instances are stopped and joined, and the first error is
+returned.
+
+Each `INSERT` is planned into **stages** (`src/pipeline/physical.rs`), as Flink plans a job, and the start-up log prints the plan: a source stage; stateless operators and lookups of tables nothing writes chained onto the stage before them; a hash exchange before every keyed operator by that operator's own key (a coarser key only for a chain of state-table reads and writes, a MERGE with the lookups of the tables it writes, whose keys must share a column); a GROUP BY over another GROUP BY's changes on a different key fed through an exchange that may send a change as two halves, one for the group it leaves and one for the group it joins; and the sink hand-off chained. A stage that has no usable key, or whose operators share a state table across a keyed operator, runs at parallelism 1, and the log says why. Every stage is built as an instance (`Stage`) that runs its own range of the operator list, and an executor (`Pipeline`) per INSERT delivers what a stage sends the next (its rows, the watermark it holds, the advance of the watermark, a GROUP BY's changes) in order; no stage reads another's state, and a stage that has time-driven stages after it sends every rise of the watermark. The source stage runs at every source instance and each later stage as one instance (the log says "runs at 1" for them until keyed stages run in parallel), so a job at one core behaves as it did before it was planned into stages; stored state keeps the names of the whole operator list. Key groups (`src/keygroup.rs`) place keyed state: `xxh3_64` of the encoded key modulo 32,768, handed to instances by Flink's formulas, so a later change that runs stages on several threads can restart with another number of instances. `JobConfig::key_group_owners` is a test setting that runs a GROUP BY over changes as several owners, in turn.
 
 Koral keeps source positions itself, like Flink, so it needs no Kafka consumer groups.
 
@@ -221,6 +250,27 @@ All Koral code is pure Rust, including Kafka compression (`lz4_flex`, `ruzstd`) 
 state store (`fjall`, which compresses with `lz4_flex`, and `xxhash-rust` for its keys).
 The one C library in the build is zstd, which DataFusion always includes for its own
 spill files.
+
+## Upgrading
+
+- **Sinks without a key and without `sink.partitioner`.** They used to write every row to
+  partition 0, so the output topic held one ordered sequence. They now write to every
+  partition. A reader of that topic sees rows in order only within each partition, so rows of
+  one key, such as one user's events, may arrive through different partitions. A reader that
+  needs each key's rows in order should give the sink a `PRIMARY KEY`, which partitions by
+  key. `'sink.partitioner' = 'fixed'` does **not** bring back the old output at more than one
+  core: writer `i` writes partition `i % P`, so a sink fed by several instances (a keyed
+  stage, or a multi-partition source) writes up to `min(--cores, P)` partitions. The old
+  single-partition output is kept only at `--cores 1`, or when one instance feeds the sink
+  (a one-partition source). The gain is that no output partition is left empty, so a job
+  reading the topic no longer stalls on a partition that never receives data. Offsets, state
+  and keyed sinks are unaffected, and the change takes effect at the next start.
+- **State stored by an earlier build** keeps its operator names but not the checkpoint's
+  watermark key: `watermarks/<table>/source` is now `watermarks/<insert>/<stage>`, and the
+  written-key logs live under `written/<insert>/`. A state directory from before this change
+  needs a clean stop (so no log is left) and restarts without a drain target for a step that a
+  checkpoint left unfinished; start a new state directory when the old job was killed inside a
+  step.
 
 ## Development
 

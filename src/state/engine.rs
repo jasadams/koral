@@ -614,6 +614,22 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_removes_the_meta_keys_it_is_told_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let (rows, offsets, layouts) = (Rows::new(), Offsets::new(), HashMap::new());
+        let meta = [("a".to_string(), b"1".to_vec()), ("b".to_string(), b"2".to_vec())];
+        engine.commit(&changes(&rows, &offsets, &layouts, &meta)).unwrap();
+        let mut removal = changes(&rows, &offsets, &layouts, &[]);
+        let removed = ["a".to_string()];
+        removal.meta_removed = &removed;
+        engine.commit(&removal).unwrap();
+        assert_eq!(engine.meta("a").unwrap(), None);
+        assert_eq!(engine.meta("b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(engine.meta_keys("").unwrap(), vec!["b".to_string()]);
+    }
+
+    #[test]
     fn meta_keys_offsets_and_layouts_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(dir.path()).unwrap();

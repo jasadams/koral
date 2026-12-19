@@ -284,9 +284,9 @@ maintained joins and object aggregation, not application-specific map rules.
 
 `CREATE STATE TABLE` declares typed retained rows with nonnull primitive single
 or composite primary keys and explicit ownership. ARRAY-valued columns are part
-of the target. Initial execution has one headless process per job and one subtask
-per graph node. Operators may run concurrently;
-these declarations do not promise distributed scheduling or rescaling.
+of the target. Execution is one headless process per job; each operator runs as
+`--cores` parallel instances, and a job may restart with a different `--cores`.
+These declarations do not promise distributed scheduling.
 
 PK-driven INNER/LEFT lookups and ordinary `MERGE` target/source aliases expose
 stored and proposed values. Named `CREATE VIEW ... AS MERGE ... RETURNING`
