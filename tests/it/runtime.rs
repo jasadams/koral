@@ -63,18 +63,26 @@ async fn fill(client: &Client, input: &str, partitions: i32, per: u64) {
                 )),
             })
             .collect();
-        client.produce(input, partition as i32, &records).await.unwrap();
+        client.produce(input, partition, &records).await.unwrap();
     }
 }
 
 fn pass_through(input: &str, output: &str, sink_options: &str) -> String {
+    pass_through_script(input, output, sink_options, true)
+}
+
+fn pass_through_script(input: &str, output: &str, sink_options: &str, bounded: bool) -> String {
     let b = broker();
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
     format!(
         "CREATE TEMPORARY TABLE events (
            event_id STRING NOT NULL, part INT METADATA FROM 'partition' VIRTUAL
          ) WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
-                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
-                 'scan.bounded.mode' = 'latest-offset');
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
          CREATE TEMPORARY TABLE out (event_id STRING NOT NULL, part INT NOT NULL)
            WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
                  'properties.bootstrap.servers' = '{b}'{sink_options});
@@ -223,10 +231,7 @@ async fn one_instances_error_ends_the_job_at_four_cores_on_the_current_thread_ru
     )
     .await
     .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("decode events-"),
-        "{error:#}"
-    );
+    assert!(format!("{error:#}").contains("decode events-"), "{error:#}");
     StateStore::open(dir.path()).expect("every instance has left: the state store opens");
 }
 
@@ -319,4 +324,327 @@ async fn a_failed_commit_fails_the_job_and_the_restart_is_exact() {
         *expected.entry(format!("k{}", i % 7)).or_default() += i;
     }
     assert_eq!(latest(&client, &output).await, expected);
+}
+
+static COMMITTING: AtomicBool = AtomicBool::new(false);
+
+/// Make each commit take a second and a half, and say so while it lasts.
+fn a_slow_commit(point: &str) -> anyhow::Result<()> {
+    if point == "commit" {
+        COMMITTING.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+        COMMITTING.store(false, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// Rows keep reaching the sink while a checkpoint is being committed: the instances do not
+/// wait for the commit, and the output is the uninterrupted run's.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_reach_the_sink_during_a_commit_and_the_output_is_whole() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("out"));
+    fill(&client, &input, 2, 100).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut slow = on(4, dir.path(), 20);
+    slow.hook = Some(a_slow_commit);
+    let unbounded = pass_through_script(&input, &output, "", false);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&unbounded).await.unwrap();
+    let running = tokio::spawn(async move { koral::run(job, &slow, stopped).await });
+    // The first commit starts: its hook holds it.
+    let started = std::time::Instant::now();
+    while !COMMITTING.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < Duration::from_secs(30), "no commit started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // More input arrives while it is held; its rows reach the output before the commit ends.
+    let more: Vec<Record> = (0..50)
+        .map(|i| Record {
+            offset: 0,
+            timestamp: crate::now_ms(),
+            key: None,
+            value: Some(Bytes::from(
+                serde_json::json!({"event_id": format!("late{i}")}).to_string(),
+            )),
+        })
+        .collect();
+    client.produce(&input, 0, &more).await.unwrap();
+    let mut reached_during_the_commit = false;
+    while started.elapsed() < Duration::from_secs(30) {
+        let mut seen = 0;
+        for partition in 0..1 {
+            seen += read_partition(&client, &output, partition)
+                .await
+                .iter()
+                .filter(|r| r["event_id"].as_str().unwrap().starts_with("late"))
+                .count();
+        }
+        if seen == 50 {
+            reached_during_the_commit = COMMITTING.load(Ordering::SeqCst);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        reached_during_the_commit,
+        "the rows did not reach the sink while the commit was held"
+    );
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), running)
+        .await
+        .expect("the job stops")
+        .unwrap()
+        .unwrap();
+    let mut ids: Vec<String> = read_all(&client, &output)
+        .await
+        .iter()
+        .map(|r| r["event_id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    let mut expected: Vec<String> = (0..2)
+        .flat_map(|p| (0..100).map(move |i| format!("e{}", p * 1000 + i)))
+        .chain((0..50).map(|i| format!("late{i}")))
+        .collect();
+    expected.sort();
+    assert_eq!(ids, expected, "every row once");
+}
+
+/// A calendar GROUP BY over a source with a watermark: each user's count of today's
+/// events changes to 0 when the watermark passes the day. The stage before it holds no
+/// watermark and has no window, so its edge to the GROUP BY carries one mark per batch.
+fn calendar(input: &str, output: &str, bounded: bool) -> String {
+    let b = broker();
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    format!(
+        "CREATE TABLE events (u STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+         CREATE TABLE totals (u STRING, n BIGINT, PRIMARY KEY (u) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE VIEW daily AS SELECT u, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS n
+           FROM events GROUP BY u;
+         INSERT INTO totals SELECT u, n FROM daily;"
+    )
+}
+
+const DAY: i64 = 86_400_000;
+/// Midnight, 2026-12-10 UTC.
+const D0: i64 = 1_796_860_800_000;
+
+fn iso(ms: i64) -> String {
+    let secs = ms / 1000;
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    // 1970-01-01 plus `days`, by the civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// Produce `users` users' events into `partitions` partitions of a new topic, a few per
+/// user, all on the first day, then a tick row into every partition that moves the watermark
+/// into the next day.
+async fn calendar_input(client: &Client, partitions: i32, users: usize) -> String {
+    let input = topic("events");
+    create_topic(&input, partitions).await;
+    for partition in 0..partitions {
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        for u in (0..users).filter(|u| *u % partitions as usize == partition as usize) {
+            for n in 0..3 {
+                rows.push(serde_json::json!({"u": format!("u{u}"), "v": n, "ts": iso(D0 + 3_600_000 + n * 60_000)}));
+            }
+        }
+        rows.push(serde_json::json!({"u": format!("tick{partition}"), "v": 0, "ts": iso(D0 + DAY + 2 * 3_600_000)}));
+        let records: Vec<Record> = rows
+            .iter()
+            .map(|v| Record {
+                offset: 0,
+                timestamp: crate::now_ms(),
+                key: None,
+                value: Some(Bytes::from(v.to_string())),
+            })
+            .collect();
+        client.produce(&input, partition, &records).await.unwrap();
+    }
+    input
+}
+
+async fn run_calendar(input: &str, cores: usize) -> BTreeMap<String, i64> {
+    let client = Client::new(&broker());
+    let output = topic("totals");
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = on(cores, dir.path(), 50);
+    config.chunk_keys = 50;
+    run(&calendar(input, &output, true), &config, Duration::from_secs(120))
+        .await
+        .unwrap();
+    let end = client.resolve_offset(&output, 0, StartOffset::Latest).await.unwrap();
+    let mut out = BTreeMap::new();
+    let mut offset = 0;
+    while offset < end {
+        let fetched = client
+            .fetch(&output, 0, offset, 1 << 20, Duration::from_millis(200))
+            .await
+            .unwrap();
+        if let Some(next) = fetched.next_offset {
+            offset = next;
+        }
+        for record in fetched.records {
+            let key: serde_json::Value = serde_json::from_slice(&record.key.unwrap()).unwrap();
+            let key = key["u"].as_str().unwrap().to_string();
+            match record.value {
+                Some(value) => {
+                    let row: serde_json::Value = serde_json::from_slice(&value).unwrap();
+                    out.insert(key, row["n"].as_i64().unwrap());
+                }
+                None => {
+                    out.remove(&key);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A stage that holds a watermark behind an edge that sends one mark per batch still
+/// advances and steps at four cores, with instances that have no partition, as at one.
+#[tokio::test]
+async fn a_calendar_group_by_steps_at_four_cores_as_at_one_with_idle_instances() {
+    let client = Client::new(&broker());
+    // One partition: three of the four source instances are idle.
+    let input = calendar_input(&client, 1, 300).await;
+    let one = run_calendar(&input, 1).await;
+    let four = run_calendar(&input, 4).await;
+    assert_eq!(one.len(), 301, "300 users and the tick's");
+    assert!(
+        one.values().filter(|n| **n == 0).count() >= 300,
+        "the day passed: every user's count is back to 0"
+    );
+    assert_eq!(four, one);
+    // Three partitions, each with a tick: the watermark follows the lowest of them, and the
+    // final rows are the same.
+    let input = calendar_input(&client, 3, 300).await;
+    let one = run_calendar(&input, 1).await;
+    let four = run_calendar(&input, 4).await;
+    assert_eq!(four, one);
+    assert!(one.values().filter(|n| **n == 0).count() >= 300);
+}
+
+/// The last row per user of the calendar job's output.
+async fn calendar_totals(client: &Client, output: &str) -> BTreeMap<String, i64> {
+    let end = client.resolve_offset(output, 0, StartOffset::Latest).await.unwrap();
+    let mut out = BTreeMap::new();
+    let mut offset = 0;
+    while offset < end {
+        let fetched = client
+            .fetch(output, 0, offset, 1 << 20, Duration::from_millis(200))
+            .await
+            .unwrap();
+        if let Some(next) = fetched.next_offset {
+            offset = next;
+        }
+        for record in fetched.records {
+            let key: serde_json::Value = serde_json::from_slice(&record.key.unwrap()).unwrap();
+            let key = key["u"].as_str().unwrap().to_string();
+            match record.value {
+                Some(value) => {
+                    let row: serde_json::Value = serde_json::from_slice(&value).unwrap();
+                    out.insert(key, row["n"].as_i64().unwrap());
+                }
+                None => {
+                    out.remove(&key);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Capacity 1 channels, eight cores, a checkpoint every 5 ms, a calendar step that a
+/// checkpoint parks over and over, and rows still arriving from eight partitions while it
+/// runs (so the parked instance reads them ahead, and stores them): the job finishes with the
+/// rows an uninterrupted run gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn eight_cores_with_capacity_one_channels_and_constant_checkpoints_finish_with_the_rows_of_one_core() {
+    let client = Client::new(&broker());
+    let input = calendar_input(&client, 8, 4000).await;
+    let output = topic("totals");
+    let dir = tempfile::tempdir().unwrap();
+    let mut stress = on(8, dir.path(), 5);
+    stress.chunk_keys = 50;
+    stress.channel_capacity = 1;
+    stress.group_cache = 100;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&calendar(&input, &output, false)).await.unwrap();
+    let running = tokio::spawn(async move { koral::run(job, &stress, stopped).await });
+    // Day 2's events keep arriving in every partition while the day change's step runs.
+    let mut expected: BTreeMap<String, i64> = (0..4000).map(|u| (format!("u{u}"), 0)).collect();
+    for p in 0..8 {
+        expected.insert(format!("tick{p}"), 1);
+    }
+    for round in 0..40u64 {
+        for partition in 0..8i32 {
+            let records: Vec<Record> = (0..100u64)
+                .map(|i| {
+                    let user = (round * 7919 + i * 31 + partition as u64 * 131) % 4000;
+                    *expected.get_mut(&format!("u{user}")).unwrap() += 1;
+                    Record {
+                        offset: 0,
+                        timestamp: crate::now_ms(),
+                        key: None,
+                        value: Some(Bytes::from(
+                            serde_json::json!({"u": format!("u{user}"), "v": 1, "ts": iso(D0 + DAY + 3 * 3_600_000)})
+                                .to_string(),
+                        )),
+                    }
+                })
+                .collect();
+            client.produce(&input, partition, &records).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let started = std::time::Instant::now();
+    while calendar_totals(&client, &output).await != expected {
+        assert!(
+            started.elapsed() < Duration::from_secs(150),
+            "the job did not reach the rows of one core"
+        );
+        assert!(!running.is_finished(), "the job ended early");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    stop.send(true).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(60), running)
+        .await
+        .expect("the job stops")
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "deadlock stress: {} checkpoints, largest stored input {} rows",
+        report.checkpoints, report.largest_stash
+    );
+    assert!(report.checkpoints > 10, "{} checkpoints", report.checkpoints);
+    assert!(
+        report.largest_stash > 0,
+        "no checkpoint stored any input: the stress did not park a step with input flowing"
+    );
 }
