@@ -97,3 +97,17 @@ async fn two_key_group_owners_get_halves_and_give_the_sink_of_one() {
     assert_eq!(halves_one, 0, "one owner halves nothing");
     assert!(halves_two > 0, "some changes were sent as two halves: {halves_two}");
 }
+
+#[tokio::test]
+async fn zero_key_group_owners_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path(), 100);
+    settings.key_group_owners = 0;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script(&topic("events"), &topic("counts"))).await.unwrap();
+    let err = koral::run(job, &settings, stopped).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("key_group_owners must be at least 1"),
+        "{err:#}"
+    );
+}

@@ -89,6 +89,9 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     if config.cores == 0 {
         bail!("--cores must be at least 1: 0 cores leaves a job nothing to run on");
     }
+    if config.key_group_owners == 0 {
+        bail!("key_group_owners must be at least 1: a stage with 0 owners has nobody to run on");
+    }
     std::fs::create_dir_all(&config.state_dir)
         .with_context(|| format!("create state directory {}", config.state_dir.display()))?;
     let mut store = StateStore::open(&config.state_dir)?;
@@ -101,13 +104,8 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     let mut owners: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for (i, insert) in job.inserts.iter().enumerate() {
         for (b, branch) in crate::pipeline::branches(&insert.plan)?.iter().enumerate() {
-            let (mut pipeline, used) = Pipeline::build_with_owners(
-                &state,
-                &job,
-                branch,
-                &job.tables[&insert.sink],
-                config.key_group_owners.max(1),
-            )?;
+            let (mut pipeline, used) =
+                Pipeline::build_with_owners(&state, &job, branch, &job.tables[&insert.sink], config.key_group_owners)?;
             pipeline.set_insert(format!("{i}.{b}"));
             // Each state table and MERGE view belongs to one INSERT for now, so writes
             // happen in one order. Sharing them between INSERTs comes in a later milestone.
