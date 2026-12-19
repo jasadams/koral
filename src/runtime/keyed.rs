@@ -169,6 +169,9 @@ impl KeyedInstance {
                     self.run_step(watermark, run)?;
                 }
                 self.run_stash(run)?;
+                // The stage now stands where the input it stored took it: its channels do too,
+                // or the next watermark message would set the stage back.
+                run.valve.lift(run.seen);
                 self.wires.event(Event::Drained);
             }
             Control::Complete(epoch) => self.completed(epoch, run)?,
@@ -301,6 +304,9 @@ impl KeyedInstance {
     }
 
     fn apply(&mut self, message: Msg, run: &mut Run) -> Result<()> {
+        if let Msg::Step { watermark, .. } | Msg::Reach { watermark } = &message {
+            run.seen = run.seen.max(*watermark);
+        }
         match message {
             Msg::Rows(rows) => {
                 // A join of results runs its sides' stages itself, from the source's rows.
@@ -396,7 +402,10 @@ impl KeyedInstance {
                         self.wires.event(Event::Early);
                     }
                     let pending = flags.pending.load(Ordering::Acquire) > run.cut_epoch;
-                    if over || (pending && !flags.ending.load(Ordering::Acquire)) {
+                    // (Only the last stage skips it: an earlier one would send its whole step to a
+                    // stage that can only queue it.)
+                    let ending = flags.ending.load(Ordering::Acquire) && self.out.is_none();
+                    if over || (pending && !ending) {
                         step.park()?;
                         parked = true;
                         break;
@@ -476,6 +485,7 @@ impl KeyedInstance {
             match operation.recv(&self.inputs[c]) {
                 Err(_) => run.closed[c] = true,
                 Ok(Item::Msgs(messages)) => {
+                    // (Never true: the instance waits for a trigger first. It guards that.)
                     if self.wires.flags.pending.load(Ordering::Acquire) <= run.cut_epoch {
                         run.report.stashed_before_a_trigger += messages
                             .iter()

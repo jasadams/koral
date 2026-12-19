@@ -347,11 +347,11 @@ impl Coordinator {
             }
             if started && !finishing && (stop_seen || (ended == self.source_ids.len() && !self.source_ids.is_empty())) {
                 finishing = true;
-                // The last checkpoint of a job whose sources ended waits for the steps that
-                // the end made due; one that is stopped may park them.
-                if ended == self.source_ids.len() {
-                    flags.ending.store(true, Ordering::Release);
-                }
+            }
+            // The last checkpoint of a job whose sources ended waits for the steps that the end
+            // made due; one that is stopped may park them.
+            if ended == self.source_ids.len() && !self.source_ids.is_empty() {
+                flags.ending.store(true, Ordering::Release);
             }
             if finishing && !asked_to_stop {
                 asked_to_stop = true;

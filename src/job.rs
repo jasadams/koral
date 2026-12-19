@@ -91,7 +91,8 @@ pub struct JobReport {
     /// [`JobConfig::key_group_owners`]).
     pub half_changes: u64,
     /// The most rows of input one instance held stored at a checkpoint it cut inside a
-    /// step: what it had read ahead of the barriers, and had not yet run.
+    /// step: what it had read ahead of the barriers, and had not yet run (input stored by
+    /// an earlier run counts when it is read back, not before).
     pub largest_stash: usize,
     /// The most of those rows still held in memory (the rest are in the store, and are read
     /// from it when they run).

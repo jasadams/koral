@@ -50,6 +50,14 @@ impl Valve {
         self.watermarks[c] = watermark;
     }
 
+    /// Every channel is at least at `watermark`: after a restart ran what it had stored, the
+    /// stage stands there, and a channel's watermark set below it would lower the stage's.
+    pub fn lift(&mut self, watermark: i64) {
+        for w in &mut self.watermarks {
+            *w = (*w).max(watermark);
+        }
+    }
+
     /// Channel `c` reached `watermark`: never lower than it was.
     pub fn reach(&mut self, c: usize, watermark: i64) {
         self.watermarks[c] = self.watermarks[c].max(watermark);
@@ -123,6 +131,18 @@ mod tests {
         assert_eq!(r.watermarks.unwrap().values().to_vec(), vec![30, 10]);
         valve.reach(2, 40);
         assert_eq!(valve.instance(), 30, "an idle channel's watermark does not count");
+    }
+
+    #[test]
+    fn a_lifted_valve_has_no_channel_below_the_stage() {
+        let mut valve = Valve::new(2, 10);
+        valve.reach(0, 40);
+        valve.lift(30);
+        assert_eq!(valve.instance(), 30, "the lowest channel was lifted");
+        valve.lift(5);
+        assert_eq!(valve.instance(), 30, "a lift never lowers");
+        valve.set(1, 35);
+        assert_eq!(valve.instance(), 35);
     }
 
     #[test]
