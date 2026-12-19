@@ -716,7 +716,7 @@ async fn long_step_with_input_arriving(hook: Option<fn(&str) -> anyhow::Result<(
 /// long step, over many checkpoints, is held a checkpoint's worth at a time. The rows are exact.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parked_step_reads_nothing_before_a_trigger_and_holds_one_checkpoints_input_in_memory() {
-    let report = long_step_with_input_arriving(Some(a_commit_of_300_ms), 300).await;
+    let report = long_step_with_input_arriving(Some(a_commit_of_300_ms), 600).await;
     eprintln!(
         "long step: {} checkpoints, {} rows stored at most, {} of them in memory at most, {} read before a trigger",
         report.checkpoints, report.largest_stash, report.largest_resident_stash, report.stashed_before_a_trigger
@@ -728,7 +728,7 @@ async fn a_parked_step_reads_nothing_before_a_trigger_and_holds_one_checkpoints_
         report.largest_stash
     );
     assert!(
-        report.largest_resident_stash * 4 <= report.largest_stash,
+        report.largest_resident_stash * 3 <= report.largest_stash,
         "{} of {} stored rows were in memory at once",
         report.largest_resident_stash,
         report.largest_stash

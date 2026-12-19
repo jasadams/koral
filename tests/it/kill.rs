@@ -333,6 +333,9 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
         Some("reemit"),
         None,
         Some("committed"),
+        // More tries at the points that need a step in flight when the job restarts.
+        Some("parked"),
+        Some("parked"),
     ];
     let mut reached: BTreeMap<String, usize> = BTreeMap::new();
     let mut with_stored_input = 0;
