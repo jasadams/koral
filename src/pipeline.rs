@@ -600,7 +600,7 @@ pub struct Stage {
     /// gives the same rows.
     step_before: Option<i64>,
     /// Where this stage's operators end: the operators from here on belong to the stages
-    /// after it (see [`physical`]), and what reaches them goes to `downstream`.
+    /// after it (see [`physical`]), and what reaches them is sent as messages ([`Msg`]).
     stage_end: usize,
     /// Where this stage's operators begin.
     stage_start: usize,
@@ -2213,7 +2213,7 @@ impl Stage {
         self.one_chunk.as_deref()
     }
 
-    /// Whether operators of later stages follow this stage's.
+    /// Where this stage's operators end.
     pub(crate) fn stage_end(&self) -> usize {
         self.stage_end
     }
@@ -5157,10 +5157,10 @@ mod tests {
     }
 
     /// A small deterministic generator, so a failing run can be repeated.
-    struct Random(u64);
+    pub(super) struct Random(pub(super) u64);
 
     impl Random {
-        fn below(&mut self, n: u64) -> u64 {
+        pub(super) fn below(&mut self, n: u64) -> u64 {
             self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = self.0;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

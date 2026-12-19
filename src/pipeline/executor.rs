@@ -49,11 +49,22 @@ impl Pipeline {
         sink: &TableDef,
         owners: usize,
     ) -> Result<(Pipeline, BTreeSet<String>)> {
-        let (mut head, used) = Stage::build_whole(state, job, plan, sink)?;
-        let planned = physical::plan(&head);
+        ensure!(
+            owners >= 1,
+            "key_group_owners must be at least 1: a stage with 0 owners has nobody to run on"
+        );
+        let (head, used) = Stage::build_whole(state, job, plan, sink)?;
+        let mut head = Some(head);
+        let planned = physical::plan(head.as_ref().expect("built above"));
         let mut stages = Vec::new();
         let mut extra: Vec<Vec<Stage>> = Vec::new();
-        if let Some(sides) = head.join.as_ref().map(|join| join.sides.len()) {
+        let mut built_owners = false;
+        let join_sides = head
+            .as_ref()
+            .and_then(|head| head.join.as_ref())
+            .map(|join| join.sides.len());
+        if let Some(sides) = join_sides {
+            let mut head = head.take().expect("built above");
             // Each side is cut into stages like any pipeline; the last stage of a side's lane
             // holds its last GROUP BY, which the join reads.
             let mut lanes = Vec::new();
@@ -83,16 +94,21 @@ impl Pipeline {
             let mut instances = Vec::new();
             for (k, stage) in planned.stages.iter().enumerate() {
                 let range = stage.parts[0].ops.clone();
-                let mut instance = if k == 0 {
-                    std::mem::replace(&mut head, Stage::build_whole(state, job, plan, sink)?.0)
-                } else {
-                    Stage::build_whole(state, job, plan, sink)?.0
+                let mut instance = match head.take() {
+                    Some(first) if k == 0 => first,
+                    _ => Stage::build_whole(state, job, plan, sink)?.0,
                 };
                 instance.set_range(range.clone());
                 let mut more = Vec::new();
                 if k > 0 && owners > 1 && matches!(stage.inputs[0].kind, physical::EdgeKind::HalfChanges(_)) {
                     // A GROUP BY over changes has no calendar or watch, so no step makes work
-                    // due in it: the owners other than the first never need advancing.
+                    // due in it: the owners other than the first never need advancing. What
+                    // they send on would have no one to deliver it, so the stage is the last.
+                    ensure!(
+                        k + 1 == planned.stages.len(),
+                        "a stage run as several owners is the last stage of its INSERT"
+                    );
+                    built_owners = true;
                     ensure!(
                         matches!(&instance.ops[range.start], Op::Group(g) if g.reads_changes() && !g.can_be_due()),
                         "a stage run as several owners begins with a GROUP BY over changes that no watermark makes due"
@@ -110,6 +126,11 @@ impl Pipeline {
                 extra.push(more);
             }
         }
+        ensure!(
+            owners == 1 || built_owners,
+            "key_group_owners is {owners}, but INSERT INTO {} has no GROUP BY over another GROUP BY's changes on a different key to run as several owners",
+            stages[0].sink
+        );
         let insert = stages[0].insert.clone();
         let mut pipeline = Pipeline {
             source: stages[0].source.clone(),
@@ -164,6 +185,14 @@ impl Pipeline {
         &self.plan
     }
 
+    fn every_stage(&self) -> impl Iterator<Item = &Stage> {
+        self.stages.iter().chain(self.owners.iter().flatten())
+    }
+
+    fn every_stage_mut(&mut self) -> impl Iterator<Item = &mut Stage> {
+        self.stages.iter_mut().chain(self.owners.iter_mut().flatten())
+    }
+
     fn head(&self) -> &Stage {
         &self.stages[0]
     }
@@ -171,20 +200,20 @@ impl Pipeline {
     /// Name the INSERT (and branch of its `UNION ALL`s) the pipeline belongs to, which
     /// names its stored state. Each side of a join has state of its own.
     pub fn set_insert(&mut self, insert: String) {
-        for stage in self.stages.iter_mut().chain(self.owners.iter_mut().flatten()) {
+        for stage in self.every_stage_mut() {
             stage.set_insert(insert.clone());
         }
         self.insert = insert;
     }
 
     pub fn set_chunk_keys(&mut self, keys: usize) {
-        for stage in self.stages.iter_mut().chain(self.owners.iter_mut().flatten()) {
+        for stage in self.every_stage_mut() {
             stage.set_chunk_keys(keys);
         }
     }
 
     pub fn set_group_cache(&mut self, groups: usize) {
-        for stage in self.stages.iter_mut().chain(self.owners.iter_mut().flatten()) {
+        for stage in self.every_stage_mut() {
             stage.set_group_cache(groups);
         }
     }
@@ -246,7 +275,7 @@ impl Pipeline {
     /// The keys written to the sink (or applied by the MERGE) since the last call.
     pub fn take_written(&mut self) -> Vec<Vec<u8>> {
         let mut keys: Vec<Vec<u8>> = Vec::new();
-        for stage in self.stages.iter_mut().chain(self.owners.iter_mut().flatten()) {
+        for stage in self.every_stage_mut() {
             keys.extend(stage.take_written());
         }
         keys.sort();
@@ -283,7 +312,8 @@ impl Pipeline {
                 if !key.ends_with("/arrivals") {
                     return true;
                 }
-                let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
+                let number =
+                    |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("an arrival counter is eight bytes"));
                 let entry = highest.entry(key.clone()).or_insert_with(|| value.clone());
                 if number(value) > number(entry) {
                     *entry = value.clone();
@@ -297,7 +327,7 @@ impl Pipeline {
 
     /// Restore window state written by [`Self::snapshot`]. A changed query is refused.
     pub fn restore(&mut self, store: &StateStore) -> Result<()> {
-        for stage in self.stages.iter_mut().chain(self.owners.iter_mut().flatten()) {
+        for stage in self.every_stage_mut() {
             stage.restore(store)?;
         }
         Ok(())
@@ -464,10 +494,11 @@ impl Pipeline {
                 before
             }
             None => {
-                if watermark <= self.stages[0].wm() {
+                let seen = self.watermark();
+                if watermark <= seen {
                     return Ok(Step::nothing(self, store, watermark));
                 }
-                let before = self.stages[0].wm();
+                let before = seen;
                 // The step begins in the first stage, which tells the stages after it.
                 self.stages[0].begin_step(watermark, before);
                 self.deliver(None, 0, store)?;
@@ -498,6 +529,9 @@ impl Pipeline {
             }
             return self.stages[0].join_step(store);
         }
+        // The first stage's field may lag the one a later stage's window raised.
+        let seen = self.watermark();
+        self.stages[0].watermark = seen;
         let mut out = self.stages[0].advance_from(0, watermark, store)?;
         out.extend(self.deliver(None, 0, store)?);
         self.assert_watermarks();
@@ -531,13 +565,13 @@ impl Pipeline {
     }
 
     pub(crate) fn set_stepping(&mut self, on: bool) {
-        for stage in self.stages.iter_mut().chain(self.owners.iter_mut().flatten()) {
+        for stage in self.every_stage_mut() {
             stage.set_stepping(on);
         }
     }
 
     pub(crate) fn end_step(&mut self) {
-        for stage in self.stages.iter_mut().chain(self.owners.iter_mut().flatten()) {
+        for stage in self.every_stage_mut() {
             stage.end_step();
         }
     }
@@ -591,6 +625,18 @@ impl Pipeline {
     #[cfg(test)]
     pub(crate) fn group_table(&self, i: usize) -> String {
         self.stages[0].group_table(i)
+    }
+
+    /// The watermark the pipeline has seen: the one a stage that reads it holds (the first
+    /// stage may hold none that matters, as main's single field was raised by the operators
+    /// that buffer).
+    fn watermark(&self) -> i64 {
+        self.stages
+            .iter()
+            .filter(|stage| stage.reads_watermark())
+            .map(Stage::wm)
+            .max()
+            .unwrap_or_else(|| self.stages[0].wm())
     }
 
     /// Which stages send every rise of the watermark.

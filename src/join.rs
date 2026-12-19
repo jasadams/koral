@@ -121,9 +121,7 @@ impl Join {
 
     /// The stage of side `s`'s lane that runs operator `i`.
     pub(crate) fn lane_owner_mut(&mut self, s: usize, i: usize) -> &mut Stage {
-        let depth = (0..self.lanes[s].len())
-            .find(|&d| i < self.lanes[s][d].stage_end())
-            .unwrap_or(self.lanes[s].len());
+        let depth = self.lane_depth_of(s, i);
         self.lane_stage_mut(s, depth)
     }
 

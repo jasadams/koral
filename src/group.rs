@@ -849,16 +849,19 @@ impl GroupAggregate {
     /// The keys of `batch`'s rows, evaluating the GROUP BY's own key expressions on it: a
     /// step reads the key its rows are for from the rows themselves, computed or not.
     pub fn encode_batch_keys(&self, batch: &RecordBatch) -> Result<Vec<Key>> {
-        let columns = self
-            .keys
+        self.encode_columns(&self.key_columns_of(batch)?)
+    }
+
+    /// The key columns of `batch`'s rows, in key order and the keys' types.
+    fn key_columns_of(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        self.keys
             .iter()
             .zip(&self.key_types)
             .map(|(key, ty)| {
                 let value = key.evaluate(batch)?;
                 Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
             })
-            .collect::<Result<Vec<_>>>()?;
-        self.encode_columns(&columns)
+            .collect()
     }
 
     fn encode_columns(&self, columns: &[ArrayRef]) -> Result<Vec<Key>> {
@@ -1607,12 +1610,7 @@ impl GroupAggregate {
     /// owner of its group. Returns each owner's changes and how many changes were halved.
     pub fn split_updates(&self, updates: Updates, owners: usize) -> Result<(Vec<Updates>, usize)> {
         let owner_of = |batch: &RecordBatch| -> Result<Vec<usize>> {
-            let columns = self
-                .keys
-                .iter()
-                .zip(&self.key_types)
-                .map(|(key, ty)| Ok(cast(&key.evaluate(batch)?.into_array(batch.num_rows())?, ty)?))
-                .collect::<Result<Vec<_>>>()?;
+            let columns = self.key_columns_of(batch)?;
             (0..batch.num_rows())
                 .map(|row| {
                     let values = columns

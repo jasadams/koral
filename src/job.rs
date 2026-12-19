@@ -16,9 +16,9 @@
 //! with the number of INSERTs on the source, bounded by the fetch's batch.
 //!
 //! Each `INSERT` is run as its stages (see [`crate::pipeline::physical`]); the log prints
-//! the plan at start. The job loop drives the first stage of each pipeline, which runs the
-//! rest in turn, so the loop, its checkpoints and its recovery are those of a pipeline in
-//! one list.
+//! the plan at start. The job loop drives each INSERT's executor
+//! ([`crate::pipeline::Pipeline`]), which runs its stages in turn, so the loop, its
+//! checkpoints and its recovery are those of a pipeline in one list.
 
 use crate::connector::{Clients, KafkaSink, KafkaSource, wait_for_topic};
 use crate::pipeline::{Changes, Pipeline, Step};
@@ -88,9 +88,6 @@ struct Progress {
 pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) -> Result<JobReport> {
     if config.cores == 0 {
         bail!("--cores must be at least 1: 0 cores leaves a job nothing to run on");
-    }
-    if config.key_group_owners == 0 {
-        bail!("key_group_owners must be at least 1: a stage with 0 owners has nobody to run on");
     }
     std::fs::create_dir_all(&config.state_dir)
         .with_context(|| format!("create state directory {}", config.state_dir.display()))?;

@@ -1,6 +1,7 @@
 //! A pipeline cut into stages gives the rows of the same pipeline in one list, whatever
 //! the chunk size, with a step parked and checkpointed after every chunk or not.
 
+use super::tests::Random;
 use super::*;
 use datafusion::arrow::array::{StringArray, TimestampMillisecondArray};
 use datafusion::arrow::datatypes::{Field, TimeUnit};
@@ -19,22 +20,12 @@ const TABLES: &str = "
 const MIN: i64 = 60_000;
 const D0: i64 = 1_796_860_800_000;
 
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (z ^ (z >> 31)) % n
-    }
-}
-
 /// What a script does to a pipeline.
 enum Act {
     /// An input batch of source rows, each with the watermark the rows before it set.
     Rows(Vec<(String, i64, i64)>),
+    /// Rows with no watermark stamps (as a stage after the source sees them).
+    Bare(Vec<(String, i64, i64)>),
     /// A watermark step, drained.
     Advance(i64),
     /// A watermark step that is parked, checkpointed and resumed after every chunk.
@@ -94,6 +85,11 @@ fn run(pipeline: &mut Pipeline, acts: &[Act]) -> Vec<Output> {
         match act {
             Act::Rows(rows) => {
                 let rows = source_rows(rows, &mut seen);
+                collect(&mut out, pipeline.process(rows, &mut store).unwrap());
+            }
+            Act::Bare(rows) => {
+                let mut rows = source_rows(rows, &mut i64::MIN.clone());
+                rows.watermarks = None;
                 collect(&mut out, pipeline.process(rows, &mut store).unwrap());
             }
             Act::Advance(w) => {
@@ -502,4 +498,33 @@ async fn a_group_by_of_windows_that_closes_with_its_window_has_no_rise_sent() {
         busy.time_driven_stages()[1],
         "a second window of another key is time-driven"
     );
+}
+
+#[tokio::test]
+async fn a_step_below_the_watermark_a_later_stage_holds_changes_nothing() {
+    // Rows raise the watermark in the stage that buffers them, not in the empty first
+    // stage; a step to a lower watermark must be a no-op as in one list, and rows with no
+    // stamps that follow are judged at the higher one (the late window stays closed).
+    let query =
+        "CREATE VIEW hours AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS c FROM events GROUP BY k, w;
+         INSERT INTO outw SELECT w, SUM(c) FROM hours GROUP BY w;";
+    for chunk_keys in [1, 1000] {
+        let (mut whole, mut staged) = pair(query, "outw", chunk_keys).await;
+        let at = |minutes: i64| D0 + minutes * MIN;
+        let acts = vec![
+            Act::Rows(vec![
+                ("a".into(), 1, at(5)),
+                ("b".into(), 1, at(70)),
+                ("a".into(), 1, at(200)),
+            ]),
+            Act::Advance(at(10)),
+            // A row of the hour that closed long ago, with no stamp: judged at the held watermark.
+            Act::Bare(vec![("a".into(), 1, at(20))]),
+            Act::Advance(at(500)),
+        ];
+        let want = run(&mut whole, &acts);
+        let got = run(&mut staged, &acts);
+        assert_eq!(got, want, "chunk_keys {chunk_keys}");
+        assert_eq!(staged.late_rows(), whole.late_rows(), "the late row is dropped in both");
+    }
 }
