@@ -25,6 +25,7 @@ const CHILD_DAILY: &str = "KORAL_KILL_DAILY";
 const CHILD_SUMS: &str = "KORAL_KILL_SUMS";
 const KILL_AT: &str = "KORAL_KILL_AT";
 const CHILD_WINDOWS: &str = "KORAL_KILL_WINDOWS";
+const CHILD_FEED: &str = "KORAL_KILL_FEED";
 
 const DAY: i64 = 86_400_000;
 const HOUR: i64 = 3_600_000;
@@ -86,12 +87,19 @@ fn config(dir: &Path) -> koral::JobConfig {
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
+static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set in the test process when the child says it took its first batch.
+static CHILD_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The child's hook: at the point `KORAL_KILL_AT` names, say so and wait for the kill.
 fn wait_for_the_kill(point: &str) -> anyhow::Result<()> {
     if point == "parked" {
         PARKED.store(true, Ordering::SeqCst);
+    }
+    // A restart test feeds input once the job has taken its first batch: say so.
+    if point == "batch" && std::env::var_os(CHILD_FEED).is_some() && !FED.swap(true, Ordering::SeqCst) {
+        println!("\nSEEN batch");
     }
     // "parked-committed" is the commit of a checkpoint that was cut inside a step.
     let at = std::env::var(KILL_AT).unwrap_or_default();
@@ -159,12 +167,18 @@ fn kill_round(
     if test == WINDOWS_TEST {
         command.env(CHILD_WINDOWS, "1");
     }
+    if test == PARKED_RESTART_TEST {
+        command.env(CHILD_FEED, "1");
+    }
     let mut child = command.spawn().expect("spawn the child");
     let stdout = child.stdout.take().expect("the child's stdout");
     let marked = Arc::new(std::sync::Mutex::new(None::<String>));
     let seen = marked.clone();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("SEEN batch") {
+                CHILD_PARKED.store(true, Ordering::SeqCst);
+            }
             if let Some(point) = line.strip_prefix("MARKER ") {
                 *seen.lock().unwrap() = Some(point.to_string());
             }
@@ -508,4 +522,250 @@ async fn a_window_after_a_stage_killed_inside_a_step_gets_the_rows_of_an_uninter
     assert_eq!(expected.len(), USERS + 1);
     assert!(expected.values().all(|total| *total == 1));
     assert_eq!(keyed_values(&client, &totals, "k", "total").await, expected);
+}
+
+const RESTART_TEST: &str =
+    "kill::late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late_as_in_an_uninterrupted_run";
+
+/// Wait until a keyed topic stops changing for a while, and say what it holds.
+async fn settled(client: &Client, topic: &str, key: &str, value: &str) -> BTreeMap<String, i64> {
+    let mut last = keyed_values(client, topic, key, value).await;
+    let mut still = 0;
+    while still < 8 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = keyed_values(client, topic, key, value).await;
+        if now == last {
+            still += 1;
+        } else {
+            last = now;
+            still = 0;
+        }
+    }
+    last
+}
+
+/// Run the job unbounded until its output stops changing, give it `then_late` rows if there
+/// are any and let it rest again, then stop it.
+async fn run_to_rest(
+    dir: &Path,
+    input: &str,
+    outputs: (&str, &str),
+    cores: usize,
+    client: &Client,
+    then_late: Option<Vec<(String, i64, i64)>>,
+) -> koral::JobReport {
+    let (daily, sums) = outputs;
+    let mut config = config(dir);
+    config.cores = cores;
+    config.checkpoint_interval = Duration::from_millis(100);
+    let job = koral::plan(&script(input, daily, sums, false)).await.unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    settled(client, sums, "u", "total").await;
+    settled(client, daily, "u", "n").await;
+    if let Some(late) = then_late {
+        produce(client, input, 0, late).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        settled(client, sums, "u", "total").await;
+    }
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), running)
+        .await
+        .expect("the job stops")
+        .unwrap()
+        .unwrap()
+}
+
+/// Late rows of day 1, for the users of partition 0.
+fn late_rows() -> Vec<(String, i64, i64)> {
+    (0..200)
+        .filter(|u| u % 2 == 0)
+        .map(|u| (format!("u{u}"), 5, D0 + 3 * HOUR))
+        .collect()
+}
+
+/// Two partitions that both have input, one of them quiet after the kill: the restarted
+/// instance's channels start where they stood, so a late row of the busy partition is judged
+/// against the quiet one's watermark, as in an uninterrupted run (and not against the
+/// beginning of time, which would let it in).
+#[tokio::test(flavor = "multi_thread")]
+async fn late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late_as_in_an_uninterrupted_run() {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        run_child(Path::new(&dir)).await;
+        return;
+    }
+    let client = Client::new(&broker());
+    let (input, daily, sums) = (topic("events"), topic("daily"), topic("sums"));
+    create_topic(&input, 2).await;
+    first_day(&client, &input, 2).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (test_dir, i, d, s) = (dir.path().to_path_buf(), input.clone(), daily.clone(), sums.clone());
+    // Let the child read everything and checkpoint it, then kill it.
+    tokio::task::spawn_blocking(move || kill_round(RESTART_TEST, &test_dir, &i, &d, &s, None, Duration::from_secs(8)))
+        .await
+        .unwrap();
+    let offsets = StateStore::open(dir.path()).unwrap().offsets().unwrap();
+    for partition in 0..2 {
+        let end = client
+            .resolve_offset(&input, partition, koral::kafka::StartOffset::Latest)
+            .await
+            .unwrap();
+        assert_eq!(
+            offsets["events"].get(&partition).copied(),
+            Some(end),
+            "the killed job had not checkpointed partition {partition}"
+        );
+    }
+    produce(&client, &input, 0, late_rows()).await;
+    let killed = run_to_rest(dir.path(), &input, (&daily, &sums), 4, &client, None).await;
+
+    // An uninterrupted run reads day 1 of an input like the first, rests, and is then given
+    // the same late rows.
+    let (input_one, daily_one, sums_one) = (topic("events"), topic("daily"), topic("sums"));
+    create_topic(&input_one, 2).await;
+    first_day(&client, &input_one, 2).await;
+    let dir_one = tempfile::tempdir().unwrap();
+    let uninterrupted = run_to_rest(
+        dir_one.path(),
+        &input_one,
+        (&daily_one, &sums_one),
+        1,
+        &client,
+        Some(late_rows()),
+    )
+    .await;
+    assert!(uninterrupted.late_rows > 0, "the uninterrupted run dropped no late row");
+    assert_eq!(killed.late_rows, uninterrupted.late_rows, "rows dropped as late");
+    assert_eq!(
+        keyed_values(&client, &sums, "u", "total").await,
+        keyed_values(&client, &sums_one, "u", "total").await,
+        "the session sums"
+    );
+}
+
+const PARKED_RESTART_TEST: &str = "kill::late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_restart";
+
+/// One partition's rows of a kind of event: the user, the value and the time.
+type Rows = Vec<(String, i64, i64)>;
+
+/// Day 2's events for every user, from both partitions, in rounds, five minutes later each.
+fn day_two_rows(round: u64) -> Rows {
+    (0..100)
+        .map(|i| {
+            let user = (round * 7919 + i * 31) % USERS as u64;
+            (format!("u{user}"), 1, D0 + DAY + 3 * HOUR + round as i64 * 5 * 60_000)
+        })
+        .collect()
+}
+
+/// A job killed after the commit of a checkpoint cut inside a step, whose instance had read
+/// ahead input that moved its channels' watermark past the step's: late rows that fall
+/// between the two are late after the restart, as in a run that was never killed. The
+/// restarted channels start at the watermark they stood at, not at the step's (or the
+/// beginning of time), because the quiet partition sends nothing to say it.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_restart() {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        run_child(Path::new(&dir)).await;
+        return;
+    }
+    let client = Client::new(&broker());
+    let (input, daily, sums) = (topic("events"), topic("daily"), topic("sums"));
+    create_topic(&input, 2).await;
+    first_day(&client, &input, 2).await;
+    let dir = tempfile::tempdir().unwrap();
+    // Day 2's events arrive while the day change's step runs.
+    let feeding = Arc::new(AtomicBool::new(true));
+    let fed: Arc<std::sync::Mutex<Vec<(i32, Rows)>>> = Arc::default();
+    let feeder = {
+        let (client, input, feeding, fed) = (Client::new(&broker()), input.clone(), feeding.clone(), fed.clone());
+        tokio::spawn(async move {
+            let mut round = 0;
+            // Wait until the child has taken its first batch (day 1), so that day 2 arrives
+            // while the step that day 1's tick makes due runs.
+            while !CHILD_PARKED.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            while feeding.load(Ordering::SeqCst) {
+                for partition in 0..2 {
+                    let rows = day_two_rows(round);
+                    produce(&client, &input, partition, rows.clone()).await;
+                    fed.lock().unwrap().push((partition, rows));
+                }
+                round += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let (test_dir, i, d, s) = (dir.path().to_path_buf(), input.clone(), daily.clone(), sums.clone());
+    let round = tokio::task::spawn_blocking(move || {
+        kill_round(
+            PARKED_RESTART_TEST,
+            &test_dir,
+            &i,
+            &d,
+            &s,
+            Some("parked-committed"),
+            Duration::ZERO,
+        )
+    })
+    .await
+    .unwrap();
+    feeding.store(false, Ordering::SeqCst);
+    feeder.await.unwrap();
+    assert_eq!(round.marker.as_deref(), Some("parked-committed"));
+    // The checkpoint's channels stood past its step's watermark: that is the case to test.
+    let (stage, valve) = {
+        let store = StateStore::open(dir.path()).unwrap();
+        let read = |key: String| {
+            store
+                .meta(&key)
+                .unwrap()
+                .and_then(|bytes| serde_json::from_slice::<Option<i64>>(&bytes).unwrap())
+        };
+        // The session window's stage is the sums INSERT's (1.0).
+        (
+            read("watermarks/1.0/0".to_string()),
+            read("watermarks/1.0/0/valve".to_string()),
+        )
+    };
+    // Rows ten minutes past the step's watermark, whose sessions end before the channels': late
+    // once the channels' watermark is known, not by the step's alone.
+    let (stage, valve) = (stage.unwrap(), valve.unwrap());
+    assert!(
+        valve >= stage + 40 * 60_000,
+        "the channels were not 40 minutes past the step's watermark"
+    );
+    let late: Rows = (0..200)
+        .filter(|u| u % 2 == 0)
+        .map(|u| (format!("u{u}"), 5, stage + 10 * 60_000))
+        .collect();
+    produce(&client, &input, 0, late.clone()).await;
+    let killed = run_to_rest(dir.path(), &input, (&daily, &sums), 4, &client, None).await;
+
+    // The uninterrupted run reads the same rows in the same phases.
+    let (input_one, daily_one, sums_one) = (topic("events"), topic("daily"), topic("sums"));
+    create_topic(&input_one, 2).await;
+    first_day(&client, &input_one, 2).await;
+    let fed = fed.lock().unwrap().clone();
+    for (partition, rows) in fed {
+        produce(&client, &input_one, partition, rows).await;
+    }
+    let dir_one = tempfile::tempdir().unwrap();
+    let uninterrupted = run_to_rest(
+        dir_one.path(),
+        &input_one,
+        (&daily_one, &sums_one),
+        1,
+        &client,
+        Some(late),
+    )
+    .await;
+    assert!(uninterrupted.late_rows > 0, "the uninterrupted run dropped no late row");
+    assert_eq!(killed.late_rows, uninterrupted.late_rows, "rows dropped as late");
+    assert_eq!(
+        keyed_values(&client, &sums, "u", "total").await,
+        keyed_values(&client, &sums_one, "u", "total").await,
+        "the session sums"
+    );
 }

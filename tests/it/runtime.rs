@@ -737,11 +737,13 @@ async fn a_parked_step_reads_nothing_before_a_trigger_and_holds_one_checkpoints_
 
 static PARKED_AND_WAITING: AtomicBool = AtomicBool::new(false);
 
-/// Note that a step parked, and give the stop time to arrive while it waits.
+/// Hold each commit for 600 ms, so a step parks while one is in flight (no trigger can come
+/// before it ends), and note that a step parked.
 fn note_the_park(point: &str) -> anyhow::Result<()> {
-    if point == "parked" {
-        PARKED_AND_WAITING.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(100));
+    match point {
+        "commit" => std::thread::sleep(Duration::from_millis(600)),
+        "parked" => PARKED_AND_WAITING.store(true, Ordering::SeqCst),
+        _ => {}
     }
     Ok(())
 }
