@@ -58,6 +58,13 @@ pub struct JobConfig {
     /// The messages a channel between two instances holds, at most: 2 in production. A
     /// test sets 1 to stress the deadlock freedom of the instances' waits.
     pub channel_capacity: usize,
+    /// A test setting, called at points of a checkpoint and a start-up with the point's
+    /// name: `"reemit"` (an instance is about to re-emit), `"acks"` (every instance has
+    /// cut checkpoint n, before it is committed), `"commit"` (in the commit, before the
+    /// store is written: an `Err` is a failed commit), `"committed"` (after the commit,
+    /// before the instances are told) and `"parked"` (an instance parked a step and reads
+    /// ahead to the barriers). An `Err` ends the job. `None` in production.
+    pub hook: Option<fn(&str) -> Result<()>>,
 }
 
 /// What a job did, returned when it stops.
@@ -81,6 +88,8 @@ pub struct JobReport {
     /// The most rows of input one instance held stored at a checkpoint it cut inside a
     /// step: what it had read ahead of the barriers, and had not yet run.
     pub largest_stash: usize,
+    /// The rows each source instance took, by instance name ("source events @2").
+    pub source_rows: BTreeMap<String, u64>,
 }
 
 /// What the start-up checks need to know of one INSERT (or branch of its `UNION ALL`).
@@ -247,6 +256,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         cancel: cancel_rx,
         events: events_tx,
         flags: flags.clone(),
+        hook: config.hook,
     };
     // Every instance's control channel and name, by id.
     let mut controls: Vec<crossbeam_channel::Sender<Control>> = Vec::new();
@@ -378,6 +388,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         store,
         flags,
         checkpoint_interval: config.checkpoint_interval,
+        hook: config.hook,
     };
     run_dataflow(flow, stop).await
 }

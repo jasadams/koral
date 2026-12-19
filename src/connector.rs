@@ -820,11 +820,13 @@ impl KafkaSink {
         let client = clients.get(table)?;
         let topic = table.option("topic")?.to_string();
         let partitions = client.partitions(&topic, true).await?;
-        // Flink's default partitioner sends each sink subtask to one fixed partition;
-        // with one subtask that is partition 0. Round-robin spreads rows one at a time.
-        let round_robin = match table.options.get("sink.partitioner").map(String::as_str) {
-            None | Some("fixed") => false,
-            Some("round-robin") => true,
+        // A row with no key goes to every partition in turn by default, as Kafka's own
+        // partitioner spreads keyless records; 'fixed' sends each writer's rows to one
+        // partition (Flink's `fixed`), and 'round-robin' spreads rows one at a time.
+        let spread = match table.options.get("sink.partitioner").map(String::as_str) {
+            None => Spread::Sticky,
+            Some("fixed") => Spread::Fixed,
+            Some("round-robin") => Spread::RoundRobin,
             Some(other) => bail!("table {}: sink.partitioner '{other}' is not supported", table.name),
         };
         if table.upsert_key.is_some() && table.options.contains_key("sink.partitioner") {
@@ -839,13 +841,15 @@ impl KafkaSink {
             Arc::new(move |by_partition| tokio::spawn(produce_round(client.clone(), topic.clone(), by_partition)))
         };
         Ok((0..instances)
-            .map(|_| {
+            .map(|instance| {
                 start_sink(SinkWriter {
                     table: table.name.clone(),
                     format,
                     partitions,
-                    round_robin,
-                    next_partition: 0,
+                    spread,
+                    // Writer `i` starts at partition `i % P`, so several writers do not all
+                    // begin on the same one.
+                    next_partition: (instance as i32) % partitions,
                     key: table.upsert_key.clone(),
                     queued: BTreeMap::new(),
                     queued_batches: 0,
@@ -931,12 +935,26 @@ fn start_sink(writer: SinkWriter) -> KafkaSink {
     }
 }
 
+/// Where a writer sends records that have no key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spread {
+    /// All to one partition, `partitions[i % P]` for writer `i`: `'fixed'`.
+    Fixed,
+    /// Each to the next partition: `'round-robin'`.
+    RoundRobin,
+    /// All the records of one send to one partition, the next send's to the next: the
+    /// default, a simplification of Kafka's own rule (KIP-794), which switches partitions
+    /// after about 16 KiB and weighs them by broker load, as Koral's writer cannot.
+    Sticky,
+}
+
 /// The state a sink's writer task owns: encoding, partition choice and the send in flight.
 struct SinkWriter {
     table: String,
     format: Format,
     partitions: i32,
-    round_robin: bool,
+    spread: Spread,
+    /// Where the next record with no key goes.
     next_partition: i32,
     /// `PRIMARY KEY (...) NOT ENFORCED`: these columns are each record's key, as JSON,
     /// and choose its partition as Kafka's default partitioner does.
@@ -977,7 +995,7 @@ impl SinkWriter {
                 Some(key) => (murmur2(key) & 0x7fff_ffff) as i32 % self.partitions,
                 None => {
                     let p = self.next_partition;
-                    if self.round_robin {
+                    if self.spread == Spread::RoundRobin {
                         self.next_partition = (self.next_partition + 1) % self.partitions;
                     }
                     p
@@ -1001,6 +1019,11 @@ impl SinkWriter {
         }
         let by_partition = std::mem::take(&mut self.queued);
         self.queued_batches = 0;
+        if self.spread == Spread::Sticky {
+            // All the keyless records of this send went to one partition: the next send's
+            // go to the next.
+            self.next_partition = (self.next_partition + 1) % self.partitions;
+        }
         self.in_flight = Some((self.produce)(by_partition));
     }
 
@@ -1939,6 +1962,78 @@ mod tests {
         RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(values))]).unwrap()
     }
 
+    /// A writer over `partitions` partitions that records the partitions each send round
+    /// produced to.
+    fn spreading_writer(
+        spread: Spread,
+        partitions: i32,
+        instance: i32,
+    ) -> (SinkWriter, Arc<std::sync::Mutex<Vec<Vec<i32>>>>) {
+        let rounds: Arc<std::sync::Mutex<Vec<Vec<i32>>>> = Arc::default();
+        let seen = rounds.clone();
+        let produce: Produce = Arc::new(move |by_partition| {
+            seen.lock().unwrap().push(by_partition.keys().copied().collect());
+            tokio::spawn(async { Ok(()) })
+        });
+        let writer = SinkWriter {
+            table: "test".to_string(),
+            format: Format::Json,
+            partitions,
+            spread,
+            next_partition: instance % partitions,
+            key: None,
+            queued: BTreeMap::new(),
+            queued_batches: 0,
+            in_flight: None,
+            error: None,
+            produce,
+        };
+        (writer, rounds)
+    }
+
+    /// Hand a writer `batches` batches of 3 rows each, sending after each.
+    async fn spread_rounds(mut writer: SinkWriter, batches: usize) -> Vec<Vec<i32>> {
+        let mut by_round = Vec::new();
+        for _ in 0..batches {
+            writer.enqueue(&test_batch(3), None).unwrap();
+            by_round.push(writer.queued.keys().copied().collect());
+            writer.start_send();
+            if let Some(sending) = writer.in_flight.take() {
+                sending.await.unwrap().unwrap();
+            }
+        }
+        by_round
+    }
+
+    /// The default sends all the keyless rows of one send round to one partition, the next
+    /// round's to the next, and writer `i` starts at partition `i % P`.
+    #[tokio::test]
+    async fn keyless_rows_go_to_one_partition_per_send_and_the_next_partition_after_it() {
+        let (writer, rounds) = spreading_writer(Spread::Sticky, 4, 2);
+        let by_round = spread_rounds(writer, 6).await;
+        assert_eq!(by_round, vec![vec![2], vec![3], vec![0], vec![1], vec![2], vec![3]]);
+        assert_eq!(rounds.lock().unwrap().len(), 6);
+    }
+
+    /// `'fixed'` is `partitions[i % P]` for writer `i`, whatever the sends.
+    #[tokio::test]
+    async fn fixed_keeps_a_writer_on_its_own_partition() {
+        for (instance, partition) in [(0, 0), (1, 1), (5, 1), (4, 0)] {
+            let (writer, _) = spreading_writer(Spread::Fixed, 4, instance);
+            let by_round = spread_rounds(writer, 3).await;
+            assert_eq!(by_round, vec![vec![partition]; 3], "writer {instance}");
+        }
+    }
+
+    /// `'round-robin'` moves to the next partition after every row, so one batch of 3 rows
+    /// over 4 partitions reaches three of them.
+    #[tokio::test]
+    async fn round_robin_moves_on_after_every_row() {
+        let (writer, _) = spreading_writer(Spread::RoundRobin, 4, 0);
+        let by_round = spread_rounds(writer, 2).await;
+        assert_eq!(by_round, vec![vec![0, 1, 2], vec![0, 1, 3]]);
+    }
+
     /// A sink writer with a test's produce step, so the test controls when a send
     /// completes; the writer task, its queue and its flush handling are the real ones.
     fn test_sink(produce: Produce) -> KafkaSink {
@@ -1950,7 +2045,7 @@ mod tests {
             table: "test".to_string(),
             format: Format::Json,
             partitions: 1,
-            round_robin: false,
+            spread: Spread::Fixed,
             next_partition: 0,
             key,
             queued: BTreeMap::new(),

@@ -168,6 +168,8 @@ pub(crate) struct Wires {
     pub cancel: Cancel,
     pub events: tokio::sync::mpsc::UnboundedSender<Event>,
     pub flags: Arc<Flags>,
+    /// The test hook (see [`crate::JobConfig::hook`]).
+    pub hook: Option<fn(&str) -> Result<()>>,
 }
 
 impl Wires {
@@ -194,6 +196,11 @@ impl Wires {
                 futures::future::Either::Right(_) => bail!("the job is stopping"),
             }
         })
+    }
+
+    /// Tell the test hook a point has been reached.
+    pub fn point(&self, name: &str) -> Result<()> {
+        self.hook.map_or(Ok(()), |hook| hook(name))
     }
 
     pub fn event(&self, event: Event) {

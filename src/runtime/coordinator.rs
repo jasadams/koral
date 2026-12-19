@@ -35,6 +35,8 @@ pub(crate) struct Dataflow {
     pub store: Arc<Store>,
     pub flags: Arc<Flags>,
     pub checkpoint_interval: Duration,
+    /// The test hook (see [`crate::JobConfig::hook`]).
+    pub hook: Option<fn(&str) -> Result<()>>,
 }
 
 /// Run `body` as instance `id`'s thread: whatever ends it, an error or a panic, is reported
@@ -55,6 +57,15 @@ pub(crate) fn guarded(
     let _ = events.send(Event::Exited(id, result));
 }
 
+/// What the coordinator's loop needs of the job.
+#[derive(Clone, Copy)]
+struct Drive<'a> {
+    store: &'a Arc<Store>,
+    flags: &'a Arc<Flags>,
+    interval: Duration,
+    hook: Option<fn(&str) -> Result<()>>,
+}
+
 struct Inflight {
     epoch: u64,
     acks: Vec<super::Ack>,
@@ -65,7 +76,7 @@ struct Coordinator {
     names: Vec<String>,
     events: UnboundedReceiver<Event>,
     exited: Vec<bool>,
-    reports: Vec<Report>,
+    reports: Vec<(usize, Report)>,
     source_ids: Vec<usize>,
     keyed_ids: Vec<usize>,
 }
@@ -84,6 +95,7 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
         store,
         flags,
         checkpoint_interval,
+        hook,
     } = flow;
     let total = controls.len();
     let mut coordinator = Coordinator {
@@ -118,9 +130,12 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
     };
     let driven = coordinator
         .drive(
-            &store,
-            &flags,
-            checkpoint_interval,
+            &Drive {
+                store: &store,
+                flags: &flags,
+                interval: checkpoint_interval,
+                hook,
+            },
             &mut stop,
             &mut running,
             reemit,
@@ -228,17 +243,20 @@ impl Coordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn drive(
         &mut self,
-        store: &Arc<Store>,
-        flags: &Arc<Flags>,
-        interval: Duration,
+        job: &Drive<'_>,
         stop: &mut watch::Receiver<bool>,
         running: &mut Running,
         mut reemit: BTreeMap<usize, Vec<Vec<u8>>>,
         drain: BTreeMap<usize, Option<i64>>,
     ) -> Result<JobReport> {
+        let Drive {
+            store,
+            flags,
+            interval,
+            hook,
+        } = *job;
         // Phase 1: the instances that hold a stage that wrote keys the crashed run logged
         // send the sink those rows again, and flush.
         for id in self.keyed_ids.clone() {
@@ -327,7 +345,11 @@ impl Coordinator {
                         if current.acks.len() == self.controls.len() {
                             let done = inflight.take().expect("checked above");
                             unfinished = done.acks.iter().any(|ack| ack.unfinished);
-                            let (handle, result) = commit(store.clone(), done);
+                            tracing::info!(checkpoint = done.epoch, "every instance has cut the checkpoint");
+                            if let Some(hook) = hook {
+                                hook("acks")?;
+                            }
+                            let (handle, result) = commit(store.clone(), done, hook);
                             running.commits.push(handle);
                             committing = Some(result);
                         }
@@ -346,6 +368,9 @@ impl Coordinator {
                 } => {
                     committing = None;
                     result.map_err(|_| anyhow!("the commit thread ended without a result"))??;
+                    if let Some(hook) = hook {
+                        hook("committed")?;
+                    }
                     for id in 0..self.controls.len() {
                         self.send(id, Control::Complete(epoch))?;
                     }
@@ -369,7 +394,7 @@ impl Coordinator {
             match self.events.recv().await {
                 Some(Event::Exited(id, Ok(instance))) => {
                     self.exited[id] = true;
-                    self.reports.push(instance);
+                    self.reports.push((id, instance));
                 }
                 Some(Event::Exited(id, Err(e))) => {
                     self.exited[id] = true;
@@ -379,7 +404,10 @@ impl Coordinator {
                 None => bail!("every instance is gone"),
             }
         }
-        for instance in &self.reports {
+        for (id, instance) in &self.reports {
+            if self.source_ids.contains(id) {
+                report.source_rows.insert(self.names[*id].clone(), instance.rows_read);
+            }
             report.rows_read += instance.rows_read;
             report.rows_written += instance.rows_written;
             report.largest_step_batch = report.largest_step_batch.max(instance.largest_step_batch);
@@ -399,6 +427,7 @@ impl Coordinator {
 fn commit(
     store: Arc<Store>,
     inflight: Inflight,
+    hook: Option<fn(&str) -> Result<()>>,
 ) -> (std::thread::JoinHandle<()>, tokio::sync::oneshot::Receiver<Result<()>>) {
     let (done, result) = tokio::sync::oneshot::channel();
     let handle = std::thread::spawn(move || {
@@ -425,6 +454,9 @@ fn commit(
             }
             for (table, partitions) in watermarks {
                 meta.push((format!("watermarks/{table}"), serde_json::to_vec(&partitions)?));
+            }
+            if let Some(hook) = hook {
+                hook("commit")?;
             }
             store.commit(&frozen, &offsets, &meta, &removed)
         })();

@@ -20,6 +20,7 @@ mod merge_changes;
 mod nth_value;
 mod replay;
 mod resume;
+mod runtime;
 mod sessions;
 mod stages;
 mod step_kill;

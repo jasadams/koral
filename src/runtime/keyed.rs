@@ -123,6 +123,7 @@ impl KeyedInstance {
         match control {
             Control::Reemit(keys) => {
                 if !keys.is_empty() {
+                    self.wires.point("reemit")?;
                     let Some(sink) = self.sink.clone() else {
                         bail!("keys were logged for a stage that has no sink");
                     };
@@ -361,6 +362,7 @@ impl KeyedInstance {
                 return self.export();
             }
             tracing::info!(watermark, "a step is parked for a checkpoint");
+            self.wires.point("parked")?;
             let epoch = self.read_ahead(run)?;
             self.cut(epoch, Some(watermark), run)?;
         }
