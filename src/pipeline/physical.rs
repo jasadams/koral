@@ -395,6 +395,9 @@ fn fused_boundaries(ops: &[Op], upto: usize) -> BTreeMap<usize, String> {
 fn after(part: Option<Vec<usize>>, op: &Op) -> Option<Vec<usize>> {
     let part = part?;
     match op {
+        // A HAVING drops or deletes rows without moving a column, so the rows stay hashed
+        // by the same columns (a step's key tracing, `trace_key_columns`, is stricter
+        // because it must read keys back out of the rows).
         Op::Filter(_) | Op::Having(_) | Op::Lookup(_) => Some(part),
         Op::Project { exprs, .. } => part
             .into_iter()

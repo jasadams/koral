@@ -390,3 +390,31 @@ async fn a_group_by_over_changes_run_as_two_owners_gets_halves_and_gives_the_row
     }
     assert!(halved > 0, "some changes were sent as two halves: {halved}");
 }
+
+#[tokio::test]
+async fn a_step_with_nothing_due_asks_no_stage_for_work() {
+    // Rows leave the first stage for a GROUP BY after a session window; the watermark has
+    // not moved since the last step, so the step is empty: no operator of any stage is
+    // asked for work (one list asks none).
+    let (_, mut staged) = pair(
+        "CREATE VIEW sessions AS SELECT k, v, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, v, w;
+         INSERT INTO out SELECT k, SUM(c) FROM sessions GROUP BY k;",
+        "out",
+        1000,
+    )
+    .await;
+    assert!(staged.stages() > 1);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut seen = i64::MIN;
+    let rows = vec![("a".to_string(), 1, D0), ("b".to_string(), 2, D0 + MIN)];
+    staged.process(source_rows(&rows, &mut seen), &mut store).unwrap();
+    let mut step = staged.advance(D0 + 5 * MIN, &mut store).unwrap();
+    while step.chunk().unwrap().is_some() {}
+    let before = staged.take_calls_total();
+    let mut step = staged.advance(D0 + 5 * MIN, &mut store).unwrap();
+    assert!(step.chunk().unwrap().is_none());
+    let mut step = staged.advance(D0, &mut store).unwrap();
+    assert!(step.chunk().unwrap().is_none());
+    assert_eq!(staged.take_calls_total(), before, "no operator was asked for work");
+}

@@ -53,6 +53,10 @@ pub mod physical;
 #[cfg(test)]
 mod stages_tests;
 
+/// The stored-definition line saying some aggregate's state holds its rows' arrival
+/// numbers: a collection or `NTH_VALUE` without an `ORDER BY` takes them in arrival order.
+/// State stored before that has no such field, and DataFusion would compare only the fields
+/// both have, so it is refused.
 const ARRIVAL_ORDERED: &str = "\naggregates ordered by arrival last";
 
 /// The line KOR-71 wrote when a sorted `NTH_VALUE` first put the arrival number last among
@@ -588,6 +592,9 @@ pub struct Pipeline {
     owners: Vec<Pipeline>,
     /// Changes this stage sent to two owners as two halves.
     halves: u64,
+    /// How often an operator was asked for the work it has due.
+    #[cfg(test)]
+    take_calls: u64,
 }
 
 /// A MERGE that reads a continuously updated result (a GROUP BY, a GROUP BY over changes
@@ -1086,6 +1093,10 @@ impl<'a> Step<'a> {
                 // sink's rows have no key, and are cut in the operator's own order.
                 let mut mine = None;
                 loop {
+                    // A step with nothing due asks no operator for work, in any stage.
+                    if *next == usize::MAX {
+                        break;
+                    }
                     let stage = pipeline.stage_mut(*depth);
                     if *next < stage.stage_start {
                         *next = stage.stage_start;
@@ -1519,6 +1530,12 @@ impl Pipeline {
                 instance.stage_end = range.end;
                 instance.downstream = next.take();
                 if owners > 1 && matches!(stage.inputs[0].kind, physical::EdgeKind::HalfChanges(_)) {
+                    // A GROUP BY over changes has no calendar or watch, so no step makes
+                    // work due in it: the owners other than the first never need advancing.
+                    ensure!(
+                        matches!(&instance.ops[range.start], Op::Group(g) if g.reads_changes() && !g.can_be_due()),
+                        "a stage run as several owners begins with a GROUP BY over changes that no watermark makes due"
+                    );
                     for _ in 1..owners {
                         let (mut extra, _) = Self::build_whole(state, job, plan, sink)?;
                         extra.watermark = head.watermark.clone();
@@ -1661,6 +1678,8 @@ impl Pipeline {
             downstream: None,
             owners: Vec::new(),
             halves: 0,
+            #[cfg(test)]
+            take_calls: 0,
         };
         pipeline.set_insert("0.0".to_string());
         // A GROUP BY's stored state is read through everything after it (its last-sent
@@ -2442,6 +2461,12 @@ impl Pipeline {
         }
     }
 
+    /// How often operators of the chain were asked for work.
+    #[cfg(test)]
+    fn take_calls_total(&self) -> u64 {
+        self.take_calls + self.downstream.as_ref().map_or(0, |next| next.take_calls_total())
+    }
+
     /// The stage `depth` stages after this one (0 is this one).
     fn stage_mut(&mut self, depth: usize) -> &mut Pipeline {
         if depth == 0 {
@@ -2474,6 +2499,10 @@ impl Pipeline {
 
     /// The work operator `i` makes due at `watermark`, taken but not evaluated.
     fn take_op(&mut self, i: usize, watermark: i64) -> Result<Option<TakenWork>> {
+        #[cfg(test)]
+        {
+            self.take_calls += 1;
+        }
         let taken = match &mut self.ops[i] {
             Op::Window(window) => {
                 let closed = window.take_closed(watermark)?;
@@ -3533,6 +3562,23 @@ impl Pipeline {
         for owner in &mut self.owners {
             out.extend(owner.snapshot(store)?);
         }
+        // The owners of a stage store the same operator keys: the arrival counter kept is
+        // the highest, so none restarts below numbers its groups hold.
+        if !self.owners.is_empty() {
+            let mut highest: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            out.retain(|(key, value)| {
+                if !key.ends_with("/arrivals") {
+                    return true;
+                }
+                let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
+                let entry = highest.entry(key.clone()).or_insert_with(|| value.clone());
+                if number(value) > number(entry) {
+                    *entry = value.clone();
+                }
+                false
+            });
+            out.extend(highest);
+        }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
                 out.extend(side.snapshot(store)?);
@@ -4532,6 +4578,8 @@ impl Builder<'_> {
             downstream: None,
             owners: Vec::new(),
             halves: 0,
+            #[cfg(test)]
+            take_calls: 0,
         };
         side.read_by_join(plan.schema().as_arrow())?;
         side.plan_step_chunks();
