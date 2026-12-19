@@ -507,6 +507,7 @@ fn read_logs(dir: &Path) -> Result<BTreeMap<String, Log>> {
     };
     for insert in inserts {
         let insert = insert?.path();
+        refuse_an_old_log(&insert)?;
         let Some(name) = insert.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
             continue;
         };
@@ -536,6 +537,18 @@ fn read_logs(dir: &Path) -> Result<BTreeMap<String, Log>> {
         .collect())
 }
 
+/// The logs of an earlier version were files of their own in `written/`, one per INSERT;
+/// now each INSERT has a directory of logs.
+fn refuse_an_old_log(path: &Path) -> Result<()> {
+    if path.is_file() {
+        bail!(
+            "the state directory holds {}, a log of written keys in the layout of an earlier version; it needs a new state directory",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Truncate and remove one log (so no filesystem keeps its bytes past a crash).
 fn remove_log(path: &Path) -> Result<()> {
     match OpenOptions::new().write(true).open(path) {
@@ -556,6 +569,7 @@ fn clear_log_dir(dir: &Path) -> Result<()> {
     };
     for insert in inserts {
         let insert = insert?.path();
+        refuse_an_old_log(&insert)?;
         for entry in std::fs::read_dir(&insert)? {
             remove_log(&entry?.path())?;
         }
@@ -1304,5 +1318,22 @@ mod tests {
         store
             .commit(&[a.freeze(1), b.freeze(1)], &Offsets::new(), &[], &[])
             .unwrap();
+    }
+
+    #[test]
+    fn a_log_in_the_layout_of_an_earlier_version_is_refused_not_misread() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("written")).unwrap();
+        std::fs::write(dir.path().join("written").join("0.0.log"), b"old").unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let error = store.written("0.0").unwrap_err().to_string();
+        assert!(error.contains("earlier version"), "{error}");
+        assert!(
+            store
+                .clear_written()
+                .unwrap_err()
+                .to_string()
+                .contains("earlier version")
+        );
     }
 }

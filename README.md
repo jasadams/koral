@@ -265,12 +265,12 @@ spill files.
   (a one-partition source). The gain is that no output partition is left empty, so a job
   reading the topic no longer stalls on a partition that never receives data. Offsets, state
   and keyed sinks are unaffected, and the change takes effect at the next start.
-- **State stored by an earlier build** keeps its operator names but not the checkpoint's
-  watermark key: `watermarks/<table>/source` is now `watermarks/<insert>/<stage>`, and the
-  written-key logs live under `written/<insert>/`. A state directory from before this change
-  needs a clean stop (so no log is left) and restarts without a drain target for a step that a
-  checkpoint left unfinished; start a new state directory when the old job was killed inside a
-  step.
+- **State stored by an earlier build** is read as before, except that the written-key logs moved
+  (`written/<insert>.log` is now `written/<insert>/<instance>.<epoch>.log`) and the checkpoint's
+  watermark key `watermarks/<table>/source` is now `watermarks/<insert>/<stage>`. A job that was
+  killed leaves logs in the old layout, and its state directory is refused with a message that
+  says so: stop such a job cleanly with the earlier build first (a clean stop leaves no log), or
+  start a new state directory.
 
 ## Development
 
