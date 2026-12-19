@@ -97,7 +97,7 @@ pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfi
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
         key_group_owners: 1,
         channel_capacity: 2,
-        hook: None,
+        hook: Some(note_a_batch),
     }
 }
 
@@ -111,6 +111,8 @@ pub(crate) async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::J
 }
 
 /// A benchmark's timed section: its wall time and the process's user+system CPU time.
+/// ([`timed`] prints the same over the steady-state phase, from the first batch a source
+/// instance took to the last, with the load average.)
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timed {
     pub wall: Duration,
@@ -124,15 +126,59 @@ impl Timed {
     }
 }
 
+/// When a benchmark's section is timed, the time and CPU at the first and the last batch a
+/// source instance took.
+type Moment = (std::time::Instant, Duration);
+static STEADY: std::sync::Mutex<Option<(Moment, Moment)>> = std::sync::Mutex::new(None);
+static STEADY_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The job's test hook that notes batches while a benchmark's section is timed; any other
+/// time it does nothing.
+pub(crate) fn note_a_batch(point: &str) -> anyhow::Result<()> {
+    if point == "batch" && STEADY_ARMED.load(std::sync::atomic::Ordering::Acquire) {
+        let now = (std::time::Instant::now(), process_cpu());
+        let mut steady = STEADY.lock().unwrap();
+        match &mut *steady {
+            None => *steady = Some((now, now)),
+            Some((_, last)) => *last = now,
+        }
+    }
+    Ok(())
+}
+
+/// The system's 1-minute load average.
+fn load_average() -> f64 {
+    let mut load = [0f64; 3];
+    let got = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    if got < 1 { f64::NAN } else { load[0] }
+}
+
 /// Time `future` with its wall time and the process's user+system CPU time, so a
 /// benchmark's CPU/wall covers exactly the section that gives its events-per-second
-/// figure, not the setup or fill before it.
+/// figure, not the setup or fill before it; and the same over the steady-state phase.
 pub(crate) async fn timed<F: std::future::Future>(future: F) -> (F::Output, Timed) {
+    let load = load_average();
+    *STEADY.lock().unwrap() = None;
+    STEADY_ARMED.store(true, std::sync::atomic::Ordering::Release);
     let before = process_cpu();
     let started = std::time::Instant::now();
     let output = future.await;
     let wall = started.elapsed();
     let cpu = process_cpu().saturating_sub(before);
+    STEADY_ARMED.store(false, std::sync::atomic::Ordering::Release);
+    let steady = STEADY
+        .lock()
+        .unwrap()
+        .take()
+        .map(|((at_first, cpu_first), (at_last, cpu_last))| {
+            (at_last.duration_since(at_first), cpu_last.saturating_sub(cpu_first))
+        });
+    if let Some((wall, cpu)) = steady {
+        eprintln!(
+            "steady state (first batch taken to last): {wall:?} wall, {cpu:?} CPU, CPU/wall {:.2}; load average at the start {load:.1}",
+            cpu.as_secs_f64() / wall.as_secs_f64()
+        );
+    }
     (output, Timed { wall, cpu })
 }
 

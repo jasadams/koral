@@ -137,3 +137,110 @@ async fn an_enrichment_job_joins_every_event_with_its_row() {
 async fn enrichment_throughput() {
     enrich(500_000, "LEFT", "enrichment").await;
 }
+
+fn checksum(id: &str, k: &str, name: Option<&str>) -> u64 {
+    // FNV-1a over the row's three values, summed over rows: independent of their order.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in id
+        .bytes()
+        .chain([0])
+        .chain(k.bytes())
+        .chain([0])
+        .chain(name.unwrap_or("\u{1}").bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// An enrichment job over `n` events in an 8-partition topic: every source instance with a
+/// partition takes rows, the output rows are checked by count and checksum (their order
+/// across partitions is not fixed), and the CPU/wall the job reaches is reported.
+async fn enrich_partitioned(n: usize, chunk: usize, label: &str) {
+    use crate::kafka::create_topic;
+    use koral::kafka::StartOffset;
+    let client = Client::new(&broker());
+    let dir = tempfile::tempdir().unwrap();
+    let (dim, done) = (topic("dim"), topic("done"));
+    produce(&client, &dim, customers(CUSTOMERS)).await;
+    run_bounded(&fill_job(&dim, &done), dir.path()).await;
+
+    let (input, output) = (topic("events"), topic("enriched"));
+    create_topic(&input, 8).await;
+    let events = events(n, 3);
+    for (i, chunk) in events.chunks(chunk).enumerate() {
+        let records: Vec<koral::kafka::Record> = chunk
+            .iter()
+            .map(|(id, k)| koral::kafka::Record {
+                offset: 0,
+                timestamp: crate::now_ms(),
+                key: None,
+                value: Some(bytes::Bytes::from(serde_json::json!({"id": id, "k": k}).to_string())),
+            })
+            .collect();
+        client.produce(&input, (i % 8) as i32, &records).await.unwrap();
+    }
+    let (report, timed) = timed(run_bounded(&enrich_job(&input, &output, "LEFT"), dir.path())).await;
+    eprintln!(
+        "{label}: {} events in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} checkpoints; rows by source instance {:?}",
+        report.rows_read,
+        timed.wall,
+        report.rows_read as f64 / timed.wall.as_secs_f64(),
+        timed.cores(),
+        timed.cpu,
+        timed.wall,
+        report.checkpoints,
+        report.source_rows
+    );
+    assert_eq!(report.rows_read, n as u64);
+    assert_eq!(report.rows_written, n as u64);
+    let cores = crate::kafka::test_cores();
+    let with_rows = report.source_rows.values().filter(|rows| **rows > 0).count();
+    assert_eq!(
+        with_rows,
+        cores.min(8),
+        "every source instance with a partition took rows"
+    );
+    // The rows written: count and checksum against the join computed here.
+    let expected: u64 = events
+        .iter()
+        .map(|(id, k)| checksum(id, k, name_of(k).as_deref()))
+        .fold(0, u64::wrapping_add);
+    let (mut count, mut sum) = (0usize, 0u64);
+    let end = client.resolve_offset(&output, 0, StartOffset::Latest).await.unwrap();
+    let mut offset = 0;
+    while offset < end {
+        let fetched = client
+            .fetch(&output, 0, offset, 8 << 20, std::time::Duration::from_millis(200))
+            .await
+            .unwrap();
+        if let Some(next) = fetched.next_offset {
+            offset = next;
+        }
+        for record in fetched.records {
+            let row: serde_json::Value = serde_json::from_slice(&record.value.unwrap()).unwrap();
+            count += 1;
+            sum = sum.wrapping_add(checksum(
+                row["id"].as_str().unwrap(),
+                row["k"].as_str().unwrap(),
+                row["name"].as_str(),
+            ));
+        }
+    }
+    assert_eq!((count, sum), (n, expected), "the enriched rows");
+}
+
+/// The enrichment CPU line, for the PR: 5,000,000 events in an 8-partition topic:
+/// `cargo test --release --test it enrichment_over_eight_partitions -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn enrichment_over_eight_partitions() {
+    enrich_partitioned(5_000_000, 5000, "enrichment, 8 partitions").await;
+}
+
+/// The same over a few events, so the checks run in the ordinary suite.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enrichment_over_eight_partitions_enriches_every_event() {
+    enrich_partitioned(20_000, 250, "enrichment, 8 partitions (small)").await;
+}

@@ -242,7 +242,7 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
         key_group_owners: 1,
         channel_capacity: 2,
-        hook: None,
+        hook: Some(crate::kafka::note_a_batch),
     }
 }
 

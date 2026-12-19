@@ -67,7 +67,7 @@ pub struct JobConfig {
     /// cut checkpoint n, before it is committed), `"commit"` (in the commit, before the
     /// store is written: an `Err` is a failed commit), `"committed"` (after the commit,
     /// before the instances are told) and `"parked"` (an instance parked a step and reads
-    /// ahead to the barriers). An `Err` ends the job. `None` in production.
+    /// ahead to the barriers) and `"batch"` (a source instance took a batch of input). An `Err` ends the job. `None` in production.
     pub hook: Option<fn(&str) -> Result<()>>,
 }
 
