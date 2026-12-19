@@ -2302,14 +2302,27 @@ impl Stage {
             .any(|op| matches!(op, Op::Window(_) | Op::GroupBy(_) | Op::Group(_)))
     }
 
-    /// Whether the operators after this stage's own include time-driven work: a window, a
-    /// GROUP BY of windows, or a GROUP BY that a watermark can make due.
+    /// Whether the stages after this one have time-driven work the stage must send every rise
+    /// of the watermark for: a window, a GROUP BY of windows, or a GROUP BY that a watermark
+    /// can make due. Not when this stage's windows hold only operators after them that
+    /// [`closes_merge`] accepts: such a GROUP BY of windows closes at its producer's window
+    /// end or later, so the producer's own advance is the only point it needs, and the
+    /// producer may defer and merge its closes as main does. Where that cannot be shown the
+    /// answer is yes: correct, if slower.
     fn time_driven_after(&self) -> bool {
-        self.ops[self.stage_end..].iter().any(|op| match op {
+        let later = self.ops[self.stage_end..].iter().any(|op| match op {
             Op::Window(_) | Op::GroupBy(_) => true,
             Op::Group(group) => group.can_be_due(),
             _ => false,
-        })
+        });
+        if !later {
+            return false;
+        }
+        let buffering: Vec<usize> = (self.stage_start..self.stage_end)
+            .filter(|&i| self.ops[i].buffers())
+            .collect();
+        // Only a stage that buffers sends rises: the rows of any other carry their stamps.
+        !buffering.is_empty() && !buffering.iter().all(|&i| self.merge_closes[i])
     }
 
     /// The watermark the stage holds.

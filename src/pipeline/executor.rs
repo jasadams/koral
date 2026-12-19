@@ -593,6 +593,12 @@ impl Pipeline {
         self.stages[0].group_table(i)
     }
 
+    /// Which stages send every rise of the watermark.
+    #[cfg(test)]
+    pub(crate) fn time_driven_stages(&self) -> Vec<bool> {
+        self.stages.iter().map(|stage| stage.time_driven).collect()
+    }
+
     /// The first stage, for tests that read a stage's internals.
     #[cfg(test)]
     pub(crate) fn stage_ref(&self) -> &Stage {

@@ -187,14 +187,6 @@ async fn pair(query: &str, sink: &str, chunk_keys: usize) -> (Pipeline, Pipeline
 
 /// The staged pipeline has more than one stage, and gives the whole one's rows.
 async fn staged_equals_whole(query: &str, sink: &str, stages: usize) {
-    staged_compared(query, sink, stages, false).await
-}
-
-/// The same, comparing each key's rows in order instead of the batches (`per_key`): where
-/// the stage before a time-driven one flushes the closes it was holding at every rise of
-/// the watermark (main held them to the end of the batch), the rows of a key are the
-/// same and arrive in smaller batches.
-async fn staged_compared(query: &str, sink: &str, stages: usize, per_key: bool) {
     for chunk_keys in [1, 2, 3, 1000] {
         for seed in 0..5u64 {
             for parked in [false, true] {
@@ -206,18 +198,10 @@ async fn staged_compared(query: &str, sink: &str, stages: usize, per_key: bool) 
                 let want = run(&mut whole, &reference);
                 let got = run(&mut staged, &acts);
                 assert!(!want.is_empty(), "the script writes rows");
-                if per_key {
-                    assert_eq!(
-                        by_key(&got),
-                        by_key(&want),
-                        "seed {seed}, chunk_keys {chunk_keys}, parked {parked}: a key's rows differ from one list's"
-                    );
-                } else {
-                    assert_eq!(
-                        got, want,
-                        "seed {seed}, chunk_keys {chunk_keys}, parked {parked}: the rows differ from one list's"
-                    );
-                }
+                assert_eq!(
+                    got, want,
+                    "seed {seed}, chunk_keys {chunk_keys}, parked {parked}: the rows differ from one list's"
+                );
                 assert_eq!(staged.late_rows(), whole.late_rows(), "seed {seed}: late rows");
             }
         }
@@ -240,12 +224,11 @@ async fn sessions_into_a_group_by_run_in_two_stages_as_in_one_list() {
 async fn tumbling_windows_into_a_group_by_window_run_in_stages_as_in_one_list() {
     // The window's closes are held until the batch's rows are added, then run downstream
     // together: every grouped operator after it keys on the window.
-    staged_compared(
+    staged_equals_whole(
         "CREATE VIEW hours AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS c FROM events GROUP BY k, w;
          INSERT INTO outw SELECT w, SUM(c) FROM hours GROUP BY w;",
         "outw",
         3,
-        true,
     )
     .await;
 }
@@ -475,4 +458,48 @@ async fn a_calendar_group_by_made_due_by_the_watermark_mid_batch_runs_in_a_stage
             }
         }
     }
+}
+
+#[tokio::test]
+async fn sessions_unnested_into_a_group_by_window_run_in_stages_as_in_one_list() {
+    // The window column reaches the GROUP BY through a projection and an UNNEST, which
+    // lineage (not names) follows: the sending of every rise of the watermark is off, and
+    // the closes are merged as in one list.
+    staged_equals_whole(
+        "CREATE VIEW sessions AS SELECT k, v, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, v, w;
+         CREATE VIEW expanded AS SELECT k, w, UNNEST(make_array(c, c + 1)) AS x FROM sessions;
+         INSERT INTO outw SELECT w, SUM(x) FROM expanded GROUP BY w;",
+        "outw",
+        3,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_group_by_of_windows_that_closes_with_its_window_has_no_rise_sent() {
+    // With the sending off, a stage whose windows hold only such operators sends nothing
+    // between its own advances; with a calendar or a window of another key after it, it does.
+    let (_, quiet) = pair(
+        "CREATE VIEW hours AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS c FROM events GROUP BY k, w;
+         INSERT INTO outw SELECT w, SUM(c) FROM hours GROUP BY w;",
+        "outw",
+        1000,
+    )
+    .await;
+    assert!(
+        !quiet.stage_ref().time_driven_after(),
+        "closes merge: no rise needs sending"
+    );
+    let (_, busy) = pair(
+        "CREATE VIEW tens AS SELECT k, v, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, v, w;
+         CREATE VIEW hrs AS SELECT k, TUMBLE(INTERVAL '60' MINUTE) AS w2, SUM(n) AS m FROM tens GROUP BY k, w2;
+         INSERT INTO out SELECT k, SUM(m) FROM hrs GROUP BY k;",
+        "out",
+        1000,
+    )
+    .await;
+    assert!(
+        busy.time_driven_stages()[1],
+        "a second window of another key is time-driven"
+    );
 }
