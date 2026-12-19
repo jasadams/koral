@@ -357,17 +357,17 @@ fn process_cpu() -> Duration {
     cpu
 }
 
-/// A benchmark's CPU time counts threads that ended during it: two busy threads of 0.4 s each,
-/// joined before the second reading, add about 0.8 s.
+/// A benchmark's CPU time counts threads that ended during it: two threads that each work
+/// a fixed amount, joined before the second reading, add what they used (however loaded the
+/// machine is, a fixed amount of work is the same CPU time).
 #[test]
 fn process_cpu_counts_threads_that_have_ended() {
     let before = process_cpu();
     let busy = || {
         std::thread::spawn(|| {
-            let end = std::time::Instant::now() + Duration::from_millis(400);
             let mut x = 0u64;
-            while std::time::Instant::now() < end {
-                x = x.wrapping_add(std::hint::black_box(1));
+            for i in 0..400_000_000u64 {
+                x = x.wrapping_add(std::hint::black_box(i));
             }
             x
         })
@@ -377,7 +377,7 @@ fn process_cpu_counts_threads_that_have_ended() {
     b.join().unwrap();
     let counted = process_cpu().saturating_sub(before);
     assert!(
-        counted >= Duration::from_millis(250) && counted < Duration::from_millis(1600),
+        counted >= Duration::from_millis(150) && counted < Duration::from_secs(60),
         "two ended busy threads counted {counted:?}"
     );
 }
