@@ -86,6 +86,7 @@ pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfi
             .map(|cores| cores.get())
             .unwrap_or(1),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
+        key_group_owners: 1,
     }
 }
 

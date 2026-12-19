@@ -62,6 +62,36 @@ fn calendar_script(input: &str, output: &str) -> String {
     )
 }
 
+/// The calendar job with a session window side: the tick makes every key's calendar count
+/// due in one step and closes every key's session in the same step, so a step holds window
+/// work in an earlier stage of one lane while the calendar GROUP BY of another lane is
+/// mid-step, and a park gives the closed sessions back to their window.
+fn window_script(input: &str, output: &str) -> String {
+    format!(
+        "CREATE TABLE events (u STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset');
+         CREATE TABLE updates (u STRING, action STRING, n BIGINT, total BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE STATE TABLE profile_snapshot (u STRING, n BIGINT, total BIGINT, PRIMARY KEY (u));
+         CREATE VIEW daily AS SELECT u, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS n
+           FROM events WHERE u <> 'tick' GROUP BY u;
+         CREATE VIEW sessions AS SELECT u, SESSION(INTERVAL '30' MINUTE) AS w, SUM(v) AS spent
+           FROM events WHERE u <> 'tick' GROUP BY u, w;
+         CREATE VIEW sums AS SELECT u, SUM(spent) AS total FROM sessions GROUP BY u;
+         CREATE VIEW combined AS SELECT d.u, d.n, s.total FROM daily d LEFT JOIN sums s ON s.u = d.u;
+         CREATE VIEW applied AS MERGE INTO profile_snapshot AS target USING combined AS source
+           ON target.u = source.u
+           WHEN MATCHED THEN UPDATE SET n = source.n, total = source.total
+           WHEN NOT MATCHED THEN INSERT (u, n, total) VALUES (source.u, source.n, source.total)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         INSERT INTO updates SELECT r.source.u, r.action, r.new.n, r.new.total FROM applied r;",
+        b = broker()
+    )
+}
+
 /// Two INSERTs on one source, each a calendar GROUP BY (so each has work at the same
 /// watermark), into keyed sinks of their own. The tick is a key of both, so an INSERT
 /// whose batch was skipped loses its row.
@@ -93,6 +123,7 @@ fn child_script() -> String {
     let output = std::env::var(CHILD_OUTPUT).unwrap();
     match std::env::var(CHILD_JOB).unwrap().as_str() {
         "one" => calendar_script(&input, &output),
+        "window" => window_script(&input, &output),
         "two" => two_insert_script(&input, &output, &std::env::var(CHILD_OUTPUT2).unwrap()),
         other => panic!("unknown child job {other}"),
     }
@@ -109,6 +140,7 @@ async fn run_child(dir: &Path) {
             .map(|cores| cores.get())
             .unwrap_or(1),
         chunk_keys: CHUNK,
+        key_group_owners: 1,
     };
     let job = koral::plan(&script).await.expect("the child plans its job");
     let (_stop, stopped) = tokio::sync::watch::channel(false);
@@ -272,6 +304,7 @@ async fn run_to_rest(script: &str, dir: &Path, client: &Client, output: &str) ->
             .map(|cores| cores.get())
             .unwrap_or(1),
         chunk_keys: CHUNK,
+        key_group_owners: 1,
     };
     let job = koral::plan(script).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -306,6 +339,7 @@ async fn run_until(script: &str, dir: &Path, client: &Client, output: &str, want
             .map(|cores| cores.get())
             .unwrap_or(1),
         chunk_keys: CHUNK,
+        key_group_owners: 1,
     };
     let job = koral::plan(script).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -349,12 +383,7 @@ fn assert_keyed(got: &BTreeMap<String, String>, want: &BTreeMap<String, String>,
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_run_s_rows() {
-    if let Some(dir) = std::env::var_os(CHILD) {
-        run_child(Path::new(&dir)).await;
-        return;
-    }
+async fn step_kill_rounds(job: &str, make_script: fn(&str, &str) -> String, what: &str) {
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -367,7 +396,7 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
     create_topic(&input, 1).await;
     create_topic(&output, 1).await;
     let dir = tempfile::tempdir().unwrap();
-    let script = calendar_script(&input, &output);
+    let script = make_script(&input, &output);
 
     // The inserts are written and checkpointed, then the tick moves the watermark a day
     // on, so every key changes in one step.
@@ -377,7 +406,7 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
 
     // Round A: kill inside the step, after at least three of its chunks were written, so
     // a checkpoint recorded the tick while the step was unfinished.
-    let mut child = start_child("one", dir.path(), &input, &output, None);
+    let mut child = start_child(job, dir.path(), &input, &output, None);
     let want = KEYS as i64 + 3 * CHUNK as i64 + random.below(CHUNK as u64) as i64;
     wait_rows(&client, &output, want, &mut child, "round A").await;
     kill(&mut child);
@@ -405,7 +434,7 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
     let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap().len();
     assert!(logged > 0, "the killed step logged no keys");
     let base = rows(&client, &output).await;
-    let mut child = start_child("one", dir.path(), &input, &output, None);
+    let mut child = start_child(job, dir.path(), &input, &output, None);
     let want = base + logged as i64 + CHUNK as i64 + random.below(CHUNK as u64) as i64;
     wait_rows(&client, &output, want, &mut child, "round B").await;
     kill(&mut child);
@@ -413,7 +442,7 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
     // Rounds C: kill at a random moment of the restart, the re-emit, the drain and the
     // commits.
     for round in 0..5 {
-        let mut child = start_child("one", dir.path(), &input, &output, None);
+        let mut child = start_child(job, dir.path(), &input, &output, None);
         tokio::time::sleep(Duration::from_millis(random.below(2_000))).await;
         kill(&mut child);
         let _ = round;
@@ -433,7 +462,7 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
     produce(&client, &again_input, &all).await;
     let again = tempfile::tempdir().unwrap();
     run_to_rest(
-        &calendar_script(&again_input, &again_output),
+        &make_script(&again_input, &again_output),
         again.path(),
         &client,
         &again_output,
@@ -442,9 +471,29 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
     assert_keyed(
         &keyed_table(&client, &output).await,
         &keyed_table(&client, &again_output).await,
-        "the calendar job's rows",
+        what,
     );
     assert_eq!(snapshot(dir.path()), snapshot(again.path()), "the snapshot's rows");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_run_s_rows() {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        run_child(Path::new(&dir)).await;
+        return;
+    }
+    step_kill_rounds("one", calendar_script, "the calendar job's rows").await;
+}
+
+/// The same kills with a session window side: the closed sessions are window work of an
+/// earlier stage that a park hands back, while a later stage's calendar GROUP BY is mid-step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_killed_with_window_work_handed_back_ends_with_an_uninterrupted_run_s_rows() {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        run_child(Path::new(&dir)).await;
+        return;
+    }
+    step_kill_rounds("window", window_script, "the window job's rows").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
