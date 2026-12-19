@@ -17,8 +17,13 @@
 //! that one instance can run as a chain, joined by forward edges and by hash exchanges by
 //! each keyed operator's own key (for a GROUP BY over another's changes with another key,
 //! an exchange that may send a change as two halves, one for the group it leaves and one
-//! for the group it joins). The plan is logged at start-up; the operators are not renumbered,
-//! so a stage's state keeps its names. Every stage still runs on the one job loop.
+//! for the group it joins). [`Pipeline::build`] builds one instance per stage, each running
+//! its range, the first (which the job drives) owning the next: what leaves a stage goes on
+//! in the next at the call that would have run it in one list, so the stages run in the
+//! order, and read the state, that one list gives. The operators are not renumbered, so
+//! state keeps its names, and every instance shares one watermark. A step walks the stages
+//! in turn; a join of results has each side cut the same way, and its step stays one unit
+//! across the sides' stages.
 
 use crate::event_time;
 use crate::group::{self, CACHE_GROUPS, Due, Evaluated, GroupAggregate, Key, KeyChange, RangeTerm, Rolling, Watch};
@@ -44,10 +49,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-/// The stored-definition line saying some aggregate's state holds its rows' arrival
-/// numbers: a collection or `NTH_VALUE` without an `ORDER BY` takes them in arrival order.
-/// State stored before that has no such field, and DataFusion would compare only the fields
-/// both have, so it is refused.
 pub mod physical;
 #[cfg(test)]
 mod stages_tests;
@@ -581,6 +582,12 @@ pub struct Pipeline {
     /// that one list gives (a window's close time depends on the windows after it). The
     /// first stage, which the job drives, holds the rest of the chain.
     downstream: Option<Box<Pipeline>>,
+    /// More instances of this stage, each owning a range of key groups (a test setting:
+    /// see `JobConfig::key_group_owners`). Only a GROUP BY over changes that begins a stage
+    /// has them; they take their turns on the job loop.
+    owners: Vec<Pipeline>,
+    /// Changes this stage sent to two owners as two halves.
+    halves: u64,
 }
 
 /// A MERGE that reads a continuously updated result (a GROUP BY, a GROUP BY over changes
@@ -1459,12 +1466,24 @@ impl Pipeline {
         plan: &LogicalPlan,
         sink: &TableDef,
     ) -> Result<(Pipeline, BTreeSet<String>)> {
+        Self::build_with_owners(state, job, plan, sink, 1)
+    }
+
+    /// Build a pipeline as its stages, a GROUP BY over changes that another GROUP BY of a
+    /// different key feeds running as `owners` key-group owners (1 in production).
+    pub fn build_with_owners(
+        state: &SessionState,
+        job: &Job,
+        plan: &LogicalPlan,
+        sink: &TableDef,
+        owners: usize,
+    ) -> Result<(Pipeline, BTreeSet<String>)> {
         let (mut head, used) = Self::build_whole(state, job, plan, sink)?;
-        if head.join.is_some() {
+        let sides = head.join.as_ref().map(|join| join.sides.len());
+        if let Some(sides) = sides {
             // Each side is cut into stages like any pipeline; the join, which reads each
             // side's last GROUP BY, finds it in the side's last stage.
             let stages = physical::plan(&head).stages;
-            let sides = head.join.as_ref().map_or(0, |join| join.sides.len());
             for s in 0..sides {
                 let ranges: Vec<Range<usize>> = stages
                     .iter()
@@ -1499,6 +1518,15 @@ impl Pipeline {
                 instance.stage_start = range.start;
                 instance.stage_end = range.end;
                 instance.downstream = next.take();
+                if owners > 1 && matches!(stage.inputs[0].kind, physical::EdgeKind::HalfChanges(_)) {
+                    for _ in 1..owners {
+                        let (mut extra, _) = Self::build_whole(state, job, plan, sink)?;
+                        extra.watermark = head.watermark.clone();
+                        extra.stage_start = range.start;
+                        extra.stage_end = range.end;
+                        instance.owners.push(extra);
+                    }
+                }
                 next = Some(Box::new(instance));
             }
             head.downstream = next;
@@ -1631,6 +1659,8 @@ impl Pipeline {
             stage_end,
             stage_start: 0,
             downstream: None,
+            owners: Vec::new(),
+            halves: 0,
         };
         pipeline.set_insert("0.0".to_string());
         // A GROUP BY's stored state is read through everything after it (its last-sent
@@ -1683,6 +1713,9 @@ impl Pipeline {
         }
         if let Some(next) = &mut self.downstream {
             next.set_insert(insert.clone());
+        }
+        for owner in &mut self.owners {
+            owner.set_insert(insert.clone());
         }
         self.insert = insert;
     }
@@ -2310,6 +2343,49 @@ impl Pipeline {
 
     /// A GROUP BY's changes arrive at the GROUP BY over them, which begins this stage.
     fn enter_updates(&mut self, updates: group::Updates, store: &mut StateStore) -> Result<Option<Changes>> {
+        if self.owners.is_empty() {
+            return self.enter_updates_here(updates, store);
+        }
+        // The stage runs as several owners, in turn: each takes the changes of its key
+        // groups, and a change that moves a key between owners' groups is sent as halves.
+        let count = 1 + self.owners.len();
+        let Op::Group(over) = &self.ops[self.stage_start] else {
+            unreachable!("a stage entered by changes begins with a GROUP BY over them")
+        };
+        let (parts, halves) = over.split_updates(updates, count)?;
+        self.halves += halves as u64;
+        let mut out = Vec::new();
+        for (owner, part) in parts.into_iter().enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            let stage = if owner == 0 {
+                &mut *self
+            } else {
+                &mut self.owners[owner - 1]
+            };
+            out.extend(stage.enter_updates_here(part, store)?);
+        }
+        let Some(first) = out.first() else {
+            return Ok(None);
+        };
+        let batch = concat_batches(&first.batch.schema(), out.iter().map(|c| &c.batch))?;
+        let deleted = BooleanArray::from_iter(out.iter().flat_map(|c| match &c.deleted {
+            Some(d) => d.iter().map(|v| Some(v == Some(true))).collect::<Vec<_>>(),
+            None => vec![Some(false); c.batch.num_rows()],
+        }));
+        Ok(Some(Changes {
+            batch,
+            deleted: Some(deleted),
+        }))
+    }
+
+    /// How many changes the stages of the chain sent to two owners as two halves.
+    pub fn half_changes(&self) -> u64 {
+        self.halves + self.downstream.as_ref().map_or(0, |next| next.half_changes())
+    }
+
+    fn enter_updates_here(&mut self, updates: group::Updates, store: &mut StateStore) -> Result<Option<Changes>> {
         let j = self.stage_start;
         let table = self.group_table(j);
         let Op::Group(over) = &mut self.ops[j] else {
@@ -2360,6 +2436,9 @@ impl Pipeline {
         self.step_before = before;
         if let Some(next) = &mut self.downstream {
             next.set_step_before(before);
+        }
+        for owner in &mut self.owners {
+            owner.set_step_before(before);
         }
     }
 
@@ -2500,6 +2579,9 @@ impl Pipeline {
         if let Some(next) = &mut self.downstream {
             next.end_step();
         }
+        for owner in &mut self.owners {
+            owner.end_step();
+        }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
                 side.end_step();
@@ -2546,7 +2628,9 @@ impl Pipeline {
                 _ => 0,
             })
             .sum();
-        own + sides + self.downstream.as_ref().map_or(0, |next| next.groups_in_memory())
+        own + sides
+            + self.downstream.as_ref().map_or(0, |next| next.groups_in_memory())
+            + self.owners.iter().map(Pipeline::groups_in_memory).sum::<usize>()
     }
 
     /// Say whether a step, or a re-emit, is running: its batches are counted, and an input
@@ -2555,6 +2639,9 @@ impl Pipeline {
         self.in_step = on;
         if let Some(next) = &mut self.downstream {
             next.set_stepping(on);
+        }
+        for owner in &mut self.owners {
+            owner.set_stepping(on);
         }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
@@ -2580,6 +2667,7 @@ impl Pipeline {
         self.largest
             .max(sides)
             .max(self.downstream.as_ref().map_or(0, |next| next.largest_step_batch()))
+            .max(self.owners.iter().map(Pipeline::largest_step_batch).max().unwrap_or(0))
     }
 
     /// Set how many keys one chunk of a step carries: [`STEP_CHUNK_KEYS`] in production; a
@@ -2594,6 +2682,9 @@ impl Pipeline {
         if let Some(next) = &mut self.downstream {
             next.set_chunk_keys(keys);
         }
+        for owner in &mut self.owners {
+            owner.set_chunk_keys(keys);
+        }
     }
 
     /// The keys written to the sink (or applied by the MERGE) since the last call.
@@ -2601,6 +2692,9 @@ impl Pipeline {
         let mut keys = std::mem::take(&mut self.written);
         if let Some(next) = &mut self.downstream {
             keys.extend(next.take_written());
+        }
+        for owner in &mut self.owners {
+            keys.extend(owner.take_written());
         }
         keys.sort();
         keys.dedup();
@@ -3358,7 +3452,9 @@ impl Pipeline {
 
     /// How many rows windows dropped as late.
     pub fn late_rows(&self) -> u64 {
-        self.late_rows + self.downstream.as_ref().map_or(0, |next| next.late_rows())
+        self.late_rows
+            + self.downstream.as_ref().map_or(0, |next| next.late_rows())
+            + self.owners.iter().map(Pipeline::late_rows).sum::<u64>()
     }
 
     /// The lowest watermark that closes a window in the operators from `start` on.
@@ -3383,6 +3479,7 @@ impl Pipeline {
     /// A continuously updated GROUP BY holds more groups than its cache: checkpoint now.
     pub fn over_capacity(&self) -> bool {
         self.downstream.as_ref().is_some_and(|next| next.over_capacity())
+            || self.owners.iter().any(Pipeline::over_capacity)
             || self
                 .ops
                 .iter()
@@ -3421,6 +3518,9 @@ impl Pipeline {
         if let Some(next) = &mut self.downstream {
             next.set_group_cache(groups);
         }
+        for owner in &mut self.owners {
+            owner.set_group_cache(groups);
+        }
     }
 
     /// Write the groups a maintained GROUP BY changed into `store`, and return the window
@@ -3429,6 +3529,9 @@ impl Pipeline {
         let mut out = Vec::new();
         if let Some(next) = &mut self.downstream {
             out.extend(next.snapshot(store)?);
+        }
+        for owner in &mut self.owners {
+            out.extend(owner.snapshot(store)?);
         }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
@@ -3471,6 +3574,9 @@ impl Pipeline {
     pub fn restore(&mut self, store: &StateStore) -> Result<()> {
         if let Some(next) = &mut self.downstream {
             next.restore(store)?;
+        }
+        for owner in &mut self.owners {
+            owner.restore(store)?;
         }
         if let Some(join) = &mut self.join {
             for side in &mut join.sides {
@@ -4424,6 +4530,8 @@ impl Builder<'_> {
             stage_end,
             stage_start: 0,
             downstream: None,
+            owners: Vec::new(),
+            halves: 0,
         };
         side.read_by_join(plan.schema().as_arrow())?;
         side.plan_step_chunks();

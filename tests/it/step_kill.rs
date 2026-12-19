@@ -109,6 +109,7 @@ async fn run_child(dir: &Path) {
             .map(|cores| cores.get())
             .unwrap_or(1),
         chunk_keys: CHUNK,
+        key_group_owners: 1,
     };
     let job = koral::plan(&script).await.expect("the child plans its job");
     let (_stop, stopped) = tokio::sync::watch::channel(false);
@@ -272,6 +273,7 @@ async fn run_to_rest(script: &str, dir: &Path, client: &Client, output: &str) ->
             .map(|cores| cores.get())
             .unwrap_or(1),
         chunk_keys: CHUNK,
+        key_group_owners: 1,
     };
     let job = koral::plan(script).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -306,6 +308,7 @@ async fn run_until(script: &str, dir: &Path, client: &Client, output: &str, want
             .map(|cores| cores.get())
             .unwrap_or(1),
         chunk_keys: CHUNK,
+        key_group_owners: 1,
     };
     let job = koral::plan(script).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);

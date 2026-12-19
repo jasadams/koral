@@ -65,6 +65,7 @@ async fn main() -> Result<()> {
                 group_cache,
                 cores,
                 chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
+                key_group_owners: 1,
             };
             let (stop, stopped) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {

@@ -24,9 +24,10 @@
 //! share one state table across stages. Such operators are fused into one stage that
 //! runs at parallelism 1, with the reason printed.
 //!
-//! The plan describes how the job is meant to run at `--cores` instances per stage. Which
-//! stages the engine runs at that width is the runtime's business (KOR-92 and later): at
-//! the stage this module belongs to, every stage runs as one instance.
+//! The plan describes how the job is meant to run at `--cores` instances per stage. What
+//! runs today is every stage as one instance, in turn on the job loop: a pipeline is built
+//! as one instance per stage, each running its range of the operator list and passing what
+//! leaves it on, at the call that would have run it in one list, to the instance after it.
 
 use super::{Op, Pipeline, segment_end};
 use crate::window;

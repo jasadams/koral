@@ -146,6 +146,7 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
             .map(|cores| cores.get())
             .unwrap_or(1),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
+        key_group_owners: 1,
     }
 }
 

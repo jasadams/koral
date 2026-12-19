@@ -14,6 +14,11 @@
 //! run through every `INSERT` on its source before any `INSERT`'s watermark step; the
 //! rows each `INSERT` made are held until every one has run, so that phase's memory grows
 //! with the number of INSERTs on the source, bounded by the fetch's batch.
+//!
+//! Each `INSERT` is run as its stages (see [`crate::pipeline::physical`]); the log prints
+//! the plan at start. The job loop drives the first stage of each pipeline, which runs the
+//! rest in turn, so the loop, its checkpoints and its recovery are those of a pipeline in
+//! one list.
 
 use crate::connector::{Clients, KafkaSink, KafkaSource, wait_for_topic};
 use crate::pipeline::{Changes, Pipeline, Step};
@@ -45,6 +50,11 @@ pub struct JobConfig {
     /// in production. A test sets it above a job's key count to run the same job as one
     /// unbounded batch, and compares the rows.
     pub chunk_keys: usize,
+    /// A test setting: how many key-group owners a GROUP BY over changes that another
+    /// GROUP BY of a different key feeds runs as (in turn, on the job loop), so that a
+    /// change moving a key between groups of different owners is sent as two halves.
+    /// 1 in production: `koral` never sets it.
+    pub key_group_owners: usize,
 }
 
 /// What a job did, returned when it stops.
@@ -62,6 +72,9 @@ pub struct JobReport {
     /// The most state writes pending after a chunk of a step, before its hand-off and
     /// any checkpoint.
     pub most_pending_writes: usize,
+    /// Changes sent to two key-group owners as two halves (see
+    /// [`JobConfig::key_group_owners`]).
+    pub half_changes: u64,
 }
 
 /// The job's mutable progress between checkpoints.
@@ -88,7 +101,13 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     let mut owners: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for (i, insert) in job.inserts.iter().enumerate() {
         for (b, branch) in crate::pipeline::branches(&insert.plan)?.iter().enumerate() {
-            let (mut pipeline, used) = Pipeline::build(&state, &job, branch, &job.tables[&insert.sink])?;
+            let (mut pipeline, used) = Pipeline::build_with_owners(
+                &state,
+                &job,
+                branch,
+                &job.tables[&insert.sink],
+                config.key_group_owners.max(1),
+            )?;
             pipeline.set_insert(format!("{i}.{b}"));
             // Each state table and MERGE view belongs to one INSERT for now, so writes
             // happen in one order. Sharing them between INSERTs comes in a later milestone.
@@ -400,6 +419,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         checkpoint_now(&sources, &mut pipelines, &mut store, &sinks, &mut progress).await?;
     }
     progress.report.largest_step_batch = pipelines.iter().map(Pipeline::largest_step_batch).max().unwrap_or(0);
+    progress.report.half_changes = pipelines.iter().map(Pipeline::half_changes).sum();
     tracing::info!(?progress.report, "job stopped");
     Ok(progress.report)
 }

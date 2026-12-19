@@ -21,6 +21,7 @@ mod nth_value;
 mod replay;
 mod resume;
 mod sessions;
+mod stages;
 mod step_kill;
 mod steps;
 mod window_batching;
