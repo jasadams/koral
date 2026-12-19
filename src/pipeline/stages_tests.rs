@@ -131,13 +131,18 @@ fn run(pipeline: &mut Pipeline, acts: &[Act]) -> Vec<Output> {
 /// Random batches of events over a few keys, with some rows behind the watermark, and a
 /// step after most batches.
 fn script(seed: u64, parked: bool) -> Vec<Act> {
+    script_with(seed, parked, 9 * MIN)
+}
+
+/// The same, with rows up to `gap` ms apart.
+fn script_with(seed: u64, parked: bool, gap: i64) -> Vec<Act> {
     let mut rng = Random(seed);
     let mut acts = Vec::new();
     let mut now = D0;
     for batch in 0..14 {
         let mut rows = Vec::new();
         for _ in 0..(5 + rng.below(25)) {
-            now += rng.below(9 * MIN as u64) as i64;
+            now += rng.below(gap as u64) as i64;
             // One row in eight is up to forty minutes behind.
             let late = if rng.below(8) == 0 {
                 rng.below(40 * MIN as u64) as i64
@@ -171,7 +176,7 @@ async fn pair(query: &str, sink: &str, chunk_keys: usize) -> (Pipeline, Pipeline
     let insert = job.inserts.iter().find(|i| i.sink == sink).expect("the INSERT");
     let plan = crate::pipeline::branches(&insert.plan).unwrap().remove(0);
     let state = job.context.state();
-    let (mut whole, _) = Pipeline::build_whole(&state, &job, &plan, &job.tables[sink]).unwrap();
+    let mut whole = Pipeline::build_single(&state, &job, &plan, &job.tables[sink]).unwrap();
     let (mut staged, _) = Pipeline::build(&state, &job, &plan, &job.tables[sink]).unwrap();
     for pipeline in [&mut whole, &mut staged] {
         pipeline.set_insert("0.0".to_string());
@@ -182,21 +187,37 @@ async fn pair(query: &str, sink: &str, chunk_keys: usize) -> (Pipeline, Pipeline
 
 /// The staged pipeline has more than one stage, and gives the whole one's rows.
 async fn staged_equals_whole(query: &str, sink: &str, stages: usize) {
+    staged_compared(query, sink, stages, false).await
+}
+
+/// The same, comparing each key's rows in order instead of the batches (`per_key`): where
+/// the stage before a time-driven one flushes the closes it was holding at every rise of
+/// the watermark (main held them to the end of the batch), the rows of a key are the
+/// same and arrive in smaller batches.
+async fn staged_compared(query: &str, sink: &str, stages: usize, per_key: bool) {
     for chunk_keys in [1, 2, 3, 1000] {
         for seed in 0..5u64 {
             for parked in [false, true] {
                 let (mut whole, mut staged) = pair(query, sink, chunk_keys).await;
-                assert_eq!(staged.stages(), stages, "the pipeline is cut into {stages} stages");
+                assert_eq!(staged.stage_total(), stages, "the pipeline is cut into {stages} stages");
                 let acts = script(seed, parked);
                 // The rows in one list never park; the staged one is compared with them.
                 let reference = script(seed, false);
                 let want = run(&mut whole, &reference);
                 let got = run(&mut staged, &acts);
                 assert!(!want.is_empty(), "the script writes rows");
-                assert_eq!(
-                    got, want,
-                    "seed {seed}, chunk_keys {chunk_keys}, parked {parked}: the rows differ from one list's"
-                );
+                if per_key {
+                    assert_eq!(
+                        by_key(&got),
+                        by_key(&want),
+                        "seed {seed}, chunk_keys {chunk_keys}, parked {parked}: a key's rows differ from one list's"
+                    );
+                } else {
+                    assert_eq!(
+                        got, want,
+                        "seed {seed}, chunk_keys {chunk_keys}, parked {parked}: the rows differ from one list's"
+                    );
+                }
                 assert_eq!(staged.late_rows(), whole.late_rows(), "seed {seed}: late rows");
             }
         }
@@ -219,11 +240,12 @@ async fn sessions_into_a_group_by_run_in_two_stages_as_in_one_list() {
 async fn tumbling_windows_into_a_group_by_window_run_in_stages_as_in_one_list() {
     // The window's closes are held until the batch's rows are added, then run downstream
     // together: every grouped operator after it keys on the window.
-    staged_equals_whole(
+    staged_compared(
         "CREATE VIEW hours AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS c FROM events GROUP BY k, w;
          INSERT INTO outw SELECT w, SUM(c) FROM hours GROUP BY w;",
         "outw",
         3,
+        true,
     )
     .await;
 }
@@ -281,11 +303,10 @@ async fn a_join_whose_sides_are_cut_into_stages_gives_the_rows_of_one_list() {
         for seed in 0..4u64 {
             for parked in [false, true] {
                 let (mut whole, mut staged) = pair(&query, "profile", chunk_keys).await;
-                let sides = &staged.join.as_ref().expect("a join").sides;
                 assert!(
-                    sides.iter().any(|side| side.stages() > 1),
-                    "a side is cut into stages: {:?}",
-                    sides.iter().map(Pipeline::stages).collect::<Vec<_>>()
+                    staged.stage_total() > 3,
+                    "the sides are cut into stages: {}",
+                    staged.stage_total()
                 );
                 let want = run(&mut whole, &script(seed, false));
                 let got = run(&mut staged, &script(seed, parked));
@@ -403,7 +424,7 @@ async fn a_step_with_nothing_due_asks_no_stage_for_work() {
         1000,
     )
     .await;
-    assert!(staged.stages() > 1);
+    assert!(staged.stage_total() > 1);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut seen = i64::MIN;
@@ -417,4 +438,41 @@ async fn a_step_with_nothing_due_asks_no_stage_for_work() {
     let mut step = staged.advance(D0, &mut store).unwrap();
     assert!(step.chunk().unwrap().is_none());
     assert_eq!(staged.take_calls_total(), before, "no operator was asked for work");
+}
+
+#[tokio::test]
+async fn a_window_over_a_window_on_another_key_runs_in_stages_as_in_one_list() {
+    // The second window closes by its own clock, often before the first closes anything:
+    // the stage before it must send it the watermark's rises (main split the batch at the
+    // second window's close). Several of the first window's closes are held in a batch
+    // (they merge: nothing but the window keys the operators after it), then a stamp below
+    // the first window's next close, then the second window's close.
+    staged_equals_whole(
+        "CREATE VIEW tens AS SELECT k, v, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, v, w;
+         CREATE VIEW hrs AS SELECT k, TUMBLE(INTERVAL '60' MINUTE) AS w2, SUM(n) AS m FROM tens GROUP BY k, w2;
+         INSERT INTO out SELECT k, SUM(m) FROM hrs GROUP BY k;",
+        "out",
+        3,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_calendar_group_by_made_due_by_the_watermark_mid_batch_runs_in_a_stage_as_in_one_list() {
+    // Rows hours apart cross midnight in the middle of batches, so the keys' "today" counts
+    // are due at stamps inside a batch: the stage before the GROUP BY sends it the rises.
+    let query =
+        "INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) FROM events GROUP BY k;";
+    for chunk_keys in [1, 3, 1000] {
+        for seed in 0..4u64 {
+            for parked in [false, true] {
+                let (mut whole, mut staged) = pair(query, "out", chunk_keys).await;
+                assert!(staged.stage_total() > 1);
+                let want = run(&mut whole, &script_with(seed, false, 150 * MIN));
+                let got = run(&mut staged, &script_with(seed, parked, 150 * MIN));
+                assert!(!want.is_empty(), "the script writes rows");
+                assert_eq!(got, want, "seed {seed}, chunk_keys {chunk_keys}, parked {parked}");
+            }
+        }
+    }
 }

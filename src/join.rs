@@ -2,7 +2,7 @@
 //! (SQL.md "Relations, changes and native aggregation").
 //!
 //! Each side is a continuously updated GROUP BY (or a GROUP BY over changes), possibly
-//! followed by projections and HAVING, run by a [`Pipeline`] of its own from the shared
+//! followed by projections and HAVING, run by a [`Stage`] of its own from the shared
 //! source. After a step (a source batch, or a watermark advance) each side holds what it
 //! changed: per key, the row it sent before and the row it sends now.
 //!
@@ -20,7 +20,7 @@
 //! recovery.
 
 use crate::group::{Key, KeyChange};
-use crate::pipeline::Pipeline;
+use crate::pipeline::Stage;
 use crate::state::StateStore;
 use anyhow::Result;
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
@@ -31,7 +31,10 @@ use std::collections::BTreeMap;
 
 pub struct Join {
     /// The sides, the first being the left of every join.
-    pub(crate) sides: Vec<Pipeline>,
+    pub(crate) sides: Vec<Stage>,
+    /// For each side, the stages of its lane before `sides[s]`, which is the last stage of
+    /// the lane (it holds the side's last GROUP BY, which the join reads).
+    pub(crate) lanes: Vec<Vec<Stage>>,
     /// For each side after the first, whether it is INNER joined (otherwise LEFT). The
     /// first side's entry is unused.
     inner: Vec<bool>,
@@ -65,7 +68,7 @@ pub struct Images {
 
 impl Join {
     pub fn new(
-        sides: Vec<Pipeline>,
+        sides: Vec<Stage>,
         inner: Vec<bool>,
         positions: Vec<Vec<usize>>,
         left_columns: Vec<usize>,
@@ -74,6 +77,7 @@ impl Join {
     ) -> Result<Self> {
         let key_types = sides[0].group().key_types().to_vec();
         Ok(Join {
+            lanes: sides.iter().map(|_| Vec::new()).collect(),
             converter: RowConverter::new(key_types.iter().cloned().map(SortField::new).collect())?,
             sides,
             inner,
@@ -83,6 +87,44 @@ impl Join {
             output,
             schema,
         })
+    }
+
+    /// Every stage of every lane.
+    pub(crate) fn all_stages(&self) -> impl Iterator<Item = &Stage> {
+        self.lanes.iter().flatten().chain(self.sides.iter())
+    }
+
+    pub(crate) fn all_stages_mut(&mut self) -> impl Iterator<Item = &mut Stage> {
+        self.lanes.iter_mut().flatten().chain(self.sides.iter_mut())
+    }
+
+    /// The stages of side `s`'s lane, in order: those before its last stage, then it.
+    pub(crate) fn lane_len(&self, s: usize) -> usize {
+        self.lanes[s].len() + 1
+    }
+
+    /// Stage `depth` of side `s`'s lane.
+    pub(crate) fn lane_stage_mut(&mut self, s: usize, depth: usize) -> &mut Stage {
+        if depth < self.lanes[s].len() {
+            &mut self.lanes[s][depth]
+        } else {
+            &mut self.sides[s]
+        }
+    }
+
+    /// The depth in side `s`'s lane of the stage that runs operator `i`.
+    pub(crate) fn lane_depth_of(&self, s: usize, i: usize) -> usize {
+        (0..self.lanes[s].len())
+            .find(|&d| i < self.lanes[s][d].stage_end())
+            .unwrap_or(self.lanes[s].len())
+    }
+
+    /// The stage of side `s`'s lane that runs operator `i`.
+    pub(crate) fn lane_owner_mut(&mut self, s: usize, i: usize) -> &mut Stage {
+        let depth = (0..self.lanes[s].len())
+            .find(|&d| i < self.lanes[s][d].stage_end())
+            .unwrap_or(self.lanes[s].len());
+        self.lane_stage_mut(s, depth)
     }
 
     /// Each key in `keys` (row format of side `s`'s own GROUP BY keys) as a join key, in
@@ -102,7 +144,7 @@ impl Join {
     /// The combined rows of every key a side changed since the last call, before and
     /// after. `None` when nothing changed.
     pub fn images(&mut self, store: &StateStore) -> Result<Option<Images>> {
-        let changed: Vec<BTreeMap<Key, KeyChange>> = self.sides.iter_mut().map(Pipeline::take_changed).collect();
+        let changed: Vec<BTreeMap<Key, KeyChange>> = self.sides.iter_mut().map(Stage::take_changed).collect();
         if changed.iter().all(BTreeMap::is_empty) {
             return Ok(None);
         }

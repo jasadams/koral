@@ -126,7 +126,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             }
             pipeline.set_group_cache(config.group_cache);
             pipeline.set_chunk_keys(config.chunk_keys);
-            for line in crate::pipeline::physical::plan(&pipeline).lines() {
+            for line in pipeline.plan().lines() {
                 tracing::info!("{line}");
             }
             if let Some(reason) = pipeline.unchunked_reason() {

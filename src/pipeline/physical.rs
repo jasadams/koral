@@ -1,7 +1,7 @@
 //! The physical plan of an INSERT: where its rows can stay on one instance and where they
 //! must be re-sorted by key, as Flink plans a job (KOR-83, section 2).
 //!
-//! [`plan`] cuts a built [`Pipeline`] into *stages*. A stage is a range of the pipeline's
+//! [`plan`] cuts a built [`Stage`] into *stages*. A stage is a range of the pipeline's
 //! operator list (nothing is renumbered, so stored state keeps its names) that one
 //! instance runs as a chain. Stages are joined by edges:
 //!
@@ -25,11 +25,11 @@
 //! runs at parallelism 1, with the reason printed.
 //!
 //! The plan describes how the job is meant to run at `--cores` instances per stage. What
-//! runs today is every stage as one instance, in turn on the job loop: a pipeline is built
-//! as one instance per stage, each running its range of the operator list and passing what
-//! leaves it on, at the call that would have run it in one list, to the instance after it.
+//! runs today is every stage as one instance, in turn on the job loop: the executor
+//! ([`super::Pipeline`]) builds one [`Stage`] per planned stage, each running its range of
+//! the operator list, and delivers what a stage sends the next, in order.
 
-use super::{Op, Pipeline, segment_end};
+use super::{Op, Stage, segment_end};
 use crate::window;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
@@ -41,7 +41,7 @@ use std::sync::Arc;
 // A stage's pipeline moves to a thread of its own in the runtime that follows this plan.
 const _: fn() = || {
     fn send<T: Send>() {}
-    send::<Pipeline>();
+    send::<Stage>();
 };
 
 /// The plan of one pipeline (one `INSERT`, or one branch of its `UNION ALL`).
@@ -52,11 +52,11 @@ pub struct Plan {
     pub sink: String,
     pub source: String,
     /// In order: a stage's inputs are earlier stages.
-    pub stages: Vec<Stage>,
+    pub stages: Vec<StagePlan>,
 }
 
 #[derive(Debug)]
-pub struct Stage {
+pub struct StagePlan {
     pub id: usize,
     /// The operators the stage runs, by lane. The source stage's parts may be empty.
     pub parts: Vec<Part>,
@@ -161,8 +161,8 @@ enum Entry {
 }
 
 /// Plan one pipeline.
-pub fn plan(pipeline: &Pipeline) -> Plan {
-    let mut stages: Vec<Stage> = Vec::new();
+pub fn plan(pipeline: &Stage) -> Plan {
+    let mut stages: Vec<StagePlan> = Vec::new();
     let mut tail = Vec::new();
     if let Some(merged) = &pipeline.merged {
         tail.push(format!("merge {}", merged.merge.target.name));
@@ -178,7 +178,7 @@ pub fn plan(pipeline: &Pipeline) -> Plan {
                 if n == last {
                     items.extend(tail.iter().cloned());
                 }
-                stages.push(Stage {
+                stages.push(StagePlan {
                     id: n,
                     parts: vec![Part {
                         lane: Lane::Main,
@@ -197,7 +197,7 @@ pub fn plan(pipeline: &Pipeline) -> Plan {
             // The source stage holds every side's leading stateless operators; each
             // side's later stages follow; the join stage runs every side's last GROUP BY,
             // the join, and what follows it.
-            stages.push(Stage {
+            stages.push(StagePlan {
                 id: 0,
                 parts: Vec::new(),
                 description: String::new(),
@@ -231,7 +231,7 @@ pub fn plan(pipeline: &Pipeline) -> Plan {
                         continue;
                     }
                     let id = stages.len();
-                    stages.push(Stage {
+                    stages.push(StagePlan {
                         id,
                         parts: vec![Part {
                             lane: Lane::Side(s),
@@ -275,7 +275,7 @@ pub fn plan(pipeline: &Pipeline) -> Plan {
                 ops: 0..pipeline.ops.len(),
             });
             let id = stages.len();
-            stages.push(Stage {
+            stages.push(StagePlan {
                 id,
                 parts,
                 description: items_join.join("; "),
@@ -305,7 +305,7 @@ impl Entry {
 
 /// Cut one lane's operators `0..upto` into stages, and say which columns of the rows
 /// after the last operator hold the key they are hashed by.
-fn lane_cuts(owner: &Pipeline, ops: &[Op], upto: usize) -> (Vec<Cut>, Option<Vec<usize>>) {
+fn lane_cuts(owner: &Stage, ops: &[Op], upto: usize) -> (Vec<Cut>, Option<Vec<usize>>) {
     let fused = fused_boundaries(ops, upto);
     let mut cuts = vec![Cut {
         start: 0,
@@ -419,7 +419,7 @@ fn after(part: Option<Vec<usize>>, op: &Op) -> Option<Vec<usize>> {
 }
 
 /// The keyed operator or row-wise segment that starts at operator `i`, if one does.
-fn keyed_at(owner: &Pipeline, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
+fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
     match &ops[i] {
         Op::Window(window) => {
             let exprs = window.keys().to_vec();
@@ -651,7 +651,7 @@ mod tests {
         for (i, insert) in job.inserts.iter().enumerate() {
             for (b, branch) in crate::pipeline::branches(&insert.plan).unwrap().iter().enumerate() {
                 let (mut pipeline, _) =
-                    Pipeline::build(&job.context.state(), &job, branch, &job.tables[&insert.sink]).unwrap();
+                    Stage::build_whole(&job.context.state(), &job, branch, &job.tables[&insert.sink]).unwrap();
                 pipeline.set_insert(format!("{i}.{b}"));
                 out.push(plan(&pipeline).to_string());
             }
