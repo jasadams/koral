@@ -154,7 +154,9 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
         if let (Err(error), Some(cause)) = (&driven, cause)
             && error.is::<InstanceGone>()
         {
-            running.join();
+            tokio::task::spawn_blocking(move || running.join())
+                .await
+                .map_err(|e| anyhow!("joining the instances failed: {e}"))?;
             return Err(cause);
         }
     }

@@ -511,7 +511,7 @@ async fn eight_cores_with_capacity_one_channels_and_constant_checkpoints_finish_
         "deadlock stress: {} checkpoints, largest stored input {} rows",
         report.checkpoints, report.largest_stash
     );
-    assert!(report.checkpoints > 1, "{} checkpoints", report.checkpoints);
+    assert!(report.checkpoints > 2, "{} checkpoints", report.checkpoints);
     assert!(
         report.largest_stash > 0,
         "no checkpoint stored any input: the stress did not park a step with input flowing"

@@ -56,11 +56,16 @@ fn script(input: &str, daily: &str, sums: &str, bounded: bool) -> String {
          CREATE TABLE sums_out (u STRING, total BIGINT, PRIMARY KEY (u) NOT ENFORCED)
            WITH ('connector' = 'kafka', 'topic' = '{sums}', 'format' = 'json',
                  'properties.bootstrap.servers' = '{b}');
+         CREATE TABLE histogram_out (bucket STRING, users BIGINT, PRIMARY KEY (bucket) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = '{daily}-histogram', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
          CREATE VIEW daily AS SELECT u, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS n
            FROM events WHERE u <> 'tick' GROUP BY u;
          CREATE VIEW sessions AS SELECT u, SESSION(INTERVAL '30' MINUTE) AS w, SUM(v) AS spent
            FROM events WHERE u <> 'tick' GROUP BY u, w;
          CREATE VIEW sums AS SELECT u, SUM(spent) AS total FROM sessions GROUP BY u;
+         CREATE VIEW histogram AS SELECT CAST(n AS STRING) AS bucket, COUNT(*) AS users FROM daily GROUP BY CAST(n AS STRING);
+         INSERT INTO histogram_out SELECT bucket, users FROM histogram;
          INSERT INTO daily_out SELECT u, n FROM daily;
          INSERT INTO sums_out SELECT u, total FROM sums;"
     )
