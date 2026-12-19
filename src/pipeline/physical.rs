@@ -42,6 +42,7 @@ use std::sync::Arc;
 const _: fn() = || {
     fn send<T: Send>() {}
     send::<Stage>();
+    send::<super::Pipeline>();
 };
 
 /// The plan of one pipeline (one `INSERT`, or one branch of its `UNION ALL`).

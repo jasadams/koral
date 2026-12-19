@@ -235,36 +235,20 @@ impl Pipeline {
     }
 
     pub fn late_rows(&self) -> u64 {
-        self.stages
-            .iter()
-            .chain(self.owners.iter().flatten())
-            .map(Stage::late_rows)
-            .sum()
+        self.every_stage().map(Stage::late_rows).sum()
     }
 
     pub fn over_capacity(&self) -> bool {
-        self.stages
-            .iter()
-            .chain(self.owners.iter().flatten())
-            .any(Stage::over_capacity)
+        self.every_stage().any(Stage::over_capacity)
     }
 
     /// The groups the pipeline holds in memory.
     pub fn groups_in_memory(&self) -> usize {
-        self.stages
-            .iter()
-            .chain(self.owners.iter().flatten())
-            .map(Stage::groups_in_memory)
-            .sum()
+        self.every_stage().map(Stage::groups_in_memory).sum()
     }
 
     pub fn largest_step_batch(&self) -> usize {
-        self.stages
-            .iter()
-            .chain(self.owners.iter().flatten())
-            .map(Stage::largest_step_batch)
-            .max()
-            .unwrap_or(0)
+        self.every_stage().map(Stage::largest_step_batch).max().unwrap_or(0)
     }
 
     /// How many changes were sent to two owners as two halves.
@@ -601,11 +585,7 @@ impl Pipeline {
     /// How often operators of any stage were asked for work.
     #[cfg(test)]
     pub(crate) fn take_calls_total(&self) -> u64 {
-        self.stages
-            .iter()
-            .chain(self.owners.iter().flatten())
-            .map(|stage| stage.take_calls)
-            .sum()
+        self.every_stage().map(|stage| stage.take_calls).sum()
     }
 
     /// How many stages the pipeline runs: those of the chain, or of every side's lane.

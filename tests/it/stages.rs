@@ -111,3 +111,29 @@ async fn zero_key_group_owners_is_refused() {
         "{err:#}"
     );
 }
+
+#[tokio::test]
+async fn owners_with_nothing_to_split_are_refused_not_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path(), 100);
+    settings.key_group_owners = 2;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    // One INSERT with a single GROUP BY: no GROUP BY over another GROUP BY's changes.
+    let (events, out) = (topic("events"), topic("out"));
+    let script = format!(
+        "CREATE TABLE events (k STRING NOT NULL, v BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{events}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TABLE counts (k STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = '{out}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+         INSERT INTO counts SELECT k, COUNT(*) FROM events GROUP BY k;",
+        b = broker()
+    );
+    let job = koral::plan(&script).await.unwrap();
+    let err = koral::run(job, &settings, stopped).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no GROUP BY over another GROUP BY's changes"),
+        "{err:#}"
+    );
+}
