@@ -11,7 +11,7 @@
 //! the step and then runs the queue (see [`super::stash`]).
 
 use super::valve::Valve;
-use super::{Ack, Control, Event, Item, Report, Wires, emit, flush, hand, stash};
+use super::{Ack, Control, Event, Item, Report, Wires, emit, flush, hand, send_on, stash};
 use crate::connector::KafkaSink;
 use crate::pipeline::{Changes, Msg, Pipeline};
 use crate::state::StateStore;
@@ -166,7 +166,7 @@ impl KeyedInstance {
                     self.read(c, message, run);
                 }
                 self.run_stash(run)?;
-                self.export_and_check(run)?;
+                self.export_and_check()?;
             }
             Item::Barrier(epoch) => {
                 run.blocked[c] = true;
@@ -300,27 +300,17 @@ impl KeyedInstance {
     }
 
     /// Send what the segment sent on, and say if a GROUP BY is over its cache share.
-    fn export_and_check(&mut self, _run: &mut Run) -> Result<()> {
+    fn export_and_check(&mut self) -> Result<()> {
         self.export()?;
-        self.ask_for_a_checkpoint_if_over_capacity();
-        Ok(())
-    }
-
-    fn ask_for_a_checkpoint_if_over_capacity(&self) {
         if self.segment.over_capacity() && !self.wires.flags.early.swap(true, Ordering::AcqRel) {
             self.wires.event(Event::Early);
         }
+        Ok(())
     }
 
     fn export(&mut self) -> Result<()> {
         let messages = self.segment.take_exported();
-        if messages.is_empty() {
-            return Ok(());
-        }
-        match &self.out {
-            Some(out) => self.wires.send(out, Item::Msgs(messages)),
-            None => bail!("the last stage of an INSERT sent messages on"),
-        }
+        send_on(&self.wires, &self.out, messages)
     }
 
     /// Run the step to `watermark` that has begun (or begin it), in chunks, each handed on
@@ -338,12 +328,7 @@ impl KeyedInstance {
                     hand(sink, &chunk, &mut run.report, &self.wires)?;
                 }
                 let messages = step.take_exported();
-                if !messages.is_empty() {
-                    match &self.out {
-                        Some(out) => self.wires.send(out, Item::Msgs(messages))?,
-                        None => bail!("the last stage of an INSERT sent messages on"),
-                    }
-                }
+                send_on(&self.wires, &self.out, messages)?;
                 if step.can_park() {
                     // A GROUP BY over its cache share parks the step at once and asks for
                     // a checkpoint, which trims it; so does a checkpoint pending.

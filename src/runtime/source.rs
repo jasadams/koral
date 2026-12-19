@@ -1,7 +1,7 @@
 //! A source instance: one thread that reads the partitions it owns, stamps their rows with
 //! its watermark, and runs the first stage of every `INSERT` on its table.
 
-use super::{Ack, Control, Event, Item, Positions, Report, Wires, emit, flush};
+use super::{Ack, Control, Event, Item, Positions, Report, Wires, emit, flush, send_on};
 use crate::connector::{Incoming, KafkaSink, KafkaSource};
 use crate::pipeline::{Msg, Pipeline, Rows};
 use crate::state::StateStore;
@@ -158,7 +158,7 @@ impl SourceInstance {
             }
             None => vec![Msg::Rows(rows)],
         };
-        Self::send(&self.wires, out, messages)?;
+        send_on(&self.wires, out, messages)?;
         if let Some(local) = &self.inserts[p].local
             && local.over_capacity()
             && !self.wires.flags.early.swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -184,10 +184,10 @@ impl SourceInstance {
                     if let Some(sink) = sink {
                         super::hand(sink, &changes, &mut run.report, &self.wires)?;
                     }
-                    Self::send(&self.wires, out, step.take_exported())?;
+                    send_on(&self.wires, out, step.take_exported())?;
                 }
                 drop(step);
-                Self::send(&self.wires, out, local.take_exported())
+                send_on(&self.wires, out, local.take_exported())
             }
             None => {
                 let message = if *unchunked {
@@ -198,18 +198,8 @@ impl SourceInstance {
                         before: None,
                     }
                 };
-                Self::send(&self.wires, out, vec![message])
+                send_on(&self.wires, out, vec![message])
             }
-        }
-    }
-
-    fn send(wires: &Wires, out: &Option<Sender<Item>>, messages: Vec<Msg>) -> Result<()> {
-        if messages.is_empty() {
-            return Ok(());
-        }
-        match out {
-            Some(out) => wires.send(out, Item::Msgs(messages)),
-            None => bail!("the last stage of an INSERT sent messages on"),
         }
     }
 

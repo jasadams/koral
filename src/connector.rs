@@ -33,7 +33,7 @@ const PRODUCE_BATCH_BYTES: usize = 512 * 1024;
 const READER_FETCH_WAIT: Duration = Duration::from_millis(500);
 /// Decoded batches a source partition's reader may hold ahead of its instance.
 const READER_AHEAD: usize = 2;
-/// Batches the job loop may hand a sink before its writer catches up.
+/// Batches an instance may hand a sink before its writer catches up.
 const SINK_CHANNEL: usize = 4;
 
 /// Options every Kafka table accepts. Others are refused, not ignored.
@@ -150,7 +150,7 @@ impl Clients {
     }
 }
 
-/// One decoded batch, sent by a source partition's reader to the job loop.
+/// One decoded batch, sent by a source partition's reader to its source instance.
 pub(crate) struct ReadBatch {
     /// Rows with every column of the table.
     batch: RecordBatch,
@@ -163,7 +163,7 @@ pub(crate) struct ReadBatch {
 }
 
 /// What a source's readers share: its declaration and the expressions a fetch's rows
-/// need. A reader decodes with nothing from the job loop.
+/// need. A reader decodes with nothing from its instance.
 struct SourceReader {
     topic: String,
     schema: SchemaRef,
@@ -565,7 +565,7 @@ struct Feed {
     ahead: Arc<tokio::sync::Semaphore>,
 }
 
-/// One source partition's reader: fetch, decode and hand the job loop batches until the
+/// One source partition's reader: fetch, decode and hand its instance batches until the
 /// partition's end, the job stops (the channel closes), or a fetch or decode fails.
 async fn read_partition(
     reader: Arc<SourceReader>,
@@ -761,11 +761,11 @@ fn decode_raw(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(schema.clone(), vec![values])?)
 }
 
-/// The commands the job loop sends a sink's writer task.
+/// The commands an instance sends a sink's writer task.
 enum SinkCommand {
     /// Rows to write, with which of them are deletes; the writer replies when it takes
     /// the command (or with the send failure it already has), then encodes while the
-    /// job loop goes on.
+    /// instance goes on.
     Write(
         RecordBatch,
         Option<BooleanArray>,
@@ -922,7 +922,7 @@ impl Drop for KafkaSink {
     }
 }
 
-/// Start a sink's writer task and return the handle the job loop writes through.
+/// Start a sink's writer task and return the handle an instance writes through.
 fn start_sink(writer: SinkWriter) -> KafkaSink {
     let (commands, receiver) = tokio::sync::mpsc::channel(SINK_CHANNEL);
     let error = Arc::new(std::sync::Mutex::new(None));
@@ -1042,7 +1042,7 @@ impl SinkWriter {
         self.queued_batches = 0;
     }
 
-    /// Take a batch: reply before encoding it, so the job loop runs meanwhile, then
+    /// Take a batch: reply before encoding it, so the instance runs meanwhile, then
     /// encode it into the queue. An encoding error is recorded for the next write or
     /// flush, which fails with it, and the batch is not sent.
     fn accept(
@@ -1068,7 +1068,7 @@ impl Drop for SinkWriter {
     }
 }
 
-/// One sink's writer task: encode and send each batch the job loop hands over, keeping
+/// One sink's writer task: encode and send each batch an instance hands over, keeping
 /// one send round in flight and queuing later batches for the next round, so a slow
 /// broker makes the sends larger instead of stalling the loop per batch.
 async fn sink_task(
@@ -1076,7 +1076,7 @@ async fn sink_task(
     mut commands: tokio::sync::mpsc::Receiver<SinkCommand>,
     error: Arc<std::sync::Mutex<Option<String>>>,
 ) {
-    // Flushes waiting for the writer to drain; the job loop awaits each, but a test that
+    // Flushes waiting for the writer to drain; an instance awaits each, but a test that
     // timed out one may still be here when the next arrives.
     let mut waiters: Vec<tokio::sync::oneshot::Sender<Result<()>>> = Vec::new();
     loop {

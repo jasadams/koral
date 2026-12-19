@@ -8,9 +8,9 @@
 //!
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
 
-use crate::kafka::{broker, create_topic, topic};
+use crate::kafka::{broker, create_topic, iso, keyed_values, topic};
 use bytes::Bytes;
-use koral::kafka::{Client, Record, StartOffset};
+use koral::kafka::{Client, Record};
 use koral::state::StateStore;
 use std::collections::BTreeMap;
 use std::io::BufRead;
@@ -186,28 +186,6 @@ impl XorShift {
     }
 }
 
-fn iso(ms: i64) -> String {
-    let secs = ms / 1000;
-    let days = secs.div_euclid(86_400);
-    let rest = secs.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
-}
-
 async fn produce(client: &Client, input: &str, partition: i32, rows: Vec<(String, i64, i64)>) {
     let records: Vec<Record> = rows
         .into_iter()
@@ -236,36 +214,6 @@ async fn first_day(client: &Client, input: &str, partitions: i32) {
         rows.push(("tick".to_string(), 0, D0 + DAY + 2 * HOUR));
         produce(client, input, partition, rows).await;
     }
-}
-
-/// The last value per key of a keyed sink's topic (a tombstone deletes the key).
-async fn keyed(client: &Client, topic: &str, column: &str) -> BTreeMap<String, i64> {
-    let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
-    let mut out = BTreeMap::new();
-    let mut offset = 0;
-    while offset < end {
-        let fetched = client
-            .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
-            .await
-            .unwrap();
-        if let Some(next) = fetched.next_offset {
-            offset = next;
-        }
-        for record in fetched.records {
-            let key: serde_json::Value = serde_json::from_slice(&record.key.unwrap()).unwrap();
-            let key = key["u"].as_str().unwrap().to_string();
-            match record.value {
-                Some(value) => {
-                    let row: serde_json::Value = serde_json::from_slice(&value).unwrap();
-                    out.insert(key, row[column].as_i64().unwrap());
-                }
-                None => {
-                    out.remove(&key);
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Run the bounded job over what the input topic holds, to its end.
@@ -383,11 +331,19 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
     // An uninterrupted run over the same input, on one core and on four.
     let (daily_one, sums_one) = (topic("daily"), topic("sums"));
     finish(tempfile::tempdir().unwrap().path(), &input, &daily_one, &sums_one, 1).await;
-    let expected_daily = keyed(&client, &daily_one, "n").await;
-    let expected_sums = keyed(&client, &sums_one, "total").await;
+    let expected_daily = keyed_values(&client, &daily_one, "u", "n").await;
+    let expected_sums = keyed_values(&client, &sums_one, "u", "total").await;
     assert!(expected_daily.len() >= USERS && expected_sums.len() >= USERS);
-    assert_eq!(keyed(&client, &daily, "n").await, expected_daily, "the daily counts");
-    assert_eq!(keyed(&client, &sums, "total").await, expected_sums, "the session sums");
+    assert_eq!(
+        keyed_values(&client, &daily, "u", "n").await,
+        expected_daily,
+        "the daily counts"
+    );
+    assert_eq!(
+        keyed_values(&client, &sums, "u", "total").await,
+        expected_sums,
+        "the session sums"
+    );
 }
 
 /// One partition, so lateness is exact: day 1's events and the tick that ends it are read, the
@@ -425,13 +381,13 @@ async fn late_rows_that_straddle_a_kill_are_as_late_as_in_an_uninterrupted_run()
     assert!(uninterrupted.late_rows > 0, "the uninterrupted run dropped no late row");
     assert_eq!(killed.late_rows, uninterrupted.late_rows, "rows dropped as late");
     assert_eq!(
-        keyed(&client, &daily, "n").await,
-        keyed(&client, &daily_one, "n").await,
+        keyed_values(&client, &daily, "u", "n").await,
+        keyed_values(&client, &daily_one, "u", "n").await,
         "the daily counts"
     );
     assert_eq!(
-        keyed(&client, &sums, "total").await,
-        keyed(&client, &sums_one, "total").await,
+        keyed_values(&client, &sums, "u", "total").await,
+        keyed_values(&client, &sums_one, "u", "total").await,
         "the session sums"
     );
 }

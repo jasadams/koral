@@ -219,6 +219,17 @@ impl Wires {
     }
 }
 
+/// Send what a stage sent on to the next stage's channel. A stage with none sends nothing.
+pub(crate) fn send_on(wires: &Wires, out: &Option<Sender<Item>>, messages: Vec<Msg>) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    match out {
+        Some(out) => wires.send(out, Item::Msgs(messages)),
+        None => bail!("the last stage of an INSERT sent messages on"),
+    }
+}
+
 /// Hand a sink the rows of `changes`, and count them.
 pub(crate) fn hand(sink: &KafkaSink, changes: &[Changes], report: &mut Report, wires: &Wires) -> Result<()> {
     let Some((batch, deleted)) = merged_batch(changes)? else {

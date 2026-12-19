@@ -259,10 +259,12 @@ spill files.
   one key, such as one user's events, may arrive through different partitions. A reader that
   needs each key's rows in order should give the sink a `PRIMARY KEY`, which partitions by
   key. `'sink.partitioner' = 'fixed'` does **not** bring back the old output at more than one
-  core: writer `i` writes partition `i % P`, so a sink fed by several instances (a keyed
-  stage, or a multi-partition source) writes up to `min(--cores, P)` partitions. The old
-  single-partition output is kept only at `--cores 1`, or when one instance feeds the sink
-  (a one-partition source). The gain is that no output partition is left empty, so a job
+  core when the sink is fed by the source stage: writer `i` writes partition `i % P`, so such a
+  sink (a query of filters, projections and lookups) writes up to `min(--cores, P)` partitions.
+  A sink fed by a keyed stage (a `GROUP BY`, a window, a `MERGE`) has one writer for now, so
+  `'fixed'` there writes partition 0, as before. The old single-partition output is kept at
+  `--cores 1`, or when one instance feeds the sink (a one-partition source, or a keyed
+  stage). The gain is that no output partition is left empty, so a job
   reading the topic no longer stalls on a partition that never receives data. Offsets, state
   and keyed sinks are unaffected, and the change takes effect at the next start.
 - **State stored by an earlier build** is read as before, except that the written-key logs moved

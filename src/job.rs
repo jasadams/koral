@@ -47,15 +47,15 @@ pub struct JobConfig {
     /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
     /// changed since the last checkpoint; the rest stay in the state store.
     pub group_cache: usize,
-    /// How many cores the job may use: the chunks of one fetch decoded at once now,
-    /// and the core threads later tickets run the pipelines on. 0 is refused.
+    /// How many cores the job may use: the chunks of one fetch decoded at once, the source
+    /// instances (and so the first stage's instances) and the writers of each sink. 0 is refused.
     pub cores: usize,
     /// The keys one chunk of a step carries, at most: [`crate::pipeline::STEP_CHUNK_KEYS`]
     /// in production. A test sets it above a job's key count to run the same job as one
     /// unbounded batch, and compares the rows.
     pub chunk_keys: usize,
     /// A test setting: how many key-group owners a GROUP BY over changes that another
-    /// GROUP BY of a different key feeds runs as (in turn, on the job loop), so that a
+    /// GROUP BY of a different key feeds runs as (in turn, in its stage's thread), so that a
     /// change moving a key between groups of different owners is sent as two halves.
     /// 1 in production: `koral` never sets it.
     pub key_group_owners: usize,
@@ -66,8 +66,9 @@ pub struct JobConfig {
     /// name: `"reemit"` (an instance is about to re-emit), `"acks"` (every instance has
     /// cut checkpoint n, before it is committed), `"commit"` (in the commit, before the
     /// store is written: an `Err` is a failed commit), `"committed"` (after the commit,
-    /// before the instances are told) and `"parked"` (an instance parked a step and reads
-    /// ahead to the barriers) and `"batch"` (a source instance took a batch of input). An `Err` ends the job. `None` in production.
+    /// before the instances are told), `"parked"` (an instance parked a step and reads
+    /// ahead to the barriers) and `"batch"` (a source instance took a batch of input). An
+    /// `Err` ends the job. `None` in production.
     pub hook: Option<fn(&str) -> Result<()>>,
 }
 

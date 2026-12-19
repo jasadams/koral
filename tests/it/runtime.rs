@@ -3,9 +3,9 @@
 //! These tests set the cores themselves, so they mean the same at every `KORAL_TEST_CORES`.
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
 
-use crate::kafka::{broker, config, create_topic, produce_json, read_all, topic};
+use crate::kafka::{broker, config, create_topic, iso, keyed_values, produce_json, read_all, read_partition, topic};
 use bytes::Bytes;
-use koral::kafka::{Client, Record, StartOffset};
+use koral::kafka::{Client, Record};
 use koral::state::StateStore;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,29 +24,6 @@ async fn run(script: &str, config: &koral::JobConfig, wait: Duration) -> Result<
     tokio::time::timeout(wait, koral::run(job, config, stopped))
         .await
         .expect("the job should finish")
-}
-
-/// Every value of one partition of a topic, in order.
-async fn read_partition(client: &Client, topic: &str, partition: i32) -> Vec<serde_json::Value> {
-    let end = client
-        .resolve_offset(topic, partition, StartOffset::Latest)
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    let mut offset = 0;
-    while offset < end {
-        let fetched = client
-            .fetch(topic, partition, offset, 1 << 20, Duration::from_millis(200))
-            .await
-            .unwrap();
-        if let Some(next) = fetched.next_offset {
-            offset = next;
-        }
-        for r in fetched.records {
-            out.push(serde_json::from_slice(&r.value.unwrap()).unwrap());
-        }
-    }
-    out
 }
 
 /// `partitions` input partitions with `per` events each (`e<partition * 1000 + i>`).
@@ -263,36 +240,6 @@ fn sums(input: &str, output: &str, bounded: bool) -> String {
     )
 }
 
-/// The last row per key of a keyed sink's topic (a tombstone deletes its key).
-async fn latest(client: &Client, topic: &str) -> BTreeMap<String, i64> {
-    let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
-    let mut out = BTreeMap::new();
-    let mut offset = 0;
-    while offset < end {
-        let fetched = client
-            .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
-            .await
-            .unwrap();
-        if let Some(next) = fetched.next_offset {
-            offset = next;
-        }
-        for record in fetched.records {
-            let key: serde_json::Value = serde_json::from_slice(&record.key.unwrap()).unwrap();
-            let key = key["k"].as_str().unwrap().to_string();
-            match record.value {
-                Some(value) => {
-                    let row: serde_json::Value = serde_json::from_slice(&value).unwrap();
-                    out.insert(key, row["total"].as_i64().unwrap());
-                }
-                None => {
-                    out.remove(&key);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// A commit that fails fails the job, and a restart gives what an uninterrupted run gives.
 #[tokio::test]
 async fn a_failed_commit_fails_the_job_and_the_restart_is_exact() {
@@ -323,7 +270,7 @@ async fn a_failed_commit_fails_the_job_and_the_restart_is_exact() {
     for i in 0..300i64 {
         *expected.entry(format!("k{}", i % 7)).or_default() += i;
     }
-    assert_eq!(latest(&client, &output).await, expected);
+    assert_eq!(keyed_values(&client, &output, "k", "total").await, expected);
 }
 
 static COMMITTING: AtomicBool = AtomicBool::new(false);
@@ -438,29 +385,6 @@ const DAY: i64 = 86_400_000;
 /// Midnight, 2026-12-10 UTC.
 const D0: i64 = 1_796_860_800_000;
 
-fn iso(ms: i64) -> String {
-    let secs = ms / 1000;
-    let days = secs.div_euclid(86_400);
-    let rest = secs.rem_euclid(86_400);
-    // 1970-01-01 plus `days`, by the civil-from-days algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
-}
-
 /// Produce `users` users' events into `partitions` partitions of a new topic, a few per
 /// user, all on the first day, then a tick row into every partition that moves the watermark
 /// into the next day.
@@ -498,32 +422,7 @@ async fn run_calendar(input: &str, cores: usize) -> BTreeMap<String, i64> {
     run(&calendar(input, &output, true), &config, Duration::from_secs(120))
         .await
         .unwrap();
-    let end = client.resolve_offset(&output, 0, StartOffset::Latest).await.unwrap();
-    let mut out = BTreeMap::new();
-    let mut offset = 0;
-    while offset < end {
-        let fetched = client
-            .fetch(&output, 0, offset, 1 << 20, Duration::from_millis(200))
-            .await
-            .unwrap();
-        if let Some(next) = fetched.next_offset {
-            offset = next;
-        }
-        for record in fetched.records {
-            let key: serde_json::Value = serde_json::from_slice(&record.key.unwrap()).unwrap();
-            let key = key["u"].as_str().unwrap().to_string();
-            match record.value {
-                Some(value) => {
-                    let row: serde_json::Value = serde_json::from_slice(&value).unwrap();
-                    out.insert(key, row["n"].as_i64().unwrap());
-                }
-                None => {
-                    out.remove(&key);
-                }
-            }
-        }
-    }
-    out
+    keyed_values(&client, &output, "u", "n").await
 }
 
 /// A stage that holds a watermark behind an edge that sends one mark per batch still
@@ -548,36 +447,6 @@ async fn a_calendar_group_by_steps_at_four_cores_as_at_one_with_idle_instances()
     let four = run_calendar(&input, 4).await;
     assert_eq!(four, one);
     assert!(one.values().filter(|n| **n == 0).count() >= 300);
-}
-
-/// The last row per user of the calendar job's output.
-async fn calendar_totals(client: &Client, output: &str) -> BTreeMap<String, i64> {
-    let end = client.resolve_offset(output, 0, StartOffset::Latest).await.unwrap();
-    let mut out = BTreeMap::new();
-    let mut offset = 0;
-    while offset < end {
-        let fetched = client
-            .fetch(output, 0, offset, 1 << 20, Duration::from_millis(200))
-            .await
-            .unwrap();
-        if let Some(next) = fetched.next_offset {
-            offset = next;
-        }
-        for record in fetched.records {
-            let key: serde_json::Value = serde_json::from_slice(&record.key.unwrap()).unwrap();
-            let key = key["u"].as_str().unwrap().to_string();
-            match record.value {
-                Some(value) => {
-                    let row: serde_json::Value = serde_json::from_slice(&value).unwrap();
-                    out.insert(key, row["n"].as_i64().unwrap());
-                }
-                None => {
-                    out.remove(&key);
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Capacity 1 channels, eight cores, a checkpoint every 5 ms, a calendar step that a
@@ -624,7 +493,7 @@ async fn eight_cores_with_capacity_one_channels_and_constant_checkpoints_finish_
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let started = std::time::Instant::now();
-    while calendar_totals(&client, &output).await != expected {
+    while keyed_values(&client, &output, "u", "n").await != expected {
         assert!(
             started.elapsed() < Duration::from_secs(150),
             "the job did not reach the rows of one core"
