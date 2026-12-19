@@ -29,7 +29,7 @@ pub(crate) mod valve;
 pub(crate) use coordinator::{Dataflow, run_dataflow};
 pub(crate) use keyed::KeyedInstance;
 pub(crate) use source::{SourceInsert, SourceInstance};
-pub(crate) use stash::load as load_stash;
+pub(crate) use stash::stored as stored_stash;
 
 use crate::connector::KafkaSink;
 use crate::pipeline::{Changes, Msg};
@@ -124,6 +124,8 @@ pub(crate) struct Report {
     pub most_pending_writes: usize,
     pub half_changes: u64,
     pub largest_stash: usize,
+    pub largest_resident_stash: usize,
+    pub stashed_before_a_trigger: u64,
     pub late_rows: u64,
 }
 
@@ -137,6 +139,8 @@ pub(crate) struct Flags {
     /// The epoch of the last checkpoint triggered: an instance that has not cut it parks a
     /// step it is running, so the barriers can reach it.
     pub pending: AtomicU64,
+    /// Every source has ended: the last checkpoint waits for the steps still running.
+    pub ending: AtomicBool,
 }
 
 /// Dropping the switch tells every instance the job is stopping.

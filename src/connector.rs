@@ -209,9 +209,8 @@ pub(crate) struct Incoming {
 /// fetched ahead.
 pub struct KafkaSource {
     pub table: String,
-    /// Which of the table's source instances this is, and how many there are.
+    /// Which of the table's source instances this is.
     pub instance: usize,
-    pub instances: usize,
     /// Next offset to take, per owned partition, as the instance has taken its input.
     pub offsets: BTreeMap<i32, i64>,
     /// The highest watermark the instance has taken per owned partition, in milliseconds.
@@ -343,7 +342,6 @@ impl KafkaSource {
             sources.push(KafkaSource {
                 table: table.name.clone(),
                 instance,
-                instances,
                 offsets: owned.iter().map(|p| (*p, offsets[p])).collect(),
                 watermarks: restored_watermarks
                     .map(|w| {
@@ -1524,7 +1522,6 @@ mod tests {
         KafkaSource {
             table: "events".to_string(),
             instance: 0,
-            instances: 1,
             offsets: partitions.iter().map(|p| (*p, 0)).collect(),
             watermarks: BTreeMap::new(),
             event_time: false,

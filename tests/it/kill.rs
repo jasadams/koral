@@ -262,12 +262,18 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
         run_child(Path::new(&dir)).await;
         return;
     }
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is after 1970")
-        .as_nanos() as u64
-        | 1;
-    eprintln!("kill test: seed {seed}");
+    // KORAL_KILL_SEED replays a run.
+    let seed = std::env::var("KORAL_KILL_SEED").ok().map_or_else(
+        || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("the clock is after 1970")
+                .as_nanos() as u64
+                | 1
+        },
+        |seed| seed.parse().expect("KORAL_KILL_SEED is a number"),
+    );
+    eprintln!("kill test: seed {seed} (KORAL_KILL_SEED={seed} replays it)");
     let mut random = XorShift(seed);
     let client = Client::new(&broker());
     let (input, daily, sums) = (topic("events"), topic("daily"), topic("sums"));

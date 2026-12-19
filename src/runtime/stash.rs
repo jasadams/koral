@@ -98,22 +98,19 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
     })
 }
 
-/// The stash a checkpoint stored for the instance whose entries are under `prefix`
-/// (the sequence number follows it), in order.
-pub(crate) fn load(store: &crate::state::StateStore, prefix: &str) -> Result<Vec<(u64, Msg)>> {
+/// The sequence numbers of the stash a checkpoint stored for the instance whose entries are
+/// under `prefix` (the number follows it), in order. The messages stay in the store until they
+/// run.
+pub(crate) fn stored(store: &crate::state::StateStore, prefix: &str) -> Result<Vec<u64>> {
     let mut keys = store.meta_keys(prefix)?;
     keys.sort();
-    let mut out = Vec::with_capacity(keys.len());
-    for key in keys {
-        let seq: u64 = key[prefix.len()..]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("stored input {key} has no sequence number"))?;
-        let bytes = store
-            .meta(&key)?
-            .ok_or_else(|| anyhow::anyhow!("stored input {key} is gone"))?;
-        out.push((seq, decode(&bytes)?));
-    }
-    Ok(out)
+    keys.iter()
+        .map(|key| {
+            key[prefix.len()..]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("stored input {key} has no sequence number"))
+        })
+        .collect()
 }
 
 #[cfg(test)]

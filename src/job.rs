@@ -27,7 +27,7 @@
 use crate::connector::{Clients, Decoding, KafkaSink, KafkaSource, wait_for_topic};
 use crate::pipeline::Pipeline;
 use crate::runtime::{
-    Control, Dataflow, Flags, Item, KeyedInstance, SourceInsert, SourceInstance, Wires, load_stash, run_dataflow,
+    Control, Dataflow, Flags, Item, KeyedInstance, SourceInsert, SourceInstance, Wires, run_dataflow, stored_stash,
 };
 use crate::sql::Job;
 use crate::state::{Offsets, Store};
@@ -93,6 +93,12 @@ pub struct JobReport {
     /// The most rows of input one instance held stored at a checkpoint it cut inside a
     /// step: what it had read ahead of the barriers, and had not yet run.
     pub largest_stash: usize,
+    /// The most of those rows still held in memory (the rest are in the store, and are read
+    /// from it when they run).
+    pub largest_resident_stash: usize,
+    /// Rows a parked step's instance read ahead before any checkpoint was triggered: none,
+    /// as it waits for the trigger before it reads a channel.
+    pub stashed_before_a_trigger: u64,
     /// Rows windows dropped because their window had already closed.
     pub late_rows: u64,
     /// The rows each source instance took, by instance name ("source events @2").
@@ -379,11 +385,12 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                     reemit.insert(id, keys);
                 }
             }
-            let stash_prefix = format!("channel/{}/{k}/", info.insert);
+            // `channel/<stage>/<instance>/<sequence>`: a keyed stage is one instance for now.
+            let stash_prefix = format!("channel/{}/{k}/0/", info.insert);
             keyed_instances.push(KeyedInstance {
                 id,
                 segment,
-                stash: load_stash(&part, &stash_prefix)?,
+                stash: stored_stash(&part, &stash_prefix)?,
                 stash_prefix,
                 store: part,
                 inputs: std::mem::replace(&mut upstream, next_inputs),

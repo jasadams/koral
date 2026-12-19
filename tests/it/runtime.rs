@@ -467,31 +467,7 @@ async fn eight_cores_with_capacity_one_channels_and_constant_checkpoints_finish_
     let job = koral::plan(&calendar(&input, &output, false)).await.unwrap();
     let running = tokio::spawn(async move { koral::run(job, &stress, stopped).await });
     // Day 2's events keep arriving in every partition while the day change's step runs.
-    let mut expected: BTreeMap<String, i64> = (0..4000).map(|u| (format!("u{u}"), 0)).collect();
-    for p in 0..8 {
-        expected.insert(format!("tick{p}"), 1);
-    }
-    for round in 0..40u64 {
-        for partition in 0..8i32 {
-            let records: Vec<Record> = (0..100u64)
-                .map(|i| {
-                    let user = (round * 7919 + i * 31 + partition as u64 * 131) % 4000;
-                    *expected.get_mut(&format!("u{user}")).unwrap() += 1;
-                    Record {
-                        offset: 0,
-                        timestamp: crate::now_ms(),
-                        key: None,
-                        value: Some(Bytes::from(
-                            serde_json::json!({"u": format!("u{user}"), "v": 1, "ts": iso(D0 + DAY + 3 * 3_600_000)})
-                                .to_string(),
-                        )),
-                    }
-                })
-                .collect();
-            client.produce(&input, partition, &records).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let expected = feed_day_two(&client, &input, 8, 4000, 40).await;
     let started = std::time::Instant::now();
     while keyed_values(&client, &output, "u", "n").await != expected {
         assert!(
@@ -516,6 +492,61 @@ async fn eight_cores_with_capacity_one_channels_and_constant_checkpoints_finish_
         report.largest_stash > 0,
         "no checkpoint stored any input: the stress did not park a step with input flowing"
     );
+    // The rows of one core, from a run on one core over the same input.
+    let one_core = one_core_rows(&client, &input, &expected).await;
+    assert_eq!(keyed_values(&client, &output, "u", "n").await, one_core);
+}
+
+/// Day 2's events for `users` users, `rounds` rounds of 100 per partition, produced while a
+/// job runs. Returns the rows (the user's count of day 2's events) a job gives when done.
+async fn feed_day_two(client: &Client, input: &str, partitions: i32, users: u64, rounds: u64) -> BTreeMap<String, i64> {
+    let mut expected: BTreeMap<String, i64> = (0..users).map(|u| (format!("u{u}"), 0)).collect();
+    for p in 0..partitions {
+        expected.insert(format!("tick{p}"), 1);
+    }
+    for round in 0..rounds {
+        for partition in 0..partitions {
+            let records: Vec<Record> = (0..100u64)
+                .map(|i| {
+                    let user = (round * 7919 + i * 31 + partition as u64 * 131) % users;
+                    *expected.get_mut(&format!("u{user}")).unwrap() += 1;
+                    Record {
+                        offset: 0,
+                        timestamp: crate::now_ms(),
+                        key: None,
+                        value: Some(Bytes::from(
+                            serde_json::json!({"u": format!("u{user}"), "v": 1, "ts": iso(D0 + DAY + 3 * 3_600_000)})
+                                .to_string(),
+                        )),
+                    }
+                })
+                .collect();
+            client.produce(input, partition, &records).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    expected
+}
+
+/// Run the calendar job on one core over the input a topic holds, until it gives `expected`
+/// (and say what it gave).
+async fn one_core_rows(client: &Client, input: &str, expected: &BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+    let output = topic("one-core");
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = on(1, dir.path(), 200);
+    config.chunk_keys = 50;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&calendar(input, &output, false)).await.unwrap();
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    let started = std::time::Instant::now();
+    let mut got = keyed_values(client, &output, "u", "n").await;
+    while &got != expected && started.elapsed() < Duration::from_secs(150) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        got = keyed_values(client, &output, "u", "n").await;
+    }
+    stop.send(true).unwrap();
+    running.await.unwrap().unwrap();
+    got
 }
 
 static HOLD_THE_COMMIT_REPORT: AtomicBool = AtomicBool::new(true);
@@ -636,4 +667,116 @@ async fn a_stop_while_a_batch_is_in_hand_checkpoints_it() {
     .unwrap();
     assert_eq!(report.rows_read, 0, "the stop's checkpoint left rows to read again");
     assert_eq!(read_all(&client, &output).await.len(), 80, "every row once");
+}
+
+/// Make each commit take 300 ms, so input arrives while checkpoints are being committed.
+fn a_commit_of_300_ms(point: &str) -> anyhow::Result<()> {
+    if point == "commit" {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Ok(())
+}
+
+/// A long calendar step on four cores, a cache so small that every chunk is over it, a long
+/// checkpoint interval (so only the cache asks for checkpoints), and input arriving all the
+/// while through capacity-1 channels. Returns the job's report and the rows it gave.
+async fn long_step_with_input_arriving(hook: Option<fn(&str) -> anyhow::Result<()>>, rounds: u64) -> koral::JobReport {
+    let client = Client::new(&broker());
+    let input = calendar_input(&client, 4, 4000).await;
+    let output = topic("totals");
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = on(4, dir.path(), 60_000);
+    config.chunk_keys = 50;
+    config.channel_capacity = 1;
+    config.group_cache = 100;
+    config.hook = hook;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&calendar(&input, &output, false)).await.unwrap();
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    let expected = feed_day_two(&client, &input, 4, 4000, rounds).await;
+    let started = std::time::Instant::now();
+    while keyed_values(&client, &output, "u", "n").await != expected {
+        assert!(
+            started.elapsed() < Duration::from_secs(150),
+            "the job did not reach its rows"
+        );
+        assert!(!running.is_finished(), "the job ended early");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), running)
+        .await
+        .expect("the job stops")
+        .unwrap()
+        .unwrap()
+}
+
+/// A step parked over its cache share reads no channel until a checkpoint is triggered, and a
+/// checkpoint's stored input leaves memory once it is committed: input that arrives through a
+/// long step, over many checkpoints, is held a checkpoint's worth at a time. The rows are exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_step_reads_nothing_before_a_trigger_and_holds_one_checkpoints_input_in_memory() {
+    let report = long_step_with_input_arriving(Some(a_commit_of_300_ms), 300).await;
+    eprintln!(
+        "long step: {} checkpoints, {} rows stored at most, {} of them in memory at most, {} read before a trigger",
+        report.checkpoints, report.largest_stash, report.largest_resident_stash, report.stashed_before_a_trigger
+    );
+    assert_eq!(report.stashed_before_a_trigger, 0, "rows read before any trigger");
+    assert!(
+        report.largest_stash > 1000,
+        "the step stored no input: {}",
+        report.largest_stash
+    );
+    assert!(
+        report.largest_resident_stash * 4 <= report.largest_stash,
+        "{} of {} stored rows were in memory at once",
+        report.largest_resident_stash,
+        report.largest_stash
+    );
+}
+
+static PARKED_AND_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Note that a step parked, and give the stop time to arrive while it waits.
+fn note_the_park(point: &str) -> anyhow::Result<()> {
+    if point == "parked" {
+        PARKED_AND_WAITING.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// A stop that arrives while a step waits for a trigger ends the job: the sources, blocked
+/// sending to the waiting instance, are let go by a checkpoint it asks for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_a_parked_step_waits_for_a_trigger_ends_the_job() {
+    let client = Client::new(&broker());
+    let input = calendar_input(&client, 4, 4000).await;
+    let output = topic("totals");
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = on(4, dir.path(), 60_000);
+    config.chunk_keys = 50;
+    config.channel_capacity = 1;
+    config.group_cache = 100;
+    config.hook = Some(note_the_park);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&calendar(&input, &output, false)).await.unwrap();
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    // A backlog behind the step: the sources block sending it.
+    let feeder = {
+        let (client, input) = (Client::new(&broker()), input.clone());
+        tokio::spawn(async move { feed_day_two(&client, &input, 4, 4000, 40).await })
+    };
+    let started = std::time::Instant::now();
+    while !PARKED_AND_WAITING.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < Duration::from_secs(60), "no step parked");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), running)
+        .await
+        .expect("the job ends after a stop that arrived while a step waited for a trigger")
+        .unwrap()
+        .unwrap();
+    feeder.abort();
 }

@@ -272,6 +272,9 @@ fn checkpoint_watermark(dir: &Path) -> Option<i64> {
         .meta_keys("watermarks/0.0/")
         .unwrap()
         .iter()
+        // The stage's watermark, not the one its channels stood at (which input read ahead
+        // takes past the step's).
+        .filter(|key| !key.ends_with("/valve"))
         .filter_map(|key| {
             let bytes = store.meta(key).unwrap()?;
             serde_json::from_slice::<Option<i64>>(&bytes).unwrap()

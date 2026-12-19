@@ -35,13 +35,32 @@ pub(crate) struct KeyedInstance {
     pub start: i64,
     /// Where a checkpoint stores the instance watermark.
     pub watermark_key: String,
-    /// What the last checkpoint stored of the input read ahead of a parked step, by sequence
-    /// number, still to run.
-    pub stash: Vec<(u64, Msg)>,
+    /// The sequence numbers of the input a parked step's instance read ahead, which the last
+    /// checkpoint stored and which is still to run (read back from the store when it runs).
+    pub stash: Vec<u64>,
     /// The meta key prefix of the stored stash: the sequence number follows.
     pub stash_prefix: String,
     pub control: Receiver<Control>,
     pub wires: Wires,
+}
+
+/// A message waiting to run: in memory, or (once a checkpoint holds it) only in the store,
+/// from which it is read when its turn comes.
+enum Entry {
+    Live(Box<Msg>),
+    Stored { rows: usize },
+}
+
+impl Entry {
+    fn rows(&self) -> usize {
+        match self {
+            Entry::Live(message) => match message.as_ref() {
+                Msg::Rows(rows) => rows.batch.num_rows(),
+                _ => 0,
+            },
+            Entry::Stored { rows } => *rows,
+        }
+    }
 }
 
 /// What the thread is doing with its inputs.
@@ -58,9 +77,12 @@ struct Run {
     barrier: Option<u64>,
     /// What to run, in order: valve-judged messages for the segment, each with a sequence
     /// number that names it in a checkpoint.
-    stash: VecDeque<(u64, Msg)>,
+    stash: VecDeque<(u64, Entry)>,
     /// The sequence numbers the last checkpoint stored.
     stored: BTreeSet<u64>,
+    /// The entries the checkpoint last cut wrote: once it completes they are in the store
+    /// and leave memory.
+    written: Vec<u64>,
     next_seq: u64,
     /// The last epoch this instance cut.
     cut_epoch: u64,
@@ -69,7 +91,10 @@ struct Run {
 
 impl KeyedInstance {
     pub(crate) fn run(&mut self) -> Result<Report> {
-        let stash: VecDeque<(u64, Msg)> = std::mem::take(&mut self.stash).into();
+        let stash: VecDeque<(u64, Entry)> = std::mem::take(&mut self.stash)
+            .into_iter()
+            .map(|seq| (seq, Entry::Stored { rows: 0 }))
+            .collect();
         let mut run = Run {
             valve: Valve::new(self.inputs.len(), self.start),
             seen: self.start,
@@ -77,6 +102,7 @@ impl KeyedInstance {
             closed: vec![false; self.inputs.len()],
             barrier: None,
             stored: stash.iter().map(|(seq, _)| *seq).collect(),
+            written: Vec::new(),
             next_seq: stash.back().map_or(0, |(seq, _)| seq + 1),
             stash,
             cut_epoch: 0,
@@ -145,14 +171,16 @@ impl KeyedInstance {
                 self.run_stash(run)?;
                 self.wires.event(Event::Drained);
             }
-            Control::Complete(epoch) => self.store.complete(epoch)?,
+            Control::Complete(epoch) => self.completed(epoch, run)?,
+            // A checkpoint was triggered: what an instance waiting for one needs to wake.
+            Control::Trigger(_) => {}
             Control::Shutdown => {
                 run.report.largest_step_batch = self.segment.largest_step_batch();
                 run.report.half_changes = self.segment.half_changes();
                 run.report.late_rows = self.segment.late_rows();
                 return Ok(true);
             }
-            Control::Start | Control::Trigger(_) | Control::Stop => {
+            Control::Start | Control::Stop => {
                 bail!("a keyed instance was sent a control for sources")
             }
         }
@@ -175,7 +203,7 @@ impl KeyedInstance {
                     self.cut(epoch, None, run)?;
                 }
             }
-            Item::Idle => run.valve.set_idle(c, true),
+            Item::Idle => run.valve.set_idle(c),
         }
         Ok(())
     }
@@ -232,13 +260,42 @@ impl KeyedInstance {
         };
         let seq = run.next_seq;
         run.next_seq += 1;
-        run.stash.push_back((seq, message));
+        run.stash.push_back((seq, Entry::Live(Box::new(message))));
     }
 
     /// Run the queued messages in order.
     fn run_stash(&mut self, run: &mut Run) -> Result<()> {
-        while let Some((_, message)) = run.stash.pop_front() {
+        while let Some((seq, entry)) = run.stash.pop_front() {
+            let message = match entry {
+                Entry::Live(message) => *message,
+                Entry::Stored { .. } => self.load(seq)?,
+            };
             self.apply(message, run)?;
+        }
+        Ok(())
+    }
+
+    /// Read a stored message back from the checkpoint that holds it.
+    fn load(&self, seq: u64) -> Result<Msg> {
+        let key = format!("{}{seq:020}", self.stash_prefix);
+        let bytes = self
+            .store
+            .meta(&key)?
+            .ok_or_else(|| anyhow::anyhow!("stored input {key} is gone"))?;
+        stash::decode(&bytes)
+    }
+
+    /// Checkpoint `epoch` is committed: its frozen rows are in the store, and so are the
+    /// messages it wrote, which now leave memory.
+    fn completed(&mut self, epoch: u64, run: &mut Run) -> Result<()> {
+        self.store.complete(epoch)?;
+        if epoch == run.cut_epoch && !run.written.is_empty() {
+            let written: BTreeSet<u64> = std::mem::take(&mut run.written).into_iter().collect();
+            for (seq, entry) in run.stash.iter_mut() {
+                if written.contains(seq) {
+                    *entry = Entry::Stored { rows: entry.rows() };
+                }
+            }
         }
         Ok(())
     }
@@ -331,14 +388,15 @@ impl KeyedInstance {
                 send_on(&self.wires, &self.out, messages)?;
                 if step.can_park() {
                     // A GROUP BY over its cache share parks the step at once and asks for
-                    // a checkpoint, which trims it; so does a checkpoint pending.
+                    // a checkpoint, which trims it. A checkpoint pending parks it too, except
+                    // when the job is ending: its last checkpoint waits for the end of the
+                    // step, as a stopped job's does not.
                     let over = step.over_capacity();
                     if over && !flags.early.swap(true, Ordering::AcqRel) {
                         self.wires.event(Event::Early);
                     }
-                    // A GROUP BY over its cache share parks the step at once and asks for
-                    // a checkpoint, which trims it; so does a checkpoint pending.
-                    if over || flags.pending.load(Ordering::Acquire) > run.cut_epoch {
+                    let pending = flags.pending.load(Ordering::Acquire) > run.cut_epoch;
+                    if over || (pending && !flags.ending.load(Ordering::Acquire)) {
                         step.park()?;
                         parked = true;
                         break;
@@ -351,9 +409,36 @@ impl KeyedInstance {
             }
             tracing::info!(watermark, "a step is parked for a checkpoint");
             self.wires.point("parked")?;
+            self.wait_for_a_trigger(run)?;
             let epoch = self.read_ahead(run)?;
             self.cut(epoch, Some(watermark), run)?;
         }
+    }
+
+    /// A step parked over its cache share reads nothing until a checkpoint is triggered: its
+    /// barriers come only then, and what arrives before them is what the checkpoint holds.
+    /// Input that waits meanwhile stays in the channels, which hold the instances before it.
+    fn wait_for_a_trigger(&mut self, run: &mut Run) -> Result<()> {
+        while self.wires.flags.pending.load(Ordering::Acquire) <= run.cut_epoch {
+            let mut select = crossbeam_channel::Select::new();
+            let control_at = select.recv(&self.control);
+            let cancel_at = select.recv(&self.wires.cancel.channel);
+            let operation = select.select();
+            if operation.index() == cancel_at {
+                let _ = operation.recv(&self.wires.cancel.channel);
+                bail!("the job is stopping");
+            }
+            debug_assert_eq!(operation.index(), control_at);
+            let Ok(control) = operation.recv(&self.control) else {
+                bail!("the coordinator is gone");
+            };
+            match control {
+                Control::Complete(epoch) => self.completed(epoch, run)?,
+                Control::Trigger(_) => {}
+                _ => bail!("an instance was sent a control that waits for the end of a checkpoint"),
+            }
+        }
+        Ok(())
     }
 
     /// Read every channel up to its barrier, without running anything: what comes before
@@ -381,7 +466,8 @@ impl KeyedInstance {
                     bail!("the coordinator is gone");
                 };
                 match control {
-                    Control::Complete(epoch) => self.store.complete(epoch)?,
+                    Control::Complete(epoch) => self.completed(epoch, run)?,
+                    Control::Trigger(_) => {}
                     _ => bail!("an instance was sent a control that waits for the end of a checkpoint"),
                 }
                 continue;
@@ -390,6 +476,15 @@ impl KeyedInstance {
             match operation.recv(&self.inputs[c]) {
                 Err(_) => run.closed[c] = true,
                 Ok(Item::Msgs(messages)) => {
+                    if self.wires.flags.pending.load(Ordering::Acquire) <= run.cut_epoch {
+                        run.report.stashed_before_a_trigger += messages
+                            .iter()
+                            .map(|m| match m {
+                                Msg::Rows(rows) => rows.batch.num_rows() as u64,
+                                _ => 0,
+                            })
+                            .sum::<u64>();
+                    }
                     for message in messages {
                         self.read(c, message, run);
                     }
@@ -398,7 +493,7 @@ impl KeyedInstance {
                     run.blocked[c] = true;
                     run.barrier = Some(epoch);
                 }
-                Ok(Item::Idle) => run.valve.set_idle(c, true),
+                Ok(Item::Idle) => run.valve.set_idle(c),
             }
         }
         run.barrier
@@ -413,7 +508,8 @@ impl KeyedInstance {
         // is already here when the next barrier is.
         while let Ok(control) = self.control.try_recv() {
             match control {
-                Control::Complete(done) => self.store.complete(done)?,
+                Control::Complete(done) => self.completed(done, run)?,
+                Control::Trigger(_) => {}
                 _ => bail!("an instance was sent a control that waits for the end of a checkpoint"),
             }
         }
@@ -435,18 +531,24 @@ impl KeyedInstance {
         // What is queued is stored: new entries are written, and those that were run since
         // the last checkpoint are removed.
         let queued: BTreeSet<u64> = run.stash.iter().map(|(seq, _)| *seq).collect();
-        let rows: usize = run
-            .stash
-            .iter()
-            .map(|(_, message)| match message {
-                Msg::Rows(rows) => rows.batch.num_rows(),
-                _ => 0,
-            })
-            .sum();
-        run.report.largest_stash = run.report.largest_stash.max(rows);
-        for (seq, message) in &run.stash {
-            if !run.stored.contains(seq) {
+        run.report.largest_stash = run
+            .report
+            .largest_stash
+            .max(run.stash.iter().map(|(_, entry)| entry.rows()).sum());
+        run.report.largest_resident_stash = run.report.largest_resident_stash.max(
+            run.stash
+                .iter()
+                .map(|(_, entry)| match entry {
+                    Entry::Live(_) => entry.rows(),
+                    Entry::Stored { .. } => 0,
+                })
+                .sum(),
+        );
+        run.written.clear();
+        for (seq, entry) in &run.stash {
+            if let (false, Entry::Live(message)) = (run.stored.contains(seq), entry) {
                 meta.push((format!("{}{seq:020}", self.stash_prefix), stash::encode(message)?));
+                run.written.push(*seq);
             }
         }
         let removed: Vec<String> = run

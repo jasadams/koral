@@ -55,8 +55,9 @@ impl Valve {
         self.watermarks[c] = self.watermarks[c].max(watermark);
     }
 
-    pub fn set_idle(&mut self, c: usize, idle: bool) {
-        self.idle[c] = idle;
+    /// Channel `c` is idle: its upstream instance has no input and holds nobody back.
+    pub fn set_idle(&mut self, c: usize) {
+        self.idle[c] = true;
     }
 
     /// The lowest watermark of the other channels that are not idle.
@@ -114,15 +115,14 @@ mod tests {
         valve.reach(0, 50);
         valve.reach(1, 30);
         assert_eq!(valve.instance(), i64::MIN, "a channel with no watermark holds it back");
-        valve.set_idle(2, true);
+        valve.set_idle(2);
         assert_eq!(valve.instance(), 30, "an idle channel does not");
         let mut r = rows(&[100, 10]);
         valve.judge(0, &mut r);
         // Channel 1's watermark (30) caps the stamp of channel 0's rows; the idle channel is ignored.
         assert_eq!(r.watermarks.unwrap().values().to_vec(), vec![30, 10]);
-        valve.set_idle(2, false);
         valve.reach(2, 40);
-        assert_eq!(valve.instance(), 30);
+        assert_eq!(valve.instance(), 30, "an idle channel's watermark does not count");
     }
 
     #[test]
@@ -130,8 +130,8 @@ mod tests {
         let mut valve = Valve::new(2, i64::MIN);
         valve.reach(0, 5);
         valve.reach(1, 9);
-        valve.set_idle(0, true);
-        valve.set_idle(1, true);
+        valve.set_idle(0);
+        valve.set_idle(1);
         assert_eq!(valve.instance(), 9);
     }
 

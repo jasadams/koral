@@ -347,6 +347,11 @@ impl Coordinator {
             }
             if started && !finishing && (stop_seen || (ended == self.source_ids.len() && !self.source_ids.is_empty())) {
                 finishing = true;
+                // The last checkpoint of a job whose sources ended waits for the steps that
+                // the end made due; one that is stopped may park them.
+                if ended == self.source_ids.len() {
+                    flags.ending.store(true, Ordering::Release);
+                }
             }
             if finishing && !asked_to_stop {
                 asked_to_stop = true;
@@ -358,13 +363,25 @@ impl Coordinator {
             let quiet = finishing && stopped == self.source_ids.len();
             let dirty = flags.dirty.load(Ordering::Acquire);
             if inflight.is_none() && committing.is_none() {
-                let due = last.elapsed() >= interval || flags.early.load(Ordering::Acquire);
-                if (quiet && (dirty || unfinished)) || (!finishing && dirty && due) {
+                let early = flags.early.load(Ordering::Acquire);
+                let due = last.elapsed() >= interval || early;
+                // Once the job is finishing only an instance that asks (a step over its cache
+                // share, waiting for a checkpoint with input blocked behind it) gets one
+                // before the last, which waits for every source to stop.
+                if (quiet && (dirty || unfinished)) || ((!finishing || early) && dirty && due) {
                     epoch += 1;
                     flags.dirty.store(false, Ordering::Release);
                     flags.early.store(false, Ordering::Release);
                     flags.pending.store(epoch, Ordering::Release);
-                    for id in self.source_ids.clone() {
+                    // Sources cut at their next batch; a keyed instance that waits for the
+                    // trigger (a parked step) wakes to read ahead.
+                    for id in self
+                        .source_ids
+                        .iter()
+                        .chain(&self.keyed_ids)
+                        .copied()
+                        .collect::<Vec<_>>()
+                    {
                         self.send(id, Control::Trigger(epoch))?;
                     }
                     inflight = Some(Inflight {
@@ -466,7 +483,9 @@ impl Coordinator {
             report.most_pending_writes = report.most_pending_writes.max(instance.most_pending_writes);
             report.half_changes += instance.half_changes;
             report.largest_stash = report.largest_stash.max(instance.largest_stash);
+            report.largest_resident_stash = report.largest_resident_stash.max(instance.largest_resident_stash);
             report.late_rows += instance.late_rows;
+            report.stashed_before_a_trigger += instance.stashed_before_a_trigger;
         }
         tracing::info!(?report, "job stopped");
         Ok(report)
