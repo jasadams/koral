@@ -725,8 +725,9 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         .filter(|u| u % 2 == 0)
         .map(|u| (format!("u{u}"), 5, stage + 10 * 60_000))
         .collect();
-    produce(&client, &input, 0, late.clone()).await;
-    let killed = run_to_rest(dir.path(), &input, (&daily, &sums), 4, &client, None).await;
+    // The restarted job catches up with day 2's input first (the late rows then meet the
+    // watermark of both partitions, as in the uninterrupted run), and is then given them.
+    let killed = run_to_rest(dir.path(), &input, (&daily, &sums), 4, &client, Some(late.clone())).await;
 
     // The uninterrupted run reads the same rows in the same phases.
     let (input_one, daily_one, sums_one) = (topic("events"), topic("daily"), topic("sums"));
