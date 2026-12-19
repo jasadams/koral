@@ -349,7 +349,22 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             // added since, it is no longer finished and the drain must not pin the stage at
             // MAX (no window would close again). The live watermark is then the target.
             let stored = stored.filter(|watermark| *watermark != i64::MAX || finished);
-            drain.insert(id, stored.or(live));
+            // Only the first keyed stage drains by the source's watermark. A stage fed by
+            // another keyed stage runs what that stage sends, in its order: a step the stage
+            // before it was parked in reaches it when that stage finishes it, and draining it
+            // to the source's watermark first would close its work before the rows that
+            // belong to it arrive.
+            drain.insert(id, if k == 0 { stored.or(live) } else { None });
+            // Its channels start at the watermark they stood at when it cut.
+            let valve = part
+                .meta(&format!("{watermark_key}/valve"))?
+                .map(|bytes| serde_json::from_slice::<Option<i64>>(&bytes))
+                .transpose()?
+                .flatten();
+            let start = valve
+                .filter(|w| *w != i64::MAX || finished)
+                .or(stored)
+                .unwrap_or(i64::MIN);
             let last = k + 1 == keyed_count;
             let (out, next_inputs) = if last {
                 (None, Vec::new())
@@ -374,7 +389,7 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 inputs: std::mem::replace(&mut upstream, next_inputs),
                 out,
                 sink: last.then(|| sink[0].clone()),
-                start: stored.unwrap_or(i64::MIN),
+                start,
                 watermark_key,
                 control,
                 wires: wires.clone(),

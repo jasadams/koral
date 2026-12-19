@@ -393,6 +393,11 @@ impl KafkaSource {
         self.closed.insert(partition);
     }
 
+    /// Every owned partition's reader has delivered its last batch.
+    pub(crate) fn all_readers_ended(&self) -> bool {
+        self.closed.len() == self.offsets.len()
+    }
+
     /// Let the partition's reader fetch one more batch: the instance has taken one.
     pub(crate) fn taken(&self, partition: i32) {
         self.permits[&partition].add_permits(1);

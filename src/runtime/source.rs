@@ -77,13 +77,21 @@ impl SourceInstance {
             match wake {
                 Wake::Input(Ok(incoming)) => self.on_input(*incoming, &mut run)?,
                 // Every reader has delivered its last batch.
-                Wake::Input(Err(_)) => inbox = None,
+                Wake::Input(Err(_)) => {
+                    if !self.source.all_readers_ended() {
+                        bail!("the readers of {} stopped before their end", self.source.table);
+                    }
+                    inbox = None;
+                }
                 Wake::Control(Err(_)) => bail!("the coordinator is gone"),
                 Wake::Control(Ok(control)) => match control {
                     Control::Start => run.started = true,
                     Control::Trigger(epoch) => self.cut(epoch, &mut run)?,
                     Control::Complete(epoch) => self.store.complete(epoch)?,
-                    Control::Stop => run.stopped = true,
+                    Control::Stop => {
+                        run.stopped = true;
+                        self.wires.event(Event::Stopped);
+                    }
                     Control::Shutdown => {
                         for insert in &self.inserts {
                             if let Some(local) = &insert.local {
@@ -225,7 +233,10 @@ impl SourceInstance {
         while let Ok(control) = self.control.try_recv() {
             match control {
                 Control::Complete(done) => self.store.complete(done)?,
-                Control::Stop => run.stopped = true,
+                Control::Stop => {
+                    run.stopped = true;
+                    self.wires.event(Event::Stopped);
+                }
                 // A checkpoint may be triggered while the instance waits to start, and the
                 // start sent before it is cut.
                 Control::Start => run.started = true,

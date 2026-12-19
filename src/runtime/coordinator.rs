@@ -107,27 +107,29 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
         source_ids: sources.iter().map(|s| s.id).collect(),
         keyed_ids: keyed.iter().map(|k| k.id).collect(),
     };
-    let mut threads = Vec::with_capacity(total);
+    let mut running = Running {
+        cancel: Some(cancel),
+        sinks,
+        threads: Vec::with_capacity(total),
+        commits: Vec::new(),
+    };
     // An instance is dropped only after its exit is reported: its channels then close
     // after the reason, so the first error the coordinator sees is the cause, not the
     // instances that noticed it.
     for mut source in sources {
         let (id, events) = (source.id, source.wires.events.clone());
         let name = coordinator.names[id].clone();
-        threads.push(spawn(name, move || guarded(id, &events, || source.run())));
+        running
+            .threads
+            .push(spawn(name, move || guarded(id, &events, || source.run()))?);
     }
     for mut instance in keyed {
         let (id, events) = (instance.id, instance.wires.events.clone());
         let name = coordinator.names[id].clone();
-        threads.push(spawn(name, move || guarded(id, &events, || instance.run())));
+        running
+            .threads
+            .push(spawn(name, move || guarded(id, &events, || instance.run()))?);
     }
-    let threads: Vec<std::thread::JoinHandle<()>> = threads.into_iter().collect::<Result<_>>()?;
-    let mut running = Running {
-        cancel: Some(cancel),
-        sinks,
-        threads,
-        commits: Vec::new(),
-    };
     let driven = coordinator
         .drive(
             &Drive {
@@ -146,7 +148,15 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
         // No more commits: a step dropped mid-way must never be checkpointed. Stop the
         // writers and every instance, and wait for them all.
         running.stop();
-        coordinator.wait_for_exits().await;
+        let cause = coordinator.wait_for_exits().await;
+        // A control sent to an instance that had already failed reports it gone: the
+        // error is the instance's own.
+        if let (Err(error), Some(cause)) = (&driven, cause)
+            && error.is::<InstanceGone>()
+        {
+            running.join();
+            return Err(cause);
+        }
     }
     // Joining waits for threads that are already leaving: it runs where blocking is allowed.
     tokio::task::spawn_blocking(move || running.join())
@@ -154,6 +164,18 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
         .map_err(|e| anyhow!("joining the instances failed: {e}"))?;
     driven
 }
+
+/// An instance whose thread has ended was sent a control.
+#[derive(Debug)]
+struct InstanceGone(String);
+
+impl std::fmt::Display for InstanceGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "instance {} is gone", self.0)
+    }
+}
+
+impl std::error::Error for InstanceGone {}
 
 /// The threads of a running job, and what stops them. Dropping it (the job's future is
 /// dropped, as a test or a caller that gives up does) stops and joins them: the job's
@@ -200,7 +222,7 @@ impl Coordinator {
     fn send(&self, id: usize, control: Control) -> Result<()> {
         self.controls[id]
             .send(control)
-            .map_err(|_| anyhow!("instance {} is gone", self.names[id]))
+            .map_err(|_| anyhow::Error::new(InstanceGone(self.names[id].clone())))
     }
 
     /// The next event; an instance that ended is an error unless the job is shutting down.
@@ -233,14 +255,22 @@ impl Coordinator {
         Ok(())
     }
 
-    async fn wait_for_exits(&mut self) {
+    /// Wait for every instance to exit; returns the first error one of them reported.
+    async fn wait_for_exits(&mut self) -> Option<anyhow::Error> {
+        let mut cause = None;
         while self.exited.iter().any(|done| !done) {
             match self.events.recv().await {
-                Some(Event::Exited(id, _)) => self.exited[id] = true,
+                Some(Event::Exited(id, result)) => {
+                    self.exited[id] = true;
+                    if let Err(e) = result {
+                        cause.get_or_insert(e.context(format!("instance {}", self.names[id])));
+                    }
+                }
                 Some(_) => {}
-                None => return,
+                None => break,
             }
         }
+        cause
     }
 
     async fn drive(
@@ -284,7 +314,10 @@ impl Coordinator {
         let mut last = Instant::now();
         let mut ended = 0usize;
         let mut finishing = false;
-        let mut stop_seen = false;
+        let mut stop_seen = *stop.borrow();
+        // Source instances that have said they take no more input.
+        let mut stopped = 0usize;
+        let mut asked_to_stop = false;
         // The last checkpoint was cut inside a step: there is work it does not include.
         let mut unfinished = false;
         loop {
@@ -302,18 +335,24 @@ impl Coordinator {
             }
             if started && !finishing && (stop_seen || (ended == self.source_ids.len() && !self.source_ids.is_empty())) {
                 finishing = true;
+            }
+            if finishing && !asked_to_stop {
+                asked_to_stop = true;
                 for id in self.source_ids.clone() {
                     self.send(id, Control::Stop)?;
                 }
             }
+            // The last checkpoint is decided only once no source takes input any more.
+            let quiet = finishing && stopped == self.source_ids.len();
             let dirty = flags.dirty.load(Ordering::Acquire);
             if inflight.is_none() && committing.is_none() {
                 let due = last.elapsed() >= interval || flags.early.load(Ordering::Acquire);
-                if (finishing && (dirty || unfinished)) || (dirty && due) {
+                if (quiet && (dirty || unfinished)) || (!finishing && dirty && due) {
                     epoch += 1;
                     flags.dirty.store(false, Ordering::Release);
                     flags.early.store(false, Ordering::Release);
                     flags.pending.store(epoch, Ordering::Release);
+                    flags.in_flight.store(true, Ordering::Release);
                     for id in self.source_ids.clone() {
                         self.send(id, Control::Trigger(epoch))?;
                     }
@@ -321,7 +360,7 @@ impl Coordinator {
                         epoch,
                         acks: Vec::new(),
                     });
-                } else if finishing {
+                } else if quiet {
                     break;
                 }
             }
@@ -350,12 +389,18 @@ impl Coordinator {
                                 hook("acks")?;
                             }
                             let (handle, result) = commit(store.clone(), done, hook);
+                            // The commit before this one has ended (it was committed before
+                            // this checkpoint was triggered): reap its thread.
+                            for finished in running.commits.drain(..) {
+                                let _ = finished.join();
+                            }
                             running.commits.push(handle);
                             committing = Some(result);
                         }
                     }
                     Event::Drained => drained += 1,
                     Event::Ended => ended += 1,
+                    Event::Stopped => stopped += 1,
                     Event::Early | Event::Dirty => {}
                     Event::Reemitted => bail!("an instance re-emitted twice"),
                     Event::Exited(..) => unreachable!("next() handles exits"),
@@ -374,6 +419,7 @@ impl Coordinator {
                     for id in 0..self.controls.len() {
                         self.send(id, Control::Complete(epoch))?;
                     }
+                    flags.in_flight.store(false, Ordering::Release);
                     report.checkpoints += 1;
                     last = Instant::now();
                     tracing::info!(checkpoint = report.checkpoints, "checkpoint committed");

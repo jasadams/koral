@@ -81,6 +81,8 @@ pub(crate) enum Event {
     Ack(Box<Ack>),
     /// A source instance has read everything it will read.
     Ended,
+    /// A source instance was told to stop: it takes no more input.
+    Stopped,
     /// A GROUP BY is over its cache share: checkpoint soon.
     Early,
     /// Work a checkpoint must record began after the last one was triggered.
@@ -135,6 +137,8 @@ pub(crate) struct Flags {
     /// The epoch of the last checkpoint triggered: an instance that has not cut it parks a
     /// step it is running, so the barriers can reach it.
     pub pending: AtomicU64,
+    /// A checkpoint has been triggered and is not complete yet.
+    pub in_flight: AtomicBool,
 }
 
 /// Dropping the switch tells every instance the job is stopping.

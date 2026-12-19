@@ -336,7 +336,11 @@ impl KeyedInstance {
                     if over && !flags.early.swap(true, Ordering::AcqRel) {
                         self.wires.event(Event::Early);
                     }
-                    if over || flags.pending.load(Ordering::Acquire) > run.cut_epoch {
+                    // Over its share it parks at once, unless this instance has already cut the
+                    // checkpoint in flight: no barrier can arrive until that commit ends, and
+                    // reading ahead meanwhile would hold input without a bound.
+                    let pending = flags.pending.load(Ordering::Acquire) > run.cut_epoch;
+                    if pending || (over && !flags.in_flight.load(Ordering::Acquire)) {
                         step.park()?;
                         parked = true;
                         break;
@@ -423,6 +427,12 @@ impl KeyedInstance {
         meta.push((
             self.watermark_key.clone(),
             serde_json::to_vec(&Some(stored_watermark).filter(|w| *w > i64::MIN))?,
+        ));
+        // The watermark the instance's channels stood at when it cut, which they start at
+        // after a restart: with input read ahead it is past the step's watermark above.
+        meta.push((
+            format!("{}/valve", self.watermark_key),
+            serde_json::to_vec(&Some(run.valve.instance()).filter(|w| *w > i64::MIN))?,
         ));
         // What is queued is stored: new entries are written, and those that were run since
         // the last checkpoint are removed.
