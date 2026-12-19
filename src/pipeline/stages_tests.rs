@@ -594,6 +594,7 @@ async fn a_join_step_run_as_one_batch_below_the_watermark_a_window_lane_holds_ch
     for chunk_keys in [1, 1000] {
         let (mut whole, mut staged) = pair(query, "outj", chunk_keys).await;
         assert!(whole.unchunked_reason().is_some(), "the step is one batch");
+        assert!(staged.unchunked_reason().is_some(), "the staged step is one batch too");
         let at = |minutes: i64| D0 + minutes * MIN;
         let acts = vec![
             Act::Rows(vec![

@@ -131,16 +131,32 @@ pub struct Changes {
 pub enum Msg {
     /// Rows for the operators after the sender's (a window's closed rows carry `judged`).
     Rows(Rows),
-    /// The watermark field is now this: sent at every point main sets its single field.
+    /// The watermark field is now this (never lower than the receiver's): sent at every
+    /// point main raises its single field.
     Mark(i64),
+    /// The watermark field is set back to this: the end of a scoped set, the only point
+    /// main lowers its field.
+    Rewind(i64),
+    /// The watermark reached `watermark`: a stage that reads one gates on its own, sets it,
+    /// advances its operators and tells the stages after it; others pass this on.
+    Reach { watermark: i64 },
     /// The watermark was advanced to `watermark` (from `before`): the receiver advances its
     /// own operators, taking what is due there.
     Advance { watermark: i64, before: i64 },
-    /// A step to `watermark` began (from `before`): the receiver holds the watermark and
-    /// its step, and takes its work when the step reaches it.
-    Step { watermark: i64, before: i64 },
+    /// A step to `watermark`. `before` is `None` until a stage that reads the watermark has
+    /// gated on its own (at or below it, nothing is done and nothing is sent on) and found
+    /// the watermark it began from; then it goes on with that.
+    Step { watermark: i64, before: Option<i64> },
     /// A GROUP BY's changes, for the GROUP BY over them that begins the next stage.
     Updates(group::Updates),
+}
+
+/// What a stage answers a message with: what reaches the sink, and, for a step, the
+/// watermark the step began from (the stage that gated on its own reports it).
+#[derive(Default)]
+pub(crate) struct Applied {
+    pub changes: Vec<Changes>,
+    pub began: Option<i64>,
 }
 
 impl Op {
@@ -556,7 +572,10 @@ pub struct Stage {
     /// [`closes_merge`]).
     merge_closes: Vec<bool>,
     /// The watermark the pipeline has seen; rows behind it are late for windows.
-    watermark: i64,
+    /// The watermark the stage holds, if it reads one. A stage before the first window has
+    /// none: it cannot know which of its rows survive to the window, so what it receives and
+    /// sends about the watermark it passes on untouched.
+    watermark: Option<i64>,
     /// Rows windows dropped because their window had already closed.
     late_rows: u64,
     /// A join of continuously updated results: its sides run side by side from the
@@ -594,11 +613,9 @@ pub struct Stage {
     /// Why this pipeline's steps run as one batch instead of chunks, when a key cannot
     /// be read from the rows that make it due. The job logs it at start.
     one_chunk: Option<String>,
-    /// The watermark from before an unfinished step to [`Self::watermark`], from the
-    /// step's plan until it ends (including while it is parked across a checkpoint).
-    /// In memory only: after a restart the drain re-plans with `before = MIN`, which
-    /// gives the same rows.
-    step_before: Option<i64>,
+    /// Whether an operator of this stage reads the watermark (a window, a GROUP BY of
+    /// windows, a GROUP BY): only such a stage holds one.
+    reads: bool,
     /// Where this stage's operators end: the operators from here on belong to the stages
     /// after it (see [`physical`]), and what reaches them is sent as messages ([`Msg`]).
     stage_end: usize,
@@ -1248,7 +1265,7 @@ impl<'a> Step<'a> {
     }
 
     /// Give the work the step has taken but not run back to its operators, leaving the
-    /// pipeline's `step_before` set, so a checkpoint stores it and `advance` to the same
+    /// pipeline's step state kept (in memory only), so `advance` to the same
     /// watermark resumes the step. Called only between chunks.
     pub fn park(self) -> Result<()> {
         match self.kind {
@@ -1597,7 +1614,7 @@ impl Stage {
             not_null,
             definitions,
             merge_closes,
-            watermark: i64::MIN,
+            watermark: Some(i64::MIN),
             late_rows: 0,
             join: builder.join.take(),
             side: false,
@@ -1611,7 +1628,7 @@ impl Stage {
             largest: 0,
             in_step: false,
             one_chunk: None,
-            step_before: None,
+            reads: true,
             stage_end,
             stage_start: 0,
             outbox: Vec::new(),
@@ -1620,6 +1637,8 @@ impl Stage {
             take_calls: 0,
         };
         pipeline.set_insert("0.0".to_string());
+        let whole = 0..pipeline.ops.len();
+        pipeline.set_range(whole);
         // A GROUP BY's stored state is read through everything after it (its last-sent
         // rows are in the format of the operators that follow), and a join's through the
         // join's shape, so its definition covers the whole query, and the MERGE that
@@ -2164,29 +2183,81 @@ impl Stage {
     /// watermark field it set, the advance of the watermark it made (this stage advances its
     /// own operators then, taking what is due and nothing else), or a GROUP BY's changes
     /// for the GROUP BY over them that begins this stage. What reaches the sink comes back.
-    pub(crate) fn apply(&mut self, message: Msg, store: &mut StateStore) -> Result<Vec<Changes>> {
+    pub(crate) fn apply(&mut self, message: Msg, store: &mut StateStore) -> Result<Applied> {
+        let mut applied = Applied::default();
         match message {
-            Msg::Rows(rows) => self.run_from(self.stage_start, rows, store),
+            Msg::Rows(rows) => applied.changes = self.run_from(self.stage_start, rows, store)?,
             Msg::Mark(watermark) => {
-                self.set_watermark(watermark);
-                Ok(Vec::new())
+                if self.reads {
+                    self.set_watermark(watermark);
+                } else if self.is_cut() {
+                    self.outbox.push(Msg::Mark(watermark));
+                }
+            }
+            Msg::Rewind(watermark) => {
+                if self.reads {
+                    self.rewind_watermark(watermark);
+                } else if self.is_cut() {
+                    self.outbox.push(Msg::Rewind(watermark));
+                }
             }
             Msg::Advance { watermark, before } => {
-                let mut out = Vec::new();
-                for i in self.stage_start..self.stage_end {
-                    self.advance_op(i, watermark, before, store, &mut out)?;
+                if self.reads {
+                    for i in self.stage_start..self.stage_end {
+                        self.advance_op(i, watermark, before, store, &mut applied.changes)?;
+                    }
                 }
                 if self.is_cut() {
                     self.outbox.push(Msg::Advance { watermark, before });
                 }
-                Ok(out)
+            }
+            Msg::Reach { watermark } => {
+                if self.reads {
+                    applied.changes = self.advance_from(self.stage_start, watermark, store)?;
+                } else if self.is_cut() {
+                    self.outbox.push(Msg::Reach { watermark });
+                }
             }
             Msg::Step { watermark, before } => {
-                self.begin_step(watermark, before);
-                Ok(Vec::new())
+                let began = match before {
+                    Some(before) => Some(before),
+                    None if !self.reads => None,
+                    None => {
+                        let held = self.wm();
+                        (watermark > held).then_some(held)
+                    }
+                };
+                match (before, began) {
+                    // A stage that holds no watermark passes the step on untouched.
+                    (None, None) if !self.reads => {
+                        if self.is_cut() {
+                            self.outbox.push(Msg::Step {
+                                watermark,
+                                before: None,
+                            });
+                        }
+                    }
+                    // The stage's own gate: at or below its watermark there is nothing to do.
+                    (None, None) => {}
+                    (_, Some(before)) => {
+                        if self.reads {
+                            debug_assert!(watermark >= self.wm(), "a step lowers a stage's watermark");
+                            self.watermark = Some(watermark);
+                        }
+                        if self.is_cut() {
+                            self.outbox.push(Msg::Step {
+                                watermark,
+                                before: Some(before),
+                            });
+                        }
+                        applied.began = Some(before);
+                    }
+                    (Some(_), None) => unreachable!("a step that began has its before"),
+                }
             }
-            Msg::Updates(updates) => Ok(self.enter_updates(updates, store)?.into_iter().collect()),
+            Msg::Updates(updates) => applied.changes = self.enter_updates(updates, store)?.into_iter().collect(),
         }
+        Ok(applied)
     }
 
     /// A GROUP BY's changes arrive at the GROUP BY over them, which begins this stage.
@@ -2200,25 +2271,14 @@ impl Stage {
         self.finish_group(j, evaluated, store)
     }
 
-    /// A step to `watermark` begins: the stage holds it (directly: the stages after it are
-    /// told by the message) and the watermark the step began from.
-    fn begin_step(&mut self, watermark: i64, before: i64) {
-        self.watermark = watermark;
-        self.step_before = Some(before);
-        if self.is_cut() {
-            self.outbox.push(Msg::Step { watermark, before });
-        }
-    }
-
     /// Run the operators `range` of the list in this stage.
     fn set_range(&mut self, range: Range<usize>) {
         self.stage_start = range.start;
         self.stage_end = range.end;
-    }
-
-    /// Whether a window or a GROUP BY of windows is among this stage's operators.
-    pub(crate) fn buffers_here(&self) -> bool {
-        self.ops[self.stage_start..self.stage_end].iter().any(Op::buffers)
+        self.reads = self.ops[range]
+            .iter()
+            .any(|op| matches!(op, Op::Window(_) | Op::GroupBy(_) | Op::Group(_)));
+        self.watermark = self.reads.then(|| self.watermark.unwrap_or(i64::MIN));
     }
 
     /// Whether the stages after this one have time-driven work the stage must send every rise
@@ -2244,17 +2304,30 @@ impl Stage {
         !buffering.is_empty() && !buffering.iter().all(|&i| self.merge_closes[i])
     }
 
-    /// The watermark the stage holds.
-    fn wm(&self) -> i64 {
-        self.watermark
+    /// The watermark the stage holds: only a stage that reads one is asked.
+    pub(crate) fn wm(&self) -> i64 {
+        self.watermark.expect("a stage that reads the watermark holds one")
     }
 
-    /// Set the watermark field, as main assigns its single one; the stages after this one
-    /// are told, in order with the rows sent them.
+    /// Raise the watermark field, as main assigns its single one; the stages after this one
+    /// are told, in order with the rows sent them. A field is never lowered this way.
     fn set_watermark(&mut self, watermark: i64) {
-        self.watermark = watermark;
+        debug_assert!(
+            watermark >= self.wm(),
+            "a watermark was lowered: {watermark} below {}",
+            self.wm()
+        );
+        self.watermark = Some(watermark);
         if self.is_cut() {
             self.outbox.push(Msg::Mark(watermark));
+        }
+    }
+
+    /// Set the field back, at the end of a scoped set: the only place main lowers it.
+    fn rewind_watermark(&mut self, watermark: i64) {
+        self.watermark = Some(watermark);
+        if self.is_cut() {
+            self.outbox.push(Msg::Rewind(watermark));
         }
     }
 
@@ -2359,16 +2432,6 @@ impl Stage {
     fn saw(&mut self, rows: usize) {
         if self.in_step {
             self.largest = self.largest.max(rows);
-        }
-    }
-
-    /// End the step: a later `advance` starts a new one, and none is parked.
-    fn end_step(&mut self) {
-        self.step_before = None;
-        if let Some(join) = &mut self.join {
-            for side in join.all_stages_mut() {
-                side.end_step();
-            }
         }
     }
 
@@ -2803,7 +2866,7 @@ impl Stage {
         };
         self.saw(batch.num_rows());
         let saved = self.wm();
-        self.set_watermark(last);
+        self.rewind_watermark(last);
         let rows = Rows {
             batch,
             times: Some(times),
@@ -2820,7 +2883,7 @@ impl Stage {
                 before: replay_before,
             });
         }
-        self.set_watermark(saved);
+        self.rewind_watermark(saved);
         Ok(out)
     }
 
@@ -3141,7 +3204,7 @@ impl Stage {
                             sent = watermark;
                         }
                     }
-                    self.watermark = seen;
+                    self.watermark = Some(seen);
                 } else {
                     self.set_watermark(seen);
                 }
@@ -3179,7 +3242,7 @@ impl Stage {
                     let sent = self.wm();
                     if watermark > sent {
                         self.send_rise(watermark, sent);
-                        self.watermark = watermark;
+                        self.watermark = Some(watermark);
                     }
                 } else {
                     self.set_watermark(self.wm().max(watermark));
@@ -4261,7 +4324,7 @@ impl Builder<'_> {
             not_null: Vec::new(),
             definitions: builder.definitions,
             merge_closes,
-            watermark: i64::MIN,
+            watermark: Some(i64::MIN),
             late_rows: 0,
             join: None,
             side: true,
@@ -4275,7 +4338,7 @@ impl Builder<'_> {
             largest: 0,
             in_step: false,
             one_chunk: None,
-            step_before: None,
+            reads: true,
             stage_end,
             stage_start: 0,
             outbox: Vec::new(),
@@ -4283,6 +4346,8 @@ impl Builder<'_> {
             #[cfg(test)]
             take_calls: 0,
         };
+        let whole = 0..side.ops.len();
+        side.set_range(whole);
         side.read_by_join(plan.schema().as_arrow())?;
         side.plan_step_chunks();
         Ok((source, side))

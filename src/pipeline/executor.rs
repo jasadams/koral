@@ -26,6 +26,12 @@ pub struct Pipeline {
     /// Changes sent to two owners as two halves.
     halves: u64,
     plan: physical::Plan,
+    /// The step in progress (to which watermark, from which), kept across a park.
+    step: Option<(i64, i64)>,
+    /// The same for each join side's lane.
+    lane_steps: Vec<Option<(i64, i64)>>,
+    /// What the last step message reported back: the watermark the step began from.
+    began: Option<i64>,
 }
 
 impl Pipeline {
@@ -132,6 +138,7 @@ impl Pipeline {
             stages[0].sink
         );
         let insert = stages[0].insert.clone();
+        let sides = stages[0].join.as_ref().map_or(0, |join| join.sides.len());
         let mut pipeline = Pipeline {
             source: stages[0].source.clone(),
             sink: stages[0].sink.clone(),
@@ -140,6 +147,9 @@ impl Pipeline {
             owners: extra,
             halves: 0,
             plan: planned,
+            step: None,
+            lane_steps: vec![None; sides],
+            began: None,
         };
         pipeline.mark_time_driven();
         Ok((pipeline, used))
@@ -155,6 +165,7 @@ impl Pipeline {
     ) -> Result<Pipeline> {
         let (head, _) = Stage::build_whole(state, job, plan, sink)?;
         let planned = physical::plan(&head);
+        let sides = head.join.as_ref().map_or(0, |join| join.sides.len());
         Ok(Pipeline {
             source: head.source.clone(),
             sink: head.sink.clone(),
@@ -163,6 +174,9 @@ impl Pipeline {
             owners: vec![Vec::new()],
             halves: 0,
             plan: planned,
+            step: None,
+            lane_steps: vec![None; sides],
+            began: None,
         })
     }
 
@@ -364,6 +378,14 @@ impl Pipeline {
         Ok(out)
     }
 
+    /// Give a message to the first stage of a chain, as if the stage before it had sent it,
+    /// and deliver what it sends on.
+    fn feed(&mut self, lane: Option<usize>, message: Msg, store: &mut StateStore) -> Result<Vec<Changes>> {
+        let mut out = self.apply_at(lane, 0, message, store)?;
+        out.extend(self.deliver(lane, 0, store)?);
+        Ok(out)
+    }
+
     /// Give a message to a stage; a stage run as several owners splits a GROUP BY's changes
     /// between them, in turn, and every owner follows the watermark.
     fn apply_at(
@@ -374,7 +396,11 @@ impl Pipeline {
         store: &mut StateStore,
     ) -> Result<Vec<Changes>> {
         if lane.is_some() || self.owners[depth].is_empty() {
-            return self.stage_at(lane, depth).apply(message, store);
+            let applied = self.stage_at(lane, depth).apply(message, store)?;
+            if applied.began.is_some() {
+                self.began = applied.began;
+            }
+            return Ok(applied.changes);
         }
         match message {
             Msg::Updates(updates) => {
@@ -409,13 +435,15 @@ impl Pipeline {
                     deleted: Some(deleted),
                 }])
             }
-            message @ (Msg::Mark(_) | Msg::Advance { .. } | Msg::Step { .. }) => {
-                let mut out = Vec::new();
+            message @ (Msg::Mark(_) | Msg::Rewind(_) | Msg::Reach { .. } | Msg::Advance { .. } | Msg::Step { .. }) => {
                 for owner in &mut self.owners[depth] {
                     owner.apply(clone_message(&message), store)?;
                 }
-                out.extend(self.stages[depth].apply(message, store)?);
-                Ok(out)
+                let applied = self.stages[depth].apply(message, store)?;
+                if applied.began.is_some() {
+                    self.began = applied.began;
+                }
+                Ok(applied.changes)
             }
             Msg::Rows(_) => bail!("a stage run as several owners takes changes, not rows"),
         }
@@ -435,43 +463,12 @@ impl Pipeline {
             out.extend(self.deliver(None, 0, store)?);
             out
         };
-        self.sync_upstream_fields();
         self.assert_watermarks();
         self.stages[0].merge(changes, store)
     }
 
-    /// Set the field of the stages before the first one that buffers to that stage's. A stage
-    /// that sends rows on cannot know which of them a later stage drops before its window, so
-    /// it cannot tell what main's single field (raised only by the rows that reach the window)
-    /// is; the stages before the window hold nothing that reads it, so the executor, which
-    /// delivered the rows, sets them after each delivery.
-    fn sync_upstream_fields(&mut self) {
-        match self.stages[0].join.as_mut() {
-            Some(join) => {
-                for s in 0..join.sides.len() {
-                    let len = join.lane_len(s);
-                    let first = (0..len).find(|&d| join.lane_stage(s, d).buffers_here());
-                    if let Some(first) = first {
-                        let at = join.lane_stage(s, first).wm();
-                        for d in 0..first {
-                            join.lane_stage_mut(s, d).watermark = at;
-                        }
-                    }
-                }
-            }
-            None => {
-                if let Some(first) = self.stages.iter().position(Stage::buffers_here) {
-                    let at = self.stages[first].wm();
-                    for stage in &mut self.stages[..first] {
-                        stage.watermark = at;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Every stage of a chain, and of a join side's lane, holds the watermark one list's
-    /// single field would: the same one, whatever its operators.
+    /// Every stage that holds a watermark (one that reads it), of a chain and of a join side's
+    /// lane, holds the one main's single field would.
     pub(crate) fn assert_watermarks(&self) {
         if cfg!(debug_assertions) {
             for chain in self.watermark_fields() {
@@ -485,14 +482,18 @@ impl Pipeline {
         }
     }
 
-    /// The watermark every stage holds: one list per chain (the stages of the main chain,
-    /// or each side's lane).
+    /// The watermark every stage that holds one has: one list per chain (the stages of the
+    /// main chain, or each side's lane).
     pub(crate) fn watermark_fields(&self) -> Vec<Vec<i64>> {
         match self.stages[0].join.as_ref() {
             Some(join) => (0..join.sides.len())
-                .map(|s| (0..join.lane_len(s)).map(|d| join.lane_stage(s, d).wm()).collect())
+                .map(|s| {
+                    (0..join.lane_len(s))
+                        .filter_map(|d| join.lane_stage(s, d).watermark)
+                        .collect()
+                })
                 .collect(),
-            None => vec![self.stages.iter().map(Stage::wm).collect()],
+            None => vec![self.stages.iter().filter_map(|stage| stage.watermark).collect()],
         }
     }
 
@@ -522,25 +523,30 @@ impl Pipeline {
                 kind,
             });
         }
-        let before = match self.stages[0].step_before {
-            Some(before) => {
-                ensure!(
-                    watermark == self.stages[0].wm(),
-                    "a step to {} was resumed at {watermark}",
-                    self.stages[0].wm()
-                );
+        let before = match self.step {
+            Some((at, before)) => {
+                ensure!(at == watermark, "a step to {at} was resumed at {watermark}");
                 before
             }
             None => {
-                let seen = self.stages[0].wm();
-                if watermark <= seen {
-                    return Ok(Step::nothing(self, store, watermark));
+                // The step begins in the first stage that reads the watermark, which gates on
+                // its own and reports the watermark it began from; none, if there is nothing to do.
+                self.began = None;
+                self.feed(
+                    None,
+                    Msg::Step {
+                        watermark,
+                        before: None,
+                    },
+                    store,
+                )?;
+                match self.began.take() {
+                    Some(before) => {
+                        self.step = Some((watermark, before));
+                        before
+                    }
+                    None => return Ok(Step::nothing(self, store, watermark)),
                 }
-                let before = seen;
-                // The step begins in the first stage, which tells the stages after it.
-                self.stages[0].begin_step(watermark, before);
-                self.deliver(None, 0, store)?;
-                before
             }
         };
         Ok(Step {
@@ -563,25 +569,28 @@ impl Pipeline {
         let sides = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
         let mut taken: Vec<(usize, i64, Vec<TakenWork>)> = Vec::new();
         for s in 0..sides {
-            let first = self.stage_at(Some(s), 0);
-            let before = match first.step_before {
-                Some(before) => {
-                    ensure!(
-                        watermark == first.wm(),
-                        "a side's step to {} was resumed at {watermark}",
-                        first.wm()
-                    );
+            let before = match self.lane_steps[s] {
+                Some((at, before)) => {
+                    ensure!(at == watermark, "a side's step to {at} was resumed at {watermark}");
                     before
                 }
                 None => {
-                    let seen = first.wm();
-                    if watermark <= seen {
-                        continue;
+                    self.began = None;
+                    self.feed(
+                        Some(s),
+                        Msg::Step {
+                            watermark,
+                            before: None,
+                        },
+                        store,
+                    )?;
+                    match self.began.take() {
+                        Some(before) => {
+                            self.lane_steps[s] = Some((watermark, before));
+                            before
+                        }
+                        None => continue,
                     }
-                    // The step begins in the lane's first stage, which tells the stages after it.
-                    first.begin_step(watermark, seen);
-                    self.deliver(Some(s), 0, store)?;
-                    seen
                 }
             };
             // Every operator's work for the step, so the chunk loop can give a chunk's
@@ -638,22 +647,19 @@ impl Pipeline {
         })
     }
 
-    /// The one-batch form of a step: advance the first stage's operators, which sends the
-    /// advance on to the stages after it, each of which advances its own as it gets it.
+    /// The one-batch form of a step: reach the watermark in the first stage that reads it,
+    /// which sends the advance on to the stages after it, each of which advances its own as it
+    /// gets it.
     pub(crate) fn advance_one(&mut self, watermark: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
         if self.stages[0].join.is_some() {
             let sides = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
             for s in 0..sides {
-                self.stage_at(Some(s), 0).advance_from(0, watermark, store)?;
-                self.deliver(Some(s), 0, store)?;
+                self.feed(Some(s), Msg::Reach { watermark }, store)?;
             }
-            self.sync_upstream_fields();
             self.assert_watermarks();
             return self.stages[0].join_step(store);
         }
-        let mut out = self.stages[0].advance_from(0, watermark, store)?;
-        out.extend(self.deliver(None, 0, store)?);
-        self.sync_upstream_fields();
+        let out = self.feed(None, Msg::Reach { watermark }, store)?;
         self.assert_watermarks();
         Ok(out)
     }
@@ -691,9 +697,8 @@ impl Pipeline {
     }
 
     pub(crate) fn end_step(&mut self) {
-        for stage in self.every_stage_mut() {
-            stage.end_step();
-        }
+        self.step = None;
+        self.lane_steps.iter_mut().for_each(|step| *step = None);
     }
 
     pub(crate) fn join_step(&mut self, store: &mut StateStore) -> Result<Vec<Changes>> {
@@ -735,7 +740,7 @@ impl Pipeline {
 
     #[cfg(test)]
     pub(crate) fn wm(&self) -> i64 {
-        self.stages[0].wm()
+        self.watermark_fields()[0][0]
     }
 
     #[cfg(test)]
@@ -792,6 +797,8 @@ impl Pipeline {
 fn clone_message(message: &Msg) -> Msg {
     match message {
         Msg::Mark(w) => Msg::Mark(*w),
+        Msg::Rewind(w) => Msg::Rewind(*w),
+        Msg::Reach { watermark } => Msg::Reach { watermark: *watermark },
         Msg::Advance { watermark, before } => Msg::Advance {
             watermark: *watermark,
             before: *before,
