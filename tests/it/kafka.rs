@@ -77,16 +77,26 @@ fn script(input: &str, output: &str, bounded: bool) -> String {
     )
 }
 
+/// The cores a test's job runs on: `KORAL_TEST_CORES` when set (the suite runs at 1, at 4
+/// and at the machine's cores), else every core.
+pub(crate) fn test_cores() -> usize {
+    match std::env::var("KORAL_TEST_CORES") {
+        Ok(cores) => cores.parse().expect("KORAL_TEST_CORES is a number of cores"),
+        Err(_) => std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1),
+    }
+}
+
 pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfig {
     koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(interval_ms),
         group_cache: koral::group::CACHE_GROUPS,
-        cores: std::thread::available_parallelism()
-            .map(|cores| cores.get())
-            .unwrap_or(1),
+        cores: crate::kafka::test_cores(),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
         key_group_owners: 1,
+        channel_capacity: 2,
     }
 }
 

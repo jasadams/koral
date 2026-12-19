@@ -5,6 +5,7 @@
 //! continuously over Kafka, keeping its source positions in checkpoints.
 
 pub mod clock;
+mod codec;
 pub mod connector;
 pub mod distinct;
 pub mod event_time;
@@ -17,6 +18,7 @@ pub mod keygroup;
 pub mod merge;
 pub mod native;
 pub mod pipeline;
+mod runtime;
 pub mod sql;
 pub mod state;
 pub mod window;

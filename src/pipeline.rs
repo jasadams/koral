@@ -1257,6 +1257,11 @@ impl<'a> Step<'a> {
 }
 
 impl<'a> Step<'a> {
+    /// What the pipeline's last stage sent on while the step ran, for the stage after it.
+    pub fn take_exported(&mut self) -> Vec<Msg> {
+        self.pipeline.take_exported()
+    }
+
     /// Whether the step can stop between chunks and be planned again later from its
     /// operators' state: a pipeline's own step and a join's can; a one-batch step and a
     /// re-emit cannot.

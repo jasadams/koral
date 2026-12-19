@@ -600,6 +600,40 @@ pub struct Updates {
 }
 
 impl Updates {
+    /// The changes as bytes, which [`Self::decode`] reads back.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        use crate::codec::{put_batch, put_bools, put_bytes, put_i64s};
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
+        for key in &self.keys {
+            put_bytes(&mut out, key);
+        }
+        put_batch(&mut out, &self.new)?;
+        put_bools(&mut out, &self.deleted)?;
+        put_batch(&mut out, &self.old)?;
+        put_bools(&mut out, &self.had_old)?;
+        put_i64s(&mut out, Some(&self.times))?;
+        Ok(out)
+    }
+
+    pub fn decode(mut bytes: &[u8]) -> Result<Updates> {
+        use crate::codec::{get_batch, get_bools, get_bytes, get_i64s, take};
+        let input = &mut bytes;
+        let count = u64::from_le_bytes(take(input, 8)?.try_into()?) as usize;
+        let mut keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            keys.push(Key::from(get_bytes(input)?));
+        }
+        Ok(Updates {
+            keys,
+            new: get_batch(input)?,
+            deleted: get_bools(input)?,
+            old: get_batch(input)?,
+            had_old: get_bools(input)?,
+            times: get_i64s(input)?.ok_or_else(|| anyhow!("stored changes have no times"))?,
+        })
+    }
+
     /// Whether there are no changes.
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()

@@ -1,0 +1,471 @@
+//! A keyed stage instance: one thread that reads a channel from each upstream instance,
+//! runs its stage's operators on what arrives, and sends what they make to the next
+//! stage's channel or to a sink.
+//!
+//! What it reads goes through the watermark valve into a queue of *segment messages* (the
+//! stash), which it runs in order. Normally the queue holds one channel item's messages
+//! for a moment. A step can run for minutes, though, and while it runs the instance reads
+//! no channel, so a checkpoint's barriers could not reach it: when one is pending, the
+//! instance parks the step between chunks, reads every channel up to its barrier into the
+//! same queue, and cuts the checkpoint with the queue stored. After the commit it resumes
+//! the step and then runs the queue (see [`super::stash`]).
+
+use super::valve::Valve;
+use super::{Ack, Control, Event, Item, Report, Wires, emit, flush, hand, stash};
+use crate::connector::KafkaSink;
+use crate::pipeline::{Changes, Msg, Pipeline};
+use crate::state::StateStore;
+use anyhow::{Result, bail};
+use crossbeam_channel::{Receiver, Sender};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+pub(crate) struct KeyedInstance {
+    pub id: usize,
+    pub segment: Pipeline,
+    pub store: StateStore,
+    /// One channel from each upstream instance.
+    pub inputs: Vec<Receiver<Item>>,
+    /// The next stage's channel; none for the last stage of its INSERT.
+    pub out: Option<Sender<Item>>,
+    /// The writer of the INSERT's sink this instance hands rows to: set for the last stage.
+    pub sink: Option<Arc<KafkaSink>>,
+    /// The instance watermark of the last checkpoint: its channels' watermarks start here.
+    pub start: i64,
+    /// Where a checkpoint stores the instance watermark.
+    pub watermark_key: String,
+    /// What the last checkpoint stored of the input read ahead of a parked step, by sequence
+    /// number, still to run.
+    pub stash: Vec<(u64, Msg)>,
+    /// The meta key prefix of the stored stash: the sequence number follows.
+    pub stash_prefix: String,
+    pub control: Receiver<Control>,
+    pub wires: Wires,
+}
+
+/// What the thread is doing with its inputs.
+struct Run {
+    valve: Valve,
+    /// The highest instance watermark this instance has seen, which a checkpoint stores.
+    seen: i64,
+    /// Channels whose barrier of the checkpoint under way has arrived.
+    blocked: Vec<bool>,
+    /// Channels whose upstream instance has left. It leaves for the end of the job, or
+    /// because it failed, which the coordinator learns from the instance itself.
+    closed: Vec<bool>,
+    /// The epoch of the barriers that have arrived.
+    barrier: Option<u64>,
+    /// What to run, in order: valve-judged messages for the segment, each with a sequence
+    /// number that names it in a checkpoint.
+    stash: VecDeque<(u64, Msg)>,
+    /// The sequence numbers the last checkpoint stored.
+    stored: BTreeSet<u64>,
+    next_seq: u64,
+    /// The last epoch this instance cut.
+    cut_epoch: u64,
+    report: Report,
+}
+
+impl KeyedInstance {
+    pub(crate) fn run(&mut self) -> Result<Report> {
+        let stash: VecDeque<(u64, Msg)> = std::mem::take(&mut self.stash).into();
+        let mut run = Run {
+            valve: Valve::new(self.inputs.len(), self.start),
+            seen: self.start,
+            blocked: vec![false; self.inputs.len()],
+            closed: vec![false; self.inputs.len()],
+            barrier: None,
+            stored: stash.iter().map(|(seq, _)| *seq).collect(),
+            next_seq: stash.back().map_or(0, |(seq, _)| seq + 1),
+            stash,
+            cut_epoch: 0,
+            report: Report::default(),
+        };
+        loop {
+            // Channels with a barrier in are not read until the checkpoint is cut.
+            let mut select = crossbeam_channel::Select::new();
+            let mut open = Vec::new();
+            for (c, input) in self.inputs.iter().enumerate() {
+                if !run.blocked[c] && !run.closed[c] {
+                    select.recv(input);
+                    open.push(c);
+                }
+            }
+            let control_at = select.recv(&self.control);
+            let cancel_at = select.recv(&self.wires.cancel.channel);
+            let operation = select.select();
+            let index = operation.index();
+            if index == cancel_at {
+                let _ = operation.recv(&self.wires.cancel.channel);
+                bail!("the job is stopping");
+            }
+            if index == control_at {
+                let Ok(control) = operation.recv(&self.control) else {
+                    bail!("the coordinator is gone");
+                };
+                if self.on_control(control, &mut run)? {
+                    return Ok(run.report);
+                }
+                continue;
+            }
+            let c = open[index];
+            let Ok(item) = operation.recv(&self.inputs[c]) else {
+                run.closed[c] = true;
+                continue;
+            };
+            self.on_item(c, item, &mut run)?;
+        }
+    }
+
+    /// Returns true when the job is over.
+    fn on_control(&mut self, control: Control, run: &mut Run) -> Result<bool> {
+        match control {
+            Control::Reemit(keys) => {
+                if !keys.is_empty() {
+                    let Some(sink) = self.sink.clone() else {
+                        bail!("keys were logged for a stage that has no sink");
+                    };
+                    let mut step = self.segment.reemit(keys, &mut self.store)?;
+                    while let Some(chunk) = step.chunk()? {
+                        hand(&sink, &chunk, &mut run.report, &self.wires)?;
+                    }
+                    flush(&self.wires, &[sink])?;
+                }
+                self.wires.event(Event::Reemitted);
+            }
+            Control::Drain(target) => {
+                // Finish the step the checkpoint left unfinished, then run the input it
+                // stored.
+                if let Some(watermark) = target {
+                    run.seen = run.seen.max(watermark);
+                    self.run_step(watermark, run)?;
+                }
+                self.run_stash(run)?;
+                self.wires.event(Event::Drained);
+            }
+            Control::Complete(epoch) => self.store.complete(epoch)?,
+            Control::Shutdown => {
+                run.report.largest_step_batch = self.segment.largest_step_batch();
+                run.report.half_changes = self.segment.half_changes();
+                return Ok(true);
+            }
+            Control::Start | Control::Trigger(_) | Control::Stop => {
+                bail!("a keyed instance was sent a control for sources")
+            }
+        }
+        Ok(false)
+    }
+
+    fn on_item(&mut self, c: usize, item: Item, run: &mut Run) -> Result<()> {
+        match item {
+            Item::Msgs(messages) => {
+                for message in messages {
+                    self.read(c, message, run);
+                }
+                self.run_stash(run)?;
+                self.export_and_check(run)?;
+            }
+            Item::Barrier(epoch) => {
+                run.blocked[c] = true;
+                run.barrier = Some(epoch);
+                if self.aligned(run) {
+                    self.cut(epoch, None, run)?;
+                }
+            }
+            Item::Idle => run.valve.set_idle(c, true),
+        }
+        Ok(())
+    }
+
+    fn aligned(&self, run: &Run) -> bool {
+        run.blocked.iter().zip(&run.closed).all(|(b, closed)| *b || *closed)
+    }
+
+    /// Take in a message of channel `c`: the valve updates, and the message the segment
+    /// will run is queued, judged as it stands now.
+    fn read(&mut self, c: usize, message: Msg, run: &mut Run) {
+        let message = match message {
+            Msg::Rows(mut rows) => {
+                run.valve.judge(c, &mut rows);
+                Msg::Rows(rows)
+            }
+            Msg::Mark(w) | Msg::Rewind(w) if run.valve.single() => {
+                // One channel: what the stage before sent, untouched.
+                if matches!(message, Msg::Mark(_)) {
+                    Msg::Mark(w)
+                } else {
+                    Msg::Rewind(w)
+                }
+            }
+            Msg::Mark(w) | Msg::Rewind(w) => {
+                let held = run.valve.instance();
+                run.valve.set(c, w);
+                let target = run.valve.instance();
+                if target >= held {
+                    Msg::Mark(target)
+                } else {
+                    Msg::Rewind(target)
+                }
+            }
+            Msg::Step {
+                watermark,
+                before: None,
+            } => {
+                run.valve.reach(c, watermark);
+                let target = run.valve.instance();
+                run.seen = run.seen.max(target);
+                Msg::Step {
+                    watermark: target,
+                    before: None,
+                }
+            }
+            Msg::Reach { watermark } => {
+                run.valve.reach(c, watermark);
+                let target = run.valve.instance();
+                run.seen = run.seen.max(target);
+                Msg::Reach { watermark: target }
+            }
+            other => other,
+        };
+        let seq = run.next_seq;
+        run.next_seq += 1;
+        run.stash.push_back((seq, message));
+    }
+
+    /// Run the queued messages in order.
+    fn run_stash(&mut self, run: &mut Run) -> Result<()> {
+        while let Some((_, message)) = run.stash.pop_front() {
+            self.apply(message, run)?;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, message: Msg, run: &mut Run) -> Result<()> {
+        match message {
+            Msg::Rows(rows) => {
+                // A join of results runs its sides' stages itself, from the source's rows.
+                let out = if self.segment.is_join() {
+                    self.segment.process(rows, &mut self.store)?
+                } else {
+                    self.segment.receive(Msg::Rows(rows), &mut self.store)?
+                };
+                self.emit(&out, run)?;
+            }
+            Msg::Step {
+                watermark,
+                before: None,
+            } => {
+                if self.segment.is_join() || self.segment.begin_step(watermark, None, &mut self.store)?.is_some() {
+                    self.run_step(watermark, run)?;
+                }
+            }
+            Msg::Step {
+                watermark,
+                before: Some(before),
+            } => {
+                self.segment.begin_step(watermark, Some(before), &mut self.store)?;
+            }
+            Msg::Advance { watermark, before } => {
+                if self.segment.steps_unchunked() {
+                    let out = self
+                        .segment
+                        .receive(Msg::Advance { watermark, before }, &mut self.store)?;
+                    self.emit(&out, run)?;
+                } else {
+                    self.run_step(watermark, run)?;
+                }
+            }
+            Msg::Reach { watermark } if self.segment.is_join() => self.run_step(watermark, run)?,
+            other => {
+                let out = self.segment.receive(other, &mut self.store)?;
+                self.emit(&out, run)?;
+            }
+        }
+        self.export()
+    }
+
+    /// Hand a message's rows to the sink.
+    fn emit(&mut self, out: &[Changes], run: &mut Run) -> Result<()> {
+        emit(
+            &mut self.segment,
+            self.sink.as_deref(),
+            out,
+            &mut self.store,
+            &mut run.report,
+            &self.wires,
+        )
+    }
+
+    /// Send what the segment sent on, and say if a GROUP BY is over its cache share.
+    fn export_and_check(&mut self, _run: &mut Run) -> Result<()> {
+        self.export()?;
+        self.ask_for_a_checkpoint_if_over_capacity();
+        Ok(())
+    }
+
+    fn ask_for_a_checkpoint_if_over_capacity(&self) {
+        if self.segment.over_capacity() && !self.wires.flags.early.swap(true, Ordering::AcqRel) {
+            self.wires.event(Event::Early);
+        }
+    }
+
+    fn export(&mut self) -> Result<()> {
+        let messages = self.segment.take_exported();
+        if messages.is_empty() {
+            return Ok(());
+        }
+        match &self.out {
+            Some(out) => self.wires.send(out, Item::Msgs(messages)),
+            None => bail!("the last stage of an INSERT sent messages on"),
+        }
+    }
+
+    /// Run the step to `watermark` that has begun (or begin it), in chunks, each handed on
+    /// before the next is computed. A pending checkpoint parks the step between chunks.
+    fn run_step(&mut self, watermark: i64, run: &mut Run) -> Result<()> {
+        let flags = self.wires.flags.clone();
+        loop {
+            let mut step = self.segment.advance(watermark, &mut self.store)?;
+            let mut parked = false;
+            while let Some(chunk) = step.chunk()? {
+                run.report.most_groups_in_memory = run.report.most_groups_in_memory.max(step.groups_in_memory());
+                run.report.most_pending_writes = run.report.most_pending_writes.max(step.pending_writes());
+                self.wires.dirty();
+                if let Some(sink) = &self.sink {
+                    hand(sink, &chunk, &mut run.report, &self.wires)?;
+                }
+                let messages = step.take_exported();
+                if !messages.is_empty() {
+                    match &self.out {
+                        Some(out) => self.wires.send(out, Item::Msgs(messages))?,
+                        None => bail!("the last stage of an INSERT sent messages on"),
+                    }
+                }
+                if step.can_park() {
+                    // A GROUP BY over its cache share parks the step at once and asks for
+                    // a checkpoint, which trims it; so does a checkpoint pending.
+                    let over = step.over_capacity();
+                    if over && !flags.early.swap(true, Ordering::AcqRel) {
+                        self.wires.event(Event::Early);
+                    }
+                    if over || flags.pending.load(Ordering::Acquire) > run.cut_epoch {
+                        step.park()?;
+                        parked = true;
+                        break;
+                    }
+                }
+            }
+            if !parked {
+                // The step's end is sent on as an advance.
+                return self.export();
+            }
+            tracing::info!(watermark, "a step is parked for a checkpoint");
+            let epoch = self.read_ahead(run)?;
+            self.cut(epoch, Some(watermark), run)?;
+        }
+    }
+
+    /// Read every channel up to its barrier, without running anything: what comes before
+    /// the barriers is queued behind what is already waiting. Returns the checkpoint's epoch.
+    fn read_ahead(&mut self, run: &mut Run) -> Result<u64> {
+        while !self.aligned(run) {
+            let mut select = crossbeam_channel::Select::new();
+            let mut open = Vec::new();
+            for (c, input) in self.inputs.iter().enumerate() {
+                if !run.blocked[c] && !run.closed[c] {
+                    select.recv(input);
+                    open.push(c);
+                }
+            }
+            let control_at = select.recv(&self.control);
+            let cancel_at = select.recv(&self.wires.cancel.channel);
+            let operation = select.select();
+            let index = operation.index();
+            if index == cancel_at {
+                let _ = operation.recv(&self.wires.cancel.channel);
+                bail!("the job is stopping");
+            }
+            if index == control_at {
+                let Ok(control) = operation.recv(&self.control) else {
+                    bail!("the coordinator is gone");
+                };
+                match control {
+                    Control::Complete(epoch) => self.store.complete(epoch)?,
+                    _ => bail!("an instance was sent a control that waits for the end of a checkpoint"),
+                }
+                continue;
+            }
+            let c = open[index];
+            match operation.recv(&self.inputs[c]) {
+                Err(_) => run.closed[c] = true,
+                Ok(Item::Msgs(messages)) => {
+                    for message in messages {
+                        self.read(c, message, run);
+                    }
+                }
+                Ok(Item::Barrier(epoch)) => {
+                    run.blocked[c] = true;
+                    run.barrier = Some(epoch);
+                }
+                Ok(Item::Idle) => run.valve.set_idle(c, true),
+            }
+        }
+        run.barrier
+            .ok_or_else(|| anyhow::anyhow!("a checkpoint was pending, but no barrier came"))
+    }
+
+    /// Every barrier of checkpoint `epoch` is in: flush, snapshot, freeze, pass the barrier
+    /// on and ack. `parked` is the watermark of the step it cut in the middle of, which the
+    /// instance's stored watermark then is (what it read ahead is stored with it).
+    fn cut(&mut self, epoch: u64, parked: Option<i64>, run: &mut Run) -> Result<()> {
+        // The coordinator completes an epoch before it triggers the next, so its message
+        // is already here when the next barrier is.
+        while let Ok(control) = self.control.try_recv() {
+            match control {
+                Control::Complete(done) => self.store.complete(done)?,
+                _ => bail!("an instance was sent a control that waits for the end of a checkpoint"),
+            }
+        }
+        if let Some(sink) = &self.sink {
+            flush(&self.wires, std::slice::from_ref(sink))?;
+        }
+        let mut meta = self.segment.snapshot(&mut self.store)?;
+        let stored_watermark = parked.unwrap_or(run.seen);
+        meta.push((
+            self.watermark_key.clone(),
+            serde_json::to_vec(&Some(stored_watermark).filter(|w| *w > i64::MIN))?,
+        ));
+        // What is queued is stored: new entries are written, and those that were run since
+        // the last checkpoint are removed.
+        let queued: BTreeSet<u64> = run.stash.iter().map(|(seq, _)| *seq).collect();
+        for (seq, message) in &run.stash {
+            if !run.stored.contains(seq) {
+                meta.push((format!("{}{seq:020}", self.stash_prefix), stash::encode(message)?));
+            }
+        }
+        let removed: Vec<String> = run
+            .stored
+            .difference(&queued)
+            .map(|seq| format!("{}{seq:020}", self.stash_prefix))
+            .collect();
+        run.stored = queued;
+        self.segment.forget_logged();
+        let frozen = self.store.freeze(epoch);
+        if let Some(out) = &self.out {
+            self.wires.send(out, Item::Barrier(epoch))?;
+        }
+        run.blocked.iter_mut().for_each(|b| *b = false);
+        run.barrier = None;
+        run.cut_epoch = epoch;
+        self.wires.event(Event::Ack(Box::new(Ack {
+            epoch,
+            frozen,
+            meta,
+            removed,
+            unfinished: parked.is_some() || !run.stash.is_empty(),
+            positions: Vec::new(),
+        })));
+        Ok(())
+    }
+}

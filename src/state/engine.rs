@@ -25,10 +25,12 @@ pub(super) type Hash = [u8; 16];
 /// What a checkpoint writes. Rows are real encoded keys: `None` deletes.
 pub(super) struct Changes<'a> {
     /// The rows of every writer: one overlay per instance, which never share a key.
-    pub rows: Vec<&'a HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>>,
+    pub rows: Vec<&'a super::Overlay>,
     pub offsets: &'a Offsets,
     pub layouts: &'a HashMap<String, String>,
     pub meta: &'a [(String, Vec<u8>)],
+    /// Meta keys to delete: what an earlier checkpoint stored and no longer needs.
+    pub meta_removed: &'a [String],
 }
 
 pub(super) struct Engine {
@@ -364,6 +366,12 @@ impl Engine {
                 batch.insert(&ks, key.as_bytes(), value.as_slice());
             }
         }
+        if !changes.meta_removed.is_empty() {
+            let ks = self.create(META)?;
+            for key in changes.meta_removed {
+                batch.remove(&ks, key.as_bytes());
+            }
+        }
         Ok((batch, wrote))
     }
 
@@ -481,6 +489,7 @@ mod tests {
             offsets,
             layouts,
             meta,
+            meta_removed: &[],
         }
     }
 

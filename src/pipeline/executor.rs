@@ -25,7 +25,12 @@ pub struct Pipeline {
     owners: Vec<Vec<Stage>>,
     /// Changes sent to two owners as two halves.
     halves: u64,
-    plan: physical::Plan,
+    plan: Arc<physical::Plan>,
+    /// What the last stage of the stages held sent on, for the stage after them, which runs
+    /// elsewhere (see [`Self::into_segments`]); empty for a pipeline that holds every stage.
+    exported: Vec<Msg>,
+    /// A step's end is sent on as an advance (see [`Self::into_segments`]).
+    sends_on: bool,
     /// The step in progress (to which watermark, from which), kept across a park.
     step: Option<(i64, i64)>,
     /// The same for each join side's lane.
@@ -146,7 +151,9 @@ impl Pipeline {
             stages,
             owners: extra,
             halves: 0,
-            plan: planned,
+            plan: Arc::new(planned),
+            exported: Vec::new(),
+            sends_on: false,
             step: None,
             lane_steps: vec![None; sides],
             began: None,
@@ -173,7 +180,9 @@ impl Pipeline {
             stages: vec![head],
             owners: vec![Vec::new()],
             halves: 0,
-            plan: planned,
+            plan: Arc::new(planned),
+            exported: Vec::new(),
+            sends_on: false,
             step: None,
             lane_steps: vec![None; sides],
             began: None,
@@ -368,7 +377,13 @@ impl Pipeline {
         let messages = self.stage_at(lane, depth).take_outbox();
         let mut out = Vec::new();
         if depth + 1 >= self.depths(lane) {
-            debug_assert!(messages.is_empty(), "the last stage of a chain sends nothing on");
+            // The last stage of the pipeline sends nothing on; the last of a segment sends
+            // to the segment after it.
+            debug_assert!(
+                lane.is_none() || messages.is_empty(),
+                "the last stage of a lane sends nothing on"
+            );
+            self.exported.extend(messages);
             return Ok(out);
         }
         for message in messages {
@@ -531,20 +546,8 @@ impl Pipeline {
             None => {
                 // The step begins in the first stage that reads the watermark, which gates on
                 // its own and reports the watermark it began from; none, if there is nothing to do.
-                self.began = None;
-                self.feed(
-                    None,
-                    Msg::Step {
-                        watermark,
-                        before: None,
-                    },
-                    store,
-                )?;
-                match self.began.take() {
-                    Some(before) => {
-                        self.step = Some((watermark, before));
-                        before
-                    }
+                match self.begin_step(watermark, None, store)? {
+                    Some(before) => before,
                     None => return Ok(Step::nothing(self, store, watermark)),
                 }
             }
@@ -560,6 +563,20 @@ impl Pipeline {
                 current: None,
             },
         })
+    }
+
+    /// Begin a step to `watermark`: the stages set their watermarks and tell the stages
+    /// after them. `before` is what a stage before this pipeline's gated on, or `None`
+    /// when none did. Returns the watermark the step began from, `None` if no stage here
+    /// has anything to do (a stage that reads the watermark gates on its own).
+    pub fn begin_step(&mut self, watermark: i64, before: Option<i64>, store: &mut StateStore) -> Result<Option<i64>> {
+        self.began = None;
+        self.feed(None, Msg::Step { watermark, before }, store)?;
+        let began = self.began.take();
+        if let Some(before) = began {
+            self.step = Some((watermark, before));
+        }
+        Ok(began)
     }
 
     /// The step of a join of results: each side's lane begins it with a message down the
@@ -682,6 +699,77 @@ impl Pipeline {
         self.stages[last].reemit_chunk(keys, store)
     }
 
+    /// The pipeline cut into one pipeline per stage, each to run on a thread of its own
+    /// (see [`crate::runtime`]): a stage takes the messages the stage before it sends
+    /// ([`Self::receive`]), and what its last stage sends on is collected
+    /// ([`Self::take_exported`]) for the next. A join of results stays one pipeline: its
+    /// sides' stages and the join share one thread.
+    pub fn into_segments(self) -> Vec<Pipeline> {
+        if self.stages[0].join.is_some() {
+            return vec![self];
+        }
+        let Pipeline {
+            source,
+            sink,
+            insert,
+            stages,
+            owners,
+            plan,
+            ..
+        } = self;
+        let last = stages.len() - 1;
+        stages
+            .into_iter()
+            .zip(owners)
+            .enumerate()
+            .map(|(k, (stage, owners))| Pipeline {
+                source: source.clone(),
+                sink: sink.clone(),
+                insert: insert.clone(),
+                stages: vec![stage],
+                owners: vec![owners],
+                halves: 0,
+                plan: plan.clone(),
+                exported: Vec::new(),
+                sends_on: k < last,
+                step: None,
+                lane_steps: Vec::new(),
+                began: None,
+            })
+            .collect()
+    }
+
+    /// Take in a message the stage before this pipeline sent. What reaches the sink comes back.
+    pub fn receive(&mut self, message: Msg, store: &mut StateStore) -> Result<Vec<Changes>> {
+        let changes = self.feed(None, message, store)?;
+        self.assert_watermarks();
+        self.stages[0].merge(changes, store)
+    }
+
+    /// What the last stage sent on since the last call, in order.
+    pub fn take_exported(&mut self) -> Vec<Msg> {
+        std::mem::take(&mut self.exported)
+    }
+
+    /// Whether a step of this pipeline is in progress: begun, not yet ended.
+    pub fn step_begun(&self) -> bool {
+        self.step.is_some()
+    }
+
+    /// Whether its steps run as one batch each instead of in chunks.
+    pub fn steps_unchunked(&self) -> bool {
+        self.stages[0].one_chunk.is_some()
+            || self.stages[0]
+                .join
+                .as_ref()
+                .is_some_and(|join| join.sides.iter().any(|side| side.one_chunk.is_some()))
+    }
+
+    /// Whether the pipeline is a join of results, which runs its sides' stages on one thread.
+    pub fn is_join(&self) -> bool {
+        self.stages[0].join.is_some()
+    }
+
     pub(crate) fn merge(&self, changes: Vec<Changes>, store: &mut StateStore) -> Result<Vec<Changes>> {
         self.stages[0].merge(changes, store)
     }
@@ -697,6 +785,11 @@ impl Pipeline {
     }
 
     pub(crate) fn end_step(&mut self) {
+        if let (Some((watermark, before)), true) = (self.step, self.sends_on) {
+            // The stages after this one run their own work of the step now, with every row
+            // this one made for them already sent.
+            self.exported.push(Msg::Advance { watermark, before });
+        }
         self.step = None;
         self.lane_steps.iter_mut().for_each(|step| *step = None);
     }

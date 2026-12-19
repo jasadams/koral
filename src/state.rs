@@ -102,7 +102,13 @@ impl Store {
     /// and `meta` values in one atomic, durable batch. The overlays never share a key (each
     /// state table, MERGE view and operator's state belongs to one instance). A failure
     /// fails the job, so nothing is given back.
-    pub fn commit(&self, frozen: &[Arc<Overlay>], offsets: &Offsets, meta: &[(String, Vec<u8>)]) -> Result<()> {
+    pub fn commit(
+        &self,
+        frozen: &[Arc<Overlay>],
+        offsets: &Offsets,
+        meta: &[(String, Vec<u8>)],
+        meta_removed: &[String],
+    ) -> Result<()> {
         #[cfg(debug_assertions)]
         {
             let mut seen = std::collections::HashSet::new();
@@ -123,6 +129,7 @@ impl Store {
             offsets,
             layouts: &layouts,
             meta,
+            meta_removed,
         })?;
         let mut new_layouts = self.new_layouts.lock().expect("the layouts lock");
         for table in layouts.keys() {
@@ -434,6 +441,7 @@ impl StateStore {
             offsets,
             layouts: &self.new_layouts,
             meta,
+            meta_removed: &[],
         })?;
         self.overlay.clear();
         self.new_layouts.clear();
@@ -450,6 +458,7 @@ impl StateStore {
                 offsets: &empty,
                 layouts: &self.new_layouts,
                 meta: &[],
+                meta_removed: &[],
             })
             .unwrap()
     }
@@ -1224,7 +1233,7 @@ mod tests {
         assert_eq!(a.pending_writes(), 2, "the frozen rows are no longer pending");
         let offsets = Offsets::from([("src".to_string(), BTreeMap::from([(0, 5)]))]);
         store
-            .commit(&frozen, &offsets, &[("m".to_string(), b"v".to_vec())])
+            .commit(&frozen, &offsets, &[("m".to_string(), b"v".to_vec())], &[])
             .unwrap();
         a.complete(1).unwrap();
         b.complete(1).unwrap();
@@ -1292,6 +1301,8 @@ mod tests {
         let mut b = store.part("b@0");
         a.put("t", b"k".to_vec(), Some(b"1".to_vec()));
         b.put("t", b"k".to_vec(), Some(b"2".to_vec()));
-        store.commit(&[a.freeze(1), b.freeze(1)], &Offsets::new(), &[]).unwrap();
+        store
+            .commit(&[a.freeze(1), b.freeze(1)], &Offsets::new(), &[], &[])
+            .unwrap();
     }
 }
