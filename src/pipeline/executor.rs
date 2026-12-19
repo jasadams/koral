@@ -751,11 +751,6 @@ impl Pipeline {
         std::mem::take(&mut self.exported)
     }
 
-    /// Whether a step of this pipeline is in progress: begun, not yet ended.
-    pub fn step_begun(&self) -> bool {
-        self.step.is_some()
-    }
-
     /// Whether its steps run as one batch each instead of in chunks.
     pub fn steps_unchunked(&self) -> bool {
         self.stages[0].one_chunk.is_some()
