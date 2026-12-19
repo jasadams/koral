@@ -173,7 +173,9 @@ impl Pipeline {
             stage.time_driven = stage.time_driven_after();
             if stage.time_driven {
                 // A stage that sends every rise of the watermark holds no closes to merge:
-                // the stages after it need them as they come.
+                // the stages after it need them as they come. (Merging cannot be on for
+                // some operators of a stage and off for others: an operator that merges has
+                // nothing after it that does not, so a stage that sends rises has none that merge.)
                 for i in stage.stage_start..stage.stage_end {
                     stage.merge_closes[i] = false;
                 }
@@ -433,8 +435,39 @@ impl Pipeline {
             out.extend(self.deliver(None, 0, store)?);
             out
         };
+        self.sync_upstream_fields();
         self.assert_watermarks();
         self.stages[0].merge(changes, store)
+    }
+
+    /// Set the field of the stages before the first one that buffers to that stage's. A stage
+    /// that sends rows on cannot know which of them a later stage drops before its window, so
+    /// it cannot tell what main's single field (raised only by the rows that reach the window)
+    /// is; the stages before the window hold nothing that reads it, so the executor, which
+    /// delivered the rows, sets them after each delivery.
+    fn sync_upstream_fields(&mut self) {
+        match self.stages[0].join.as_mut() {
+            Some(join) => {
+                for s in 0..join.sides.len() {
+                    let len = join.lane_len(s);
+                    let first = (0..len).find(|&d| join.lane_stage(s, d).buffers_here());
+                    if let Some(first) = first {
+                        let at = join.lane_stage(s, first).wm();
+                        for d in 0..first {
+                            join.lane_stage_mut(s, d).watermark = at;
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(first) = self.stages.iter().position(Stage::buffers_here) {
+                    let at = self.stages[first].wm();
+                    for stage in &mut self.stages[..first] {
+                        stage.watermark = at;
+                    }
+                }
+            }
+        }
     }
 
     /// Every stage of a chain, and of a join side's lane, holds the watermark one list's
@@ -614,10 +647,12 @@ impl Pipeline {
                 self.stage_at(Some(s), 0).advance_from(0, watermark, store)?;
                 self.deliver(Some(s), 0, store)?;
             }
+            self.sync_upstream_fields();
             return self.stages[0].join_step(store);
         }
         let mut out = self.stages[0].advance_from(0, watermark, store)?;
         out.extend(self.deliver(None, 0, store)?);
+        self.sync_upstream_fields();
         self.assert_watermarks();
         Ok(out)
     }

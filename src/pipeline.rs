@@ -2153,21 +2153,11 @@ impl Stage {
         Ok(Vec::new())
     }
 
-    /// Send rows to the stage after this one. Rows that carry the watermark before each row
-    /// raise this stage's field to the highest of them, as they raise main's single field in
-    /// the buffering operator they are on their way to: a stage keeps its field from the
-    /// stamps and marks it gets, whatever its operators.
+    /// Send rows to the stage after this one.
     fn send_rows(&mut self, rows: Rows) {
-        if rows.batch.num_rows() == 0 {
-            return;
+        if rows.batch.num_rows() > 0 {
+            self.outbox.push(Msg::Rows(rows));
         }
-        if let Some(stamps) = &rows.watermarks
-            && self.ops[self.stage_end..].iter().any(Op::buffers)
-            && let Some(highest) = stamps.values().iter().copied().max()
-        {
-            self.watermark = self.watermark.max(highest);
-        }
-        self.outbox.push(Msg::Rows(rows));
     }
 
     /// Take in what the stage before sent: rows to run through this stage's operators, the
@@ -2224,6 +2214,11 @@ impl Stage {
     fn set_range(&mut self, range: Range<usize>) {
         self.stage_start = range.start;
         self.stage_end = range.end;
+    }
+
+    /// Whether a window or a GROUP BY of windows is among this stage's operators.
+    pub(crate) fn buffers_here(&self) -> bool {
+        self.ops[self.stage_start..self.stage_end].iter().any(Op::buffers)
     }
 
     /// Whether the stages after this one have time-driven work the stage must send every rise
@@ -3137,7 +3132,7 @@ impl Stage {
                 if self.time_driven && self.is_cut() {
                     // The stages after this one have time-driven work: each rise of the
                     // watermark in this run is sent on, in order, for them to cut their own
-                    // input by (see [`Msg`]). The closes held for merging reach them first.
+                    // input by (see [`Msg`]).
                     let mut sent = self.wm();
                     for row in lo..hi {
                         let watermark = watermarks.value(row);

@@ -611,3 +611,50 @@ async fn a_join_step_run_as_one_batch_below_the_watermark_a_window_lane_holds_ch
         assert_eq!(got, want, "chunk_keys {chunk_keys}");
     }
 }
+
+#[tokio::test]
+async fn a_window_after_a_group_by_is_refused() {
+    // The sending stage raises its field only for rows that reach a buffering operator
+    // unchanged; a window cannot follow a GROUP BY (whose output is not events).
+    let script = format!(
+        "{TABLES}CREATE VIEW per AS SELECT k, COUNT(*) AS c FROM events GROUP BY k;
+         CREATE VIEW late AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, SUM(c) AS s FROM per GROUP BY k, w;
+         INSERT INTO out SELECT k, SUM(s) FROM late GROUP BY k;"
+    );
+    let refused = match crate::plan(&script).await {
+        Err(_) => true,
+        Ok(job) => {
+            let plan = crate::pipeline::branches(&job.inserts[0].plan).unwrap().remove(0);
+            Pipeline::build(&job.context.state(), &job, &plan, &job.tables["out"]).is_err()
+        }
+    };
+    assert!(refused, "a window after a GROUP BY was accepted");
+}
+
+#[tokio::test]
+async fn rows_dropped_before_the_window_do_not_raise_the_stages_before_it() {
+    // A stage before the window cannot tell which rows a later stage drops: main's single
+    // field is raised only by the rows that reach the window, and every stage must hold it.
+    let query = "CREATE STATE TABLE kv (k STRING, n BIGINT NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
+         CREATE VIEW applied AS MERGE INTO kv AS target USING events AS source ON target.k = source.k
+           WHEN MATCHED THEN UPDATE SET n = target.n + 1
+           WHEN NOT MATCHED THEN INSERT (k, n) VALUES (source.k, 1)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         CREATE VIEW kept AS SELECT r.source.k AS k, r.source.v AS v, r.source.ts AS ts FROM applied r WHERE r.source.v < 3;
+         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM kept GROUP BY k, w;
+         INSERT INTO out SELECT k, SUM(c) FROM sessions GROUP BY k;";
+    for chunk_keys in [1, 1000] {
+        for seed in 0..6u64 {
+            let (mut whole, mut staged) = pair(query, "out", chunk_keys).await;
+            assert!(staged.stage_total() > 2, "the window is in a stage after the MERGE's");
+            let (want, want_fields) = run_traced(&mut whole, &script(seed, false));
+            let (got, got_fields) = run_traced(&mut staged, &script(seed, false));
+            assert_fields_equal_main(
+                &got_fields,
+                &want_fields,
+                &format!("seed {seed}, chunk_keys {chunk_keys}"),
+            );
+            assert_eq!(got, want, "seed {seed}, chunk_keys {chunk_keys}");
+        }
+    }
+}
