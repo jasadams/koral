@@ -136,11 +136,11 @@ async fn run_child(dir: &Path) {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: INTERVAL,
         group_cache: CACHE,
-        cores: std::thread::available_parallelism()
-            .map(|cores| cores.get())
-            .unwrap_or(1),
+        cores: crate::kafka::test_cores(),
         chunk_keys: CHUNK,
         key_group_owners: 1,
+        channel_capacity: 2,
+        hook: None,
     };
     let job = koral::plan(&script).await.expect("the child plans its job");
     let (_stop, stopped) = tokio::sync::watch::channel(false);
@@ -264,14 +264,22 @@ fn snapshot(dir: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The checkpoint's own source watermark (`watermarks/events/source`), which the start-up
-/// drain advances to and a parked key's due time is at or below.
+/// The checkpoint's own watermark of the job's stages (`watermarks/<insert>/<stage>`): the
+/// highest, which the start-up drain advances to and a parked key's due time is at or below.
 fn checkpoint_watermark(dir: &Path) -> Option<i64> {
     let store = StateStore::open(dir).unwrap();
     store
-        .meta("watermarks/events/source")
+        .meta_keys("watermarks/0.0/")
         .unwrap()
-        .and_then(|bytes| serde_json::from_slice::<Option<i64>>(&bytes).unwrap())
+        .iter()
+        // The stage's watermark, not the one its channels stood at (which input read ahead
+        // takes past the step's).
+        .filter(|key| !key.ends_with("/valve"))
+        .filter_map(|key| {
+            let bytes = store.meta(key).unwrap()?;
+            serde_json::from_slice::<Option<i64>>(&bytes).unwrap()
+        })
+        .max()
 }
 
 /// The unfinished work a killed run's store holds at a step to `watermark`: due keys at
@@ -300,11 +308,11 @@ async fn run_to_rest(script: &str, dir: &Path, client: &Client, output: &str) ->
         state_dir: dir.to_path_buf(),
         checkpoint_interval: INTERVAL,
         group_cache: CACHE,
-        cores: std::thread::available_parallelism()
-            .map(|cores| cores.get())
-            .unwrap_or(1),
+        cores: crate::kafka::test_cores(),
         chunk_keys: CHUNK,
         key_group_owners: 1,
+        channel_capacity: 2,
+        hook: None,
     };
     let job = koral::plan(script).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -335,11 +343,11 @@ async fn run_until(script: &str, dir: &Path, client: &Client, output: &str, want
         state_dir: dir.to_path_buf(),
         checkpoint_interval: INTERVAL,
         group_cache: CACHE,
-        cores: std::thread::available_parallelism()
-            .map(|cores| cores.get())
-            .unwrap_or(1),
+        cores: crate::kafka::test_cores(),
         chunk_keys: CHUNK,
         key_group_owners: 1,
+        channel_capacity: 2,
+        hook: None,
     };
     let job = koral::plan(script).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);

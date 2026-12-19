@@ -77,16 +77,27 @@ fn script(input: &str, output: &str, bounded: bool) -> String {
     )
 }
 
+/// The cores a test's job runs on: `KORAL_TEST_CORES` when set (the suite runs at 1, at 4
+/// and at the machine's cores), else every core.
+pub(crate) fn test_cores() -> usize {
+    match std::env::var("KORAL_TEST_CORES") {
+        Ok(cores) => cores.parse().expect("KORAL_TEST_CORES is a number of cores"),
+        Err(_) => std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1),
+    }
+}
+
 pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfig {
     koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(interval_ms),
         group_cache: koral::group::CACHE_GROUPS,
-        cores: std::thread::available_parallelism()
-            .map(|cores| cores.get())
-            .unwrap_or(1),
+        cores: crate::kafka::test_cores(),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
         key_group_owners: 1,
+        channel_capacity: 2,
+        hook: Some(note_a_batch),
     }
 }
 
@@ -99,7 +110,69 @@ pub(crate) async fn run_bounded(script: &str, dir: &std::path::Path) -> koral::J
         .unwrap()
 }
 
+/// A time in milliseconds since the epoch as the `TIMESTAMP` text a job's JSON takes.
+pub(crate) fn iso(ms: i64) -> String {
+    let secs = ms / 1000;
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    // 1970-01-01 plus `days`, by the civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// The last integer `value` per `key` of a keyed sink's topic (partition 0): a record with
+/// no value deletes its key.
+pub(crate) async fn keyed_values(
+    client: &Client,
+    topic: &str,
+    key: &str,
+    value: &str,
+) -> std::collections::BTreeMap<String, i64> {
+    let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    let mut offset = 0;
+    while offset < end {
+        let fetched = client
+            .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
+            .await
+            .unwrap();
+        if let Some(next) = fetched.next_offset {
+            offset = next;
+        }
+        for record in fetched.records {
+            let record_key: serde_json::Value = serde_json::from_slice(&record.key.unwrap()).unwrap();
+            let record_key = record_key[key].as_str().unwrap().to_string();
+            match record.value {
+                Some(bytes) => {
+                    let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    out.insert(record_key, row[value].as_i64().unwrap());
+                }
+                None => {
+                    out.remove(&record_key);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A benchmark's timed section: its wall time and the process's user+system CPU time.
+/// ([`timed`] prints the same over the steady-state phase, from the first batch a source
+/// instance took to the last, with the load average.)
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timed {
     pub wall: Duration,
@@ -113,15 +186,59 @@ impl Timed {
     }
 }
 
+/// When a benchmark's section is timed, the time and CPU at the first and the last batch a
+/// source instance took.
+type Moment = (std::time::Instant, Duration);
+static STEADY: std::sync::Mutex<Option<(Moment, Moment)>> = std::sync::Mutex::new(None);
+static STEADY_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The job's test hook that notes batches while a benchmark's section is timed; any other
+/// time it does nothing.
+pub(crate) fn note_a_batch(point: &str) -> anyhow::Result<()> {
+    if point == "batch" && STEADY_ARMED.load(std::sync::atomic::Ordering::Acquire) {
+        let now = (std::time::Instant::now(), process_cpu());
+        let mut steady = STEADY.lock().unwrap();
+        match &mut *steady {
+            None => *steady = Some((now, now)),
+            Some((_, last)) => *last = now,
+        }
+    }
+    Ok(())
+}
+
+/// The system's 1-minute load average.
+fn load_average() -> f64 {
+    let mut load = [0f64; 3];
+    let got = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    if got < 1 { f64::NAN } else { load[0] }
+}
+
 /// Time `future` with its wall time and the process's user+system CPU time, so a
 /// benchmark's CPU/wall covers exactly the section that gives its events-per-second
-/// figure, not the setup or fill before it.
+/// figure, not the setup or fill before it; and the same over the steady-state phase.
 pub(crate) async fn timed<F: std::future::Future>(future: F) -> (F::Output, Timed) {
+    let load = load_average();
+    *STEADY.lock().unwrap() = None;
+    STEADY_ARMED.store(true, std::sync::atomic::Ordering::Release);
     let before = process_cpu();
     let started = std::time::Instant::now();
     let output = future.await;
     let wall = started.elapsed();
     let cpu = process_cpu().saturating_sub(before);
+    STEADY_ARMED.store(false, std::sync::atomic::Ordering::Release);
+    let steady = STEADY
+        .lock()
+        .unwrap()
+        .take()
+        .map(|((at_first, cpu_first), (at_last, cpu_last))| {
+            (at_last.duration_since(at_first), cpu_last.saturating_sub(cpu_first))
+        });
+    if let Some((wall, cpu)) = steady {
+        eprintln!(
+            "steady state (first batch taken to last): {wall:?} wall, {cpu:?} CPU, CPU/wall {:.2}; load average at the start {load:.1}",
+            cpu.as_secs_f64() / wall.as_secs_f64()
+        );
+    }
     (output, Timed { wall, cpu })
 }
 
@@ -180,6 +297,12 @@ fn process_cpu() -> Duration {
             info: *mut libc::c_int,
             count: *mut u32,
         ) -> libc::kern_return_t;
+        fn task_info(
+            task: libc::mach_port_t,
+            flavor: libc::c_int,
+            info: *mut libc::c_int,
+            count: *mut u32,
+        ) -> libc::kern_return_t;
         fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
         fn vm_deallocate(
             target: libc::mach_port_t,
@@ -188,12 +311,31 @@ fn process_cpu() -> Duration {
         ) -> libc::kern_return_t;
     }
     let task = unsafe { libc::mach_task_self() };
+    // The time of the threads that have ended (a job's instances end with it) is only in
+    // the task's own total, which Mach keeps for terminated threads.
+    #[repr(C)]
+    struct TaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: TimeValue,
+        system_time: TimeValue,
+        policy: i32,
+        suspend_count: i32,
+    }
+    const MACH_TASK_BASIC_INFO: libc::c_int = 20;
+    const MACH_TASK_BASIC_INFO_COUNT: u32 = 12;
+    let mut ended = std::mem::MaybeUninit::<TaskBasicInfo>::uninit();
+    let mut ended_size = MACH_TASK_BASIC_INFO_COUNT;
+    let status = unsafe { task_info(task, MACH_TASK_BASIC_INFO, ended.as_mut_ptr().cast(), &mut ended_size) };
+    assert_eq!(status, KERN_SUCCESS, "task_info");
+    let ended = unsafe { ended.assume_init() };
     let mut threads: *mut libc::mach_port_t = std::ptr::null_mut();
     let mut count: u32 = 0;
     let status = unsafe { task_threads(task, &mut threads, &mut count) };
     assert_eq!(status, KERN_SUCCESS, "task_threads");
     let time = |t: TimeValue| Duration::from_secs(t.seconds as u64) + Duration::from_micros(t.microseconds as u64);
-    let mut cpu = Duration::ZERO;
+    let mut cpu = time(ended.user_time) + time(ended.system_time);
     for i in 0..count {
         let thread = unsafe { *threads.add(i as usize) };
         let mut info = std::mem::MaybeUninit::<ThreadBasicInfo>::uninit();
@@ -213,6 +355,31 @@ fn process_cpu() -> Duration {
         )
     };
     cpu
+}
+
+/// A benchmark's CPU time counts threads that ended during it: two threads that each work
+/// a fixed amount, joined before the second reading, add what they used (however loaded the
+/// machine is, a fixed amount of work is the same CPU time).
+#[test]
+fn process_cpu_counts_threads_that_have_ended() {
+    let before = process_cpu();
+    let busy = || {
+        std::thread::spawn(|| {
+            let mut x = 0u64;
+            for i in 0..400_000_000u64 {
+                x = x.wrapping_add(std::hint::black_box(i));
+            }
+            x
+        })
+    };
+    let (a, b) = (busy(), busy());
+    a.join().unwrap();
+    b.join().unwrap();
+    let counted = process_cpu().saturating_sub(before);
+    assert!(
+        counted >= Duration::from_millis(150) && counted < Duration::from_secs(60),
+        "two ended busy threads counted {counted:?}"
+    );
 }
 
 #[tokio::test]
@@ -603,7 +770,8 @@ pub(crate) async fn create_topic(name: &str, partitions: i32) {
     assert_eq!(client.partitions(name, true).await.unwrap(), partitions);
 }
 
-async fn read_partition(client: &Client, topic: &str, partition: i32) -> Vec<serde_json::Value> {
+/// Every value of one partition of a topic, in order.
+pub(crate) async fn read_partition(client: &Client, topic: &str, partition: i32) -> Vec<serde_json::Value> {
     let end = client
         .resolve_offset(topic, partition, StartOffset::Latest)
         .await

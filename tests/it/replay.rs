@@ -766,7 +766,13 @@ async fn run_to_a_row(input: &str, output: &str, dir: &std::path::Path, clean: b
     let config = config(dir, 3_600_000);
     let running = tokio::spawn(async move { koral::run(plan, &config, stopped).await });
     until(&client, output, &state(&[("a", json!({"k": "a", "total": 10}))])).await;
-    let log = dir.join("written").join("0.0.log");
+    // The one log the run's instance wrote for INSERT 0.0.
+    let log = std::fs::read_dir(dir.join("written").join("0.0"))
+        .unwrap()
+        .next()
+        .expect("the run logged keys")
+        .unwrap()
+        .path();
     if clean {
         // The log, as a crash just before the checkpoint's clearing would leave it.
         let kept = dir.join("kept.log");
@@ -774,7 +780,7 @@ async fn run_to_a_row(input: &str, output: &str, dir: &std::path::Path, clean: b
         stop.send(true).unwrap();
         running.await.unwrap().unwrap();
         assert!(!log.exists(), "a checkpoint removes the log");
-        std::fs::create_dir_all(dir.join("written")).unwrap();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::rename(&kept, &log).unwrap();
     } else {
         running.abort();

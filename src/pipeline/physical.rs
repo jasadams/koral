@@ -25,9 +25,12 @@
 //! runs at parallelism 1, with the reason printed.
 //!
 //! The plan describes how the job is meant to run at `--cores` instances per stage. What
-//! runs today is every stage as one instance, in turn on the job loop: the executor
+//! runs today: the source stage at one instance per core (a stage whose plan says one
+//! instance, and a join of results, are fed the source's rows whole), and every stage after
+//! it as one instance until keyed stages run in parallel (KOR-86). The executor
 //! ([`super::Pipeline`]) builds one [`Stage`] per planned stage, each running its range of
-//! the operator list, and delivers what a stage sends the next, in order.
+//! the operator list; [`crate::runtime`] runs a stage on a thread of its own, which takes the
+//! messages the stage before it sends, in order.
 
 use super::{Op, Stage, segment_end};
 use crate::window;
@@ -586,11 +589,7 @@ impl Plan {
 
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "INSERT {} INTO {} reads {}: every stage runs at 1 instance in this build",
-            self.insert, self.sink, self.source
-        )?;
+        write!(f, "INSERT {} INTO {} reads {}", self.insert, self.sink, self.source)?;
         for stage in &self.stages {
             writeln!(f)?;
             write!(f, "  stage {}:", stage.id)?;
@@ -601,14 +600,13 @@ impl fmt::Display for Plan {
             }
             let inputs: Vec<String> = stage.inputs.iter().map(|e| e.describe(&self.source)).collect();
             write!(f, "; {}", inputs.join(", "))?;
-            // The plan says how many instances the stage may run at; what runs now is 1.
+            // The plan says how many instances the stage may run at: the source stage one per core,
+            // keyed stages one until KOR-86.
             match &stage.parallelism {
-                Parallelism::Instances if stage.id == 0 => {
-                    write!(f, "; runs at 1 (planned: one instance per core, from KOR-92)")?
-                }
+                Parallelism::Instances if stage.id == 0 => write!(f, "; runs at one instance per core")?,
                 Parallelism::Instances => write!(
                     f,
-                    "; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)"
+                    "; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)"
                 )?,
                 Parallelism::One(reason) => write!(f, "; runs at 1 ({reason})")?,
             }
@@ -684,12 +682,12 @@ mod tests {
         assert_eq!(
             lines(&plan),
             [
-                "INSERT 0.0 INTO identity_capture reads raw_events: every stage runs at 1 instance in this build",
-                "  stage 0: project; source raw_events; runs at 1 (planned: one instance per core, from KOR-92)",
+                "INSERT 0.0 INTO identity_capture reads raw_events",
+                "  stage 0: project; source raw_events; runs at one instance per core",
                 // The lookup of anonymous_bindings and the two MERGEs share one state owner,
                 // whose keys (tenant, anonymous), (tenant, user) and (tenant, anonymous) have
                 // only the tenant in common.
-                "  stage 1: lookup anonymous_bindings, project, merge user_bindings, project, merge anonymous_bindings, project; hash(tenant_id) from stage 0; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
+                "  stage 1: lookup anonymous_bindings, project, merge user_bindings, project, merge anonymous_bindings, project; hash(tenant_id) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
             ]
         );
     }
@@ -705,8 +703,8 @@ mod tests {
         assert_eq!(
             lines(&plan),
             [
-                "INSERT 0.0 INTO enriched reads events: every stage runs at 1 instance in this build",
-                "  stage 0: project, lookup customers, project; source events; runs at 1 (planned: one instance per core, from KOR-92)",
+                "INSERT 0.0 INTO enriched reads events",
+                "  stage 0: project, lookup customers, project; source events; runs at one instance per core",
             ]
         );
     }
@@ -721,9 +719,9 @@ mod tests {
         assert_eq!(
             lines(&plan),
             [
-                "INSERT 0.0 INTO out reads events: every stage runs at 1 instance in this build",
-                "  stage 0: project; source events; runs at 1 (planned: one instance per core, from KOR-92)",
-                "  stage 1: group by, project, group by over changes, project; hash(user_id) from stage 0; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; runs at one instance per core",
+                "  stage 1: group by, project, group by over changes, project; hash(user_id) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
             ]
         );
     }
@@ -738,10 +736,10 @@ mod tests {
         assert_eq!(
             lines(&plan),
             [
-                "INSERT 0.0 INTO out reads events: every stage runs at 1 instance in this build",
-                "  stage 0: project; source events; runs at 1 (planned: one instance per core, from KOR-92)",
-                "  stage 1: group by, project; hash(user_id, page) from stage 0; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
-                "  stage 2: group by over changes, project; half-changes hash(user_id) from stage 1; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; runs at one instance per core",
+                "  stage 1: group by, project; hash(user_id, page) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                "  stage 2: group by over changes, project; half-changes hash(user_id) from stage 1; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
             ]
         );
     }
@@ -759,10 +757,10 @@ mod tests {
         assert_eq!(
             lines(&plan),
             [
-                "INSERT 0.0 INTO out2 reads events: every stage runs at 1 instance in this build",
-                "  stage 0: project; source events; runs at 1 (planned: one instance per core, from KOR-92)",
-                "  stage 1: session window, project; hash(user_id) from stage 0; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
-                "  stage 2: group by window, project; hash(w) from stage 1; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
+                "INSERT 0.0 INTO out2 reads events",
+                "  stage 0: project; source events; runs at one instance per core",
+                "  stage 1: session window, project; hash(user_id) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                "  stage 2: group by window, project; hash(w) from stage 1; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
             ]
         );
     }
@@ -787,16 +785,16 @@ mod tests {
         assert_eq!(
             lines(&plan),
             [
-                "INSERT 0.0 INTO profile reads events: every stage runs at 1 instance in this build",
-                "  stage 0: side 0: project; side 1: project; side 2: project; source events; runs at 1 (planned: one instance per core, from KOR-92)",
+                "INSERT 0.0 INTO profile reads events",
+                "  stage 0: side 0: project; side 1: project; side 2: project; source events; runs at one instance per core",
                 // top_pages' GROUP BY (tenant, user, page) is hashed by all three.
-                "  stage 1: side 1: group by, project; hash(tenant, user_id, page) from stage 0; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
+                "  stage 1: side 1: group by, project; hash(tenant, user_id, page) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
                 // closed sessions are hashed by (tenant, user, session), which the window keys on.
-                "  stage 2: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
+                "  stage 2: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
                 // Each side's last GROUP BY runs in the join stage, hashed by (tenant, user):
                 // core directly from the source, top_pages as half-changes, the sessions'
                 // result rows by their own key.
-                "  stage 3: side 0: group by, project; side 1: group by over changes, project; side 2: group by, project; join; project; hash(tenant, user_id) from stage 0, half-changes hash(tenant, user_id) from stage 1, hash(tenant, user_id) from stage 2; runs at 1 (planned: one instance per core, once keyed stages run in parallel, from KOR-86)",
+                "  stage 3: side 0: group by, project; side 1: group by over changes, project; side 2: group by, project; join; project; hash(tenant, user_id) from stage 0, half-changes hash(tenant, user_id) from stage 1, hash(tenant, user_id) from stage 2; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
             ]
         );
     }
@@ -815,8 +813,8 @@ mod tests {
         assert_eq!(
             lines(&plan),
             [
-                "INSERT 0.0 INTO out reads events: every stage runs at 1 instance in this build",
-                "  stage 0: project; source events; runs at 1 (planned: one instance per core, from KOR-92)",
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; runs at one instance per core",
                 // It looks up `a` by page and writes it by user: no column in common.
                 "  stage 1: lookup a, project, merge a, project; all rows from stage 0; runs at 1 (the keys of the segment's operators have no column in common)",
             ]
@@ -838,8 +836,8 @@ mod tests {
         assert_eq!(
             lines(&plan),
             [
-                "INSERT 0.0 INTO out reads events: every stage runs at 1 instance in this build",
-                "  stage 0: project; source events; runs at 1 (planned: one instance per core, from KOR-92)",
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; runs at one instance per core",
                 // The lookup of `a` before the window and the MERGE into `a` after it stay one stage.
                 "  stage 1: lookup a, project, session window, project, merge a, project; all rows from stage 0; runs at 1 (state table a is used by operators on both sides of a keyed operator)",
             ]

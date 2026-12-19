@@ -31,9 +31,9 @@ const FETCH_MAX_BYTES: i32 = 8 * 1024 * 1024;
 const PRODUCE_BATCH_BYTES: usize = 512 * 1024;
 /// How long a reader lets one fetch wait for data before fetching again.
 const READER_FETCH_WAIT: Duration = Duration::from_millis(500);
-/// Decoded batches a source partition's reader may hold ahead of the job loop.
-const READER_CHANNEL: usize = 2;
-/// Batches the job loop may hand a sink before its writer catches up.
+/// Decoded batches a source partition's reader may hold ahead of its instance.
+const READER_AHEAD: usize = 2;
+/// Batches an instance may hand a sink before its writer catches up.
 const SINK_CHANNEL: usize = 4;
 
 /// Options every Kafka table accepts. Others are refused, not ignored.
@@ -150,7 +150,7 @@ impl Clients {
     }
 }
 
-/// One decoded batch, sent by a source partition's reader to the job loop.
+/// One decoded batch, sent by a source partition's reader to its source instance.
 pub(crate) struct ReadBatch {
     /// Rows with every column of the table.
     batch: RecordBatch,
@@ -162,14 +162,8 @@ pub(crate) struct ReadBatch {
     next: i64,
 }
 
-/// One source partition's reader task and the batches it sends.
-struct PartitionReader {
-    batches: tokio::sync::mpsc::Receiver<Result<ReadBatch>>,
-    task: tokio::task::JoinHandle<()>,
-}
-
 /// What a source's readers share: its declaration and the expressions a fetch's rows
-/// need. A reader decodes with nothing from the job loop.
+/// need. A reader decodes with nothing from its instance.
 struct SourceReader {
     topic: String,
     schema: SchemaRef,
@@ -186,37 +180,70 @@ struct SourceReader {
     cores: usize,
 }
 
-/// Reads one Kafka topic, all partitions, from a position Koral keeps itself.
+/// How a job decodes and divides a source's input.
+pub struct Decoding {
+    /// A fetch is decoded in chunks of about `FETCH_MAX_BYTES / cores` bytes.
+    pub cores: usize,
+    /// One budget of decoding chunks for the whole job: however many partitions fetch
+    /// together, at most `cores` chunks decode at once.
+    pub budget: Arc<tokio::sync::Semaphore>,
+    /// How many source instances read the table.
+    pub instances: usize,
+}
+
+/// What a partition's reader hands an instance: a decoded batch or its failure, or `None`
+/// when the reader has delivered the partition's last batch and ended.
+pub(crate) struct Incoming {
+    pub partition: i32,
+    pub batch: Option<Result<ReadBatch>>,
+}
+
+/// Reads the partitions of one Kafka topic that one source instance owns (partition `p`
+/// belongs to instance `p % instances`), from a position Koral keeps itself.
 ///
-/// One task per partition fetches and decodes; [`Self::take`] is the job loop taking
-/// what a reader has produced. `offsets` and `watermarks` describe what the loop has
-/// taken, not what its readers have fetched ahead.
+/// One task per partition fetches and decodes and puts its batches into the instance's
+/// inbox (a crossbeam channel, so the instance's thread, which never awaits anything of the
+/// runtime, waits on it together with its control channel); [`Self::take`] is the instance
+/// taking what a reader has produced and [`Self::taken`] lets that reader go on. `offsets`
+/// and `watermarks` describe what the instance has taken, not what its readers have
+/// fetched ahead.
 pub struct KafkaSource {
     pub table: String,
-    /// Next offset to take, per partition, as the job loop has taken its input.
+    /// Which of the table's source instances this is.
+    pub instance: usize,
+    /// Next offset to take, per owned partition, as the instance has taken its input.
     pub offsets: BTreeMap<i32, i64>,
-    /// The highest watermark the job loop has taken per partition, in milliseconds.
+    /// The highest watermark the instance has taken per owned partition, in milliseconds.
     pub watermarks: BTreeMap<i32, i64>,
     /// The table declares event time (`WATERMARK FOR`), so its rows have watermarks.
     event_time: bool,
-    /// With `scan.bounded.mode = latest-offset`: where each partition ends.
+    /// With `scan.bounded.mode = latest-offset`: where each owned partition ends.
     end: Option<BTreeMap<i32, i64>>,
-    readers: BTreeMap<i32, PartitionReader>,
-    /// Partitions whose reader has delivered its last batch and closed its channel.
+    inbox: crossbeam_channel::Receiver<Incoming>,
+    /// Per owned partition: how many more batches its reader may put in the inbox.
+    permits: BTreeMap<i32, Arc<tokio::sync::Semaphore>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Partitions whose reader has delivered its last batch.
     closed: BTreeSet<i32>,
 }
 
 impl KafkaSource {
-    /// Open the source, resuming from `restored` offsets and watermarks when a checkpoint has them.
+    /// Open a table's `instances` source instances, resuming from `restored` offsets and
+    /// watermarks when a checkpoint has them. Each owns the partitions `p % instances ==
+    /// its index`; an instance may own none.
     pub async fn open(
         table: &TableDef,
         clients: &mut Clients,
         restored: Option<&BTreeMap<i32, i64>>,
         restored_watermarks: Option<&BTreeMap<i32, i64>>,
         state: &SessionState,
-        cores: usize,
-        decoding: Arc<tokio::sync::Semaphore>,
-    ) -> Result<Self> {
+        decoding: Decoding,
+    ) -> Result<Vec<Self>> {
+        let Decoding {
+            cores,
+            budget: decoding,
+            instances,
+        } = decoding;
         let client = clients.get(table)?;
         let topic = table.option("topic")?.to_string();
         let start = match table.options.get("scan.startup.mode").map(String::as_str) {
@@ -284,33 +311,65 @@ impl KafkaSource {
         });
         // Decoding a fetch's chunks runs on the blocking pool, at most `cores` at once
         // in the whole job (the semaphore is the job's) however many partitions fetch.
-        let mut readers = BTreeMap::new();
-        for p in 0..partitions {
-            let (channel, batches) = tokio::sync::mpsc::channel(READER_CHANNEL);
-            // Each reader has its own client and so its own connection: an idle
-            // partition's long poll then cannot hold up a fetch of another partition,
-            // nor a producer's send of the sink (they share no connection with this).
-            let client = Arc::new(Client::new(&servers));
-            let task = tokio::spawn(read_partition(
-                reader.clone(),
-                client,
-                decoding.clone(),
-                p,
-                offsets[&p],
-                end.as_ref().map(|end| end[&p]),
-                channel,
-            ));
-            readers.insert(p, PartitionReader { batches, task });
+        let mut sources = Vec::with_capacity(instances);
+        for instance in 0..instances {
+            let (inbox_tx, inbox) = crossbeam_channel::unbounded();
+            let mut permits = BTreeMap::new();
+            let mut tasks = Vec::new();
+            let owned: Vec<i32> = (0..partitions)
+                .filter(|p| *p as usize % instances == instance)
+                .collect();
+            for &p in &owned {
+                let permit = Arc::new(tokio::sync::Semaphore::new(READER_AHEAD));
+                // Each reader has its own client and so its own connection: an idle
+                // partition's long poll then cannot hold up a fetch of another partition,
+                // nor a producer's send of the sink (they share no connection with this).
+                let client = Arc::new(Client::new(&servers));
+                tasks.push(tokio::spawn(read_partition(
+                    reader.clone(),
+                    client,
+                    decoding.clone(),
+                    p,
+                    offsets[&p],
+                    end.as_ref().map(|end| end[&p]),
+                    Feed {
+                        inbox: inbox_tx.clone(),
+                        ahead: permit.clone(),
+                    },
+                )));
+                permits.insert(p, permit);
+            }
+            sources.push(KafkaSource {
+                table: table.name.clone(),
+                instance,
+                offsets: owned.iter().map(|p| (*p, offsets[p])).collect(),
+                watermarks: restored_watermarks
+                    .map(|w| {
+                        w.iter()
+                            .filter(|(p, _)| owned.contains(p))
+                            .map(|(p, w)| (*p, *w))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                event_time: table.event_time.is_some(),
+                end: end.as_ref().map(|end| owned.iter().map(|p| (*p, end[p])).collect()),
+                inbox,
+                permits,
+                tasks,
+                closed: BTreeSet::new(),
+            });
         }
-        Ok(KafkaSource {
-            table: table.name.clone(),
-            offsets,
-            watermarks: restored_watermarks.cloned().unwrap_or_default(),
-            event_time: table.event_time.is_some(),
-            end,
-            readers,
-            closed: BTreeSet::new(),
-        })
+        Ok(sources)
+    }
+
+    /// The inbox the readers of the owned partitions put batches in.
+    pub(crate) fn inbox(&self) -> &crossbeam_channel::Receiver<Incoming> {
+        &self.inbox
+    }
+
+    /// The instance owns no partition: it takes no input and holds no watermark.
+    pub fn idle(&self) -> bool {
+        self.offsets.is_empty()
     }
 
     /// True when a bounded source has read everything it will read.
@@ -320,34 +379,40 @@ impl KafkaSource {
             .is_some_and(|end| end.iter().all(|(p, e)| self.offsets[p] >= *e))
     }
 
-    /// Whether the loop has taken everything this partition's reader will produce.
+    /// Whether the instance has taken everything this partition's reader will produce.
     pub(crate) fn partition_finished(&self, partition: i32) -> bool {
         self.end
             .as_ref()
             .is_some_and(|end| self.offsets[&partition] >= end[&partition])
     }
 
-    /// The partition's reader has delivered its last batch and closed its channel.
+    /// The partition's reader has delivered its last batch and ended.
     pub(crate) fn close(&mut self, partition: i32) {
         self.closed.insert(partition);
     }
 
-    /// The readers the job loop may still wait on, with the partition each reads.
-    pub(crate) fn open_readers(&mut self) -> Vec<(i32, &mut tokio::sync::mpsc::Receiver<Result<ReadBatch>>)> {
-        let closed = &self.closed;
-        self.readers
-            .iter_mut()
-            .filter(|(p, _)| !closed.contains(p))
-            .map(|(&p, reader)| (p, &mut reader.batches))
-            .collect()
+    /// The inbox has disconnected: every reader task has ended. That is right only when each
+    /// owned partition's reader delivered its last batch first; a reader that stopped
+    /// without (a panic, say) would leave the instance waiting for input that never comes.
+    pub(crate) fn readers_ended_cleanly(&self) -> Result<()> {
+        if self.closed.len() == self.offsets.len() {
+            return Ok(());
+        }
+        bail!("the readers of {} stopped before their end", self.table)
     }
 
-    /// The source's watermark: the lowest of its partitions' watermarks, so a partition
+    /// Let the partition's reader fetch one more batch: the instance has taken one.
+    pub(crate) fn taken(&self, partition: i32) {
+        self.permits[&partition].add_permits(1);
+    }
+
+    /// The instance's watermark: the lowest of its partitions' watermarks, so a partition
     /// that is behind, or has had no data yet, holds it back, as in Flink. (Flink can
     /// mark a silent partition idle; Koral cannot yet.) A partition read to its bounded
-    /// end has a watermark at the end of time.
+    /// end has a watermark at the end of time. `None` when the table declares no event
+    /// time; an instance with no partition has none either and is idle.
     pub fn watermark(&self) -> Option<i64> {
-        if !self.event_time {
+        if !self.event_time || self.idle() {
             return None;
         }
         Some(
@@ -367,13 +432,14 @@ impl KafkaSource {
     }
 
     /// Take one decoded batch: stamp every row with the watermark the rows before it set
-    /// (from the partitions' watermarks as the loop holds them now), and count the
+    /// (from the instance's partitions' watermarks as it holds them now), and count the
     /// batch's input as taken.
     pub(crate) fn take(&mut self, partition: i32, batch: ReadBatch) -> Rows {
         let watermarks = match (&batch.times, &batch.marks) {
             (Some(_), Some(marks)) => {
                 // As with a watermark after every row: each row is judged against the
-                // watermark the rows before it established, whatever the fetch size.
+                // watermark the rows before it established, whatever the fetch size. The
+                // other instances' partitions are the downstream valve's concern.
                 let others = self
                     .offsets
                     .keys()
@@ -409,8 +475,8 @@ impl KafkaSource {
 impl Drop for KafkaSource {
     /// The job is stopping: its readers have no one to hand batches to any more.
     fn drop(&mut self) {
-        for reader in self.readers.values_mut() {
-            reader.task.abort();
+        for task in &self.tasks {
+            task.abort();
         }
     }
 }
@@ -501,7 +567,13 @@ impl SourceReader {
     }
 }
 
-/// One source partition's reader: fetch, decode and hand the job loop batches until the
+/// Where a partition's reader puts its batches, and how many may be waiting there.
+struct Feed {
+    inbox: crossbeam_channel::Sender<Incoming>,
+    ahead: Arc<tokio::sync::Semaphore>,
+}
+
+/// One source partition's reader: fetch, decode and hand its instance batches until the
 /// partition's end, the job stops (the channel closes), or a fetch or decode fails.
 async fn read_partition(
     reader: Arc<SourceReader>,
@@ -510,11 +582,25 @@ async fn read_partition(
     partition: i32,
     start: i64,
     end: Option<i64>,
-    batches: tokio::sync::mpsc::Sender<Result<ReadBatch>>,
+    feed: Feed,
 ) {
+    let Feed { inbox, ahead } = feed;
+    // A batch is put in the inbox only while the instance has taken the ones before it
+    // (up to `READER_AHEAD` outstanding): the inbox is unbounded, this bounds it.
+    let deliver = |item: Option<Result<ReadBatch>>| {
+        let (inbox, ahead) = (inbox.clone(), ahead.clone());
+        async move {
+            match ahead.acquire().await {
+                Ok(permit) => permit.forget(),
+                Err(_) => return false,
+            }
+            inbox.send(Incoming { partition, batch: item }).is_ok()
+        }
+    };
     let mut offset = start;
     loop {
         if end.is_some_and(|end| offset >= end) {
+            deliver(None).await;
             return;
         }
         let fetched = match client
@@ -523,7 +609,7 @@ async fn read_partition(
         {
             Ok(fetched) => fetched,
             Err(e) => {
-                let _ = batches.send(Err(e)).await;
+                deliver(Some(Err(e))).await;
                 return;
             }
         };
@@ -537,12 +623,12 @@ async fn read_partition(
         }
         match reader.read(records, partition, offset, next, &decoding).await {
             Ok(batch) => {
-                if batches.send(Ok(batch)).await.is_err() {
+                if !deliver(Some(Ok(batch))).await {
                     return;
                 }
             }
             Err(e) => {
-                let _ = batches.send(Err(e)).await;
+                deliver(Some(Err(e))).await;
                 return;
             }
         }
@@ -683,11 +769,11 @@ fn decode_raw(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(schema.clone(), vec![values])?)
 }
 
-/// The commands the job loop sends a sink's writer task.
+/// The commands an instance sends a sink's writer task.
 enum SinkCommand {
     /// Rows to write, with which of them are deletes; the writer replies when it takes
     /// the command (or with the send failure it already has), then encodes while the
-    /// job loop goes on.
+    /// instance goes on.
     Write(
         RecordBatch,
         Option<BooleanArray>,
@@ -715,7 +801,14 @@ pub struct KafkaSink {
 }
 
 impl KafkaSink {
+    /// Open the table's one writer (a job on one core).
     pub async fn open(table: &TableDef, clients: &mut Clients) -> Result<Self> {
+        Ok(Self::open_instances(table, clients, 1).await?.remove(0))
+    }
+
+    /// Open `instances` writers of the table, one for each instance that hands it rows;
+    /// writer `i` is instance `i`'s.
+    pub async fn open_instances(table: &TableDef, clients: &mut Clients, instances: usize) -> Result<Vec<Self>> {
         let format = validate(table, &(0..table.schema.fields().len()).collect::<Vec<_>>())?;
         for key in ["scan.startup.mode", "scan.bounded.mode"] {
             if table.options.contains_key(key) {
@@ -735,11 +828,13 @@ impl KafkaSink {
         let client = clients.get(table)?;
         let topic = table.option("topic")?.to_string();
         let partitions = client.partitions(&topic, true).await?;
-        // Flink's default partitioner sends each sink subtask to one fixed partition;
-        // with one subtask that is partition 0. Round-robin spreads rows one at a time.
-        let round_robin = match table.options.get("sink.partitioner").map(String::as_str) {
-            None | Some("fixed") => false,
-            Some("round-robin") => true,
+        // A row with no key goes to every partition in turn by default, as Kafka's own
+        // partitioner spreads keyless records; 'fixed' sends each writer's rows to one
+        // partition (Flink's `fixed`), and 'round-robin' spreads rows one at a time.
+        let spread = match table.options.get("sink.partitioner").map(String::as_str) {
+            None => Spread::Sticky,
+            Some("fixed") => Spread::Fixed,
+            Some("round-robin") => Spread::RoundRobin,
             Some(other) => bail!("table {}: sink.partitioner '{other}' is not supported", table.name),
         };
         if table.upsert_key.is_some() && table.options.contains_key("sink.partitioner") {
@@ -753,19 +848,25 @@ impl KafkaSink {
             let (client, topic) = (client.clone(), topic.clone());
             Arc::new(move |by_partition| tokio::spawn(produce_round(client.clone(), topic.clone(), by_partition)))
         };
-        Ok(start_sink(SinkWriter {
-            table: table.name.clone(),
-            format,
-            partitions,
-            round_robin,
-            next_partition: 0,
-            key: table.upsert_key.clone(),
-            queued: BTreeMap::new(),
-            queued_batches: 0,
-            in_flight: None,
-            error: None,
-            produce,
-        }))
+        Ok((0..instances)
+            .map(|instance| {
+                start_sink(SinkWriter {
+                    table: table.name.clone(),
+                    format,
+                    partitions,
+                    spread,
+                    // Writer `i` starts at partition `i % P`, so several writers do not all
+                    // begin on the same one.
+                    next_partition: (instance as i32) % partitions,
+                    key: table.upsert_key.clone(),
+                    queued: BTreeMap::new(),
+                    queued_batches: 0,
+                    in_flight: None,
+                    error: None,
+                    produce: produce.clone(),
+                })
+            })
+            .collect())
     }
 
     /// Write a batch. Its writer task encodes it and sends it, along with whatever it
@@ -786,6 +887,11 @@ impl KafkaSink {
             .await
             .map_err(|_| self.command_error())?;
         accepted.await.map_err(|_| self.command_error())?
+    }
+
+    /// Stop the writer: a send in flight is abandoned, and later writes and flushes fail.
+    pub fn abort(&self) {
+        self.writer.abort();
     }
 
     /// Wait until every batch handed over before this is acknowledged by Kafka.
@@ -824,7 +930,7 @@ impl Drop for KafkaSink {
     }
 }
 
-/// Start a sink's writer task and return the handle the job loop writes through.
+/// Start a sink's writer task and return the handle an instance writes through.
 fn start_sink(writer: SinkWriter) -> KafkaSink {
     let (commands, receiver) = tokio::sync::mpsc::channel(SINK_CHANNEL);
     let error = Arc::new(std::sync::Mutex::new(None));
@@ -837,12 +943,26 @@ fn start_sink(writer: SinkWriter) -> KafkaSink {
     }
 }
 
+/// Where a writer sends records that have no key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spread {
+    /// All to one partition, `partitions[i % P]` for writer `i`: `'fixed'`.
+    Fixed,
+    /// Each to the next partition: `'round-robin'`.
+    RoundRobin,
+    /// All the records of one send to one partition, the next send's to the next: the
+    /// default, a simplification of Kafka's own rule (KIP-794), which switches partitions
+    /// after about 16 KiB and weighs them by broker load, as Koral's writer cannot.
+    Sticky,
+}
+
 /// The state a sink's writer task owns: encoding, partition choice and the send in flight.
 struct SinkWriter {
     table: String,
     format: Format,
     partitions: i32,
-    round_robin: bool,
+    spread: Spread,
+    /// Where the next record with no key goes.
     next_partition: i32,
     /// `PRIMARY KEY (...) NOT ENFORCED`: these columns are each record's key, as JSON,
     /// and choose its partition as Kafka's default partitioner does.
@@ -883,7 +1003,7 @@ impl SinkWriter {
                 Some(key) => (murmur2(key) & 0x7fff_ffff) as i32 % self.partitions,
                 None => {
                     let p = self.next_partition;
-                    if self.round_robin {
+                    if self.spread == Spread::RoundRobin {
                         self.next_partition = (self.next_partition + 1) % self.partitions;
                     }
                     p
@@ -907,6 +1027,11 @@ impl SinkWriter {
         }
         let by_partition = std::mem::take(&mut self.queued);
         self.queued_batches = 0;
+        if self.spread == Spread::Sticky {
+            // All the keyless records of this send went to one partition: the next send's
+            // go to the next.
+            self.next_partition = (self.next_partition + 1) % self.partitions;
+        }
         self.in_flight = Some((self.produce)(by_partition));
     }
 
@@ -925,7 +1050,7 @@ impl SinkWriter {
         self.queued_batches = 0;
     }
 
-    /// Take a batch: reply before encoding it, so the job loop runs meanwhile, then
+    /// Take a batch: reply before encoding it, so the instance runs meanwhile, then
     /// encode it into the queue. An encoding error is recorded for the next write or
     /// flush, which fails with it, and the batch is not sent.
     fn accept(
@@ -951,7 +1076,7 @@ impl Drop for SinkWriter {
     }
 }
 
-/// One sink's writer task: encode and send each batch the job loop hands over, keeping
+/// One sink's writer task: encode and send each batch an instance hands over, keeping
 /// one send round in flight and queuing later batches for the next round, so a slow
 /// broker makes the sends larger instead of stalling the loop per batch.
 async fn sink_task(
@@ -959,7 +1084,7 @@ async fn sink_task(
     mut commands: tokio::sync::mpsc::Receiver<SinkCommand>,
     error: Arc<std::sync::Mutex<Option<String>>>,
 ) {
-    // Flushes waiting for the writer to drain; the job loop awaits each, but a test that
+    // Flushes waiting for the writer to drain; an instance awaits each, but a test that
     // timed out one may still be here when the next arrives.
     let mut waiters: Vec<tokio::sync::oneshot::Sender<Result<()>>> = Vec::new();
     loop {
@@ -1390,6 +1515,35 @@ fn murmur2(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source_of(partitions: &[i32], closed: &[i32]) -> KafkaSource {
+        let (sender, inbox) = crossbeam_channel::unbounded();
+        drop(sender);
+        KafkaSource {
+            table: "events".to_string(),
+            instance: 0,
+            offsets: partitions.iter().map(|p| (*p, 0)).collect(),
+            watermarks: BTreeMap::new(),
+            event_time: false,
+            end: None,
+            inbox,
+            permits: BTreeMap::new(),
+            tasks: Vec::new(),
+            closed: closed.iter().copied().collect(),
+        }
+    }
+
+    /// A disconnected inbox is the end of the input only when every reader said it had ended.
+    #[test]
+    fn readers_that_stopped_without_ending_their_partitions_are_an_error() {
+        assert!(source_of(&[0, 2], &[0, 2]).readers_ended_cleanly().is_ok());
+        assert!(
+            source_of(&[], &[]).readers_ended_cleanly().is_ok(),
+            "an idle instance owns none"
+        );
+        let error = source_of(&[0, 2], &[0]).readers_ended_cleanly().unwrap_err();
+        assert!(error.to_string().contains("stopped before their end"), "{error}");
+    }
     use datafusion::arrow::array::{
         BinaryViewArray, Date32Array, Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int8Array,
         Int16Array, Int32Builder, Int64Builder, LargeBinaryArray, ListBuilder, MapBuilder, StringBuilder, StructArray,
@@ -1845,6 +1999,78 @@ mod tests {
         RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(values))]).unwrap()
     }
 
+    /// A writer over `partitions` partitions that records the partitions each send round
+    /// produced to.
+    fn spreading_writer(
+        spread: Spread,
+        partitions: i32,
+        instance: i32,
+    ) -> (SinkWriter, Arc<std::sync::Mutex<Vec<Vec<i32>>>>) {
+        let rounds: Arc<std::sync::Mutex<Vec<Vec<i32>>>> = Arc::default();
+        let seen = rounds.clone();
+        let produce: Produce = Arc::new(move |by_partition| {
+            seen.lock().unwrap().push(by_partition.keys().copied().collect());
+            tokio::spawn(async { Ok(()) })
+        });
+        let writer = SinkWriter {
+            table: "test".to_string(),
+            format: Format::Json,
+            partitions,
+            spread,
+            next_partition: instance % partitions,
+            key: None,
+            queued: BTreeMap::new(),
+            queued_batches: 0,
+            in_flight: None,
+            error: None,
+            produce,
+        };
+        (writer, rounds)
+    }
+
+    /// Hand a writer `batches` batches of 3 rows each, sending after each.
+    async fn spread_rounds(mut writer: SinkWriter, batches: usize) -> Vec<Vec<i32>> {
+        let mut by_round = Vec::new();
+        for _ in 0..batches {
+            writer.enqueue(&test_batch(3), None).unwrap();
+            by_round.push(writer.queued.keys().copied().collect());
+            writer.start_send();
+            if let Some(sending) = writer.in_flight.take() {
+                sending.await.unwrap().unwrap();
+            }
+        }
+        by_round
+    }
+
+    /// The default sends all the keyless rows of one send round to one partition, the next
+    /// round's to the next, and writer `i` starts at partition `i % P`.
+    #[tokio::test]
+    async fn keyless_rows_go_to_one_partition_per_send_and_the_next_partition_after_it() {
+        let (writer, rounds) = spreading_writer(Spread::Sticky, 4, 2);
+        let by_round = spread_rounds(writer, 6).await;
+        assert_eq!(by_round, vec![vec![2], vec![3], vec![0], vec![1], vec![2], vec![3]]);
+        assert_eq!(rounds.lock().unwrap().len(), 6);
+    }
+
+    /// `'fixed'` is `partitions[i % P]` for writer `i`, whatever the sends.
+    #[tokio::test]
+    async fn fixed_keeps_a_writer_on_its_own_partition() {
+        for (instance, partition) in [(0, 0), (1, 1), (5, 1), (4, 0)] {
+            let (writer, _) = spreading_writer(Spread::Fixed, 4, instance);
+            let by_round = spread_rounds(writer, 3).await;
+            assert_eq!(by_round, vec![vec![partition]; 3], "writer {instance}");
+        }
+    }
+
+    /// `'round-robin'` moves to the next partition after every row, so one batch of 3 rows
+    /// over 4 partitions reaches three of them.
+    #[tokio::test]
+    async fn round_robin_moves_on_after_every_row() {
+        let (writer, _) = spreading_writer(Spread::RoundRobin, 4, 0);
+        let by_round = spread_rounds(writer, 2).await;
+        assert_eq!(by_round, vec![vec![0, 1, 2], vec![0, 1, 3]]);
+    }
+
     /// A sink writer with a test's produce step, so the test controls when a send
     /// completes; the writer task, its queue and its flush handling are the real ones.
     fn test_sink(produce: Produce) -> KafkaSink {
@@ -1856,7 +2082,7 @@ mod tests {
             table: "test".to_string(),
             format: Format::Json,
             partitions: 1,
-            round_robin: false,
+            spread: Spread::Fixed,
             next_partition: 0,
             key,
             queued: BTreeMap::new(),

@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Mutex;
 
 use super::Offsets;
 
@@ -23,14 +24,24 @@ pub(super) type Hash = [u8; 16];
 
 /// What a checkpoint writes. Rows are real encoded keys: `None` deletes.
 pub(super) struct Changes<'a> {
-    pub rows: &'a HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    /// The rows of every writer: one overlay per instance, which never share a key.
+    pub rows: Vec<&'a super::Overlay>,
     pub offsets: &'a Offsets,
     pub layouts: &'a HashMap<String, String>,
     pub meta: &'a [(String, Vec<u8>)],
+    /// Meta keys to delete: what an earlier checkpoint stored and no longer needs.
+    pub meta_removed: &'a [String],
 }
 
 pub(super) struct Engine {
     db: Database,
+    /// What commits remember. Instances read the engine from their own threads while the
+    /// coordinator commits, one commit at a time.
+    commits: Mutex<Commits>,
+}
+
+#[derive(Default)]
+struct Commits {
     /// Per state table, the hashes the last successful commit wrote with a value.
     /// Replaced wholesale after each commit and sync, never on an error; empty after open.
     stored_last: HashMap<String, HashSet<Hash>>,
@@ -165,8 +176,7 @@ impl Engine {
             .with_context(|| format!("open the state store {}", path.display()))?;
         Ok(Engine {
             db,
-            stored_last: HashMap::new(),
-            pending: HashMap::new(),
+            commits: Mutex::new(Commits::default()),
         })
     }
 
@@ -287,8 +297,9 @@ impl Engine {
     pub fn checkpoint_batch(&self, changes: &Changes) -> Result<(OwnedWriteBatch, HashMap<String, HashSet<Hash>>)> {
         let snapshot = self.db.snapshot();
         let mut batch = self.db.batch();
-        let mut wrote = HashMap::new();
-        for (table, rows) in changes.rows {
+        let mut wrote: HashMap<String, HashSet<Hash>> = HashMap::new();
+        let commits = self.commits.lock().expect("the commit bookkeeping lock");
+        for (table, rows) in changes.rows.iter().copied().flatten() {
             if rows.is_empty() {
                 continue;
             }
@@ -299,7 +310,7 @@ impl Engine {
             // Each key is hashed once, and the probes run in key-table order.
             let mut entries: Vec<Entry> = rows.iter().map(|(key, value)| (key_hash(key), key, value)).collect();
             entries.sort_unstable_by_key(|entry| entry.0);
-            let last = self.stored_last.get(table);
+            let last = commits.stored_last.get(table);
             let mut hashes = HashSet::new();
             for (h, key, value) in entries {
                 match value {
@@ -323,7 +334,7 @@ impl Engine {
                     }
                 }
             }
-            wrote.insert(table.clone(), hashes);
+            wrote.entry(table.clone()).or_default().extend(hashes);
         }
         if !changes.offsets.is_empty() {
             let ks = self.create(OFFSETS)?;
@@ -355,23 +366,30 @@ impl Engine {
                 batch.insert(&ks, key.as_bytes(), value.as_slice());
             }
         }
+        if !changes.meta_removed.is_empty() {
+            let ks = self.create(META)?;
+            for key in changes.meta_removed {
+                batch.remove(&ks, key.as_bytes());
+            }
+        }
         Ok((batch, wrote))
     }
 
     /// Write `changes` atomically and durably: the batch, its commit and a full sync,
     /// then `stored_last`, and rotate a keyspace's memtable once the writes it has taken
     /// since its last rotation reach [`ROTATE_BYTES`] (the memory bound).
-    pub fn commit(&mut self, changes: &Changes) -> Result<()> {
+    pub fn commit(&self, changes: &Changes) -> Result<()> {
         let (batch, wrote) = self.checkpoint_batch(changes)?;
         batch.commit().context("commit the checkpoint to the state store")?;
         self.db
             .persist(PersistMode::SyncAll)
             .context("sync the checkpoint to disk")?;
-        self.stored_last = wrote;
+        let mut commits = self.commits.lock().expect("the commit bookkeeping lock");
+        commits.stored_last = wrote;
         for (name, bytes) in self.written_bytes(changes) {
-            let pending = *self.pending.entry(name.clone()).or_default() + bytes;
+            let pending = *commits.pending.entry(name.clone()).or_default() + bytes;
             if pending < ROTATE_BYTES {
-                self.pending.insert(name, pending);
+                commits.pending.insert(name, pending);
                 continue;
             }
             let keyspace = self
@@ -394,7 +412,7 @@ impl Engine {
                      of keyspace {name} failed"
                 )
             })?;
-            self.pending.insert(name, 0);
+            commits.pending.insert(name, 0);
         }
         Ok(())
     }
@@ -406,7 +424,7 @@ impl Engine {
     /// overhead can make it a little low.
     fn written_bytes(&self, changes: &Changes) -> HashMap<String, u64> {
         let mut bytes: HashMap<String, u64> = HashMap::new();
-        for (table, rows) in changes.rows {
+        for (table, rows) in changes.rows.iter().copied().flatten() {
             if rows.is_empty() {
                 continue;
             }
@@ -467,14 +485,15 @@ mod tests {
         meta: &'a [(String, Vec<u8>)],
     ) -> Changes<'a> {
         Changes {
-            rows,
+            rows: vec![rows],
             offsets,
             layouts,
             meta,
+            meta_removed: &[],
         }
     }
 
-    fn commit(engine: &mut Engine, rows: &Rows) {
+    fn commit(engine: &Engine, rows: &Rows) {
         let offsets = Offsets::new();
         let layouts = HashMap::new();
         engine.commit(&changes(rows, &offsets, &layouts, &[])).unwrap();
@@ -494,21 +513,21 @@ mod tests {
     #[test]
     fn a_commit_rotates_a_keyspace_s_memtable_once_its_writes_reach_the_threshold() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         // Two commits of about half the threshold each: the first leaves the memtable
         // active, the second takes the pending count past the threshold and rotates it.
         // Neither commit alone is larger than the threshold, so a count reset at every
         // commit would leave the memtable active and fail the second assertion.
         let value = vec![7u8; (ROTATE_BYTES / 2) as usize];
         let name = state_name("t");
-        commit(&mut engine, &one_row("t", b"k1", &value));
-        let pending = |engine: &Engine| engine.pending.get(&name).copied().unwrap_or(0);
+        commit(&engine, &one_row("t", b"k1", &value));
+        let pending = |engine: &Engine| engine.commits.lock().unwrap().pending.get(&name).copied().unwrap_or(0);
         let first = pending(&engine);
         assert!(
             first > 0 && first < ROTATE_BYTES,
             "the first commit is under the threshold: {first}"
         );
-        commit(&mut engine, &one_row("t", b"k2", &value));
+        commit(&engine, &one_row("t", b"k2", &value));
         assert_eq!(
             pending(&engine),
             0,
@@ -533,7 +552,7 @@ mod tests {
     #[test]
     fn scan_returns_one_tables_real_keys_in_key_order() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         let rows: Rows = [
             ("t", vec![0x80]),
             ("t/due", vec![0x01, 0xff]),
@@ -543,7 +562,7 @@ mod tests {
         .into_iter()
         .map(|(table, key)| (table.to_string(), HashMap::from([(key.clone(), Some(key))])))
         .collect();
-        commit(&mut engine, &rows);
+        commit(&engine, &rows);
         drop(engine);
         let engine = reopen(dir.path());
         assert_eq!(engine.scan("t").unwrap(), vec![(vec![0x80], vec![0x80])]);
@@ -561,7 +580,7 @@ mod tests {
     #[test]
     fn get_many_returns_results_in_input_order() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         // Ask in the reverse of hash order, so the probes run in a different order from the
         // caller's keys and the results must still come back in the caller's order.
         let mut keys: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i]).collect();
@@ -570,7 +589,7 @@ mod tests {
             "t".to_string(),
             keys.iter().map(|key| (key.clone(), Some(key.clone()))).collect(),
         )]);
-        commit(&mut engine, &rows);
+        commit(&engine, &rows);
         let mut asked = keys;
         asked.reverse();
         let refs: Vec<&[u8]> = asked.iter().map(|key| key.as_slice()).collect();
@@ -581,7 +600,7 @@ mod tests {
     #[test]
     fn an_empty_source_or_meta_key_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         let rows = Rows::new();
         let layouts = HashMap::new();
         let offsets = Offsets::from([(String::new(), BTreeMap::from([(0, 1)]))]);
@@ -595,9 +614,25 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_removes_the_meta_keys_it_is_told_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let (rows, offsets, layouts) = (Rows::new(), Offsets::new(), HashMap::new());
+        let meta = [("a".to_string(), b"1".to_vec()), ("b".to_string(), b"2".to_vec())];
+        engine.commit(&changes(&rows, &offsets, &layouts, &meta)).unwrap();
+        let mut removal = changes(&rows, &offsets, &layouts, &[]);
+        let removed = ["a".to_string()];
+        removal.meta_removed = &removed;
+        engine.commit(&removal).unwrap();
+        assert_eq!(engine.meta("a").unwrap(), None);
+        assert_eq!(engine.meta("b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(engine.meta_keys("").unwrap(), vec!["b".to_string()]);
+    }
+
+    #[test]
     fn meta_keys_offsets_and_layouts_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         let meta: Vec<(String, Vec<u8>)> = [
             "window/0.0/1",
             "window/0.0/1/definition",
@@ -653,17 +688,17 @@ mod tests {
     #[test]
     fn a_key_longer_than_65535_bytes_is_stored() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         let key = vec![7u8; 100_000];
         let value = b"v".to_vec();
-        commit(&mut engine, &one_row("t", &key, &value));
+        commit(&engine, &one_row("t", &key, &value));
         drop(engine);
-        let mut engine = reopen(dir.path());
+        let engine = reopen(dir.path());
         assert_eq!(engine.get("t", &key).unwrap(), Some(value.clone()));
         assert_eq!(engine.get_many("t", &[&key[..]]).unwrap(), vec![Some(value.clone())]);
         assert_eq!(engine.scan("t").unwrap(), vec![(key.clone(), value)]);
         let delete: Rows = HashMap::from([("t".to_string(), HashMap::from([(key, None)]))]);
-        commit(&mut engine, &delete);
+        commit(&engine, &delete);
         assert!(engine.scan("t").unwrap().is_empty());
     }
 
@@ -693,7 +728,7 @@ mod tests {
     #[test]
     fn a_store_that_fails_to_open_names_its_path() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         let err = match Engine::open(dir.path()) {
             Ok(_) => panic!("the store was opened twice"),
             Err(err) => err,
@@ -701,7 +736,7 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains(&format!("{}/{STORE}", dir.path().display())), "{text}");
         assert!(text.contains("Locked"), "{text}");
-        commit(&mut engine, &one_row("t", b"k", b"v"));
+        commit(&engine, &one_row("t", b"k", b"v"));
         drop(engine);
         let engine = reopen(dir.path());
         assert_eq!(engine.get("t", b"k").unwrap(), Some(b"v".to_vec()));
@@ -733,9 +768,9 @@ mod tests {
         std::fs::create_dir_all(fresh.join("keyspaces")).unwrap();
         std::fs::write(fresh.join("lock"), b"").unwrap();
         std::fs::write(fresh.join("0.jnl"), b"").unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         assert!(!fresh.exists());
-        commit(&mut engine, &one_row("t", b"k", b"v"));
+        commit(&engine, &one_row("t", b"k", b"v"));
         drop(engine);
         let engine = reopen(dir.path());
         assert_eq!(engine.get("t", b"k").unwrap(), Some(b"v".to_vec()));
@@ -749,9 +784,9 @@ mod tests {
         let err = check_table_name("").unwrap_err();
         assert!(err.to_string().contains("empty"), "{err}");
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
         let name = "t".repeat(249);
-        commit(&mut engine, &one_row(&name, b"k", b"v"));
+        commit(&engine, &one_row(&name, b"k", b"v"));
         assert_eq!(engine.scan(&name).unwrap(), vec![(b"k".to_vec(), b"v".to_vec())]);
     }
 }
