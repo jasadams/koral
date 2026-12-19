@@ -24,6 +24,7 @@ const CHILD_INPUT: &str = "KORAL_KILL_INPUT";
 const CHILD_DAILY: &str = "KORAL_KILL_DAILY";
 const CHILD_SUMS: &str = "KORAL_KILL_SUMS";
 const KILL_AT: &str = "KORAL_KILL_AT";
+const CHILD_WINDOWS: &str = "KORAL_KILL_WINDOWS";
 
 const DAY: i64 = 86_400_000;
 const HOUR: i64 = 3_600_000;
@@ -85,12 +86,19 @@ fn config(dir: &Path) -> koral::JobConfig {
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
+static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The child's hook: at the point `KORAL_KILL_AT` names, say so and wait for the kill.
 fn wait_for_the_kill(point: &str) -> anyhow::Result<()> {
-    if std::env::var(KILL_AT).is_ok_and(|at| at == point) && HITS.fetch_add(1, Ordering::SeqCst) == 0 {
+    if point == "parked" {
+        PARKED.store(true, Ordering::SeqCst);
+    }
+    // "parked-committed" is the commit of a checkpoint that was cut inside a step.
+    let at = std::env::var(KILL_AT).unwrap_or_default();
+    let reached = at == point || (at == "parked-committed" && point == "committed" && PARKED.load(Ordering::SeqCst));
+    if reached && HITS.fetch_add(1, Ordering::SeqCst) == 0 {
         // The test harness has printed the test's name without a line end: start a line.
-        println!("\nMARKER {point}");
+        println!("\nMARKER {at}");
         loop {
             std::thread::sleep(Duration::from_secs(3600));
         }
@@ -107,9 +115,12 @@ async fn run_child(dir: &Path) {
     );
     let mut config = config(dir);
     config.hook = Some(wait_for_the_kill);
-    let job = koral::plan(&script(&input, &daily, &sums, false))
-        .await
-        .expect("the child plans its job");
+    let script = if std::env::var_os(CHILD_WINDOWS).is_some() {
+        windows_script(&input, &daily, false)
+    } else {
+        script(&input, &daily, &sums, false)
+    };
+    let job = koral::plan(&script).await.expect("the child plans its job");
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     koral::run(job, &config, stopped).await.expect("the child runs its job");
 }
@@ -144,6 +155,9 @@ fn kill_round(
         .stderr(std::process::Stdio::null());
     if let Some(at) = at {
         command.env(KILL_AT, at);
+    }
+    if test == WINDOWS_TEST {
+        command.env(CHILD_WINDOWS, "1");
     }
     let mut child = command.spawn().expect("spawn the child");
     let stdout = child.stdout.take().expect("the child's stdout");
@@ -395,4 +409,97 @@ async fn late_rows_that_straddle_a_kill_are_as_late_as_in_an_uninterrupted_run()
         keyed_values(&client, &sums_one, "u", "total").await,
         "the session sums"
     );
+}
+
+const WINDOWS_TEST: &str = "kill::a_window_after_a_stage_killed_inside_a_step_gets_the_rows_of_an_uninterrupted_run";
+
+/// A window over a window on another key, then a total per key: two keyed stages that read
+/// the watermark, the second fed by the first.
+fn windows_script(input: &str, totals: &str, bounded: bool) -> String {
+    let b = broker();
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    format!(
+        "CREATE TABLE events (k STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+         CREATE TABLE totals (k STRING, total BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = '{totals}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE VIEW tens AS SELECT k, v, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, v, w;
+         CREATE VIEW hrs AS SELECT k, TUMBLE(INTERVAL '60' MINUTE) AS w2, SUM(n) AS m FROM tens GROUP BY k, w2;
+         INSERT INTO totals SELECT k, SUM(m) AS total FROM hrs GROUP BY k;"
+    )
+}
+
+/// The first window stage is killed inside the step that closes its windows, after the
+/// checkpoint that cut it there committed: the second window must wait, at the restart, for
+/// what the first sends, not close its own windows at the source's watermark first (which
+/// would leave the first's remaining rows late). The checkpoint also stores the watermark
+/// the stage's channels stood at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_after_a_stage_killed_inside_a_step_gets_the_rows_of_an_uninterrupted_run() {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        run_child(Path::new(&dir)).await;
+        return;
+    }
+    let client = Client::new(&broker());
+    let (input, totals) = (topic("events"), topic("totals"));
+    create_topic(&input, 1).await;
+    let mut rows: Vec<serde_json::Value> = (0..USERS)
+        .map(|u| serde_json::json!({"k": format!("k{u}"), "v": 1, "ts": iso(D0 + 5 * 60_000)}))
+        .collect();
+    rows.push(serde_json::json!({"k": "tick", "v": 1, "ts": iso(D0 + 90 * 60_000)}));
+    crate::kafka::produce_json(&client, &input, &rows).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (test_dir, i, t) = (dir.path().to_path_buf(), input.clone(), totals.clone());
+    let round = tokio::task::spawn_blocking(move || {
+        kill_round(
+            WINDOWS_TEST,
+            &test_dir,
+            &i,
+            &t,
+            "unused",
+            Some("parked-committed"),
+            Duration::ZERO,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(round.marker.as_deref(), Some("parked-committed"));
+    {
+        let store = StateStore::open(dir.path()).unwrap();
+        let valve = store.meta("watermarks/0.0/0/valve").unwrap();
+        assert!(
+            valve.is_some(),
+            "the checkpoint stored no valve watermark for the first stage"
+        );
+    }
+    let mut config = config(dir.path());
+    config.checkpoint_interval = Duration::from_millis(200);
+    let job = koral::plan(&windows_script(&input, &totals, true)).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::time::timeout(Duration::from_secs(120), koral::run(job, &config, stopped))
+        .await
+        .expect("the finishing run ends")
+        .unwrap();
+    let once = topic("totals");
+    let mut config = crate::kill::config(tempfile::tempdir().unwrap().path());
+    config.cores = 1;
+    let job = koral::plan(&windows_script(&input, &once, true)).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let dir_one = tempfile::tempdir().unwrap();
+    config.state_dir = dir_one.path().to_path_buf();
+    tokio::time::timeout(Duration::from_secs(120), koral::run(job, &config, stopped))
+        .await
+        .expect("the uninterrupted run ends")
+        .unwrap();
+    let expected = keyed_values(&client, &once, "k", "total").await;
+    assert_eq!(expected.len(), USERS + 1);
+    assert!(expected.values().all(|total| *total == 1));
+    assert_eq!(keyed_values(&client, &totals, "k", "total").await, expected);
 }
