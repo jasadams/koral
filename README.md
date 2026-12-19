@@ -165,7 +165,7 @@ realistic example workloads along the way:
   The enrichment line the ticket sets, steady-state CPU/wall of at least `min(--cores, 8) / 2`
   (here 4): 6.89 and 6.36 on 10 cores, with all 8 source instances that own a partition taking
   625,000 rows each and the other two taking none. The calendar benchmark is the one that got
-  slower, by 5 to 12 percent: its work is one GROUP BY on one thread either way, and the new
+  slower, by 9 to 13 percent: its work is one GROUP BY on one thread either way, and the new
   build adds a thread hop and a channel between the source stage and it. The single-partition benchmarks
   have nothing to spread over cores, so their steady-state CPU/wall is 1.3 to 1.7 (3 to 3.7 for
   the GROUP BY).
