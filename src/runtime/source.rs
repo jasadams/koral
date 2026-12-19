@@ -78,9 +78,7 @@ impl SourceInstance {
                 Wake::Input(Ok(incoming)) => self.on_input(*incoming, &mut run)?,
                 // Every reader has delivered its last batch.
                 Wake::Input(Err(_)) => {
-                    if !self.source.all_readers_ended() {
-                        bail!("the readers of {} stopped before their end", self.source.table);
-                    }
+                    self.source.readers_ended_cleanly()?;
                     inbox = None;
                 }
                 Wake::Control(Err(_)) => bail!("the coordinator is gone"),

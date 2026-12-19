@@ -393,9 +393,14 @@ impl KafkaSource {
         self.closed.insert(partition);
     }
 
-    /// Every owned partition's reader has delivered its last batch.
-    pub(crate) fn all_readers_ended(&self) -> bool {
-        self.closed.len() == self.offsets.len()
+    /// The inbox has disconnected: every reader task has ended. That is right only when each
+    /// owned partition's reader delivered its last batch first; a reader that stopped
+    /// without (a panic, say) would leave the instance waiting for input that never comes.
+    pub(crate) fn readers_ended_cleanly(&self) -> Result<()> {
+        if self.closed.len() == self.offsets.len() {
+            return Ok(());
+        }
+        bail!("the readers of {} stopped before their end", self.table)
     }
 
     /// Let the partition's reader fetch one more batch: the instance has taken one.
@@ -1512,6 +1517,36 @@ fn murmur2(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source_of(partitions: &[i32], closed: &[i32]) -> KafkaSource {
+        let (sender, inbox) = crossbeam_channel::unbounded();
+        drop(sender);
+        KafkaSource {
+            table: "events".to_string(),
+            instance: 0,
+            instances: 1,
+            offsets: partitions.iter().map(|p| (*p, 0)).collect(),
+            watermarks: BTreeMap::new(),
+            event_time: false,
+            end: None,
+            inbox,
+            permits: BTreeMap::new(),
+            tasks: Vec::new(),
+            closed: closed.iter().copied().collect(),
+        }
+    }
+
+    /// A disconnected inbox is the end of the input only when every reader said it had ended.
+    #[test]
+    fn readers_that_stopped_without_ending_their_partitions_are_an_error() {
+        assert!(source_of(&[0, 2], &[0, 2]).readers_ended_cleanly().is_ok());
+        assert!(
+            source_of(&[], &[]).readers_ended_cleanly().is_ok(),
+            "an idle instance owns none"
+        );
+        let error = source_of(&[0, 2], &[0]).readers_ended_cleanly().unwrap_err();
+        assert!(error.to_string().contains("stopped before their end"), "{error}");
+    }
     use datafusion::arrow::array::{
         BinaryViewArray, Date32Array, Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int8Array,
         Int16Array, Int32Builder, Int64Builder, LargeBinaryArray, ListBuilder, MapBuilder, StringBuilder, StructArray,

@@ -199,6 +199,16 @@ impl Running {
         }
     }
 
+    /// Keep the thread of the commit now running. The one before it has ended (its result
+    /// came before this checkpoint was triggered), so it is joined: a thread that ended
+    /// but was never joined keeps its stack, one more for every checkpoint of a long job.
+    fn keep_commit(&mut self, handle: std::thread::JoinHandle<()>) {
+        for finished in self.commits.drain(..) {
+            let _ = finished.join();
+        }
+        self.commits.push(handle);
+    }
+
     fn join(&mut self) {
         for thread in self.threads.drain(..).chain(self.commits.drain(..)) {
             let _ = thread.join();
@@ -390,12 +400,7 @@ impl Coordinator {
                                 hook("acks")?;
                             }
                             let (handle, result) = commit(store.clone(), done, hook);
-                            // The commit before this one has ended (it was committed before
-                            // this checkpoint was triggered): reap its thread.
-                            for finished in running.commits.drain(..) {
-                                let _ = finished.join();
-                            }
-                            running.commits.push(handle);
+                            running.keep_commit(handle);
                             committing = Some(result);
                         }
                     }
@@ -541,5 +546,31 @@ mod tests {
         );
         assert_eq!(exits[1].1.as_ref().unwrap_err(), "a decode failed");
         assert!(exits[2].1.is_ok());
+    }
+
+    /// Commit threads are reaped as they end: after any number of checkpoints the job
+    /// holds only the latest.
+    #[test]
+    fn only_the_latest_commit_thread_is_kept() {
+        let mut running = Running {
+            cancel: None,
+            sinks: Vec::new(),
+            threads: Vec::new(),
+            commits: Vec::new(),
+        };
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..50 {
+            let ran = ran.clone();
+            running.keep_commit(std::thread::spawn(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert!(
+                running.commits.len() <= 1,
+                "{} commit threads kept",
+                running.commits.len()
+            );
+        }
+        running.join();
+        assert_eq!(ran.load(Ordering::SeqCst), 50);
     }
 }

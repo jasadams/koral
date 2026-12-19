@@ -517,3 +517,123 @@ async fn eight_cores_with_capacity_one_channels_and_constant_checkpoints_finish_
         "no checkpoint stored any input: the stress did not park a step with input flowing"
     );
 }
+
+static HOLD_THE_COMMIT_REPORT: AtomicBool = AtomicBool::new(true);
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold the job's thread for a second and a half after a commit, before it tells the
+/// instances: time for an instance to fail meanwhile.
+fn hold_after_the_first_commit(point: &str) -> anyhow::Result<()> {
+    if point == "committed" && HOLD_THE_COMMIT_REPORT.swap(false, Ordering::SeqCst) {
+        HELD.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    Ok(())
+}
+
+/// An instance fails while the job is between a commit and telling the instances: the job's
+/// error is that instance's own, not that it could not be sent a message.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_that_failed_meanwhile_is_the_error_not_that_it_is_gone() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("out"));
+    fill(&client, &input, 1, 50).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = on(4, dir.path(), 20);
+    config.hook = Some(hold_after_the_first_commit);
+    let unbounded = pass_through_script(&input, &output, "", false);
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&unbounded).await.unwrap();
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    let started = std::time::Instant::now();
+    while !HELD.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < Duration::from_secs(30), "no commit finished");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    client
+        .produce(
+            &input,
+            0,
+            &[Record {
+                offset: 0,
+                timestamp: crate::now_ms(),
+                key: None,
+                value: Some(Bytes::from_static(b"not json")),
+            }],
+        )
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(30), running)
+        .await
+        .expect("the job ends")
+        .unwrap()
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("decode events-") && !text.contains("is gone"), "{text}");
+}
+
+static BATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SECOND_BATCH_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold the second batch a source instance takes, after it has taken it and before it
+/// has run it.
+fn hold_the_second_batch(point: &str) -> anyhow::Result<()> {
+    if point == "batch" && BATCHES.fetch_add(1, Ordering::SeqCst) == 1 {
+        SECOND_BATCH_HELD.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    Ok(())
+}
+
+/// A stop that arrives while a source instance holds a batch it has taken: the last
+/// checkpoint includes that batch, so a restart reads nothing again and writes nothing twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_a_batch_is_in_hand_checkpoints_it() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("out"));
+    fill(&client, &input, 1, 50).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = on(1, dir.path(), 20);
+    config.hook = Some(hold_the_second_batch);
+    let unbounded = pass_through_script(&input, &output, "", false);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&unbounded).await.unwrap();
+    let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    while read_all(&client, &output).await.len() < 50 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Let the first batch's checkpoint commit, then give the job a second batch.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let more: Vec<Record> = (0..30)
+        .map(|i| Record {
+            offset: 0,
+            timestamp: crate::now_ms(),
+            key: None,
+            value: Some(Bytes::from(
+                serde_json::json!({"event_id": format!("more{i}")}).to_string(),
+            )),
+        })
+        .collect();
+    client.produce(&input, 0, &more).await.unwrap();
+    let started = std::time::Instant::now();
+    while !SECOND_BATCH_HELD.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < Duration::from_secs(30), "no second batch");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), running)
+        .await
+        .expect("the job stops")
+        .unwrap()
+        .unwrap();
+    // Everything was read and checkpointed: a bounded restart takes no row.
+    let report = run(
+        &pass_through(&input, &output, ""),
+        &on(1, dir.path(), 20),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.rows_read, 0, "the stop's checkpoint left rows to read again");
+    assert_eq!(read_all(&client, &output).await.len(), 80, "every row once");
+}
