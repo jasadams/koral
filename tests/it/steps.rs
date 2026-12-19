@@ -483,6 +483,7 @@ async fn a_step_over_many_keys_keeps_groups_and_pending_writes_within_the_cache_
     until_rows_while(&client, &updates, 2 * KEYS as i64, &mut running).await;
     stop2.send(true).unwrap();
     let step = running.await.unwrap().unwrap();
+    eprintln!("the largest stored input: {} rows", step.largest_stash);
 
     // Two group sides: each holds at most the cache plus one chunk of groups.
     assert!(
@@ -587,6 +588,7 @@ async fn a_step_with_empty_chunks_still_checkpoints_and_bounds_memory() {
     }
     stop.send(true).unwrap();
     let day = running.await.unwrap().unwrap();
+    eprintln!("the largest stored input: {} rows", day.largest_stash);
     assert_eq!(day.rows_written, 0, "the day's step changed no user: {day:?}");
     assert!(
         day.checkpoints >= 2,

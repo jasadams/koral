@@ -78,6 +78,9 @@ pub struct JobReport {
     /// Changes sent to two key-group owners as two halves (see
     /// [`JobConfig::key_group_owners`]).
     pub half_changes: u64,
+    /// The most rows of input one instance held stored at a checkpoint it cut inside a
+    /// step: what it had read ahead of the barriers, and had not yet run.
+    pub largest_stash: usize,
 }
 
 /// What the start-up checks need to know of one INSERT (or branch of its `UNION ALL`).
@@ -359,12 +362,6 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                 control,
                 wires: wires.clone(),
             });
-        }
-        if keyed_count == 0 && !store.written(&info.insert)?.is_empty() {
-            bail!(
-                "INSERT INTO {}: keys were logged for an INSERT that keeps no state",
-                info.sink
-            );
         }
     }
     check_state_matches(&infos, &store, &restored)?;

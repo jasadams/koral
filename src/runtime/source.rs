@@ -38,6 +38,8 @@ struct Run {
     stopped: bool,
     /// The end-of-time advance has run (a bounded source that is finished).
     ended: bool,
+    /// The coordinator said start: the instance reads its partitions.
+    started: bool,
 }
 
 impl SourceInstance {
@@ -46,6 +48,7 @@ impl SourceInstance {
             report: Report::default(),
             stopped: false,
             ended: false,
+            started: false,
         };
         if self.source.idle() {
             // Nothing to hold the stages after it back.
@@ -57,13 +60,12 @@ impl SourceInstance {
         }
         // Until the coordinator says start, only checkpoints are served (a drain at
         // start-up may run long).
-        let mut started = false;
         let mut inbox = Some(self.source.inbox().clone());
         loop {
-            if started && !run.ended && self.source.finished() {
+            if run.started && !run.ended && self.source.finished() {
                 self.end(&mut run)?;
             }
-            let reading = match (&inbox, started && !run.stopped) {
+            let reading = match (&inbox, run.started && !run.stopped) {
                 (Some(inbox), true) => inbox.clone(),
                 _ => crossbeam_channel::never(),
             };
@@ -78,7 +80,7 @@ impl SourceInstance {
                 Wake::Input(Err(_)) => inbox = None,
                 Wake::Control(Err(_)) => bail!("the coordinator is gone"),
                 Wake::Control(Ok(control)) => match control {
-                    Control::Start => started = true,
+                    Control::Start => run.started = true,
                     Control::Trigger(epoch) => self.cut(epoch, &mut run)?,
                     Control::Complete(epoch) => self.store.complete(epoch)?,
                     Control::Stop => run.stopped = true,
@@ -232,6 +234,9 @@ impl SourceInstance {
             match control {
                 Control::Complete(done) => self.store.complete(done)?,
                 Control::Stop => run.stopped = true,
+                // A checkpoint may be triggered while the instance waits to start, and the
+                // start sent before it is cut.
+                Control::Start => run.started = true,
                 _ => bail!("a source instance was sent a control while it cut a checkpoint"),
             }
         }

@@ -386,6 +386,7 @@ impl Coordinator {
             report.most_groups_in_memory = report.most_groups_in_memory.max(instance.most_groups_in_memory);
             report.most_pending_writes = report.most_pending_writes.max(instance.most_pending_writes);
             report.half_changes += instance.half_changes;
+            report.largest_stash = report.largest_stash.max(instance.largest_stash);
         }
         tracing::info!(?report, "job stopped");
         Ok(report)

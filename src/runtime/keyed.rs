@@ -439,6 +439,15 @@ impl KeyedInstance {
         // What is queued is stored: new entries are written, and those that were run since
         // the last checkpoint are removed.
         let queued: BTreeSet<u64> = run.stash.iter().map(|(seq, _)| *seq).collect();
+        let rows: usize = run
+            .stash
+            .iter()
+            .map(|(_, message)| match message {
+                Msg::Rows(rows) => rows.batch.num_rows(),
+                _ => 0,
+            })
+            .sum();
+        run.report.largest_stash = run.report.largest_stash.max(rows);
         for (seq, message) in &run.stash {
             if !run.stored.contains(seq) {
                 meta.push((format!("{}{seq:020}", self.stash_prefix), stash::encode(message)?));
