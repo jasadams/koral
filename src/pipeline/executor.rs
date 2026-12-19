@@ -169,13 +169,22 @@ impl Pipeline {
     /// Tell each stage whether the stages after it have time-driven work (so it forwards
     /// the watermark's every rise to them).
     fn mark_time_driven(&mut self) {
-        for k in 0..self.stages.len() {
-            let after = self.stages[k].time_driven_after();
-            self.stages[k].time_driven = after;
+        let mark = |stage: &mut Stage| {
+            stage.time_driven = stage.time_driven_after();
+            if stage.time_driven {
+                // A stage that sends every rise of the watermark holds no closes to merge:
+                // the stages after it need them as they come.
+                for i in stage.stage_start..stage.stage_end {
+                    stage.merge_closes[i] = false;
+                }
+            }
+        };
+        for stage in &mut self.stages {
+            mark(stage);
         }
         if let Some(join) = &mut self.stages[0].join {
             for stage in join.all_stages_mut() {
-                stage.time_driven = stage.time_driven_after();
+                mark(stage);
             }
         }
     }
@@ -428,17 +437,29 @@ impl Pipeline {
         self.stages[0].merge(changes, store)
     }
 
-    /// Every stage whose operators read the watermark (a window, a GROUP BY) holds the one
-    /// the others do: one list has a single field. A stage of stateless operators holds none
-    /// that matters, as main's field is set by the buffering operators' logic downstream.
-    fn assert_watermarks(&self) {
-        if cfg!(debug_assertions) && self.stages[0].join.is_none() {
-            let mut holders = self.stages.iter().filter(|stage| stage.reads_watermark());
-            if let Some(first) = holders.next() {
-                for stage in holders {
-                    assert_eq!(stage.wm(), first.wm(), "stages hold different watermarks");
+    /// Every stage of a chain, and of a join side's lane, holds the watermark one list's
+    /// single field would: the same one, whatever its operators.
+    pub(crate) fn assert_watermarks(&self) {
+        if cfg!(debug_assertions) {
+            for chain in self.watermark_fields() {
+                if let Some(first) = chain.first() {
+                    assert!(
+                        chain.iter().all(|w| w == first),
+                        "stages hold different watermarks: {chain:?}"
+                    );
                 }
             }
+        }
+    }
+
+    /// The watermark every stage holds: one list per chain (the stages of the main chain,
+    /// or each side's lane).
+    pub(crate) fn watermark_fields(&self) -> Vec<Vec<i64>> {
+        match self.stages[0].join.as_ref() {
+            Some(join) => (0..join.sides.len())
+                .map(|s| (0..join.lane_len(s)).map(|d| join.lane_stage(s, d).wm()).collect())
+                .collect(),
+            None => vec![self.stages.iter().map(Stage::wm).collect()],
         }
     }
 
@@ -461,7 +482,7 @@ impl Pipeline {
             });
         }
         if self.stages[0].join.is_some() {
-            let kind = self.stages[0].advance_join(watermark, store)?;
+            let kind = self.advance_join(watermark, store)?;
             return Ok(Step {
                 pipeline: self,
                 store,
@@ -478,7 +499,7 @@ impl Pipeline {
                 before
             }
             None => {
-                let seen = self.watermark();
+                let seen = self.stages[0].wm();
                 if watermark <= seen {
                     return Ok(Step::nothing(self, store, watermark));
                 }
@@ -502,6 +523,88 @@ impl Pipeline {
         })
     }
 
+    /// The step of a join of results: each side's lane begins it with a message down the
+    /// lane, then every side's work is taken at once, so each chunk is the same range of keys
+    /// on every side and the join writes a key once, as one batch would.
+    fn advance_join(&mut self, watermark: i64, store: &mut StateStore) -> Result<Kind> {
+        let sides = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
+        let mut taken: Vec<(usize, i64, Vec<TakenWork>)> = Vec::new();
+        for s in 0..sides {
+            let first = self.stage_at(Some(s), 0);
+            let before = match first.step_before {
+                Some(before) => {
+                    ensure!(
+                        watermark == first.wm(),
+                        "a side's step to {} was resumed at {watermark}",
+                        first.wm()
+                    );
+                    before
+                }
+                None => {
+                    let seen = first.wm();
+                    if watermark <= seen {
+                        continue;
+                    }
+                    // The step begins in the lane's first stage, which tells the stages after it.
+                    first.begin_step(watermark, seen);
+                    self.deliver(Some(s), 0, store)?;
+                    seen
+                }
+            };
+            // Every operator's work for the step, so the chunk loop can give a chunk's
+            // share back and run the side's operators in order for its keys.
+            let mut work = Vec::new();
+            let join = self.stages[0].join.as_mut().expect("a join");
+            for i in 0..join.sides[s].ops.len() {
+                if let Some(taken) = join.lane_owner_mut(s, i).take_op(i, watermark)? {
+                    work.push(taken);
+                }
+            }
+            // Each side's items in its own result's key format.
+            for taken in &mut work {
+                taken.keys = join
+                    .lane_owner_mut(s, taken.op)
+                    .producer_keys(taken.op, &mut taken.taken, store)?;
+            }
+            taken.push((s, before, work));
+        }
+        // Order every key by the join's key, which orders the combined rows.
+        let chunk_keys = self.stages[0].chunk_keys;
+        let join = self.stages[0].join.as_ref().expect("a join");
+        let mut all: Vec<Key> = Vec::new();
+        for (side, _, work) in &mut taken {
+            for taken in work {
+                taken.order = join.join_keys(*side, &taken.keys)?.into_iter().map(Key::from).collect();
+                all.extend(taken.order.iter().cloned());
+            }
+        }
+        all.sort_unstable();
+        all.dedup();
+        // Each chunk starts at a whole key, so a key is never split between chunks.
+        let bounds: Vec<Key> = all.iter().step_by(chunk_keys).cloned().collect();
+        let mut lanes = Vec::with_capacity(taken.len());
+        for (side, before, work) in taken {
+            let mut producers = Vec::with_capacity(work.len());
+            for work in work {
+                producers.push(Producer {
+                    op: work.op,
+                    chunks: work.taken.chunks(&work.order, &bounds)?,
+                });
+            }
+            lanes.push(Lane {
+                side,
+                before,
+                producers,
+            });
+        }
+        Ok(Kind::Join {
+            watermark,
+            lanes,
+            bounds,
+            at: 0,
+        })
+    }
+
     /// The one-batch form of a step: advance the first stage's operators, which sends the
     /// advance on to the stages after it, each of which advances its own as it gets it.
     pub(crate) fn advance_one(&mut self, watermark: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
@@ -513,9 +616,6 @@ impl Pipeline {
             }
             return self.stages[0].join_step(store);
         }
-        // The first stage's field may lag the one a later stage's window raised.
-        let seen = self.watermark();
-        self.stages[0].watermark = seen;
         let mut out = self.stages[0].advance_from(0, watermark, store)?;
         out.extend(self.deliver(None, 0, store)?);
         self.assert_watermarks();
@@ -607,22 +707,26 @@ impl Pipeline {
         self.stages[0].group_table(i)
     }
 
-    /// The watermark the pipeline has seen: the one a stage that reads it holds (the first
-    /// stage may hold none that matters, as main's single field was raised by the operators
-    /// that buffer).
-    fn watermark(&self) -> i64 {
-        self.stages
-            .iter()
-            .filter(|stage| stage.reads_watermark())
-            .map(Stage::wm)
-            .max()
-            .unwrap_or_else(|| self.stages[0].wm())
-    }
-
     /// Which stages send every rise of the watermark.
     #[cfg(test)]
     pub(crate) fn time_driven_stages(&self) -> Vec<bool> {
         self.stages.iter().map(|stage| stage.time_driven).collect()
+    }
+
+    /// Make every stage run its row-wise segments one row at a time.
+    #[cfg(test)]
+    pub(crate) fn clear_waves(&mut self) {
+        for stage in &mut self.stages {
+            stage.waves.clear();
+            if let Some(join) = &mut stage.join {
+                for lane in join.all_stages_mut() {
+                    lane.waves.clear();
+                }
+            }
+        }
+        for owner in self.owners.iter_mut().flatten() {
+            owner.waves.clear();
+        }
     }
 
     /// The first stage, for tests that read a stage's internals.

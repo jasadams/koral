@@ -77,10 +77,16 @@ fn collect(out: &mut Vec<Output>, changes: Vec<Changes>) {
 
 /// Run `acts` on a pipeline, returning every batch it handed to the sink, in order.
 fn run(pipeline: &mut Pipeline, acts: &[Act]) -> Vec<Output> {
+    run_traced(pipeline, acts).0
+}
+
+/// The same, with the watermark every stage held after each act.
+fn run_traced(pipeline: &mut Pipeline, acts: &[Act]) -> (Vec<Output>, Vec<Vec<Vec<i64>>>) {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut out = Vec::new();
     let mut seen = i64::MIN;
+    let mut fields = Vec::new();
     for act in acts {
         match act {
             Act::Rows(rows) => {
@@ -120,8 +126,25 @@ fn run(pipeline: &mut Pipeline, acts: &[Act]) -> Vec<Output> {
                 store.checkpoint(&Default::default(), &meta).unwrap();
             }
         }
+        fields.push(pipeline.watermark_fields());
     }
-    out
+    (out, fields)
+}
+
+/// Every stage of the staged pipeline held, after every act, the one watermark the
+/// single-stage pipeline held (main's single field).
+fn assert_fields_equal_main(staged: &[Vec<Vec<i64>>], whole: &[Vec<Vec<i64>>], context: &str) {
+    assert_eq!(staged.len(), whole.len());
+    for (act, (staged, whole)) in staged.iter().zip(whole).enumerate() {
+        for (chain, (staged, whole)) in staged.iter().zip(whole).enumerate() {
+            for field in staged {
+                assert_eq!(
+                    *field, whole[0],
+                    "{context}: act {act}, chain {chain}: {staged:?} against {whole:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Random batches of events over a few keys, with some rows behind the watermark, and a
@@ -191,8 +214,15 @@ async fn staged_equals_whole(query: &str, sink: &str, stages: usize) {
                 let acts = script(seed, parked);
                 // The rows in one list never park; the staged one is compared with them.
                 let reference = script(seed, false);
-                let want = run(&mut whole, &reference);
-                let got = run(&mut staged, &acts);
+                let (want, want_fields) = run_traced(&mut whole, &reference);
+                let (got, got_fields) = run_traced(&mut staged, &acts);
+                if !parked {
+                    assert_fields_equal_main(
+                        &got_fields,
+                        &want_fields,
+                        &format!("seed {seed}, chunk_keys {chunk_keys}"),
+                    );
+                }
                 assert!(!want.is_empty(), "the script writes rows");
                 assert_eq!(
                     got, want,
@@ -287,8 +317,15 @@ async fn a_join_whose_sides_are_cut_into_stages_gives_the_rows_of_one_list() {
                     "the sides are cut into stages: {}",
                     staged.stage_total()
                 );
-                let want = run(&mut whole, &script(seed, false));
-                let got = run(&mut staged, &script(seed, parked));
+                let (want, want_fields) = run_traced(&mut whole, &script(seed, false));
+                let (got, got_fields) = run_traced(&mut staged, &script(seed, parked));
+                if !parked {
+                    assert_fields_equal_main(
+                        &got_fields,
+                        &want_fields,
+                        &format!("seed {seed}, chunk_keys {chunk_keys}"),
+                    );
+                }
                 assert!(!want.is_empty(), "the script writes rows");
                 assert_eq!(
                     got, want,
@@ -320,8 +357,15 @@ async fn a_merge_of_a_cut_join_returns_the_rows_of_one_list() {
         for seed in 0..3u64 {
             for parked in [false, true] {
                 let (mut whole, mut staged) = pair(&query, "updates", chunk_keys).await;
-                let want = run(&mut whole, &script(seed, false));
-                let got = run(&mut staged, &script(seed, parked));
+                let (want, want_fields) = run_traced(&mut whole, &script(seed, false));
+                let (got, got_fields) = run_traced(&mut staged, &script(seed, parked));
+                if !parked {
+                    assert_fields_equal_main(
+                        &got_fields,
+                        &want_fields,
+                        &format!("seed {seed}, chunk_keys {chunk_keys}"),
+                    );
+                }
                 assert!(!want.is_empty(), "the script writes rows");
                 assert_eq!(got, want, "seed {seed}, chunk_keys {chunk_keys}, parked {parked}");
             }
@@ -372,18 +416,10 @@ async fn a_group_by_over_changes_run_as_two_owners_gets_halves_and_gives_the_row
             let got = run(&mut owned, &script(seed, false));
             assert!(!want.is_empty(), "the script writes rows");
             // Each key's rows, in order, are the same.
-            let (want, got) = (by_key(&want), by_key(&got));
-            for (key, rows) in &want {
-                assert_eq!(
-                    got.get(key).and_then(|g| g.last()),
-                    rows.last(),
-                    "seed {seed}, chunk_keys {chunk_keys}: the last row of {key}"
-                );
-            }
             assert_eq!(
-                got.keys().collect::<Vec<_>>(),
-                want.keys().collect::<Vec<_>>(),
-                "the same keys"
+                by_key(&got),
+                by_key(&want),
+                "seed {seed}, chunk_keys {chunk_keys}: each key's rows"
             );
             halved += owned.half_changes();
         }
@@ -423,9 +459,8 @@ async fn a_step_with_nothing_due_asks_no_stage_for_work() {
 async fn a_window_over_a_window_on_another_key_runs_in_stages_as_in_one_list() {
     // The second window closes by its own clock, often before the first closes anything:
     // the stage before it must send it the watermark's rises (main split the batch at the
-    // second window's close). Several of the first window's closes are held in a batch
-    // (they merge: nothing but the window keys the operators after it), then a stamp below
-    // the first window's next close, then the second window's close.
+    // second window's close). A stage that sends rises does not merge its closes (the plan
+    // turns it off where it is built), so there are no held closes to flush before one.
     staged_equals_whole(
         "CREATE VIEW tens AS SELECT k, v, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, v, w;
          CREATE VIEW hrs AS SELECT k, TUMBLE(INTERVAL '60' MINUTE) AS w2, SUM(n) AS m FROM tens GROUP BY k, w2;
@@ -437,9 +472,11 @@ async fn a_window_over_a_window_on_another_key_runs_in_stages_as_in_one_list() {
 }
 
 #[tokio::test]
-async fn a_calendar_group_by_made_due_by_the_watermark_mid_batch_runs_in_a_stage_as_in_one_list() {
-    // Rows hours apart cross midnight in the middle of batches, so the keys' "today" counts
-    // are due at stamps inside a batch: the stage before the GROUP BY sends it the rises.
+async fn a_calendar_group_by_after_the_source_stage_is_made_due_mid_batch_as_in_one_list() {
+    // The source stage holds no window, so it sends no rises: its rows carry their stamps and
+    // the GROUP BY reads them. Rows hours apart cross midnight in the middle of batches, so
+    // the keys' "today" counts are due at stamps inside a batch. (A calendar GROUP BY after
+    // a window is refused: see `a_calendar_group_by_after_a_window_is_refused`.)
     let query =
         "INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) FROM events GROUP BY k;";
     for chunk_keys in [1, 3, 1000] {
@@ -526,5 +563,51 @@ async fn a_step_below_the_watermark_a_later_stage_holds_changes_nothing() {
         let got = run(&mut staged, &acts);
         assert_eq!(got, want, "chunk_keys {chunk_keys}");
         assert_eq!(staged.late_rows(), whole.late_rows(), "the late row is dropped in both");
+    }
+}
+
+#[tokio::test]
+async fn a_calendar_group_by_after_a_window_is_refused() {
+    let script = format!(
+        "{TABLES}CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, w;
+         INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(w.end AS DATE) = EVENT_DATE()) FROM sessions GROUP BY k;"
+    );
+    let job = crate::plan(&script).await.unwrap();
+    let plan = crate::pipeline::branches(&job.inserts[0].plan).unwrap().remove(0);
+    let Err(err) = Pipeline::build(&job.context.state(), &job, &plan, &job.tables["out"]) else {
+        panic!("a calendar GROUP BY after a window was accepted");
+    };
+    assert!(format!("{err:#}").to_lowercase().contains("event"), "{err:#}");
+}
+
+#[tokio::test]
+async fn a_join_step_run_as_one_batch_below_the_watermark_a_window_lane_holds_changes_nothing() {
+    // The key of the first side is a window's aggregate behind a filter, so its step runs as
+    // one batch; the lane's first stage holds no window, yet its watermark must be the one the
+    // window stage has (rows raise it), or the step lowers the window's.
+    let query = "CREATE VIEW sessions AS SELECT k, v, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, v, w;
+         CREATE VIEW by_count AS SELECT c, COUNT(*) AS n FROM sessions WHERE c > 0 GROUP BY c;
+         CREATE VIEW other AS SELECT v AS c, COUNT(*) AS m FROM events GROUP BY v;
+         CREATE TABLE outj (c BIGINT, n BIGINT, m BIGINT, PRIMARY KEY (c) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'oj', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+         INSERT INTO outj SELECT a.c, a.n, o.m FROM by_count a LEFT JOIN other o ON o.c = a.c;";
+    for chunk_keys in [1, 1000] {
+        let (mut whole, mut staged) = pair(query, "outj", chunk_keys).await;
+        assert!(whole.unchunked_reason().is_some(), "the step is one batch");
+        let at = |minutes: i64| D0 + minutes * MIN;
+        let acts = vec![
+            Act::Rows(vec![
+                ("a".into(), 1, at(5)),
+                ("b".into(), 1, at(70)),
+                ("a".into(), 2, at(200)),
+            ]),
+            Act::Advance(at(10)),
+            Act::Bare(vec![("a".into(), 1, at(20))]),
+            Act::Advance(at(500)),
+        ];
+        let (want, want_fields) = run_traced(&mut whole, &acts);
+        let (got, got_fields) = run_traced(&mut staged, &acts);
+        assert_fields_equal_main(&got_fields, &want_fields, &format!("chunk_keys {chunk_keys}"));
+        assert_eq!(got, want, "chunk_keys {chunk_keys}");
     }
 }

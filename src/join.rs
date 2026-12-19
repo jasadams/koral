@@ -104,6 +104,15 @@ impl Join {
     }
 
     /// Stage `depth` of side `s`'s lane.
+    pub(crate) fn lane_stage(&self, s: usize, depth: usize) -> &Stage {
+        if depth < self.lanes[s].len() {
+            &self.lanes[s][depth]
+        } else {
+            &self.sides[s]
+        }
+    }
+
+    /// Stage `depth` of side `s`'s lane.
     pub(crate) fn lane_stage_mut(&mut self, s: usize, depth: usize) -> &mut Stage {
         if depth < self.lanes[s].len() {
             &mut self.lanes[s][depth]

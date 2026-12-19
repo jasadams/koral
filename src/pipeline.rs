@@ -1087,6 +1087,7 @@ impl<'a> Step<'a> {
                     }
                     pipeline.set_stepping(false);
                     let out = out?;
+                    pipeline.assert_watermarks();
                     if out.is_empty() {
                         // Keys of rows nothing was sent for are not kept. The chunk still
                         // returns, so the job can checkpoint between chunks.
@@ -1222,6 +1223,7 @@ impl<'a> Step<'a> {
                     }
                     pipeline.set_stepping(false);
                     let out = out?;
+                    pipeline.assert_watermarks();
                     if out.is_empty() {
                         pipeline.take_written();
                         return Ok(Some(out));
@@ -1683,92 +1685,6 @@ impl Stage {
             self.run_from(0, rows, store)?
         };
         self.merge(changes, store)
-    }
-
-    /// The step of a join of results: take every side's work at once, so each chunk is the
-    /// same range of keys on every side and the join writes a key once, as one batch would.
-    pub(crate) fn advance_join(&mut self, watermark: i64, store: &mut StateStore) -> Result<Kind> {
-        let join = self.join.as_ref().expect("a join");
-        let mut taken: Vec<(usize, i64, Vec<TakenWork>)> = Vec::new();
-        for s in 0..join.sides.len() {
-            let side = &mut self.join.as_mut().expect("a join").sides[s];
-            let before = match side.step_before {
-                Some(before) => {
-                    ensure!(
-                        watermark == side.wm(),
-                        "a side's step to {} was resumed at {watermark}",
-                        side.wm()
-                    );
-                    before
-                }
-                None => {
-                    if watermark <= side.wm() {
-                        continue;
-                    }
-                    let before = side.wm();
-                    let join = self.join.as_mut().expect("a join");
-                    for stage in join.lanes[s].iter_mut() {
-                        stage.watermark = watermark;
-                        stage.step_before = Some(before);
-                    }
-                    let side = &mut join.sides[s];
-                    side.watermark = watermark;
-                    side.step_before = Some(before);
-                    before
-                }
-            };
-            // Every operator's work for the step, so the chunk loop can give a chunk's
-            // share back and run the side's operators in order for its keys.
-            let mut work = Vec::new();
-            let join = self.join.as_mut().expect("a join");
-            for i in 0..join.sides[s].ops.len() {
-                if let Some(taken) = join.lane_owner_mut(s, i).take_op(i, watermark)? {
-                    work.push(taken);
-                }
-            }
-            // Each side's items in its own result's key format (see
-            // [`Self::producer_keys`]).
-            for taken in &mut work {
-                taken.keys = join
-                    .lane_owner_mut(s, taken.op)
-                    .producer_keys(taken.op, &mut taken.taken, store)?;
-            }
-            taken.push((s, before, work));
-        }
-        // Order every key by the join's key, which orders the combined rows.
-        let join = self.join.as_ref().expect("a join");
-        let mut all: Vec<Key> = Vec::new();
-        for (side, _, work) in &mut taken {
-            for taken in work {
-                taken.order = join.join_keys(*side, &taken.keys)?.into_iter().map(Key::from).collect();
-                all.extend(taken.order.iter().cloned());
-            }
-        }
-        all.sort_unstable();
-        all.dedup();
-        // Each chunk starts at a whole key, so a key is never split between chunks.
-        let bounds: Vec<Key> = all.iter().step_by(self.chunk_keys).cloned().collect();
-        let mut lanes = Vec::with_capacity(taken.len());
-        for (side, before, work) in taken {
-            let mut producers = Vec::with_capacity(work.len());
-            for work in work {
-                producers.push(Producer {
-                    op: work.op,
-                    chunks: work.taken.chunks(&work.order, &bounds)?,
-                });
-            }
-            lanes.push(Lane {
-                side,
-                before,
-                producers,
-            });
-        }
-        Ok(Kind::Join {
-            watermark,
-            lanes,
-            bounds,
-            at: 0,
-        })
     }
 
     /// The last continuously updated GROUP BY after operator `producer`: the keyed result
@@ -2233,10 +2149,25 @@ impl Stage {
         if k < self.stage_end || !self.is_cut() {
             return self.run_from(k, rows, store);
         }
-        if rows.batch.num_rows() > 0 {
-            self.outbox.push(Msg::Rows(rows));
-        }
+        self.send_rows(rows);
         Ok(Vec::new())
+    }
+
+    /// Send rows to the stage after this one. Rows that carry the watermark before each row
+    /// raise this stage's field to the highest of them, as they raise main's single field in
+    /// the buffering operator they are on their way to: a stage keeps its field from the
+    /// stamps and marks it gets, whatever its operators.
+    fn send_rows(&mut self, rows: Rows) {
+        if rows.batch.num_rows() == 0 {
+            return;
+        }
+        if let Some(stamps) = &rows.watermarks
+            && self.ops[self.stage_end..].iter().any(Op::buffers)
+            && let Some(highest) = stamps.values().iter().copied().max()
+        {
+            self.watermark = self.watermark.max(highest);
+        }
+        self.outbox.push(Msg::Rows(rows));
     }
 
     /// Take in what the stage before sent: rows to run through this stage's operators, the
@@ -2293,13 +2224,6 @@ impl Stage {
     fn set_range(&mut self, range: Range<usize>) {
         self.stage_start = range.start;
         self.stage_end = range.end;
-    }
-
-    /// Whether an operator of this stage reads the watermark: a window or a GROUP BY.
-    fn reads_watermark(&self) -> bool {
-        self.ops[self.stage_start..self.stage_end]
-            .iter()
-            .any(|op| matches!(op, Op::Window(_) | Op::GroupBy(_) | Op::Group(_)))
     }
 
     /// Whether the stages after this one have time-driven work the stage must send every rise
@@ -3080,9 +3004,7 @@ impl Stage {
         }
         if self.stage_end < self.ops.len() {
             // The rows go on in the next stage.
-            if rows.batch.num_rows() > 0 {
-                self.outbox.push(Msg::Rows(rows));
-            }
+            self.send_rows(rows);
             return Ok(Vec::new());
         }
         Ok(vec![Changes {
@@ -3220,7 +3142,7 @@ impl Stage {
                     for row in lo..hi {
                         let watermark = watermarks.value(row);
                         if watermark > sent {
-                            self.send_rise(i, watermark, sent, &mut closes, &mut out, store)?;
+                            self.send_rise(watermark, sent);
                             sent = watermark;
                         }
                     }
@@ -3261,7 +3183,7 @@ impl Stage {
                 } else if self.time_driven && self.is_cut() {
                     let sent = self.wm();
                     if watermark > sent {
-                        self.send_rise(i, watermark, sent, &mut closes, &mut out, store)?;
+                        self.send_rise(watermark, sent);
                         self.watermark = watermark;
                     }
                 } else {
@@ -3283,23 +3205,11 @@ impl Stage {
     }
 
     /// Send the stages after this one a rise of the watermark to `watermark` (from `before`):
-    /// first the closes of operator `i` this batch is holding, which main ran before any
-    /// advance that does not defer them, then the watermark and its advance.
-    fn send_rise(
-        &mut self,
-        i: usize,
-        watermark: i64,
-        before: i64,
-        closes: &mut Vec<(i64, i64, Vec<window::Closed>)>,
-        out: &mut Vec<Changes>,
-        store: &mut StateStore,
-    ) -> Result<()> {
-        if !closes.is_empty() {
-            out.extend(self.replay_closes(i, std::mem::take(closes), store)?);
-        }
+    /// the watermark and its advance. A stage that sends rises holds no closes to merge:
+    /// [`Pipeline`] turns merging off there when it is built.
+    fn send_rise(&mut self, watermark: i64, before: i64) {
         self.outbox.push(Msg::Mark(watermark));
         self.outbox.push(Msg::Advance { watermark, before });
-        Ok(())
     }
 
     /// The lowest watermark that closes a window in operator `i` itself, without the
@@ -5263,7 +5173,7 @@ mod tests {
         for seed in 0..40u64 {
             let (mut by_waves, mut by_rows) = (build_in(tables_sql, query).await, build_in(tables_sql, query).await);
             // The same pipeline with its waves taken away runs one row at a time.
-            by_rows.stage0().waves.clear();
+            by_rows.clear_waves();
             let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let (mut store_a, mut store_b) = (
                 StateStore::open(dir_a.path()).unwrap(),
@@ -5570,7 +5480,7 @@ mod tests {
              INSERT INTO out3 SELECT r.source.k, r.action, r.new.v FROM applied r;";
         let (mut by_waves, mut by_rows) = (build_in(NUMS_TABLES, query).await, build_in(NUMS_TABLES, query).await);
         assert_eq!(by_waves.stage0().waves.len(), 1);
-        by_rows.stage0().waves.clear();
+        by_rows.clear_waves();
         let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (mut store_a, mut store_b) = (
             StateStore::open(dir_a.path()).unwrap(),
@@ -5657,7 +5567,7 @@ mod tests {
              INSERT INTO out2 SELECT r.source.k, r.action, r.new.v, r.new.seen FROM second_applied r;";
         let (mut by_waves, mut by_rows) = (build_in(TIMED_TABLES, query).await, build_in(TIMED_TABLES, query).await);
         assert_eq!(by_waves.stage0().waves.len(), 1);
-        by_rows.stage0().waves.clear();
+        by_rows.clear_waves();
         let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (mut store_a, mut store_b) = (
             StateStore::open(dir_a.path()).unwrap(),
