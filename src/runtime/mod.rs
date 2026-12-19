@@ -122,6 +122,7 @@ pub(crate) struct Report {
     pub most_pending_writes: usize,
     pub half_changes: u64,
     pub largest_stash: usize,
+    pub late_rows: u64,
 }
 
 /// Flags every instance may raise and the coordinator reads.

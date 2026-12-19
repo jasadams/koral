@@ -149,6 +149,7 @@ impl KeyedInstance {
             Control::Shutdown => {
                 run.report.largest_step_batch = self.segment.largest_step_batch();
                 run.report.half_changes = self.segment.half_changes();
+                run.report.late_rows = self.segment.late_rows();
                 return Ok(true);
             }
             Control::Start | Control::Trigger(_) | Control::Stop => {

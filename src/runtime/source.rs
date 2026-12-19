@@ -90,6 +90,7 @@ impl SourceInstance {
                                 run.report.largest_step_batch =
                                     run.report.largest_step_batch.max(local.largest_step_batch());
                                 run.report.half_changes += local.half_changes();
+                                run.report.late_rows += local.late_rows();
                             }
                         }
                         return Ok(run.report);

@@ -415,6 +415,7 @@ impl Coordinator {
             report.most_pending_writes = report.most_pending_writes.max(instance.most_pending_writes);
             report.half_changes += instance.half_changes;
             report.largest_stash = report.largest_stash.max(instance.largest_stash);
+            report.late_rows += instance.late_rows;
         }
         tracing::info!(?report, "job stopped");
         Ok(report)

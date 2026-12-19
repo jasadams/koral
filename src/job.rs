@@ -88,6 +88,8 @@ pub struct JobReport {
     /// The most rows of input one instance held stored at a checkpoint it cut inside a
     /// step: what it had read ahead of the barriers, and had not yet run.
     pub largest_stash: usize,
+    /// Rows windows dropped because their window had already closed.
+    pub late_rows: u64,
     /// The rows each source instance took, by instance name ("source events @2").
     pub source_rows: BTreeMap<String, u64>,
 }

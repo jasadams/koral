@@ -15,6 +15,7 @@ mod group_by_batching;
 mod identity;
 mod join;
 mod kafka;
+mod kill;
 mod merge;
 mod merge_changes;
 mod nth_value;
