@@ -237,6 +237,12 @@ fn process_cpu() -> Duration {
             info: *mut libc::c_int,
             count: *mut u32,
         ) -> libc::kern_return_t;
+        fn task_info(
+            task: libc::mach_port_t,
+            flavor: libc::c_int,
+            info: *mut libc::c_int,
+            count: *mut u32,
+        ) -> libc::kern_return_t;
         fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
         fn vm_deallocate(
             target: libc::mach_port_t,
@@ -245,12 +251,31 @@ fn process_cpu() -> Duration {
         ) -> libc::kern_return_t;
     }
     let task = unsafe { libc::mach_task_self() };
+    // The time of the threads that have ended (a job's instances end with it) is only in
+    // the task's own total, which Mach keeps for terminated threads.
+    #[repr(C)]
+    struct TaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: TimeValue,
+        system_time: TimeValue,
+        policy: i32,
+        suspend_count: i32,
+    }
+    const MACH_TASK_BASIC_INFO: libc::c_int = 20;
+    const MACH_TASK_BASIC_INFO_COUNT: u32 = 12;
+    let mut ended = std::mem::MaybeUninit::<TaskBasicInfo>::uninit();
+    let mut ended_size = MACH_TASK_BASIC_INFO_COUNT;
+    let status = unsafe { task_info(task, MACH_TASK_BASIC_INFO, ended.as_mut_ptr().cast(), &mut ended_size) };
+    assert_eq!(status, KERN_SUCCESS, "task_info");
+    let ended = unsafe { ended.assume_init() };
     let mut threads: *mut libc::mach_port_t = std::ptr::null_mut();
     let mut count: u32 = 0;
     let status = unsafe { task_threads(task, &mut threads, &mut count) };
     assert_eq!(status, KERN_SUCCESS, "task_threads");
     let time = |t: TimeValue| Duration::from_secs(t.seconds as u64) + Duration::from_micros(t.microseconds as u64);
-    let mut cpu = Duration::ZERO;
+    let mut cpu = time(ended.user_time) + time(ended.system_time);
     for i in 0..count {
         let thread = unsafe { *threads.add(i as usize) };
         let mut info = std::mem::MaybeUninit::<ThreadBasicInfo>::uninit();
@@ -270,6 +295,31 @@ fn process_cpu() -> Duration {
         )
     };
     cpu
+}
+
+/// A benchmark's CPU time counts threads that ended during it: two busy threads of 0.4 s each,
+/// joined before the second reading, add about 0.8 s.
+#[test]
+fn process_cpu_counts_threads_that_have_ended() {
+    let before = process_cpu();
+    let busy = || {
+        std::thread::spawn(|| {
+            let end = std::time::Instant::now() + Duration::from_millis(400);
+            let mut x = 0u64;
+            while std::time::Instant::now() < end {
+                x = x.wrapping_add(std::hint::black_box(1));
+            }
+            x
+        })
+    };
+    let (a, b) = (busy(), busy());
+    a.join().unwrap();
+    b.join().unwrap();
+    let counted = process_cpu().saturating_sub(before);
+    assert!(
+        counted >= Duration::from_millis(700) && counted < Duration::from_millis(1600),
+        "two ended busy threads counted {counted:?}"
+    );
 }
 
 #[tokio::test]
