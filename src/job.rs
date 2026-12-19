@@ -361,16 +361,11 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             // to the source's watermark first would close its work before the rows that
             // belong to it arrive.
             drain.insert(id, if k == 0 { stored.or(live) } else { None });
-            // Its channels start at the watermark they stood at when it cut.
-            let valve = part
-                .meta(&format!("{watermark_key}/valve"))?
-                .map(|bytes| serde_json::from_slice::<Option<i64>>(&bytes))
-                .transpose()?
-                .flatten();
-            let start = valve
-                .filter(|w| *w != i64::MAX || finished)
-                .or(stored)
-                .unwrap_or(i64::MIN);
+            // Its channels start at the watermark it stored: rows after a restart are judged
+            // against what the uninterrupted run had, not the beginning of time. (What it had
+            // read ahead of a parked step is stored with the step and raises the stage's own
+            // watermark when it runs, so nothing more is needed for the channels.)
+            let start = stored.unwrap_or(i64::MIN);
             let last = k + 1 == keyed_count;
             let (out, next_inputs) = if last {
                 (None, Vec::new())

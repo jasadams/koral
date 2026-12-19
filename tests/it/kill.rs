@@ -459,8 +459,7 @@ fn windows_script(input: &str, totals: &str, bounded: bool) -> String {
 /// The first window stage is killed inside the step that closes its windows, after the
 /// checkpoint that cut it there committed: the second window must wait, at the restart, for
 /// what the first sends, not close its own windows at the source's watermark first (which
-/// would leave the first's remaining rows late). The checkpoint also stores the watermark
-/// the stage's channels stood at.
+/// would leave the first's remaining rows late).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_window_after_a_stage_killed_inside_a_step_gets_the_rows_of_an_uninterrupted_run() {
     if let Some(dir) = std::env::var_os(CHILD) {
@@ -491,14 +490,6 @@ async fn a_window_after_a_stage_killed_inside_a_step_gets_the_rows_of_an_uninter
     .await
     .unwrap();
     assert_eq!(round.marker.as_deref(), Some("parked-committed"));
-    {
-        let store = StateStore::open(dir.path()).unwrap();
-        let valve = store.meta("watermarks/0.0/0/valve").unwrap();
-        assert!(
-            valve.is_some(),
-            "the checkpoint stored no valve watermark for the first stage"
-        );
-    }
     let mut config = config(dir.path());
     config.checkpoint_interval = Duration::from_millis(200);
     let job = koral::plan(&windows_script(&input, &totals, true)).await.unwrap();
@@ -659,10 +650,9 @@ fn day_two_rows(round: u64) -> Rows {
 }
 
 /// A job killed after the commit of a checkpoint cut inside a step, whose instance had read
-/// ahead input that moved its channels' watermark past the step's: late rows that fall
-/// between the two are late after the restart, as in a run that was never killed. The
-/// restarted channels start at the watermark they stood at, not at the step's (or the
-/// beginning of time), because the quiet partition sends nothing to say it.
+/// ahead input that moved the watermark past the step's: late rows that fall between the two
+/// are late after the restart, as in a run that was never killed, though one of the two
+/// partitions sends nothing to say where its watermark stands.
 #[tokio::test(flavor = "multi_thread")]
 async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_restart() {
     if let Some(dir) = std::env::var_os(CHILD) {
@@ -714,28 +704,20 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
     feeding.store(false, Ordering::SeqCst);
     feeder.await.unwrap();
     assert_eq!(round.marker.as_deref(), Some("parked-committed"));
-    // The checkpoint's channels stood past its step's watermark: that is the case to test.
-    let (stage, valve) = {
+    // (When day 2's input is in flight at the cut, the checkpoint holds it beside the step.)
+    eprintln!("killed with input stored beside the step: {}", round.stored_input);
+    let stage = {
         let store = StateStore::open(dir.path()).unwrap();
-        let read = |key: String| {
-            store
-                .meta(&key)
-                .unwrap()
-                .and_then(|bytes| serde_json::from_slice::<Option<i64>>(&bytes).unwrap())
-        };
-        // The session window's stage is the sums INSERT's (1.0).
-        (
-            read("watermarks/1.0/0".to_string()),
-            read("watermarks/1.0/0/valve".to_string()),
-        )
+        let bytes = store
+            .meta("watermarks/1.0/0")
+            .unwrap()
+            .expect("the session stage stored its watermark");
+        serde_json::from_slice::<Option<i64>>(&bytes)
+            .unwrap()
+            .expect("a watermark")
     };
-    // Rows ten minutes past the step's watermark, whose sessions end before the channels': late
-    // once the channels' watermark is known, not by the step's alone.
-    let (stage, valve) = (stage.unwrap(), valve.unwrap());
-    assert!(
-        valve >= stage + 40 * 60_000,
-        "the channels were not 40 minutes past the step's watermark"
-    );
+    // Rows ten minutes past the step's watermark, whose sessions end before the input read
+    // ahead raised it: late once the stage has caught up with that input, however it got there.
     let late: Rows = (0..200)
         .filter(|u| u % 2 == 0)
         .map(|u| (format!("u{u}"), 5, stage + 10 * 60_000))

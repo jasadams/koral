@@ -522,12 +522,6 @@ impl KeyedInstance {
             self.watermark_key.clone(),
             serde_json::to_vec(&Some(stored_watermark).filter(|w| *w > i64::MIN))?,
         ));
-        // The watermark the instance's channels stood at when it cut, which they start at
-        // after a restart: with input read ahead it is past the step's watermark above.
-        meta.push((
-            format!("{}/valve", self.watermark_key),
-            serde_json::to_vec(&Some(run.valve.instance()).filter(|w| *w > i64::MIN))?,
-        ));
         // What is queued is stored: new entries are written, and those that were run since
         // the last checkpoint are removed.
         let queued: BTreeSet<u64> = run.stash.iter().map(|(seq, _)| *seq).collect();
