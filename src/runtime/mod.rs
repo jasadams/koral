@@ -137,8 +137,6 @@ pub(crate) struct Flags {
     /// The epoch of the last checkpoint triggered: an instance that has not cut it parks a
     /// step it is running, so the barriers can reach it.
     pub pending: AtomicU64,
-    /// A checkpoint has been triggered and is not complete yet.
-    pub in_flight: AtomicBool,
 }
 
 /// Dropping the switch tells every instance the job is stopping.

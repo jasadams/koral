@@ -336,11 +336,9 @@ impl KeyedInstance {
                     if over && !flags.early.swap(true, Ordering::AcqRel) {
                         self.wires.event(Event::Early);
                     }
-                    // Over its share it parks at once, unless this instance has already cut the
-                    // checkpoint in flight: no barrier can arrive until that commit ends, and
-                    // reading ahead meanwhile would hold input without a bound.
-                    let pending = flags.pending.load(Ordering::Acquire) > run.cut_epoch;
-                    if pending || (over && !flags.in_flight.load(Ordering::Acquire)) {
+                    // A GROUP BY over its cache share parks the step at once and asks for
+                    // a checkpoint, which trims it; so does a checkpoint pending.
+                    if over || flags.pending.load(Ordering::Acquire) > run.cut_epoch {
                         step.park()?;
                         parked = true;
                         break;

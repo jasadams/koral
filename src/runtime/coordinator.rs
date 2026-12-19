@@ -352,7 +352,6 @@ impl Coordinator {
                     flags.dirty.store(false, Ordering::Release);
                     flags.early.store(false, Ordering::Release);
                     flags.pending.store(epoch, Ordering::Release);
-                    flags.in_flight.store(true, Ordering::Release);
                     for id in self.source_ids.clone() {
                         self.send(id, Control::Trigger(epoch))?;
                     }
@@ -419,7 +418,6 @@ impl Coordinator {
                     for id in 0..self.controls.len() {
                         self.send(id, Control::Complete(epoch))?;
                     }
-                    flags.in_flight.store(false, Ordering::Release);
                     report.checkpoints += 1;
                     last = Instant::now();
                     tracing::info!(checkpoint = report.checkpoints, "checkpoint committed");

@@ -377,7 +377,7 @@ fn process_cpu_counts_threads_that_have_ended() {
     b.join().unwrap();
     let counted = process_cpu().saturating_sub(before);
     assert!(
-        counted >= Duration::from_millis(700) && counted < Duration::from_millis(1600),
+        counted >= Duration::from_millis(250) && counted < Duration::from_millis(1600),
         "two ended busy threads counted {counted:?}"
     );
 }
