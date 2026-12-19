@@ -614,8 +614,9 @@ async fn a_join_step_run_as_one_batch_below_the_watermark_a_window_lane_holds_ch
 
 #[tokio::test]
 async fn a_window_after_a_group_by_is_refused() {
-    // The sending stage raises its field only for rows that reach a buffering operator
-    // unchanged; a window cannot follow a GROUP BY (whose output is not events).
+    // A window needs the rows' event time, which a GROUP BY's output does not carry, so a
+    // GROUP BY before a window is refused: no stage before a window reads the watermark
+    // mid-batch except a stage that holds a calendar GROUP BY, which no window follows.
     let script = format!(
         "{TABLES}CREATE VIEW per AS SELECT k, COUNT(*) AS c FROM events GROUP BY k;
          CREATE VIEW late AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, SUM(c) AS s FROM per GROUP BY k, w;

@@ -648,6 +648,7 @@ impl Pipeline {
                 self.deliver(Some(s), 0, store)?;
             }
             self.sync_upstream_fields();
+            self.assert_watermarks();
             return self.stages[0].join_step(store);
         }
         let mut out = self.stages[0].advance_from(0, watermark, store)?;
