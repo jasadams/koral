@@ -48,7 +48,7 @@ pub(super) struct Changes<'a> {
     /// The rows of every writer: one overlay per instance, which never share a key.
     pub rows: Vec<&'a super::Rows>,
     /// The rows of the ranged tables, one set per writer, which never share a key.
-    pub ranged: Vec<&'a super::Rows>,
+    pub ranged: Vec<&'a super::RangedRows>,
     pub offsets: &'a Offsets,
     pub layouts: &'a HashMap<String, String>,
     pub meta: &'a [(String, Vec<u8>)],
@@ -453,6 +453,32 @@ impl Engine {
         Ok(out)
     }
 
+    /// At most `limit` committed rows of ranged table `table` whose key is at least `from`
+    /// and below `to` (no upper bound for `None`), in key order. It reads nothing outside
+    /// the range, and no more rows than it returns.
+    pub fn range_ranged(
+        &self,
+        table: &str,
+        from: &[u8],
+        to: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let Some(ks) = self.existing(&ranged_name(table))? else {
+            return Ok(Vec::new());
+        };
+        let snapshot = self.db.snapshot();
+        let rows = match to {
+            Some(to) => snapshot.range(&ks, from.to_vec()..to.to_vec()),
+            None => snapshot.range(&ks, from.to_vec()..),
+        };
+        let mut out = Vec::new();
+        for row in rows.take(limit) {
+            let (key, value) = row.into_inner()?;
+            out.push((key.to_vec(), value.to_vec()));
+        }
+        Ok(out)
+    }
+
     /// The batch a checkpoint of `changes` writes. Changes nothing in the engine (it may
     /// create empty key spaces). Both the row and its saved key are written for every
     /// value; a delete removes both.
@@ -778,7 +804,7 @@ mod tests {
             key.push(rest);
             key
         };
-        let written: Rows = HashMap::from([(
+        let written: crate::state::RangedRows = HashMap::from([(
             "w".to_string(),
             [(0, 1), (0, 2), (5, 1), (6, 1), (32_767, 9)]
                 .into_iter()
@@ -786,7 +812,7 @@ mod tests {
                 .collect(),
         )]);
         let (offsets, layouts, rows) = (Offsets::new(), HashMap::new(), Rows::new());
-        let commit = |engine: &Engine, ranged: &Rows| {
+        let commit = |engine: &Engine, ranged: &crate::state::RangedRows| {
             engine
                 .commit(&Changes {
                     rows: vec![&rows],
@@ -822,9 +848,9 @@ mod tests {
         assert!(!engine.db.keyspace_exists("ranged/never"));
         assert!(engine.scan_ranged("w", RangeInclusive::new(3, 2)).is_err());
         // A delete removes the row and another write replaces one.
-        let changed: Rows = HashMap::from([(
+        let changed: crate::state::RangedRows = HashMap::from([(
             "w".to_string(),
-            HashMap::from([(key(5, 1), None), (key(0, 1), Some(vec![42]))]),
+            std::collections::BTreeMap::from([(key(5, 1), None), (key(0, 1), Some(vec![42]))]),
         )]);
         commit(&engine, &changed);
         assert_eq!(
