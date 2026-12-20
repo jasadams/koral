@@ -633,10 +633,6 @@ pub struct Stage {
     /// Which instance of its stage this is, and how many there are: the key groups it owns
     /// are those of [`crate::keygroup::range`], and its stored operator state is its own.
     instance: (usize, usize),
-    /// For each GROUP BY of a join side, its key index of each join key in the join's key
-    /// order, which maps the group's key to the stage's routing key group when its
-    /// scheduled changes are restored.
-    key_group_orders: BTreeMap<usize, Vec<usize>>,
     /// Time spent scanning calendar schedules when this stage was restored, in nanoseconds.
     restore_scan_nanos: u64,
     /// A join of continuously updated results: its sides run side by side from the
@@ -1202,7 +1198,7 @@ impl<'a> Step<'a> {
                     }
                     let i = *next;
                     *next += 1;
-                    let Some(mut taken) = stage.take_op(i, *watermark)? else {
+                    let Some(mut taken) = stage.take_op(i, *watermark, store)? else {
                         continue;
                     };
                     let chunks = if stage.keyed {
@@ -1241,7 +1237,7 @@ impl<'a> Step<'a> {
                         for producer in &mut lane.producers {
                             let work = std::mem::replace(&mut producer.chunks[which], Work::empty());
                             if !work.is_empty() {
-                                pipeline.give_back_to(side, producer.op, work)?;
+                                pipeline.give_back_to(side, producer.op, work, store)?;
                             }
                         }
                         let ops = pipeline.stage_mut(0).join.as_ref().expect("a join").sides[side]
@@ -1249,7 +1245,7 @@ impl<'a> Step<'a> {
                             .len();
                         for i in 0..ops {
                             let Some(mut taken) =
-                                pipeline.stage_mut(0).lane_owner(Some(side), i).take_op(i, *watermark)?
+                                pipeline.stage_mut(0).lane_owner(Some(side), i).take_op(i, *watermark, store)?
                             else {
                                 continue;
                             };
@@ -1342,7 +1338,7 @@ impl<'a> Step<'a> {
             } => {
                 for work in chunks {
                     if !work.is_empty() {
-                        self.pipeline.stage_mut(depth).give_back(at, work)?;
+                        self.pipeline.stage_mut(depth).give_back(at, work, self.store)?;
                     }
                 }
                 Ok(())
@@ -1354,7 +1350,7 @@ impl<'a> Step<'a> {
                         for c in at..producer.chunks.len() {
                             let work = std::mem::replace(&mut producer.chunks[c], Work::empty());
                             if !work.is_empty() {
-                                self.pipeline.give_back_to(lane.side, producer.op, work)?;
+                                self.pipeline.give_back_to(lane.side, producer.op, work, self.store)?;
                             }
                         }
                     }
@@ -1684,7 +1680,6 @@ impl Stage {
             late_rows: 0,
             window_bytes: 0,
             instance: (0, 1),
-            key_group_orders: BTreeMap::new(),
             restore_scan_nanos: 0,
             join: builder.join.take(),
             side: false,
@@ -2403,7 +2398,7 @@ impl Stage {
     }
 
     /// The work operator `i` makes due at `watermark`, taken but not evaluated.
-    fn take_op(&mut self, i: usize, watermark: i64) -> Result<Option<TakenWork>> {
+    fn take_op(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<TakenWork>> {
         #[cfg(test)]
         {
             self.take_calls += 1;
@@ -2424,7 +2419,7 @@ impl Stage {
                 Taken::Closes(closed)
             }
             Op::Group(group) => {
-                let due = group.take_due(watermark);
+                let due = group.take_due(watermark, store, &format!("group/{}/{i}", self.insert))?;
                 if due.is_empty() {
                     return Ok(None);
                 }
@@ -2508,13 +2503,13 @@ impl Stage {
 
     /// Give work a step took for `op` back to its operator. Empty work is skipped, so a
     /// placeholder of any kind is harmless.
-    fn give_back(&mut self, op: usize, work: Work) -> Result<()> {
+    fn give_back(&mut self, op: usize, work: Work, store: &mut StateStore) -> Result<()> {
         if work.is_empty() {
             return Ok(());
         }
         match work {
             Work::Due(due) => match &mut self.ops[op] {
-                Op::Group(group) => group.give_back(due),
+                Op::Group(group) => group.give_back(due, store, &format!("group/{}/{op}", self.insert)),
                 _ => bail!("a due key does not come from this operator"),
             },
             Work::Closes(closed) => match &mut self.ops[op] {
@@ -2526,8 +2521,8 @@ impl Stage {
     }
 
     /// Give work for a join's side back to its operator.
-    fn give_back_to(&mut self, side: usize, op: usize, work: Work) -> Result<()> {
-        self.lane_owner(Some(side), op).give_back(op, work)
+    fn give_back_to(&mut self, side: usize, op: usize, work: Work, store: &mut StateStore) -> Result<()> {
+        self.lane_owner(Some(side), op).give_back(op, work, store)
     }
 
     /// The groups the pipeline and its join's sides hold in memory.
@@ -2901,7 +2896,7 @@ impl Stage {
         store: &mut StateStore,
         out: &mut Vec<Changes>,
     ) -> Result<()> {
-        let Some(taken) = self.take_op(i, watermark)? else {
+        let Some(taken) = self.take_op(i, watermark, store)? else {
             return Ok(());
         };
         out.extend(self.run_work(i, before, watermark, taken.taken.whole(), store)?);
@@ -3448,8 +3443,8 @@ impl Stage {
     /// Say how this join side's JOIN KEY columns map to its routing key order (see
     /// [`crate::keygroup::key_group`]): for each GROUP BY in the side's stage, record its
     /// key index of each join key in the join's key order, so an interior GROUP BY whose
-    /// key contains the join key plus other columns restores its schedule by the stage's
-    /// coarsened routing key.
+    /// key contains the join key plus other columns stores its timers under the key group
+    /// of the stage's coarsened routing key.
     pub(crate) fn set_key_group_order(&mut self, join_key_order: Vec<usize>) {
         let terminal = self.terminal();
         let Op::Group(group) = &self.ops[terminal] else {
@@ -3457,9 +3452,8 @@ impl Stage {
         };
         let terminal_names: Vec<String> = group.keys().iter().map(physical::expr_name).collect();
         let join_names: Vec<String> = join_key_order.iter().map(|&i| terminal_names[i].clone()).collect();
-        self.key_group_orders.clear();
         for i in self.stage_start..self.stage_end {
-            let Op::Group(group) = &self.ops[i] else {
+            let Op::Group(group) = &mut self.ops[i] else {
                 continue;
             };
             let names: Vec<String> = group.keys().iter().map(physical::expr_name).collect();
@@ -3472,7 +3466,7 @@ impl Stage {
                         .expect("a join side GROUP BY's key contains the join key")
                 })
                 .collect();
-            self.key_group_orders.insert(i, order);
+            group.set_routing(order);
         }
     }
 
@@ -3630,8 +3624,8 @@ impl Stage {
                 Op::Group(g) => {
                     g.resume_arrivals(next_arrival);
                     let started = std::time::Instant::now();
-                    let order = self.key_group_orders.get(&i).cloned();
-                    g.restore(store, &table, self.instance, order.as_deref())?;
+                    let groups = crate::keygroup::range(self.instance.0, self.instance.1);
+                    g.restore(store, &table, groups)?;
                     self.restore_scan_nanos += started.elapsed().as_nanos() as u64;
                 }
                 _ => unreachable!(),
@@ -4521,7 +4515,6 @@ impl Builder<'_> {
             late_rows: 0,
             window_bytes: 0,
             instance: (0, 1),
-            key_group_orders: BTreeMap::new(),
             restore_scan_nanos: 0,
             join: None,
             side: true,
@@ -4948,14 +4941,18 @@ mod tests {
             .iter()
             .position(|op| matches!(op, Op::Group(_)))
             .unwrap();
+        let table = memory.group_table(i);
         let Op::Group(group) = memory.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w);
+        let due = group.take_due(w, &mut store, &table).unwrap();
         assert_eq!(due.len(), 2, "both keys are due in memory");
-        assert!(due.iter().all(|due| !due.held), "both groups are in memory");
-        group.give_back(due.clone()).unwrap();
-        assert_eq!(group.take_due(w), due, "the in-memory take is unchanged");
+        group.give_back(due.clone(), &mut store, &table).unwrap();
+        assert_eq!(
+            group.take_due(w, &mut store, &table).unwrap(),
+            due,
+            "the in-memory take is unchanged"
+        );
 
         // No group stays in memory: the take reads the stored schedule (held keys).
         let dir = tempfile::tempdir().unwrap();
@@ -4975,15 +4972,19 @@ mod tests {
             .iter()
             .position(|op| matches!(op, Op::Group(_)))
             .unwrap();
+        let table = pipe.group_table(i);
         let Op::Group(group) = pipe.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w);
+        let due = group.take_due(w, &mut store, &table).unwrap();
         assert_eq!(due.len(), 2, "both keys are due");
-        assert!(due.iter().all(|due| due.held), "both keys come from the store");
-        group.give_back(due.clone()).unwrap();
-        assert_eq!(group.take_due(w), due, "the in-memory schedule is unchanged");
-        group.give_back(due.clone()).unwrap();
+        group.give_back(due.clone(), &mut store, &table).unwrap();
+        assert_eq!(
+            group.take_due(w, &mut store, &table).unwrap(),
+            due,
+            "the schedule is unchanged"
+        );
+        group.give_back(due.clone(), &mut store, &table).unwrap();
         let meta = pipe.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
 
@@ -4997,19 +4998,12 @@ mod tests {
             .iter()
             .position(|op| matches!(op, Op::Group(_)))
             .unwrap();
+        let table = fresh.group_table(j);
         let Op::Group(group) = fresh.op_mut(j) else {
             unreachable!()
         };
-        let mut again = group.take_due(w);
-        let mut want = due;
-        let order = |due: &group::Due| (due.key.to_vec(), due.time);
-        again.sort_by_key(order);
-        want.sort_by_key(order);
-        assert_eq!(again, want, "the restored schedule is the same");
-        // The in-memory `held` branch (a held key whose group was loaded after the take)
-        // has no reachable test path: between the take and the park no operator runs, so
-        // the group is either still out of memory or in memory and dirty from the input
-        // batch; give_back handles both.
+        let again = group.take_due(w, &mut store, &table).unwrap();
+        assert_eq!(again, due, "the restored schedule is the same, in the same order");
     }
 
     /// Windows given back close again the same: a session key whose later session is still
@@ -5091,13 +5085,13 @@ mod tests {
         let taken = Taken::Due(vec![
             group::Due {
                 key: key(b"b"),
+                stored: key(b"b"),
                 time: 0,
-                held: false,
             },
             group::Due {
                 key: key(b"z"),
+                stored: key(b"z"),
                 time: 0,
-                held: false,
             },
         ]);
         let bounds = vec![key(b"b"), key(b"d")];
@@ -5116,8 +5110,8 @@ mod tests {
         let key = |bytes: &[u8]| Key::from(bytes);
         let taken = Taken::Due(vec![group::Due {
             key: key(b"a"),
+            stored: key(b"a"),
             time: 0,
-            held: false,
         }]);
         let bounds = vec![key(b"b"), key(b"d")];
         let order = vec![key(b"a")];
@@ -5209,9 +5203,9 @@ mod tests {
         let Op::Group(group) = whole.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w);
+        let due = group.take_due(w, &mut whole_store, &table).unwrap();
         assert_eq!(due.len(), 2, "both keys are due");
-        let evaluated = group.maintain(&due, w, &whole_store, &table).unwrap().unwrap();
+        let evaluated = group.maintain(&due, w, &mut whole_store, &table).unwrap().unwrap();
         let want = time_of(&evaluated, "b");
         assert_eq!(want, D0 + 24 * HOUR, "the day boundary made it due");
 
@@ -5224,7 +5218,7 @@ mod tests {
         let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w);
+        let due = group.take_due(w, &mut store, &table).unwrap();
         let keys = due.iter().map(|due| due.key.clone()).collect::<Vec<_>>();
         let decoded = group.decode_keys(&keys).unwrap();
         let decoded = datafusion::arrow::compute::cast(&decoded[0], &DataType::Utf8).unwrap();
@@ -5237,16 +5231,16 @@ mod tests {
         let a: Vec<_> = a.into_iter().map(|(_, due)| due).collect();
         let rest: Vec<_> = rest.into_iter().map(|(_, due)| due).collect();
         assert_eq!((a.len(), rest.len()), (1, 1));
-        group.maintain(&a, w, &store, &table).unwrap();
-        group.give_back(rest).unwrap();
+        group.maintain(&a, w, &mut store, &table).unwrap();
+        group.give_back(rest, &mut store, &table).unwrap();
         let meta = parked.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
         let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w);
+        let due = group.take_due(w, &mut store, &table).unwrap();
         assert_eq!(due.len(), 1, "b is still due after the checkpoint");
-        let evaluated = group.maintain(&due, w, &store, &table).unwrap().unwrap();
+        let evaluated = group.maintain(&due, w, &mut store, &table).unwrap().unwrap();
         assert_eq!(time_of(&evaluated, "b"), want, "b's trigger time after the park");
 
         // The stored group holds the same `as_of` as one that was never parked.

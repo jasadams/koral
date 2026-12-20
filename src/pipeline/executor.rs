@@ -744,7 +744,7 @@ impl Pipeline {
             let mut work = Vec::new();
             let join = self.stages[0].join.as_mut().expect("a join");
             for i in 0..join.sides[s].ops.len() {
-                if let Some(taken) = join.lane_owner_mut(s, i).take_op(i, watermark)? {
+                if let Some(taken) = join.lane_owner_mut(s, i).take_op(i, watermark, store)? {
                     work.push(taken);
                 }
             }
@@ -930,8 +930,8 @@ impl Pipeline {
     }
 
     /// Give work for a join's side back to its operator.
-    pub(crate) fn give_back_to(&mut self, side: usize, op: usize, work: Work) -> Result<()> {
-        self.stages[0].give_back_to(side, op, work)
+    pub(crate) fn give_back_to(&mut self, side: usize, op: usize, work: Work, store: &mut StateStore) -> Result<()> {
+        self.stages[0].give_back_to(side, op, work, store)
     }
 
     pub(crate) fn lane_depth_of(&self, side: usize, op: usize) -> usize {

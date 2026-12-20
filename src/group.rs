@@ -56,8 +56,11 @@
 //! scheduled changes holds one entry per key with a change to come.
 
 use crate::clock::{self, Term};
+use crate::cache::KeyedCache;
+use crate::keygroup::{MAX_KEY_GROUPS, key_group_of_encoded};
 use crate::native::{self, Native};
 use crate::state::{self, StateStore};
+use crate::timers::{Timer, Timers};
 use crate::window::{Aggregates, Inputs};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
@@ -70,12 +73,16 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 /// The version of the stored group format, kept with the checkpoint: state in another
 /// format is refused, not misread. 2: Koral's own state for the common aggregates. 3: the
 /// native states, pane values and counts as fixed-width bytes (see [`encode_slot`]).
-pub const STATE_FORMAT: &str = "3";
+pub const STATE_FORMAT: &str = "4";
+
+/// How many timers one read of the timers takes when a whole step is taken.
+const STEP_READ: usize = 10_000;
 
 /// Groups kept in memory, by default.
 pub const CACHE_GROUPS: usize = 1_000_000;
@@ -437,14 +444,14 @@ fn combine_family(
 /// group and the schedule.
 pub type Key = Arc<[u8]>;
 
-/// A key [`GroupAggregate::take_due`] took for a step: its scheduled time, and whether the
-/// group was out of memory (so the store still holds the time until the group is
-/// checkpointed). [`GroupAggregate::give_back`] puts it back exactly as it was.
+/// A key [`GroupAggregate::next_due`] or [`GroupAggregate::take_due`] returned, and the
+/// time it is due.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub key: Key,
+    /// The key as stored ([`state::encode`]), which its timer holds.
+    pub stored: Key,
     pub time: i64,
-    pub held: bool,
 }
 
 /// Hash maps over keys the job itself produced (no untrusted input chooses the hashing).
@@ -458,10 +465,6 @@ struct Slot {
     key: Key,
     /// The key as stored in the state store.
     stored_key: Key,
-    /// Changed since the last checkpoint.
-    dirty: bool,
-    /// The batch that last used it, for eviction.
-    used: u64,
     /// The trigger time the key was last evaluated as of.
     as_of: i64,
     /// The row last sent for it (in Arrow's row format), or `None` while it is not in
@@ -470,9 +473,9 @@ struct Slot {
     /// In a GROUP BY over changes: the current row (in Arrow's row format) of each
     /// upstream key in the group. Empty otherwise.
     members: BTreeMap<Key, Vec<u8>>,
-    /// Its next change point, if one is scheduled, and the one the store holds.
+    /// Its next change point, if one is scheduled: the due time of its timer (stored with
+    /// the group, so it is known when the group is loaded).
     due: Option<i64>,
-    saved_due: Option<i64>,
 }
 
 impl Slot {
@@ -750,21 +753,12 @@ pub struct GroupAggregate {
     /// Groups in memory, numbered (a number is reused once its group leaves memory),
     /// and each one's number by its key in Arrow's row format. A batch looks each of
     /// its groups up once.
-    slots: Vec<Option<Slot>>,
-    free: Vec<u32>,
-    groups: Map<Key, u32>,
-    /// The groups changed since the last checkpoint.
-    dirty: Vec<u32>,
-    batches: u64,
-    capacity: usize,
-    /// Scheduled changes, by time: the keys (row format) due then. A key rescheduled
-    /// leaves its old entry behind, which its one current time (in its group, or in
-    /// `due_of` for a group not in memory) tells apart; the index is rebuilt when such
-    /// entries outnumber the current ones (`scheduled`).
-    index: BTreeMap<i64, Vec<Key>>,
-    entries: usize,
-    scheduled: usize,
-    due_of: Map<Key, i64>,
+    cache: KeyedCache<Key, Slot>,
+    /// The scheduled changes, in fjall: one timer per key with a change to come (made when
+    /// first needed, for the table the groups are stored in).
+    timers: Option<Timers>,
+    /// The key's columns its stage is routed by, when not all of them in order.
+    routing: Option<Vec<usize>>,
     /// The groups of the last rows returned, in order, until they are settled.
     pending: Vec<u32>,
     /// Converts the rows sent to the sink, to compare them with what was sent before.
@@ -883,16 +877,9 @@ impl GroupAggregate {
             rolling,
             watches: Vec::new(),
             schema,
-            slots: Vec::new(),
-            free: Vec::new(),
-            groups: Map::default(),
-            dirty: Vec::new(),
-            batches: 0,
-            capacity,
-            index: BTreeMap::new(),
-            entries: 0,
-            scheduled: 0,
-            due_of: Map::default(),
+            cache: KeyedCache::new(capacity),
+            timers: None,
+            routing: None,
             pending: Vec::new(),
             sent: None,
             watermark: i64::MIN,
@@ -1021,13 +1008,11 @@ impl GroupAggregate {
         let rows = self.converter.convert_columns(key_columns)?;
         let keys: Vec<&[u8]> = (0..rows.num_rows()).map(|r| rows.row(r).data()).collect();
         let ids = self.resolve(&keys, key_columns, store, table)?;
-        let batches = self.batches;
         Ok(ids
             .into_iter()
             .map(|id| {
-                let slot = self.slot(id);
-                slot.used = batches;
-                slot.emitted.clone()
+                self.cache.used(id);
+                self.cache.get(id).emitted.clone()
             })
             .collect())
     }
@@ -1066,7 +1051,7 @@ impl GroupAggregate {
     }
 
     fn slot(&mut self, id: u32) -> &mut Slot {
-        self.slots[id as usize].as_mut().expect("a group in memory")
+        self.cache.get_mut(id)
     }
 
     fn new_slot(&self, key: Key, stored_key: Key) -> Result<Slot> {
@@ -1085,13 +1070,10 @@ impl GroupAggregate {
             panes: self.families.iter().map(|_| Vec::new()).collect(),
             key,
             stored_key,
-            dirty: false,
-            used: 0,
             as_of: i64::MIN,
             emitted: None,
             members: BTreeMap::new(),
             due: None,
-            saved_due: None,
         })
     }
 
@@ -1101,8 +1083,8 @@ impl GroupAggregate {
         let mut ids = Vec::with_capacity(rows.len());
         let mut missing = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            match self.groups.get(*row) {
-                Some(&id) => ids.push(id),
+            match self.cache.id_of(*row) {
+                Some(id) => ids.push(id),
                 None => {
                     ids.push(u32::MAX);
                     missing.push(i);
@@ -1130,57 +1112,14 @@ impl GroupAggregate {
                 Some(bytes) => self.decode_slot(&bytes, key.clone(), stored_key)?,
                 None => self.new_slot(key.clone(), stored_key)?,
             };
-            slot.due = self.due_of.remove(&key);
-            slot.saved_due = slot.due;
-            let id = match self.free.pop() {
-                Some(id) => {
-                    self.slots[id as usize] = Some(slot);
-                    id
-                }
-                None => {
-                    self.slots.push(Some(slot));
-                    (self.slots.len() - 1) as u32
-                }
-            };
-            self.groups.insert(key, id);
-            ids[i] = id;
+            ids[i] = self.cache.insert(key, slot);
         }
         Ok(ids)
     }
 
-    /// Whether `key` is due at `time` (an index entry left behind by a rescheduled key
-    /// is not); if so, it is no longer scheduled. `Some(held)` when due: `held` is true
-    /// for a key out of memory, whose time the store still holds until the key's group,
-    /// loaded to be evaluated, is checkpointed.
-    fn take_scheduled(&mut self, key: &[u8], time: i64) -> Option<bool> {
-        let current = match self.groups.get(key) {
-            Some(&id) => &mut self.slots[id as usize].as_mut().expect("in memory").due,
-            None => match self.due_of.get_mut(key) {
-                Some(due) if *due == time => {
-                    self.due_of.remove(key);
-                    self.scheduled -= 1;
-                    return Some(true);
-                }
-                _ => return None,
-            },
-        };
-        if *current != Some(time) {
-            return None;
-        }
-        *current = None;
-        self.scheduled -= 1;
-        Some(false)
-    }
-
     /// Mark group `id` as changed since the last checkpoint.
     fn touch(&mut self, id: u32) {
-        let batches = self.batches;
-        let slot = self.slot(id);
-        slot.used = batches;
-        if !slot.dirty {
-            slot.dirty = true;
-            self.dirty.push(id);
-        }
+        self.cache.touch(id);
     }
 
     /// Add a batch and return one row per group it changed, evaluated as of each group's
@@ -1195,11 +1134,11 @@ impl GroupAggregate {
         times: Option<&Int64Array>,
         watermarks: Option<&Int64Array>,
         watermark: i64,
-        store: &StateStore,
+        store: &mut StateStore,
         table: &str,
     ) -> Result<Evaluated> {
         let n = batch.num_rows();
-        self.batches += 1;
+        self.cache.begin_batch();
         self.watermark = self.watermark.max(watermark);
         let keys = self
             .keys
@@ -1248,7 +1187,7 @@ impl GroupAggregate {
             }
             let input = Aggregates::take_input(input, &order)?;
             for (g, &id) in ids.iter().enumerate() {
-                let slot = self.slots[id as usize].as_mut().expect("resolved above");
+                let slot = self.cache.get_mut(id);
                 let AggState::Total(acc) = &mut slot.aggs[a] else {
                     unreachable!()
                 };
@@ -1309,7 +1248,7 @@ impl GroupAggregate {
                 at.clear();
                 at.extend(values.iter().map(|v| v[r].expect("known")));
                 let trigger = trigger[g as usize];
-                let slot = self.slots[ids[g as usize] as usize].as_mut().expect("resolved above");
+                let slot = self.cache.get_mut(ids[g as usize]);
                 for (&f, input) in fs.iter().zip(&taken) {
                     let family = &self.families[f];
                     let panes = &mut slot.panes[f];
@@ -1369,7 +1308,7 @@ impl GroupAggregate {
         let mut next_change = Vec::with_capacity(groups);
         let mut stale = Vec::new();
         for (g, &id) in ids.iter().enumerate() {
-            let slot = self.slots[id as usize].as_mut().expect("resolved above");
+            let slot = self.cache.get_mut(id);
             evaluate(
                 &self.aggregates,
                 &self.families,
@@ -1383,7 +1322,7 @@ impl GroupAggregate {
         }
         let out = self.output(key_columns, values)?;
         let watched = self.watch_changes(&out)?;
-        self.schedule(&ids, &next_change, &watched, &trigger);
+        self.schedule(&ids, &next_change, &watched, &trigger, store, table)?;
         self.pending = ids;
         Ok(Evaluated {
             batch: out,
@@ -1392,61 +1331,98 @@ impl GroupAggregate {
         })
     }
 
-    /// The keys whose result changes by `watermark`, taken from the schedule. Empty when
-    /// none are due. The keys are returned as they will be evaluated, so a caller may hand
-    /// them back to [`Self::give_back`] or [`Self::maintain`]: no key is scheduled twice,
-    /// and nothing is evaluated here.
-    pub fn take_due(&mut self, watermark: i64) -> Vec<Due> {
+    /// The timers of the table `table` holds the groups in.
+    fn timers(&mut self, table: &str) -> &mut Timers {
+        self.timers
+            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
+    }
+
+    /// The keys due at `watermark` (or before) as [`Due`], from timers read in order.
+    fn dues(&self, timers: Vec<Timer>) -> Result<Vec<Due>> {
+        if timers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values = Vec::with_capacity(timers.len());
+        for timer in &timers {
+            values.push(state::decode(&timer.key, &self.key_types)?);
+        }
+        let columns = (0..self.key_types.len())
+            .map(|c| {
+                let array = ScalarValue::iter_to_array(values.iter().map(|v| v[c].clone()))?;
+                Ok(cast(&array, &self.key_types[c])?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows = self.converter.convert_columns(&columns)?;
+        Ok(timers
+            .into_iter()
+            .enumerate()
+            .map(|(i, timer)| Due {
+                key: rows.row(i).data().into(),
+                stored: timer.key.into(),
+                time: timer.due,
+            })
+            .collect())
+    }
+
+    /// The next at most `max` keys whose result changes by `watermark`, in (time, key
+    /// group, key) order, read from the timers. They stay scheduled until they are
+    /// evaluated ([`Self::maintain`]), so the same call reads the rest of them once those
+    /// are. Nothing is evaluated here. Empty when none are due.
+    pub fn next_due(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Due>> {
         self.watermark = self.watermark.max(watermark);
-        let mut due = Vec::new();
-        while let Some(entry) = self.index.first_entry() {
-            if *entry.key() > watermark {
+        let timers = self.timers(table);
+        timers.refresh(store)?;
+        let read = timers.reader(watermark).next(timers, store, max)?;
+        self.dues(read)
+    }
+
+    /// Every key whose result changes by `watermark`, taken from the schedule: their
+    /// timers are removed, so none is due again until it is given back or evaluated. The
+    /// keys are returned as they will be evaluated, so a caller may hand them back to
+    /// [`Self::give_back`] or [`Self::maintain`]: no key is scheduled twice, and nothing
+    /// is evaluated here. Empty when none are due.
+    pub fn take_due(&mut self, watermark: i64, store: &mut StateStore, table: &str) -> Result<Vec<Due>> {
+        self.watermark = self.watermark.max(watermark);
+        let timers = self.timers(table);
+        timers.refresh(store)?;
+        let mut reader = timers.reader(watermark);
+        let mut read = Vec::new();
+        loop {
+            let next = reader.next(timers, store, STEP_READ)?;
+            if next.is_empty() {
                 break;
             }
-            let (time, keys) = entry.remove_entry();
-            self.entries -= keys.len();
-            for key in keys {
-                if let Some(held) = self.take_scheduled(&key, time) {
-                    due.push(Due { key, time, held });
-                }
+            read.extend(next);
+        }
+        for timer in &read {
+            timers.remove(store, timer.group, &timer.key, timer.due);
+        }
+        timers.refresh(store)?;
+        let due = self.dues(read)?;
+        for due in &due {
+            if let Some(id) = self.cache.id_of(&due.key) {
+                self.cache.get_mut(id).due = None;
             }
         }
-        due
+        Ok(due)
     }
 
     /// Put keys [`Self::take_due`] returned back in the schedule exactly as they were
     /// before it took them, so a checkpoint stores them as due and a later `take_due`
     /// returns them again with the same times. The inverse of `take_due`; called between
-    /// the chunks of a parked step.
-    pub fn give_back(&mut self, due: Vec<Due>) -> Result<()> {
+    /// the chunks of a join's step.
+    pub fn give_back(&mut self, due: Vec<Due>, store: &mut StateStore, table: &str) -> Result<()> {
         for due in due {
-            let time = due.time;
-            match self.groups.get(&due.key) {
-                Some(&id) => {
-                    let slot = self.slots[id as usize].as_mut().expect("in memory");
-                    ensure!(slot.due.is_none(), "a due key given back was already scheduled again");
-                    slot.due = Some(time);
-                    if due.held {
-                        slot.saved_due = Some(time);
-                    }
-                    // A slot that was clean when it was taken had its due time written by
-                    // that checkpoint, and one that was dirty is written by the next; the
-                    // group itself is not rewritten by the give-back (the re-plan's
-                    // maintain does that for the chunk it runs).
-                }
-                None => {
-                    ensure!(
-                        due.held,
-                        "a due key whose group was in memory left memory while its step held it"
-                    );
-                    self.due_of.insert(due.key.clone(), time);
-                }
+            let group = self.routing_group(&due.stored)?;
+            if let Some(id) = self.cache.id_of(&due.key) {
+                let slot = self.cache.get_mut(id);
+                ensure!(slot.due.is_none(), "a due key given back was already scheduled again");
+                slot.due = Some(due.time);
             }
-            self.index.entry(time).or_default().push(due.key);
-            self.entries += 1;
-            self.scheduled += 1;
+            self.timers(table).put(store, group, &due.stored, due.time);
         }
-        Ok(())
+        let timers = self.timers(table);
+        timers.refresh(store)
     }
 
     /// Re-evaluate the keys [`Self::take_due`] returned, each as of its last change point,
@@ -1455,7 +1431,7 @@ impl GroupAggregate {
         &mut self,
         due: &[Due],
         watermark: i64,
-        store: &StateStore,
+        store: &mut StateStore,
         table: &str,
     ) -> Result<Option<Evaluated>> {
         self.watermark = self.watermark.max(watermark);
@@ -1473,12 +1449,6 @@ impl GroupAggregate {
             .collect::<Result<Vec<_>>>()?;
         let due_rows: Vec<&[u8]> = due.iter().map(|d| d.key.as_ref()).collect();
         let ids = self.resolve(&due_rows, &key_columns, store, table)?;
-        // A group loaded for a change the store holds: its checkpoint removes it.
-        for (&id, due) in ids.iter().zip(due) {
-            if due.held {
-                self.slot(id).saved_due = Some(due.time);
-            }
-        }
         // In the order the groups are held, so memory is read ahead of use.
         let mut order: Vec<u32> = (0..ids.len() as u32).collect();
         order.sort_unstable_by_key(|&i| ids[i as usize]);
@@ -1497,7 +1467,7 @@ impl GroupAggregate {
         let mut next_change = Vec::with_capacity(due.len());
         let mut stale = Vec::new();
         for &id in &ids {
-            let slot = self.slots[id as usize].as_mut().expect("resolved above");
+            let slot = self.cache.get_mut(id);
             // Nothing changes between the last change point and the watermark, so the
             // values there are the same; the time is that point.
             evaluate(
@@ -1526,7 +1496,15 @@ impl GroupAggregate {
                 }
             }
         }
-        self.schedule(&ids, &next_change, &watched, &at);
+        self.schedule(&ids, &next_change, &watched, &at, store, table)?;
+        for &id in &ids {
+            if let Some(time) = self.cache.get(id).due {
+                ensure!(
+                    time > watermark,
+                    "a key evaluated at {watermark} is still due at {time}"
+                );
+            }
+        }
         self.pending = ids;
         Ok(Some(Evaluated {
             batch: out,
@@ -1537,11 +1515,19 @@ impl GroupAggregate {
 
     /// Record, for each group just evaluated as of `at`, that time and its next change
     /// point: the next bucket change (`next_change`) or flip of a comparison (`watched`).
-    fn schedule(&mut self, ids: &[u32], next_change: &[Option<i64>], watched: &[Vec<Option<[i64; 2]>>], at: &[i64]) {
+    fn schedule(
+        &mut self,
+        ids: &[u32],
+        next_change: &[Option<i64>],
+        watched: &[Vec<Option<[i64; 2]>>],
+        at: &[i64],
+        store: &mut StateStore,
+        table: &str,
+    ) -> Result<()> {
         for (row, &id) in ids.iter().enumerate() {
             let t = at[row];
             self.touch(id);
-            let slot = self.slots[id as usize].as_mut().expect("in memory");
+            let slot = self.cache.get_mut(id);
             slot.as_of = t;
             let watch = watched.iter().flat_map(|w| w[row].iter().flatten().copied());
             let next = next_change[row]
@@ -1552,26 +1538,12 @@ impl GroupAggregate {
             if slot.due == next {
                 continue;
             }
-            match (slot.due, next) {
-                (None, Some(_)) => self.scheduled += 1,
-                (Some(_), None) => self.scheduled -= 1,
-                _ => {}
-            }
-            slot.due = next;
-            if let Some(next) = next {
-                self.index.entry(next).or_default().push(slot.key.clone());
-                self.entries += 1;
-            }
+            let old = std::mem::replace(&mut slot.due, next);
+            let stored = slot.stored_key.clone();
+            let group = self.routing_group(&stored)?;
+            self.timers(table).reschedule(store, group, &stored, old, next);
         }
-        // Entries left behind by rescheduled keys: rebuilt when they are the majority.
-        if self.entries > 2 * self.scheduled + 1024 {
-            self.index.clear();
-            let in_memory = self.slots.iter().flatten().filter_map(|s| Some((&s.key, s.due?)));
-            for (key, time) in in_memory.chain(self.due_of.iter().map(|(k, t)| (k, *t))) {
-                self.index.entry(time).or_default().push(key.clone());
-            }
-            self.entries = self.scheduled;
-        }
+        self.timers(table).refresh(store)
     }
 
     /// For each comparison in the select list or HAVING, and each output row, the times
@@ -1665,9 +1637,7 @@ impl GroupAggregate {
         let mut new = Vec::new();
         let mut written = Vec::new();
         for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
-            let slot = self.slots[id as usize]
-                .as_mut()
-                .ok_or_else(|| anyhow!("a settled group left memory"))?;
+            let slot = self.cache.get_mut(id);
             let row = encoded.row(i);
             let now_present = present.is_none_or(|p| p.is_valid(i) && p.value(i));
             match (&slot.emitted, now_present) {
@@ -1736,7 +1706,7 @@ impl GroupAggregate {
     /// members is not in the result.
     pub fn process_changes(&mut self, updates: &Updates, store: &StateStore, table: &str) -> Result<Evaluated> {
         assert!(self.over_changes, "only a GROUP BY over changes reads changes");
-        self.batches += 1;
+        self.cache.begin_batch();
         let changes = updates.keys.len();
         let schema = nullable(&updates.new.schema());
         if self.input.is_none() {
@@ -1811,14 +1781,14 @@ impl GroupAggregate {
             if let Some(g) = old_group[c]
                 && new_group[c].is_none_or(|(n, _)| n != g)
             {
-                let slot = self.slots[ids[g] as usize].as_mut().expect("resolved above");
+                let slot = self.cache.get_mut(ids[g]);
                 slot.members
                     .remove(key)
                     .ok_or_else(|| anyhow!("damaged group: a key is not among the members of its old group"))?;
                 times[g] = times[g].max(at);
             }
             if let Some((g, r)) = new_group[c] {
-                let slot = self.slots[ids[g] as usize].as_mut().expect("resolved above");
+                let slot = self.cache.get_mut(ids[g]);
                 slot.members.insert(key.clone(), members.row(r).as_ref().to_vec());
                 times[g] = times[g].max(at);
             }
@@ -1834,7 +1804,7 @@ impl GroupAggregate {
         let mut offsets = vec![0usize];
         let mut rows = Vec::new();
         for &id in &ids {
-            let slot = self.slots[id as usize].as_ref().expect("resolved above");
+            let slot = self.cache.get(id);
             rows.extend(slot.members.values().map(|row| parser.parse(row)));
             offsets.push(rows.len());
         }
@@ -1865,143 +1835,72 @@ impl GroupAggregate {
         })
     }
 
-    /// The table holding the scheduled changes of the groups in `table`.
-    fn due_table(table: &str) -> String {
-        format!("{table}/due")
-    }
-
-    /// Load the scheduled changes stored by the last checkpoint that belong to this
-    /// instance (`index` of `parallelism`): those of the keys in the key groups it owns.
-    /// Every instance reads the whole schedule, whatever number of instances stored it.
-    /// `order` maps the key's own columns to the stage's routing key order when they
-    /// differ (a side of a join whose keys are listed in another order).
-    pub fn restore(
-        &mut self,
-        store: &StateStore,
-        table: &str,
-        (index, parallelism): (usize, usize),
-        order: Option<&[usize]>,
-    ) -> Result<()> {
-        let mine = crate::keygroup::range(index, parallelism);
-        let mut stored = Vec::new();
-        for (key, time) in store.scan(&Self::due_table(table))? {
-            let group = match order {
-                None => crate::keygroup::key_group_of_encoded(&key),
-                Some(order) => {
-                    let values = state::decode(&key, &self.key_types)?;
-                    let ordered: Vec<ScalarValue> = order.iter().map(|&i| values[i].clone()).collect();
-                    crate::keygroup::key_group(&ordered)?
-                }
-            };
-            if mine.contains(&group) {
-                stored.push((key, time));
+    /// The key group a key's timers are stored under: the group of the key its stage is
+    /// routed by, which is this GROUP BY's own key unless [`Self::set_routing`] says the
+    /// routing key is part of it.
+    fn routing_group(&self, stored: &[u8]) -> Result<usize> {
+        match &self.routing {
+            None => Ok(key_group_of_encoded(stored)),
+            Some(order) => {
+                let values = state::decode(stored, &self.key_types)?;
+                let ordered: Vec<ScalarValue> = order.iter().map(|&i| values[i].clone()).collect();
+                crate::keygroup::key_group(&ordered)
             }
         }
-        if stored.is_empty() {
-            return Ok(());
-        }
-        let mut times = Vec::with_capacity(stored.len());
-        let mut values = Vec::with_capacity(stored.len());
-        for (key, time) in &stored {
-            times.push(i64::from_be_bytes(
-                time.as_slice().try_into().map_err(|_| anyhow!("damaged schedule"))?,
-            ));
-            values.push(state::decode(key, &self.key_types)?);
-        }
-        let columns = (0..self.key_types.len())
-            .map(|c| {
-                let array = ScalarValue::iter_to_array(values.iter().map(|v| v[c].clone()))?;
-                Ok(cast(&array, &self.key_types[c])?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let rows = self.converter.convert_columns(&columns)?;
-        for (i, time) in times.into_iter().enumerate() {
-            let key: Key = rows.row(i).data().into();
-            self.index.entry(time).or_default().push(key.clone());
-            self.due_of.insert(key, time);
-            self.entries += 1;
-            self.scheduled += 1;
-        }
+    }
+
+    /// Say which of the key's columns, in order, its stage is routed by when that is not
+    /// the key itself (a side of a join). Set before any change is scheduled.
+    pub fn set_routing(&mut self, order: Vec<usize>) {
+        self.routing = Some(order);
+    }
+
+    /// Read where the scheduled changes are, for the key groups `groups` (those this
+    /// instance owns): one seek per key group, and no timer is loaded.
+    pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
+        let mut timers = Timers::new(table, groups);
+        timers.seed(store)?;
+        self.timers = Some(timers);
         Ok(())
     }
 
-    /// Write the groups changed since the last checkpoint and their scheduled changes
-    /// into `store`, then trim the groups kept in memory to the cache's size.
+    /// Write the groups changed since the last checkpoint into `store` (each with its
+    /// scheduled change, whose timer was written when it was scheduled), then trim the
+    /// groups kept in memory to the cache's size.
     pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<()> {
-        // A key parked for a step is due at the earliest index time at or below the
-        // watermark; pruning past that would drop a pane its evaluation needs (and the
-        // trigger time it stores). Prune only where no parked key can still count.
-        let pending = self
-            .index
-            .first_key_value()
-            .map(|(time, _)| time.saturating_sub(1))
-            .unwrap_or(i64::MAX);
+        // A key parked for a step is due at the earliest timer; pruning past that would
+        // drop a pane its evaluation needs (and the trigger time it stores). Prune only
+        // where no parked key can still count.
+        let timers = self.timers(table);
+        timers.refresh(store)?;
+        let pending = timers.next().map(|time| time.saturating_sub(1)).unwrap_or(i64::MAX);
         let prune_at = self.watermark.min(pending);
-        for id in std::mem::take(&mut self.dirty) {
-            let Some(slot) = self.slots[id as usize].as_mut() else {
-                continue;
-            };
-            slot.dirty = false;
+        for id in self.cache.take_dirty() {
+            let slot = self.cache.get_mut(id);
             slot.prune_all(prune_at);
-            // A key still in the result keeps its record of the row the sink holds.
-            let due = Self::due_table(table);
-            if slot.due != slot.saved_due {
-                store.put(
-                    &due,
-                    slot.stored_key.to_vec(),
-                    slot.due.map(|t| t.to_be_bytes().to_vec()),
-                );
-                slot.saved_due = slot.due;
-            }
             if slot.empty() && slot.emitted.is_none() && slot.due.is_none() {
                 // Nothing left to count: the key is forgotten. Should it come back, it
                 // starts again from nothing, as its result would be.
                 store.put(table, slot.stored_key.to_vec(), None);
-                let key = slot.key.clone();
-                self.groups.remove(&key);
-                self.slots[id as usize] = None;
-                self.free.push(id);
+                self.cache.remove(id);
                 continue;
             }
             let bytes = encode_slot(&self.aggregates, &self.families, slot, self.over_changes)?;
             store.put(table, slot.stored_key.to_vec(), Some(bytes));
         }
-        if self.capacity == 0 {
-            for slot in self.slots.drain(..).flatten() {
-                if let Some(due) = slot.due {
-                    self.due_of.insert(slot.key, due);
-                }
-            }
-            self.free.clear();
-            self.groups.clear();
-        } else if self.groups.len() > self.capacity {
-            // Keep the most recently used; every group is saved at this point.
-            let mut used: Vec<u64> = self.slots.iter().flatten().map(|s| s.used).collect();
-            let cut = used.len() - self.capacity;
-            let (_, threshold, _) = used.select_nth_unstable(cut);
-            let threshold = *threshold;
-            let mut over = self.groups.len() - self.capacity;
-            for id in 0..self.slots.len() {
-                if over == 0 {
-                    break;
-                }
-                if self.slots[id].as_ref().is_some_and(|s| s.used <= threshold) {
-                    let slot = self.slots[id].take().expect("checked");
-                    self.groups.remove(&slot.key);
-                    if let Some(due) = slot.due {
-                        self.due_of.insert(slot.key, due);
-                    }
-                    self.free.push(id as u32);
-                    over -= 1;
-                }
-            }
-        }
+        // Every group is saved at this point.
+        self.cache.trim();
         Ok(())
     }
 
     fn decode_slot(&self, bytes: &[u8], key: Key, stored_key: Key) -> Result<Slot> {
         let mut rest = bytes;
         let as_of = i64::from_be_bytes(read_fixed(&mut rest)?);
+        let due = match read_fixed::<1>(&mut rest)?[0] {
+            0 => None,
+            1 => Some(i64::from_be_bytes(read_fixed(&mut rest)?)),
+            _ => bail!("damaged group"),
+        };
         let emitted = match read_fixed::<1>(&mut rest)?[0] {
             0 => None,
             1 => Some(read_bytes(&mut rest)?),
@@ -2056,29 +1955,26 @@ impl GroupAggregate {
             panes: families,
             key,
             stored_key,
-            dirty: false,
-            used: self.batches,
             as_of,
             emitted,
             members,
-            due: None,
-            saved_due: None,
+            due,
         })
     }
 
     pub fn set_capacity(&mut self, groups: usize) {
-        self.capacity = groups;
+        self.cache.set_capacity(groups);
     }
 
     /// More groups are in memory than the cache holds: a checkpoint (which saves them,
     /// then trims the cache) is due.
     pub fn over_capacity(&self) -> bool {
-        self.groups.len() > self.capacity
+        self.cache.over_capacity()
     }
 
     /// Groups currently in memory.
     pub fn in_memory(&self) -> usize {
-        self.groups.len()
+        self.cache.len()
     }
 }
 
@@ -2129,6 +2025,13 @@ fn evaluate(
 fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot, over_changes: bool) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&slot.as_of.to_be_bytes());
+    match slot.due {
+        None => out.push(0),
+        Some(due) => {
+            out.push(1);
+            out.extend_from_slice(&due.to_be_bytes());
+        }
+    }
     match &slot.emitted {
         None => out.push(0),
         Some(row) => {
