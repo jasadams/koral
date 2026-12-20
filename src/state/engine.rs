@@ -338,12 +338,12 @@ impl Engine {
 
     /// Committed rows with their real keys, sorted by real key.
     pub fn scan(&self, table: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let state = self.existing(&state_name(table))?;
-        let keys = self.existing(&keys_name(table))?;
-        if state.is_none() && keys.is_none() {
+        if !self.db.keyspace_exists(&state_name(table)) && !self.db.keyspace_exists(&keys_name(table)) {
             return Ok(Vec::new());
         }
         let snapshot = self.db.snapshot();
+        let state = self.existing(&state_name(table))?;
+        let keys = self.existing(&keys_name(table))?;
         let mut rows = state.iter().flat_map(|ks| snapshot.iter(ks));
         let mut saved = keys.iter().flat_map(|ks| snapshot.iter(ks));
         let mut out = Vec::new();
