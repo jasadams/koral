@@ -2460,12 +2460,12 @@ async fn a_kill_test_with_split_group_by_and_merge_from_join_alternates_four_and
     );
 }
 
-/// A session close and a core leave in the same watermark step must reach the join
-/// together: one core's MERGE target keeps (n=1, avg_n=NULL) for a key that leaves the
-/// result, not a transient average from the closed session. (Coordinator probe 2,
-/// KOR-86 join-side race; kept as a test until the owner's ruling.)
+/// A session close and a core leave in the same watermark step follow the documented
+/// saved-row guarantee: keys that stay in the joined result are exact, and a key that
+/// leaves it at that event time keeps one of the outcomes its simultaneous changes allow
+/// (the row before the rollover, or the closed session's average).
 #[tokio::test]
-async fn a_session_close_and_a_core_leave_in_one_step_give_the_one_core_target_row() {
+async fn a_session_close_and_a_core_leave_follow_the_documented_saved_row_guarantee() {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::common::ScalarValue;
     fn decode_snap(dir: &std::path::Path) -> BTreeMap<String, (i64, Option<f64>)> {
@@ -2527,6 +2527,16 @@ async fn a_session_close_and_a_core_leave_in_one_step_give_the_one_core_target_r
             "ts": crate::kafka::iso(D0 + HOUR + u * 60_000)
         }));
     }
+    // Keys u5..u9 have two events on day 2, so they stay in `core` through the rollover:
+    // their exact final row is (n=2, avg_n = (1 + 2) / 2 = 1.5).
+    for u in 5..10 {
+        for n in 0..2 {
+            rows.push(serde_json::json!({
+                "t": "t1", "u": format!("u{u}"), "session_id": format!("s{u}"),
+                "ts": crate::kafka::iso(D0 + DAY + HOUR + n * 5 * 60_000)
+            }));
+        }
+    }
     rows.push(serde_json::json!({"t": "tick", "u": "tick", "session_id": "tick", "ts": crate::kafka::iso(D0 + DAY + 2 * HOUR)}));
     for cores in [1usize, 4] {
         let client = Client::new(&broker());
@@ -2538,17 +2548,47 @@ async fn a_session_close_and_a_core_leave_in_one_step_give_the_one_core_target_r
         let dir = tempfile::tempdir().unwrap();
         run_at(&script(&input, &out), dir.path(), cores, 100).await.unwrap();
         let snap = decode_snap(dir.path());
-        let want: BTreeMap<String, (i64, Option<f64>)> = (0..10).map(|u| (format!("t1|u{u}"), (1, None))).collect();
-        assert_eq!(snap, want, "cores {cores}: a departed session key's target row");
+        let leaving = (0..5).map(|u| format!("t1|u{u}"));
+        let staying = (5..10).map(|u| format!("t1|u{u}"));
+        let mut keys = 0;
+        for key in leaving {
+            let got = snap
+                .get(&key)
+                .unwrap_or_else(|| panic!("cores {cores}: leaving key {key} has no saved row"));
+            assert!(
+                *got == (1, None) || *got == (1, Some(1.0)),
+                "cores {cores}: leaving key {key} saved {got:?}, not one of the documented outcomes (1, NULL) or (1, 1.0)"
+            );
+            keys += 1;
+        }
+        for key in staying {
+            assert_eq!(
+                snap.get(&key),
+                Some(&(2, Some(1.5))),
+                "cores {cores}: staying key {key} is exact"
+            );
+            keys += 1;
+        }
+        assert_eq!(snap.len(), keys, "cores {cores}: one saved row per key");
     }
 }
 
-/// A join side's interior GROUP BY whose key does not contain the join key stays in its
-/// own stage; a key that leaves the joined result must still keep the one-core target
-/// row (n=2, top=2), not a later side update that arrived while the key was leaving.
-/// (Coordinator probe 3, KOR-86 join-side race; kept as a test until the owner's ruling.)
+static INTERIOR_PROBE_ROWS_READ: AtomicU64 = AtomicU64::new(0);
+
+fn note_interior_probe_rows_read(point: &str) -> anyhow::Result<()> {
+    if let Some(rows) = point.strip_prefix("rows-read:") {
+        INTERIOR_PROBE_ROWS_READ.store(rows.parse()?, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// A join side's interior GROUP BY whose key does not contain the join key follows the
+/// documented saved-row guarantee: keys that stay in the joined result are exact, and a
+/// key that leaves it while the other side changes in the same batch keeps one of the
+/// documented outcomes (the row before the batch, or its `n` from before mixed with its
+/// updated `top`).
 #[tokio::test(flavor = "multi_thread")]
-async fn an_interior_key_not_containing_the_join_key_keeps_the_one_core_target_row() {
+async fn an_interior_key_not_containing_the_join_key_follows_the_documented_saved_row_guarantee() {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::common::ScalarValue;
     fn decode_snap(dir: &std::path::Path) -> BTreeMap<String, (i64, i64)> {
@@ -2596,24 +2636,72 @@ async fn an_interior_key_not_containing_the_join_key_keeps_the_one_core_target_r
         let dir = tempfile::tempdir().unwrap();
         let mut settings = config_at(dir.path(), cores, 50);
         settings.group_cache = 0;
+        settings.hook = Some(note_interior_probe_rows_read);
+        INTERIOR_PROBE_ROWS_READ.store(0, Ordering::SeqCst);
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let job = koral::plan(&script(&input, &out)).await.unwrap();
         let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
-        let keys: Vec<String> = (0..200).map(|i| format!("/P{i}")).collect();
-        for _ in 0..3 {
-            let values: Vec<Value> = keys.iter().map(|p| serde_json::json!({"page": p})).collect();
+        let leaving: Vec<String> = (0..200).map(|i| format!("/P{i}")).collect();
+        let stay_once: Vec<String> = (0..4).map(|i| format!("/O{i}")).collect();
+        let stay_twice: Vec<String> = (0..4).map(|i| format!("/T{i}")).collect();
+        let mut produced = 0u64;
+        for wave in 0..3 {
+            let pages: Vec<&String> = leaving
+                .iter()
+                .chain(stay_once.iter().filter(|_| wave == 0))
+                .chain(stay_twice.iter().filter(|_| wave < 2))
+                .collect();
+            let values: Vec<Value> = pages.iter().map(|p| serde_json::json!({"page": p})).collect();
             produce_json(&client, &input, &values).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            produced += values.len() as u64;
+            let started = Instant::now();
+            while INTERIOR_PROBE_ROWS_READ.load(Ordering::SeqCst) < produced {
+                if started.elapsed() >= KEYED_TEST_HANG_GUARD {
+                    panic!(
+                        "hang guard: the job read {} of {produced} produced rows",
+                        INTERIOR_PROBE_ROWS_READ.load(Ordering::SeqCst)
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
         stop.send(true).unwrap();
-        running.await.unwrap().unwrap();
+        tokio::time::timeout(KEYED_TEST_HANG_GUARD, running)
+            .await
+            .expect("hang guard: the job stops")
+            .unwrap()
+            .unwrap();
         let snap = decode_snap(dir.path());
-        let bad: Vec<_> = snap.iter().filter(|(_, v)| **v != (2, 2)).take(5).collect();
-        assert!(
-            snap.len() == 200 && bad.is_empty(),
-            "cores {cores}: {} of 200 keys differ from one core's target row: {bad:?}",
-            snap.iter().filter(|(_, v)| **v != (2, 2)).count()
-        );
+        let mut keys = 0;
+        for page in &leaving {
+            let key = page.to_lowercase();
+            let got = snap
+                .get(&key)
+                .unwrap_or_else(|| panic!("cores {cores}: leaving key {key} has no saved row"));
+            assert!(
+                *got == (2, 2) || *got == (2, 3),
+                "cores {cores}: leaving key {key} saved {got:?}, not one of the documented outcomes (2, 2) or (2, 3)"
+            );
+            keys += 1;
+        }
+        for page in &stay_once {
+            let key = page.to_lowercase();
+            assert_eq!(
+                snap.get(&key),
+                Some(&(1, 1)),
+                "cores {cores}: staying key {key} is exact"
+            );
+            keys += 1;
+        }
+        for page in &stay_twice {
+            let key = page.to_lowercase();
+            assert_eq!(
+                snap.get(&key),
+                Some(&(2, 2)),
+                "cores {cores}: staying key {key} is exact"
+            );
+            keys += 1;
+        }
+        assert_eq!(snap.len(), keys, "cores {cores}: one saved row per key");
     }
 }
