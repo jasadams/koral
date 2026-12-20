@@ -152,6 +152,7 @@ impl SourceInstance {
         let rows = self.source.take(partition, batch?);
         self.wires.point("batch")?;
         run.report.rows_read += rows.batch.num_rows() as u64;
+        self.wires.point_rows_read(run.report.rows_read)?;
         // The batch changed state even when it writes no row (a group whose row the sink
         // already holds, or a key a HAVING keeps out): it must still reach a checkpoint,
         // or the offsets would wait for a later batch that writes one.

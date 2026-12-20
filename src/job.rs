@@ -68,7 +68,8 @@ pub struct JobConfig {
     /// before the instances are told), `"stashed"` (after the commit of a checkpoint that
     /// holds input a parked step read ahead), `"parked-committed"` (after a commit whose
     /// checkpoint cut a parked step), `"parked"` (an instance parked a step and reads
-    /// ahead to the barriers), `"batch"` (a source instance took a batch of input) and
+    /// ahead to the barriers), `"batch"` (a source instance took a batch of input),
+    /// `"rows-read:<n>"` (a source instance has read n rows of input so far) and
     /// `"source-cut"` (a source instance cut a checkpoint, before it acks). An `Err` ends
     /// the job. `None` in production.
     pub hook: Option<fn(&str) -> Result<()>>,

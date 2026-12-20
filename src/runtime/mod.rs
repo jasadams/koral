@@ -225,6 +225,14 @@ impl Wires {
         self.hook.map_or(Ok(()), |hook| hook(name))
     }
 
+    /// Tell the test hook how many rows this source instance has read so far.
+    pub fn point_rows_read(&self, rows: u64) -> Result<()> {
+        match self.hook {
+            Some(hook) => hook(&format!("rows-read:{rows}")),
+            None => Ok(()),
+        }
+    }
+
     pub fn event(&self, event: Event) {
         // The coordinator ends after every instance has exited: a closed receiver only
         // means the job is already over.

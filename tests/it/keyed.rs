@@ -9,7 +9,8 @@ use koral::state::StateStore;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 fn config_at(dir: &std::path::Path, cores: usize, interval_ms: u64) -> koral::JobConfig {
     let mut config = config(dir, interval_ms);
@@ -265,6 +266,19 @@ async fn a_store_without_the_key_group_marker_needs_a_new_state_directory() {
     assert!(err.contains("needs a new state directory"), "{err}");
 }
 
+/// Hang guard for the progress waits in the empty-model GROUP BY test: far above any
+/// normal run, only catches a stalled job.
+const KEYED_TEST_HANG_GUARD: Duration = Duration::from_secs(300);
+
+static KEYED_ROWS_READ: AtomicU64 = AtomicU64::new(0);
+
+fn note_keyed_rows_read(point: &str) -> anyhow::Result<()> {
+    if let Some(rows) = point.strip_prefix("rows-read:") {
+        KEYED_ROWS_READ.store(rows.parse()?, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
 /// A GROUP BY over changes on the same key as the GROUP BY before it: chained inside the
 /// same stage, with keys entering, changing and leaving the result through HAVING.
 #[tokio::test(flavor = "multi_thread")]
@@ -353,28 +367,43 @@ async fn group_by_over_changes_on_equal_keys_is_exact_per_key_at_four_cores() {
             let dir = tempfile::tempdir().unwrap();
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let mut settings = config_at(dir.path(), cores, 60);
-            settings.hook = None;
+            settings.hook = Some(note_keyed_rows_read);
+            KEYED_ROWS_READ.store(0, Ordering::SeqCst);
             let job = koral::plan(&script(&input, &output)).await.unwrap();
             let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
+            // The model is empty (every key crosses HAVING's threshold), so the sink alone
+            // cannot say the job has caught up: wait for the rows read to reach what was
+            // produced, one wave at a time.
+            let mut produced = 0u64;
             for wave in &rows {
                 produce_json(&client, &input, wave).await;
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                produced += wave.len() as u64;
+                let started = Instant::now();
+                while KEYED_ROWS_READ.load(Ordering::SeqCst) < produced {
+                    if started.elapsed() >= KEYED_TEST_HANG_GUARD {
+                        panic!(
+                            "hang guard: the job read {} of {produced} produced rows",
+                            KEYED_ROWS_READ.load(Ordering::SeqCst)
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             }
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             while keyed_sink(&client, &output).await != model {
-                assert!(
-                    started.elapsed() < Duration::from_secs(30),
-                    "keyed rows did not reach the model"
-                );
+                if started.elapsed() >= KEYED_TEST_HANG_GUARD {
+                    panic!("hang guard: keyed rows did not reach the model");
+                }
                 assert!(!running.is_finished(), "the job ended early");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             stop.send(true).unwrap();
-            let report = tokio::time::timeout(Duration::from_secs(30), running)
+            let report = tokio::time::timeout(KEYED_TEST_HANG_GUARD, running)
                 .await
-                .expect("stops")
+                .expect("hang guard: job stops")
                 .unwrap()
                 .unwrap();
+            assert_eq!(report.rows_read, produced, "the job read its input");
             if cores == 4 {
                 assert_eq!(report.keyed_rows.len(), 4, "{report:?}");
                 assert!(report.keyed_rows.values().all(|n| *n > 0), "{report:?}");

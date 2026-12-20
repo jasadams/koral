@@ -15,8 +15,8 @@ use koral::state::StateStore;
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHILD: &str = "KORAL_KILL_CHILD";
@@ -38,6 +38,10 @@ const INTERVAL: Duration = Duration::from_millis(20);
 const CHUNK: usize = 50;
 const CACHE: usize = 200;
 const USERS: usize = 3_000;
+
+/// Hang guard for waits on a test job's progress or a child's marker: far above any normal
+/// run, only catches a stalled child or job.
+const KILL_TEST_HANG_GUARD: Duration = Duration::from_secs(300);
 
 /// A calendar count and a session sum per user, into keyed sinks: both have steps at the
 /// watermark's day change, and the sessions are windows whose late rows are dropped.
@@ -90,6 +94,8 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set in the test process when the child says it took its first batch.
 static CHILD_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set in the test process when an `a_job_killed_at_every_point...` child says it took its first batch.
+static JOB_CHILD_PARKED: AtomicBool = AtomicBool::new(false);
 static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Source instances that took a batch not yet cut into a checkpoint, by instance index.
 static PENDING_BATCHES: AtomicU64 = AtomicU64::new(0);
@@ -220,17 +226,28 @@ fn kill_round(
     if test == WINDOWS_TEST {
         command.env(CHILD_WINDOWS, "1");
     }
+    if test == TEST || test == PARKED_RESTART_TEST {
+        command.env(CHILD_FEED, "1");
+    }
     if test == PARKED_RESTART_TEST {
-        command.env(CHILD_FEED, "1").env(KILL_STAGE, "INSERT 1.0 stage 1 @0");
+        command.env(KILL_STAGE, "INSERT 1.0 stage 1 @0");
+    }
+    if test == TEST {
+        JOB_CHILD_PARKED.store(false, Ordering::SeqCst);
     }
     let mut child = command.spawn().expect("spawn the child");
     let stdout = child.stdout.take().expect("the child's stdout");
     let marked = Arc::new(std::sync::Mutex::new(None::<String>));
     let seen = marked.clone();
+    let child_test = test.to_string();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
             if line.contains("SEEN batch") {
-                CHILD_PARKED.store(true, Ordering::SeqCst);
+                if child_test == TEST {
+                    JOB_CHILD_PARKED.store(true, Ordering::SeqCst);
+                } else {
+                    CHILD_PARKED.store(true, Ordering::SeqCst);
+                }
             }
             if let Some(point) = line.strip_prefix("MARKER ") {
                 *seen.lock().unwrap() = Some(point.to_string());
@@ -238,17 +255,18 @@ fn kill_round(
         }
     });
     let started = Instant::now();
-    let limit = if at.is_some() { Duration::from_secs(20) } else { after };
     loop {
         if marked.lock().unwrap().is_some() {
-            // The child waits at its point: give the instances a moment to settle, then kill.
-            std::thread::sleep(Duration::from_millis(20));
             break;
         }
         if let Some(status) = child.try_wait().unwrap() {
             panic!("the child ended by itself ({status:?})");
         }
-        if started.elapsed() >= limit {
+        if at.is_some() {
+            if started.elapsed() >= KILL_TEST_HANG_GUARD {
+                panic!("hang guard: the child never reached its marker {at:?}");
+            }
+        } else if started.elapsed() >= after {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -287,6 +305,23 @@ async fn produce(client: &Client, input: &str, partition: i32, rows: Vec<(String
     client.produce(input, partition, &records).await.unwrap();
 }
 
+/// One round of day 2's events into every partition of a four-partition input.
+async fn produce_day_two_round(client: &Client, input: &str, feed: &mut XorShift) {
+    for partition in 0..4 {
+        let rows = (0..100)
+            .map(|_| {
+                let user = feed.below(USERS as u64);
+                (
+                    format!("u{user}"),
+                    1,
+                    D0 + DAY + 3 * HOUR + feed.below(20) as i64 * 60_000,
+                )
+            })
+            .collect();
+        produce(client, input, partition, rows).await;
+    }
+}
+
 /// Day 1's events for every user and a tick into every partition that moves the watermark
 /// into day 2.
 async fn first_day(client: &Client, input: &str, partitions: i32) {
@@ -309,9 +344,9 @@ async fn finish(dir: &Path, input: &str, daily: &str, sums: &str, cores: usize) 
     config.checkpoint_interval = Duration::from_millis(200);
     let job = koral::plan(&script(input, daily, sums, true)).await.unwrap();
     let (_stop, stopped) = tokio::sync::watch::channel(false);
-    tokio::time::timeout(Duration::from_secs(300), koral::run(job, &config, stopped))
+    tokio::time::timeout(KILL_TEST_HANG_GUARD, koral::run(job, &config, stopped))
         .await
-        .expect("the finishing run ends")
+        .expect("hang guard: the finishing run ends")
         .unwrap()
 }
 
@@ -348,37 +383,34 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
     first_day(&client, &input, 4).await;
     let dir = tempfile::tempdir().unwrap();
 
-    // Day 2's events keep arriving, in every partition, while the rounds run.
-    let feeding = Arc::new(AtomicBool::new(true));
-    let (ready, ready_rx) = tokio::sync::oneshot::channel();
+    // Day 2's events keep arriving, in every partition, while the rounds run: one round
+    // before they begin and one more while each killed child is starting and being killed.
+    // The feeder is paced by the rounds, so a slow kill round cannot grow the input without
+    // bound.
+    let (advance, mut advance_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let feeder = {
-        let (client, input, feeding) = (Client::new(&broker()), input.clone(), feeding.clone());
+        let (client, input) = (Client::new(&broker()), input.clone());
         let mut feed = XorShift(seed ^ 0x9e37_79b9);
         tokio::spawn(async move {
-            let mut ready = Some(ready);
-            while feeding.load(Ordering::SeqCst) {
-                for partition in 0..4 {
-                    let rows = (0..100)
-                        .map(|_| {
-                            let user = feed.below(USERS as u64);
-                            (
-                                format!("u{user}"),
-                                1,
-                                D0 + DAY + 3 * HOUR + feed.below(20) as i64 * 60_000,
-                            )
-                        })
-                        .collect();
-                    produce(&client, &input, partition, rows).await;
+            // Wait until the first child has taken its first batch (day 1), so day 2
+            // arrives while the step that day 1's tick makes due runs.
+            let started = Instant::now();
+            while !JOB_CHILD_PARKED.load(Ordering::SeqCst) {
+                if started.elapsed() >= KILL_TEST_HANG_GUARD {
+                    panic!("hang guard: the first child took no batch");
                 }
-                if let Some(ready) = ready.take() {
-                    let _ = ready.send(());
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            produce_day_two_round(&client, &input, &mut feed).await;
+            let mut produced = 1usize;
+            while let Some(target) = advance_rx.recv().await {
+                while produced < target {
+                    produce_day_two_round(&client, &input, &mut feed).await;
+                    produced += 1;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
     };
-    // Day 2's rows are in the input before the killed rounds begin, and keep arriving.
-    ready_rx.await.expect("the feeder produced its first rows");
 
     let plan: Vec<Option<&str>> = vec![
         Some("stashed"),
@@ -404,9 +436,10 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
         let after = Duration::from_millis(300 + random.below(1500));
         let (test_dir, i, d, s) = (dir.path().to_path_buf(), input.clone(), daily.clone(), sums.clone());
         let at = *at;
-        let round = tokio::task::spawn_blocking(move || kill_round(TEST, &test_dir, &i, &d, &s, at, after))
-            .await
-            .unwrap();
+        let round = tokio::task::spawn_blocking(move || kill_round(TEST, &test_dir, &i, &d, &s, at, after));
+        // Let the feeder add this round's day-2 rows while the child runs.
+        advance.send(n + 2).unwrap();
+        let round = round.await.unwrap();
         eprintln!(
             "round {n}: kill at {at:?}: reached {:?}, stored input {}",
             round.marker, round.stored_input
@@ -416,7 +449,7 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
         }
         with_stored_input += usize::from(round.stored_input);
     }
-    feeding.store(false, Ordering::SeqCst);
+    drop(advance);
     feeder.await.unwrap();
     for point in ["acks", "committed", "parked", "reemit"] {
         assert!(
@@ -582,78 +615,123 @@ async fn a_window_after_a_stage_killed_inside_a_step_gets_the_rows_of_an_uninter
 const RESTART_TEST: &str =
     "kill::late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late_as_in_an_uninterrupted_run";
 
-/// Wait until a keyed topic stops changing for a while, and say what it holds.
-async fn settled(client: &Client, topic: &str, key: &str, value: &str) -> BTreeMap<String, i64> {
-    let mut last = keyed_values(client, topic, key, value).await;
-    let mut still = 0;
-    while still < 8 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let now = keyed_values(client, topic, key, value).await;
-        if now == last {
-            still += 1;
-        } else {
-            last = now;
-            still = 0;
-        }
+/// How many input rows a test job's source instances have read, by thread name.
+fn note_kill_progress(
+    point: &str,
+    rows: &Mutex<BTreeMap<String, u64>>,
+    cuts: &Mutex<BTreeMap<String, u64>>,
+    committed: &AtomicU64,
+) -> anyhow::Result<()> {
+    if let Some(n) = point.strip_prefix("rows-read:") {
+        let n: u64 = n.parse()?;
+        let name = std::thread::current().name().unwrap_or("source").to_string();
+        rows.lock().unwrap().insert(name, n);
+    } else if point == "source-cut" {
+        let name = std::thread::current().name().unwrap_or("source").to_string();
+        let n = rows.lock().unwrap().get(&name).copied().unwrap_or(0);
+        cuts.lock().unwrap().insert(name, n);
+    } else if point == "committed" {
+        let total: u64 = cuts.lock().unwrap().values().sum();
+        committed.store(total, Ordering::SeqCst);
     }
-    last
+    Ok(())
 }
 
-/// How many input batches a test job's `"batch"` hook has seen.
+/// A test job's progress: the rows read by each source instance, and the most rows any
+/// committed checkpoint has included.
 #[derive(Clone, Copy)]
 struct Progress {
     hook: fn(&str) -> anyhow::Result<()>,
-    batches: &'static AtomicU64,
+    rows: &'static Mutex<BTreeMap<String, u64>>,
+    cuts: &'static Mutex<BTreeMap<String, u64>>,
+    committed_rows: &'static AtomicU64,
 }
 
 impl Progress {
     fn reset(&self) {
-        self.batches.store(0, Ordering::SeqCst);
+        self.rows.lock().unwrap().clear();
+        self.cuts.lock().unwrap().clear();
+        self.committed_rows.store(0, Ordering::SeqCst);
     }
 
-    /// Wait until the job has taken at least `want` source batches.
-    async fn wait_for(&self, want: u64, what: &str) {
+    /// Wait until a committed checkpoint includes at least `want` rows this job read.
+    async fn wait_for_committed_rows(&self, want: u64, what: &str) {
         let started = Instant::now();
-        while self.batches.load(Ordering::SeqCst) < want {
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "{what}: saw {} of {want} source batches",
-                self.batches.load(Ordering::SeqCst)
-            );
+        while self.committed_rows.load(Ordering::SeqCst) < want {
+            if started.elapsed() >= KILL_TEST_HANG_GUARD {
+                panic!(
+                    "hang guard: {what}: a checkpoint committed {} of {want} rows",
+                    self.committed_rows.load(Ordering::SeqCst)
+                );
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }
 
-static RESTART_BATCHES: AtomicU64 = AtomicU64::new(0);
-static PARKED_BATCHES: AtomicU64 = AtomicU64::new(0);
+static RESTART_ROWS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static RESTART_CUTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static RESTART_COMMITTED_ROWS: AtomicU64 = AtomicU64::new(0);
+static PARKED_ROWS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static PARKED_CUTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static PARKED_COMMITTED_ROWS: AtomicU64 = AtomicU64::new(0);
 
 fn note_restart_progress(point: &str) -> anyhow::Result<()> {
-    if point == "batch" {
-        RESTART_BATCHES.fetch_add(1, Ordering::SeqCst);
-    }
-    Ok(())
+    note_kill_progress(point, &RESTART_ROWS, &RESTART_CUTS, &RESTART_COMMITTED_ROWS)
 }
 
 fn note_parked_progress(point: &str) -> anyhow::Result<()> {
-    if point == "batch" {
-        PARKED_BATCHES.fetch_add(1, Ordering::SeqCst);
-    }
-    Ok(())
+    note_kill_progress(point, &PARKED_ROWS, &PARKED_CUTS, &PARKED_COMMITTED_ROWS)
 }
 
 static RESTART_PROGRESS: Progress = Progress {
     hook: note_restart_progress,
-    batches: &RESTART_BATCHES,
+    rows: &RESTART_ROWS,
+    cuts: &RESTART_CUTS,
+    committed_rows: &RESTART_COMMITTED_ROWS,
 };
 static PARKED_PROGRESS: Progress = Progress {
     hook: note_parked_progress,
-    batches: &PARKED_BATCHES,
+    rows: &PARKED_ROWS,
+    cuts: &PARKED_CUTS,
+    committed_rows: &PARKED_COMMITTED_ROWS,
 };
 
-/// Run the job unbounded until its output stops changing, give it `then_late` rows if there
-/// are any and let it rest again, then stop it. With `progress`, wait for `initial` source
-/// batches before settling, and for a source batch after the late rows before stopping.
+/// The rows a topic holds across its partitions.
+async fn topic_rows(client: &Client, topic: &str, partitions: i32) -> u64 {
+    let mut total = 0u64;
+    for partition in 0..partitions {
+        total += client
+            .resolve_offset(topic, partition, koral::kafka::StartOffset::Latest)
+            .await
+            .unwrap() as u64;
+    }
+    total
+}
+
+/// The rows of `input` this job has not checkpointed yet.
+async fn unread_rows(client: &Client, dir: &Path, input: &str, partitions: i32) -> u64 {
+    let offsets = StateStore::open(dir).unwrap().offsets().unwrap();
+    let mut total = 0u64;
+    for partition in 0..partitions {
+        let end = client
+            .resolve_offset(input, partition, koral::kafka::StartOffset::Latest)
+            .await
+            .unwrap() as u64;
+        let done = offsets
+            .get("events")
+            .and_then(|p| p.get(&partition))
+            .copied()
+            .unwrap_or(0) as u64;
+        total += end - done;
+    }
+    total
+}
+
+/// Run the job unbounded until a checkpoint has committed all `initial_rows` it must read,
+/// give it `then_late` rows if there are any and wait for a checkpoint to commit them,
+/// then stop it.
+#[allow(clippy::too_many_arguments)]
 async fn run_to_rest(
     dir: &Path,
     input: &str,
@@ -661,53 +739,32 @@ async fn run_to_rest(
     cores: usize,
     client: &Client,
     then_late: Option<Vec<(String, i64, i64)>>,
-    sync: Option<(Progress, u64)>,
+    progress: Progress,
+    initial_rows: u64,
 ) -> koral::JobReport {
-    let (progress, initial) = match sync {
-        Some((progress, initial)) => (Some(progress), initial),
-        None => (None, 0),
-    };
     let (daily, sums) = outputs;
     let mut config = config(dir);
     config.cores = cores;
     config.checkpoint_interval = Duration::from_millis(100);
-    if let Some(progress) = progress {
-        progress.reset();
-        config.hook = Some(progress.hook);
-    }
+    progress.reset();
+    config.hook = Some(progress.hook);
     let job = koral::plan(&script(input, daily, sums, false)).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
-    if let Some(progress) = progress
-        && initial != 0
-    {
-        progress.wait_for(initial, "the job's first input").await;
-    }
-    settled(client, sums, "u", "total").await;
-    settled(client, daily, "u", "n").await;
-    match then_late {
-        Some(late) => {
-            if let Some(progress) = progress {
-                progress.reset();
-            }
-            produce(client, input, 0, late).await;
-            if let Some(progress) = progress {
-                progress.wait_for(1, "the restarted job's late rows").await;
-            } else {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                settled(client, sums, "u", "total").await;
-            }
-        }
-        None => {
-            if let Some(progress) = progress {
-                progress.wait_for(1, "the killed job's late rows").await;
-            }
-        }
+    progress
+        .wait_for_committed_rows(initial_rows, "the job's first input")
+        .await;
+    if let Some(late) = then_late {
+        let late_rows = late.len() as u64;
+        produce(client, input, 0, late).await;
+        progress
+            .wait_for_committed_rows(initial_rows + late_rows, "the job's late rows")
+            .await;
     }
     stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(60), running)
+    tokio::time::timeout(KILL_TEST_HANG_GUARD, running)
         .await
-        .expect("the job stops")
+        .expect("hang guard: the job stops")
         .unwrap()
         .unwrap()
 }
@@ -764,6 +821,7 @@ async fn late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late
         );
     }
     produce(&client, &input, 0, late_rows()).await;
+    let initial_rows = unread_rows(&client, dir.path(), &input, 2).await;
     let killed = run_to_rest(
         dir.path(),
         &input,
@@ -771,7 +829,8 @@ async fn late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late
         4,
         &client,
         None,
-        Some((RESTART_PROGRESS, 0)),
+        RESTART_PROGRESS,
+        initial_rows,
     )
     .await;
 
@@ -781,6 +840,7 @@ async fn late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late
     create_topic(&input_one, 2).await;
     first_day(&client, &input_one, 2).await;
     let dir_one = tempfile::tempdir().unwrap();
+    let initial_rows = topic_rows(&client, &input_one, 2).await;
     let uninterrupted = run_to_rest(
         dir_one.path(),
         &input_one,
@@ -788,7 +848,8 @@ async fn late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late
         1,
         &client,
         Some(late_rows()),
-        Some((RESTART_PROGRESS, 2)),
+        RESTART_PROGRESS,
+        initial_rows,
     )
     .await;
     assert!(uninterrupted.late_rows > 0, "the uninterrupted run dropped no late row");
@@ -838,16 +899,19 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         tokio::spawn(async move {
             // Wait until the child has taken its first batch (day 1), so that day 2 arrives
             // while the step that day 1's tick makes due runs.
+            let started = Instant::now();
             while !CHILD_PARKED.load(Ordering::SeqCst) {
+                if started.elapsed() >= KILL_TEST_HANG_GUARD {
+                    panic!("hang guard: the child took no first batch");
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            for round in 0..10 {
+            for round in 0..5 {
                 for partition in 0..2 {
                     let rows = day_two_rows(round);
                     produce(&client, &input, partition, rows.clone()).await;
                     fed.lock().unwrap().push((partition, rows));
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
     };
@@ -867,6 +931,18 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
     .unwrap();
     feeder.await.unwrap();
     assert_eq!(round.marker.as_deref(), Some("parked-stashed"));
+    // More day 2 input arrives after the kill, so the restart has rows to catch up with
+    // before it is given the late rows.
+    {
+        let client = Client::new(&broker());
+        for round in 5..10 {
+            for partition in 0..2 {
+                let rows = day_two_rows(round);
+                produce(&client, &input, partition, rows.clone()).await;
+                fed.lock().unwrap().push((partition, rows));
+            }
+        }
+    }
     // The checkpoint that was killed holds input the parked step read ahead beside it.
     assert!(
         round.stored_input,
@@ -894,6 +970,7 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         .collect();
     // The restarted job catches up with day 2's input first (the late rows then meet the
     // watermark of both partitions, as in the uninterrupted run), and is then given them.
+    let initial_rows = unread_rows(&client, dir.path(), &input, 2).await;
     let killed = run_to_rest(
         dir.path(),
         &input,
@@ -901,7 +978,8 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         4,
         &client,
         Some(late.clone()),
-        Some((PARKED_PROGRESS, 0)),
+        PARKED_PROGRESS,
+        initial_rows,
     )
     .await;
 
@@ -914,6 +992,7 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         produce(&client, &input_one, partition, rows).await;
     }
     let dir_one = tempfile::tempdir().unwrap();
+    let initial_rows = topic_rows(&client, &input_one, 2).await;
     let uninterrupted = run_to_rest(
         dir_one.path(),
         &input_one,
@@ -921,7 +1000,8 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         1,
         &client,
         Some(late),
-        Some((PARKED_PROGRESS, 0)),
+        PARKED_PROGRESS,
+        initial_rows,
     )
     .await;
     assert!(uninterrupted.late_rows > 0, "the uninterrupted run dropped no late row");

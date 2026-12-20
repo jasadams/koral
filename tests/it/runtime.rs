@@ -8,14 +8,47 @@ use bytes::Bytes;
 use koral::kafka::{Client, Record};
 use koral::state::StateStore;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// A job config on `cores` cores.
 fn on(cores: usize, dir: &std::path::Path, interval_ms: u64) -> koral::JobConfig {
     let mut config = config(dir, interval_ms);
     config.cores = cores;
     config
+}
+
+/// Hang guard for the progress waits in these tests: far above any normal run, only
+/// catches a stalled job.
+const RUNTIME_TEST_HANG_GUARD: Duration = Duration::from_secs(300);
+
+/// Wait for a hook to report a progress point, failing only at the hang guard.
+async fn wait_for_flag(flag: &'static AtomicBool, what: &str) {
+    let started = Instant::now();
+    while !flag.load(Ordering::SeqCst) {
+        if started.elapsed() >= RUNTIME_TEST_HANG_GUARD {
+            panic!("hang guard: {what} never reached its point");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FeedPacing {
+    committed_rows: &'static AtomicU64,
+    rows_read: &'static AtomicU64,
+    rounds_per_batch: u64,
+}
+
+struct FeedGate {
+    /// The keyed step must have parked before day 2's rows are produced.
+    parked: &'static AtomicBool,
+    /// Set after the first batch of day 2's rows has been produced.
+    started: Option<&'static AtomicBool>,
+    /// When present, produce one bounded batch at a time, waiting for a checkpoint that
+    /// has committed all rows produced so far before producing the next batch.
+    pacing: Option<FeedPacing>,
 }
 
 async fn run(script: &str, config: &koral::JobConfig, wait: Duration) -> Result<koral::JobReport, anyhow::Error> {
@@ -463,24 +496,30 @@ async fn eight_cores_with_capacity_one_channels_and_constant_checkpoints_finish_
     stress.chunk_keys = 50;
     stress.channel_capacity = 1;
     stress.group_cache = 100;
+    stress.hook = Some(note_eight_step);
+    EIGHT_STEP_PARKED.store(false, Ordering::SeqCst);
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let job = koral::plan(&calendar(&input, &output, false)).await.unwrap();
     let running = tokio::spawn(async move { koral::run(job, &stress, stopped).await });
     // Day 2's events keep arriving in every partition while the day change's step runs.
-    let expected = feed_day_two(&client, &input, 8, 4000, 40).await;
-    let started = std::time::Instant::now();
+    let gate = FeedGate {
+        parked: &EIGHT_STEP_PARKED,
+        started: None,
+        pacing: None,
+    };
+    let expected = feed_day_two(&client, &input, 8, 4000, 40, &gate).await;
+    let started = Instant::now();
     while keyed_values(&client, &output, "u", "n").await != expected {
-        assert!(
-            started.elapsed() < Duration::from_secs(150),
-            "the job did not reach the rows of one core"
-        );
+        if started.elapsed() >= RUNTIME_TEST_HANG_GUARD {
+            panic!("hang guard: the job did not reach the rows of one core");
+        }
         assert!(!running.is_finished(), "the job ended early");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     stop.send(true).unwrap();
-    let report = tokio::time::timeout(Duration::from_secs(60), running)
+    let report = tokio::time::timeout(RUNTIME_TEST_HANG_GUARD, running)
         .await
-        .expect("the job stops")
+        .expect("hang guard: the job stops")
         .unwrap()
         .unwrap();
     eprintln!(
@@ -498,19 +537,37 @@ async fn eight_cores_with_capacity_one_channels_and_constant_checkpoints_finish_
 }
 
 /// Day 2's events for `users` users, `rounds` rounds of 100 per partition, produced while a
-/// job runs. Returns the rows (the user's count of day 2's events) a job gives when done.
-async fn feed_day_two(client: &Client, input: &str, partitions: i32, users: u64, rounds: u64) -> BTreeMap<String, i64> {
+/// job runs, after its keyed step has parked. Returns the rows (the user's count of day 2's
+/// events) a job gives when done.
+async fn feed_day_two(
+    client: &Client,
+    input: &str,
+    partitions: i32,
+    users: u64,
+    rounds: u64,
+    gate: &FeedGate,
+) -> BTreeMap<String, i64> {
+    wait_for_flag(gate.parked, "feed_day_two's step").await;
     let mut expected: BTreeMap<String, i64> = (0..users).map(|u| (format!("u{u}"), 0)).collect();
     for p in 0..partitions {
         expected.insert(format!("tick{p}"), 1);
     }
-    for round in 0..rounds {
-        for partition in 0..partitions {
-            let records: Vec<Record> = (0..100u64)
-                .map(|i| {
-                    let user = (round * 7919 + i * 31 + partition as u64 * 131) % users;
+    let start_rows = gate.pacing.map_or(0, |pacing| pacing.rows_read.load(Ordering::SeqCst));
+    let mut produced = 0u64;
+    let mut round = 0u64;
+    let mut first = true;
+    while round < rounds {
+        let batch = match gate.pacing {
+            Some(pacing) => pacing.rounds_per_batch.max(1).min(rounds - round),
+            None => rounds - round,
+        };
+        let mut batches: Vec<Vec<Record>> = vec![Vec::new(); partitions as usize];
+        for round_index in round..round + batch {
+            for partition in 0..partitions {
+                for i in 0..100u64 {
+                    let user = (round_index * 7919 + i * 31 + partition as u64 * 131) % users;
                     *expected.get_mut(&format!("u{user}")).unwrap() += 1;
-                    Record {
+                    batches[partition as usize].push(Record {
                         offset: 0,
                         timestamp: crate::now_ms(),
                         key: None,
@@ -518,12 +575,36 @@ async fn feed_day_two(client: &Client, input: &str, partitions: i32, users: u64,
                             serde_json::json!({"u": format!("u{user}"), "v": 1, "ts": iso(D0 + DAY + 3 * 3_600_000)})
                                 .to_string(),
                         )),
-                    }
-                })
-                .collect();
-            client.produce(input, partition, &records).await.unwrap();
+                    });
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        for (partition, records) in batches.iter().enumerate() {
+            client.produce(input, partition as i32, records).await.unwrap();
+        }
+        produced += batch * partitions as u64 * 100;
+        round += batch;
+        if first {
+            if let Some(started) = gate.started {
+                started.store(true, Ordering::SeqCst);
+            }
+            first = false;
+        }
+        if round < rounds
+            && let Some(pacing) = gate.pacing
+        {
+            let want = start_rows + produced;
+            let started = Instant::now();
+            while pacing.committed_rows.load(Ordering::SeqCst) < want {
+                if started.elapsed() >= RUNTIME_TEST_HANG_GUARD {
+                    panic!(
+                        "hang guard: checkpoint committed {} of {want} day-2 rows",
+                        pacing.committed_rows.load(Ordering::SeqCst)
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
     expected
 }
@@ -538,14 +619,25 @@ async fn one_core_rows(client: &Client, input: &str, expected: &BTreeMap<String,
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let job = koral::plan(&calendar(input, &output, false)).await.unwrap();
     let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let mut got = keyed_values(client, &output, "u", "n").await;
-    while &got != expected && started.elapsed() < Duration::from_secs(150) {
+    while &got != expected {
+        if started.elapsed() >= RUNTIME_TEST_HANG_GUARD {
+            panic!(
+                "hang guard: one core reached {} of {} expected rows",
+                got.len(),
+                expected.len()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
         got = keyed_values(client, &output, "u", "n").await;
     }
     stop.send(true).unwrap();
-    running.await.unwrap().unwrap();
+    tokio::time::timeout(RUNTIME_TEST_HANG_GUARD, running)
+        .await
+        .expect("hang guard: the one-core job stops")
+        .unwrap()
+        .unwrap();
     got
 }
 
@@ -669,18 +761,63 @@ async fn a_stop_while_a_batch_is_in_hand_checkpoints_it() {
     assert_eq!(read_all(&client, &output).await.len(), 80, "every row once");
 }
 
-/// Make each commit take 300 ms, so input arrives while checkpoints are being committed.
+static EIGHT_STEP_PARKED: AtomicBool = AtomicBool::new(false);
+
+fn note_eight_step(point: &str) -> anyhow::Result<()> {
+    if point == "parked" {
+        EIGHT_STEP_PARKED.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+static LONG_STEP_PARKED: AtomicBool = AtomicBool::new(false);
+static LONG_STEP_PARKED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LONG_STEP_ROWS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static LONG_STEP_CUT_ROWS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static LONG_STEP_ROWS_READ: AtomicU64 = AtomicU64::new(0);
+static LONG_STEP_COMMITTED_ROWS: AtomicU64 = AtomicU64::new(0);
+
+fn thread_name() -> String {
+    std::thread::current().name().unwrap_or("source").to_string()
+}
+
+/// Hold each commit of a checkpoint cut inside the parked step for 300 ms, so input
+/// arrives while it is being committed, and record the rows each committed checkpoint
+/// includes.
 fn a_commit_of_300_ms(point: &str) -> anyhow::Result<()> {
     if point == "commit" {
-        std::thread::sleep(Duration::from_millis(300));
+        if LONG_STEP_PARKED_ACTIVE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    } else if point == "parked" {
+        LONG_STEP_PARKED.store(true, Ordering::SeqCst);
+        LONG_STEP_PARKED_ACTIVE.store(true, Ordering::SeqCst);
+    } else if point == "source-cut" {
+        let name = thread_name();
+        let rows = LONG_STEP_ROWS.lock().unwrap().get(&name).copied().unwrap_or(0);
+        LONG_STEP_CUT_ROWS.lock().unwrap().insert(name, rows);
+    } else if point == "committed" {
+        LONG_STEP_PARKED_ACTIVE.store(false, Ordering::SeqCst);
+        let rows: u64 = LONG_STEP_CUT_ROWS.lock().unwrap().values().sum();
+        LONG_STEP_COMMITTED_ROWS.store(rows, Ordering::SeqCst);
+    } else if let Some(rows) = point.strip_prefix("rows-read:") {
+        let rows: u64 = rows.parse()?;
+        let name = thread_name();
+        let total = {
+            let mut rows_by_source = LONG_STEP_ROWS.lock().unwrap();
+            rows_by_source.insert(name, rows);
+            rows_by_source.values().sum()
+        };
+        LONG_STEP_ROWS_READ.store(total, Ordering::SeqCst);
     }
     Ok(())
 }
 
 /// A long calendar step on four cores, a cache so small that every chunk is over it, a long
 /// checkpoint interval (so only the cache asks for checkpoints), and input arriving all the
-/// while through capacity-1 channels. Returns the job's report and the rows it gave.
-async fn long_step_with_input_arriving(hook: Option<fn(&str) -> anyhow::Result<()>>, rounds: u64) -> koral::JobReport {
+/// while through capacity-1 channels in batches bounded by the committed checkpoints.
+/// Returns the job's report and the rows it gave.
+async fn long_step_with_input_arriving(rounds: u64) -> koral::JobReport {
     let client = Client::new(&broker());
     let input = calendar_input(&client, 4, 4000).await;
     let output = topic("totals");
@@ -689,24 +826,38 @@ async fn long_step_with_input_arriving(hook: Option<fn(&str) -> anyhow::Result<(
     config.chunk_keys = 50;
     config.channel_capacity = 1;
     config.group_cache = 100;
-    config.hook = hook;
+    config.hook = Some(a_commit_of_300_ms);
+    LONG_STEP_PARKED.store(false, Ordering::SeqCst);
+    LONG_STEP_PARKED_ACTIVE.store(false, Ordering::SeqCst);
+    LONG_STEP_ROWS.lock().unwrap().clear();
+    LONG_STEP_CUT_ROWS.lock().unwrap().clear();
+    LONG_STEP_ROWS_READ.store(0, Ordering::SeqCst);
+    LONG_STEP_COMMITTED_ROWS.store(0, Ordering::SeqCst);
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let job = koral::plan(&calendar(&input, &output, false)).await.unwrap();
     let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
-    let expected = feed_day_two(&client, &input, 4, 4000, rounds).await;
-    let started = std::time::Instant::now();
+    let gate = FeedGate {
+        parked: &LONG_STEP_PARKED,
+        started: None,
+        pacing: Some(FeedPacing {
+            committed_rows: &LONG_STEP_COMMITTED_ROWS,
+            rows_read: &LONG_STEP_ROWS_READ,
+            rounds_per_batch: 15,
+        }),
+    };
+    let expected = feed_day_two(&client, &input, 4, 4000, rounds, &gate).await;
+    let started = Instant::now();
     while keyed_values(&client, &output, "u", "n").await != expected {
-        assert!(
-            started.elapsed() < Duration::from_secs(150),
-            "the job did not reach its rows"
-        );
+        if started.elapsed() >= RUNTIME_TEST_HANG_GUARD {
+            panic!("hang guard: the long step did not reach its rows");
+        }
         assert!(!running.is_finished(), "the job ended early");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(60), running)
+    tokio::time::timeout(RUNTIME_TEST_HANG_GUARD, running)
         .await
-        .expect("the job stops")
+        .expect("hang guard: the job stops")
         .unwrap()
         .unwrap()
 }
@@ -716,7 +867,7 @@ async fn long_step_with_input_arriving(hook: Option<fn(&str) -> anyhow::Result<(
 /// long step, over many checkpoints, is held a checkpoint's worth at a time. The rows are exact.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parked_step_reads_nothing_before_a_trigger_and_holds_one_checkpoints_input_in_memory() {
-    let report = long_step_with_input_arriving(Some(a_commit_of_300_ms), 600).await;
+    let report = long_step_with_input_arriving(600).await;
     eprintln!(
         "long step: {} checkpoints, {} rows stored at most, {} of them in memory at most, {} read before a trigger",
         report.checkpoints, report.largest_stash, report.largest_resident_stash, report.stashed_before_a_trigger
@@ -736,6 +887,7 @@ async fn a_parked_step_reads_nothing_before_a_trigger_and_holds_one_checkpoints_
 }
 
 static PARKED_AND_WAITING: AtomicBool = AtomicBool::new(false);
+static PARKED_FEED_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Hold each commit for 600 ms, so a step parks while one is in flight (no trigger can come
 /// before it ends), and note that a step parked.
@@ -761,23 +913,29 @@ async fn a_stop_while_a_parked_step_waits_for_a_trigger_ends_the_job() {
     config.channel_capacity = 1;
     config.group_cache = 100;
     config.hook = Some(note_the_park);
+    PARKED_AND_WAITING.store(false, Ordering::SeqCst);
+    PARKED_FEED_STARTED.store(false, Ordering::SeqCst);
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let job = koral::plan(&calendar(&input, &output, false)).await.unwrap();
     let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
     // A backlog behind the step: the sources block sending it.
     let feeder = {
         let (client, input) = (Client::new(&broker()), input.clone());
-        tokio::spawn(async move { feed_day_two(&client, &input, 4, 4000, 40).await })
+        tokio::spawn(async move {
+            let gate = FeedGate {
+                parked: &PARKED_AND_WAITING,
+                started: Some(&PARKED_FEED_STARTED),
+                pacing: None,
+            };
+            feed_day_two(&client, &input, 4, 4000, 40, &gate).await
+        })
     };
-    let started = std::time::Instant::now();
-    while !PARKED_AND_WAITING.load(Ordering::SeqCst) {
-        assert!(started.elapsed() < Duration::from_secs(60), "no step parked");
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    wait_for_flag(&PARKED_AND_WAITING, "a parked step").await;
+    wait_for_flag(&PARKED_FEED_STARTED, "the feeder's first day-2 batch").await;
     stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(60), running)
+    tokio::time::timeout(RUNTIME_TEST_HANG_GUARD, running)
         .await
-        .expect("the job ends after a stop that arrived while a step waited for a trigger")
+        .expect("hang guard: the job ends after a stop that arrived while a step waited for a trigger")
         .unwrap()
         .unwrap();
     feeder.abort();

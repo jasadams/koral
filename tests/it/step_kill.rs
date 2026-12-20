@@ -35,6 +35,9 @@ const CHUNK: usize = 2_000;
 const CACHE: usize = 1_000;
 /// The checkpoint interval: long, so only the cache rule checkpoints inside a step.
 const INTERVAL: Duration = Duration::from_secs(60);
+/// Hang guard for waits on the child's progress: far above any normal run, only catches
+/// a stalled child.
+const STEP_KILL_HANG_GUARD: Duration = Duration::from_secs(300);
 
 /// The calendar job: two sides (a calendar GROUP BY and a sum), a join, a MERGE into a
 /// state table, and its RETURNING rows to a stream.
@@ -160,8 +163,31 @@ async fn run_child(dir: &Path) {
     koral::run(job, &config, stopped).await.expect("the child runs its job");
 }
 
+/// A child process that is stopped on drop, before the test's TempDir is dropped, even
+/// when the parent panics.
+struct Child {
+    process: std::process::Child,
+    killed: bool,
+}
+
+impl Child {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.process.try_wait()
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        if !self.killed {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+            self.killed = true;
+        }
+    }
+}
+
 /// The child's job for this test.
-fn start_child(job: &str, dir: &Path, input: &str, output: &str, output2: Option<&str>) -> std::process::Child {
+fn start_child(job: &str, dir: &Path, input: &str, output: &str, output2: Option<&str>) -> Child {
     let marker = dir.join(PARKED_MARKER);
     let _ = std::fs::remove_file(&marker);
     let mut command = std::process::Command::new(std::env::current_exe().expect("the test binary's path"));
@@ -177,7 +203,10 @@ fn start_child(job: &str, dir: &Path, input: &str, output: &str, output2: Option
     if let Some(output2) = output2 {
         command.env(CHILD_OUTPUT2, output2);
     }
-    command.spawn().expect("spawn the child")
+    Child {
+        process: command.spawn().expect("spawn the child"),
+        killed: false,
+    }
 }
 
 /// A deterministic random source: xorshift64, seeded from the clock and printed once.
@@ -218,46 +247,46 @@ async fn rows(client: &Client, topic: &str) -> i64 {
 }
 
 /// Wait until a topic holds `want` rows, failing if the child stops first.
-async fn wait_rows(client: &Client, output: &str, want: i64, child: &mut std::process::Child, context: &str) {
-    for _ in 0..3_000 {
+async fn wait_rows(client: &Client, output: &str, want: i64, child: &mut Child, context: &str) {
+    let started = std::time::Instant::now();
+    loop {
         if rows(client, output).await >= want {
             return;
         }
         if let Some(status) = child.try_wait().unwrap() {
             panic!("{context}: the child stopped before {output} reached {want} rows ({status:?})");
         }
+        if started.elapsed() >= STEP_KILL_HANG_GUARD {
+            panic!("hang guard: {context}: {output} never reached {want} rows");
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("{context}: {output} never reached {want} rows");
 }
 
 /// Wait until the child has written `want` rows and a parked checkpoint has committed,
 /// failing if the child stops first.
-async fn wait_parked_commit(
-    client: &Client,
-    output: &str,
-    want: i64,
-    child: &mut std::process::Child,
-    dir: &Path,
-    context: &str,
-) {
+async fn wait_parked_commit(client: &Client, output: &str, want: i64, child: &mut Child, dir: &Path, context: &str) {
     let marker = dir.join(PARKED_MARKER);
-    for _ in 0..3_000 {
+    let started = std::time::Instant::now();
+    loop {
         if rows(client, output).await >= want && marker.exists() {
             return;
         }
         if let Some(status) = child.try_wait().unwrap() {
             panic!("{context}: the child stopped before a parked checkpoint committed ({status:?})");
         }
+        if started.elapsed() >= STEP_KILL_HANG_GUARD {
+            panic!("hang guard: {context}: no parked checkpoint committed with {want} rows");
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("{context}: no parked checkpoint committed");
 }
 
 /// SIGKILL the child and wait for it.
-fn kill(child: &mut std::process::Child) {
-    child.kill().expect("kill the child");
-    child.wait().expect("wait for the child");
+fn kill(child: &mut Child) {
+    child.process.kill().expect("kill the child");
+    child.process.wait().expect("wait for the child");
+    child.killed = true;
 }
 
 /// The last row written for each key, in key order. The key column is `u` in these
