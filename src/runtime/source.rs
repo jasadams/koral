@@ -260,12 +260,14 @@ impl SourceInstance {
             }
         }
         let frozen = self.store.freeze(epoch);
+        self.wires.point("source-cut")?;
         self.wires.event(Event::Ack(Box::new(Ack {
             epoch,
             frozen,
             meta,
             removed: Vec::new(),
             unfinished: false,
+            stashed: false,
             positions: vec![Positions {
                 table: self.source.table.clone(),
                 offsets: self.source.offsets.clone(),

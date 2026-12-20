@@ -104,6 +104,8 @@ pub(crate) struct Ack {
     /// It cut the checkpoint inside a step, or with input it had read ahead still to run:
     /// work remains that this checkpoint does not include.
     pub unfinished: bool,
+    /// The checkpoint holds input a parked step read ahead, stored beside the step.
+    pub stashed: bool,
     /// A source instance's next offsets and partition watermarks, by table.
     pub positions: Vec<Positions>,
 }

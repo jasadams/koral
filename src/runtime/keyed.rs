@@ -579,6 +579,7 @@ impl KeyedInstance {
             meta,
             removed,
             unfinished: parked.is_some() || !run.stash.is_empty(),
+            stashed: !run.stash.is_empty(),
             positions: Vec::new(),
         })));
         Ok(())
