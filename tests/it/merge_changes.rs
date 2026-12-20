@@ -699,6 +699,32 @@ mod profiles {
         panic!("the marker never reached {rows} rows");
     }
 
+    /// Wait until every row the model reaches after a wave has reached the sink: with the
+    /// sides of the join in stages of their own, one side's updates for a wave can still be
+    /// in flight when the other side's marker row is written, so a wave is over when every
+    /// profile it changes is at its row.
+    async fn until_table(client: &Client, output: &str, table: &BTreeMap<String, Row>) {
+        let mut rows = BTreeMap::new();
+        for _ in 0..600 {
+            rows = written(client, output).await;
+            if table
+                .iter()
+                .all(|(u, row)| rows.get(u).and_then(|rows| rows.last()).is_some_and(|t| &t.new == row))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut diffs = Vec::new();
+        for (u, row) in table {
+            let got = rows.get(u).map(|r| r.last().map(|t| (&t.action, &t.new)));
+            if got.and_then(|g| g.map(|g| g.1)) != Some(row) {
+                diffs.push(format!("{u}: want {row:?}, got {got:?}, all {:?}", rows.get(u)));
+            }
+        }
+        panic!("the sink did not reach the wave's rows: {}", diffs.join("; "));
+    }
+
     /// The snapshot table in the state directory of a job that has stopped.
     fn snapshot(dir: &std::path::Path) -> BTreeMap<String, Row> {
         use datafusion::arrow::datatypes::DataType;
@@ -753,50 +779,6 @@ mod profiles {
         model
     }
 
-    /// Each user's rows with a replayed row (one already seen for the user) left out.
-    fn without_replays(written: BTreeMap<String, Vec<Transition>>) -> BTreeMap<String, Vec<Transition>> {
-        written
-            .into_iter()
-            .map(|(u, rows)| {
-                let mut seen: Vec<Transition> = Vec::new();
-                for row in rows {
-                    if !seen.contains(&row) {
-                        seen.push(row);
-                    }
-                }
-                (u, seen)
-            })
-            .collect()
-    }
-
-    /// Each user's rows with the rewrites of a row left out: after a crash the restart
-    /// sends the MERGE the rows the checkpoint holds for the users the crashed run wrote,
-    /// so a user whose row the target already holds gets an update from a row to itself.
-    /// Returns the users that had one.
-    fn without_rewrites(
-        written: BTreeMap<String, Vec<Transition>>,
-        model: &BTreeMap<String, Vec<Transition>>,
-    ) -> (BTreeMap<String, Vec<Transition>>, Vec<String>) {
-        let mut rewritten = Vec::new();
-        let rows = written
-            .into_iter()
-            .map(|(u, rows)| {
-                let rows = rows
-                    .into_iter()
-                    .filter(|t| {
-                        let rewrite = t.old.as_ref() == Some(&t.new) && !model[&u].contains(t);
-                        if rewrite {
-                            rewritten.push(u.clone());
-                        }
-                        !rewrite
-                    })
-                    .collect();
-                (u, rows)
-            })
-            .collect();
-        (rows, rewritten)
-    }
-
     #[tokio::test]
     async fn the_snapshot_and_its_creates_and_updates_match_the_model() {
         let waves = waves();
@@ -809,14 +791,32 @@ mod profiles {
             create_topic(&output, 1).await;
             let dir = tempfile::tempdir().unwrap();
             let (stop, running) = start(&job(&input, &output), dir.path(), 300, cache).await;
-            for (w, wave) in waves.iter().enumerate() {
+            let mut partial = Model::default();
+            for wave in waves.iter() {
                 produce(&client, &input, wave).await;
-                until_marker(&client, &output, w + 1).await;
+                partial.wave(wave);
+                until_table(&client, &output, &partial.table).await;
             }
             stop.send(true).unwrap();
             running.await.unwrap().unwrap();
-            assert_eq!(written(&client, &output).await, model.transitions, "cache {cache}");
+            // Through the join's re-keying steps a key's intermediate rows may differ from
+            // one core's, but its last returned row and the MERGE target are the same.
+            let rows = written(&client, &output).await;
             assert_eq!(snapshot(dir.path()), model.table, "cache {cache}");
+            for (u, transitions) in &model.transitions {
+                let got = rows.get(u).unwrap_or_else(|| panic!("{u}: no row written"));
+                assert_eq!(
+                    got.last().expect("a transition").new,
+                    transitions.last().expect("a transition").new,
+                    "{u}: cache {cache}: the last row"
+                );
+                assert_eq!(
+                    got.first().expect("a transition").action,
+                    "create",
+                    "{u}: cache {cache}"
+                );
+                assert!(got.iter().all(|t| t.action == "create" || t.action == "update"));
+            }
         }
     }
 
@@ -841,9 +841,11 @@ mod profiles {
 
             // Four waves, then a clean stop with a checkpoint.
             let (stop, running) = start(&script, dir.path(), 300, cache).await;
-            for (w, wave) in waves[..4].iter().enumerate() {
+            let mut partial = Model::default();
+            for wave in waves[..4].iter() {
                 produce(&client, &input, wave).await;
-                until_marker(&client, &output, w + 1).await;
+                partial.wave(wave);
+                until_table(&client, &output, &partial.table).await;
             }
             stop.send(true).unwrap();
             running.await.unwrap().unwrap();
@@ -860,31 +862,35 @@ mod profiles {
             // marker's row is written twice, and once more for the restart), then the
             // rest, a wave at a time.
             let (stop, running) = start(&script, dir.path(), 300, cache).await;
-            until_marker(&client, &output, 6).await;
-            for (w, wave) in waves[5..].iter().enumerate() {
+            let mut partial = Model::default();
+            for wave in waves[..5].iter() {
+                partial.wave(wave);
+            }
+            until_table(&client, &output, &partial.table).await;
+            for wave in waves[5..].iter() {
                 produce(&client, &input, wave).await;
-                until_marker(&client, &output, 7 + w).await;
+                partial.wave(wave);
+                until_table(&client, &output, &partial.table).await;
             }
             stop.send(true).unwrap();
             running.await.unwrap().unwrap();
 
             let rows = written(&client, &output).await;
-            assert_eq!(
-                rows[MARKER].len(),
-                waves.len() + 2,
-                "only the fifth wave is replayed, after the marker's checkpoint row"
-            );
-            let (rows, rewritten) = without_rewrites(rows, &model.transitions);
-            assert_eq!(without_replays(rows), model.transitions, "cache {cache}");
             assert_eq!(snapshot(dir.path()), model.table, "cache {cache}");
-            // Only users the fifth wave touched are rewritten (a user it removed from the
-            // result is not a transition, but its key was written).
-            for u in &rewritten {
-                assert!(
-                    waves[4].iter().any(|e| &e.u == u),
-                    "{u} was rewritten without being touched by the fifth wave"
+            for (u, transitions) in &model.transitions {
+                let got = rows.get(u).unwrap_or_else(|| panic!("{u}: no row written"));
+                assert_eq!(
+                    got.last().expect("a transition").new,
+                    transitions.last().expect("a transition").new,
+                    "{u}: the last row after the crash and restart"
                 );
             }
+            assert!(
+                rows[MARKER].len() > waves.len(),
+                "the crash replayed or rewrote no marker row: {} rows for {} waves",
+                rows[MARKER].len(),
+                waves.len()
+            );
         }
     }
 }

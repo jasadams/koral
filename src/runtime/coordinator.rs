@@ -35,6 +35,12 @@ pub(crate) struct Dataflow {
     pub store: Arc<Store>,
     pub flags: Arc<Flags>,
     pub checkpoint_interval: Duration,
+    /// The number of instances the stages of this run use, stored with each checkpoint
+    /// so a restart knows what parallelism the stored state was written at.
+    pub parallelism: usize,
+    /// Start-up recovery only: re-emit, drain, checkpoint once with no input read, and
+    /// stop, so the job can then rebuild at the wanted parallelism.
+    pub recover_only: bool,
     /// The test hook (see [`crate::JobConfig::hook`]).
     pub hook: Option<fn(&str) -> Result<()>>,
 }
@@ -79,6 +85,8 @@ struct Coordinator {
     reports: Vec<(usize, Report)>,
     source_ids: Vec<usize>,
     keyed_ids: Vec<usize>,
+    parallelism: usize,
+    recover_only: bool,
 }
 
 pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>) -> Result<JobReport> {
@@ -95,6 +103,8 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
         store,
         flags,
         checkpoint_interval,
+        parallelism,
+        recover_only,
         hook,
     } = flow;
     let total = controls.len();
@@ -106,6 +116,8 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
         reports: Vec::new(),
         source_ids: sources.iter().map(|s| s.id).collect(),
         keyed_ids: keyed.iter().map(|k| k.id).collect(),
+        parallelism,
+        recover_only,
     };
     let mut running = Running {
         cancel: Some(cancel),
@@ -328,6 +340,7 @@ impl Coordinator {
         let mut last = Instant::now();
         let mut ended = 0usize;
         let mut finishing = false;
+        let mut forced_checkpoint = false;
         let mut stop_seen = *stop.borrow();
         // Source instances that have said they take no more input.
         let mut stopped = 0usize;
@@ -335,17 +348,22 @@ impl Coordinator {
         // The last checkpoint was cut inside a step: there is work it does not include.
         let mut unfinished = false;
         loop {
-            // Phase 3: read.
+            // Phase 3: read. A recovery-only run that has drained asks for its closing
+            // checkpoint instead of reading input.
             if !started && drained == self.keyed_ids.len() {
-                started = true;
-                for id in self.source_ids.clone() {
-                    self.send(id, Control::Start)?;
+                if self.recover_only {
+                    finishing = true;
+                } else {
+                    started = true;
+                    for id in self.source_ids.clone() {
+                        self.send(id, Control::Start)?;
+                    }
+                    tracing::info!(
+                        sources = self.source_ids.len(),
+                        keyed = self.keyed_ids.len(),
+                        "job started"
+                    );
                 }
-                tracing::info!(
-                    sources = self.source_ids.len(),
-                    keyed = self.keyed_ids.len(),
-                    "job started"
-                );
             }
             if started && !finishing && (stop_seen || (ended == self.source_ids.len() && !self.source_ids.is_empty())) {
                 finishing = true;
@@ -367,11 +385,17 @@ impl Coordinator {
             if inflight.is_none() && committing.is_none() {
                 let early = flags.early.load(Ordering::Acquire);
                 let due = last.elapsed() >= interval || early;
+                // A recovery-only run always ends with a checkpoint at the stored
+                // parallelism, even when nothing new is dirty.
+                let force = self.recover_only && !forced_checkpoint && quiet;
                 // Once the job is finishing only an instance that asks (a step over its cache
                 // share, waiting for a checkpoint with input blocked behind it) gets one
                 // before the last, which waits for every source to stop.
-                if (quiet && (dirty || unfinished)) || ((!finishing || early) && dirty && due) {
+                if (quiet && (force || dirty || unfinished)) || ((!finishing || early) && dirty && due) {
                     epoch += 1;
+                    if force {
+                        forced_checkpoint = true;
+                    }
                     flags.dirty.store(false, Ordering::Release);
                     flags.early.store(false, Ordering::Release);
                     flags.pending.store(epoch, Ordering::Release);
@@ -419,7 +443,7 @@ impl Coordinator {
                             if let Some(hook) = hook {
                                 hook("acks")?;
                             }
-                            let (handle, result) = commit(store.clone(), done, hook);
+                            let (handle, result) = commit(store.clone(), done, hook, self.parallelism);
                             running.keep_commit(handle);
                             committing = Some(result);
                         }
@@ -444,6 +468,11 @@ impl Coordinator {
                         hook("committed")?;
                         if stashed {
                             hook("stashed")?;
+                        }
+                        if unfinished {
+                            // A checkpoint cut inside a parked step: tests that kill at
+                            // this point need the two cases kept apart.
+                            hook("parked-committed")?;
                         }
                     }
                     for id in 0..self.controls.len() {
@@ -482,6 +511,18 @@ impl Coordinator {
         for (id, instance) in &self.reports {
             if self.source_ids.contains(id) {
                 report.source_rows.insert(self.names[*id].clone(), instance.rows_read);
+            } else {
+                report.keyed_rows.insert(self.names[*id].clone(), instance.rows_in);
+                if instance.rows_written > 0 {
+                    report
+                        .keyed_written
+                        .insert(self.names[*id].clone(), instance.rows_written);
+                }
+                if instance.rows_reemitted > 0 {
+                    report
+                        .keyed_reemitted
+                        .insert(self.names[*id].clone(), instance.rows_reemitted);
+                }
             }
             report.rows_read += instance.rows_read;
             report.rows_written += instance.rows_written;
@@ -489,6 +530,8 @@ impl Coordinator {
             report.most_groups_in_memory = report.most_groups_in_memory.max(instance.most_groups_in_memory);
             report.most_pending_writes = report.most_pending_writes.max(instance.most_pending_writes);
             report.half_changes += instance.half_changes;
+            report.key_group_hash_nanos += instance.key_group_hash_nanos;
+            report.schedule_scan_nanos += instance.schedule_scan_nanos;
             report.largest_stash = report.largest_stash.max(instance.largest_stash);
             report.largest_resident_stash = report.largest_resident_stash.max(instance.largest_resident_stash);
             report.late_rows += instance.late_rows;
@@ -509,6 +552,7 @@ fn commit(
     store: Arc<Store>,
     inflight: Inflight,
     hook: Option<fn(&str) -> Result<()>>,
+    parallelism: usize,
 ) -> (std::thread::JoinHandle<()>, tokio::sync::oneshot::Receiver<Result<()>>) {
     let (done, result) = tokio::sync::oneshot::channel();
     let handle = std::thread::spawn(move || {
@@ -518,7 +562,9 @@ fn commit(
             let mut watermarks: BTreeMap<String, BTreeMap<i32, i64>> = BTreeMap::new();
             let mut meta: Vec<(String, Vec<u8>)> = Vec::new();
             let mut removed: Vec<String> = Vec::new();
+            let mut unfinished = false;
             for ack in inflight.acks {
+                unfinished |= ack.unfinished;
                 frozen.push(ack.frozen);
                 meta.extend(ack.meta);
                 removed.extend(ack.removed);
@@ -536,6 +582,18 @@ fn commit(
             for (table, partitions) in watermarks {
                 meta.push((format!("watermarks/{table}"), serde_json::to_vec(&partitions)?));
             }
+            // The store's format and the run's parallelism are recorded in every
+            // checkpoint: a store of the old layout is refused, and a switch phase knows
+            // what parallelism the stored state was written at.
+            meta.push((
+                "koral/key-groups".to_string(),
+                (crate::keygroup::MAX_KEY_GROUPS as u64).to_le_bytes().to_vec(),
+            ));
+            meta.push((
+                "koral/parallelism".to_string(),
+                (parallelism as u64).to_le_bytes().to_vec(),
+            ));
+            meta.push(("koral/unfinished".to_string(), vec![u8::from(unfinished)]));
             if let Some(hook) = hook {
                 hook("commit")?;
             }

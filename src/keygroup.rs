@@ -10,6 +10,7 @@
 
 use crate::state;
 use anyhow::Result;
+use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::common::ScalarValue;
 use std::ops::RangeInclusive;
 
@@ -20,6 +21,21 @@ pub const MAX_KEY_GROUPS: usize = 32_768;
 /// The key group of a key given as its values.
 pub fn key_group(values: &[ScalarValue]) -> Result<usize> {
     Ok(key_group_of_encoded(&state::encode(values)?))
+}
+
+/// The key group of each row of key columns (one array per key column, equal lengths).
+pub fn key_groups(columns: &[ArrayRef]) -> Result<Vec<usize>> {
+    let rows = columns.first().map_or(0, |c| c.len());
+    let mut encoded = Vec::new();
+    (0..rows)
+        .map(|row| {
+            encoded.clear();
+            for column in columns {
+                state::encode_row(&mut encoded, column.as_ref(), row)?;
+            }
+            Ok(key_group_of_encoded(&encoded))
+        })
+        .collect()
 }
 
 /// The key group of a key already encoded by [`state::encode`].
@@ -52,6 +68,7 @@ pub fn range(index: usize, parallelism: usize) -> RangeInclusive<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// Flink's `computeKeyGroupRangeForOperatorIndex`, written out as Flink writes it.
     fn flink_range(max: usize, p: usize, index: usize) -> (usize, usize) {
@@ -127,6 +144,26 @@ mod tests {
             key_group(&[ScalarValue::Utf8(Some(String::new()))]).unwrap()
         );
         assert!(key_group(&[ScalarValue::Utf8(None), ScalarValue::Int64(Some(1))]).unwrap() < MAX_KEY_GROUPS);
+    }
+
+    #[test]
+    fn groups_of_columns_equal_the_groups_of_their_values() {
+        use datafusion::arrow::array::{BooleanArray, Float64Array, Int32Array, Int64Array, StringArray};
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("")])),
+            Arc::new(Int64Array::from(vec![Some(1), Some(-2), None])),
+            Arc::new(Int32Array::from(vec![Some(7), None, Some(9)])),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            Arc::new(Float64Array::from(vec![Some(1.5), None, Some(-0.0)])),
+        ];
+        let groups = key_groups(&columns).unwrap();
+        for (row, group) in groups.iter().enumerate() {
+            let values: Vec<ScalarValue> = columns
+                .iter()
+                .map(|c| ScalarValue::try_from_array(c, row).unwrap())
+                .collect();
+            assert_eq!(*group, key_group(&values).unwrap(), "row {row}");
+        }
     }
 
     const GROUP_OF_A: usize = 7_274;

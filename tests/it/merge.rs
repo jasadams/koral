@@ -252,7 +252,6 @@ async fn a_state_table_shared_by_two_inserts_is_refused() {
         group_cache: koral::group::CACHE_GROUPS,
         cores: crate::kafka::test_cores(),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
-        key_group_owners: 1,
         channel_capacity: 2,
         hook: None,
     };

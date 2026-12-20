@@ -192,6 +192,16 @@ async fn stream(client: &Client, output: &str) -> Vec<String> {
     out
 }
 
+/// The rows written for each key, in the order they were written for that key.
+fn per_key(rows: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in rows {
+        let key = row.split('|').next().unwrap().to_string();
+        out.entry(key).or_default().push(row.clone());
+    }
+    out
+}
+
 /// The last row written for each key, in key order.
 fn latest(rows: &[String]) -> BTreeMap<String, String> {
     let mut latest = BTreeMap::new();
@@ -260,8 +270,9 @@ async fn a_calendar_step_over_many_keys_writes_the_rows_of_one_batch_in_chunks()
         "each key is inserted once and updated once"
     );
     assert_eq!(
-        chunked_rows, one_rows,
-        "the sink's rows, in the order they were written"
+        per_key(&chunked_rows),
+        per_key(&one_rows),
+        "the sink's rows per key, in the order they were written"
     );
     assert_eq!(chunked_snapshot, one_snapshot, "the snapshot's rows");
     assert!(
@@ -309,8 +320,9 @@ async fn a_session_window_step_over_many_keys_writes_the_rows_of_one_batch_in_ch
 
     assert_eq!(chunked_snapshot.len(), KEYS, "every key is in the snapshot");
     assert_eq!(
-        chunked_rows, one_rows,
-        "the sink's rows, in the order they were written"
+        per_key(&chunked_rows),
+        per_key(&one_rows),
+        "the sink's rows per key, in the order they were written"
     );
     assert_eq!(chunked_snapshot, one_snapshot, "the snapshot's rows");
     assert!(
@@ -485,9 +497,11 @@ async fn a_step_over_many_keys_keeps_groups_and_pending_writes_within_the_cache_
     let step = running.await.unwrap().unwrap();
     eprintln!("the largest stored input: {} rows", step.largest_stash);
 
-    // Two group sides: each holds at most the cache plus one chunk of groups.
+    // Two group sides: each instance holds at most its shared cache share plus one chunk.
+    let cores = crate::kafka::test_cores();
+    let share = if CACHE == 0 { 0 } else { (CACHE / cores).max(1) };
     assert!(
-        step.most_groups_in_memory <= 2 * (CACHE + STEP_CHUNK_KEYS),
+        step.most_groups_in_memory <= 2 * (share + STEP_CHUNK_KEYS),
         "the step held {} groups in memory",
         step.most_groups_in_memory
     );
@@ -500,9 +514,10 @@ async fn a_step_over_many_keys_keeps_groups_and_pending_writes_within_the_cache_
         "the step held {} pending writes",
         step.most_pending_writes
     );
+    let chunks_per_instance = KEYS.div_ceil(cores * STEP_CHUNK_KEYS).max(2);
     assert!(
-        step.checkpoints >= 9,
-        "the step committed only {} checkpoints between its ten chunks",
+        step.checkpoints >= (chunks_per_instance - 1) as u64,
+        "the step committed only {} checkpoints between its chunks",
         step.checkpoints
     );
 

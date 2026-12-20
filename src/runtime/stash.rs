@@ -20,6 +20,7 @@ const REACH: u8 = 4;
 const ADVANCE: u8 = 5;
 const STEP: u8 = 6;
 const UPDATES: u8 = 7;
+const SIDES: u8 = 8;
 
 pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -63,6 +64,16 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
             out.push(UPDATES);
             out.extend_from_slice(&updates.encode()?);
         }
+        Msg::Sides(entries) => {
+            out.push(SIDES);
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (side, message) in entries {
+                out.extend_from_slice(&(*side as u32).to_le_bytes());
+                let bytes = encode(message)?;
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(&bytes);
+            }
+        }
     }
     Ok(out)
 }
@@ -94,6 +105,17 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
             Msg::Step { watermark, before }
         }
         UPDATES => Msg::Updates(Updates::decode(input)?),
+        SIDES => {
+            let count = u32::from_le_bytes(take(input, 4)?.try_into()?) as usize;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let side = u32::from_le_bytes(take(input, 4)?.try_into()?) as usize;
+                let len = u32::from_le_bytes(take(input, 4)?.try_into()?) as usize;
+                let bytes = take(input, len)?;
+                entries.push((side, decode(bytes)?));
+            }
+            Msg::Sides(entries)
+        }
         other => bail!("stored input has an unknown message kind {other}"),
     })
 }

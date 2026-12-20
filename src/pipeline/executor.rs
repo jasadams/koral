@@ -12,6 +12,71 @@
 
 use super::*;
 
+/// A join of results' source stage: each side's leading stateless operators, run on the
+/// source instances for every batch, with the messages each side makes tagged by its side.
+pub struct JoinSource {
+    pub source: String,
+    pub insert: String,
+    /// The leading stateless stage of each side, in side order.
+    pub sides: Vec<Stage>,
+    exported: Vec<Vec<Msg>>,
+}
+
+impl JoinSource {
+    /// Run one source batch through every side's leading operators, collecting the
+    /// side-tagged messages they send on.
+    pub(crate) fn process(&mut self, rows: Rows, store: &mut StateStore) -> Result<()> {
+        for (side, stage) in self.sides.iter_mut().enumerate() {
+            stage.run_from(0, rows.clone(), store)?;
+            self.exported[side].extend(stage.take_outbox());
+        }
+        Ok(())
+    }
+
+    /// What each side sent on since the last call, for the sides that sent something.
+    pub(crate) fn take_exported(&mut self) -> Vec<(usize, Vec<Msg>)> {
+        self.exported
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, messages)| !messages.is_empty())
+            .map(|(side, messages)| (side, std::mem::take(messages)))
+            .collect()
+    }
+
+    /// The side-tagged watermark message each side's leading stage sends on at `watermark`.
+    pub(crate) fn step_messages(&self, watermark: i64, unchunked: bool) -> Vec<(usize, Vec<Msg>)> {
+        (0..self.sides.len())
+            .map(|side| {
+                let message = if unchunked {
+                    Msg::Reach { watermark }
+                } else {
+                    Msg::Step {
+                        watermark,
+                        before: None,
+                    }
+                };
+                (side, vec![message])
+            })
+            .collect()
+    }
+
+    /// Say which source instance this is (`index` of `parallelism`).
+    pub(crate) fn set_instance(&mut self, index: usize, parallelism: usize) {
+        for side in &mut self.sides {
+            side.set_instance(index, parallelism);
+        }
+    }
+}
+
+/// The stages a join branch splits into for the runtime: its source stage, each side's
+/// earlier keyed stage(s), and the join stage with each side's last GROUP BY.
+pub(crate) struct RuntimeJoin {
+    pub source: JoinSource,
+    /// Each earlier stage of a side's lane, with its side and plan stage.
+    pub lanes: Vec<(usize, usize, Pipeline)>,
+    pub join: Pipeline,
+}
+
 /// The executor of one INSERT.
 pub struct Pipeline {
     pub source: String,
@@ -21,10 +86,6 @@ pub struct Pipeline {
     /// The stages, in order. For a join of results there is one: the join stage, which
     /// holds the join, whose lanes hold the stages of each side.
     stages: Vec<Stage>,
-    /// Further owners of a stage (a test setting): each takes the changes of its key groups.
-    owners: Vec<Vec<Stage>>,
-    /// Changes sent to two owners as two halves.
-    halves: u64,
     plan: Arc<physical::Plan>,
     /// What the last stage of the stages held sent on, for the stage after them, which runs
     /// elsewhere (see [`Self::into_segments`]); empty for a pipeline that holds every stage.
@@ -48,28 +109,10 @@ impl Pipeline {
         plan: &LogicalPlan,
         sink: &TableDef,
     ) -> Result<(Pipeline, BTreeSet<String>)> {
-        Self::build_with_owners(state, job, plan, sink, 1)
-    }
-
-    /// Build a pipeline as its stages, a GROUP BY over changes that another GROUP BY of a
-    /// different key feeds running as `owners` key-group owners (1 in production).
-    pub fn build_with_owners(
-        state: &SessionState,
-        job: &Job,
-        plan: &LogicalPlan,
-        sink: &TableDef,
-        owners: usize,
-    ) -> Result<(Pipeline, BTreeSet<String>)> {
-        ensure!(
-            owners >= 1,
-            "key_group_owners must be at least 1: a stage with 0 owners has nobody to run on"
-        );
         let (head, used) = Stage::build_whole(state, job, plan, sink)?;
         let mut head = Some(head);
         let planned = physical::plan(head.as_ref().expect("built above"));
         let mut stages = Vec::new();
-        let mut extra: Vec<Vec<Stage>> = Vec::new();
-        let mut built_owners = false;
         let join_sides = head
             .as_ref()
             .and_then(|head| head.join.as_ref())
@@ -100,48 +143,17 @@ impl Pipeline {
             }
             head.join.as_mut().expect("a join").lanes = lanes;
             stages.push(head);
-            extra.push(Vec::new());
         } else {
-            let mut instances = Vec::new();
             for (k, stage) in planned.stages.iter().enumerate() {
                 let range = stage.parts[0].ops.clone();
                 let mut instance = match head.take() {
                     Some(first) if k == 0 => first,
                     _ => Stage::build_whole(state, job, plan, sink)?.0,
                 };
-                instance.set_range(range.clone());
-                let mut more = Vec::new();
-                if k > 0 && owners > 1 && matches!(stage.inputs[0].kind, physical::EdgeKind::HalfChanges(_)) {
-                    // A GROUP BY over changes has no calendar or watch, so no step makes work
-                    // due in it: the owners other than the first never need advancing. What
-                    // they send on would have no one to deliver it, so the stage is the last.
-                    ensure!(
-                        k + 1 == planned.stages.len(),
-                        "a stage run as several owners is the last stage of its INSERT"
-                    );
-                    built_owners = true;
-                    ensure!(
-                        matches!(&instance.ops[range.start], Op::Group(g) if g.reads_changes() && !g.can_be_due()),
-                        "a stage run as several owners begins with a GROUP BY over changes that no watermark makes due"
-                    );
-                    for _ in 1..owners {
-                        let mut owner = Stage::build_whole(state, job, plan, sink)?.0;
-                        owner.set_range(range.clone());
-                        more.push(owner);
-                    }
-                }
-                instances.push((instance, more));
-            }
-            for (instance, more) in instances {
+                instance.set_range(range);
                 stages.push(instance);
-                extra.push(more);
             }
         }
-        ensure!(
-            owners == 1 || built_owners,
-            "key_group_owners is {owners}, but INSERT INTO {} has no GROUP BY over another GROUP BY's changes on a different key to run as several owners",
-            stages[0].sink
-        );
         let insert = stages[0].insert.clone();
         let sides = stages[0].join.as_ref().map_or(0, |join| join.sides.len());
         let mut pipeline = Pipeline {
@@ -149,8 +161,6 @@ impl Pipeline {
             sink: stages[0].sink.clone(),
             insert,
             stages,
-            owners: extra,
-            halves: 0,
             plan: Arc::new(planned),
             exported: Vec::new(),
             sends_on: false,
@@ -178,8 +188,6 @@ impl Pipeline {
             sink: head.sink.clone(),
             insert: head.insert.clone(),
             stages: vec![head],
-            owners: vec![Vec::new()],
-            halves: 0,
             plan: Arc::new(planned),
             exported: Vec::new(),
             sends_on: false,
@@ -219,12 +227,17 @@ impl Pipeline {
         &self.plan
     }
 
+    /// The plan as a shared reference, for the runtime wiring that runs the stages apart.
+    pub(crate) fn shared_plan(&self) -> Arc<physical::Plan> {
+        self.plan.clone()
+    }
+
     fn every_stage(&self) -> impl Iterator<Item = &Stage> {
-        self.stages.iter().chain(self.owners.iter().flatten())
+        self.stages.iter()
     }
 
     fn every_stage_mut(&mut self) -> impl Iterator<Item = &mut Stage> {
-        self.stages.iter_mut().chain(self.owners.iter_mut().flatten())
+        self.stages.iter_mut()
     }
 
     fn head(&self) -> &Stage {
@@ -234,6 +247,9 @@ impl Pipeline {
     /// Name the INSERT (and branch of its `UNION ALL`s) the pipeline belongs to, which
     /// names its stored state. Each side of a join has state of its own.
     pub fn set_insert(&mut self, insert: String) {
+        if let Some(plan) = Arc::get_mut(&mut self.plan) {
+            plan.insert = insert.clone();
+        }
         for stage in self.every_stage_mut() {
             stage.set_insert(insert.clone());
         }
@@ -250,6 +266,164 @@ impl Pipeline {
         for stage in self.every_stage_mut() {
             stage.set_group_cache(groups);
         }
+    }
+
+    /// Say which instance of its stage this pipeline is (`index` of `parallelism`).
+    pub fn set_instance(&mut self, index: usize, parallelism: usize) {
+        for stage in self.every_stage_mut() {
+            stage.set_instance(index, parallelism);
+        }
+    }
+
+    /// How rows entering this stage are routed to the instance that owns their key's
+    /// group: the key of the keyed operator that begins the stage.
+    pub(crate) fn router_at_entry(&self) -> Result<crate::group::Router> {
+        self.head().router_at_start()
+    }
+
+    /// The key groups of logged result keys, when the last stage's logged keys are
+    /// exactly its own GROUP BY key and so can be routed by key group.
+    pub(crate) fn logged_key_groups(&self, keys: &[Vec<u8>]) -> Result<Option<Vec<usize>>> {
+        if let Some(join) = &self.stages[0].join {
+            return Ok(Some(join.key_groups(keys)?));
+        }
+        self.stages.last().expect("a stage").logged_key_groups(keys)
+    }
+
+    /// Nanoseconds this stage spent scanning calendar schedules when restored.
+    pub(crate) fn restore_scan_nanos(&self) -> u64 {
+        self.every_stage().map(Stage::restore_scan_nanos).sum()
+    }
+
+    /// The router of join side `side`'s rows to the join stage's instances: the join key,
+    /// in the join's key order (a side may list its keys in another order).
+    pub(crate) fn join_side_router(&self, side: usize) -> Result<crate::group::Router> {
+        let join = self.stages[0]
+            .join
+            .as_ref()
+            .ok_or_else(|| anyhow!("INSERT INTO {}: not a join of results", self.sink))?;
+        let order = join.side_key_order(side);
+        let group = join.sides[side].group();
+        let keys = order.iter().map(|&i| group.keys()[i].clone()).collect();
+        Ok(crate::group::Router::new(keys, join.key_types().to_vec()))
+    }
+
+    /// Tell each join side its key's order in the join's key, so restoring its scheduled
+    /// changes keeps the key groups its join instance owns.
+    pub(crate) fn set_join_key_orders(&mut self) {
+        if let Some(join) = &mut self.stages[0].join {
+            let orders: Vec<Vec<usize>> = (0..join.sides.len())
+                .map(|side| join.side_key_order(side).to_vec())
+                .collect();
+            for (side, order) in orders.into_iter().enumerate() {
+                join.sides[side].set_key_group_order(order);
+            }
+        }
+    }
+
+    /// Give a side of a join stage one of its messages.
+    pub(crate) fn receive_side(&mut self, side: usize, message: Msg, store: &mut StateStore) -> Result<()> {
+        ensure!(
+            self.stages[0].join.is_some(),
+            "a side's message arrived at a stage that is not a join"
+        );
+        self.feed(Some(side), message, store)?;
+        Ok(())
+    }
+
+    /// Combine the sides of a join after their messages for one upstream item, run what
+    /// follows the join, and apply a MERGE of the result.
+    pub(crate) fn join_after_sides(&mut self, store: &mut StateStore) -> Result<Vec<Changes>> {
+        let changes = self.stages[0].join_step(store)?;
+        self.assert_watermarks();
+        self.stages[0].merge(changes, store)
+    }
+
+    /// Split a join branch for the runtime: each side's leading stateless stage (for the
+    /// source instances), each side's earlier keyed stages as pipelines of their own, and
+    /// the join stage with each side's last GROUP BY and the operators after the join.
+    pub(crate) fn into_join_parts(mut self, plan: &physical::Plan) -> Result<RuntimeJoin> {
+        ensure!(
+            self.stages.len() == 1 && self.stages[0].join.is_some(),
+            "INSERT INTO {}: only a join pipeline splits into join parts",
+            self.sink
+        );
+        let join_stage_id = plan
+            .stages
+            .iter()
+            .rposition(|stage| stage.parts.iter().any(|part| part.lane == physical::Lane::Main))
+            .ok_or_else(|| anyhow!("INSERT INTO {}: no join stage in its plan", self.sink))?;
+        let mut head = self.stages.remove(0);
+        let mut join = head.join.take().expect("a join");
+        let sides = join.sides.len();
+        let mut source_sides = Vec::with_capacity(sides);
+        let mut lanes = Vec::new();
+        for s in 0..sides {
+            let mut side_lane = std::mem::take(&mut join.lanes[s]);
+            ensure!(!side_lane.is_empty(), "side {s} of a join has no source stage");
+            source_sides.push(side_lane.remove(0));
+            for stage in side_lane {
+                let plan_stage = plan
+                    .stages
+                    .iter()
+                    .enumerate()
+                    .find_map(|(id, planned)| {
+                        (id != 0
+                            && id != join_stage_id
+                            && planned.parts.iter().any(|part| {
+                                part.lane == physical::Lane::Side(s)
+                                    && part.ops.start == stage.stage_start
+                                    && part.ops.end == stage.stage_end
+                            }))
+                        .then_some(id)
+                    })
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "INSERT INTO {}: no plan stage for side {s}'s stage {}..{}",
+                            self.sink,
+                            stage.stage_start,
+                            stage.stage_end
+                        )
+                    })?;
+                let pipeline = Pipeline {
+                    source: self.source.clone(),
+                    sink: self.sink.clone(),
+                    insert: self.insert.clone(),
+                    stages: vec![stage],
+                    plan: self.plan.clone(),
+                    exported: Vec::new(),
+                    sends_on: true,
+                    step: None,
+                    lane_steps: Vec::new(),
+                    began: None,
+                };
+                lanes.push((s, plan_stage, pipeline));
+            }
+            join.lanes[s] = Vec::new();
+        }
+        head.join = Some(join);
+        let join_pipeline = Pipeline {
+            source: self.source,
+            sink: self.sink,
+            insert: self.insert,
+            stages: vec![head],
+            plan: self.plan,
+            exported: Vec::new(),
+            sends_on: false,
+            step: None,
+            lane_steps: vec![None; sides],
+            began: None,
+        };
+        Ok(RuntimeJoin {
+            source: JoinSource {
+                source: join_pipeline.source.clone(),
+                insert: join_pipeline.insert.clone(),
+                sides: source_sides,
+                exported: (0..sides).map(|_| Vec::new()).collect(),
+            },
+            lanes,
+            join: join_pipeline,
+        })
     }
 
     pub(crate) fn chunk_keys(&self) -> usize {
@@ -290,11 +464,6 @@ impl Pipeline {
         self.every_stage().map(Stage::largest_step_batch).max().unwrap_or(0)
     }
 
-    /// How many changes were sent to two owners as two halves.
-    pub fn half_changes(&self) -> u64 {
-        self.halves
-    }
-
     /// The keys written to the sink (or applied by the MERGE) since the last call.
     pub fn take_written(&mut self) -> Vec<Vec<u8>> {
         let mut keys: Vec<Vec<u8>> = Vec::new();
@@ -323,27 +492,6 @@ impl Pipeline {
         let mut out = Vec::new();
         for stage in self.stages.iter_mut().rev() {
             out.extend(stage.snapshot(store)?);
-        }
-        for owner in self.owners.iter_mut().flatten() {
-            out.extend(owner.snapshot(store)?);
-        }
-        // The owners of a stage store the same operator keys: the arrival counter kept is
-        // the highest, so none restarts below numbers its groups hold.
-        if self.owners.iter().any(|owners| !owners.is_empty()) {
-            let mut highest: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-            out.retain(|(key, value)| {
-                if !key.ends_with("/arrivals") {
-                    return true;
-                }
-                let number =
-                    |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("an arrival counter is eight bytes"));
-                let entry = highest.entry(key.clone()).or_insert_with(|| value.clone());
-                if number(value) > number(entry) {
-                    *entry = value.clone();
-                }
-                false
-            });
-            out.extend(highest);
         }
         Ok(out)
     }
@@ -406,8 +554,7 @@ impl Pipeline {
         Ok(out)
     }
 
-    /// Give a message to a stage; a stage run as several owners splits a GROUP BY's changes
-    /// between them, in turn, and every owner follows the watermark.
+    /// Give a message to a stage.
     fn apply_at(
         &mut self,
         lane: Option<usize>,
@@ -415,58 +562,11 @@ impl Pipeline {
         message: Msg,
         store: &mut StateStore,
     ) -> Result<Vec<Changes>> {
-        if lane.is_some() || self.owners[depth].is_empty() {
-            let applied = self.stage_at(lane, depth).apply(message, store)?;
-            if applied.began.is_some() {
-                self.began = applied.began;
-            }
-            return Ok(applied.changes);
+        let applied = self.stage_at(lane, depth).apply(message, store)?;
+        if applied.began.is_some() {
+            self.began = applied.began;
         }
-        match message {
-            Msg::Updates(updates) => {
-                let count = 1 + self.owners[depth].len();
-                let Op::Group(over) = &self.stages[depth].ops[self.stages[depth].stage_start] else {
-                    unreachable!("a stage entered by changes begins with a GROUP BY over them")
-                };
-                let (parts, halves) = over.split_updates(updates, count)?;
-                self.halves += halves as u64;
-                let mut out = Vec::new();
-                for (owner, part) in parts.into_iter().enumerate() {
-                    if part.is_empty() {
-                        continue;
-                    }
-                    let stage = if owner == 0 {
-                        &mut self.stages[depth]
-                    } else {
-                        &mut self.owners[depth][owner - 1]
-                    };
-                    out.extend(stage.enter_updates(part, store)?);
-                }
-                let Some(first) = out.first() else {
-                    return Ok(Vec::new());
-                };
-                let batch = concat_batches(&first.batch.schema(), out.iter().map(|c| &c.batch))?;
-                let deleted = BooleanArray::from_iter(out.iter().flat_map(|c| match &c.deleted {
-                    Some(d) => d.iter().map(|v| Some(v == Some(true))).collect::<Vec<_>>(),
-                    None => vec![Some(false); c.batch.num_rows()],
-                }));
-                Ok(vec![Changes {
-                    batch,
-                    deleted: Some(deleted),
-                }])
-            }
-            message @ (Msg::Mark(_) | Msg::Rewind(_) | Msg::Reach { .. } | Msg::Advance { .. } | Msg::Step { .. }) => {
-                for owner in &mut self.owners[depth] {
-                    owner.apply(clone_message(&message), store)?;
-                }
-                let applied = self.stages[depth].apply(message, store)?;
-                if applied.began.is_some() {
-                    self.began = applied.began;
-                }
-                Ok(applied.changes)
-            }
-            Msg::Rows(_) => bail!("a stage run as several owners takes changes, not rows"),
-        }
+        Ok(applied.changes)
     }
 
     /// Run input rows through the pipeline. Returns rows for the sink.
@@ -707,8 +807,9 @@ impl Pipeline {
     /// The pipeline cut into one pipeline per stage, each to run on a thread of its own
     /// (see [`crate::runtime`]): a stage takes the messages the stage before it sends
     /// ([`Self::receive`]), and what its last stage sends on is collected
-    /// ([`Self::take_exported`]) for the next. A join of results stays one pipeline: its
-    /// sides' stages and the join share one thread.
+    /// ([`Self::take_exported`]) for the next. A join of results is split by the runtime
+    /// with [`Self::into_join_parts`] into its source stage, each side's earlier keyed
+    /// stages and the join stage.
     pub fn into_segments(self) -> Vec<Pipeline> {
         if self.stages[0].join.is_some() {
             return vec![self];
@@ -718,22 +819,18 @@ impl Pipeline {
             sink,
             insert,
             stages,
-            owners,
             plan,
             ..
         } = self;
         let last = stages.len() - 1;
         stages
             .into_iter()
-            .zip(owners)
             .enumerate()
-            .map(|(k, (stage, owners))| Pipeline {
+            .map(|(k, stage)| Pipeline {
                 source: source.clone(),
                 sink: sink.clone(),
                 insert: insert.clone(),
                 stages: vec![stage],
-                owners: vec![owners],
-                halves: 0,
                 plan: plan.clone(),
                 exported: Vec::new(),
                 sends_on: k < last,
@@ -765,7 +862,8 @@ impl Pipeline {
                 .is_some_and(|join| join.sides.iter().any(|side| side.one_chunk.is_some()))
     }
 
-    /// Whether the pipeline is a join of results, which runs its sides' stages on one thread.
+    /// Whether the pipeline is a join of results, whose sides are split into stages by the
+    /// runtime with [`Self::into_join_parts`].
     pub fn is_join(&self) -> bool {
         self.stages[0].join.is_some()
     }
@@ -858,9 +956,6 @@ impl Pipeline {
                 }
             }
         }
-        for owner in self.owners.iter_mut().flatten() {
-            owner.waves.clear();
-        }
     }
 
     /// The first stage, for tests that read a stage's internals.
@@ -884,22 +979,5 @@ impl Pipeline {
             .find(|stage| i < stage.stage_end)
             .expect("an operator of the list");
         &mut stage.ops[i]
-    }
-}
-
-fn clone_message(message: &Msg) -> Msg {
-    match message {
-        Msg::Mark(w) => Msg::Mark(*w),
-        Msg::Rewind(w) => Msg::Rewind(*w),
-        Msg::Reach { watermark } => Msg::Reach { watermark: *watermark },
-        Msg::Advance { watermark, before } => Msg::Advance {
-            watermark: *watermark,
-            before: *before,
-        },
-        Msg::Step { watermark, before } => Msg::Step {
-            watermark: *watermark,
-            before: *before,
-        },
-        _ => unreachable!("only watermark messages are shared between owners"),
     }
 }

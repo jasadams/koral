@@ -57,7 +57,7 @@ pub mod physical;
 #[cfg(test)]
 mod stages_tests;
 
-pub use executor::Pipeline;
+pub use executor::{JoinSource, Pipeline};
 
 /// The stored-definition line saying some aggregate's state holds its rows' arrival
 /// numbers: a collection or `NTH_VALUE` without an `ORDER BY` takes them in arrival order.
@@ -150,6 +150,32 @@ pub enum Msg {
     Step { watermark: i64, before: Option<i64> },
     /// A GROUP BY's changes, for the GROUP BY over them that begins the next stage.
     Updates(group::Updates),
+    /// Messages for a join stage from one upstream item, each tagged with its side, applied
+    /// together: all sides of a source batch reach the join before its rows are combined.
+    Sides(Vec<(usize, Msg)>),
+}
+
+impl Msg {
+    /// A copy of a message that tells of the watermark, which goes to every instance of the
+    /// stage after it. Rows and changes are split between instances, never copied.
+    pub(crate) fn copy_of_a_watermark_message(&self) -> Result<Msg> {
+        match self {
+            Msg::Mark(w) => Ok(Msg::Mark(*w)),
+            Msg::Rewind(w) => Ok(Msg::Rewind(*w)),
+            Msg::Reach { watermark } => Ok(Msg::Reach { watermark: *watermark }),
+            Msg::Advance { watermark, before } => Ok(Msg::Advance {
+                watermark: *watermark,
+                before: *before,
+            }),
+            Msg::Step { watermark, before } => Ok(Msg::Step {
+                watermark: *watermark,
+                before: *before,
+            }),
+            Msg::Rows(_) | Msg::Updates(_) | Msg::Sides(_) => {
+                bail!("only watermark messages are copied between instances")
+            }
+        }
+    }
 }
 
 /// What a stage answers a message with: what reaches the sink, and, for a step, the
@@ -210,6 +236,28 @@ impl Rows {
             watermarks: self.watermarks.as_ref().map(&f).transpose()?,
             judged: self.judged.as_ref().map(&f).transpose()?,
         })
+    }
+
+    /// The rows each of `parallelism` instances owns, given the key group of each row
+    /// (`None` for an instance that owns none), each row keeping its order and what it
+    /// carries.
+    pub(crate) fn split(&self, groups: &[usize], parallelism: usize) -> Result<Vec<Option<Rows>>> {
+        let mut at: Vec<Vec<u32>> = vec![Vec::new(); parallelism];
+        for (row, group) in groups.iter().enumerate() {
+            at[crate::keygroup::owner(*group, parallelism)].push(row as u32);
+        }
+        at.into_iter()
+            .map(|rows| {
+                if rows.is_empty() {
+                    return Ok(None);
+                }
+                let at = UInt32Array::from(rows);
+                let batch = datafusion::arrow::compute::take_record_batch(&self.batch, &at)?;
+                Ok(Some(self.map(batch, |a| {
+                    Ok(take(a, &at, None)?.as_primitive::<Int64Type>().clone())
+                })?))
+            })
+            .collect()
     }
 
     fn slice(&self, offset: usize, len: usize) -> Rows {
@@ -582,6 +630,15 @@ pub struct Stage {
     /// The bytes of window state written by checkpoints since they were last taken (see
     /// [`Stage::take_window_bytes`]).
     window_bytes: u64,
+    /// Which instance of its stage this is, and how many there are: the key groups it owns
+    /// are those of [`crate::keygroup::range`], and its stored operator state is its own.
+    instance: (usize, usize),
+    /// For a join side whose key columns are listed in another order than the join's key,
+    /// the side key index of each join key, which maps a key to the stage's routing
+    /// key group when its scheduled changes are restored.
+    key_group_order: Option<Vec<usize>>,
+    /// Time spent scanning calendar schedules when this stage was restored, in nanoseconds.
+    restore_scan_nanos: u64,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
@@ -1626,6 +1683,9 @@ impl Stage {
             watermark: Some(i64::MIN),
             late_rows: 0,
             window_bytes: 0,
+            instance: (0, 1),
+            key_group_order: None,
+            restore_scan_nanos: 0,
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
@@ -2266,6 +2326,7 @@ impl Stage {
                 }
             }
             Msg::Updates(updates) => applied.changes = self.enter_updates(updates, store)?.into_iter().collect(),
+            Msg::Sides(_) => bail!("a join's grouped side messages are read by its instance"),
         }
         Ok(applied)
     }
@@ -3343,6 +3404,59 @@ impl Stage {
         keys
     }
 
+    /// Say which instance of its stage this is (`index` of `parallelism`).
+    pub fn set_instance(&mut self, index: usize, parallelism: usize) {
+        if let Some(join) = &mut self.join {
+            for side in join.all_stages_mut() {
+                side.set_instance(index, parallelism);
+            }
+        }
+        self.instance = (index, parallelism);
+    }
+
+    /// How rows entering this stage are routed to the instance that owns their key's
+    /// group: the key of the keyed operator that begins the stage.
+    pub(crate) fn router_at_start(&self) -> Result<crate::group::Router> {
+        match &self.ops[self.stage_start] {
+            Op::Group(group) => Ok(group.router()),
+            _ => bail!(
+                "INSERT INTO {}: stage at operator {} does not begin with a keyed GROUP BY",
+                self.sink,
+                self.stage_start
+            ),
+        }
+    }
+
+    /// The key groups of logged result keys, when the keys can be routed by this stage's
+    /// own key: the stage ends in a GROUP BY whose key is exactly the logged key.
+    pub(crate) fn logged_key_groups(&self, keys: &[Vec<u8>]) -> Result<Option<Vec<usize>>> {
+        let Some(i) = (self.stage_start..self.stage_end).rfind(|&j| matches!(self.ops[j], Op::Group(_))) else {
+            return Ok(None);
+        };
+        if self.ops[i + 1..self.stage_end]
+            .iter()
+            .any(|op| !matches!(op, Op::Having(_) | Op::Project { .. }))
+        {
+            return Ok(None);
+        }
+        let Op::Group(group) = &self.ops[i] else { unreachable!() };
+        let keys: Vec<crate::group::Key> = keys.iter().map(|k| crate::group::Key::from(k.as_slice())).collect();
+        let columns = group.decode_keys(&keys)?;
+        Ok(Some(group.router().groups_of_keys(&columns)?))
+    }
+
+    /// Say how this stage's key columns map to its routing key order (see
+    /// [`crate::keygroup::key_group`]): for a join side whose keys are listed in another
+    /// order than the join's key.
+    pub(crate) fn set_key_group_order(&mut self, order: Vec<usize>) {
+        self.key_group_order = Some(order);
+    }
+
+    /// Nanoseconds this stage spent scanning calendar schedules when restored.
+    pub(crate) fn restore_scan_nanos(&self) -> u64 {
+        self.restore_scan_nanos
+    }
+
     /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.
     pub fn set_group_cache(&mut self, groups: usize) {
         if let Some(join) = &mut self.join {
@@ -3403,7 +3517,11 @@ impl Stage {
             };
             out.push((format!("{key}/format"), format.as_bytes().to_vec()));
             out.push((format!("{key}/definition"), definition.into_bytes()));
-            out.push((format!("{key}/arrivals"), next_arrival.to_le_bytes().to_vec()));
+            // Each instance's counter is its own: a restart resumes from the highest.
+            out.push((
+                format!("{key}/arrivals/{}", self.instance.0),
+                next_arrival.to_le_bytes().to_vec(),
+            ));
         }
         Ok(out)
     }
@@ -3417,9 +3535,12 @@ impl Stage {
     /// as its stored state would be misread.
     pub fn restore(&mut self, store: &StateStore) -> Result<()> {
         if let Some(join) = &mut self.join {
+            let mut sides_nanos = 0;
             for side in join.all_stages_mut() {
                 side.restore(store)?;
+                sides_nanos += side.restore_scan_nanos;
             }
+            self.restore_scan_nanos += sides_nanos;
         }
         for (i, definition) in self.definitions.clone() {
             if !(self.stage_start..self.stage_end).contains(&i) {
@@ -3456,14 +3577,26 @@ impl Stage {
                     self.sink
                 );
             }
-            let arrivals = store
-                .meta(&format!("{key}/arrivals"))?
-                .ok_or_else(|| anyhow!("window state of INSERT INTO {} is incomplete", self.sink))?;
-            let next_arrival = i64::from_le_bytes(
-                arrivals
-                    .try_into()
-                    .map_err(|_| anyhow!("window state of INSERT INTO {} is damaged", self.sink))?,
+            // The highest of the counters the stored run's instances kept: arrival numbers
+            // order only one key's rows, and a key is on one instance, so no instance may
+            // restart below a number its groups hold.
+            let arrivals = store.meta_keys(&format!("{key}/arrivals/"))?;
+            ensure!(
+                !arrivals.is_empty(),
+                "window state of INSERT INTO {} is incomplete",
+                self.sink
             );
+            let mut next_arrival = 0;
+            for name in arrivals {
+                let bytes = store
+                    .meta(&name)?
+                    .ok_or_else(|| anyhow!("window state of INSERT INTO {} is incomplete", self.sink))?;
+                next_arrival = next_arrival.max(i64::from_le_bytes(
+                    bytes
+                        .try_into()
+                        .map_err(|_| anyhow!("window state of INSERT INTO {} is damaged", self.sink))?,
+                ));
+            }
             // A maintained GROUP BY loads its groups from the store as it meets them, and
             // its scheduled changes now.
             let table = self.group_table(i);
@@ -3480,7 +3613,10 @@ impl Stage {
                 }
                 Op::Group(g) => {
                     g.resume_arrivals(next_arrival);
-                    g.restore(store, &table)?;
+                    let started = std::time::Instant::now();
+                    let order = self.key_group_order.clone();
+                    g.restore(store, &table, self.instance, order.as_deref())?;
+                    self.restore_scan_nanos += started.elapsed().as_nanos() as u64;
                 }
                 _ => unreachable!(),
             }
@@ -4368,6 +4504,9 @@ impl Builder<'_> {
             watermark: Some(i64::MIN),
             late_rows: 0,
             window_bytes: 0,
+            instance: (0, 1),
+            key_group_order: None,
+            restore_scan_nanos: 0,
             join: None,
             side: true,
             changed: BTreeMap::new(),

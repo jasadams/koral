@@ -81,7 +81,6 @@ fn config(dir: &Path) -> koral::JobConfig {
         group_cache: CACHE,
         cores: 4,
         chunk_keys: CHUNK,
-        key_group_owners: 1,
         channel_capacity: 2,
         hook: None,
     }
@@ -876,13 +875,16 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
     eprintln!("killed with input stored beside the step: {}", round.stored_input);
     let stage = {
         let store = StateStore::open(dir.path()).unwrap();
-        let bytes = store
-            .meta("watermarks/1.0/0")
+        store
+            .meta_keys("watermarks/1.0/")
             .unwrap()
-            .expect("the session stage stored its watermark");
-        serde_json::from_slice::<Option<i64>>(&bytes)
-            .unwrap()
-            .expect("a watermark")
+            .iter()
+            .filter_map(|key| {
+                let bytes = store.meta(key).unwrap()?;
+                serde_json::from_slice::<Option<i64>>(&bytes).unwrap()
+            })
+            .max()
+            .expect("the stage stored its watermark")
     };
     // Rows ten minutes past the step's watermark, whose sessions end before the input read
     // ahead raised it: late once the stage has caught up with that input, however it got there.

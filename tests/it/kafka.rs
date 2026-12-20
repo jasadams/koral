@@ -95,7 +95,6 @@ pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfi
         group_cache: koral::group::CACHE_GROUPS,
         cores: crate::kafka::test_cores(),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
-        key_group_owners: 1,
         channel_capacity: 2,
         hook: Some(note_a_batch),
     }
@@ -177,12 +176,24 @@ pub(crate) async fn keyed_values(
 pub(crate) struct Timed {
     pub wall: Duration,
     pub cpu: Duration,
+    /// Wall and CPU time over the steady-state phase, when the test hook saw batches.
+    pub steady_wall: Option<Duration>,
+    pub steady_cpu: Option<Duration>,
+    /// The 1-minute load average when the timed section started.
+    pub load: f64,
 }
 
 impl Timed {
     /// CPU time divided by wall time: the cores the process used on average.
     pub fn cores(&self) -> f64 {
         self.cpu.as_secs_f64() / self.wall.as_secs_f64()
+    }
+
+    /// CPU time divided by wall time over the steady-state phase.
+    pub fn steady_cores(&self) -> f64 {
+        self.steady_cpu
+            .zip(self.steady_wall)
+            .map_or(0.0, |(cpu, wall)| cpu.as_secs_f64() / wall.as_secs_f64())
     }
 }
 
@@ -233,13 +244,22 @@ pub(crate) async fn timed<F: std::future::Future>(future: F) -> (F::Output, Time
         .map(|((at_first, cpu_first), (at_last, cpu_last))| {
             (at_last.duration_since(at_first), cpu_last.saturating_sub(cpu_first))
         });
-    if let Some((wall, cpu)) = steady {
+    if let Some((steady_wall, steady_cpu)) = steady {
         eprintln!(
-            "steady state (first batch taken to last): {wall:?} wall, {cpu:?} CPU, CPU/wall {:.2}; load average at the start {load:.1}",
-            cpu.as_secs_f64() / wall.as_secs_f64()
+            "steady state (first batch taken to last): {steady_wall:?} wall, {steady_cpu:?} CPU, CPU/wall {:.2}; load average at the start {load:.1}",
+            steady_cpu.as_secs_f64() / steady_wall.as_secs_f64()
         );
     }
-    (output, Timed { wall, cpu })
+    (
+        output,
+        Timed {
+            wall,
+            cpu,
+            steady_wall: steady.map(|(wall, _)| wall),
+            steady_cpu: steady.map(|(_, cpu)| cpu),
+            load,
+        },
+    )
 }
 
 /// The calling process's user and system CPU time so far, summed over all its threads.
@@ -893,7 +913,18 @@ async fn a_partition_missing_from_the_checkpoint_is_read_from_the_start() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = koral::state::StateStore::open(dir.path()).unwrap();
     let offsets = koral::state::Offsets::from([("events".to_string(), std::collections::BTreeMap::from([(0, 3)]))]);
-    store.checkpoint(&offsets, &[]).unwrap();
+    let meta = [
+        (
+            "koral/key-groups".to_string(),
+            (koral::keygroup::MAX_KEY_GROUPS as u64).to_le_bytes().to_vec(),
+        ),
+        (
+            "koral/parallelism".to_string(),
+            (test_cores() as u64).to_le_bytes().to_vec(),
+        ),
+        ("koral/unfinished".to_string(), vec![0]),
+    ];
+    store.checkpoint(&offsets, &meta).unwrap();
     drop(store);
     let job = script(&input, &output, true).replace("'earliest-offset'", "'latest-offset'");
     let report = run_bounded(&job, dir.path()).await;

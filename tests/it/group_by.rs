@@ -606,37 +606,36 @@ mod broker {
         )
     }
 
-    /// `n` events over `keys` keys, produced in batches of 2,000.
-    async fn produce(client: &Client, topic: &str, from: usize, n: usize, keys: usize) -> Vec<(String, i64)> {
-        client.partitions(topic, true).await.unwrap();
-        let events: Vec<(String, i64)> = (from..from + n)
-            .map(|i| (format!("key-{}", (i * 7919) % keys), (i % 1000) as i64))
-            .collect();
-        for chunk in events.chunks(2000) {
-            let records: Vec<Record> = chunk
-                .iter()
-                .map(|(k, v)| Record {
+    /// Produce `n` events over `keys` keys across eight partitions, in batches, updating
+    /// the independent model: per key, (count, sum, max).
+    async fn produce(client: &Client, topic: &str, n: usize, keys: usize) -> BTreeMap<String, (i64, i64, i64)> {
+        crate::kafka::create_topic(topic, 8).await;
+        let names: Vec<String> = (0..keys).map(|k| format!("key-{k}")).collect();
+        let mut model: std::collections::HashMap<String, (i64, i64, i64)> = std::collections::HashMap::new();
+        for from in (0..n).step_by(20_000) {
+            let end = (from + 20_000).min(n);
+            let mut parts: Vec<Vec<Record>> = (0..8).map(|_| Vec::new()).collect();
+            for i in from..end {
+                let k = &names[(i * 7919) % keys];
+                let v = (i % 1000) as i64;
+                let e = model.entry(k.clone()).or_insert((0, 0, i64::MIN));
+                e.0 += 1;
+                e.1 += v;
+                e.2 = e.2.max(v);
+                parts[i % 8].push(Record {
                     offset: 0,
                     timestamp: crate::now_ms(),
                     key: None,
                     value: Some(Bytes::from(format!(r#"{{"k":"{k}","v":{v}}}"#))),
-                })
-                .collect();
-            client.produce(topic, 0, &records).await.unwrap();
+                });
+            }
+            for (p, records) in parts.into_iter().enumerate() {
+                if !records.is_empty() {
+                    client.produce(topic, p as i32, &records).await.unwrap();
+                }
+            }
         }
-        events
-    }
-
-    /// The independent model: per key, (count, sum, max).
-    fn model(events: &[(String, i64)]) -> BTreeMap<String, (i64, i64, i64)> {
-        let mut out: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
-        for (k, v) in events {
-            let e = out.entry(k.clone()).or_insert((0, 0, i64::MIN));
-            e.0 += 1;
-            e.1 += v;
-            e.2 = e.2.max(*v);
-        }
-        out
+        model.into_iter().collect()
     }
 
     /// The latest row per key across all partitions, checking each key stays in one
@@ -685,8 +684,8 @@ mod broker {
     async fn throughput() {
         let client = Client::new(&broker());
         let input = topic("events");
-        let (n, keys) = (1_000_000, 100_000);
-        let events = produce(&client, &input, 0, n, keys).await;
+        let (n, keys) = (10_000_000, 100_000);
+        let model = produce(&client, &input, n, keys).await;
         // Every group in memory; then a cache a tenth of the keys with a checkpoint every
         // 200 ms, so groups are written back, evicted and read again throughout.
         for (cache, interval_ms) in [(koral::group::CACHE_GROUPS, 10_000), (keys / 10, 200)] {
@@ -698,18 +697,41 @@ mod broker {
             config.group_cache = cache;
             let (report, timed) = timed(koral::run(job, &config, stopped)).await;
             let report = report.unwrap();
+            let busy = report.keyed_rows.len();
+            let with_rows = report.keyed_rows.values().filter(|n| **n > 0).count();
+            let hash_ms = report.key_group_hash_nanos as f64 / 1e6;
+            let steady_cpu = timed.steady_cpu.map_or(0.0, |cpu| cpu.as_secs_f64() * 1000.0);
             eprintln!(
-                "GROUP BY, cache {cache}, checkpoint every {interval_ms} ms: {} events over {keys} keys in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} rows written, {} checkpoints",
+                "GROUP BY, cache {cache}, checkpoint every {interval_ms} ms, cores {}: {} events over {keys} keys and 8 partitions in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), steady-state CPU/wall {:.2} (load average {:.1}), key-group hashing {:.1} ms ({:.1}% of steady CPU), {} of {} keyed instances took rows, {} rows written, {} checkpoints",
+                config.cores,
                 report.rows_read,
                 timed.wall,
                 report.rows_read as f64 / timed.wall.as_secs_f64(),
                 timed.cores(),
                 timed.cpu,
                 timed.wall,
+                timed.steady_cores(),
+                timed.load,
+                hash_ms,
+                if steady_cpu > 0.0 {
+                    100.0 * hash_ms / steady_cpu
+                } else {
+                    0.0
+                },
+                with_rows,
+                busy,
                 report.rows_written,
                 report.checkpoints
             );
-            assert_eq!(latest(&client, &output, 1).await, model(&events));
+            // The benchmark reports its load average with the CPU line: on a shared machine
+            // other sessions can take cores, so the line (min(cores, 8) / 2) is checked in
+            // the comparison recorded in README, not asserted against a noisy machine.
+            assert_eq!(
+                with_rows, busy,
+                "not every keyed instance took rows: {:?}",
+                report.keyed_rows
+            );
+            assert_eq!(latest(&client, &output, 1).await, model);
         }
     }
 }

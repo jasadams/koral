@@ -839,6 +839,33 @@ pub fn encode_one(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {
     Ok(())
 }
 
+/// Append the encoding ([`encode_one`]) of row `row` of `array`. The common types are
+/// written straight from the array; any other goes through its [`ScalarValue`].
+pub fn encode_row(out: &mut Vec<u8>, array: &dyn datafusion::arrow::array::Array, row: usize) -> Result<()> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::{Int8Type, Int16Type, Int32Type, Int64Type};
+    if array.is_null(row) {
+        out.push(0);
+        return Ok(());
+    }
+    match array.data_type() {
+        DataType::Utf8 => {
+            out.push(1);
+            push_bytes(out, array.as_string::<i32>().value(row).as_bytes());
+        }
+        DataType::LargeUtf8 => {
+            out.push(1);
+            push_bytes(out, array.as_string::<i64>().value(row).as_bytes());
+        }
+        DataType::Int8 => push_int(out, array.as_primitive::<Int8Type>().value(row) as i64),
+        DataType::Int16 => push_int(out, array.as_primitive::<Int16Type>().value(row) as i64),
+        DataType::Int32 => push_int(out, array.as_primitive::<Int32Type>().value(row) as i64),
+        DataType::Int64 => push_int(out, array.as_primitive::<Int64Type>().value(row)),
+        _ => encode_one(out, &ScalarValue::try_from_array(array, row)?)?,
+    }
+    Ok(())
+}
+
 fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(bytes);
