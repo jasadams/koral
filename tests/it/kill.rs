@@ -221,7 +221,7 @@ fn kill_round(
         command.env(CHILD_WINDOWS, "1");
     }
     if test == PARKED_RESTART_TEST {
-        command.env(CHILD_FEED, "1").env(KILL_STAGE, "INSERT 1.0 stage 0");
+        command.env(CHILD_FEED, "1").env(KILL_STAGE, "INSERT 1.0 stage 1 @0");
     }
     let mut child = command.spawn().expect("spawn the child");
     let stdout = child.stdout.take().expect("the child's stdout");

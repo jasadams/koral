@@ -2121,3 +2121,161 @@ async fn a_kill_test_with_split_group_by_and_merge_from_join_alternates_four_and
         values(last_stream(&client, &one_output).await)
     );
 }
+
+/// A session close and a core leave in the same watermark step must reach the join
+/// together: one core's MERGE target keeps (n=1, avg_n=NULL) for a key that leaves the
+/// result, not a transient average from the closed session. (Coordinator probe 2,
+/// KOR-86 join-side race; kept as a test until the owner's ruling.)
+#[tokio::test]
+async fn a_session_close_and_a_core_leave_in_one_step_give_the_one_core_target_row() {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
+    fn decode_snap(dir: &std::path::Path) -> BTreeMap<String, (i64, Option<f64>)> {
+        let store = StateStore::open(dir).unwrap();
+        let int = |v: &ScalarValue| match v {
+            ScalarValue::Int64(Some(n)) => *n,
+            other => panic!("unexpected n: {other:?}"),
+        };
+        let float = |v: &ScalarValue| match v {
+            ScalarValue::Float64(v) => *v,
+            other => panic!("unexpected avg: {other:?}"),
+        };
+        store
+            .scan("snap")
+            .unwrap()
+            .into_iter()
+            .map(|(_, row)| {
+                let v = koral::state::decode(
+                    &row,
+                    &[DataType::Utf8, DataType::Utf8, DataType::Int64, DataType::Float64],
+                )
+                .unwrap();
+                (format!("{}|{}", v[0], v[1]), (int(&v[2]), float(&v[3])))
+            })
+            .collect()
+    }
+    let script = |input: &str, out: &str| {
+        format!(
+            "CREATE TABLE events (t STRING NOT NULL, u STRING NOT NULL, session_id STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '1' SECOND)
+               WITH ('connector'='kafka','topic'='{input}','format'='json','properties.bootstrap.servers'='{b}','scan.startup.mode'='earliest-offset','scan.bounded.mode'='latest-offset');
+             CREATE TABLE out (t STRING, u STRING, n BIGINT, avg_n DOUBLE, PRIMARY KEY (t,u) NOT ENFORCED)
+               WITH ('connector'='kafka','topic'='{out}','format'='json','properties.bootstrap.servers'='{b}');
+             CREATE STATE TABLE snap (t STRING, u STRING, n BIGINT, avg_n DOUBLE, PRIMARY KEY (t,u));
+             CREATE VIEW core AS SELECT t, u, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS n
+               FROM events WHERE u <> 'tick' GROUP BY t, u
+               HAVING COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) > 0;
+             CREATE VIEW closed AS SELECT t, session_id, SESSION(INTERVAL '30' MINUTE) AS w,
+                 FIRST_VALUE(u ORDER BY ts) AS u, COUNT(*) AS n
+               FROM events WHERE u <> 'tick' GROUP BY t, session_id, w;
+             CREATE VIEW sess AS SELECT t, u, AVG(CAST(n AS DOUBLE)) AS avg_n FROM closed GROUP BY t, u;
+             CREATE VIEW joined AS SELECT c.t, c.u, c.n, s.avg_n FROM core c LEFT JOIN sess s ON c.t = s.t AND c.u = s.u;
+             CREATE VIEW applied AS MERGE INTO snap AS target USING joined AS source
+               ON target.t = source.t AND target.u = source.u
+               WHEN MATCHED THEN UPDATE SET n = source.n, avg_n = source.avg_n
+               WHEN NOT MATCHED AND source.t IS NOT NULL AND source.u IS NOT NULL
+                 THEN INSERT (t, u, n, avg_n) VALUES (source.t, source.u, source.n, source.avg_n)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.t, r.source.u, r.new.n, r.new.avg_n FROM applied r;",
+            b = broker()
+        )
+    };
+    const D0: i64 = 1_796_860_800_000;
+    const HOUR: i64 = 3_600_000;
+    const DAY: i64 = 86_400_000;
+    let mut rows = Vec::new();
+    for u in 0..10 {
+        rows.push(serde_json::json!({
+            "t": "t1", "u": format!("u{u}"), "session_id": format!("s{u}"),
+            "ts": crate::kafka::iso(D0 + HOUR + u * 60_000)
+        }));
+    }
+    rows.push(serde_json::json!({"t": "tick", "u": "tick", "session_id": "tick", "ts": crate::kafka::iso(D0 + DAY + 2 * HOUR)}));
+    for cores in [1usize, 4] {
+        let client = Client::new(&broker());
+        let input = topic("events");
+        create_topic(&input, 1).await;
+        let out = topic("out");
+        create_topic(&out, 1).await;
+        produce_json(&client, &input, &rows).await;
+        let dir = tempfile::tempdir().unwrap();
+        run_at(&script(&input, &out), dir.path(), cores, 100).await.unwrap();
+        let snap = decode_snap(dir.path());
+        let want: BTreeMap<String, (i64, Option<f64>)> = (0..10).map(|u| (format!("t1|u{u}"), (1, None))).collect();
+        assert_eq!(snap, want, "cores {cores}: a departed session key's target row");
+    }
+}
+
+/// A join side's interior GROUP BY whose key does not contain the join key stays in its
+/// own stage; a key that leaves the joined result must still keep the one-core target
+/// row (n=2, top=2), not a later side update that arrived while the key was leaving.
+/// (Coordinator probe 3, KOR-86 join-side race; kept as a test until the owner's ruling.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interior_key_not_containing_the_join_key_keeps_the_one_core_target_row() {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
+    fn decode_snap(dir: &std::path::Path) -> BTreeMap<String, (i64, i64)> {
+        let store = StateStore::open(dir).unwrap();
+        let int = |v: &ScalarValue| match v {
+            ScalarValue::Int64(Some(n)) => *n,
+            ScalarValue::Int64(None) => 0,
+            other => panic!("unexpected value: {other:?}"),
+        };
+        store
+            .scan("snap")
+            .unwrap()
+            .into_iter()
+            .map(|(_, row)| {
+                let v = koral::state::decode(&row, &[DataType::Utf8, DataType::Int64, DataType::Int64]).unwrap();
+                (v[0].to_string(), (int(&v[1]), int(&v[2])))
+            })
+            .collect()
+    }
+    let script = |input: &str, out: &str| {
+        format!(
+            "CREATE TABLE events (page STRING NOT NULL)
+               WITH ('connector'='kafka','topic'='{input}','format'='json','properties.bootstrap.servers'='{b}','scan.startup.mode'='earliest-offset');
+             CREATE TABLE out (k STRING, n BIGINT, top BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector'='kafka','topic'='{out}','format'='json','properties.bootstrap.servers'='{b}');
+             CREATE STATE TABLE snap (k STRING, n BIGINT, top BIGINT, PRIMARY KEY (k));
+             CREATE VIEW core AS SELECT LOWER(page) AS k, COUNT(*) AS n FROM events GROUP BY LOWER(page) HAVING COUNT(*) < 3;
+             CREATE VIEW page_counts AS SELECT page, COUNT(*) AS c FROM events GROUP BY page;
+             CREATE VIEW top_pages AS SELECT LOWER(page) AS k, MAX(c) AS top FROM page_counts GROUP BY LOWER(page);
+             CREATE VIEW joined AS SELECT c.k, c.n, t.top FROM core c LEFT JOIN top_pages t ON c.k = t.k;
+             CREATE VIEW applied AS MERGE INTO snap AS target USING joined AS source ON target.k = source.k
+               WHEN MATCHED THEN UPDATE SET n = source.n, top = source.top
+               WHEN NOT MATCHED AND source.k IS NOT NULL THEN INSERT (k, n, top) VALUES (source.k, source.n, source.top)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.k, r.source.n, r.source.top FROM applied r;",
+            b = broker()
+        )
+    };
+    for cores in [1usize, 4] {
+        let client = Client::new(&broker());
+        let input = topic("events");
+        create_topic(&input, 1).await;
+        let out = topic("out");
+        create_topic(&out, 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = config_at(dir.path(), cores, 50);
+        settings.group_cache = 0;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let job = koral::plan(&script(&input, &out)).await.unwrap();
+        let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
+        let keys: Vec<String> = (0..200).map(|i| format!("/P{i}")).collect();
+        for _ in 0..3 {
+            let values: Vec<Value> = keys.iter().map(|p| serde_json::json!({"page": p})).collect();
+            produce_json(&client, &input, &values).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+        let snap = decode_snap(dir.path());
+        let bad: Vec<_> = snap.iter().filter(|(_, v)| **v != (2, 2)).take(5).collect();
+        assert!(
+            snap.len() == 200 && bad.is_empty(),
+            "cores {cores}: {} of 200 keys differ from one core's target row: {bad:?}",
+            snap.iter().filter(|(_, v)| **v != (2, 2)).count()
+        );
+    }
+}

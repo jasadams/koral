@@ -741,9 +741,10 @@ mod profiles {
             .collect()
     }
 
-    async fn start(
+    async fn start_on(
         script: &str,
         dir: &std::path::Path,
+        cores: usize,
         interval_ms: u64,
         cache: usize,
     ) -> (
@@ -753,9 +754,22 @@ mod profiles {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let plan = koral::plan(script).await.unwrap();
         let mut config = config(dir, interval_ms);
+        config.cores = cores;
         config.group_cache = cache;
         let running = tokio::spawn(async move { koral::run(plan, &config, stopped).await });
         (stop, running)
+    }
+
+    async fn start(
+        script: &str,
+        dir: &std::path::Path,
+        interval_ms: u64,
+        cache: usize,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<koral::Result<koral::JobReport>>,
+    ) {
+        start_on(script, dir, crate::kafka::test_cores(), interval_ms, cache).await
     }
 
     /// The model after every wave, with every case this test is about.
@@ -816,6 +830,41 @@ mod profiles {
                     "{u}: cache {cache}"
                 );
                 assert!(got.iter().all(|t| t.action == "create" || t.action == "update"));
+            }
+        }
+    }
+
+    /// The profile shape at one and four cores: the join's page_counts side runs in the
+    /// join stage by the coarsened join key, so a user's leave and page change from one
+    /// wave reach the join together and the MERGE target equals the model's.
+    #[tokio::test]
+    async fn the_profile_snapshot_and_last_rows_match_the_model_at_one_and_four_cores() {
+        let waves = waves();
+        let model = model(&waves);
+        for cores in [1, 4] {
+            let client = Client::new(&broker());
+            let (input, output) = (topic("events"), topic("profile-updates"));
+            create_topic(&input, 1).await;
+            create_topic(&output, 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (stop, running) = start_on(&job(&input, &output), dir.path(), cores, 300, 0).await;
+            let mut partial = Model::default();
+            for wave in waves.iter() {
+                produce(&client, &input, wave).await;
+                partial.wave(wave);
+                until_table(&client, &output, &partial.table).await;
+            }
+            stop.send(true).unwrap();
+            running.await.unwrap().unwrap();
+            let rows = written(&client, &output).await;
+            assert_eq!(snapshot(dir.path()), model.table, "cores {cores}");
+            for (u, transitions) in &model.transitions {
+                let got = rows.get(u).unwrap_or_else(|| panic!("{u}: no row written"));
+                assert_eq!(
+                    got.last().expect("a transition").new,
+                    transitions.last().expect("a transition").new,
+                    "{u}: cores {cores}: the last row"
+                );
             }
         }
     }

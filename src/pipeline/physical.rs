@@ -16,9 +16,12 @@
 //! The routing key of an operator is its own key; of a row-wise segment (a MERGE together
 //! with the lookups of the tables its MERGEs write) the columns common to the keys of all
 //! its operators, because the segment is one serial state owner: every state key it
-//! touches contains them, so each key's events run in order on one instance. Stateless
-//! operators, lookups of tables nothing writes, a HAVING after a keyed operator and the
-//! sink hand-off are chained onto the stage before them.
+//! touches contains them, so each key's events run in order on one instance. A join side's
+//! interior GROUP BY whose key contains the join key runs in the join stage, routed by the
+//! coarser join key: the join key determines each of its groups, so each group still lives
+//! on one instance, and the side's changes reach the join in the same source batch as the
+//! directly fed sides'. Stateless operators, lookups of tables nothing writes, a HAVING
+//! after a keyed operator and the sink hand-off are chained onto the stage before them.
 //!
 //! A cut never separates a MERGE from a lookup of the table it writes: the two would
 //! share one state table across stages. Such operators are fused into one stage that
@@ -26,8 +29,9 @@
 //!
 //! The plan describes how the job runs at `--cores` instances per stage: the source stage
 //! at one instance per core, keyed stages at one instance per core by their key groups, and
-//! a join's side stages and join stage as their own stages (windows and row-wise state-table
-//! chains still run at one instance, with their reason printed). The executor
+//! a join's join stage (with each side's last GROUP BY and any interior GROUP BY whose key
+//! contains the join key) and its other side stages as their own stages (windows and
+//! row-wise state-table chains still run at one instance, with their reason printed). The executor
 //! ([`super::Pipeline`]) builds one [`Stage`] per planned stage, each running its range of
 //! the operator list; [`crate::runtime`] runs a stage's instances on threads of their own,
 //! taking the messages the stage before them sends, in order.
@@ -235,6 +239,47 @@ pub fn plan(pipeline: &Stage) -> Plan {
             for (s, side) in join.sides.iter().enumerate() {
                 let terminal = side.terminal();
                 let (cuts, _) = lane_cuts(side, &side.ops, terminal);
+                let Op::Group(group) = &side.ops[terminal] else {
+                    unreachable!("a side ends in a GROUP BY")
+                };
+                // The join key in the join's key order: the side's own keys may list the
+                // same key in another order.
+                let key = Key {
+                    exprs: join
+                        .side_key_order(s)
+                        .iter()
+                        .map(|&i| group.keys()[i].clone())
+                        .collect(),
+                };
+                let join_names: Vec<String> = key.names();
+                // A side's interior GROUP BY whose key contains the join key runs in the
+                // join stage, routed by the join key: the join key determines its groups,
+                // so every group still lives on one instance, and the side's changes then
+                // reach the join in the same source batch as the direct sides'. Fuse the
+                // contiguous suffix of interior stages whose key contains the join key.
+                let mut first_fused = cuts.len();
+                for n in (1..cuts.len()).rev() {
+                    let cut = &cuts[n];
+                    if !matches!(side.ops.get(cut.start), Some(Op::Group(_))) {
+                        break;
+                    }
+                    let Some(inner) = (match &cut.entry {
+                        Entry::Keyed(k) | Entry::HalfChanges(k) => Some(k),
+                        _ => None,
+                    }) else {
+                        break;
+                    };
+                    let names: Vec<String> = inner.exprs.iter().map(expr_name).collect();
+                    if join_names.iter().all(|name| names.contains(name)) {
+                        first_fused = n;
+                    } else {
+                        break;
+                    }
+                }
+                let fused_start = (first_fused < cuts.len()).then(|| {
+                    let cut = &cuts[first_fused];
+                    (cut.start, matches!(cut.entry, Entry::HalfChanges(_)))
+                });
                 let mut last = 0;
                 for (n, cut) in cuts.into_iter().enumerate() {
                     let items = names(&side.ops, &(cut.start..cut.end));
@@ -250,6 +295,9 @@ pub fn plan(pipeline: &Stage) -> Plan {
                             }
                             first.push_str(&format!("side {s}: {}", items.join(", ")));
                         }
+                        continue;
+                    }
+                    if n >= first_fused {
                         continue;
                     }
                     let id = stages.len();
@@ -268,30 +316,40 @@ pub fn plan(pipeline: &Stage) -> Plan {
                     });
                     last = id;
                 }
-                let Op::Group(group) = &side.ops[terminal] else {
-                    unreachable!("a side ends in a GROUP BY")
-                };
-                let key = Key {
-                    exprs: group.keys().to_vec(),
-                };
                 // A join stage is keyed by the join key, which every side's last GROUP BY
                 // produces; its exchange hashes by the join key order, not necessarily the
                 // side's own order. A side stage's output is never assumed already hashed
                 // by the join key (forward edges between stages are only for chains whose
-                // key stays in the same order within one pipeline).
-                let kind = if group.reads_changes() {
-                    EdgeKind::HalfChanges(key)
-                } else {
-                    EdgeKind::Keyed(key)
+                // key stays in the same order within one pipeline). When interior GROUP
+                // BYs are fused into the join stage, the join stage's side starts at the
+                // first fused one and is fed by its input kind, with the coarsened join key
+                // (the key it is routed by).
+                let (start, kind) = match fused_start {
+                    Some((start, half)) => {
+                        let kind = if half {
+                            EdgeKind::HalfChanges(key.clone())
+                        } else {
+                            EdgeKind::Keyed(key.clone())
+                        };
+                        (start, kind)
+                    }
+                    None => {
+                        let kind = if group.reads_changes() {
+                            EdgeKind::HalfChanges(key.clone())
+                        } else {
+                            EdgeKind::Keyed(key.clone())
+                        };
+                        (terminal, kind)
+                    }
                 };
                 inputs.push(Edge { from: Some(last), kind });
                 parts.push(Part {
                     lane: Lane::Side(s),
-                    ops: terminal..side.ops.len(),
+                    ops: start..side.ops.len(),
                 });
                 items_join.push(format!(
                     "side {s}: {}",
-                    names(&side.ops, &(terminal..side.ops.len())).join(", ")
+                    names(&side.ops, &(start..side.ops.len())).join(", ")
                 ));
             }
             items_join.push("join".to_string());
@@ -813,14 +871,15 @@ mod tests {
             [
                 "INSERT 0.0 INTO profile reads events",
                 "  stage 0: side 0: project; side 1: project; side 2: project; source events; runs at one instance per core",
-                // top_pages' GROUP BY (tenant, user, page) is hashed by all three.
-                "  stage 1: side 1: group by, project; hash(tenant, user_id, page) from stage 0; runs at one instance per core",
+                // top_pages' GROUP BY (tenant, user, page) contains the join key
+                // (tenant, user), so it runs in the join stage, routed by that coarser key.
+                // Its input rows and core's are hashed by (tenant, user) from the source.
                 // closed sessions are hashed by (tenant, user, session), which the window keys on.
-                "  stage 2: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; runs at 1 (windows run on every core in a later milestone (KOR-91))",
+                "  stage 1: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; runs at 1 (windows run on every core in a later milestone (KOR-91))",
                 // Each side's last GROUP BY runs in the join stage, hashed by (tenant, user):
-                // core directly from the source, top_pages as half-changes, the sessions'
-                // result rows by their own key.
-                "  stage 3: side 0: group by, project; side 1: group by over changes, project; side 2: group by, project; join; project; hash(tenant, user_id) from stage 0, half-changes hash(tenant, user_id) from stage 1, hash(tenant, user_id) from stage 2; runs at one instance per core",
+                // core directly from the source, page_counts and top_pages together from the
+                // source by the coarsened join key, the sessions' result rows from the window.
+                "  stage 2: side 0: group by, project; side 1: group by, project, group by over changes, project; side 2: group by, project; join; project; hash(tenant, user_id) from stage 0, hash(tenant, user_id) from stage 0, hash(tenant, user_id) from stage 1; runs at one instance per core",
             ]
         );
     }
