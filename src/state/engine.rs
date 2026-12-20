@@ -7,19 +7,20 @@
 //! `ranged/T`, holding each row under the key it is given, in key order, so a key-group
 //! range reads and writes only that range.
 //!
-//! Newness is decided only at a checkpoint: `stored_last` remembers the hashes the last
-//! successful commit wrote with a value, and any other key is probed in the committed key
-//! table. Koral is the only writer, so that probe is exact whatever the in-memory history.
-//! A checkpoint is one atomic cross-keyspace batch, synced before it returns.
+//! A checkpoint writes each changed row and its saved real key in one atomic
+//! cross-keyspace batch, synced before it returns; the key is written unconditionally like
+//! the row, since a blind write is cheaper than probing whether it already exists.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs::File;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Offsets, key_hash};
 
@@ -43,13 +44,14 @@ pub(super) struct Engine {
     /// What commits remember. Instances read the engine from their own threads while the
     /// coordinator commits, one commit at a time.
     commits: Mutex<Commits>,
+    /// Committed reads made through this engine, for tests that assert a checkpoint reads
+    /// nothing back from the store.
+    #[cfg(test)]
+    reads: AtomicU64,
 }
 
 #[derive(Default)]
 struct Commits {
-    /// Per state table, the hashes the last successful commit wrote with a value.
-    /// Replaced wholesale after each commit and sync, never on an error; empty after open.
-    stored_last: HashMap<String, HashSet<Hash>>,
     /// Bytes written per keyspace since its last memtable rotation, so a keyspace's
     /// active memtable stays about [`ROTATE_BYTES`] (see its doc for the approximation).
     pending: HashMap<String, u64>,
@@ -179,7 +181,21 @@ impl Engine {
         Ok(Engine {
             db,
             commits: Mutex::new(Commits::default()),
+            #[cfg(test)]
+            reads: AtomicU64::new(0),
         })
+    }
+
+    /// Count one read of the committed store; exists only in tests.
+    #[cfg(test)]
+    fn note_read(&self) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many committed-store reads this engine has made; exists only in tests.
+    #[cfg(test)]
+    pub(super) fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
     }
 
     /// The keyspace `name` if it exists; never creates one.
@@ -206,6 +222,8 @@ impl Engine {
             return Ok(Offsets::new());
         };
         let snapshot = self.db.snapshot();
+        #[cfg(test)]
+        self.note_read();
         let mut offsets = Offsets::new();
         for entry in snapshot.iter(&ks) {
             let (source, value) = entry.into_inner()?;
@@ -218,6 +236,8 @@ impl Engine {
         let Some(ks) = self.existing(LAYOUTS)? else {
             return Ok(None);
         };
+        #[cfg(test)]
+        self.note_read();
         match ks.get(table)? {
             Some(layout) => Ok(Some(String::from_utf8(layout.to_vec())?)),
             None => Ok(None),
@@ -228,6 +248,8 @@ impl Engine {
         let Some(ks) = self.existing(META)? else {
             return Ok(None);
         };
+        #[cfg(test)]
+        self.note_read();
         Ok(ks.get(key)?.map(|value| value.to_vec()))
     }
 
@@ -237,6 +259,8 @@ impl Engine {
             return Ok(Vec::new());
         };
         let snapshot = self.db.snapshot();
+        #[cfg(test)]
+        self.note_read();
         let mut out = Vec::new();
         for entry in snapshot.prefix(&ks, prefix) {
             out.push(String::from_utf8(entry.key()?.to_vec())?);
@@ -248,6 +272,8 @@ impl Engine {
         let Some(ks) = self.existing(&state_name(table))? else {
             return Ok(None);
         };
+        #[cfg(test)]
+        self.note_read();
         Ok(ks.get(key_hash(key))?.map(|value| value.to_vec()))
     }
 
@@ -263,6 +289,8 @@ impl Engine {
         entries.sort_unstable_by_key(|entry| entry.0);
         let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
         for (hash, i) in entries {
+            #[cfg(test)]
+            self.note_read();
             values[i] = snapshot.get(&ks, hash)?.map(|value| value.to_vec());
         }
         Ok(values)
@@ -273,6 +301,8 @@ impl Engine {
         let snapshot = self.db.snapshot();
         let state = self.existing(&state_name(table))?;
         let keys = self.existing(&keys_name(table))?;
+        #[cfg(test)]
+        self.note_read();
         let mut rows = state.iter().flat_map(|ks| snapshot.iter(ks));
         let mut saved = keys.iter().flat_map(|ks| snapshot.iter(ks));
         let mut out = Vec::new();
@@ -306,6 +336,8 @@ impl Engine {
             return Ok(Vec::new());
         };
         let snapshot = self.db.snapshot();
+        #[cfg(test)]
+        self.note_read();
         let from = (first as u16).to_be_bytes();
         let mut out = Vec::new();
         // The range ends before the first key of the next group, or runs to the end of
@@ -321,26 +353,21 @@ impl Engine {
         Ok(out)
     }
 
-    /// The batch a checkpoint of `changes` writes, and the hashes it writes with a value
-    /// per table. Changes nothing in the engine (it may create empty key spaces).
-    pub fn checkpoint_batch(&self, changes: &Changes) -> Result<(OwnedWriteBatch, HashMap<String, HashSet<Hash>>)> {
-        let snapshot = self.db.snapshot();
+    /// The batch a checkpoint of `changes` writes. Changes nothing in the engine (it may
+    /// create empty key spaces). Both the row and its saved key are written for every
+    /// value; a delete removes both.
+    pub fn checkpoint_batch(&self, changes: &Changes) -> Result<OwnedWriteBatch> {
         let mut batch = self.db.batch();
-        let mut wrote: HashMap<String, HashSet<Hash>> = HashMap::new();
-        let commits = self.commits.lock().expect("the commit bookkeeping lock");
         for (table, rows) in changes.rows.iter().copied().flatten() {
             if rows.is_empty() {
                 continue;
             }
             check_table_name(table)?;
-            let fresh = !self.db.keyspace_exists(&keys_name(table));
             let state = self.create(&state_name(table))?;
             let keys = self.create(&keys_name(table))?;
-            // Each key is hashed once, and the probes run in key-table order.
+            // Each key is hashed once, and rows are written in hash order.
             let mut entries: Vec<Entry> = rows.iter().map(|(key, value)| (key_hash(key), key, value)).collect();
             entries.sort_unstable_by_key(|entry| entry.0);
-            let last = commits.stored_last.get(table);
-            let mut hashes = HashSet::new();
             for (h, key, value) in entries {
                 match value {
                     None => {
@@ -350,20 +377,13 @@ impl Engine {
                     Some(value) => {
                         check_len(&format_args!("a row of state table {table}"), value.len(), MAX_VALUE)?;
                         batch.insert(&state, &h[..], value.as_slice());
-                        let known = !fresh
-                            && (last.is_some_and(|saved| saved.contains(&h))
-                                || snapshot.contains_key(&keys, &h[..])?);
-                        if !known {
-                            // The real key is a value of `keys/T`, so it may be as long as
-                            // any value, not limited to fjall's key length.
-                            check_len(&format_args!("a key of state table {table}"), key.len(), MAX_VALUE)?;
-                            batch.insert(&keys, &h[..], key.as_slice());
-                        }
-                        hashes.insert(h);
+                        // The real key is a value of `keys/T`, so it may be as long as any
+                        // value, not limited to fjall's key length.
+                        check_len(&format_args!("a key of state table {table}"), key.len(), MAX_VALUE)?;
+                        batch.insert(&keys, &h[..], key.as_slice());
                     }
                 }
             }
-            wrote.entry(table.clone()).or_default().extend(hashes);
         }
         for (table, rows) in changes.ranged.iter().copied().flatten() {
             if rows.is_empty() {
@@ -426,20 +446,19 @@ impl Engine {
                 batch.remove(&ks, key.as_bytes());
             }
         }
-        Ok((batch, wrote))
+        Ok(batch)
     }
 
     /// Write `changes` atomically and durably: the batch, its commit and a full sync,
-    /// then `stored_last`, and rotate a keyspace's memtable once the writes it has taken
-    /// since its last rotation reach [`ROTATE_BYTES`] (the memory bound).
+    /// then rotate a keyspace's memtable once the writes it has taken since its last
+    /// rotation reach [`ROTATE_BYTES`] (the memory bound).
     pub fn commit(&self, changes: &Changes) -> Result<()> {
-        let (batch, wrote) = self.checkpoint_batch(changes)?;
+        let batch = self.checkpoint_batch(changes)?;
         batch.commit().context("commit the checkpoint to the state store")?;
         self.db
             .persist(PersistMode::SyncAll)
             .context("sync the checkpoint to disk")?;
         let mut commits = self.commits.lock().expect("the commit bookkeeping lock");
-        commits.stored_last = wrote;
         for (name, bytes) in self.written_bytes(changes) {
             let pending = *commits.pending.entry(name.clone()).or_default() + bytes;
             if pending < ROTATE_BYTES {
@@ -472,10 +491,9 @@ impl Engine {
     }
 
     /// The bytes each keyspace of `changes` takes, to bound its memtable. An estimate is
-    /// enough: the keys table only takes a fresh key and the state table a 16-byte hash,
-    /// while the count uses the logical key for both, so it over-counts and rotates a
-    /// little earlier; only a fixed 16 bytes that does not cover fjall's per-entry
-    /// overhead can make it a little low.
+    /// enough: the state table takes a 16-byte hash and its value, and the keys table
+    /// takes the row's saved key on every write; the count includes both, with slack for
+    /// fjall's per-entry overhead, so it rotates a little early rather than late.
     fn written_bytes(&self, changes: &Changes) -> HashMap<String, u64> {
         let mut bytes: HashMap<String, u64> = HashMap::new();
         for (table, rows) in changes.rows.iter().copied().flatten() {
@@ -527,7 +545,7 @@ impl Engine {
     /// The number of entries the checkpoint batch of `changes` would hold.
     #[cfg(test)]
     pub(super) fn batch_len(&self, changes: &Changes) -> Result<usize> {
-        Ok(self.checkpoint_batch(changes)?.0.len())
+        Ok(self.checkpoint_batch(changes)?.len())
     }
 }
 
@@ -599,6 +617,40 @@ mod tests {
         assert!(
             !state.rotate_memtable().unwrap(),
             "the crossing commit sealed the memtable"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_makes_no_store_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = Rows::new();
+        rows.insert(
+            "t".to_string(),
+            HashMap::from([
+                (b"k".to_vec(), Some(b"v".to_vec())),
+                (b"gone".to_vec(), Some(b"old".to_vec())),
+            ]),
+        );
+        let engine = Engine::open(dir.path()).unwrap();
+        commit(&engine, &rows);
+        drop(engine);
+        // Reopened, no checkpoint remembers the table's keys, so an update would probe the
+        // committed key table before writing unless the write is blind.
+        let engine = reopen(dir.path());
+        let changed = Rows::from([(
+            "t".to_string(),
+            HashMap::from([
+                (b"k".to_vec(), Some(b"v2".to_vec())),
+                (b"gone".to_vec(), None),
+                (b"new".to_vec(), Some(b"v3".to_vec())),
+            ]),
+        )]);
+        let before = engine.reads();
+        commit(&engine, &changed);
+        assert_eq!(
+            engine.reads() - before,
+            0,
+            "a checkpoint read committed keys back from the store"
         );
     }
 
