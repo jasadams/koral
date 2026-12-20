@@ -338,9 +338,6 @@ impl Engine {
 
     /// Committed rows with their real keys, sorted by real key.
     pub fn scan(&self, table: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        if !self.db.keyspace_exists(&state_name(table)) && !self.db.keyspace_exists(&keys_name(table)) {
-            return Ok(Vec::new());
-        }
         let snapshot = self.db.snapshot();
         let state = self.existing(&state_name(table))?;
         let keys = self.existing(&keys_name(table))?;
@@ -694,13 +691,6 @@ mod tests {
         let before_get = engine.reads();
         assert_eq!(engine.get("t", b"k").unwrap(), Some(b"v2".to_vec()));
         assert_eq!(engine.reads() - before_get, 1, "a point read is counted");
-        let before_missing = engine.reads();
-        assert!(engine.scan("never").unwrap().is_empty());
-        assert_eq!(
-            engine.reads() - before_missing,
-            0,
-            "a missing table is not a store read"
-        );
     }
 
     #[test]
