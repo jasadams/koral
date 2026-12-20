@@ -323,6 +323,8 @@ impl Coordinator {
         let mut epoch = 0u64;
         let mut inflight: Option<Inflight> = None;
         let mut committing: Option<tokio::sync::oneshot::Receiver<Result<()>>> = None;
+        // The checkpoint being committed holds input a parked step read ahead.
+        let mut committing_stashed = false;
         let mut last = Instant::now();
         let mut ended = 0usize;
         let mut finishing = false;
@@ -412,6 +414,7 @@ impl Coordinator {
                         if current.acks.len() == self.controls.len() {
                             let done = inflight.take().expect("checked above");
                             unfinished = done.acks.iter().any(|ack| ack.unfinished);
+                            committing_stashed = done.acks.iter().any(|ack| ack.stashed);
                             tracing::info!(checkpoint = done.epoch, "every instance has cut the checkpoint");
                             if let Some(hook) = hook {
                                 hook("acks")?;
@@ -436,8 +439,12 @@ impl Coordinator {
                 } => {
                     committing = None;
                     result.map_err(|_| anyhow!("the commit thread ended without a result"))??;
+                    let stashed = committing_stashed;
                     if let Some(hook) = hook {
                         hook("committed")?;
+                        if stashed {
+                            hook("stashed")?;
+                        }
                     }
                     for id in 0..self.controls.len() {
                         self.send(id, Control::Complete(epoch))?;
@@ -485,6 +492,9 @@ impl Coordinator {
             report.largest_stash = report.largest_stash.max(instance.largest_stash);
             report.largest_resident_stash = report.largest_resident_stash.max(instance.largest_resident_stash);
             report.late_rows += instance.late_rows;
+            report.largest_window_checkpoint_bytes = report
+                .largest_window_checkpoint_bytes
+                .max(instance.largest_window_checkpoint_bytes);
             report.stashed_before_a_trigger += instance.stashed_before_a_trigger;
         }
         tracing::info!(?report, "job stopped");

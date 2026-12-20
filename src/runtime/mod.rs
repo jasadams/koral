@@ -104,6 +104,8 @@ pub(crate) struct Ack {
     /// It cut the checkpoint inside a step, or with input it had read ahead still to run:
     /// work remains that this checkpoint does not include.
     pub unfinished: bool,
+    /// The checkpoint holds input a parked step read ahead, stored beside the step.
+    pub stashed: bool,
     /// A source instance's next offsets and partition watermarks, by table.
     pub positions: Vec<Positions>,
 }
@@ -127,6 +129,7 @@ pub(crate) struct Report {
     pub largest_resident_stash: usize,
     pub stashed_before_a_trigger: u64,
     pub late_rows: u64,
+    pub largest_window_checkpoint_bytes: u64,
 }
 
 /// Flags every instance may raise and the coordinator reads.

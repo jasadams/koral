@@ -66,9 +66,11 @@ pub struct JobConfig {
     /// name: `"reemit"` (an instance is about to re-emit), `"acks"` (every instance has
     /// cut checkpoint n, before it is committed), `"commit"` (in the commit, before the
     /// store is written: an `Err` is a failed commit), `"committed"` (after the commit,
-    /// before the instances are told), `"parked"` (an instance parked a step and reads
-    /// ahead to the barriers) and `"batch"` (a source instance took a batch of input). An
-    /// `Err` ends the job. `None` in production.
+    /// before the instances are told), `"stashed"` (after the commit of a checkpoint that
+    /// holds input a parked step read ahead), `"parked"` (an instance parked a step and
+    /// reads ahead to the barriers), `"batch"` (a source instance took a batch of input)
+    /// and `"source-cut"` (a source instance cut a checkpoint, before it acks). An `Err`
+    /// ends the job. `None` in production.
     pub hook: Option<fn(&str) -> Result<()>>,
 }
 
@@ -102,6 +104,9 @@ pub struct JobReport {
     pub stashed_before_a_trigger: u64,
     /// Rows windows dropped because their window had already closed.
     pub late_rows: u64,
+    /// The most bytes of window state (keys and values, nothing else) one instance wrote
+    /// at one checkpoint.
+    pub largest_window_checkpoint_bytes: u64,
     /// The rows each source instance took, by instance name ("source events @2").
     pub source_rows: BTreeMap<String, u64>,
 }

@@ -303,7 +303,7 @@ fn run(job: &Job, mode: Mode, chunk: usize) -> Ran {
 
 /// The unfinished work a checkpointed store holds at a step to `watermark`: due keys at
 /// or below it (a finished step's next changes are all above it), here in any of the job's
-/// group tables, and any non-empty window snapshot.
+/// group tables, and any open window keys in the ranged window tables.
 fn stored_work(store: &StateStore, watermark: i64) -> usize {
     let mut due = 0;
     let mut tables = Vec::new();
@@ -320,13 +320,15 @@ fn stored_work(store: &StateStore, watermark: i64) -> usize {
             }
         }
     }
-    let windows = store
-        .meta_keys("window/")
-        .unwrap()
-        .into_iter()
-        .filter(|key| !key.ends_with("/definition") && !key.ends_with("/format") && !key.ends_with("/arrivals"))
-        .filter(|key| store.meta(key).unwrap().is_some_and(|bytes| !bytes.is_empty()))
-        .count();
+    let mut windows = 0;
+    for insert in ["0.0", "0.0.s0", "0.0.s1", "0.0.s2"] {
+        for i in 0..8 {
+            windows += store
+                .scan_ranged(&format!("window/{insert}/{i}"), 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
+                .unwrap()
+                .len();
+        }
+    }
     due + windows
 }
 

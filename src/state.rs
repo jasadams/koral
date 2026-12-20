@@ -2,21 +2,25 @@
 //! in one state store.
 //!
 //! Writes between checkpoints stay in an in-memory overlay that reads see first.
-//! A checkpoint writes the overlay, the window state and the source positions as one
-//! atomic, synced batch in the state store, so after a crash the state always matches
-//! the offsets the job resumes from. [`engine`] is the storage layer; this module keeps
-//! everything above it: the overlay, the wave journal, the written-key logs and the
-//! checkpoint order.
+//! A checkpoint writes the overlay (state-table rows and windows' changed keys) and the
+//! source positions as one atomic, synced batch in the state store, so after a crash the
+//! state always matches the offsets the job resumes from. [`engine`] is the storage layer;
+//! this module keeps everything above it: the overlay, the wave journal, the written-key
+//! logs and the checkpoint order.
 
 mod engine;
 
-use anyhow::{Context, Result, bail};
-use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use datafusion::arrow::array::Array as _;
+use datafusion::arrow::datatypes::{
+    DataType, IntervalDayTime, IntervalMonthDayNano, IntervalUnit, Schema, TimeUnit, i256,
+};
 use datafusion::common::ScalarValue;
 use engine::{Changes, Engine};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +32,25 @@ pub type Offsets = BTreeMap<String, BTreeMap<i32, i64>>;
 type Written = (String, Vec<u8>, Option<Option<Vec<u8>>>);
 
 /// Rows written since the last checkpoint, per table: `None` is a delete.
-pub type Overlay = HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>;
+pub type Rows = HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>;
+
+/// What an instance has written since its last checkpoint: ordinary state-table rows
+/// and the rows of its ranged tables (whose leading bytes are a key group, so a range of
+/// them is read back without reading the rest; see [`StateStore::scan_ranged`]).
+#[derive(Default)]
+pub struct Overlay {
+    rows: Rows,
+    ranged: Rows,
+}
+
+/// The 16-byte XXH3-128 hash under which a state table's row is stored, and a ranged
+/// window key's key hash is kept after its key group. It is a fixed published hash, so
+/// stored state never depends on a library's version. Two keys with one hash would share
+/// a row; with n keys the chance is about n²/2^129 (1.5e-21 for a billion keys), so no
+/// read checks for it (owner's decision, the same for GROUP BY and windows).
+pub(crate) fn key_hash(key: &[u8]) -> [u8; 16] {
+    xxhash_rust::xxh3::xxh3_128(key).to_be_bytes()
+}
 
 /// The job's whole store: the storage engine every instance reads, the layouts new tables
 /// are stored with, and the one commit of a checkpoint. An instance holds a
@@ -113,7 +135,7 @@ impl Store {
         {
             let mut seen = std::collections::HashSet::new();
             for overlay in frozen {
-                for (table, rows) in overlay.iter() {
+                for (table, rows) in overlay.rows.iter().chain(overlay.ranged.iter()) {
                     for key in rows.keys() {
                         assert!(
                             seen.insert((table.clone(), key.clone())),
@@ -125,7 +147,8 @@ impl Store {
         }
         let layouts = self.new_layouts.lock().expect("the layouts lock").clone();
         self.engine.commit(&Changes {
-            rows: frozen.iter().map(|overlay| overlay.as_ref()).collect(),
+            rows: frozen.iter().map(|overlay| &overlay.rows).collect(),
+            ranged: frozen.iter().map(|overlay| &overlay.ranged).collect(),
             offsets,
             layouts: &layouts,
             meta,
@@ -189,7 +212,7 @@ impl StateStore {
     fn attach(engine: Arc<Engine>, dir: &Path, owner: &str) -> Self {
         StateStore {
             engine,
-            overlay: HashMap::new(),
+            overlay: Overlay::default(),
             frozen: None,
             new_layouts: HashMap::new(),
             dir: dir.to_path_buf(),
@@ -223,10 +246,15 @@ impl StateStore {
     }
 
     pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self.overlay.get(table).and_then(|t| t.get(key)) {
+        if let Some(value) = self.overlay.rows.get(table).and_then(|t| t.get(key)) {
             return Ok(value.clone());
         }
-        if let Some(value) = self.frozen.as_ref().and_then(|f| f.get(table)).and_then(|t| t.get(key)) {
+        if let Some(value) = self
+            .frozen
+            .as_ref()
+            .and_then(|f| f.rows.get(table))
+            .and_then(|t| t.get(key))
+        {
             return Ok(value.clone());
         }
         self.engine.get(table, key)
@@ -239,8 +267,8 @@ impl StateStore {
 
     /// Read several keys of one table in a single read transaction.
     pub fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        let written = self.overlay.get(table);
-        let frozen = self.frozen.as_ref().and_then(|f| f.get(table));
+        let written = self.overlay.rows.get(table);
+        let frozen = self.frozen.as_ref().and_then(|f| f.rows.get(table));
         let mut out = Vec::with_capacity(keys.len());
         let mut missing: Vec<&[u8]> = Vec::new();
         let mut missing_at = Vec::new();
@@ -263,8 +291,8 @@ impl StateStore {
         Ok(out)
     }
 
-    /// Start recording writes, so that [`Self::undo_journal`] can take them back, until
-    /// [`Self::keep_journal`] or [`Self::undo_journal`].
+    /// Start recording `put` writes, so that [`Self::undo_journal`] can take them back,
+    /// until [`Self::keep_journal`] or [`Self::undo_journal`].
     pub fn start_journal(&mut self) {
         debug_assert!(self.journal.is_none(), "a journal is already recording");
         self.journal = Some(Vec::new());
@@ -275,16 +303,16 @@ impl StateStore {
         self.journal = None;
     }
 
-    /// Stop recording and take back every write since [`Self::start_journal`], leaving
-    /// the store as it was then.
+    /// Stop recording and take back every `put` write since [`Self::start_journal`],
+    /// leaving the store as it was then. Ranged writes are not journaled.
     pub fn undo_journal(&mut self) {
         for (table, key, before) in self.journal.take().expect("a journal is recording").into_iter().rev() {
             match before {
                 Some(value) => {
-                    self.overlay.entry(table).or_default().insert(key, value);
+                    self.overlay.rows.entry(table).or_default().insert(key, value);
                 }
                 None => {
-                    if let Some(rows) = self.overlay.get_mut(&table) {
+                    if let Some(rows) = self.overlay.rows.get_mut(&table) {
                         rows.remove(&key);
                     }
                 }
@@ -294,17 +322,36 @@ impl StateStore {
 
     pub fn put(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
         if let Some(journal) = &mut self.journal {
-            let before = self.overlay.get(table).and_then(|rows| rows.get(&key)).cloned();
+            let before = self.overlay.rows.get(table).and_then(|rows| rows.get(&key)).cloned();
             journal.push((table.to_string(), key.clone(), before));
         }
-        match self.overlay.get_mut(table) {
+        match self.overlay.rows.get_mut(table) {
             Some(rows) => {
                 rows.insert(key, value);
             }
             None => {
-                self.overlay.insert(table.to_string(), HashMap::from([(key, value)]));
+                self.overlay
+                    .rows
+                    .insert(table.to_string(), HashMap::from([(key, value)]));
             }
         }
+    }
+
+    /// Write one row of a ranged table at the next checkpoint (`None` deletes it). The key
+    /// is stored as it is, so its leading bytes decide where it sorts: a ranged table's
+    /// keys start with a key group (see [`Self::scan_ranged`]).
+    pub fn put_ranged(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
+        self.overlay
+            .ranged
+            .entry(table.to_string())
+            .or_default()
+            .insert(key, value);
+    }
+
+    /// The committed rows of a ranged table whose keys start with a key group of `groups`
+    /// (two bytes, big-endian), in key order. It reads nothing outside the range.
+    pub fn scan_ranged(&self, table: &str, groups: RangeInclusive<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.engine.scan_ranged(table, groups)
     }
 
     /// The log of `insert`'s keys for this instance and epoch: `written/<insert>/<owner>.<epoch>.log`.
@@ -393,7 +440,9 @@ impl StateStore {
 
     /// The number of writes waiting for the next checkpoint.
     pub fn pending_writes(&self) -> usize {
-        self.overlay.values().map(std::collections::HashMap::len).sum()
+        let rows: usize = self.overlay.rows.values().map(HashMap::len).sum();
+        let ranged: usize = self.overlay.ranged.values().map(HashMap::len).sum();
+        rows + ranged
     }
 
     /// A barrier's cut: set the pending writes aside as epoch `epoch`, to be committed by
@@ -437,13 +486,14 @@ impl StateStore {
     /// durably (a store used alone).
     pub fn checkpoint(&mut self, offsets: &Offsets, meta: &[(String, Vec<u8>)]) -> Result<()> {
         self.engine.commit(&Changes {
-            rows: vec![&self.overlay],
+            rows: vec![&self.overlay.rows],
+            ranged: vec![&self.overlay.ranged],
             offsets,
             layouts: &self.new_layouts,
             meta,
             meta_removed: &[],
         })?;
-        self.overlay.clear();
+        self.overlay = Overlay::default();
         self.new_layouts.clear();
         self.clear_written()
     }
@@ -454,7 +504,8 @@ impl StateStore {
         let empty = Offsets::new();
         self.engine
             .batch_len(&Changes {
-                rows: vec![&self.overlay],
+                rows: vec![&self.overlay.rows],
+                ranged: vec![&self.overlay.ranged],
                 offsets: &empty,
                 layouts: &self.new_layouts,
                 meta: &[],
@@ -598,21 +649,53 @@ pub fn supported_type(data_type: &DataType) -> bool {
     )
 }
 
-/// Whether [`encode`] can store values of this type: what state tables hold, plus the
-/// lists, structs, unsigned integers, decimals and binary values aggregate states use.
+/// Whether [`encode`] can store values of this type: what state tables hold, plus every
+/// scalar, list, struct, map, union, run-end-encoded and dictionary type aggregate states
+/// and window keys use. A direct dictionary of dictionary is refused, as main's Arrow IPC
+/// snapshot could not store one.
 pub fn encodable(data_type: &DataType) -> bool {
     match data_type {
         DataType::Null
+        | DataType::Float16
         | DataType::UInt8
         | DataType::UInt16
         | DataType::UInt32
         | DataType::UInt64
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
         | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Duration(_)
+        | DataType::Interval(_)
         | DataType::Binary
         | DataType::LargeBinary
-        | DataType::BinaryView => true,
-        DataType::List(f) | DataType::LargeList(f) => encodable(f.data_type()),
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => encodable(f.data_type()),
         DataType::Struct(fields) => fields.iter().all(|f| encodable(f.data_type())),
+        DataType::Map(field, _) => match field.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => fields.iter().all(|f| encodable(f.data_type())),
+            _ => false,
+        },
+        // A direct dictionary-of-dictionary failed to store on main (Arrow IPC refuses
+        // it), so it stays refused; every other dictionary is stored as its value.
+        DataType::Dictionary(index, value) => {
+            !matches!(value.as_ref(), DataType::Dictionary(_, _)) && encodable(index) && encodable(value)
+        }
+        DataType::Union(fields, _) => fields.iter().all(|(_, f)| encodable(f.data_type())),
+        DataType::RunEndEncoded(run_ends, values) => {
+            matches!(
+                run_ends.data_type(),
+                DataType::Int16 | DataType::Int32 | DataType::Int64
+            ) && encodable(values.data_type())
+        }
         other => supported_type(other),
     }
 }
@@ -630,6 +713,13 @@ pub fn encode(values: &[ScalarValue]) -> Result<Vec<u8>> {
 
 /// Append one value's encoding to `out`.
 pub fn encode_one(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {
+    // A union whose selected branch is NULL still names its branch: keep that before the
+    // null tag, which would otherwise lose the type id (and make two null branches equal).
+    if let ScalarValue::Union(Some((type_id, value)), _, _) = value {
+        out.push(19);
+        out.push(*type_id as u8);
+        return encode_one(out, value);
+    }
     if value.is_null() {
         out.push(0);
         return Ok(());
@@ -647,10 +737,20 @@ pub fn encode_one(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {
         ScalarValue::Float32(Some(v)) => push_float(out, *v as f64),
         ScalarValue::Float64(Some(v)) => push_float(out, *v),
         ScalarValue::Date32(Some(v)) => push_int(out, *v as i64),
-        ScalarValue::TimestampSecond(Some(v), _)
+        ScalarValue::Date64(Some(v))
+        | ScalarValue::Time64Microsecond(Some(v))
+        | ScalarValue::Time64Nanosecond(Some(v))
+        | ScalarValue::TimestampSecond(Some(v), _)
         | ScalarValue::TimestampMillisecond(Some(v), _)
         | ScalarValue::TimestampMicrosecond(Some(v), _)
-        | ScalarValue::TimestampNanosecond(Some(v), _) => push_int(out, *v),
+        | ScalarValue::TimestampNanosecond(Some(v), _)
+        | ScalarValue::DurationSecond(Some(v))
+        | ScalarValue::DurationMillisecond(Some(v))
+        | ScalarValue::DurationMicrosecond(Some(v))
+        | ScalarValue::DurationNanosecond(Some(v)) => push_int(out, *v),
+        ScalarValue::Time32Second(Some(v))
+        | ScalarValue::Time32Millisecond(Some(v))
+        | ScalarValue::IntervalYearMonth(Some(v)) => push_int(out, *v as i64),
         ScalarValue::List(list) => push_list(out, list.value(0))?,
         ScalarValue::LargeList(list) => push_list(out, list.value(0))?,
         ScalarValue::Struct(s) => {
@@ -663,13 +763,76 @@ pub fn encode_one(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {
         ScalarValue::UInt16(Some(v)) => push_uint(out, *v as u64),
         ScalarValue::UInt32(Some(v)) => push_uint(out, *v as u64),
         ScalarValue::UInt64(Some(v)) => push_uint(out, *v),
+        ScalarValue::Decimal32(Some(v), _, _) => {
+            out.push(10);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        ScalarValue::Decimal64(Some(v), _, _) => {
+            out.push(11);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
         ScalarValue::Decimal128(Some(v), _, _) => {
             out.push(8);
             out.extend_from_slice(&v.to_be_bytes());
         }
-        ScalarValue::Binary(Some(b)) | ScalarValue::LargeBinary(Some(b)) | ScalarValue::BinaryView(Some(b)) => {
+        ScalarValue::Decimal256(Some(v), _, _) => {
+            out.push(12);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        ScalarValue::IntervalDayTime(Some(v)) => {
+            out.push(13);
+            out.extend_from_slice(&v.days.to_be_bytes());
+            out.extend_from_slice(&v.milliseconds.to_be_bytes());
+        }
+        ScalarValue::IntervalMonthDayNano(Some(v)) => {
+            out.push(14);
+            out.extend_from_slice(&v.months.to_be_bytes());
+            out.extend_from_slice(&v.days.to_be_bytes());
+            out.extend_from_slice(&v.nanoseconds.to_be_bytes());
+        }
+        ScalarValue::Binary(Some(b))
+        | ScalarValue::LargeBinary(Some(b))
+        | ScalarValue::BinaryView(Some(b))
+        | ScalarValue::FixedSizeBinary(_, Some(b)) => {
             out.push(9);
             push_bytes(out, b);
+        }
+        ScalarValue::Float16(Some(v)) => {
+            out.push(15);
+            out.extend_from_slice(&v.to_bits().to_be_bytes());
+        }
+        ScalarValue::Dictionary(_, value) | ScalarValue::RunEndEncoded(_, _, value) => encode_one(out, value)?,
+        ScalarValue::Map(map) => {
+            out.push(16);
+            let entries = map.value(0);
+            out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for i in 0..entries.len() {
+                encode_one(out, &ScalarValue::try_from_array(entries.column(0), i)?)?;
+                encode_one(out, &ScalarValue::try_from_array(entries.column(1), i)?)?;
+            }
+        }
+        ScalarValue::FixedSizeList(list) => {
+            out.push(17);
+            let elements = list.value(0);
+            for i in 0..elements.len() {
+                encode_one(out, &ScalarValue::try_from_array(&elements, i)?)?;
+            }
+        }
+        ScalarValue::ListView(list) => {
+            out.push(18);
+            let elements = list.value(0);
+            out.extend_from_slice(&(elements.len() as u32).to_be_bytes());
+            for i in 0..elements.len() {
+                encode_one(out, &ScalarValue::try_from_array(&elements, i)?)?;
+            }
+        }
+        ScalarValue::LargeListView(list) => {
+            out.push(18);
+            let elements = list.value(0);
+            out.extend_from_slice(&(elements.len() as u32).to_be_bytes());
+            for i in 0..elements.len() {
+                encode_one(out, &ScalarValue::try_from_array(&elements, i)?)?;
+            }
         }
         other => bail!("Koral cannot store {} values yet", other.data_type()),
     }
@@ -728,9 +891,21 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
 
 /// Read one value of type `data_type` from the front of `bytes`.
 pub fn decode_one(bytes: &mut &[u8], data_type: &DataType) -> Result<ScalarValue> {
-    use datafusion::arrow::array::{ArrayRef, LargeListArray, ListArray, StructArray, new_empty_array};
+    use datafusion::arrow::array::{ArrayRef, LargeListArray, ListArray, MapArray, StructArray, new_empty_array};
     use datafusion::arrow::buffer::OffsetBuffer;
     use std::sync::Arc;
+    if let DataType::Dictionary(key_type, value_type) = data_type {
+        let value = decode_one(bytes, value_type)?;
+        return Ok(ScalarValue::Dictionary(key_type.clone(), Box::new(value)));
+    }
+    if let DataType::RunEndEncoded(run_ends_field, values_field) = data_type {
+        let value = decode_one(bytes, values_field.data_type())?;
+        return Ok(ScalarValue::RunEndEncoded(
+            run_ends_field.clone(),
+            values_field.clone(),
+            Box::new(value),
+        ));
+    }
     let Some((&tag, rest)) = bytes.split_first() else {
         bail!("state row is shorter than its table");
     };
@@ -753,6 +928,16 @@ pub fn decode_one(bytes: &mut &[u8], data_type: &DataType) -> Result<ScalarValue
                 DataType::Int32 => ScalarValue::Int32(Some(v as i32)),
                 DataType::Int64 => ScalarValue::Int64(Some(v)),
                 DataType::Date32 => ScalarValue::Date32(Some(v as i32)),
+                DataType::Date64 => ScalarValue::Date64(Some(v)),
+                DataType::Time32(TimeUnit::Second) => ScalarValue::Time32Second(Some(v as i32)),
+                DataType::Time32(TimeUnit::Millisecond) => ScalarValue::Time32Millisecond(Some(v as i32)),
+                DataType::Time64(TimeUnit::Microsecond) => ScalarValue::Time64Microsecond(Some(v)),
+                DataType::Time64(TimeUnit::Nanosecond) => ScalarValue::Time64Nanosecond(Some(v)),
+                DataType::Duration(TimeUnit::Second) => ScalarValue::DurationSecond(Some(v)),
+                DataType::Duration(TimeUnit::Millisecond) => ScalarValue::DurationMillisecond(Some(v)),
+                DataType::Duration(TimeUnit::Microsecond) => ScalarValue::DurationMicrosecond(Some(v)),
+                DataType::Duration(TimeUnit::Nanosecond) => ScalarValue::DurationNanosecond(Some(v)),
+                DataType::Interval(IntervalUnit::YearMonth) => ScalarValue::IntervalYearMonth(Some(v as i32)),
                 DataType::Timestamp(TimeUnit::Second, tz) => ScalarValue::TimestampSecond(Some(v), tz.clone()),
                 DataType::Timestamp(TimeUnit::Millisecond, tz) => {
                     ScalarValue::TimestampMillisecond(Some(v), tz.clone())
@@ -825,8 +1010,116 @@ pub fn decode_one(bytes: &mut &[u8], data_type: &DataType) -> Result<ScalarValue
                 DataType::Binary => ScalarValue::Binary(Some(b)),
                 DataType::LargeBinary => ScalarValue::LargeBinary(Some(b)),
                 DataType::BinaryView => ScalarValue::BinaryView(Some(b)),
+                DataType::FixedSizeBinary(size) if b.len() == *size as usize => {
+                    ScalarValue::FixedSizeBinary(*size, Some(b))
+                }
+                DataType::FixedSizeBinary(_) => bail!("state row holds the wrong number of fixed-size bytes"),
                 other => bail!("state row holds bytes where {other} was expected"),
             }
+        }
+        (15, DataType::Float16) => {
+            let bits = u16::from_be_bytes(take(bytes, 2)?.try_into()?);
+            let buffer = datafusion::arrow::buffer::Buffer::from_vec(bits.to_le_bytes().to_vec());
+            let data = datafusion::arrow::array::ArrayDataBuilder::new(DataType::Float16)
+                .len(1)
+                .add_buffer(buffer)
+                .build()?;
+            let array = datafusion::arrow::array::make_array(data);
+            ScalarValue::try_from_array(&array, 0)?
+        }
+        (16, DataType::Map(field, ordered)) => {
+            let n = u32::from_be_bytes(take(bytes, 4)?.try_into()?) as usize;
+            let DataType::Struct(fields) = field.data_type() else {
+                bail!("a MAP field is not a struct of keys and values");
+            };
+            ensure!(fields.len() == 2, "a MAP field has {} entries, not two", fields.len());
+            let mut keys = Vec::with_capacity(n);
+            let mut values = Vec::with_capacity(n);
+            for _ in 0..n {
+                keys.push(decode_one(bytes, fields[0].data_type())?);
+                values.push(decode_one(bytes, fields[1].data_type())?);
+            }
+            let key_array: ArrayRef = if n == 0 {
+                new_empty_array(fields[0].data_type())
+            } else {
+                ScalarValue::iter_to_array(keys)?
+            };
+            let key_array = datafusion::arrow::compute::cast(&key_array, fields[0].data_type())?;
+            let value_array: ArrayRef = if n == 0 {
+                new_empty_array(fields[1].data_type())
+            } else {
+                ScalarValue::iter_to_array(values)?
+            };
+            let value_array = datafusion::arrow::compute::cast(&value_array, fields[1].data_type())?;
+            let entries = StructArray::try_new(fields.clone(), vec![key_array, value_array], None)?;
+            let map = MapArray::try_new(field.clone(), OffsetBuffer::from_lengths([n]), entries, None, *ordered)?;
+            ScalarValue::Map(Arc::new(map))
+        }
+        (17, DataType::FixedSizeList(field, size)) => {
+            let mut values = Vec::with_capacity(*size as usize);
+            for _ in 0..*size {
+                values.push(decode_one(bytes, field.data_type())?);
+            }
+            let elements: ArrayRef = if values.is_empty() {
+                new_empty_array(field.data_type())
+            } else {
+                ScalarValue::iter_to_array(values)?
+            };
+            let elements = datafusion::arrow::compute::cast(&elements, field.data_type())?;
+            let list = datafusion::common::utils::SingleRowListArrayBuilder::new(elements)
+                .with_field(field.as_ref())
+                .build_fixed_size_list_array(*size as usize);
+            ScalarValue::FixedSizeList(Arc::new(list))
+        }
+        (18, DataType::ListView(field) | DataType::LargeListView(field)) => {
+            let n = u32::from_be_bytes(take(bytes, 4)?.try_into()?) as usize;
+            let mut values = Vec::with_capacity(n);
+            for _ in 0..n {
+                values.push(decode_one(bytes, field.data_type())?);
+            }
+            let elements: ArrayRef = if n == 0 {
+                new_empty_array(field.data_type())
+            } else {
+                ScalarValue::iter_to_array(values)?
+            };
+            let elements = datafusion::arrow::compute::cast(&elements, field.data_type())?;
+            let builder =
+                datafusion::common::utils::SingleRowListArrayBuilder::new(elements).with_field(field.as_ref());
+            match data_type {
+                DataType::ListView(_) => ScalarValue::ListView(Arc::new(builder.build_list_view_array())),
+                _ => ScalarValue::LargeListView(Arc::new(builder.build_large_list_view_array())),
+            }
+        }
+        (19, DataType::Union(fields, mode)) => {
+            let type_id = take(bytes, 1)?[0] as i8;
+            let (_, field) = fields
+                .iter()
+                .find(|(id, _)| *id == type_id)
+                .ok_or_else(|| anyhow!("state row holds union type {type_id}, which the field does not have"))?;
+            let value = decode_one(bytes, field.data_type())?;
+            ScalarValue::Union(Some((type_id, Box::new(value))), fields.clone(), *mode)
+        }
+        (10, DataType::Decimal32(p, s)) => {
+            ScalarValue::Decimal32(Some(i32::from_be_bytes(take(bytes, 4)?.try_into()?)), *p, *s)
+        }
+        (11, DataType::Decimal64(p, s)) => {
+            ScalarValue::Decimal64(Some(i64::from_be_bytes(take(bytes, 8)?.try_into()?)), *p, *s)
+        }
+        (12, DataType::Decimal256(p, s)) => {
+            ScalarValue::Decimal256(Some(i256::from_be_bytes(take(bytes, 32)?.try_into()?)), *p, *s)
+        }
+        (13, DataType::Interval(IntervalUnit::DayTime)) => {
+            let bytes = take(bytes, 8)?;
+            let days = i32::from_be_bytes(bytes[..4].try_into()?);
+            let milliseconds = i32::from_be_bytes(bytes[4..].try_into()?);
+            ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(days, milliseconds)))
+        }
+        (14, DataType::Interval(IntervalUnit::MonthDayNano)) => {
+            let bytes = take(bytes, 16)?;
+            let months = i32::from_be_bytes(bytes[..4].try_into()?);
+            let days = i32::from_be_bytes(bytes[4..8].try_into()?);
+            let nanoseconds = i64::from_be_bytes(bytes[8..].try_into()?);
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(months, days, nanoseconds)))
         }
         (tag, data_type) => bail!("state row value tag {tag} does not match type {data_type}"),
     })
@@ -977,13 +1270,141 @@ mod tests {
             )),
             ScalarValue::Struct(Arc::new(pair)),
             ScalarValue::UInt64(Some(u64::MAX)),
+            ScalarValue::Decimal32(Some(-123), 8, 2),
+            ScalarValue::Decimal64(Some(-12345), 15, 2),
             ScalarValue::Decimal128(Some(-12345), 10, 2),
+            ScalarValue::Decimal256(Some(i256::from_i128(-12345)), 40, 2),
+            ScalarValue::Date64(Some(1_700_000_000_000)),
+            ScalarValue::Time32Second(Some(3600)),
+            ScalarValue::Time32Millisecond(Some(3_600_000)),
+            ScalarValue::Time64Microsecond(Some(3_600_000_000)),
+            ScalarValue::Time64Nanosecond(Some(3_600_000_000_000)),
+            ScalarValue::DurationSecond(Some(-5)),
+            ScalarValue::DurationMillisecond(Some(-5_000)),
+            ScalarValue::DurationMicrosecond(Some(-5_000_000)),
+            ScalarValue::DurationNanosecond(Some(-5_000_000_000)),
+            ScalarValue::IntervalYearMonth(Some(14)),
+            ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(2, 3_600_000))),
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(1, 2, 3))),
+            ScalarValue::FixedSizeBinary(4, Some(vec![1, 2, 3, 4])),
             ScalarValue::Binary(Some(vec![0, 255])),
             ScalarValue::UInt64(None),
         ];
         let types: Vec<DataType> = values.iter().map(|v| v.data_type()).collect();
         assert!(types.iter().all(encodable));
         assert_eq!(decode(&encode(&values).unwrap(), &types).unwrap(), values);
+    }
+
+    fn assert_round_trip(values: Vec<ScalarValue>) {
+        let types: Vec<DataType> = values.iter().map(|v| v.data_type()).collect();
+        assert!(types.iter().all(encodable), "not encodable: {types:?}");
+        assert_eq!(decode(&encode(&values).unwrap(), &types).unwrap(), values);
+    }
+
+    #[test]
+    fn float16_values_round_trip() {
+        let value = ScalarValue::Float32(Some(1.5)).cast_to(&DataType::Float16).unwrap();
+        assert!(matches!(value, ScalarValue::Float16(Some(_))), "{value:?}");
+        assert_round_trip(vec![value, ScalarValue::Float16(None)]);
+    }
+
+    #[test]
+    fn dictionary_values_round_trip_as_their_value() {
+        assert_round_trip(vec![
+            ScalarValue::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(ScalarValue::Utf8(Some("value".into()))),
+            ),
+            ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(ScalarValue::Utf8(None))),
+        ]);
+    }
+
+    #[test]
+    fn map_values_round_trip_as_their_entries() {
+        use datafusion::arrow::array::{Int32Array, MapArray, StringArray};
+        let map = MapArray::from_vec_of_maps::<StringArray, Int32Array, _, _>(
+            vec![Some(vec![("a", Some(1)), ("b", None)]), None, Some(vec![])],
+            false,
+        );
+        let mut values = Vec::new();
+        for row in 0..map.len() {
+            let array = map.slice(row, 1);
+            values.push(ScalarValue::try_from_array(&array, 0).unwrap());
+        }
+        assert_round_trip(values);
+    }
+
+    #[test]
+    fn a_null_union_branch_keeps_its_type_id() {
+        use datafusion::arrow::datatypes::{Field, UnionFields, UnionMode};
+        let fields = UnionFields::try_new(
+            vec![0i8, 1i8],
+            vec![
+                Field::new("n", DataType::Int32, true),
+                Field::new("s", DataType::Utf8, true),
+            ],
+        )
+        .unwrap();
+        let null_int = ScalarValue::Union(
+            Some((0, Box::new(ScalarValue::Int32(None)))),
+            fields.clone(),
+            UnionMode::Sparse,
+        );
+        let null_string = ScalarValue::Union(
+            Some((1, Box::new(ScalarValue::Utf8(None)))),
+            fields.clone(),
+            UnionMode::Dense,
+        );
+        let no_branch = ScalarValue::Union(None, fields, UnionMode::Sparse);
+        assert_round_trip(vec![null_int.clone(), null_string.clone(), no_branch]);
+        assert_ne!(
+            encode(&[null_int]).unwrap(),
+            encode(&[null_string]).unwrap(),
+            "null union branches with different type ids must not encode the same"
+        );
+    }
+
+    #[test]
+    fn fixed_and_view_lists_unions_and_run_ends_round_trip() {
+        use datafusion::arrow::array::{ArrayRef, Int32Array};
+        use datafusion::arrow::datatypes::{Field, UnionFields, UnionMode};
+        use datafusion::common::utils::SingleRowListArrayBuilder;
+        let elements: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let fixed = SingleRowListArrayBuilder::new(elements.clone()).build_fixed_size_list_scalar(2);
+        let list_view = SingleRowListArrayBuilder::new(elements.clone()).build_list_view_scalar();
+        let large_list_view = SingleRowListArrayBuilder::new(elements).build_large_list_view_scalar();
+        let fields = UnionFields::try_new(vec![0i8], vec![Field::new("a", DataType::Int32, true)]).unwrap();
+        let sparse = ScalarValue::Union(
+            Some((0, Box::new(ScalarValue::Int32(Some(7))))),
+            fields.clone(),
+            UnionMode::Sparse,
+        );
+        let dense = ScalarValue::Union(
+            Some((0, Box::new(ScalarValue::Int32(Some(9))))),
+            fields,
+            UnionMode::Dense,
+        );
+        let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+        let values = Arc::new(Field::new("values", DataType::Int32, true));
+        let run_end = ScalarValue::RunEndEncoded(run_ends, values, Box::new(ScalarValue::Int32(Some(5))));
+        assert_round_trip(vec![fixed, list_view, large_list_view, sparse, dense, run_end]);
+    }
+
+    #[test]
+    fn a_direct_dictionary_of_dictionary_is_refused() {
+        let direct = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let nested = DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Utf8),
+            )),
+        );
+        assert!(encodable(&direct));
+        assert!(
+            !encodable(&nested),
+            "a direct dictionary of dictionary failed on main's snapshot"
+        );
     }
 
     #[test]
@@ -1002,6 +1423,23 @@ mod tests {
         assert_eq!(store.get("t", b"k").unwrap(), Some(b"v1".to_vec()));
         assert_eq!(store.get("t", b"other").unwrap(), None);
         assert_eq!(store.offsets().unwrap(), offsets);
+    }
+
+    #[test]
+    fn ranged_writes_are_durable_only_after_a_checkpoint_and_a_range_reads_its_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let key = |group: u16| group.to_be_bytes().to_vec();
+        store.put_ranged("w", key(3), Some(b"a".to_vec()));
+        store.put_ranged("w", key(9), Some(b"b".to_vec()));
+        assert_eq!(store.pending_writes(), 2, "ranged writes wait for the checkpoint");
+        assert!(store.scan_ranged("w", 0..=100).unwrap().is_empty());
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        store.put_ranged("w", key(3), None);
+        drop(store);
+        let store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(store.scan_ranged("w", 0..=5).unwrap(), vec![(key(3), b"a".to_vec())]);
+        assert_eq!(store.scan_ranged("w", 6..=9).unwrap(), vec![(key(9), b"b".to_vec())]);
     }
 
     #[test]

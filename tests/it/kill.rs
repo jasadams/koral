@@ -26,6 +26,7 @@ const CHILD_SUMS: &str = "KORAL_KILL_SUMS";
 const KILL_AT: &str = "KORAL_KILL_AT";
 const CHILD_WINDOWS: &str = "KORAL_KILL_WINDOWS";
 const CHILD_FEED: &str = "KORAL_KILL_FEED";
+const KILL_STAGE: &str = "KORAL_KILL_STAGE";
 
 const DAY: i64 = 86_400_000;
 const HOUR: i64 = 3_600_000;
@@ -91,19 +92,72 @@ static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 /// Set in the test process when the child says it took its first batch.
 static CHILD_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Source instances that took a batch not yet cut into a checkpoint, by instance index.
+static PENDING_BATCHES: AtomicU64 = AtomicU64::new(0);
+/// Source instances whose batch has been included in a checkpoint that committed, by
+/// instance index.
+static INCLUDED_BATCHES: AtomicU64 = AtomicU64::new(0);
+/// The latest checkpoint had every source's batch included, ready to kill after its
+/// commit.
+static COMMITTED_BATCHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The source instance a source thread belongs to ("source events @0" holds partition 0).
+fn source_instance_of(name: &str) -> Option<u32> {
+    let (_, index) = name.rsplit_once('@')?;
+    index.parse().ok()
+}
 
 /// The child's hook: at the point `KORAL_KILL_AT` names, say so and wait for the kill.
 fn wait_for_the_kill(point: &str) -> anyhow::Result<()> {
+    if point == "batch"
+        && let Some(name) = std::thread::current().name()
+        && let Some(instance) = source_instance_of(name)
+    {
+        PENDING_BATCHES.fetch_or(1_u64 << instance, Ordering::SeqCst);
+    }
+    if point == "source-cut" {
+        // A source cut includes the batch its instance had taken, if any: it only handles
+        // a trigger after it has sent that batch on. Keep the instance marked once a
+        // checkpoint carrying its batch has cut, even while the other instance's batch is
+        // still to arrive in a later checkpoint.
+        let name = std::thread::current().name().map(str::to_string);
+        if let Some(instance) = name.as_deref().and_then(source_instance_of) {
+            let bit = 1_u64 << instance;
+            if PENDING_BATCHES.fetch_and(!bit, Ordering::SeqCst) & bit != 0 {
+                INCLUDED_BATCHES.fetch_or(bit, Ordering::SeqCst);
+            }
+        }
+    }
+    if point == "acks" {
+        // Every source has cut and acked this checkpoint: once both partitions' sources
+        // have included a batch in an acked checkpoint, the commit can be the kill point.
+        let ready = INCLUDED_BATCHES.load(Ordering::SeqCst) & 0b11 == 0b11;
+        COMMITTED_BATCHES.store(ready, Ordering::SeqCst);
+    }
     if point == "parked" {
-        PARKED.store(true, Ordering::SeqCst);
+        // A test that names a stage parks that stage only; every other parked hook is
+        // left for a test whose marker is not tied to one stage.
+        let stage = std::env::var(KILL_STAGE).ok();
+        let thread = std::thread::current();
+        if stage.as_deref().is_none_or(|stage| thread.name() == Some(stage)) {
+            PARKED.store(true, Ordering::SeqCst);
+        }
     }
     // A restart test feeds input once the job has taken its first batch: say so.
     if point == "batch" && std::env::var_os(CHILD_FEED).is_some() && !FED.swap(true, Ordering::SeqCst) {
         println!("\nSEEN batch");
     }
-    // "parked-committed" is the commit of a checkpoint that was cut inside a step.
     let at = std::env::var(KILL_AT).unwrap_or_default();
-    let reached = at == point || (at == "parked-committed" && point == "committed" && PARKED.load(Ordering::SeqCst));
+    let reached = match at.as_str() {
+        // A checkpoint that was cut inside a parked step has committed.
+        "parked-committed" => point == "committed" && PARKED.load(Ordering::SeqCst),
+        // A checkpoint that holds input a parked step read ahead has committed.
+        "parked-stashed" => point == "stashed" && PARKED.load(Ordering::SeqCst),
+        // Both source instances of a two-partition input included their batch in a
+        // checkpoint that has committed.
+        "two-sources-committed" => point == "committed" && COMMITTED_BATCHES.swap(false, Ordering::SeqCst),
+        _ => at == point,
+    };
     if reached && HITS.fetch_add(1, Ordering::SeqCst) == 0 {
         // The test harness has printed the test's name without a line end: start a line.
         println!("\nMARKER {at}");
@@ -168,7 +222,7 @@ fn kill_round(
         command.env(CHILD_WINDOWS, "1");
     }
     if test == PARKED_RESTART_TEST {
-        command.env(CHILD_FEED, "1");
+        command.env(CHILD_FEED, "1").env(KILL_STAGE, "INSERT 1.0 stage 0");
     }
     let mut child = command.spawn().expect("spawn the child");
     let stdout = child.stdout.take().expect("the child's stdout");
@@ -297,10 +351,12 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
 
     // Day 2's events keep arriving, in every partition, while the rounds run.
     let feeding = Arc::new(AtomicBool::new(true));
+    let (ready, ready_rx) = tokio::sync::oneshot::channel();
     let feeder = {
         let (client, input, feeding) = (Client::new(&broker()), input.clone(), feeding.clone());
         let mut feed = XorShift(seed ^ 0x9e37_79b9);
         tokio::spawn(async move {
+            let mut ready = Some(ready);
             while feeding.load(Ordering::SeqCst) {
                 for partition in 0..4 {
                     let rows = (0..100)
@@ -315,12 +371,18 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
                         .collect();
                     produce(&client, &input, partition, rows).await;
                 }
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
     };
+    // Day 2's rows are in the input before the killed rounds begin, and keep arriving.
+    ready_rx.await.expect("the feeder produced its first rows");
 
     let plan: Vec<Option<&str>> = vec![
+        Some("stashed"),
         Some("committed"),
         Some("acks"),
         Some("parked"),
@@ -538,8 +600,61 @@ async fn settled(client: &Client, topic: &str, key: &str, value: &str) -> BTreeM
     last
 }
 
+/// How many input batches a test job's `"batch"` hook has seen.
+#[derive(Clone, Copy)]
+struct Progress {
+    hook: fn(&str) -> anyhow::Result<()>,
+    batches: &'static AtomicU64,
+}
+
+impl Progress {
+    fn reset(&self) {
+        self.batches.store(0, Ordering::SeqCst);
+    }
+
+    /// Wait until the job has taken at least `want` source batches.
+    async fn wait_for(&self, want: u64, what: &str) {
+        let started = Instant::now();
+        while self.batches.load(Ordering::SeqCst) < want {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{what}: saw {} of {want} source batches",
+                self.batches.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+static RESTART_BATCHES: AtomicU64 = AtomicU64::new(0);
+static PARKED_BATCHES: AtomicU64 = AtomicU64::new(0);
+
+fn note_restart_progress(point: &str) -> anyhow::Result<()> {
+    if point == "batch" {
+        RESTART_BATCHES.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+fn note_parked_progress(point: &str) -> anyhow::Result<()> {
+    if point == "batch" {
+        PARKED_BATCHES.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+static RESTART_PROGRESS: Progress = Progress {
+    hook: note_restart_progress,
+    batches: &RESTART_BATCHES,
+};
+static PARKED_PROGRESS: Progress = Progress {
+    hook: note_parked_progress,
+    batches: &PARKED_BATCHES,
+};
+
 /// Run the job unbounded until its output stops changing, give it `then_late` rows if there
-/// are any and let it rest again, then stop it.
+/// are any and let it rest again, then stop it. With `progress`, wait for `initial` source
+/// batches before settling, and for a source batch after the late rows before stopping.
 async fn run_to_rest(
     dir: &Path,
     input: &str,
@@ -547,20 +662,48 @@ async fn run_to_rest(
     cores: usize,
     client: &Client,
     then_late: Option<Vec<(String, i64, i64)>>,
+    sync: Option<(Progress, u64)>,
 ) -> koral::JobReport {
+    let (progress, initial) = match sync {
+        Some((progress, initial)) => (Some(progress), initial),
+        None => (None, 0),
+    };
     let (daily, sums) = outputs;
     let mut config = config(dir);
     config.cores = cores;
     config.checkpoint_interval = Duration::from_millis(100);
+    if let Some(progress) = progress {
+        progress.reset();
+        config.hook = Some(progress.hook);
+    }
     let job = koral::plan(&script(input, daily, sums, false)).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+    if let Some(progress) = progress
+        && initial != 0
+    {
+        progress.wait_for(initial, "the job's first input").await;
+    }
     settled(client, sums, "u", "total").await;
     settled(client, daily, "u", "n").await;
-    if let Some(late) = then_late {
-        produce(client, input, 0, late).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        settled(client, sums, "u", "total").await;
+    match then_late {
+        Some(late) => {
+            if let Some(progress) = progress {
+                progress.reset();
+            }
+            produce(client, input, 0, late).await;
+            if let Some(progress) = progress {
+                progress.wait_for(1, "the restarted job's late rows").await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                settled(client, sums, "u", "total").await;
+            }
+        }
+        None => {
+            if let Some(progress) = progress {
+                progress.wait_for(1, "the killed job's late rows").await;
+            }
+        }
     }
     stop.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(60), running)
@@ -594,10 +737,21 @@ async fn late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late
     first_day(&client, &input, 2).await;
     let dir = tempfile::tempdir().unwrap();
     let (test_dir, i, d, s) = (dir.path().to_path_buf(), input.clone(), daily.clone(), sums.clone());
-    // Let the child read everything and checkpoint it, then kill it.
-    tokio::task::spawn_blocking(move || kill_round(RESTART_TEST, &test_dir, &i, &d, &s, None, Duration::from_secs(8)))
-        .await
-        .unwrap();
+    // Let the child read both partitions and checkpoint them, then kill it.
+    let round = tokio::task::spawn_blocking(move || {
+        kill_round(
+            RESTART_TEST,
+            &test_dir,
+            &i,
+            &d,
+            &s,
+            Some("two-sources-committed"),
+            Duration::ZERO,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(round.marker.as_deref(), Some("two-sources-committed"));
     let offsets = StateStore::open(dir.path()).unwrap().offsets().unwrap();
     for partition in 0..2 {
         let end = client
@@ -611,7 +765,16 @@ async fn late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late
         );
     }
     produce(&client, &input, 0, late_rows()).await;
-    let killed = run_to_rest(dir.path(), &input, (&daily, &sums), 4, &client, None).await;
+    let killed = run_to_rest(
+        dir.path(),
+        &input,
+        (&daily, &sums),
+        4,
+        &client,
+        None,
+        Some((RESTART_PROGRESS, 0)),
+    )
+    .await;
 
     // An uninterrupted run reads day 1 of an input like the first, rests, and is then given
     // the same late rows.
@@ -626,6 +789,7 @@ async fn late_rows_into_one_of_two_active_partitions_after_a_restart_are_as_late
         1,
         &client,
         Some(late_rows()),
+        Some((RESTART_PROGRESS, 2)),
     )
     .await;
     assert!(uninterrupted.late_rows > 0, "the uninterrupted run dropped no late row");
@@ -667,25 +831,23 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
     create_topic(&input, 2).await;
     first_day(&client, &input, 2).await;
     let dir = tempfile::tempdir().unwrap();
-    // Day 2's events arrive while the day change's step runs.
-    let feeding = Arc::new(AtomicBool::new(true));
+    // Day 2's events arrive while the day change's step runs: a fixed run of rounds, so
+    // both runs see the same input and its bytes stay below one fetch per partition.
     let fed: Arc<std::sync::Mutex<Vec<(i32, Rows)>>> = Arc::default();
     let feeder = {
-        let (client, input, feeding, fed) = (Client::new(&broker()), input.clone(), feeding.clone(), fed.clone());
+        let (client, input, fed) = (Client::new(&broker()), input.clone(), fed.clone());
         tokio::spawn(async move {
-            let mut round = 0;
             // Wait until the child has taken its first batch (day 1), so that day 2 arrives
             // while the step that day 1's tick makes due runs.
             while !CHILD_PARKED.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            while feeding.load(Ordering::SeqCst) {
+            for round in 0..10 {
                 for partition in 0..2 {
                     let rows = day_two_rows(round);
                     produce(&client, &input, partition, rows.clone()).await;
                     fed.lock().unwrap().push((partition, rows));
                 }
-                round += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -698,16 +860,19 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
             &i,
             &d,
             &s,
-            Some("parked-committed"),
+            Some("parked-stashed"),
             Duration::ZERO,
         )
     })
     .await
     .unwrap();
-    feeding.store(false, Ordering::SeqCst);
     feeder.await.unwrap();
-    assert_eq!(round.marker.as_deref(), Some("parked-committed"));
-    // (When day 2's input is in flight at the cut, the checkpoint holds it beside the step.)
+    assert_eq!(round.marker.as_deref(), Some("parked-stashed"));
+    // The checkpoint that was killed holds input the parked step read ahead beside it.
+    assert!(
+        round.stored_input,
+        "the killed checkpoint held no input beside the parked step"
+    );
     eprintln!("killed with input stored beside the step: {}", round.stored_input);
     let stage = {
         let store = StateStore::open(dir.path()).unwrap();
@@ -727,7 +892,16 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         .collect();
     // The restarted job catches up with day 2's input first (the late rows then meet the
     // watermark of both partitions, as in the uninterrupted run), and is then given them.
-    let killed = run_to_rest(dir.path(), &input, (&daily, &sums), 4, &client, Some(late.clone())).await;
+    let killed = run_to_rest(
+        dir.path(),
+        &input,
+        (&daily, &sums),
+        4,
+        &client,
+        Some(late.clone()),
+        Some((PARKED_PROGRESS, 0)),
+    )
+    .await;
 
     // The uninterrupted run reads the same rows in the same phases.
     let (input_one, daily_one, sums_one) = (topic("events"), topic("daily"), topic("sums"));
@@ -745,6 +919,7 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         1,
         &client,
         Some(late),
+        Some((PARKED_PROGRESS, 0)),
     )
     .await;
     assert!(uninterrupted.late_rows > 0, "the uninterrupted run dropped no late row");

@@ -30,6 +30,7 @@
 use crate::event_time;
 use crate::group::{self, CACHE_GROUPS, Due, Evaluated, GroupAggregate, Key, KeyChange, RangeTerm, Rolling, Watch};
 use crate::join::Join;
+use crate::keygroup;
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
@@ -578,6 +579,9 @@ pub struct Stage {
     watermark: Option<i64>,
     /// Rows windows dropped because their window had already closed.
     late_rows: u64,
+    /// The bytes of window state written by checkpoints since they were last taken (see
+    /// [`Stage::take_window_bytes`]).
+    window_bytes: u64,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
@@ -1621,6 +1625,7 @@ impl Stage {
             merge_closes,
             watermark: Some(i64::MIN),
             late_rows: 0,
+            window_bytes: 0,
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
@@ -3352,8 +3357,21 @@ impl Stage {
         }
     }
 
-    /// Write the groups a maintained GROUP BY changed into `store`, and return the window
-    /// state to checkpoint with it: (key, bytes) per window operator.
+    /// The bytes of window state (not GROUP BY or join state) written since this was last
+    /// called.
+    pub fn take_window_bytes(&mut self) -> u64 {
+        let sides: u64 = self
+            .join
+            .iter_mut()
+            .flat_map(|join| join.all_stages_mut())
+            .map(Stage::take_window_bytes)
+            .sum();
+        sides + std::mem::take(&mut self.window_bytes)
+    }
+
+    /// Write this stage's changed state into `store` (a maintained GROUP BY's groups in its
+    /// table, a window's changed keys in its ranged table) and return the meta values to
+    /// checkpoint with it.
     pub fn snapshot(&mut self, store: &mut StateStore) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
         if let Some(join) = &mut self.join {
@@ -3368,21 +3386,24 @@ impl Stage {
             }
             let key = format!("window/{}/{i}", self.insert);
             let table = self.group_table(i);
-            let (rows, next_arrival) = match &mut self.ops[i] {
-                Op::Window(w) => (Some(w.snapshot()?), w.next_arrival()),
-                Op::GroupBy(g) => (Some(g.snapshot()?), g.next_arrival()),
+            let (format, next_arrival) = match &mut self.ops[i] {
+                Op::Window(w) => {
+                    self.window_bytes += w.checkpoint(store, &key)?;
+                    (window::STATE_FORMAT, w.next_arrival())
+                }
+                Op::GroupBy(g) => {
+                    self.window_bytes += g.checkpoint(store, &key)?;
+                    (window::STATE_FORMAT, g.next_arrival())
+                }
                 Op::Group(g) => {
                     g.checkpoint(store, &table)?;
-                    out.push((format!("{key}/format"), group::STATE_FORMAT.as_bytes().to_vec()));
-                    (None, g.next_arrival())
+                    (group::STATE_FORMAT, g.next_arrival())
                 }
                 _ => unreachable!(),
             };
+            out.push((format!("{key}/format"), format.as_bytes().to_vec()));
             out.push((format!("{key}/definition"), definition.into_bytes()));
             out.push((format!("{key}/arrivals"), next_arrival.to_le_bytes().to_vec()));
-            if let Some(rows) = rows {
-                out.push((key, window::encode_rows(&rows)?));
-            }
         }
         Ok(out)
     }
@@ -3425,11 +3446,13 @@ impl Stage {
                     self.sink
                 );
             }
-            if matches!(self.ops[i], Op::Group(_))
-                && store.meta(&format!("{key}/format"))?.as_deref() != Some(group::STATE_FORMAT.as_bytes())
-            {
+            let (format, what) = match self.ops[i] {
+                Op::Group(_) => (group::STATE_FORMAT, "GROUP BY"),
+                _ => (window::STATE_FORMAT, "window"),
+            };
+            if store.meta(&format!("{key}/format"))?.as_deref() != Some(format.as_bytes()) {
                 bail!(
-                    "INSERT INTO {}: its GROUP BY state was stored by an earlier version of Koral, in a format this version does not read; it needs a new state directory",
+                    "INSERT INTO {}: its {what} state was stored by an earlier version of Koral, in a format this version does not read; it needs a new state directory",
                     self.sink
                 );
             }
@@ -3443,15 +3466,16 @@ impl Stage {
             );
             // A maintained GROUP BY loads its groups from the store as it meets them, and
             // its scheduled changes now.
-            let rows = || -> Result<_> { window::decode_rows(&store.meta(&key)?.unwrap_or_default()) };
             let table = self.group_table(i);
+            // A window stage is one instance until KOR-88, so it owns every key group.
+            let groups = keygroup::range(0, 1);
             match &mut self.ops[i] {
                 Op::Window(w) => {
-                    w.restore(rows()?)?;
+                    w.restore(store, &key, groups)?;
                     w.resume_arrivals(next_arrival);
                 }
                 Op::GroupBy(g) => {
-                    g.restore(rows()?)?;
+                    g.restore(store, &key, groups)?;
                     g.resume_arrivals(next_arrival);
                 }
                 Op::Group(g) => {
@@ -3939,6 +3963,18 @@ impl Builder<'_> {
             crate::json::check(expr)?;
         }
         let aggregates = window::Aggregates::compile(self.state, &aggr_exprs, input, self.event_time)?;
+        if kind.is_some() || window_key.is_some() {
+            for t in &key_types {
+                if !state::encodable(t) {
+                    bail!("a window key of type {t} cannot be stored yet");
+                }
+            }
+            for a in 0..aggregates.len() {
+                if let Some(t) = aggregates.state_types_of(a)?.iter().find(|t| !state::encodable(t)) {
+                    bail!("an aggregate whose state is {t} cannot be stored yet");
+                }
+            }
+        }
         let arrival_ordered = aggregates.arrival_ordered();
         let nth_ordered = aggregates.nth_ordered();
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
@@ -4331,6 +4367,7 @@ impl Builder<'_> {
             merge_closes,
             watermark: Some(i64::MIN),
             late_rows: 0,
+            window_bytes: 0,
             join: None,
             side: true,
             changed: BTreeMap::new(),

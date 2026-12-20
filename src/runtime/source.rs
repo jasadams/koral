@@ -252,16 +252,22 @@ impl SourceInstance {
         for insert in &mut self.inserts {
             if let Some(local) = &mut insert.local {
                 meta.extend(local.snapshot(&mut self.store)?);
+                run.report.largest_window_checkpoint_bytes = run
+                    .report
+                    .largest_window_checkpoint_bytes
+                    .max(local.take_window_bytes());
                 local.forget_logged();
             }
         }
         let frozen = self.store.freeze(epoch);
+        self.wires.point("source-cut")?;
         self.wires.event(Event::Ack(Box::new(Ack {
             epoch,
             frozen,
             meta,
             removed: Vec::new(),
             unfinished: false,
+            stashed: false,
             positions: vec![Positions {
                 table: self.source.table.clone(),
                 offsets: self.source.offsets.clone(),
