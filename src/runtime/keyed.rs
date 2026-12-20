@@ -527,6 +527,10 @@ impl KeyedInstance {
             flush(&self.wires, std::slice::from_ref(sink))?;
         }
         let mut meta = self.segment.snapshot(&mut self.store)?;
+        run.report.largest_window_checkpoint_bytes = run
+            .report
+            .largest_window_checkpoint_bytes
+            .max(self.segment.take_window_bytes());
         let stored_watermark = parked.unwrap_or(run.seen);
         meta.push((
             self.watermark_key.clone(),

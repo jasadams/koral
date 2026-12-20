@@ -252,6 +252,10 @@ impl SourceInstance {
         for insert in &mut self.inserts {
             if let Some(local) = &mut insert.local {
                 meta.extend(local.snapshot(&mut self.store)?);
+                run.report.largest_window_checkpoint_bytes = run
+                    .report
+                    .largest_window_checkpoint_bytes
+                    .max(local.take_window_bytes());
                 local.forget_logged();
             }
         }

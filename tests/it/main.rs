@@ -27,6 +27,7 @@ mod stages;
 mod step_kill;
 mod steps;
 mod window_batching;
+mod window_state;
 mod windows;
 
 /// The current time in milliseconds, for produced records. Records stamped long ago

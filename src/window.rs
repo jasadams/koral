@@ -16,7 +16,9 @@
 //! window's rows again after `UNNEST`) groups per window and is emitted when that
 //! window is complete.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::keygroup::{MAX_KEY_GROUPS, key_group_of_encoded};
+use crate::state::{self, StateStore};
+use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StructArray,
     UInt32Array, new_null_array,
@@ -38,9 +40,15 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
 use datafusion::prelude::SessionContext;
 use indexmap::IndexMap;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
+
+/// The version of the stored window format, kept with the checkpoint: state in another
+/// format is refused, not misread. 1: open windows by key, under their key group and key
+/// hash with the full key in the value, in a ranged table (earlier versions kept every
+/// open window in one value, with no marker).
+pub const STATE_FORMAT: &str = "1";
 
 /// The type of a window column: `STRUCT<start TIMESTAMP(3), end TIMESTAMP(3)>`.
 pub fn window_type() -> DataType {
@@ -514,6 +522,15 @@ impl Aggregates {
         })
     }
 
+    /// The types of every aggregate's state values, in order.
+    pub(crate) fn all_state_types(&self) -> Result<Vec<DataType>> {
+        let mut types = Vec::new();
+        for a in 0..self.len() {
+            types.extend(self.state_types_of(a)?);
+        }
+        Ok(types)
+    }
+
     /// The types of aggregate `a`'s state values.
     pub(crate) fn state_types_of(&self, a: usize) -> Result<Vec<DataType>> {
         Ok(self.funcs[a]
@@ -844,6 +861,9 @@ pub struct WindowAggregate {
     converter: Option<RowConverter>,
     /// The types of its keys, in key order, to encode a closed window's key from its values.
     key_types: Vec<DataType>,
+    /// The keys whose open windows changed since the last checkpoint: opened, changed or
+    /// closed (and so no longer open). A checkpoint writes exactly these.
+    dirty: HashSet<Vec<ScalarValue>>,
 }
 
 /// An open window while a run of rows is added. Its rows not yet given to the
@@ -1130,6 +1150,8 @@ pub struct WindowGroupBy {
     converter: Option<RowConverter>,
     /// The types of its keys, in key order, to encode a closed window's key from its values.
     key_types: Vec<DataType>,
+    /// The keys whose group changed since the last checkpoint: opened, changed or closed.
+    dirty: HashSet<Vec<ScalarValue>>,
 }
 
 /// Each closed window's key in Arrow's row format, in the key types of the operator that
@@ -1262,6 +1284,7 @@ impl WindowAggregate {
             next_serial: 0,
             converter: None,
             key_types,
+            dirty: HashSet::new(),
         }
     }
 
@@ -1374,6 +1397,9 @@ impl WindowAggregate {
                 }
                 first_kept.get_or_insert(row);
                 self.place(&mut windows, prepared, start, end, row as u32)?;
+            }
+            if first_kept.is_some() {
+                self.dirty.insert(key.clone());
             }
             keys.push((key, existing, serial, first_kept, old_ends));
             windows_of.push(windows);
@@ -1584,6 +1610,7 @@ impl WindowAggregate {
                 .expect("a closing window is open")
                 .windows
                 .remove(at);
+            self.dirty.insert(key.clone());
             if self
                 .open
                 .get(&key)
@@ -1614,6 +1641,7 @@ impl WindowAggregate {
             let start = window.start.expect("a window aggregate's close has a start");
             let mut key = window.row;
             key.remove(self.window_at);
+            self.dirty.insert(key.clone());
             let entry = self.open.entry(key.clone()).or_insert_with(|| KeyWindows {
                 serial: window.serial,
                 windows: Vec::new(),
@@ -1641,54 +1669,65 @@ impl WindowAggregate {
         emit_closed(&self.schema, closed)
     }
 
-    /// The open windows, to checkpoint them, in the order their keys entered `open`, so a
-    /// restore keeps the order of windows that close at the same end.
-    pub fn snapshot(&mut self) -> Result<Vec<Vec<ScalarValue>>> {
-        let mut rows = Vec::new();
-        let mut order: Vec<usize> = (0..self.open.len()).collect();
-        order.sort_unstable_by_key(|&at| self.open.get_index(at).expect("an open key").1.serial);
-        for at in order {
-            let (key, windows) = self.open.get_index_mut(at).expect("an open key");
-            for w in windows.windows.iter_mut() {
-                let mut row = key.clone();
-                row.push(ScalarValue::Int64(Some(w.start)));
-                row.push(ScalarValue::Int64(Some(w.end)));
-                row.extend(self.aggregates.state(&mut w.accumulators)?);
-                rows.push(row);
-            }
+    /// Write the keys whose windows changed since the last checkpoint into the ranged
+    /// table `table`: a key with open windows under its state, a key with none deleted.
+    /// A key is stored under its key group and 16-byte key hash; its value starts with
+    /// its full encoded key, then its serial (`u64`), its window count (`u32`), each
+    /// window's start and end (`i64`) and its aggregates' states, each as
+    /// [`state::encode_one`] writes it; numbers are big-endian.
+    pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<u64> {
+        let mut written = 0;
+        for key in std::mem::take(&mut self.dirty) {
+            let encoded = state::encode(&key)?;
+            let stored = stored_key(&encoded);
+            let value = match self.open.get_mut(&key) {
+                Some(windows) => {
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&encoded);
+                    out.extend_from_slice(&windows.serial.to_be_bytes());
+                    out.extend_from_slice(&(windows.windows.len() as u32).to_be_bytes());
+                    for w in windows.windows.iter_mut() {
+                        out.extend_from_slice(&w.start.to_be_bytes());
+                        out.extend_from_slice(&w.end.to_be_bytes());
+                        push_states(&mut out, &self.aggregates.state(&mut w.accumulators)?)?;
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            written += (stored.len() + value.as_ref().map_or(0, Vec::len)) as u64;
+            store.put_ranged(table, stored, value);
         }
-        Ok(rows)
+        Ok(written)
     }
 
-    pub fn restore(&mut self, rows: Vec<Vec<ScalarValue>>) -> Result<()> {
-        let n = self.keys.len();
-        for row in rows {
-            let key = row[..n].to_vec();
-            let (ScalarValue::Int64(Some(start)), ScalarValue::Int64(Some(end))) = (&row[n], &row[n + 1]) else {
-                bail!("bad window state");
-            };
-            let accumulators = self.aggregates.restore(&row[n + 2..])?;
-            let serial = match self.open.get(&key) {
-                Some(windows) => windows.serial,
-                None => {
-                    let serial = self.next_serial;
-                    self.next_serial += 1;
-                    serial
-                }
-            };
-            self.closing.add(*end, serial, &key);
-            self.open
-                .entry(key)
-                .or_insert_with(|| KeyWindows {
-                    serial,
-                    windows: Vec::new(),
-                })
-                .windows
-                .push(Open {
-                    start: *start,
-                    end: *end,
-                    accumulators,
+    /// Load the open windows of the key groups `groups` from the ranged table `table`.
+    pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
+        let state_types = self.aggregates.all_state_types()?;
+        // The stored key is the key columns only: `key_types` has the window's too.
+        let mut key_types = self.key_types.clone();
+        key_types.remove(self.window_at);
+        for (stored, value) in store.scan_ranged(table, groups)? {
+            let mut bytes = value.as_slice();
+            let key = key_from_value(&mut bytes, &key_types)?;
+            check_stored_key(&stored, &value[..value.len() - bytes.len()])?;
+            let serial = read_u64(&mut bytes)?;
+            let count = read_u32(&mut bytes)?;
+            let mut windows = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let start = read_u64(&mut bytes)? as i64;
+                let end = read_u64(&mut bytes)? as i64;
+                let state = read_states(&mut bytes, &state_types)?;
+                self.closing.add(end, serial, &key);
+                windows.push(Open {
+                    start,
+                    end,
+                    accumulators: self.aggregates.restore(&state)?,
                 });
+            }
+            ensure!(bytes.is_empty(), "window state of a key is longer than it says");
+            self.next_serial = self.next_serial.max(serial + 1);
+            self.open.insert(key, KeyWindows { serial, windows });
         }
         Ok(())
     }
@@ -1721,6 +1760,7 @@ impl WindowGroupBy {
             next_serial: 0,
             converter: None,
             key_types,
+            dirty: HashSet::new(),
         }
     }
 
@@ -1782,6 +1822,7 @@ impl WindowGroupBy {
         for &first in &grouped.firsts {
             let key = key_of(&prepared.keys, first)?;
             let end = prepared.end(first);
+            self.dirty.insert(key.clone());
             let id = match self.groups.get_index_of(&key) {
                 Some(id) => id,
                 None => {
@@ -1859,6 +1900,7 @@ impl WindowGroupBy {
         let mut out = Vec::with_capacity(closed.len());
         for (_, serial, key) in closed {
             let group = self.groups.swap_remove(&key).expect("a closing group is open");
+            self.dirty.insert(key.clone());
             out.push(Closed {
                 end: group.end,
                 serial,
@@ -1879,6 +1921,7 @@ impl WindowGroupBy {
                 "a window group given back was already open"
             );
             self.closing.add(window.end, window.serial, &window.row);
+            self.dirty.insert(window.row.clone());
             self.groups.insert(
                 window.row,
                 GroupState {
@@ -1896,42 +1939,52 @@ impl WindowGroupBy {
         emit_closed(&self.schema, closed)
     }
 
-    pub fn snapshot(&mut self) -> Result<Vec<Vec<ScalarValue>>> {
-        let mut rows = Vec::new();
-        let mut order: Vec<usize> = (0..self.groups.len()).collect();
-        order.sort_unstable_by_key(|&at| self.groups.get_index(at).expect("an open group").1.serial);
-        for at in order {
-            let (key, group) = self.groups.get_index_mut(at).expect("an open group");
-            let mut row = key.clone();
-            row.push(ScalarValue::Int64(Some(group.end)));
-            row.extend(self.aggregates.state(&mut group.accumulators)?);
-            rows.push(row);
+    /// Write the groups that changed since the last checkpoint into the ranged table
+    /// `table`: an open group under its state, a closed one deleted. A key is stored under
+    /// its key group and 16-byte key hash; its value starts with its full encoded key,
+    /// then its serial (`u64`), its end (`i64`) and its aggregates' states, each as
+    /// [`state::encode_one`] writes it; numbers are big-endian.
+    pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<u64> {
+        let mut written = 0;
+        for key in std::mem::take(&mut self.dirty) {
+            let encoded = state::encode(&key)?;
+            let stored = stored_key(&encoded);
+            let value = match self.groups.get_mut(&key) {
+                Some(group) => {
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&encoded);
+                    out.extend_from_slice(&group.serial.to_be_bytes());
+                    out.extend_from_slice(&group.end.to_be_bytes());
+                    push_states(&mut out, &self.aggregates.state(&mut group.accumulators)?)?;
+                    Some(out)
+                }
+                None => None,
+            };
+            written += (stored.len() + value.as_ref().map_or(0, Vec::len)) as u64;
+            store.put_ranged(table, stored, value);
         }
-        Ok(rows)
+        Ok(written)
     }
 
-    pub fn restore(&mut self, rows: Vec<Vec<ScalarValue>>) -> Result<()> {
-        let n = self.keys.len();
-        for row in rows {
-            let ScalarValue::Int64(Some(end)) = &row[n] else {
-                bail!("bad window state");
-            };
-            let accumulators = self.aggregates.restore(&row[n + 1..])?;
-            let serial = match self.groups.get(&row[..n].to_vec()) {
-                Some(group) => group.serial,
-                None => {
-                    let serial = self.next_serial;
-                    self.next_serial += 1;
-                    serial
-                }
-            };
-            self.closing.add(*end, serial, &row[..n]);
+    /// Load the open groups of the key groups `groups` from the ranged table `table`.
+    pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
+        let state_types = self.aggregates.all_state_types()?;
+        for (stored, value) in store.scan_ranged(table, groups)? {
+            let mut bytes = value.as_slice();
+            let key = key_from_value(&mut bytes, &self.key_types)?;
+            check_stored_key(&stored, &value[..value.len() - bytes.len()])?;
+            let serial = read_u64(&mut bytes)?;
+            let end = read_u64(&mut bytes)? as i64;
+            let state = read_states(&mut bytes, &state_types)?;
+            ensure!(bytes.is_empty(), "window state of a key is longer than it says");
+            self.closing.add(end, serial, &key);
+            self.next_serial = self.next_serial.max(serial + 1);
             self.groups.insert(
-                row[..n].to_vec(),
+                key,
                 GroupState {
                     serial,
-                    end: *end,
-                    accumulators,
+                    end,
+                    accumulators: self.aggregates.restore(&state)?,
                 },
             );
         }
@@ -1939,47 +1992,63 @@ impl WindowGroupBy {
     }
 }
 
-/// Encode rows of values (all rows the same shape) with Arrow IPC.
-pub fn encode_rows(rows: &[Vec<ScalarValue>]) -> Result<Vec<u8>> {
-    let Some(first) = rows.first() else {
-        return Ok(Vec::new());
-    };
-    let columns = (0..first.len())
-        .map(|c| Ok(ScalarValue::iter_to_array(rows.iter().map(|r| r[c].clone()))?))
-        .collect::<Result<Vec<ArrayRef>>>()?;
-    let schema = Arc::new(Schema::new(
-        columns
-            .iter()
-            .enumerate()
-            .map(|(i, a)| Field::new(format!("c{i}"), a.data_type().clone(), true))
-            .collect::<Vec<_>>(),
-    ));
-    let batch = RecordBatch::try_new(schema.clone(), columns)?;
-    let mut out = Vec::new();
-    let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut out, &schema)?;
-    writer.write(&batch)?;
-    writer.finish()?;
-    drop(writer);
-    Ok(out)
+/// The key a window operator stores a key's windows under: its key group (two bytes,
+/// big-endian) and then the 16-byte hash of its encoded key (the same hash state-table
+/// rows, and so GROUP BY groups, are stored under). One instance's keys stay contiguous.
+fn stored_key(encoded: &[u8]) -> Vec<u8> {
+    let group = u16::try_from(key_group_of_encoded(encoded)).expect("key groups fit two bytes");
+    let mut stored = Vec::with_capacity(2 + 16);
+    stored.extend_from_slice(&group.to_be_bytes());
+    stored.extend_from_slice(&state::key_hash(encoded));
+    stored
 }
 
-pub fn decode_rows(bytes: &[u8]) -> Result<Vec<Vec<ScalarValue>>> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
+/// Read a key's values from the front of a window state value.
+fn key_from_value(bytes: &mut &[u8], key_types: &[DataType]) -> Result<Vec<ScalarValue>> {
+    key_types.iter().map(|t| state::decode_one(bytes, t)).collect()
+}
+
+/// Check that a ranged row's stored key is its value key's key group and key hash.
+fn check_stored_key(stored: &[u8], encoded: &[u8]) -> Result<()> {
+    ensure!(
+        stored.len() == 2 + 16,
+        "a stored window key is not a key group and a 16-byte key hash"
+    );
+    let group = u16::from_be_bytes([stored[0], stored[1]]) as usize;
+    ensure!(
+        group < MAX_KEY_GROUPS && key_group_of_encoded(encoded) == group,
+        "a stored window key is not under its key group"
+    );
+    ensure!(
+        stored[2..] == state::key_hash(encoded),
+        "a stored window key is not its key's hash"
+    );
+    Ok(())
+}
+
+fn push_states(out: &mut Vec<u8>, values: &[ScalarValue]) -> Result<()> {
+    for value in values {
+        state::encode_one(out, value)?;
     }
-    let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(bytes, None).context("read window state")?;
-    let mut rows = Vec::new();
-    for batch in reader {
-        let batch = batch?;
-        for r in 0..batch.num_rows() {
-            rows.push(
-                batch
-                    .columns()
-                    .iter()
-                    .map(|c| ScalarValue::try_from_array(c, r))
-                    .collect::<datafusion::common::Result<_>>()?,
-            );
-        }
-    }
-    Ok(rows)
+    Ok(())
+}
+
+fn read_states(bytes: &mut &[u8], types: &[DataType]) -> Result<Vec<ScalarValue>> {
+    types.iter().map(|t| state::decode_one(bytes, t)).collect()
+}
+
+fn read_u64(bytes: &mut &[u8]) -> Result<u64> {
+    let (head, rest) = bytes
+        .split_first_chunk::<8>()
+        .ok_or_else(|| anyhow!("window state is truncated"))?;
+    *bytes = rest;
+    Ok(u64::from_be_bytes(*head))
+}
+
+fn read_u32(bytes: &mut &[u8]) -> Result<u32> {
+    let (head, rest) = bytes
+        .split_first_chunk::<4>()
+        .ok_or_else(|| anyhow!("window state is truncated"))?;
+    *bytes = rest;
+    Ok(u32::from_be_bytes(*head))
 }

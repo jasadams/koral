@@ -485,6 +485,9 @@ impl Coordinator {
             report.largest_stash = report.largest_stash.max(instance.largest_stash);
             report.largest_resident_stash = report.largest_resident_stash.max(instance.largest_resident_stash);
             report.late_rows += instance.late_rows;
+            report.largest_window_checkpoint_bytes = report
+                .largest_window_checkpoint_bytes
+                .max(instance.largest_window_checkpoint_bytes);
             report.stashed_before_a_trigger += instance.stashed_before_a_trigger;
         }
         tracing::info!(?report, "job stopped");

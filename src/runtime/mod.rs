@@ -127,6 +127,7 @@ pub(crate) struct Report {
     pub largest_resident_stash: usize,
     pub stashed_before_a_trigger: u64,
     pub late_rows: u64,
+    pub largest_window_checkpoint_bytes: u64,
 }
 
 /// Flags every instance may raise and the coordinator reads.

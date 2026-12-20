@@ -102,6 +102,9 @@ pub struct JobReport {
     pub stashed_before_a_trigger: u64,
     /// Rows windows dropped because their window had already closed.
     pub late_rows: u64,
+    /// The most bytes of window state (keys and values, nothing else) one instance wrote
+    /// at one checkpoint.
+    pub largest_window_checkpoint_bytes: u64,
     /// The rows each source instance took, by instance name ("source events @2").
     pub source_rows: BTreeMap<String, u64>,
 }

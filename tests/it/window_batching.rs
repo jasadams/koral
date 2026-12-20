@@ -396,11 +396,26 @@ async fn window_state_after_runs_equals_state_after_a_row_at_a_time() {
             }
             let together = text(&many.process(batch(&events, at..end), &mut store_many).unwrap());
             assert_eq!(together, singly, "{name}: emitted by rows {at}..{end}");
-            // Rows are in the same order, as are the stored arrival numbers.
+            // Rows are in the same order, as are the stored arrival numbers and every
+            // open window's stored key and value.
+            let many_meta = many.snapshot(&mut store_many).unwrap();
+            let one_meta = one.snapshot(&mut store_one).unwrap();
+            assert_eq!(many_meta, one_meta, "{name}: meta after row {end}");
+            store_many.checkpoint(&Default::default(), &many_meta).unwrap();
+            store_one.checkpoint(&Default::default(), &one_meta).unwrap();
+            let ranged = |store: &StateStore| -> Vec<(Vec<u8>, Vec<u8>)> {
+                (0..8)
+                    .flat_map(|i| {
+                        store
+                            .scan_ranged(&format!("window/0.0/{i}"), 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
+                            .unwrap()
+                    })
+                    .collect()
+            };
             assert_eq!(
-                many.snapshot(&mut store_many).unwrap(),
-                one.snapshot(&mut store_one).unwrap(),
-                "{name}: state after row {end}"
+                ranged(&store_many),
+                ranged(&store_one),
+                "{name}: window state after row {end}"
             );
         }
     }

@@ -268,6 +268,11 @@ impl Pipeline {
         self.head().definition_keys()
     }
 
+    /// The bytes of window state the checkpoints wrote since this was last called.
+    pub fn take_window_bytes(&mut self) -> u64 {
+        self.every_stage_mut().map(Stage::take_window_bytes).sum()
+    }
+
     pub fn late_rows(&self) -> u64 {
         self.every_stage().map(Stage::late_rows).sum()
     }
@@ -312,8 +317,8 @@ impl Pipeline {
         self.stages[0].forget_logged();
     }
 
-    /// Write the groups a maintained GROUP BY changed into `store`, and return the window
-    /// state to checkpoint with it.
+    /// Write every operator's changed state into `store` and return the meta values to
+    /// checkpoint with it.
     pub fn snapshot(&mut self, store: &mut StateStore) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
         for stage in self.stages.iter_mut().rev() {
