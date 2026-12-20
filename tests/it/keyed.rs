@@ -396,17 +396,21 @@ async fn a_store_missing_its_instance_watermarks_needs_a_new_state_directory() {
     create_topic(&output, 1).await;
     produce_json(&client, &input, &wave(0, 10)).await;
     let dir = tempfile::tempdir().unwrap();
-    let mut store = StateStore::open(dir.path()).unwrap();
-    let offsets = koral::state::Offsets::from([("events".to_string(), BTreeMap::from([(0, 0)]))]);
-    let meta = [
-        (
-            "koral/key-groups".to_string(),
-            (koral::keygroup::MAX_KEY_GROUPS as u64).to_le_bytes().to_vec(),
-        ),
-        ("koral/parallelism".to_string(), 1u64.to_le_bytes().to_vec()),
-        ("koral/unfinished".to_string(), vec![0]),
-    ];
-    store.checkpoint(&offsets, &meta).unwrap();
+    // A real checkpoint writes the query's definitions, formats and arrivals; remove only
+    // the keyed stage's per-instance watermarks, so everything else about the store is valid.
+    run_at(&count_job(&input, &output, true), dir.path(), 1, 100)
+        .await
+        .unwrap();
+    let store = koral::state::Store::open(dir.path()).unwrap();
+    let offsets = store.offsets().unwrap();
+    let removed: Vec<String> = store
+        .meta_keys("watermarks/")
+        .unwrap()
+        .into_iter()
+        .filter(|key| key.starts_with("watermarks/0.0/1/"))
+        .collect();
+    assert!(!removed.is_empty());
+    store.commit(&[], &offsets, &[], &removed).unwrap();
     drop(store);
     let err = run_at(&count_job(&input, &output, true), dir.path(), 1, 100)
         .await
@@ -935,6 +939,142 @@ async fn a_restart_from_a_parked_checkpoint_recovers_at_the_stored_parallelism_t
     assert_eq!(
         keyed_sink(&client, &output).await,
         keyed_sink(&client, &all_output).await
+    );
+}
+
+/// A join of two calendar GROUP BY sides whose earlier state-table MERGE stages feed
+/// them: the join stage is stage 3, fed by stages 1 and 2 (not by the source), and runs
+/// at one instance per core with two input channels per instance.
+fn join_of_calendar_sides_job(input: &str, output: &str, bounded: bool) -> String {
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    format!(
+        "CREATE TABLE events (u STRING NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+         CREATE TABLE totals (u STRING, n BIGINT, PRIMARY KEY (u) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE STATE TABLE hist_a (u STRING, flag BIGINT, PRIMARY KEY (u));
+         CREATE STATE TABLE hist_b (u STRING, flag BIGINT, PRIMARY KEY (u));
+         CREATE VIEW tagged_a AS MERGE INTO hist_a AS t USING events AS s ON t.u = s.u
+           WHEN MATCHED THEN UPDATE SET flag = 1
+           WHEN NOT MATCHED THEN INSERT (u, flag) VALUES (s.u, 1)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         CREATE VIEW core AS SELECT r.source.u AS u,
+             COUNT(*) FILTER (WHERE CAST(r.source.ts AS DATE) = EVENT_DATE()) AS a
+           FROM tagged_a r WHERE r.source.u <> 'tick' GROUP BY r.source.u;
+         CREATE VIEW tagged_b AS MERGE INTO hist_b AS t USING events AS s ON t.u = s.u
+           WHEN MATCHED THEN UPDATE SET flag = 1
+           WHEN NOT MATCHED THEN INSERT (u, flag) VALUES (s.u, 1)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         CREATE VIEW other AS SELECT r.source.u AS u,
+             COUNT(*) FILTER (WHERE CAST(r.source.ts AS DATE) = EVENT_DATE()) AS b
+           FROM tagged_b r WHERE r.source.u <> 'tick' GROUP BY r.source.u;
+         INSERT INTO totals SELECT c.u, c.a + COALESCE(o.b, 0) AS n
+           FROM core c LEFT JOIN other o ON o.u = c.u;",
+        b = broker()
+    )
+}
+
+static JOIN_STAGE_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static JOIN_STAGE_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hold the commit of a checkpoint that parked the join stage (stage 3 of INSERT 0.0),
+/// so the test can abort the run with that checkpoint as the last committed one.
+fn hold_after_the_join_stage_parked(point: &str) -> anyhow::Result<()> {
+    if point == "parked"
+        && let Some(name) = std::thread::current().name()
+        && name.starts_with("INSERT 0.0 stage 3 @")
+    {
+        JOIN_STAGE_PARKED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if point == "committed"
+        && JOIN_STAGE_PARKED.swap(false, std::sync::atomic::Ordering::SeqCst)
+        && !JOIN_STAGE_COMMITTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    Ok(())
+}
+
+/// A checkpoint cut inside a parked step of a stage fed by earlier keyed stages (not by
+/// the source) must finish that step on restart before reading input, and the restarted
+/// run must give an uninterrupted run's rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_source_fed_stage_restores_its_parked_step_and_drains_it() {
+    let client = Client::new(&broker());
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    let output = topic("totals");
+    create_topic(&output, 1).await;
+    let mut rows: Vec<Value> = (0..12)
+        .map(|u| serde_json::json!({"u": format!("u{u}"), "ts": crate::kafka::iso(D0 + HOUR)}))
+        .collect();
+    rows.push(serde_json::json!({"u": "tick", "ts": crate::kafka::iso(D0 + 24 * HOUR + 3 * HOUR)}));
+    produce_json(&client, &input, &rows).await;
+    let dir = tempfile::tempdir().unwrap();
+    JOIN_STAGE_PARKED.store(false, std::sync::atomic::Ordering::SeqCst);
+    JOIN_STAGE_COMMITTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let script = join_of_calendar_sides_job(&input, &output, false);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&script).await.unwrap();
+    let mut settings = config_at(dir.path(), 2, 3_600_000);
+    settings.chunk_keys = 2;
+    settings.group_cache = 4;
+    settings.hook = Some(hold_after_the_join_stage_parked);
+    let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
+    let started = std::time::Instant::now();
+    while !JOIN_STAGE_COMMITTED.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the join stage did not park and commit a checkpoint"
+        );
+        assert!(!running.is_finished(), "the first run ended early");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    running.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(10), running).await;
+    let _ = stop.send(true);
+    {
+        let store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(store.meta("koral/unfinished").unwrap().unwrap(), vec![1]);
+        let parked: Vec<bool> = (0..2)
+            .map(|p| {
+                store
+                    .meta(&format!("parked/0.0/3/{p}"))
+                    .unwrap()
+                    .is_some_and(|bytes| bytes.first() == Some(&1))
+            })
+            .collect();
+        assert!(parked.iter().any(|p| *p), "no join-stage instance parked: {parked:?}");
+    }
+    // The tick moved the watermark into day 2: every key's calendar counts become zero, so
+    // the restarted job must finish the parked step and write every key's new row.
+    let expected: BTreeMap<String, i64> = (0..12).map(|u| (format!("u{u}"), 0)).collect();
+    stop_calendar_job(&client, &script, dir.path(), 2, &expected).await;
+    // The same rows as an uninterrupted run at one core.
+    let (all_input, all_output) = (topic("events"), topic("totals"));
+    create_topic(&all_input, 1).await;
+    create_topic(&all_output, 1).await;
+    produce_json(&client, &all_input, &rows).await;
+    let again = tempfile::tempdir().unwrap();
+    stop_calendar_job(
+        &client,
+        &join_of_calendar_sides_job(&all_input, &all_output, false),
+        again.path(),
+        1,
+        &expected,
+    )
+    .await;
+    assert_eq!(
+        keyed_sink(&client, &output).await,
+        keyed_sink(&client, &all_output).await,
+        "the restarted run's rows equal an uninterrupted run's"
     );
 }
 

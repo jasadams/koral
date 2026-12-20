@@ -685,15 +685,12 @@ impl Router {
     /// to a group of another is sent as two halves: one removes the key from the group it
     /// leaves, for that group's owner, and one sets it in the group it joins, for that
     /// group's owner. Any other change goes whole to the owner of its group. Returns each
-    /// owner's changes, how many changes were halved, and the nanoseconds spent computing
-    /// the key groups for the changes.
-    pub fn split_updates(&self, updates: Updates, owners: usize) -> Result<(Vec<Updates>, usize, u64)> {
+    /// owner's changes and how many changes were halved.
+    pub fn split_updates(&self, updates: Updates, owners: usize) -> Result<(Vec<Updates>, usize)> {
         let new_columns = self.columns_of(&updates.new)?;
         let old_columns = self.columns_of(&updates.old)?;
-        let started = std::time::Instant::now();
         let new_groups = self.groups_of_keys(&new_columns)?;
         let old_groups = self.groups_of_keys(&old_columns)?;
-        let hash_nanos = started.elapsed().as_nanos() as u64;
         let new_owner: Vec<usize> = new_groups
             .into_iter()
             .map(|group| crate::keygroup::owner(group, owners))
@@ -732,7 +729,7 @@ impl Router {
                 times: take(&updates.times, &at, None)?.as_primitive::<Int64Type>().clone(),
             });
         }
-        Ok((out, halves, hash_nanos))
+        Ok((out, halves))
     }
 }
 

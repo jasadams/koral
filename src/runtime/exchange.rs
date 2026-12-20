@@ -13,15 +13,11 @@ use crate::group::Router;
 use crate::pipeline::{Msg, Rows};
 use anyhow::{Result, bail};
 use crossbeam_channel::Sender;
-use std::time::Instant;
 
-/// Split `rows` between `owners` instances by their key groups, timing only the key-group
-/// computation (encoding and hashing the routing key, not evaluating its expressions).
-fn split_rows(router: &Router, rows: Rows, owners: usize, hash_nanos: &mut u64) -> Result<Vec<Option<Rows>>> {
+/// Split `rows` between `owners` instances by their key groups.
+fn split_rows(router: &Router, rows: Rows, owners: usize) -> Result<Vec<Option<Rows>>> {
     let columns = router.columns_of(&rows.batch)?;
-    let started = Instant::now();
     let groups = router.groups_of_keys(&columns)?;
-    *hash_nanos += started.elapsed().as_nanos() as u64;
     rows.split(&groups, owners)
 }
 
@@ -45,8 +41,6 @@ pub(crate) struct Exchange {
     side: Option<usize>,
     /// Changes sent as two halves, to two owners.
     halves: u64,
-    /// Nanoseconds spent hashing keys to choose instances.
-    hash_nanos: u64,
 }
 
 impl Exchange {
@@ -57,7 +51,6 @@ impl Exchange {
             route,
             side: None,
             halves: 0,
-            hash_nanos: 0,
         }
     }
 
@@ -71,11 +64,6 @@ impl Exchange {
     /// How many changes were sent as two halves.
     pub(crate) fn halves(&self) -> u64 {
         self.halves
-    }
-
-    /// Nanoseconds spent hashing keys on this exchange.
-    pub(crate) fn hash_nanos(&self) -> u64 {
-        self.hash_nanos
     }
 
     fn item(&self, messages: Vec<Msg>) -> Item {
@@ -128,10 +116,7 @@ impl Exchange {
                     Route::Hash(router) | Route::Halves(router) => router,
                     _ => bail!("rows were sent on an edge that does not hash keys"),
                 };
-                for (owner, part) in split_rows(router, rows, owners, &mut self.hash_nanos)?
-                    .into_iter()
-                    .enumerate()
-                {
+                for (owner, part) in split_rows(router, rows, owners)?.into_iter().enumerate() {
                     if let Some(part) = part {
                         parts[owner].push(Msg::Rows(part));
                     }
@@ -141,9 +126,8 @@ impl Exchange {
                 let Route::Halves(router) = &self.route else {
                     bail!("a GROUP BY's changes were sent on an edge that carries rows");
                 };
-                let (split, halves, hash_nanos) = router.split_updates(updates, owners)?;
+                let (split, halves) = router.split_updates(updates, owners)?;
                 self.halves += halves as u64;
-                self.hash_nanos += hash_nanos;
                 for (owner, part) in split.into_iter().enumerate() {
                     if !part.is_empty() {
                         parts[owner].push(Msg::Updates(part));
@@ -192,17 +176,11 @@ pub(crate) struct JoinSourceOut {
     /// One channel to each instance of the join stage, for the sides that feed it
     /// directly (empty if every side goes through a stage of its own).
     join_targets: Vec<Sender<Item>>,
-    /// Nanoseconds spent hashing keys to route rows to join instances.
-    hash_nanos: u64,
 }
 
 impl JoinSourceOut {
     pub(crate) fn new(sides: Vec<SourceSide>, join_targets: Vec<Sender<Item>>) -> JoinSourceOut {
-        JoinSourceOut {
-            sides,
-            join_targets,
-            hash_nanos: 0,
-        }
+        JoinSourceOut { sides, join_targets }
     }
 
     /// How many changes were sent as two halves.
@@ -214,19 +192,6 @@ impl JoinSourceOut {
                 SourceSide::Join(_) => 0,
             })
             .sum()
-    }
-
-    /// Nanoseconds spent hashing keys on this instance's edges.
-    pub(crate) fn hash_nanos(&self) -> u64 {
-        self.hash_nanos
-            + self
-                .sides
-                .iter()
-                .map(|side| match side {
-                    SourceSide::Stage(exchange) => exchange.hash_nanos(),
-                    SourceSide::Join(_) => 0,
-                })
-                .sum::<u64>()
     }
 
     /// Send one batch's side-tagged messages: each side's messages in their order, with
@@ -248,10 +213,7 @@ impl JoinSourceOut {
                                     parts[0].push((side, Msg::Rows(rows)));
                                     continue;
                                 }
-                                for (owner, part) in split_rows(router, rows, owners, &mut self.hash_nanos)?
-                                    .into_iter()
-                                    .enumerate()
-                                {
+                                for (owner, part) in split_rows(router, rows, owners)?.into_iter().enumerate() {
                                     if let Some(part) = part {
                                         parts[owner].push((side, Msg::Rows(part)));
                                     }

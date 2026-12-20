@@ -31,22 +31,17 @@ impl Valve {
         self.watermarks.len() == 1
     }
 
-    /// The lowest of one value per channel over the channels that are not idle. When every
+    /// The instance's watermark: the lowest of the channels that are not idle. When every
     /// channel is idle, the highest, so what they held back is released.
-    pub fn target_for(&self, values: &[i64]) -> i64 {
-        let active = values
+    pub fn instance(&self) -> i64 {
+        let active = self
+            .watermarks
             .iter()
             .zip(&self.idle)
             .filter(|(_, idle)| !**idle)
             .map(|(w, _)| *w)
             .min();
-        active.unwrap_or_else(|| values.iter().copied().max().unwrap_or(i64::MIN))
-    }
-
-    /// The instance's watermark: the lowest of the channels that are not idle. When every
-    /// channel is idle, the highest, so what they held back is released.
-    pub fn instance(&self) -> i64 {
-        self.target_for(&self.watermarks)
+        active.unwrap_or_else(|| self.watermarks.iter().copied().max().unwrap_or(i64::MIN))
     }
 
     /// Channel `c` now has watermark `watermark` (a field set or set back: not necessarily

@@ -194,11 +194,11 @@ realistic example workloads along the way:
   | Calendar GROUP BY (90 days, 10,000,000 events) | 443,381 (1.24) @14.3 | 436,117 (1.32) @13.0 | 1,485,532 (4.93) @12.7 | 1,399,656 (4.74) @12.5 |
 
   Every new run had all 10 of 10 keyed instances taking rows. The key-group hashing cost
-  (`JobReport::key_group_hash_nanos`: encoding and hashing the routing keys in exchanges,
-  excluding evaluating key expressions) was reported separately from the CPU line: 594.2 and
-  574.5 ms (15.4% and 15.2% of steady CPU) for the in-memory GROUP BY; 854.2 and 608.7 ms
-  (24.9% and 17.7%) for the cached GROUP BY; and 591.9 and 589.9 ms (2.1% and 2.1%) for the
-  calendar benchmark. The calendar benchmark also reports the start-up scan time of a
+  (encoding and hashing the routing keys in exchanges, excluding evaluating key
+  expressions) was measured once during these benchmark runs, separately from the CPU
+  line, and is not timed in production: 594.2 and 574.5 ms (15.4% and 15.2% of steady CPU)
+  for the in-memory GROUP BY; 854.2 and 608.7 ms (24.9% and 17.7%) for the cached GROUP BY;
+  and 591.9 and 589.9 ms (2.1% and 2.1%) for the calendar benchmark. The calendar benchmark also reports the start-up scan time of a
   populated calendar schedule: on a restart from a checkpoint holding 100,000 scheduled
   changes (8 partitions, 10 instances) the instances' restore scans (restored one after
   another while the run is built, summed in `JobReport::schedule_scan_nanos`) took 409.48 and

@@ -530,7 +530,6 @@ impl Coordinator {
             report.most_groups_in_memory = report.most_groups_in_memory.max(instance.most_groups_in_memory);
             report.most_pending_writes = report.most_pending_writes.max(instance.most_pending_writes);
             report.half_changes += instance.half_changes;
-            report.key_group_hash_nanos += instance.key_group_hash_nanos;
             report.schedule_scan_nanos += instance.schedule_scan_nanos;
             report.largest_stash = report.largest_stash.max(instance.largest_stash);
             report.largest_resident_stash = report.largest_resident_stash.max(instance.largest_resident_stash);

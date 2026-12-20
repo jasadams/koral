@@ -119,11 +119,9 @@ impl SourceInstance {
                             }
                             if let Some(out) = &insert.out {
                                 run.report.half_changes += out.halves();
-                                run.report.key_group_hash_nanos += out.hash_nanos();
                             }
                             if let Some(out) = &insert.join_out {
                                 run.report.half_changes += out.halves();
-                                run.report.key_group_hash_nanos += out.hash_nanos();
                             }
                         }
                         return Ok(run.report);

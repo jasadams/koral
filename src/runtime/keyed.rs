@@ -211,7 +211,6 @@ impl KeyedInstance {
             Control::Shutdown => {
                 run.report.largest_step_batch = self.segment.largest_step_batch();
                 run.report.half_changes = self.out.as_ref().map_or(0, Exchange::halves);
-                run.report.key_group_hash_nanos = self.out.as_ref().map_or(0, Exchange::hash_nanos);
                 run.report.schedule_scan_nanos = self.segment.restore_scan_nanos();
                 run.report.late_rows = self.segment.late_rows();
                 return Ok(true);

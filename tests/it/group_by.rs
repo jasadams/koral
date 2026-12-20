@@ -699,10 +699,8 @@ mod broker {
             let report = report.unwrap();
             let busy = report.keyed_rows.len();
             let with_rows = report.keyed_rows.values().filter(|n| **n > 0).count();
-            let hash_ms = report.key_group_hash_nanos as f64 / 1e6;
-            let steady_cpu = timed.steady_cpu.map_or(0.0, |cpu| cpu.as_secs_f64() * 1000.0);
             eprintln!(
-                "GROUP BY, cache {cache}, checkpoint every {interval_ms} ms, cores {}: {} events over {keys} keys and 8 partitions in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), steady-state CPU/wall {:.2} (load average {:.1}), key-group hashing {:.1} ms ({:.1}% of steady CPU), {} of {} keyed instances took rows, {} rows written, {} checkpoints",
+                "GROUP BY, cache {cache}, checkpoint every {interval_ms} ms, cores {}: {} events over {keys} keys and 8 partitions in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), steady-state CPU/wall {:.2} (load average {:.1}), {} of {} keyed instances took rows, {} rows written, {} checkpoints",
                 config.cores,
                 report.rows_read,
                 timed.wall,
@@ -712,12 +710,6 @@ mod broker {
                 timed.wall,
                 timed.steady_cores(),
                 timed.load,
-                hash_ms,
-                if steady_cpu > 0.0 {
-                    100.0 * hash_ms / steady_cpu
-                } else {
-                    0.0
-                },
                 with_rows,
                 busy,
                 report.rows_written,

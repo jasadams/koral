@@ -130,9 +130,6 @@ pub(crate) struct Report {
     pub rows_in: u64,
     /// Logged keys a keyed instance re-emitted at start-up.
     pub rows_reemitted: u64,
-    /// Time spent computing key groups to route rows and changes in exchanges (encoding
-    /// and hashing the routing keys), in nanoseconds.
-    pub key_group_hash_nanos: u64,
     /// Time spent scanning calendar schedules at start-up, in nanoseconds.
     pub schedule_scan_nanos: u64,
     pub rows_written: u64,

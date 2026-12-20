@@ -111,15 +111,14 @@ pub struct JobReport {
     /// The rows each keyed instance took in from the stage before it, by instance name.
     pub keyed_rows: BTreeMap<String, u64>,
     /// The rows each keyed instance wrote to its sink, by instance name (only instances
-    /// that wrote a row).
+    /// that wrote a row). Used by `keyed::every_aggregate_kind_is_exact_per_key_at_four_cores_against_one`,
+    /// `keyed::merge_from_a_joined_result_is_exact_per_key_at_four_cores` and
+    /// `keyed::a_stream_sink_fed_by_a_keyed_stage_receives_rows_from_several_sink_instances`.
     pub keyed_written: BTreeMap<String, u64>,
     /// The logged keys each keyed instance re-emitted at start-up, by instance name (only
-    /// instances that re-emitted a key).
+    /// instances that re-emitted a key). Used by
+    /// `keyed::a_reemitted_key_reaches_its_owner_at_four_after_a_restart_from_two`.
     pub keyed_reemitted: BTreeMap<String, u64>,
-    /// Nanoseconds instances spent computing key groups in exchanges (encoding and
-    /// hashing the routing keys, not evaluating their expressions), reported separately
-    /// from the rest of the CPU line.
-    pub key_group_hash_nanos: u64,
     /// Nanoseconds spent restoring calendar schedules at start-up, summed over the
     /// instances (which restore one after another while the run is built).
     pub schedule_scan_nanos: u64,
@@ -1133,13 +1132,7 @@ fn check_state_matches(branches: &[BranchInfo], store: &Store, offsets: &Offsets
         }
     }
     for branch in branches {
-        // Only a source that has taken input can miss events before the first state it
-        // stored; one still at the start of every partition (offset 0) has read nothing
-        // whose events a new stateful query would miss.
-        let consumed = offsets
-            .get(&branch.source)
-            .is_some_and(|parts| parts.values().any(|&offset| offset > 0));
-        if !consumed {
+        if !offsets.contains_key(&branch.source) {
             continue;
         }
         for key in &branch.definitions {
