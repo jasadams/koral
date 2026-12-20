@@ -114,14 +114,20 @@ impl KeyedInstance {
             cut_epoch: 0,
             report: Report::default(),
         };
+        // No input is read before this instance's Control::Drain: a parked step finishes
+        // and its stash runs first, and an upstream instance's drain rows wait in the
+        // channels until then.
+        let mut accepting_input = false;
         loop {
             // Channels with a barrier in are not read until the checkpoint is cut.
             let mut select = crossbeam_channel::Select::new();
             let mut open = Vec::new();
-            for (c, input) in self.inputs.iter().enumerate() {
-                if !run.blocked[c] && !run.closed[c] {
-                    select.recv(input);
-                    open.push(c);
+            if accepting_input {
+                for (c, input) in self.inputs.iter().enumerate() {
+                    if !run.blocked[c] && !run.closed[c] {
+                        select.recv(input);
+                        open.push(c);
+                    }
                 }
             }
             let control_at = select.recv(&self.control);
@@ -136,8 +142,12 @@ impl KeyedInstance {
                 let Ok(control) = operation.recv(&self.control) else {
                     bail!("the coordinator is gone");
                 };
+                let drain = matches!(control, Control::Drain(_));
                 if self.on_control(control, &mut run)? {
                     return Ok(run.report);
+                }
+                if drain {
+                    accepting_input = true;
                 }
                 continue;
             }

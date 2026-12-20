@@ -545,6 +545,35 @@ impl Coordinator {
     }
 }
 
+/// Store one arrival counter per operator: the highest value any instance of its stage
+/// kept at this checkpoint. Arrival numbers order only one key's rows, and a key is on
+/// one instance, so no instance may restart below a number its groups hold.
+fn merge_arrivals(meta: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut highest: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut merged = Vec::with_capacity(meta.len());
+    for (key, value) in meta {
+        let Some(prefix) = key.strip_suffix("/arrivals") else {
+            merged.push((key, value));
+            continue;
+        };
+        let number = i64::from_le_bytes(
+            value
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("an arrival counter is not eight bytes"))?,
+        );
+        let entry = highest.entry(prefix.to_string()).or_insert_with(|| value.clone());
+        let old = i64::from_le_bytes(entry.as_slice().try_into().expect("an arrival counter is eight bytes"));
+        if number > old {
+            *entry = value;
+        }
+    }
+    for (prefix, value) in highest {
+        merged.push((format!("{prefix}/arrivals"), value));
+    }
+    Ok(merged)
+}
+
 /// Commit checkpoint `inflight.epoch` on a thread of its own (which the job's drop joins):
 /// every instance's frozen rows, offsets, partition watermarks and meta values, in one
 /// batch. The result comes back on the channel.
@@ -579,8 +608,21 @@ fn commit(
                         .extend(positions.watermarks);
                 }
             }
+            let mut meta = merge_arrivals(meta)?;
             for (table, partitions) in watermarks {
                 meta.push((format!("watermarks/{table}"), serde_json::to_vec(&partitions)?));
+            }
+            // Drop parked-step markers of instances that no longer exist at this
+            // parallelism: a later restart at a higher parallelism must not see them.
+            let current: std::collections::BTreeSet<String> = meta
+                .iter()
+                .filter(|(key, _)| key.starts_with("parked/"))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in store.meta_keys("parked/")? {
+                if !current.contains(&key) {
+                    removed.push(key);
+                }
             }
             // The store's format and the run's parallelism are recorded in every
             // checkpoint: a store of the old layout is refused, and a switch phase knows
@@ -633,6 +675,24 @@ mod tests {
         );
         assert_eq!(exits[1].1.as_ref().unwrap_err(), "a decode failed");
         assert!(exits[2].1.is_ok());
+    }
+
+    #[test]
+    fn arrival_counters_are_merged_to_the_highest_one_per_operator() {
+        let meta = vec![
+            ("window/0.0/1/arrivals".to_string(), 3i64.to_le_bytes().to_vec()),
+            ("window/0.0/1/arrivals".to_string(), 7i64.to_le_bytes().to_vec()),
+            ("window/0.0/1/arrivals".to_string(), 5i64.to_le_bytes().to_vec()),
+            ("window/0.0/1/format".to_string(), b"4".to_vec()),
+        ];
+        let merged = merge_arrivals(meta).unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                ("window/0.0/1/format".to_string(), b"4".to_vec()),
+                ("window/0.0/1/arrivals".to_string(), 7i64.to_le_bytes().to_vec()),
+            ]
+        );
     }
 
     /// Commit threads are reaped as they end: after any number of checkpoints the job

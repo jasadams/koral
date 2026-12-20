@@ -125,7 +125,7 @@ impl Key {
     }
 }
 
-fn expr_name(expr: &Arc<dyn PhysicalExpr>) -> String {
+pub(crate) fn expr_name(expr: &Arc<dyn PhysicalExpr>) -> String {
     match expr.downcast_ref::<Column>() {
         Some(column) => column.name().to_string(),
         None => expr.to_string(),

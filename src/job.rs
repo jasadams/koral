@@ -855,10 +855,18 @@ async fn run_once(
                 // checkpoint parked that step, since otherwise its upstream's rows for the
                 // stored watermark have not all arrived yet. A bounded source that was
                 // finished and has records again drains by its live watermark.
-                let parked = store
-                    .meta(&format!("parked/{}/{}/{}", info.insert, plan_stage, p))?
-                    .is_some_and(|bytes| bytes.first() == Some(&1));
-                drain.insert(id, if source_fed || parked { stored.or(live) } else { None });
+                let parked = stored_unfinished
+                    && store
+                        .meta(&format!("parked/{}/{}/{}", info.insert, plan_stage, p))?
+                        .is_some_and(|bytes| bytes.first() == Some(&1));
+                drain.insert(
+                    id,
+                    if drains_on_restart(source_fed, stored_unfinished, parked) {
+                        stored.or(live)
+                    } else {
+                        None
+                    },
+                );
                 // Its channels start at the watermark it stored: rows after a restart are
                 // judged against what the uninterrupted run had, not the beginning of time.
                 let start = stored.unwrap_or(i64::MIN);
@@ -1014,6 +1022,14 @@ fn watermark_key(table: &str) -> String {
     format!("watermarks/{table}")
 }
 
+/// Whether a keyed stage instance finishes a step before reading input on restart: a
+/// source-fed stage drains to its stored watermark, and another stage only when the
+/// checkpoint cut a parked step in it. A parked marker from an earlier, clean checkpoint
+/// (or an earlier parallelism) must not make a stage drain early.
+fn drains_on_restart(source_fed: bool, stored_unfinished: bool, parked: bool) -> bool {
+    source_fed || (stored_unfinished && parked)
+}
+
 /// What a state directory records of the run that wrote it: the parallelism it ran at
 /// and whether its last checkpoint holds a parked step (or a stash not yet run).
 #[derive(Debug, Clone, Copy)]
@@ -1136,4 +1152,17 @@ fn check_state_matches(branches: &[BranchInfo], store: &Store, offsets: &Offsets
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clean_checkpoint_ignores_a_stale_parked_marker() {
+        assert!(!drains_on_restart(false, false, true));
+        assert!(drains_on_restart(false, true, true));
+        assert!(!drains_on_restart(false, true, false));
+        assert!(drains_on_restart(true, false, false));
+    }
 }

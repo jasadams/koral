@@ -633,10 +633,10 @@ pub struct Stage {
     /// Which instance of its stage this is, and how many there are: the key groups it owns
     /// are those of [`crate::keygroup::range`], and its stored operator state is its own.
     instance: (usize, usize),
-    /// For a join side whose key columns are listed in another order than the join's key,
-    /// the side key index of each join key, which maps a key to the stage's routing
-    /// key group when its scheduled changes are restored.
-    key_group_order: Option<Vec<usize>>,
+    /// For each GROUP BY of a join side, its key index of each join key in the join's key
+    /// order, which maps the group's key to the stage's routing key group when its
+    /// scheduled changes are restored.
+    key_group_orders: BTreeMap<usize, Vec<usize>>,
     /// Time spent scanning calendar schedules when this stage was restored, in nanoseconds.
     restore_scan_nanos: u64,
     /// A join of continuously updated results: its sides run side by side from the
@@ -1684,7 +1684,7 @@ impl Stage {
             late_rows: 0,
             window_bytes: 0,
             instance: (0, 1),
-            key_group_order: None,
+            key_group_orders: BTreeMap::new(),
             restore_scan_nanos: 0,
             join: builder.join.take(),
             side: false,
@@ -3445,11 +3445,35 @@ impl Stage {
         Ok(Some(group.router().groups_of_keys(&columns)?))
     }
 
-    /// Say how this stage's key columns map to its routing key order (see
-    /// [`crate::keygroup::key_group`]): for a join side whose keys are listed in another
-    /// order than the join's key.
-    pub(crate) fn set_key_group_order(&mut self, order: Vec<usize>) {
-        self.key_group_order = Some(order);
+    /// Say how this join side's JOIN KEY columns map to its routing key order (see
+    /// [`crate::keygroup::key_group`]): for each GROUP BY in the side's stage, record its
+    /// key index of each join key in the join's key order, so an interior GROUP BY whose
+    /// key contains the join key plus other columns restores its schedule by the stage's
+    /// coarsened routing key.
+    pub(crate) fn set_key_group_order(&mut self, join_key_order: Vec<usize>) {
+        let terminal = self.terminal();
+        let Op::Group(group) = &self.ops[terminal] else {
+            unreachable!("a join side ends in a GROUP BY")
+        };
+        let terminal_names: Vec<String> = group.keys().iter().map(physical::expr_name).collect();
+        let join_names: Vec<String> = join_key_order.iter().map(|&i| terminal_names[i].clone()).collect();
+        self.key_group_orders.clear();
+        for i in self.stage_start..self.stage_end {
+            let Op::Group(group) = &self.ops[i] else {
+                continue;
+            };
+            let names: Vec<String> = group.keys().iter().map(physical::expr_name).collect();
+            let order: Vec<usize> = join_names
+                .iter()
+                .map(|name| {
+                    names
+                        .iter()
+                        .position(|own| own == name)
+                        .expect("a join side GROUP BY's key contains the join key")
+                })
+                .collect();
+            self.key_group_orders.insert(i, order);
+        }
     }
 
     /// Nanoseconds this stage spent scanning calendar schedules when restored.
@@ -3515,13 +3539,14 @@ impl Stage {
                 }
                 _ => unreachable!(),
             };
-            out.push((format!("{key}/format"), format.as_bytes().to_vec()));
-            out.push((format!("{key}/definition"), definition.into_bytes()));
-            // Each instance's counter is its own: a restart resumes from the highest.
-            out.push((
-                format!("{key}/arrivals/{}", self.instance.0),
-                next_arrival.to_le_bytes().to_vec(),
-            ));
+            // The format and definition are the operator's single stored values; the
+            // arrival counter is kept as the highest across the stage's instances by the
+            // checkpoint commit.
+            if self.instance.0 == 0 {
+                out.push((format!("{key}/format"), format.as_bytes().to_vec()));
+                out.push((format!("{key}/definition"), definition.into_bytes()));
+            }
+            out.push((format!("{key}/arrivals"), next_arrival.to_le_bytes().to_vec()));
         }
         Ok(out)
     }
@@ -3577,26 +3602,17 @@ impl Stage {
                     self.sink
                 );
             }
-            // The highest of the counters the stored run's instances kept: arrival numbers
-            // order only one key's rows, and a key is on one instance, so no instance may
-            // restart below a number its groups hold.
-            let arrivals = store.meta_keys(&format!("{key}/arrivals/"))?;
-            ensure!(
-                !arrivals.is_empty(),
-                "window state of INSERT INTO {} is incomplete",
-                self.sink
+            // The arrival counter kept across the instances: arrival numbers order only
+            // one key's rows, and a key is on one instance, so no instance may restart
+            // below a number its groups hold.
+            let arrivals = store
+                .meta(&format!("{key}/arrivals"))?
+                .ok_or_else(|| anyhow!("window state of INSERT INTO {} is incomplete", self.sink))?;
+            let next_arrival = i64::from_le_bytes(
+                arrivals
+                    .try_into()
+                    .map_err(|_| anyhow!("window state of INSERT INTO {} is damaged", self.sink))?,
             );
-            let mut next_arrival = 0;
-            for name in arrivals {
-                let bytes = store
-                    .meta(&name)?
-                    .ok_or_else(|| anyhow!("window state of INSERT INTO {} is incomplete", self.sink))?;
-                next_arrival = next_arrival.max(i64::from_le_bytes(
-                    bytes
-                        .try_into()
-                        .map_err(|_| anyhow!("window state of INSERT INTO {} is damaged", self.sink))?,
-                ));
-            }
             // A maintained GROUP BY loads its groups from the store as it meets them, and
             // its scheduled changes now.
             let table = self.group_table(i);
@@ -3614,7 +3630,7 @@ impl Stage {
                 Op::Group(g) => {
                     g.resume_arrivals(next_arrival);
                     let started = std::time::Instant::now();
-                    let order = self.key_group_order.clone();
+                    let order = self.key_group_orders.get(&i).cloned();
                     g.restore(store, &table, self.instance, order.as_deref())?;
                     self.restore_scan_nanos += started.elapsed().as_nanos() as u64;
                 }
@@ -4505,7 +4521,7 @@ impl Builder<'_> {
             late_rows: 0,
             window_bytes: 0,
             instance: (0, 1),
-            key_group_order: None,
+            key_group_orders: BTreeMap::new(),
             restore_scan_nanos: 0,
             join: None,
             side: true,

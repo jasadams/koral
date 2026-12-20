@@ -296,15 +296,39 @@ impl Pipeline {
     }
 
     /// The router of join side `side`'s rows to the join stage's instances: the join key,
-    /// in the join's key order (a side may list its keys in another order).
+    /// in the join's key order (a side may list its keys in another order). Its key
+    /// expressions are taken from the GROUP BY that starts the side's stage: the terminal
+    /// GROUP BY, or a fused interior GROUP BY whose input schema the stage receives.
     pub(crate) fn join_side_router(&self, side: usize) -> Result<crate::group::Router> {
         let join = self.stages[0]
             .join
             .as_ref()
             .ok_or_else(|| anyhow!("INSERT INTO {}: not a join of results", self.sink))?;
         let order = join.side_key_order(side);
-        let group = join.sides[side].group();
-        let keys = order.iter().map(|&i| group.keys()[i].clone()).collect();
+        let side_stage = &join.sides[side];
+        let terminal = side_stage.group();
+        let join_names: Vec<String> = order
+            .iter()
+            .map(|&i| physical::expr_name(&terminal.keys()[i]))
+            .collect();
+        let entry = &side_stage.ops[side_stage.stage_start];
+        let Op::Group(entry_group) = entry else {
+            bail!(
+                "INSERT INTO {}: join side {side} does not begin its stage with a GROUP BY",
+                self.sink
+            )
+        };
+        let names: Vec<String> = entry_group.keys().iter().map(physical::expr_name).collect();
+        let keys = join_names
+            .iter()
+            .map(|name| {
+                let at = names
+                    .iter()
+                    .position(|own| own == name)
+                    .ok_or_else(|| anyhow!("INSERT INTO {}: join side {side} has no key column {name}", self.sink))?;
+                Ok(entry_group.keys()[at].clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(crate::group::Router::new(keys, join.key_types().to_vec()))
     }
 

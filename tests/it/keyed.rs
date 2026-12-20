@@ -564,6 +564,175 @@ async fn a_restart_with_calendar_changes_pending_rescales_exactly() {
     );
 }
 
+/// A join side's interior GROUP BY whose key contains the join key but lists another
+/// column before it restores its calendar schedule by the join key's groups after a
+/// restart: the coarsened stage routes by the join key, so its due entries must be
+/// filtered by that group, not by the interior key's leading column.
+#[tokio::test]
+async fn a_coarsened_interior_group_restores_its_calendar_schedule_by_the_join_key() {
+    let join_calendar_job = |input: &str, output: &str, bounded: bool| {
+        let bounded = if bounded {
+            ", 'scan.bounded.mode' = 'latest-offset'"
+        } else {
+            ""
+        };
+        format!(
+            "CREATE TABLE events (u STRING NOT NULL, page STRING NOT NULL, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE totals (u STRING, n BIGINT, PRIMARY KEY (u) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW pages AS SELECT page, u,
+                 COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS pn
+               FROM events WHERE u <> 'tick' GROUP BY page, u;
+             CREATE VIEW top AS SELECT u, MAX(pn) AS top FROM pages GROUP BY u;
+             CREATE VIEW core AS SELECT u,
+                 COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS cn
+               FROM events WHERE u <> 'tick' GROUP BY u;
+             INSERT INTO totals SELECT c.u, c.cn + COALESCE(t.top, 0)
+               FROM core c LEFT JOIN top t ON t.u = c.u;",
+            b = broker()
+        )
+    };
+    let client = Client::new(&broker());
+    let day1_rows: Vec<Value> = (0..80)
+        .map(|u| serde_json::json!({"u": format!("u{u}"), "page": format!("p{}", u % 3), "ts": crate::kafka::iso(D0 + HOUR)}))
+        .collect();
+    let mut day2_rows: Vec<Value> = (0..80)
+        .filter(|u| u % 2 == 0)
+        .map(|u| serde_json::json!({"u": format!("u{u}"), "page": format!("p{}", u % 3), "ts": crate::kafka::iso(D0 + 24 * HOUR + 2 * HOUR)}))
+        .collect();
+    day2_rows
+        .push(serde_json::json!({"u": "tick", "page": "tick", "ts": crate::kafka::iso(D0 + 24 * HOUR + 3 * HOUR)}));
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    let output = topic("totals");
+    create_topic(&output, 1).await;
+    produce_json(&client, &input, &day1_rows).await;
+    let dir = tempfile::tempdir().unwrap();
+    let expected1: BTreeMap<String, i64> = (0..80).map(|u| (format!("u{u}"), 2)).collect();
+    stop_calendar_job(
+        &client,
+        &join_calendar_job(&input, &output, false),
+        dir.path(),
+        4,
+        &expected1,
+    )
+    .await;
+    produce_json(&client, &input, &day2_rows).await;
+    let expected2: BTreeMap<String, i64> = (0..80)
+        .map(|u| (format!("u{u}"), if u % 2 == 0 { 2 } else { 0 }))
+        .collect();
+    stop_calendar_job(
+        &client,
+        &join_calendar_job(&input, &output, false),
+        dir.path(),
+        3,
+        &expected2,
+    )
+    .await;
+
+    // An uninterrupted run at one core over the same two waves.
+    let (all_input, all_output) = (topic("events"), topic("totals"));
+    create_topic(&all_input, 1).await;
+    create_topic(&all_output, 1).await;
+    let mut all_rows = day1_rows;
+    all_rows.extend(day2_rows);
+    produce_json(&client, &all_input, &all_rows).await;
+    let again = tempfile::tempdir().unwrap();
+    stop_calendar_job(
+        &client,
+        &join_calendar_job(&all_input, &all_output, false),
+        again.path(),
+        1,
+        &expected2,
+    )
+    .await;
+    assert_eq!(
+        keyed_sink(&client, &output).await,
+        keyed_sink(&client, &all_output).await,
+        "each key's row equals the uninterrupted run's"
+    );
+}
+
+/// A fused interior GROUP BY is routed by the join key as evaluated on the rows the
+/// join stage side receives, not by the terminal GROUP BY's column positions in the
+/// interior GROUP BY's output schema.
+#[tokio::test]
+async fn a_coarsened_interior_group_routes_by_the_join_key() {
+    let job = |input: &str, output: &str| {
+        format!(
+            "CREATE TABLE events (k1 STRING NOT NULL, k2 STRING NOT NULL, page STRING NOT NULL)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                     'scan.bounded.mode' = 'latest-offset');
+             CREATE TABLE out (k1 STRING, k2 STRING, c BIGINT, t BIGINT, PRIMARY KEY (k1, k2) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW core AS SELECT k1, k2, COUNT(*) AS c FROM events GROUP BY k1, k2;
+             CREATE VIEW pages AS SELECT page, k2, k1, COUNT(*) AS p FROM events GROUP BY page, k2, k1;
+             CREATE VIEW top AS SELECT k1, k2, MAX(p) AS t FROM pages GROUP BY k1, k2;
+             INSERT INTO out SELECT c.k1, c.k2, c.c, t.t
+               FROM core c LEFT JOIN top t ON t.k1 = c.k1 AND t.k2 = c.k2;",
+            b = broker()
+        )
+    };
+    let rows: Vec<Value> = (0..50)
+        .map(|i| {
+            serde_json::json!({
+                "k1": format!("k{}", i % 10),
+                "k2": format!("v{}", i / 10),
+                "page": format!("p{}", i % 7)
+            })
+        })
+        .collect();
+    let client = Client::new(&broker());
+    let (one_input, one_output) = (topic("events"), topic("out"));
+    create_topic(&one_input, 1).await;
+    create_topic(&one_output, 1).await;
+    produce_json(&client, &one_input, &rows).await;
+    let one_dir = tempfile::tempdir().unwrap();
+    run_at(&job(&one_input, &one_output), one_dir.path(), 1, 50)
+        .await
+        .unwrap();
+    let want = keyed_sink(&client, &one_output).await;
+    let (four_input, four_output) = (topic("events"), topic("out"));
+    create_topic(&four_input, 1).await;
+    create_topic(&four_output, 1).await;
+    produce_json(&client, &four_input, &rows).await;
+    let four_dir = tempfile::tempdir().unwrap();
+    run_at(&job(&four_input, &four_output), four_dir.path(), 4, 50)
+        .await
+        .unwrap();
+    let got = keyed_sink(&client, &four_output).await;
+    assert_eq!(got.len(), 50, "{got:?}");
+    assert!(got.values().all(|row| row["c"] == 1 && row["t"] == 1), "{got:?}");
+    assert_eq!(got, want, "each join key's row equals one core's");
+}
+
+#[tokio::test]
+async fn a_checkpoint_stores_one_highest_arrival_counter() {
+    let client = Client::new(&broker());
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    let output = topic("out");
+    create_topic(&output, 1).await;
+    produce_json(&client, &input, &wave(0, 150)).await;
+    let dir = tempfile::tempdir().unwrap();
+    run_at(&count_job(&input, &output, true), dir.path(), 4, 100)
+        .await
+        .unwrap();
+    let store = StateStore::open(dir.path()).unwrap();
+    let keys = store.meta_keys("window/0.0/1/").unwrap();
+    assert!(keys.iter().any(|k| k == "window/0.0/1/arrivals"), "{keys:?}");
+    assert!(
+        !keys.iter().any(|k| k.starts_with("window/0.0/1/arrivals/")),
+        "{keys:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_reemitted_key_reaches_its_owner_at_four_after_a_restart_from_two() {
     let client = Client::new(&broker());
