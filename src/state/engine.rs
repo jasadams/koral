@@ -3,29 +3,34 @@
 //! Each state table `T` is two keyspaces: `state/T` holds rows under the 16-byte
 //! XXH3-128 hash of their encoded key, and `keys/T` holds each hash to its encoded key
 //! exactly while the row exists. Rows are therefore stored in hash order; the real key
-//! order `scan` returns comes from sorting in memory.
+//! order `scan` returns comes from sorting in memory. A ranged table `T` is one keyspace,
+//! `ranged/T`, holding each row under the key it is given, in key order, so a key-group
+//! range reads and writes only that range.
 //!
 //! Newness is decided only at a checkpoint: `stored_last` remembers the hashes the last
 //! successful commit wrote with a value, and any other key is probed in the committed key
 //! table. Koral is the only writer, so that probe is exact whatever the in-memory history.
 //! A checkpoint is one atomic cross-keyspace batch, synced before it returns.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::fs::File;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::Offsets;
+use super::{Offsets, key_hash};
 
 pub(super) type Hash = [u8; 16];
 
 /// What a checkpoint writes. Rows are real encoded keys: `None` deletes.
 pub(super) struct Changes<'a> {
     /// The rows of every writer: one overlay per instance, which never share a key.
-    pub rows: Vec<&'a super::Overlay>,
+    pub rows: Vec<&'a super::Rows>,
+    /// The rows of the ranged tables, one set per writer, which never share a key.
+    pub ranged: Vec<&'a super::Rows>,
     pub offsets: &'a Offsets,
     pub layouts: &'a HashMap<String, String>,
     pub meta: &'a [(String, Vec<u8>)],
@@ -92,12 +97,9 @@ fn keys_name(table: &str) -> String {
     format!("keys/{table}")
 }
 
-/// XXH3-128 (xxHash 0.8 spec, seed 0, default secret) of the encoded key, big-endian:
-/// a fixed published hash, so stored state never depends on a library's version.
-/// Two keys with one hash would share a row; with n keys the chance is about n²/2^129
-/// (1.5e-21 for a billion keys), so no read checks for it (owner's decision).
-fn key_hash(key: &[u8]) -> Hash {
-    xxhash_rust::xxh3::xxh3_128(key).to_be_bytes()
+/// A ranged table `T` is one keyspace, `ranged/T`, holding rows under their real keys.
+fn ranged_name(table: &str) -> String {
+    format!("ranged/{table}")
 }
 
 /// Refuse a state table name the store cannot use: empty, or too long for a keyspace
@@ -292,6 +294,33 @@ impl Engine {
         Ok(out)
     }
 
+    /// The committed rows of ranged table `table` whose key starts with a key group of
+    /// `groups` (two bytes, big-endian), in key order.
+    pub fn scan_ranged(&self, table: &str, groups: RangeInclusive<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let (first, last) = (*groups.start(), *groups.end());
+        ensure!(
+            first <= last && last <= u16::MAX as usize,
+            "key groups {first}..={last} are not a range of two-byte groups"
+        );
+        let Some(ks) = self.existing(&ranged_name(table))? else {
+            return Ok(Vec::new());
+        };
+        let snapshot = self.db.snapshot();
+        let from = (first as u16).to_be_bytes();
+        let mut out = Vec::new();
+        // The range ends before the first key of the next group, or runs to the end of
+        // the keyspace after the last possible group.
+        let rows = match last.checked_add(1).filter(|next| *next <= u16::MAX as usize) {
+            Some(next) => snapshot.range(&ks, from.to_vec()..(next as u16).to_be_bytes().to_vec()),
+            None => snapshot.range(&ks, from.to_vec()..),
+        };
+        for row in rows {
+            let (key, value) = row.into_inner()?;
+            out.push((key.to_vec(), value.to_vec()));
+        }
+        Ok(out)
+    }
+
     /// The batch a checkpoint of `changes` writes, and the hashes it writes with a value
     /// per table. Changes nothing in the engine (it may create empty key spaces).
     pub fn checkpoint_batch(&self, changes: &Changes) -> Result<(OwnedWriteBatch, HashMap<String, HashSet<Hash>>)> {
@@ -335,6 +364,31 @@ impl Engine {
                 }
             }
             wrote.entry(table.clone()).or_default().extend(hashes);
+        }
+        for (table, rows) in changes.ranged.iter().copied().flatten() {
+            if rows.is_empty() {
+                continue;
+            }
+            check_table_name(table)?;
+            let ranged = self.create(&ranged_name(table))?;
+            for (key, value) in rows {
+                // No key may be empty: fjall refuses one.
+                if key.is_empty() {
+                    bail!("a key of ranged state table {table} is empty; the state store needs a key");
+                }
+                check_len(&format_args!("a key of ranged state table {table}"), key.len(), MAX_KEY)?;
+                match value {
+                    None => batch.remove(&ranged, key.as_slice()),
+                    Some(value) => {
+                        check_len(
+                            &format_args!("a row of ranged state table {table}"),
+                            value.len(),
+                            MAX_VALUE,
+                        )?;
+                        batch.insert(&ranged, key.as_slice(), value.as_slice());
+                    }
+                }
+            }
         }
         if !changes.offsets.is_empty() {
             let ks = self.create(OFFSETS)?;
@@ -436,6 +490,13 @@ impl Engine {
             *bytes.entry(state_name(table)).or_default() += state;
             *bytes.entry(keys_name(table)).or_default() += keys;
         }
+        for (table, rows) in changes.ranged.iter().copied().flatten() {
+            let ranged: u64 = rows
+                .iter()
+                .map(|(key, value)| (key.len() + value.as_ref().map_or(0, |value| value.len())) as u64)
+                .sum();
+            *bytes.entry(ranged_name(table)).or_default() += ranged;
+        }
         if !changes.offsets.is_empty() {
             let offsets: u64 = changes
                 .offsets
@@ -476,7 +537,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    type Rows = HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>;
+    use crate::state::Rows;
 
     fn changes<'a>(
         rows: &'a Rows,
@@ -486,6 +547,7 @@ mod tests {
     ) -> Changes<'a> {
         Changes {
             rows: vec![rows],
+            ranged: vec![],
             offsets,
             layouts,
             meta,
@@ -546,6 +608,70 @@ mod tests {
         assert_eq!(
             key_hash(&[3, 0, 0, 0, 0, 0, 0, 0, 42]),
             0xdd27f3cf9f9bfb0f1b3ab5a5c638d317_u128.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn a_ranged_table_reads_back_only_the_key_groups_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let key = |group: u16, rest: u8| {
+            let mut key = group.to_be_bytes().to_vec();
+            key.push(rest);
+            key
+        };
+        let written: Rows = HashMap::from([(
+            "w".to_string(),
+            [(0, 1), (0, 2), (5, 1), (6, 1), (32_767, 9)]
+                .into_iter()
+                .map(|(group, rest)| (key(group, rest), Some(vec![rest])))
+                .collect(),
+        )]);
+        let (offsets, layouts, rows) = (Offsets::new(), HashMap::new(), Rows::new());
+        let commit = |engine: &Engine, ranged: &Rows| {
+            engine
+                .commit(&Changes {
+                    rows: vec![&rows],
+                    ranged: vec![ranged],
+                    offsets: &offsets,
+                    layouts: &layouts,
+                    meta: &[],
+                    meta_removed: &[],
+                })
+                .unwrap()
+        };
+        commit(&engine, &written);
+        drop(engine);
+        let engine = reopen(dir.path());
+        let keys = |groups| {
+            engine
+                .scan_ranged("w", groups)
+                .unwrap()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(0..=32_767),
+            vec![key(0, 1), key(0, 2), key(5, 1), key(6, 1), key(32_767, 9)]
+        );
+        assert_eq!(keys(0..=4), vec![key(0, 1), key(0, 2)]);
+        assert_eq!(keys(5..=5), vec![key(5, 1)]);
+        assert_eq!(keys(6..=32_767), vec![key(6, 1), key(32_767, 9)]);
+        assert_eq!(keys(7..=32_766), Vec::<Vec<u8>>::new());
+        assert_eq!(keys(65_535..=65_535), Vec::<Vec<u8>>::new());
+        assert!(engine.scan_ranged("never", 0..=10).unwrap().is_empty());
+        assert!(!engine.db.keyspace_exists("ranged/never"));
+        assert!(engine.scan_ranged("w", RangeInclusive::new(3, 2)).is_err());
+        // A delete removes the row and another write replaces one.
+        let changed: Rows = HashMap::from([(
+            "w".to_string(),
+            HashMap::from([(key(5, 1), None), (key(0, 1), Some(vec![42]))]),
+        )]);
+        commit(&engine, &changed);
+        assert_eq!(
+            engine.scan_ranged("w", 0..=5).unwrap(),
+            vec![(key(0, 1), vec![42]), (key(0, 2), vec![2])]
         );
     }
 
