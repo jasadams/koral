@@ -39,15 +39,61 @@ pub(super) struct Changes<'a> {
     pub meta_removed: &'a [String],
 }
 
+/// The store database; in tests, every read through it is counted.
+#[cfg(test)]
+struct Db {
+    inner: Database,
+    reads: AtomicU64,
+}
+
+#[cfg(test)]
+impl Db {
+    fn keyspace_exists(&self, name: &str) -> bool {
+        self.inner.keyspace_exists(name)
+    }
+
+    fn keyspace(&self, name: &str, create_options: impl FnOnce() -> KeyspaceCreateOptions) -> fjall::Result<Keyspace> {
+        self.inner.keyspace(name, create_options)
+    }
+
+    fn snapshot(&self) -> fjall::Snapshot {
+        self.note_read();
+        self.inner.snapshot()
+    }
+
+    fn batch(&self) -> OwnedWriteBatch {
+        self.inner.batch()
+    }
+
+    fn persist(&self, mode: PersistMode) -> fjall::Result<()> {
+        self.inner.persist(mode)
+    }
+
+    fn note_read(&self) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(test))]
+type Db = Database;
+
+#[cfg(test)]
+fn wrap_db(db: Database) -> Db {
+    Db {
+        inner: db,
+        reads: AtomicU64::new(0),
+    }
+}
+
 pub(super) struct Engine {
-    db: Database,
+    db: Db,
     /// What commits remember. Instances read the engine from their own threads while the
     /// coordinator commits, one commit at a time.
     commits: Mutex<Commits>,
-    /// Committed reads made through this engine, for tests that assert a checkpoint reads
-    /// nothing back from the store.
-    #[cfg(test)]
-    reads: AtomicU64,
 }
 
 #[derive(Default)]
@@ -178,24 +224,24 @@ impl Engine {
         let db = Database::builder(&path)
             .open()
             .with_context(|| format!("open the state store {}", path.display()))?;
+        #[cfg(test)]
+        let db = wrap_db(db);
         Ok(Engine {
             db,
             commits: Mutex::new(Commits::default()),
-            #[cfg(test)]
-            reads: AtomicU64::new(0),
         })
     }
 
-    /// Count one read of the committed store; exists only in tests.
+    /// Count one read of a committed keyspace; exists only in tests.
     #[cfg(test)]
     fn note_read(&self) {
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.db.note_read();
     }
 
     /// How many committed-store reads this engine has made; exists only in tests.
     #[cfg(test)]
     pub(super) fn reads(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
+        self.db.reads()
     }
 
     /// The keyspace `name` if it exists; never creates one.
@@ -222,8 +268,6 @@ impl Engine {
             return Ok(Offsets::new());
         };
         let snapshot = self.db.snapshot();
-        #[cfg(test)]
-        self.note_read();
         let mut offsets = Offsets::new();
         for entry in snapshot.iter(&ks) {
             let (source, value) = entry.into_inner()?;
@@ -259,8 +303,6 @@ impl Engine {
             return Ok(Vec::new());
         };
         let snapshot = self.db.snapshot();
-        #[cfg(test)]
-        self.note_read();
         let mut out = Vec::new();
         for entry in snapshot.prefix(&ks, prefix) {
             out.push(String::from_utf8(entry.key()?.to_vec())?);
@@ -289,8 +331,6 @@ impl Engine {
         entries.sort_unstable_by_key(|entry| entry.0);
         let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
         for (hash, i) in entries {
-            #[cfg(test)]
-            self.note_read();
             values[i] = snapshot.get(&ks, hash)?.map(|value| value.to_vec());
         }
         Ok(values)
@@ -298,11 +338,12 @@ impl Engine {
 
     /// Committed rows with their real keys, sorted by real key.
     pub fn scan(&self, table: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let snapshot = self.db.snapshot();
         let state = self.existing(&state_name(table))?;
         let keys = self.existing(&keys_name(table))?;
-        #[cfg(test)]
-        self.note_read();
+        if state.is_none() && keys.is_none() {
+            return Ok(Vec::new());
+        }
+        let snapshot = self.db.snapshot();
         let mut rows = state.iter().flat_map(|ks| snapshot.iter(ks));
         let mut saved = keys.iter().flat_map(|ks| snapshot.iter(ks));
         let mut out = Vec::new();
@@ -336,8 +377,6 @@ impl Engine {
             return Ok(Vec::new());
         };
         let snapshot = self.db.snapshot();
-        #[cfg(test)]
-        self.note_read();
         let from = (first as u16).to_be_bytes();
         let mut out = Vec::new();
         // The range ends before the first key of the next group, or runs to the end of
@@ -651,6 +690,16 @@ mod tests {
             engine.reads() - before,
             0,
             "a checkpoint read committed keys back from the store"
+        );
+        let before_get = engine.reads();
+        assert_eq!(engine.get("t", b"k").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(engine.reads() - before_get, 1, "a point read is counted");
+        let before_missing = engine.reads();
+        assert!(engine.scan("never").unwrap().is_empty());
+        assert_eq!(
+            engine.reads() - before_missing,
+            0,
+            "a missing table is not a store read"
         );
     }
 
