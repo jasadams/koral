@@ -1507,26 +1507,35 @@ mod tests {
     }
 
     #[test]
-    fn an_update_of_a_key_the_last_checkpoint_wrote_writes_the_row_only() {
+    fn an_update_writes_its_row_and_key_blindly_and_keeps_the_stored_key() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
         store.checkpoint(&Offsets::new(), &[]).unwrap();
         store.put("t", b"k".to_vec(), Some(b"v2".to_vec()));
-        assert_eq!(store.batch_len(), 1);
+        assert_eq!(store.batch_len(), 2);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        drop(store);
+        let store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(store.get("t", b"k").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(store.scan("t").unwrap(), vec![(b"k".to_vec(), b"v2".to_vec())]);
     }
 
     #[test]
-    fn an_update_after_a_reopen_writes_the_row_only() {
+    fn an_update_after_a_reopen_blindly_rewrites_the_key_and_restarts_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
         store.checkpoint(&Offsets::new(), &[]).unwrap();
         drop(store);
-        // `stored_last` is empty after open, so this probes the committed key table.
         let mut store = StateStore::open(dir.path()).unwrap();
         store.put("t", b"k".to_vec(), Some(b"v2".to_vec()));
-        assert_eq!(store.batch_len(), 1);
+        assert_eq!(store.batch_len(), 2);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        drop(store);
+        let store = StateStore::open(dir.path()).unwrap();
+        assert_eq!(store.get("t", b"k").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(store.scan("t").unwrap(), vec![(b"k".to_vec(), b"v2".to_vec())]);
     }
 
     #[test]
@@ -1542,14 +1551,14 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_key_deleted_and_put_again_in_one_interval_writes_the_row_only() {
+    fn a_stored_key_deleted_and_put_again_in_one_interval_rewrites_the_row_and_key() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         store.put("t", b"k".to_vec(), Some(b"v".to_vec()));
         store.checkpoint(&Offsets::new(), &[]).unwrap();
         store.put("t", b"k".to_vec(), None);
         store.put("t", b"k".to_vec(), Some(b"v2".to_vec()));
-        assert_eq!(store.batch_len(), 1);
+        assert_eq!(store.batch_len(), 2);
         store.checkpoint(&Offsets::new(), &[]).unwrap();
         drop(store);
         let store = StateStore::open(dir.path()).unwrap();
