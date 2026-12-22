@@ -2,6 +2,7 @@
 //!
 //! The broker tests need KORAL_TEST_BROKER set to a Kafka-compatible broker.
 
+mod allocator;
 mod arrival_order;
 mod audit;
 mod calendar;

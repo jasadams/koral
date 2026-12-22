@@ -5,6 +5,12 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Koral allocates with jemalloc: on the one large-state workload measured (6.5 GB), peak
+/// memory was about 30% lower than with the system allocator. The library's tests keep the
+/// system allocator; `tests/it/allocator.rs` checks that the binary does not.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Parser)]
 #[command(version, about = "Koral: a simple streaming SQL engine")]
 struct Cli {

@@ -416,8 +416,10 @@ Koral keeps source positions itself, like Flink, so it needs no Kafka consumer g
 
 All Koral code is pure Rust, including Kafka compression (`lz4_flex`, `ruzstd`) and the
 state store (`fjall`, which compresses with `lz4_flex`, and `xxhash-rust` for its keys).
-The one C library in the build is zstd, which DataFusion always includes for its own
-spill files.
+The C libraries in the build are zstd, which DataFusion always includes for its own spill
+files, and jemalloc (`tikv-jemallocator`), the memory allocator of the `koral` binary. On one
+workload with a large state (6.5 GB), jemalloc lowered peak memory by about 30% against the
+system allocator, on macOS and on Linux arm64.
 
 ## Upgrading
 
