@@ -77,6 +77,15 @@ pub(crate) struct RuntimeJoin {
     pub join: Pipeline,
 }
 
+/// Whose work a step's sort holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sorting {
+    /// One operator of the stage at a depth.
+    Operator { depth: usize, op: usize },
+    /// Each side's last operator with timers, at a join.
+    Join,
+}
+
 /// The executor of one INSERT.
 pub struct Pipeline {
     pub source: String,
@@ -95,7 +104,7 @@ pub struct Pipeline {
     /// The step in progress (to which watermark, from which), kept across a park.
     step: Option<(i64, i64)>,
     /// The sort the step in progress is reading, with the stage and operator it is of.
-    sort: Option<(usize, usize, StepSort)>,
+    sort: Option<(Sorting, StepSort)>,
     /// The same for each join side's lane.
     lane_steps: Vec<Option<(i64, i64)>>,
     /// What the last step message reported back: the watermark the step began from.
@@ -294,7 +303,7 @@ impl Pipeline {
         self.stages.last().expect("a stage").logged_key_groups(keys)
     }
 
-    /// Nanoseconds this stage spent scanning calendar schedules when restored.
+    /// Nanoseconds this stage spent reading its timers' heads when restored.
     pub(crate) fn restore_scan_nanos(&self) -> u64 {
         self.every_stage().map(Stage::restore_scan_nanos).sum()
     }
@@ -704,45 +713,80 @@ impl Pipeline {
     /// Sort the due work of operator `op` of the stage at `depth` by result key, or go on
     /// with the sort a parked step was reading. Says whether there is any.
     pub(crate) fn sort(&mut self, depth: usize, op: usize, watermark: i64, store: &mut StateStore) -> Result<bool> {
-        if matches!(&self.sort, Some((d, o, _)) if (*d, *o) == (depth, op)) {
+        let sorting = Sorting::Operator { depth, op };
+        if matches!(&self.sort, Some((held, _)) if *held == sorting) {
             return Ok(true);
         }
-        let stage = &mut self.stages[depth];
+        let stage = &self.stages[depth];
         let name = format!("{}/sort/{}", stage.op_table(op), stage.instance.0);
-        let mut reader = stage.due_reader(op, watermark, store)?;
-        let mut sort: Option<StepSort> = None;
-        loop {
-            let (timers, keys) = stage.result_keys(op, &mut reader, store)?;
-            if timers.is_empty() {
-                break;
-            }
-            let sort = match &mut sort {
-                Some(sort) => sort,
-                None => sort.insert(StepSort::begin(name.clone(), store)?),
-            };
-            sort.add(store, 0, keys.iter().map(|key| &key[..]).zip(&timers))?;
-        }
+        let mut sort = None;
+        self.add_to_sort(None, depth, op, watermark, store, &name, &mut sort)?;
         let Some(sort) = sort else {
             return Ok(false);
         };
-        self.sort = Some((depth, op, sort));
+        self.sort = Some((sorting, sort));
         Ok(true)
+    }
+
+    /// Add to `sort` (starting it, in the scratch table `name`, with the first) the due
+    /// timers of operator `op`: of the stage at `depth`, or of join side `side`, whose
+    /// result keys are then put in the join's key order.
+    #[allow(clippy::too_many_arguments)]
+    fn add_to_sort(
+        &mut self,
+        side: Option<usize>,
+        depth: usize,
+        op: usize,
+        watermark: i64,
+        store: &mut StateStore,
+        name: &str,
+        sort: &mut Option<StepSort>,
+    ) -> Result<()> {
+        let tag = side.map_or(0, |side| (side as u32) << 16 | op as u32);
+        let mut reader = self.stages[depth]
+            .lane_owner(side, op)
+            .due_reader(op, watermark, store)?;
+        loop {
+            let (timers, mut keys) = self.stages[depth]
+                .lane_owner(side, op)
+                .result_keys(op, &mut reader, store)?;
+            if timers.is_empty() {
+                return Ok(());
+            }
+            if let Some(side) = side {
+                let join = self.stages[depth].join.as_ref().expect("a join");
+                keys = join.join_keys(side, &keys)?.into_iter().map(Key::from).collect();
+            }
+            let sort = match sort {
+                Some(sort) => sort,
+                None => sort.insert(StepSort::begin(name.to_string(), store)?),
+            };
+            sort.add(store, tag, keys.iter().map(|key| &key[..]).zip(&timers))?;
+        }
+    }
+
+    /// The timers of the next `chunk_keys` result keys of the sort, which is dropped when
+    /// there are none left.
+    fn sorted(&mut self, chunk_keys: usize, store: &mut StateStore) -> Result<Vec<(u32, Timer)>> {
+        let Some((_, sort)) = &mut self.sort else {
+            bail!("a step's sort is gone");
+        };
+        let rows = sort.next(store, chunk_keys)?;
+        if rows.is_empty()
+            && let Some((_, sort)) = self.sort.take()
+        {
+            sort.finish(store)?;
+        }
+        Ok(rows)
     }
 
     /// The next chunk of the sort [`Self::sort`] made, or `None` when it is done.
     pub(crate) fn sorted_chunk(&mut self, depth: usize, op: usize, store: &mut StateStore) -> Result<Option<Work>> {
-        let chunk_keys = self.stages[depth].chunk_keys;
-        let Some((d, o, sort)) = &mut self.sort else {
-            bail!("a step's sort is gone");
-        };
-        ensure!((*d, *o) == (depth, op), "a step's sort is of another operator");
-        let timers = sort.next(store, chunk_keys)?;
-        if timers.is_empty() {
-            if let Some((_, _, sort)) = self.sort.take() {
-                sort.finish(store)?;
-            }
-            return Ok(None);
-        }
+        ensure!(
+            matches!(&self.sort, Some((held, _)) if *held == Sorting::Operator { depth, op }),
+            "a step's sort is of another operator"
+        );
+        let timers = self.sorted(self.stages[depth].chunk_keys, store)?;
         let timers = timers.into_iter().map(|(_, timer)| timer).collect();
         self.stages[depth].work_of(op, timers, store)
     }
@@ -825,39 +869,17 @@ impl Pipeline {
     ) -> Result<Option<Vec<(usize, usize, Work)>>> {
         if self.sort.is_none() {
             let name = format!("join/{}/sort/{}", self.insert, self.stages[0].instance.0);
-            let mut sort: Option<StepSort> = None;
-            for &(s, i) in last {
-                let tag = (s as u32) << 16 | i as u32;
-                let mut reader = self.stages[0].lane_owner(Some(s), i).due_reader(i, watermark, store)?;
-                loop {
-                    let (timers, keys) = self.stages[0]
-                        .lane_owner(Some(s), i)
-                        .result_keys(i, &mut reader, store)?;
-                    if timers.is_empty() {
-                        break;
-                    }
-                    let keys = self.stages[0].join.as_ref().expect("a join").join_keys(s, &keys)?;
-                    let sort = match &mut sort {
-                        Some(sort) => sort,
-                        None => sort.insert(StepSort::begin(name.clone(), store)?),
-                    };
-                    sort.add(store, tag, keys.iter().map(|key| &key[..]).zip(&timers))?;
-                }
+            let mut sort = None;
+            for &(side, op) in last {
+                self.add_to_sort(Some(side), 0, op, watermark, store, &name, &mut sort)?;
             }
             let Some(sort) = sort else {
                 return Ok(None);
             };
-            self.sort = Some((usize::MAX, usize::MAX, sort));
+            self.sort = Some((Sorting::Join, sort));
         }
-        let chunk_keys = self.stages[0].chunk_keys;
-        let Some((_, _, sort)) = &mut self.sort else {
-            bail!("a step's sort is gone");
-        };
-        let rows = sort.next(store, chunk_keys)?;
+        let rows = self.sorted(self.stages[0].chunk_keys, store)?;
         if rows.is_empty() {
-            if let Some((_, _, sort)) = self.sort.take() {
-                sort.finish(store)?;
-            }
             return Ok(None);
         }
         let mut by_operator: BTreeMap<u32, Vec<Timer>> = BTreeMap::new();

@@ -48,8 +48,8 @@ pub struct JobConfig {
     pub checkpoint_interval: Duration,
     /// The state store's tuning settings; see the type for what one not given means.
     pub state_store: crate::state::options::StateStoreOptions,
-    /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
-    /// changed since the last checkpoint; the rest stay in the state store. Divided among
+    /// Keys of a continuously updated GROUP BY, or of a window, kept in memory, at most,
+    /// beyond those changed since the last checkpoint; the rest stay in the state store. Divided among
     /// the instances of a stage that runs on every core (at least one each).
     pub group_cache: usize,
     /// How many cores the job may use: the chunks of one fetch decoded at once, the source
@@ -122,7 +122,7 @@ pub struct JobReport {
     /// instances that re-emitted a key). Used by
     /// `keyed::a_reemitted_key_reaches_its_owner_at_four_after_a_restart_from_two`.
     pub keyed_reemitted: BTreeMap<String, u64>,
-    /// Nanoseconds spent restoring calendar schedules at start-up, summed over the
+    /// Nanoseconds spent reading the timer heads of calendar GROUP BYs at start-up, summed over the
     /// instances (which restore one after another while the run is built).
     pub schedule_scan_nanos: u64,
 }

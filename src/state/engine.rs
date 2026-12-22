@@ -15,12 +15,11 @@
 //! cross-keyspace batch, synced before it returns; the key is written unconditionally like
 //! the row, since a blind write is cheaper than probing whether it already exists.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs::File;
-use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Mutex;
 #[cfg(test)]
@@ -316,11 +315,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Empty the scratch table `table`.
+    /// Empty the scratch table `table`, by dropping its keyspace (a later write makes it
+    /// again). A keyspace cleared in place instead would keep fjall from deleting the
+    /// journals sealed while it held rows, until it is written and flushed again.
     pub fn clear_scratch(&self, table: &str) -> Result<()> {
         let name = scratch_name(table);
         if let Some(keyspace) = self.existing(&name)? {
-            keyspace.clear().with_context(|| format!("clear keyspace {name}"))?;
+            self.db
+                .delete_keyspace(keyspace)
+                .with_context(|| format!("drop the scratch keyspace {name}"))?;
+            let mut commits = self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            commits.pending.remove(&name);
         }
         Ok(())
     }
@@ -349,14 +354,25 @@ impl Engine {
         batch.commit().with_context(|| format!("write keyspace {name}"))?;
         // Sealed memtables flush to disk, so a large sort is not held in memory.
         let mut commits = self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let pending = commits.pending.entry(name.clone()).or_default();
-        *pending += bytes;
-        if *pending >= ROTATE_BYTES {
-            *pending = 0;
-            keyspace
-                .rotate_memtable()
-                .with_context(|| format!("rotate the memtable of {name}"))?;
+        self.note_written(&mut commits, name, bytes)
+    }
+
+    /// Count `bytes` written to keyspace `name`, and rotate its memtable once those since
+    /// its last rotation reach [`ROTATE_BYTES`].
+    fn note_written(&self, commits: &mut Commits, name: String, bytes: u64) -> Result<()> {
+        let pending = commits.pending.get(&name).copied().unwrap_or(0) + bytes;
+        if pending < ROTATE_BYTES {
+            commits.pending.insert(name, pending);
+            return Ok(());
         }
+        let keyspace = self
+            .existing(&name)
+            .with_context(|| format!("open keyspace {name} to rotate its memtable"))?
+            .ok_or_else(|| anyhow!("keyspace {name} is missing while rotating its memtable"))?;
+        keyspace
+            .rotate_memtable()
+            .with_context(|| format!("rotate the memtable of keyspace {name}"))?;
+        commits.pending.insert(name, 0);
         Ok(())
     }
 
@@ -514,33 +530,6 @@ impl Engine {
         Ok(out)
     }
 
-    /// The committed rows of ranged table `table` whose key starts with a key group of
-    /// `groups` (two bytes, big-endian), in key order.
-    pub fn scan_ranged(&self, table: &str, groups: RangeInclusive<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let (first, last) = (*groups.start(), *groups.end());
-        ensure!(
-            first <= last && last <= u16::MAX as usize,
-            "key groups {first}..={last} are not a range of two-byte groups"
-        );
-        let Some(ks) = self.existing(&ranged_name(table))? else {
-            return Ok(Vec::new());
-        };
-        let snapshot = self.db.snapshot();
-        let from = (first as u16).to_be_bytes();
-        let mut out = Vec::new();
-        // The range ends before the first key of the next group, or runs to the end of
-        // the keyspace after the last possible group.
-        let rows = match last.checked_add(1).filter(|next| *next <= u16::MAX as usize) {
-            Some(next) => snapshot.range(&ks, from.to_vec()..(next as u16).to_be_bytes().to_vec()),
-            None => snapshot.range(&ks, from.to_vec()..),
-        };
-        for row in rows {
-            let (key, value) = row.into_inner()?;
-            out.push((key.to_vec(), value.to_vec()));
-        }
-        Ok(out)
-    }
-
     /// The committed rows of ranged table `table` under these keys, in one read, in the
     /// caller's order. Probing in key order walks the keyspace forwards.
     pub fn get_ranged_many(&self, table: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -557,30 +546,31 @@ impl Engine {
         Ok(values)
     }
 
-    /// At most `limit` committed rows of ranged table `table` whose key is at least `from`
-    /// and below `to` (no upper bound for `None`), in key order. It reads nothing outside
-    /// the range, and no more rows than it returns.
-    pub fn range_ranged(
+    /// Visit the committed rows of ranged table `table` whose key is at least `from` and
+    /// below `to` (no upper bound for `None`), in key order, in one read, until `visit`
+    /// says to stop. It reads nothing outside the range or past where it stops.
+    pub fn walk_ranged(
         &self,
         table: &str,
         from: &[u8],
         to: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        mut visit: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<()> {
         let Some(ks) = self.existing(&ranged_name(table))? else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let snapshot = self.db.snapshot();
         let rows = match to {
             Some(to) => snapshot.range(&ks, from.to_vec()..to.to_vec()),
             None => snapshot.range(&ks, from.to_vec()..),
         };
-        let mut out = Vec::new();
-        for row in rows.take(limit) {
+        for row in rows {
             let (key, value) = row.into_inner()?;
-            out.push((key.to_vec(), value.to_vec()));
+            if !visit(&key, &value) {
+                break;
+            }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The batch a checkpoint of `changes` writes. Changes nothing in the engine (it may
@@ -690,32 +680,8 @@ impl Engine {
             .context("sync the checkpoint to disk")?;
         let mut commits = self.commits.lock().expect("the commit bookkeeping lock");
         for (name, bytes) in self.written_bytes(changes) {
-            let pending = *commits.pending.entry(name.clone()).or_default() + bytes;
-            if pending < ROTATE_BYTES {
-                commits.pending.insert(name, pending);
-                continue;
-            }
-            let keyspace = self
-                .existing(&name)
-                .with_context(|| {
-                    format!(
-                        "the checkpoint was committed and synced, but opening keyspace \
-                         {name} to rotate its memtable failed"
-                    )
-                })?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "the checkpoint was committed and synced, but keyspace {name} is \
-                         missing while rotating its memtable"
-                    )
-                })?;
-            keyspace.rotate_memtable().with_context(|| {
-                format!(
-                    "the checkpoint was committed and synced, but rotating the memtable \
-                     of keyspace {name} failed"
-                )
-            })?;
-            commits.pending.insert(name, 0);
+            self.note_written(&mut commits, name, bytes)
+                .context("the checkpoint was committed and synced, but rotating a memtable failed")?;
         }
         Ok(())
     }
@@ -786,6 +752,7 @@ mod options_tests;
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::ops::RangeInclusive;
     use std::path::Path;
 
     use crate::state::Rows;
@@ -931,10 +898,20 @@ mod tests {
         commit(&engine, &written);
         drop(engine);
         let engine = reopen(dir.path());
-        let keys = |groups| {
+        let rows = |engine: &Engine, groups: RangeInclusive<usize>| {
+            let from = (*groups.start() as u16).to_be_bytes();
+            let to = u16::try_from(*groups.end() + 1).ok().map(u16::to_be_bytes);
+            let mut out = Vec::new();
             engine
-                .scan_ranged("w", groups)
-                .unwrap()
+                .walk_ranged("w", &from, to.as_ref().map(|to| &to[..]), |key, value| {
+                    out.push((key.to_vec(), value.to_vec()));
+                    true
+                })
+                .unwrap();
+            out
+        };
+        let keys = |groups| {
+            rows(&engine, groups)
                 .into_iter()
                 .map(|(key, _)| key)
                 .collect::<Vec<_>>()
@@ -948,19 +925,57 @@ mod tests {
         assert_eq!(keys(6..=32_767), vec![key(6, 1), key(32_767, 9)]);
         assert_eq!(keys(7..=32_766), Vec::<Vec<u8>>::new());
         assert_eq!(keys(65_535..=65_535), Vec::<Vec<u8>>::new());
-        assert!(engine.scan_ranged("never", 0..=10).unwrap().is_empty());
+        engine
+            .walk_ranged("never", &[], None, |_, _| panic!("a table with no rows"))
+            .unwrap();
         assert!(!engine.db.keyspace_exists("ranged/never"));
-        assert!(engine.scan_ranged("w", RangeInclusive::new(3, 2)).is_err());
         // A delete removes the row and another write replaces one.
         let changed: crate::state::RangedRows = HashMap::from([(
             "w".to_string(),
             std::collections::BTreeMap::from([(key(5, 1), None), (key(0, 1), Some(vec![42]))]),
         )]);
         commit(&engine, &changed);
-        assert_eq!(
-            engine.scan_ranged("w", 0..=5).unwrap(),
-            vec![(key(0, 1), vec![42]), (key(0, 2), vec![2])]
-        );
+        assert_eq!(rows(&engine, 0..=5), vec![(key(0, 1), vec![42]), (key(0, 2), vec![2])]);
+    }
+
+    #[test]
+    fn a_dropped_sort_does_not_keep_the_journals_it_was_written_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let other = engine.create("state/other").unwrap();
+        // fjall seals a journal at a flush once 64 MB have been written to it, and it
+        // compresses large values, so these must not compress.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut write = |n: u32| {
+            for i in 0..65 {
+                let value: Vec<u8> = (0..1 << 17)
+                    .flat_map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state.to_le_bytes()
+                    })
+                    .collect();
+                other.insert((n * 100 + i).to_be_bytes(), value).unwrap();
+            }
+            other.rotate_memtable_and_wait().unwrap();
+        };
+        engine.put_scratch("sort", &[(b"k".to_vec(), Vec::new())]).unwrap();
+        // The journal holding the sort's rows is sealed while they are in memory.
+        write(0);
+        engine.clear_scratch("sort").unwrap();
+        for n in 1..6 {
+            write(n);
+        }
+        // Journals are removed by fjall's own workers.
+        let journals = || engine.db.inner.journal_count();
+        for _ in 0..100 {
+            if journals() <= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(journals() <= 2, "{} journals are kept", journals());
     }
 
     #[test]

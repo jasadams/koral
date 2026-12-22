@@ -25,7 +25,7 @@ use crate::cache::KeyedCache;
 use crate::group::CACHE_GROUPS;
 use crate::keygroup::{MAX_KEY_GROUPS, key_group_of_encoded};
 use crate::state::{self, StateStore};
-use crate::timers::{DueReader, Timer, Timers};
+use crate::timers::{Timed, Timer, Timers};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StructArray,
@@ -57,9 +57,6 @@ use std::sync::Arc;
 /// open window in one value, with no marker). 2: no per-key serial, because windows that
 /// close together are ordered by key group and key (see [`crate::timers`]).
 pub const STATE_FORMAT: &str = "2";
-
-/// How many timers one read of the timers takes when a whole step is taken.
-const STEP_READ: usize = 10_000;
 
 /// The type of a window column: `STRUCT<start TIMESTAMP(3), end TIMESTAMP(3)>`.
 pub fn window_type() -> DataType {
@@ -1217,6 +1214,47 @@ fn output(schema: &SchemaRef, rows: Vec<Vec<ScalarValue>>, times: Vec<i64>) -> R
     ))
 }
 
+/// The numbers in `cache` of the keys `encoded`, loading those that are not in memory but
+/// stored in `table`, in one read, each made from its row by `decode` (given the stored key
+/// and the row). `None` where a key has no row.
+fn load_entries<V>(
+    cache: &mut KeyedCache<Vec<u8>, V>,
+    encoded: &[&Vec<u8>],
+    store: &StateStore,
+    table: &str,
+    decode: impl Fn(&[u8], &[u8]) -> Result<V>,
+) -> Result<Vec<Option<u32>>> {
+    let mut ids: Vec<Option<u32>> = encoded.iter().map(|key| cache.id_of(*key)).collect();
+    let missing: Vec<usize> = (0..encoded.len()).filter(|&i| ids[i].is_none()).collect();
+    if missing.is_empty() {
+        return Ok(ids);
+    }
+    let stored: Vec<Vec<u8>> = missing.iter().map(|&i| stored_key(encoded[i])).collect();
+    let rows = store.get_ranged_many(table, &stored)?;
+    for ((i, stored), row) in missing.into_iter().zip(stored).zip(rows) {
+        let Some(row) = row else {
+            continue;
+        };
+        // A key twice in one read is loaded once.
+        ids[i] = match cache.id_of(encoded[i]) {
+            Some(id) => Some(id),
+            None => Some(cache.insert(encoded[i].clone(), decode(&stored, &row)?)),
+        };
+    }
+    Ok(ids)
+}
+
+impl Timed for WindowAggregate {
+    fn timers(&mut self, table: &str) -> &mut Timers {
+        self.timers
+            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
+    }
+
+    fn due_by(&mut self, watermark: i64) -> i64 {
+        closing(watermark)
+    }
+}
+
 impl WindowAggregate {
     /// The arrival sequence of the next row, stored with the window state.
     pub fn next_arrival(&self) -> i64 {
@@ -1432,12 +1470,6 @@ impl WindowAggregate {
         Ok(late)
     }
 
-    /// The timers of the table `table` holds the windows in.
-    fn timers(&mut self, table: &str) -> &mut Timers {
-        self.timers
-            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
-    }
-
     /// Move a key's timers from the window ends `old` to `new` (both in order): only an
     /// end that went away or came is touched.
     fn reschedule(&mut self, store: &mut StateStore, table: &str, encoded: &[u8], old: &[i64], new: &[i64]) {
@@ -1459,31 +1491,18 @@ impl WindowAggregate {
         store: &StateStore,
         table: &str,
     ) -> Result<Vec<Option<u32>>> {
-        let keys: Vec<_> = keys.collect();
-        let mut ids: Vec<Option<u32>> = keys.iter().map(|(_, encoded)| self.cache.id_of(*encoded)).collect();
-        let missing: Vec<usize> = (0..keys.len()).filter(|&i| ids[i].is_none()).collect();
-        if missing.is_empty() {
-            return Ok(ids);
-        }
-        let stored: Vec<Vec<u8>> = missing.iter().map(|&i| stored_key(keys[i].1)).collect();
-        let rows = store.get_ranged_many(table, &stored)?;
         let state_types = self.aggregates.all_state_types()?;
         // The stored key is the key columns only: `key_types` has the window's too.
         let mut key_types = self.key_types.clone();
         key_types.remove(self.window_at);
-        for ((i, stored), row) in missing.into_iter().zip(stored).zip(rows) {
-            let Some(row) = row else {
-                continue;
-            };
-            // A key twice in one read is loaded once.
-            if let Some(id) = self.cache.id_of(keys[i].1) {
-                ids[i] = Some(id);
-                continue;
-            }
-            let entry = self.decode_row(&stored, &row, &key_types, &state_types)?;
-            ids[i] = Some(self.cache.insert(keys[i].1.clone(), entry));
-        }
-        Ok(ids)
+        let encoded: Vec<&Vec<u8>> = keys.map(|(_, encoded)| encoded).collect();
+        // Borrowed apart from the cache, which the load fills.
+        let mut cache = std::mem::replace(&mut self.cache, KeyedCache::new(0));
+        let ids = load_entries(&mut cache, &encoded, store, table, |stored, row| {
+            self.decode_row(stored, row, &key_types, &state_types)
+        });
+        self.cache = cache;
+        ids
     }
 
     /// A key's windows from its stored row under `stored`.
@@ -1524,7 +1543,6 @@ impl WindowAggregate {
         let mut out = Vec::with_capacity(timers.len());
         for ((timer, stored), row) in timers.iter().zip(stored).zip(rows) {
             // The cache holds what the store does not yet.
-            let loaded;
             let (key, windows) = match self.cache.id_of(&timer.key) {
                 Some(id) => {
                     let entry = self.cache.get_mut(id);
@@ -1532,8 +1550,7 @@ impl WindowAggregate {
                 }
                 None => {
                     let row = row.ok_or_else(|| anyhow!("a window's timer has no window state"))?;
-                    loaded = self.decode_row(&stored, &row, &key_types, &state_types)?;
-                    let mut loaded = loaded;
+                    let mut loaded = self.decode_row(&stored, &row, &key_types, &state_types)?;
                     let at = loaded
                         .windows
                         .binary_search_by_key(&timer.due, |w| w.end)
@@ -1677,35 +1694,7 @@ impl WindowAggregate {
         emitted_rows(&self.schema, closed)
     }
 
-    /// The next at most `max` timers of windows whose end the watermark has reached, in
-    /// (end, key group, key) order. They stay until their windows are taken.
-    pub fn next_closes(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Timer>> {
-        let timers = self.timers(table);
-        timers.refresh(store)?;
-        timers.reader(closing(watermark)).next(timers, store, max)
-    }
-
-    /// A reader over every window closed by `watermark`, for a step that sorts them before
-    /// it takes any: the timers do not change while it is read.
-    pub(crate) fn due_reader(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<DueReader> {
-        let timers = self.timers(table);
-        timers.refresh(store)?;
-        Ok(timers.reader(closing(watermark)))
-    }
-
-    /// The next `max` timers of a [`Self::due_reader`].
-    pub(crate) fn read_due(
-        &mut self,
-        reader: &mut DueReader,
-        max: usize,
-        store: &StateStore,
-        table: &str,
-    ) -> Result<Vec<Timer>> {
-        let timers = self.timers(table);
-        reader.next(timers, store, max)
-    }
-
-    /// Take the windows `timers` name (from [`Self::next_closes`]) out of the open windows,
+    /// Take the windows `timers` name (from [`Timed::next_timers`]) out of the open windows,
     /// without evaluating them: their timers are removed, and the key's other windows stay.
     pub fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
         self.cache.begin_batch();
@@ -1754,24 +1743,8 @@ impl WindowAggregate {
         if self.next_close() > watermark {
             return Ok(Vec::new());
         }
-        let mut reader = {
-            let timers = self.timers(table);
-            timers.refresh(store)?;
-            timers.reader(closing(watermark))
-        };
-        let mut read = Vec::new();
-        loop {
-            let next = reader.next(self.timers(table), store, STEP_READ)?;
-            if next.is_empty() {
-                break;
-            }
-            read.extend(next);
-        }
-        let mut out = Vec::with_capacity(read.len());
-        for chunk in read.chunks(STEP_READ) {
-            out.extend(self.take_timers(chunk, store, table)?);
-        }
-        Ok(out)
+        let timers = self.next_timers(watermark, usize::MAX, store, table)?;
+        self.take_timers(&timers, store, table)
     }
 
     /// Evaluate and emit the windows [`Self::take_closed`] returned.
@@ -1811,9 +1784,7 @@ impl WindowAggregate {
     /// Find where the windows are: seed the timers of the key groups `groups` with one
     /// seek per key group. No window is loaded.
     pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
-        let mut timers = Timers::new(table, groups);
-        timers.seed(store)?;
-        self.timers = Some(timers);
+        self.timers = Some(Timers::seeded(table, groups, store)?);
         Ok(())
     }
 
@@ -1829,6 +1800,17 @@ impl WindowAggregate {
 
     pub fn set_capacity(&mut self, keys: usize) {
         self.cache.set_capacity(keys);
+    }
+}
+
+impl Timed for WindowGroupBy {
+    fn timers(&mut self, table: &str) -> &mut Timers {
+        self.timers
+            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
+    }
+
+    fn due_by(&mut self, watermark: i64) -> i64 {
+        closing(watermark)
     }
 }
 
@@ -1956,12 +1938,6 @@ impl WindowGroupBy {
         self.timers(table).refresh(store)
     }
 
-    /// The timers of the table `table` holds the groups in.
-    fn timers(&mut self, table: &str) -> &mut Timers {
-        self.timers
-            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
-    }
-
     /// The numbers of `keys` (values and encoding) in the cache, loading the ones that are
     /// not in memory but in the store, in one read. `None` where a key has no group.
     fn load<'a>(
@@ -1970,27 +1946,15 @@ impl WindowGroupBy {
         store: &StateStore,
         table: &str,
     ) -> Result<Vec<Option<u32>>> {
-        let keys: Vec<_> = keys.collect();
-        let mut ids: Vec<Option<u32>> = keys.iter().map(|(_, encoded)| self.cache.id_of(*encoded)).collect();
-        let missing: Vec<usize> = (0..keys.len()).filter(|&i| ids[i].is_none()).collect();
-        if missing.is_empty() {
-            return Ok(ids);
-        }
-        let stored: Vec<Vec<u8>> = missing.iter().map(|&i| stored_key(keys[i].1)).collect();
-        let rows = store.get_ranged_many(table, &stored)?;
         let state_types = self.aggregates.all_state_types()?;
-        for ((i, stored), row) in missing.into_iter().zip(stored).zip(rows) {
-            let Some(row) = row else {
-                continue;
-            };
-            if let Some(id) = self.cache.id_of(keys[i].1) {
-                ids[i] = Some(id);
-                continue;
-            }
-            let group = self.decode_row(&stored, &row, &state_types)?;
-            ids[i] = Some(self.cache.insert(keys[i].1.clone(), group));
-        }
-        Ok(ids)
+        let encoded: Vec<&Vec<u8>> = keys.map(|(_, encoded)| encoded).collect();
+        // Borrowed apart from the cache, which the load fills.
+        let mut cache = std::mem::replace(&mut self.cache, KeyedCache::new(0));
+        let ids = load_entries(&mut cache, &encoded, store, table, |stored, row| {
+            self.decode_row(stored, row, &state_types)
+        });
+        self.cache = cache;
+        ids
     }
 
     /// The lowest watermark that may close a window.
@@ -2076,35 +2040,7 @@ impl WindowGroupBy {
         emitted_rows(&self.schema, closed)
     }
 
-    /// The next at most `max` timers of groups whose window the watermark has reached, in
-    /// (end, key group, key) order. They stay until their groups are taken.
-    pub fn next_closes(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Timer>> {
-        let timers = self.timers(table);
-        timers.refresh(store)?;
-        timers.reader(closing(watermark)).next(timers, store, max)
-    }
-
-    /// A reader over every window closed by `watermark`, for a step that sorts them before
-    /// it takes any: the timers do not change while it is read.
-    pub(crate) fn due_reader(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<DueReader> {
-        let timers = self.timers(table);
-        timers.refresh(store)?;
-        Ok(timers.reader(closing(watermark)))
-    }
-
-    /// The next `max` timers of a [`Self::due_reader`].
-    pub(crate) fn read_due(
-        &mut self,
-        reader: &mut DueReader,
-        max: usize,
-        store: &StateStore,
-        table: &str,
-    ) -> Result<Vec<Timer>> {
-        let timers = self.timers(table);
-        reader.next(timers, store, max)
-    }
-
-    /// Take the groups `timers` name (from [`Self::next_closes`]) out of the open groups,
+    /// Take the groups `timers` name (from [`Timed::next_timers`]) out of the open groups,
     /// without evaluating them: their timers and stored rows are removed.
     pub fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
         self.cache.begin_batch();
@@ -2137,24 +2073,8 @@ impl WindowGroupBy {
         if self.next_close() > watermark {
             return Ok(Vec::new());
         }
-        let mut reader = {
-            let timers = self.timers(table);
-            timers.refresh(store)?;
-            timers.reader(closing(watermark))
-        };
-        let mut read = Vec::new();
-        loop {
-            let next = reader.next(self.timers(table), store, STEP_READ)?;
-            if next.is_empty() {
-                break;
-            }
-            read.extend(next);
-        }
-        let mut out = Vec::with_capacity(read.len());
-        for chunk in read.chunks(STEP_READ) {
-            out.extend(self.take_timers(chunk, store, table)?);
-        }
-        Ok(out)
+        let timers = self.next_timers(watermark, usize::MAX, store, table)?;
+        self.take_timers(&timers, store, table)
     }
 
     /// Evaluate and emit the groups [`Self::take_closed`] returned.
@@ -2188,9 +2108,7 @@ impl WindowGroupBy {
     /// Find where the groups are: seed the timers of the key groups `groups` with one
     /// seek per key group. No group is loaded.
     pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
-        let mut timers = Timers::new(table, groups);
-        timers.seed(store)?;
-        self.timers = Some(timers);
+        self.timers = Some(Timers::seeded(table, groups, store)?);
         Ok(())
     }
 

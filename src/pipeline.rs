@@ -37,7 +37,7 @@ use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
 use crate::step_sort::StepSort;
-use crate::timers::{DueReader, Timer};
+use crate::timers::{DueReader, Timed, Timer};
 use crate::window::{self, WindowAggregate, WindowGroupBy};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
@@ -606,10 +606,10 @@ fn int64(array: ArrayRef) -> Int64Array {
     array.as_primitive::<Int64Type>().clone()
 }
 
-/// The operators between one source table and one sink table.
 /// How many timers one read of a step's sort takes.
 const SORT_READ: usize = 10_000;
 
+/// The operators between one source table and one sink table.
 pub struct Stage {
     pub source: String,
     pub sink: String,
@@ -640,7 +640,7 @@ pub struct Stage {
     /// Which instance of its stage this is, and how many there are: the key groups it owns
     /// are those of [`crate::keygroup::range`], and its stored operator state is its own.
     instance: (usize, usize),
-    /// Time spent scanning calendar schedules when this stage was restored, in nanoseconds.
+    /// Time spent reading its timers' heads when this stage was restored, in nanoseconds.
     restore_scan_nanos: u64,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
@@ -2200,6 +2200,16 @@ impl Stage {
         }
     }
 
+    /// Operator `i` as one whose work comes due by timers.
+    fn timed(&mut self, i: usize) -> Result<&mut dyn Timed> {
+        match &mut self.ops[i] {
+            Op::Window(window) => Ok(window),
+            Op::GroupBy(group) => Ok(group),
+            Op::Group(group) => Ok(group.as_mut()),
+            _ => bail!("only an operator with timers is asked for them"),
+        }
+    }
+
     /// Whether operator `i` makes work due at a watermark: a window, or a GROUP BY whose
     /// result a watermark can change.
     fn has_timers(&self, i: usize) -> bool {
@@ -2243,12 +2253,7 @@ impl Stage {
     /// keys stay scheduled until the chunk evaluates them.
     fn next_chunk(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<Work>> {
         let (table, max) = (self.op_table(i), self.chunk_keys);
-        let timers = match &mut self.ops[i] {
-            Op::Window(window) => window.next_closes(watermark, max, store, &table)?,
-            Op::GroupBy(group) => group.next_closes(watermark, max, store, &table)?,
-            Op::Group(group) => group.next_due_timers(watermark, max, store, &table)?,
-            _ => Vec::new(),
-        };
+        let timers = self.timed(i)?.next_timers(watermark, max, store, &table)?;
         self.work_of(i, timers, store)
     }
 
@@ -2270,12 +2275,7 @@ impl Stage {
     /// before it takes any.
     fn due_reader(&mut self, i: usize, watermark: i64, store: &StateStore) -> Result<DueReader> {
         let table = self.op_table(i);
-        match &mut self.ops[i] {
-            Op::Window(window) => window.due_reader(watermark, store, &table),
-            Op::GroupBy(group) => group.due_reader(watermark, store, &table),
-            Op::Group(group) => group.due_reader(watermark, store, &table),
-            _ => bail!("only an operator with timers is sorted"),
-        }
+        self.timed(i)?.due_reader(watermark, store, &table)
     }
 
     /// The next timers of a [`Self::due_reader`], with the key of the result each one's
@@ -2287,12 +2287,7 @@ impl Stage {
         store: &mut StateStore,
     ) -> Result<(Vec<Timer>, Vec<Key>)> {
         let table = self.op_table(i);
-        let timers = match &mut self.ops[i] {
-            Op::Window(window) => window.read_due(reader, SORT_READ, store, &table)?,
-            Op::GroupBy(group) => group.read_due(reader, SORT_READ, store, &table)?,
-            Op::Group(group) => group.read_due(reader, SORT_READ, store, &table)?,
-            _ => bail!("only an operator with timers is sorted"),
-        };
+        let timers = self.timed(i)?.read_due(reader, SORT_READ, store, &table)?;
         if timers.is_empty() {
             return Ok((timers, Vec::new()));
         }
@@ -2332,7 +2327,9 @@ impl Stage {
                 Taken::Closes(closed)
             }
             Op::Group(group) => {
-                let due = group.take_due(watermark, store, &format!("group/{}/{i}", self.insert))?;
+                let table = format!("group/{}/{i}", self.insert);
+                let timers = group.next_timers(watermark, usize::MAX, store, &table)?;
+                let due = group.dues(timers)?;
                 if due.is_empty() {
                     return Ok(None);
                 }
@@ -3367,7 +3364,7 @@ impl Stage {
         }
     }
 
-    /// Nanoseconds this stage spent scanning calendar schedules when restored.
+    /// Nanoseconds this stage spent reading its timers' heads when restored.
     pub(crate) fn restore_scan_nanos(&self) -> u64 {
         self.restore_scan_nanos
     }
@@ -4959,7 +4956,8 @@ mod tests {
         let Op::Group(group) = whole.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w, &mut whole_store, &table).unwrap();
+        let timers = group.next_timers(w, usize::MAX, &whole_store, &table).unwrap();
+        let due = group.dues(timers).unwrap();
         assert_eq!(due.len(), 2, "both keys are due");
         let evaluated = group.maintain(&due, w, &mut whole_store, &table).unwrap().unwrap();
         let want = time_of(&evaluated, "b");
@@ -4974,7 +4972,8 @@ mod tests {
         let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
-        let first = group.next_due(w, 1, &store, &table).unwrap();
+        let timers = group.next_timers(w, 1, &store, &table).unwrap();
+        let first = group.dues(timers).unwrap();
         assert_eq!(first.len(), 1);
         group.maintain(&first, w, &mut store, &table).unwrap();
         let meta = parked.snapshot(&mut store).unwrap();
@@ -4982,7 +4981,8 @@ mod tests {
         let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w, &mut store, &table).unwrap();
+        let timers = group.next_timers(w, usize::MAX, &store, &table).unwrap();
+        let due = group.dues(timers).unwrap();
         assert_eq!(due.len(), 1, "one key is still due after the checkpoint");
         let keys = vec![due[0].key.clone()];
         let decoded = group.decode_keys(&keys).unwrap();

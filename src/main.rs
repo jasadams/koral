@@ -30,8 +30,8 @@ enum Command {
         /// How often to checkpoint, in milliseconds.
         #[arg(long, env = "KORAL_CHECKPOINT_INTERVAL_MS", default_value_t = 10_000)]
         checkpoint_interval_ms: u64,
-        /// Groups of each continuously updated GROUP BY kept in memory; the rest are
-        /// read from the state store when needed.
+        /// Keys of each continuously updated GROUP BY, and of each window, kept in memory;
+        /// the rest are read from the state store when needed.
         #[arg(long, env = "KORAL_GROUP_CACHE", default_value_t = koral::group::CACHE_GROUPS)]
         group_cache: usize,
         /// How many cores the job may use (default: every core available).

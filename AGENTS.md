@@ -15,7 +15,8 @@ is and what runs today, and [SQL.md](SQL.md) for the language contract.
 - Never lose data: a checkpoint must not record input whose output was not acknowledged.
 - All state lives in fjall; process memory holds fjall's caches, capacity-bounded operator
   caches, changes since the last checkpoint and the current step/chunk. A structure sized by
-  total keys, windows or members is a defect.
+  total keys, windows or members is a defect. Not yet met: windows closed by arriving rows are
+  still loaded together (KOR-98 phase 1b).
 - Prove features end to end: every feature has a test that runs a real job against a real
   broker. Behaviour comes from SQL.md, not from any one application: Arcstream is a demo
   workload, useful as an example, never the definition of what is correct.

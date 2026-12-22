@@ -18,11 +18,11 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::common::ScalarValue;
 use engine::{Changes, Engine};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::ops::Bound;
-use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -42,7 +42,7 @@ pub type RangedRows = HashMap<String, BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
 
 /// What an instance has written since its last checkpoint: ordinary state-table rows
 /// and the rows of its ranged tables (whose leading bytes are a key group, so a range of
-/// them is read back without reading the rest; see [`StateStore::scan_ranged`]).
+/// them is read back without reading the rest; see [`StateStore::range_ranged`]).
 #[derive(Default)]
 pub struct Overlay {
     rows: Rows,
@@ -357,19 +357,13 @@ impl StateStore {
 
     /// Write one row of a ranged table at the next checkpoint (`None` deletes it). The key
     /// is stored as it is, so its leading bytes decide where it sorts: a ranged table's
-    /// keys start with a key group (see [`Self::scan_ranged`]).
+    /// keys start with a key group (see [`Self::range_ranged`]).
     pub fn put_ranged(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
         self.overlay
             .ranged
             .entry(table.to_string())
             .or_default()
             .insert(key, value);
-    }
-
-    /// The committed rows of a ranged table whose keys start with a key group of `groups`
-    /// (two bytes, big-endian), in key order. It reads nothing outside the range.
-    pub fn scan_ranged(&self, table: &str, groups: RangeInclusive<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.engine.scan_ranged(table, groups)
     }
 
     /// Empty the scratch table `table` (see [`Self::put_scratch`]).
@@ -421,8 +415,8 @@ impl StateStore {
     /// At most `limit` rows of a ranged table whose key is at least `from` and below `to`
     /// (no upper bound for `None`), in key order, as the next checkpoint would leave them:
     /// the committed rows with the frozen epoch's and this epoch's writes applied (a
-    /// delete hides a row). It reads nothing outside the range and no more committed rows
-    /// than it needs to return `limit`.
+    /// delete hides a row). It is one read of the committed rows, and reads nothing outside
+    /// the range or past the last row it returns.
     pub fn range_ranged(
         &self,
         table: &str,
@@ -430,43 +424,56 @@ impl StateStore {
         to: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if limit == 0 || to.is_some_and(|to| to <= from) {
+            return Ok(out);
+        }
+        let range = (
+            Bound::Included(from.to_vec()),
+            to.map_or(Bound::Unbounded, |to| Bound::Excluded(to.to_vec())),
+        );
         let empty = BTreeMap::new();
         let written = self.overlay.ranged.get(table).unwrap_or(&empty);
         let frozen = self.frozen.as_ref().and_then(|f| f.ranged.get(table)).unwrap_or(&empty);
-        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut cursor = from.to_vec();
-        while out.len() < limit {
-            // One page of committed rows, then the writes inside the span it covers.
-            let page = self.engine.range_ranged(table, &cursor, to, limit - out.len())?;
-            let full = page.len() == limit - out.len();
-            let end = match (full, page.last()) {
-                (true, Some((last, _))) => Bound::Included(last.clone()),
-                _ => to.map_or(Bound::Unbounded, |to| Bound::Excluded(to.to_vec())),
-            };
-            let span = (Bound::Included(cursor.clone()), end);
-            let mut merged: BTreeMap<&[u8], Option<&[u8]>> = BTreeMap::new();
-            for (key, value) in &page {
-                merged.insert(key, Some(value));
-            }
-            for layer in [frozen, written] {
-                for (key, value) in layer.range::<Vec<u8>, _>(span.clone()) {
-                    merged.insert(key, value.as_deref());
+        let mut written = written.range::<Vec<u8>, _>(range.clone()).peekable();
+        let mut frozen = frozen.range::<Vec<u8>, _>(range).peekable();
+        // The writes of both epochs in key order, this epoch's over the frozen one's.
+        let mut pending = std::iter::from_fn(move || match (frozen.peek(), written.peek()) {
+            (Some((old, _)), Some((new, _))) => match old.cmp(new) {
+                Ordering::Less => frozen.next(),
+                Ordering::Greater => written.next(),
+                Ordering::Equal => {
+                    frozen.next();
+                    written.next()
                 }
-            }
-            for (key, value) in merged {
-                if let Some(value) = value {
+            },
+            (Some(_), None) => frozen.next(),
+            (None, _) => written.next(),
+        })
+        .peekable();
+        self.engine.walk_ranged(table, from, to, |key, value| {
+            // The writes before this row, then the row or the write that replaces it.
+            while let Some((new, written)) = pending.next_if(|(new, _)| new.as_slice() < key) {
+                if let Some(written) = written {
+                    out.push((new.clone(), written.clone()));
                     if out.len() == limit {
-                        break;
+                        return false;
                     }
-                    out.push((key.to_vec(), value.to_vec()));
                 }
             }
-            match page.last() {
-                Some((last, _)) if full => {
-                    cursor = last.clone();
-                    cursor.push(0);
-                }
-                _ => break,
+            match pending.next_if(|(new, _)| new.as_slice() == key) {
+                Some((_, Some(written))) => out.push((key.to_vec(), written.clone())),
+                Some((_, None)) => {}
+                None => out.push((key.to_vec(), value.to_vec())),
+            }
+            out.len() < limit
+        })?;
+        while out.len() < limit {
+            let Some((key, value)) = pending.next() else {
+                break;
+            };
+            if let Some(value) = value {
+                out.push((key.clone(), value.clone()));
             }
         }
         Ok(out)
@@ -1584,13 +1591,20 @@ mod tests {
         store.put_ranged("w", key(3), Some(b"a".to_vec()));
         store.put_ranged("w", key(9), Some(b"b".to_vec()));
         assert_eq!(store.pending_writes(), 2, "ranged writes wait for the checkpoint");
-        assert!(store.scan_ranged("w", 0..=100).unwrap().is_empty());
+        drop(store);
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let read = |store: &StateStore, from: u16, to: u16| {
+            store.range_ranged("w", &key(from), Some(&key(to)), usize::MAX).unwrap()
+        };
+        assert!(read(&store, 0, 101).is_empty(), "nothing was committed");
+        store.put_ranged("w", key(3), Some(b"a".to_vec()));
+        store.put_ranged("w", key(9), Some(b"b".to_vec()));
         store.checkpoint(&Offsets::new(), &[]).unwrap();
         store.put_ranged("w", key(3), None);
         drop(store);
         let store = StateStore::open(dir.path()).unwrap();
-        assert_eq!(store.scan_ranged("w", 0..=5).unwrap(), vec![(key(3), b"a".to_vec())]);
-        assert_eq!(store.scan_ranged("w", 6..=9).unwrap(), vec![(key(9), b"b".to_vec())]);
+        assert_eq!(read(&store, 0, 6), vec![(key(3), b"a".to_vec())]);
+        assert_eq!(read(&store, 6, 10), vec![(key(9), b"b".to_vec())]);
     }
 
     #[test]

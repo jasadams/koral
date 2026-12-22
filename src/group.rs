@@ -60,7 +60,7 @@ use crate::clock::{self, Term};
 use crate::keygroup::{MAX_KEY_GROUPS, key_group_of_encoded};
 use crate::native::{self, Native};
 use crate::state::{self, StateStore};
-use crate::timers::{DueReader, Timer, Timers};
+use crate::timers::{Timed, Timer, Timers};
 use crate::window::{Aggregates, Inputs};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
@@ -80,9 +80,6 @@ use std::sync::Arc;
 /// format is refused, not misread. 2: Koral's own state for the common aggregates. 3: the
 /// native states, pane values and counts as fixed-width bytes (see [`encode_slot`]).
 pub const STATE_FORMAT: &str = "4";
-
-/// How many timers one read of the timers takes when a whole step is taken.
-const STEP_READ: usize = 10_000;
 
 /// Groups kept in memory, by default.
 pub const CACHE_GROUPS: usize = 1_000_000;
@@ -444,13 +441,11 @@ fn combine_family(
 /// group and the schedule.
 pub type Key = Arc<[u8]>;
 
-/// A key [`GroupAggregate::next_due`] or [`GroupAggregate::take_due`] returned, and the
+/// A key [`GroupAggregate::dues`] returned, and the
 /// time it is due.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub key: Key,
-    /// The key as stored ([`state::encode`]), which its timer holds.
-    pub stored: Key,
     pub time: i64,
 }
 
@@ -768,6 +763,18 @@ pub struct GroupAggregate {
     feeds: bool,
     /// Converts the rows it reads (over changes), to keep them as members.
     input: Option<RowConverter>,
+}
+
+impl Timed for GroupAggregate {
+    fn timers(&mut self, table: &str) -> &mut Timers {
+        self.timers
+            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
+    }
+
+    fn due_by(&mut self, watermark: i64) -> i64 {
+        self.watermark = self.watermark.max(watermark);
+        watermark
+    }
 }
 
 impl GroupAggregate {
@@ -1324,13 +1331,8 @@ impl GroupAggregate {
         })
     }
 
-    /// The timers of the table `table` holds the groups in.
-    fn timers(&mut self, table: &str) -> &mut Timers {
-        self.timers
-            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
-    }
-
-    /// The keys due at `watermark` (or before) as [`Due`], from timers read in order.
+    /// The keys of due `timers` as [`Due`], in their order. They stay scheduled until
+    /// [`Self::maintain`] evaluates them.
     pub(crate) fn dues(&self, timers: Vec<Timer>) -> Result<Vec<Due>> {
         if timers.is_empty() {
             return Ok(Vec::new());
@@ -1351,87 +1353,12 @@ impl GroupAggregate {
             .enumerate()
             .map(|(i, timer)| Due {
                 key: rows.row(i).data().into(),
-                stored: timer.key.into(),
                 time: timer.due,
             })
             .collect())
     }
 
-    /// The next at most `max` keys whose result changes by `watermark`, in (time, key
-    /// group, key) order, read from the timers. They stay scheduled until they are
-    /// evaluated ([`Self::maintain`]), so the same call reads the rest of them once those
-    /// are. Nothing is evaluated here. Empty when none are due.
-    pub(crate) fn next_due_timers(
-        &mut self,
-        watermark: i64,
-        max: usize,
-        store: &StateStore,
-        table: &str,
-    ) -> Result<Vec<Timer>> {
-        self.watermark = self.watermark.max(watermark);
-        let timers = self.timers(table);
-        timers.refresh(store)?;
-        timers.reader(watermark).next(timers, store, max)
-    }
-
-    /// The same keys as [`Self::next_due_timers`], as [`Due`].
-    pub fn next_due(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Due>> {
-        let read = self.next_due_timers(watermark, max, store, table)?;
-        self.dues(read)
-    }
-
-    /// A reader over every key due by `watermark`, for a step that sorts them before it
-    /// evaluates any: the timers do not change while it is read.
-    pub(crate) fn due_reader(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<DueReader> {
-        self.watermark = self.watermark.max(watermark);
-        let timers = self.timers(table);
-        timers.refresh(store)?;
-        Ok(timers.reader(watermark))
-    }
-
-    /// The next `max` timers of a [`Self::due_reader`].
-    pub(crate) fn read_due(
-        &mut self,
-        reader: &mut DueReader,
-        max: usize,
-        store: &StateStore,
-        table: &str,
-    ) -> Result<Vec<Timer>> {
-        let timers = self.timers(table);
-        reader.next(timers, store, max)
-    }
-
-    /// Every key whose result changes by `watermark`, taken from the schedule: their
-    /// timers are removed, so none is due again until it is given back or evaluated. The
-    /// keys are returned as they will be evaluated, for [`Self::maintain`]: no key is
-    /// scheduled twice, and nothing is evaluated here. Empty when none are due.
-    pub fn take_due(&mut self, watermark: i64, store: &mut StateStore, table: &str) -> Result<Vec<Due>> {
-        self.watermark = self.watermark.max(watermark);
-        let timers = self.timers(table);
-        timers.refresh(store)?;
-        let mut reader = timers.reader(watermark);
-        let mut read = Vec::new();
-        loop {
-            let next = reader.next(timers, store, STEP_READ)?;
-            if next.is_empty() {
-                break;
-            }
-            read.extend(next);
-        }
-        for timer in &read {
-            timers.remove(store, timer.group, &timer.key, timer.due);
-        }
-        timers.refresh(store)?;
-        let due = self.dues(read)?;
-        for due in &due {
-            if let Some(id) = self.cache.id_of(&due.key) {
-                self.cache.get_mut(id).due = None;
-            }
-        }
-        Ok(due)
-    }
-
-    /// Re-evaluate the keys [`Self::take_due`] returned, each as of its last change point,
+    /// Re-evaluate the keys whose timers came due ([`Self::dues`]), each as of its last change point,
     /// and return their rows: one per key, in the order `due` gave them.
     pub fn maintain(
         &mut self,
@@ -1864,9 +1791,7 @@ impl GroupAggregate {
     /// Read where the scheduled changes are, for the key groups `groups` (those this
     /// instance owns): one seek per key group, and no timer is loaded.
     pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
-        let mut timers = Timers::new(table, groups);
-        timers.seed(store)?;
-        self.timers = Some(timers);
+        self.timers = Some(Timers::seeded(table, groups, store)?);
         Ok(())
     }
 

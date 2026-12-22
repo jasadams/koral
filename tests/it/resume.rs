@@ -316,7 +316,7 @@ fn stored_work(store: &StateStore, watermark: i64) -> usize {
     for insert in ["0.0", "0.0.s0", "0.0.s1", "0.0.s2"] {
         for i in 0..8 {
             windows += store
-                .scan_ranged(&format!("window/{insert}/{i}"), 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
+                .range_ranged(&format!("window/{insert}/{i}"), &[], None, usize::MAX)
                 .unwrap()
                 .len();
         }

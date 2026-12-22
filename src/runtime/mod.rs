@@ -130,7 +130,7 @@ pub(crate) struct Report {
     pub rows_in: u64,
     /// Logged keys a keyed instance re-emitted at start-up.
     pub rows_reemitted: u64,
-    /// Time spent scanning calendar schedules at start-up, in nanoseconds.
+    /// Time spent reading timer heads at start-up, in nanoseconds.
     pub schedule_scan_nanos: u64,
     pub rows_written: u64,
     pub largest_step_batch: usize,

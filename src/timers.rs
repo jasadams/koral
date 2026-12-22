@@ -66,7 +66,7 @@ fn row(group: usize, due: i64, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
     if cut.len() == key.len() {
         return (row, Vec::new());
     }
-    row.extend_from_slice(&xxhash_rust::xxh3::xxh3_128(key).to_be_bytes());
+    row.extend_from_slice(&crate::state::key_hash(key));
     (row, key.to_vec())
 }
 
@@ -126,6 +126,14 @@ impl Timers {
             order: BTreeSet::new(),
             stale: BTreeSet::new(),
         }
+    }
+
+    /// The timers of the operator whose state is `table`, with each key group's head read
+    /// ([`Self::seed`]).
+    pub fn seeded(table: &str, groups: RangeInclusive<usize>, store: &StateStore) -> Result<Self> {
+        let mut timers = Timers::new(table, groups);
+        timers.seed(store)?;
+        Ok(timers)
     }
 
     /// Read each owned key group's first timer: one seek per key group, and no timer is
@@ -230,6 +238,35 @@ impl Timers {
             frontier: self.order.range(..=(watermark, usize::MAX)).copied().collect(),
             resume: None,
         }
+    }
+}
+
+/// An operator whose work comes due by timers.
+pub(crate) trait Timed {
+    /// Its timers, for the table `table` holds its state in.
+    fn timers(&mut self, table: &str) -> &mut Timers;
+
+    /// The latest due time of the timers `watermark` reaches.
+    fn due_by(&mut self, watermark: i64) -> i64;
+
+    /// A reader over every timer `watermark` reaches, from the first.
+    fn due_reader(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<DueReader> {
+        let by = self.due_by(watermark);
+        let timers = self.timers(table);
+        timers.refresh(store)?;
+        Ok(timers.reader(by))
+    }
+
+    /// The next `max` timers of a [`Self::due_reader`].
+    fn read_due(&mut self, reader: &mut DueReader, max: usize, store: &StateStore, table: &str) -> Result<Vec<Timer>> {
+        reader.next(self.timers(table), store, max)
+    }
+
+    /// The first `max` timers `watermark` reaches, in (due time, key group, key) order.
+    /// They stay scheduled.
+    fn next_timers(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Timer>> {
+        let mut reader = self.due_reader(watermark, store, table)?;
+        self.read_due(&mut reader, max, store, table)
     }
 }
 
@@ -428,6 +465,23 @@ mod tests {
         timers.remove(&mut store, 1, &long, 5);
         timers.refresh(&store).unwrap();
         assert_eq!(all(&timers, &store, 10, 10).len(), 2);
+    }
+
+    #[test]
+    fn a_head_read_after_many_removals_is_one_read_of_the_store() {
+        let (_dir, mut store) = store();
+        let mut timers = Timers::new("t", 0..=3);
+        for n in 0..1_000u32 {
+            timers.put(&mut store, 1, &n.to_be_bytes(), 5);
+        }
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        for n in 0..900u32 {
+            timers.remove(&mut store, 1, &n.to_be_bytes(), 5);
+        }
+        let before = store.committed_reads();
+        timers.refresh(&store).unwrap();
+        assert_eq!(store.committed_reads() - before, 1);
+        assert_eq!(all(&timers, &store, 10, 7).len(), 100);
     }
 
     #[test]

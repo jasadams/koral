@@ -19,7 +19,7 @@
 //! share their first bytes come out in the order of their hashes. The table is not part of a
 //! checkpoint: the timers table stays the only record of what is due.
 
-use crate::state::StateStore;
+use crate::state::{StateStore, key_hash};
 use crate::timers::Timer;
 use anyhow::{Result, anyhow, ensure};
 
@@ -38,17 +38,13 @@ pub(crate) struct StepSort {
 /// key.
 const MAX_ORDERED: usize = 32_000;
 
-fn hash(bytes: &[u8]) -> [u8; 16] {
-    xxhash_rust::xxh3::xxh3_128(bytes).to_be_bytes()
-}
-
 fn escape(out: &mut Vec<u8>, key: &[u8]) {
     let start = out.len();
     for &byte in key {
         let width = if byte == 0 { 2 } else { 1 };
         if out.len() - start + width > MAX_ORDERED {
             out.extend_from_slice(&[0, 2]);
-            out.extend_from_slice(&hash(key));
+            out.extend_from_slice(&key_hash(key));
             return;
         }
         out.push(byte);
@@ -85,7 +81,7 @@ fn row_of(result: &[u8], tag: u32, timer: &Timer) -> (Vec<u8>, Vec<u8>) {
     if cut.len() == timer.key.len() {
         return (key, Vec::new());
     }
-    key.extend_from_slice(&hash(&timer.key));
+    key.extend_from_slice(&key_hash(&timer.key));
     (key, timer.key.clone())
 }
 

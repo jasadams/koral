@@ -407,7 +407,7 @@ async fn window_state_after_runs_equals_state_after_a_row_at_a_time() {
                 (0..8)
                     .flat_map(|i| {
                         store
-                            .scan_ranged(&format!("window/0.0/{i}"), 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
+                            .range_ranged(&format!("window/0.0/{i}"), &[], None, usize::MAX)
                             .unwrap()
                     })
                     .collect()
