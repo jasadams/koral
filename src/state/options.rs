@@ -47,8 +47,9 @@ const MAX_L0_THRESHOLD: u8 = 20;
 /// lsm-tree compacts only the level with the highest score, and merges at most 50 times the
 /// target size at once (`leveled/mod.rs` `choose`, `pick_minimal_compaction`): when that
 /// level has no merge that fits, nothing is compacted, level 0 included, and writes halt.
-/// A flushed table is up to 64 MiB (`tree/mod.rs` `flush_to_tables`), so a small target
-/// finds nothing it may merge.
+/// A table overlaps about `ratio` times its size in the next level and a flushed table is up
+/// to 64 MiB (`tree/mod.rs` `flush_to_tables`), so a small target finds nothing it may
+/// merge: 16 MiB is enough for a flushed table at the default ratio.
 const MIN_TARGET_SIZE: u64 = 16 * MIB;
 /// lsm-tree multiplies the target size by the L0 threshold and by 50 in `u64`.
 const MAX_TARGET_SIZE: u64 = 1 << 40;

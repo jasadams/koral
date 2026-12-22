@@ -316,9 +316,11 @@ later run with the flag is then refused for that keyspace.
 
 **What the leveled limits are for.** fjall compacts only the level that is most over its size, and merges at most
 50 times the target size at once. When that level has no merge that fits, nothing is compacted, level 0 included,
-and writes stop for good once level 0 holds 30 runs. The accepted ranges each prevent one way of getting there: a
-target below 16 MiB cannot fit a flushed table into a merge; an L0 threshold above 20 leaves level 0 waiting while
-fjall is already throttling writes; a ratio above 25 makes a table overlap too much of the next level.
+and writes stop for good once level 0 holds 30 runs. A table can be merged down only when what it overlaps in
+the next level, about ratio times its size, is within that 50 times the target size. A flushed table can be 64 MiB,
+so the target size has a 16 MiB floor (enough at the default ratio). The ratio stops at 25, half of the roughly 50
+at which even a table of the target size no longer fits. The L0 threshold stops at 20, where fjall starts throttling
+writes while level 0 waits to be compacted.
 
 They do **not** rule it out, because the last level is never compacted and takes all the remaining data. Keep each
 keyspace's last level under about 50 x the level-5 target, where the level-5 target is target size x L0 threshold x
