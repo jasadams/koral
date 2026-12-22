@@ -34,6 +34,8 @@ use crate::keygroup;
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
+use crate::step_sort::StepSort;
+use crate::timers::Timer;
 use crate::window::{self, WindowAggregate, WindowGroupBy};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
@@ -48,7 +50,7 @@ use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -603,6 +605,9 @@ fn int64(array: ArrayRef) -> Int64Array {
 }
 
 /// The operators between one source table and one sink table.
+/// How many timers one read of a step's sort takes.
+const SORT_READ: usize = 10_000;
+
 pub struct Stage {
     pub source: String,
     pub sink: String,
@@ -750,8 +755,8 @@ pub(crate) enum Kind {
         depth: usize,
         /// The next operator to ask for work.
         next: usize,
-        /// The operator whose chunks are pending, if any, and its chunks.
-        current: Option<(usize, VecDeque<Work>)>,
+        /// The operator whose chunks are being run, if any, and where they come from.
+        current: Option<(usize, Source)>,
     },
     /// A join's step: every side's work, taken at once and cut into the same key ranges, so
     /// a chunk holds a key's rows from all sides and the join writes the key once.
@@ -771,6 +776,18 @@ pub(crate) enum Kind {
     /// A step whose key cannot be read from the rows that make it due: all of it as one
     /// batch, as before chunks.
     One { watermark: i64, done: bool },
+}
+
+/// Where the next chunk of an operator's work comes from in a pipeline's own step. Either
+/// way only one chunk's keys are in memory, and the rest stay in the timers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Source {
+    /// The operator's timers, read a chunk at a time: its due keys are the result's keys,
+    /// or its rows go to a stream sink.
+    Timers,
+    /// The operator's timers sorted by the key of the result their rows end in
+    /// ([`crate::step_sort`]), because the chunks are cut by that key.
+    Sorted,
 }
 
 /// One side of a join at one step: its operators' work, taken at once.
@@ -829,46 +846,6 @@ impl Taken {
             Taken::Due(due) => Ok(due.iter().map(|due| due.key.clone()).collect()),
             Taken::Closes(closed) => window::key_rows(key_types, closed),
         }
-    }
-
-    /// Its items cut into chunks of at most `chunk_keys` keys, in their own order, never
-    /// splitting a key: the rows come out in the order the operator made them, which is
-    /// what running the whole step at once gives.
-    fn in_order_chunks(self, key_types: &[DataType], chunk_keys: usize) -> Result<Vec<Work>> {
-        let mut chunks = Vec::new();
-        let limit = chunk_keys;
-        match self {
-            Taken::Due(due) => {
-                let mut chunk: Vec<Due> = Vec::new();
-                let mut last: Option<Key> = None;
-                for item in due {
-                    if chunk.len() >= limit && last.as_ref().is_some_and(|last| last != &item.key) {
-                        chunks.push(Work::Due(std::mem::take(&mut chunk)));
-                    }
-                    last = Some(item.key.clone());
-                    chunk.push(item);
-                }
-                if !chunk.is_empty() {
-                    chunks.push(Work::Due(chunk));
-                }
-            }
-            Taken::Closes(closed) => {
-                let keys = window::key_rows(key_types, &closed)?;
-                let mut chunk: Vec<window::Closed> = Vec::new();
-                let mut last: Option<Key> = None;
-                for (window, key) in closed.into_iter().zip(keys) {
-                    if chunk.len() >= limit && last.as_ref().is_some_and(|last| last != &key) {
-                        chunks.push(Work::Closes(std::mem::take(&mut chunk)));
-                    }
-                    last = Some(key);
-                    chunk.push(window);
-                }
-                if !chunk.is_empty() {
-                    chunks.push(Work::Closes(chunk));
-                }
-            }
-        }
-        Ok(chunks)
     }
 
     /// Its items as the step's chunks, each in the chunk its key in `order` falls in: every
@@ -967,31 +944,6 @@ impl Taken {
         }
     }
 
-    /// Its items as chunks of the result's keys: each key's rows in one chunk, in key
-    /// order, at most `chunk_keys` keys a chunk. A window's closes of one key stay
-    /// together and in their own order, so the rows the group they feed changes are the
-    /// rows one unbounded batch changes.
-    fn chunks_by_keys(self, keys: Vec<Key>, chunk_keys: usize) -> VecDeque<Work> {
-        let mut chunks = VecDeque::new();
-        match self {
-            Taken::Due(due) => {
-                let mut items: Vec<(Key, Due)> = keys.into_iter().zip(due).collect();
-                items.sort_by(|a, b| a.0.cmp(&b.0));
-                for chunk in split_by_keys(items, chunk_keys) {
-                    chunks.push_back(Work::Due(chunk));
-                }
-            }
-            Taken::Closes(closed) => {
-                let mut items: Vec<(Key, window::Closed)> = keys.into_iter().zip(closed).collect();
-                items.sort_by(|a, b| a.0.cmp(&b.0));
-                for chunk in split_by_keys(items, chunk_keys) {
-                    chunks.push_back(Work::Closes(chunk));
-                }
-            }
-        }
-        chunks
-    }
-
     /// Its items as one work, all of them: the whole step at once, for the closes an input
     /// batch makes and the advance they lead to, which are not cut into chunks.
     fn whole(self) -> Work {
@@ -1000,30 +952,6 @@ impl Taken {
             Taken::Closes(closed) => Work::Closes(closed),
         }
     }
-}
-
-/// The items of `items` (each with its key, sorted by it) in chunks of at most `chunk_keys`
-/// keys: a chunk ends only where the key changes, so a key's rows are in one chunk.
-fn split_by_keys<T>(items: Vec<(Key, T)>, chunk_keys: usize) -> Vec<Vec<T>> {
-    let mut chunks = Vec::new();
-    let mut chunk = Vec::new();
-    let mut keys = 0;
-    let mut last: Option<Key> = None;
-    for (key, item) in items {
-        if last.as_ref() != Some(&key) {
-            if keys >= chunk_keys {
-                chunks.push(std::mem::take(&mut chunk));
-                keys = 0;
-            }
-            keys += 1;
-        }
-        last = Some(key);
-        chunk.push(item);
-    }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
-    }
-    chunks
 }
 
 /// Pad a key-only batch to the full output schema of the operator that produced it: the
@@ -1138,12 +1066,15 @@ impl<'a> Step<'a> {
                 next,
                 current,
             } => loop {
-                if let Some((at, chunks)) = current {
-                    let Some(work) = chunks.pop_front() else {
+                if let Some((at, source)) = *current {
+                    let work = match source {
+                        Source::Timers => pipeline.stage_mut(*depth).next_chunk(at, *watermark, store)?,
+                        Source::Sorted => pipeline.sorted_chunk(*depth, at, store)?,
+                    };
+                    let Some(work) = work else {
                         *current = None;
                         continue;
                     };
-                    let at = *at;
                     pipeline.set_stepping(true);
                     // The chunk's rows run through the rest of this stage, and what leaves
                     // it runs through the stages after it (in order, each exit fully)
@@ -1173,10 +1104,10 @@ impl<'a> Step<'a> {
                     pipeline.log_written(store, written)?;
                     return Ok(Some(out));
                 }
-                // Ask the next operator for its work: those before it have run, so a
-                // window's rows have reached it and its own closes are taken too. A keyed
+                // The next operator with timers: those before it have run, so a window's
+                // rows have reached it and its own closes are in its timers too. A keyed
                 // result's rows are cut by its keys, so no key's rows are split; a stream
-                // sink's rows have no key, and are cut in the operator's own order.
+                // sink's rows have no key, and are cut in the order of the timers.
                 let mut mine = None;
                 loop {
                     // A step with nothing due asks no operator for work, in any stage.
@@ -1198,20 +1129,20 @@ impl<'a> Step<'a> {
                     }
                     let i = *next;
                     *next += 1;
-                    let Some(mut taken) = stage.take_op(i, *watermark, store)? else {
+                    if !stage.has_timers(i) {
                         continue;
-                    };
-                    let chunks = if stage.keyed {
-                        let keys = stage.producer_keys(i, &mut taken.taken, store)?;
-                        taken.taken.chunks_by_keys(keys, stage.chunk_keys)
-                    } else {
-                        VecDeque::from(taken.taken.in_order_chunks(stage.op_key_types(i), stage.chunk_keys)?)
-                    };
-                    mine = Some((i, chunks));
-                    break;
+                    }
+                    if stage.reads_timers_directly(i) {
+                        mine = Some((i, Source::Timers));
+                        break;
+                    }
+                    if pipeline.sort(*depth, i, *watermark, store)? {
+                        mine = Some((i, Source::Sorted));
+                        break;
+                    }
                 }
                 match mine {
-                    Some((at, chunks)) => *current = Some((at, chunks)),
+                    Some(mine) => *current = Some(mine),
                     None => {
                         pipeline.end_step();
                         return Ok(None);
@@ -1326,24 +1257,14 @@ impl<'a> Step<'a> {
         matches!(self.kind, Kind::Ops { .. } | Kind::Join { .. })
     }
 
-    /// Give the work the step has taken but not run back to its operators, leaving the
-    /// pipeline's step state kept (in memory only), so `advance` to the same
-    /// watermark resumes the step. Called only between chunks.
+    /// Leave the step between chunks, its state kept (in memory, and the sort it was
+    /// reading), so `advance` to the same watermark resumes it. A pipeline's own step
+    /// holds nothing to give back, as what it has not run is still in the timers; a join's
+    /// gives the work it took but has not run back to its operators. Called only between
+    /// chunks.
     pub fn park(self) -> Result<()> {
         match self.kind {
-            Kind::Ops {
-                current: Some((at, chunks)),
-                depth,
-                ..
-            } => {
-                for work in chunks {
-                    if !work.is_empty() {
-                        self.pipeline.stage_mut(depth).give_back(at, work, self.store)?;
-                    }
-                }
-                Ok(())
-            }
-            Kind::Ops { current: None, .. } => Ok(()),
+            Kind::Ops { .. } => Ok(()),
             Kind::Join { lanes, at, .. } => {
                 for lane in lanes {
                     for mut producer in lane.producers {
@@ -2394,6 +2315,110 @@ impl Stage {
         self.watermark = Some(watermark);
         if self.is_cut() {
             self.outbox.push(Msg::Rewind(watermark));
+        }
+    }
+
+    /// Whether operator `i` makes work due at a watermark: a window, or a GROUP BY whose
+    /// result a watermark can change.
+    fn has_timers(&self, i: usize) -> bool {
+        match &self.ops[i] {
+            Op::Window(_) | Op::GroupBy(_) => true,
+            Op::Group(group) => group.can_be_due(),
+            _ => false,
+        }
+    }
+
+    /// Whether a step can take operator `i`'s work straight from its timers, a chunk at a
+    /// time: its rows go to a stream sink, or each due key is the result's own key, so no
+    /// result key's rows can be split between chunks. Otherwise the step sorts the due
+    /// keys by result key first.
+    fn reads_timers_directly(&self, i: usize) -> bool {
+        if !self.keyed {
+            return true;
+        }
+        match self.key_source(i) {
+            KeySource::Own => true,
+            KeySource::Columns(at, columns) => {
+                let width = self.op_key_types(i).len();
+                matches!(self.ops[i], Op::Group(_))
+                    && self.op_key_types(at).len() == width
+                    && columns.into_iter().eq(0..width)
+            }
+            KeySource::Evaluate(_) | KeySource::OneChunk(_) => false,
+        }
+    }
+
+    /// The name of the table operator `i` keeps its state under.
+    fn op_table(&self, i: usize) -> String {
+        match &self.ops[i] {
+            Op::Group(_) => self.group_table(i),
+            _ => format!("window/{}/{i}", self.insert),
+        }
+    }
+
+    /// The next chunk of operator `i`'s due work from its timers, at most `chunk_keys`
+    /// keys of it, or `None` when none is left. A window's closes are taken; a GROUP BY's
+    /// keys stay scheduled until the chunk evaluates them.
+    fn next_chunk(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<Work>> {
+        let (table, max) = (self.op_table(i), self.chunk_keys);
+        let timers = match &mut self.ops[i] {
+            Op::Window(window) => window.next_closes(watermark, max, store, &table)?,
+            Op::GroupBy(group) => group.next_closes(watermark, max, store, &table)?,
+            Op::Group(group) => group.next_due_timers(watermark, max, store, &table)?,
+            _ => Vec::new(),
+        };
+        self.work_of(i, timers, store)
+    }
+
+    /// The work of operator `i`'s due `timers`, not evaluated.
+    fn work_of(&mut self, i: usize, timers: Vec<Timer>, store: &mut StateStore) -> Result<Option<Work>> {
+        if timers.is_empty() {
+            return Ok(None);
+        }
+        let table = self.op_table(i);
+        Ok(Some(match &mut self.ops[i] {
+            Op::Window(window) => Work::Closes(window.take_timers(&timers, store, &table)?),
+            Op::GroupBy(group) => Work::Closes(group.take_timers(&timers, store, &table)?),
+            Op::Group(group) => Work::Due(group.dues(timers)?),
+            _ => unreachable!("only an operator with timers has any"),
+        }))
+    }
+
+    /// Sort operator `i`'s timers due at `watermark` by the key of the result their rows
+    /// end in, a bounded number at a time, without taking any: `None` when none are due.
+    fn sort_due(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<StepSort>> {
+        let table = self.op_table(i);
+        let mut reader = match &mut self.ops[i] {
+            Op::Window(window) => window.due_reader(watermark, store, &table)?,
+            Op::GroupBy(group) => group.due_reader(watermark, store, &table)?,
+            Op::Group(group) => group.due_reader(watermark, store, &table)?,
+            _ => return Ok(None),
+        };
+        let name = format!("{table}/sort/{}", self.instance.0);
+        let mut sort: Option<StepSort> = None;
+        loop {
+            let timers = match &mut self.ops[i] {
+                Op::Window(window) => window.read_due(&mut reader, SORT_READ, store, &table)?,
+                Op::GroupBy(group) => group.read_due(&mut reader, SORT_READ, store, &table)?,
+                Op::Group(group) => group.read_due(&mut reader, SORT_READ, store, &table)?,
+                _ => unreachable!("only an operator with timers has a reader"),
+            };
+            if timers.is_empty() {
+                return Ok(sort);
+            }
+            let mut taken = match &mut self.ops[i] {
+                Op::Window(window) => Taken::Closes(window.peek_timers(&timers, store, &table)?),
+                Op::GroupBy(group) => Taken::Closes(group.peek_timers(&timers, store, &table)?),
+                Op::Group(group) => Taken::Due(group.dues(timers.clone())?),
+                _ => unreachable!("only an operator with timers has a reader"),
+            };
+            let keys = self.producer_keys(i, &mut taken, store)?;
+            ensure!(keys.len() == timers.len(), "a step's due keys and their result keys differ in number");
+            let sort = match &mut sort {
+                Some(sort) => sort,
+                None => sort.insert(StepSort::begin(name.clone(), store)?),
+            };
+            sort.add(store, keys.iter().map(|key| &key[..]).zip(&timers))?;
         }
     }
 

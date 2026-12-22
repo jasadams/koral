@@ -7,6 +7,10 @@
 //! `ranged/T`, holding each row under the key it is given, in key order, so a key-group
 //! range reads and writes only that range.
 //!
+//! A scratch table `T` is one keyspace, `scratch/T`, that a step sorts through: it holds
+//! nothing a restart needs, is written outside checkpoints without a sync, and every
+//! scratch table is dropped when the store is opened.
+//!
 //! A checkpoint writes each changed row and its saved real key in one atomic
 //! cross-keyspace batch, synced before it returns; the key is written unconditionally like
 //! the row, since a blind write is cheaper than probing whether it already exists.
@@ -88,6 +92,10 @@ impl Db {
 
     fn batch(&self) -> OwnedWriteBatch {
         self.inner.batch()
+    }
+
+    fn delete_keyspace(&self, keyspace: Keyspace) -> fjall::Result<()> {
+        self.inner.delete_keyspace(keyspace)
     }
 
     fn persist(&self, mode: PersistMode) -> fjall::Result<()> {
@@ -180,6 +188,12 @@ fn ranged_name(table: &str) -> String {
     format!("{RANGED_PREFIX}{table}")
 }
 
+fn scratch_name(table: &str) -> String {
+    format!("{SCRATCH}{table}")
+}
+
+const SCRATCH: &str = "scratch/";
+
 /// Refuse a state table name the store cannot use: empty, or too long for a keyspace
 /// name (255 bytes, less `state/`).
 pub(super) fn check_table_name(table: &str) -> Result<()> {
@@ -268,6 +282,7 @@ impl Engine {
             commits: Mutex::new(Commits::default()),
         };
         engine.check_stored_options()?;
+        engine.drop_scratch()?;
         Ok(engine)
     }
 
@@ -284,6 +299,73 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Drop every scratch table: none means anything in a new process.
+    fn drop_scratch(&self) -> Result<()> {
+        for name in self.db.list_keyspace_names() {
+            let name: &str = &name;
+            if name.starts_with(SCRATCH)
+                && let Some(keyspace) = self.existing(name)?
+            {
+                self.db
+                    .delete_keyspace(keyspace)
+                    .with_context(|| format!("drop the scratch keyspace {name}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Empty the scratch table `table`.
+    pub fn clear_scratch(&self, table: &str) -> Result<()> {
+        let name = scratch_name(table);
+        if let Some(keyspace) = self.existing(&name)? {
+            keyspace.clear().with_context(|| format!("clear keyspace {name}"))?;
+        }
+        Ok(())
+    }
+
+    /// Write rows to the scratch table `table`, each with an empty value. Nothing is
+    /// synced: the table is rebuilt from the state after a restart.
+    pub fn put_scratch(&self, table: &str, keys: &[Vec<u8>]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let name = scratch_name(table);
+        check_len(&format_args!("the name of scratch table {table}"), name.len(), MAX_NAME)?;
+        let keyspace = self.create(&name)?;
+        let mut batch = self.db.batch();
+        let mut bytes = 0;
+        for key in keys {
+            check_len(&format_args!("a key of scratch table {table}"), key.len(), MAX_KEY)?;
+            bytes += key.len() as u64;
+            batch.insert(&keyspace, key.as_slice(), Vec::new());
+        }
+        batch.commit().with_context(|| format!("write keyspace {name}"))?;
+        // Sealed memtables flush to disk, so a large sort is not held in memory.
+        let mut commits = self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = commits.pending.entry(name.clone()).or_default();
+        *pending += bytes;
+        if *pending >= ROTATE_BYTES {
+            *pending = 0;
+            keyspace
+                .rotate_memtable()
+                .with_context(|| format!("rotate the memtable of {name}"))?;
+        }
+        Ok(())
+    }
+
+    /// At most `limit` keys of the scratch table `table` from `from` on, in key order.
+    pub fn scan_scratch(&self, table: &str, from: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
+        let Some(keyspace) = self.existing(&scratch_name(table))? else {
+            return Ok(Vec::new());
+        };
+        let snapshot = self.db.snapshot();
+        let mut out = Vec::new();
+        for row in snapshot.range(&keyspace, from.to_vec()..).take(limit) {
+            out.push(row.key()?.to_vec());
+        }
+        Ok(out)
     }
 
     /// Count one read of a committed keyspace; exists only in tests.

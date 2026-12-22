@@ -60,7 +60,7 @@ use crate::cache::KeyedCache;
 use crate::keygroup::{MAX_KEY_GROUPS, key_group_of_encoded};
 use crate::native::{self, Native};
 use crate::state::{self, StateStore};
-use crate::timers::{Timer, Timers};
+use crate::timers::{DueReader, Timer, Timers};
 use crate::window::{Aggregates, Inputs};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
@@ -1331,7 +1331,7 @@ impl GroupAggregate {
     }
 
     /// The keys due at `watermark` (or before) as [`Due`], from timers read in order.
-    fn dues(&self, timers: Vec<Timer>) -> Result<Vec<Due>> {
+    pub(crate) fn dues(&self, timers: Vec<Timer>) -> Result<Vec<Due>> {
         if timers.is_empty() {
             return Ok(Vec::new());
         }
@@ -1361,12 +1361,44 @@ impl GroupAggregate {
     /// group, key) order, read from the timers. They stay scheduled until they are
     /// evaluated ([`Self::maintain`]), so the same call reads the rest of them once those
     /// are. Nothing is evaluated here. Empty when none are due.
-    pub fn next_due(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Due>> {
+    pub(crate) fn next_due_timers(
+        &mut self,
+        watermark: i64,
+        max: usize,
+        store: &StateStore,
+        table: &str,
+    ) -> Result<Vec<Timer>> {
         self.watermark = self.watermark.max(watermark);
         let timers = self.timers(table);
         timers.refresh(store)?;
-        let read = timers.reader(watermark).next(timers, store, max)?;
+        timers.reader(watermark).next(timers, store, max)
+    }
+
+    /// The same keys as [`Self::next_due_timers`], as [`Due`].
+    pub fn next_due(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Due>> {
+        let read = self.next_due_timers(watermark, max, store, table)?;
         self.dues(read)
+    }
+
+    /// A reader over every key due by `watermark`, for a step that sorts them before it
+    /// evaluates any: the timers do not change while it is read.
+    pub(crate) fn due_reader(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<DueReader> {
+        self.watermark = self.watermark.max(watermark);
+        let timers = self.timers(table);
+        timers.refresh(store)?;
+        Ok(timers.reader(watermark))
+    }
+
+    /// The next `max` timers of a [`Self::due_reader`].
+    pub(crate) fn read_due(
+        &mut self,
+        reader: &mut DueReader,
+        max: usize,
+        store: &StateStore,
+        table: &str,
+    ) -> Result<Vec<Timer>> {
+        let timers = self.timers(table);
+        reader.next(timers, store, max)
     }
 
     /// Every key whose result changes by `watermark`, taken from the schedule: their

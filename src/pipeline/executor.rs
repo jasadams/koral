@@ -94,6 +94,8 @@ pub struct Pipeline {
     sends_on: bool,
     /// The step in progress (to which watermark, from which), kept across a park.
     step: Option<(i64, i64)>,
+    /// The sort the step in progress is reading, with the stage and operator it is of.
+    sort: Option<(usize, usize, StepSort)>,
     /// The same for each join side's lane.
     lane_steps: Vec<Option<(i64, i64)>>,
     /// What the last step message reported back: the watermark the step began from.
@@ -165,6 +167,7 @@ impl Pipeline {
             exported: Vec::new(),
             sends_on: false,
             step: None,
+            sort: None,
             lane_steps: vec![None; sides],
             began: None,
         };
@@ -192,6 +195,7 @@ impl Pipeline {
             exported: Vec::new(),
             sends_on: false,
             step: None,
+            sort: None,
             lane_steps: vec![None; sides],
             began: None,
         })
@@ -418,6 +422,7 @@ impl Pipeline {
                     exported: Vec::new(),
                     sends_on: true,
                     step: None,
+                    sort: None,
                     lane_steps: Vec::new(),
                     began: None,
                 };
@@ -435,6 +440,7 @@ impl Pipeline {
             exported: Vec::new(),
             sends_on: false,
             step: None,
+            sort: None,
             lane_steps: vec![None; sides],
             began: None,
         };
@@ -673,6 +679,7 @@ impl Pipeline {
                 before
             }
             None => {
+                self.sort = None;
                 // The step begins in the first stage that reads the watermark, which gates on
                 // its own and reports the watermark it began from; none, if there is nothing to do.
                 match self.begin_step(watermark, None, store)? {
@@ -692,6 +699,36 @@ impl Pipeline {
                 current: None,
             },
         })
+    }
+
+    /// Sort the due work of operator `op` of the stage at `depth` by result key, or go on
+    /// with the sort a parked step was reading. Says whether there is any.
+    pub(crate) fn sort(&mut self, depth: usize, op: usize, watermark: i64, store: &mut StateStore) -> Result<bool> {
+        if matches!(&self.sort, Some((d, o, _)) if (*d, *o) == (depth, op)) {
+            return Ok(true);
+        }
+        let Some(sort) = self.stages[depth].sort_due(op, watermark, store)? else {
+            return Ok(false);
+        };
+        self.sort = Some((depth, op, sort));
+        Ok(true)
+    }
+
+    /// The next chunk of the sort [`Self::sort`] made, or `None` when it is done.
+    pub(crate) fn sorted_chunk(&mut self, depth: usize, op: usize, store: &mut StateStore) -> Result<Option<Work>> {
+        let chunk_keys = self.stages[depth].chunk_keys;
+        let Some((d, o, sort)) = &mut self.sort else {
+            bail!("a step's sort is gone");
+        };
+        ensure!((*d, *o) == (depth, op), "a step's sort is of another operator");
+        let timers = sort.next(store, chunk_keys)?;
+        if timers.is_empty() {
+            if let Some((_, _, sort)) = self.sort.take() {
+                sort.finish(store)?;
+            }
+            return Ok(None);
+        }
+        self.stages[depth].work_of(op, timers, store)
     }
 
     /// Begin a step to `watermark`: the stages set their watermarks and tell the stages
@@ -859,6 +896,7 @@ impl Pipeline {
                 exported: Vec::new(),
                 sends_on: k < last,
                 step: None,
+                sort: None,
                 lane_steps: Vec::new(),
                 began: None,
             })
@@ -913,6 +951,7 @@ impl Pipeline {
             self.exported.push(Msg::Advance { watermark, before });
         }
         self.step = None;
+        self.sort = None;
         self.lane_steps.iter_mut().for_each(|step| *step = None);
     }
 

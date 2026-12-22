@@ -372,6 +372,22 @@ impl StateStore {
         self.engine.scan_ranged(table, groups)
     }
 
+    /// Empty the scratch table `table` (see [`Self::put_scratch`]).
+    pub fn clear_scratch(&self, table: &str) -> Result<()> {
+        self.engine.clear_scratch(table)
+    }
+
+    /// Write keys to the scratch table `table`, which a step sorts through. It is not part
+    /// of a checkpoint, and opening the store drops it.
+    pub fn put_scratch(&self, table: &str, keys: &[Vec<u8>]) -> Result<()> {
+        self.engine.put_scratch(table, keys)
+    }
+
+    /// At most `limit` keys of the scratch table `table` from `from` on, in key order.
+    pub fn scan_scratch(&self, table: &str, from: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
+        self.engine.scan_scratch(table, from, limit)
+    }
+
     /// The rows of a ranged table under these keys as the next checkpoint would leave
     /// them, in one read, in the caller's order.
     pub fn get_ranged_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
