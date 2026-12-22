@@ -896,12 +896,14 @@ mod profiles {
             // The restart sets the sink to the checkpoint's rows for what the fifth wave
             // wrote (the MERGE gets those rows again), then reads the fifth again (the
             // marker's row is written twice, and once more for the restart), then the
-            // rest, a wave at a time.
+            // rest, a wave at a time. The next wave waits for the replayed row, the marker's
+            // seventh: six are there as soon as the restart has sent the checkpoint's row,
+            // and a wave produced then can be read in one batch with the fifth.
             let (stop, running) = start(&script, dir.path(), 300, cache).await;
-            until_marker(&client, &output, 6).await;
+            until_marker(&client, &output, 7).await;
             for (w, wave) in waves[5..].iter().enumerate() {
                 produce(&client, &input, wave).await;
-                until_marker(&client, &output, 7 + w).await;
+                until_marker(&client, &output, 8 + w).await;
             }
             stop.send(true).unwrap();
             running.await.unwrap().unwrap();

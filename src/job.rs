@@ -46,6 +46,8 @@ pub struct JobConfig {
     /// Where checkpoints are kept. A job resumes from the checkpoint found here.
     pub state_dir: PathBuf,
     pub checkpoint_interval: Duration,
+    /// The state store's tuning settings: fjall's defaults for every one not given.
+    pub state_store: crate::state::options::StateStoreOptions,
     /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
     /// changed since the last checkpoint; the rest stay in the state store. Divided among
     /// the instances of a stage that runs on every core (at least one each).
@@ -151,7 +153,7 @@ pub async fn run(job: Job, config: &JobConfig, stop: watch::Receiver<bool>) -> R
     }
     std::fs::create_dir_all(&config.state_dir)
         .with_context(|| format!("create state directory {}", config.state_dir.display()))?;
-    let store = Arc::new(Store::open(&config.state_dir)?);
+    let store = Arc::new(Store::open(&config.state_dir, &config.state_store)?);
     let restored = store.offsets()?;
     let format = check_store_format(&store, &restored)?;
     // A checkpoint holding a parked step is recovered at its own parallelism first (so

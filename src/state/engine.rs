@@ -22,9 +22,26 @@ use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::options::StateStoreOptions;
 use super::{Offsets, key_hash};
 
 pub(super) type Hash = [u8; 16];
+
+/// Whether `name` is a state, key or ranged keyspace.
+fn holds_state(name: &str) -> bool {
+    [STATE_PREFIX, KEYS_PREFIX, RANGED_PREFIX]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// The configuration fjall stored with an existing keyspace and uses for it.
+///
+/// This reads `KeyspaceInner::config`, a `#[doc(hidden)]` public field that is fjall's
+/// internal state, at the pinned fjall 3.1.13 (`keyspace/mod.rs`); it is the only such
+/// access, so an upgrade that moves it fails to compile here.
+fn stored_options(keyspace: &Keyspace) -> &KeyspaceCreateOptions {
+    &keyspace.config
+}
 
 /// What a checkpoint writes. Rows are real encoded keys: `None` deletes.
 pub(super) struct Changes<'a> {
@@ -54,6 +71,14 @@ impl Db {
 
     fn keyspace(&self, name: &str, create_options: impl FnOnce() -> KeyspaceCreateOptions) -> fjall::Result<Keyspace> {
         self.inner.keyspace(name, create_options)
+    }
+
+    fn list_keyspace_names(&self) -> Vec<String> {
+        self.inner
+            .list_keyspace_names()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     fn snapshot(&self) -> fjall::Snapshot {
@@ -91,6 +116,8 @@ fn wrap_db(db: Database) -> Db {
 
 pub(super) struct Engine {
     db: Db,
+    /// The per-keyspace settings new keyspaces are created with.
+    options: StateStoreOptions,
     /// What commits remember. Instances read the engine from their own threads while the
     /// coordinator commits, one commit at a time.
     commits: Mutex<Commits>,
@@ -122,6 +149,9 @@ struct Commits {
 /// an upgrade.
 const ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 
+const STATE_PREFIX: &str = "state/";
+const KEYS_PREFIX: &str = "keys/";
+const RANGED_PREFIX: &str = "ranged/";
 const OFFSETS: &str = "koral/offsets";
 const LAYOUTS: &str = "koral/layouts";
 const META: &str = "koral/meta";
@@ -138,16 +168,16 @@ const STORE_NEW: &str = "store.new";
 const REDB: &str = "state.redb";
 
 fn state_name(table: &str) -> String {
-    format!("state/{table}")
+    format!("{STATE_PREFIX}{table}")
 }
 
 fn keys_name(table: &str) -> String {
-    format!("keys/{table}")
+    format!("{KEYS_PREFIX}{table}")
 }
 
 /// A ranged table `T` is one keyspace, `ranged/T`, holding rows under their real keys.
 fn ranged_name(table: &str) -> String {
-    format!("ranged/{table}")
+    format!("{RANGED_PREFIX}{table}")
 }
 
 /// Refuse a state table name the store cannot use: empty, or too long for a keyspace
@@ -177,7 +207,9 @@ fn check_len(what: &dyn Display, len: usize, max: usize) -> Result<()> {
 type Entry<'a> = (Hash, &'a Vec<u8>, &'a Option<Vec<u8>>);
 
 impl Engine {
-    pub fn open(dir: &Path) -> Result<Engine> {
+    pub fn open(dir: &Path, options: &StateStoreOptions) -> Result<Engine> {
+        options.validate()?;
+        tracing::info!("state store options: {options}");
         let redb = dir.join(REDB);
         if redb
             .try_exists()
@@ -221,15 +253,34 @@ impl Engine {
                 .sync_all()
                 .with_context(|| format!("sync the state directory {}", dir.display()))?;
         }
-        let db = Database::builder(&path)
+        let db = options
+            .database_builder(&path)
             .open()
             .with_context(|| format!("open the state store {}", path.display()))?;
         #[cfg(test)]
         let db = wrap_db(db);
-        Ok(Engine {
+        let engine = Engine {
             db,
+            options: options.clone(),
             commits: Mutex::new(Commits::default()),
-        })
+        };
+        engine.check_stored_options()?;
+        Ok(engine)
+    }
+
+    /// Refuse a per-keyspace setting that was given and differs from the one stored with
+    /// an existing state, key or ranged keyspace. Runs once at start-up, before the job
+    /// does anything, never at a keyspace's creation mid-run.
+    fn check_stored_options(&self) -> Result<()> {
+        for name in self.db.list_keyspace_names() {
+            let name = name.to_string();
+            let name = name.as_str();
+            if holds_state(name) {
+                let keyspace = self.db.keyspace(name, KeyspaceCreateOptions::default)?;
+                self.options.check_stored(name, stored_options(&keyspace))?;
+            }
+        }
+        Ok(())
     }
 
     /// Count one read of a committed keyspace; exists only in tests.
@@ -244,12 +295,22 @@ impl Engine {
         self.db.reads()
     }
 
+    /// What the keyspace `name` is created with: the per-keyspace settings are for the
+    /// state, key and ranged keyspaces; Koral's own bookkeeping keeps fjall's defaults.
+    fn options_for(&self, name: &str) -> KeyspaceCreateOptions {
+        if holds_state(name) {
+            self.options.keyspace_options()
+        } else {
+            KeyspaceCreateOptions::default()
+        }
+    }
+
     /// The keyspace `name` if it exists; never creates one.
     fn existing(&self, name: &str) -> Result<Option<Keyspace>> {
         if self.db.keyspace_exists(name) {
             Ok(Some(
                 self.db
-                    .keyspace(name, KeyspaceCreateOptions::default)
+                    .keyspace(name, || self.options_for(name))
                     .with_context(|| format!("open keyspace {name}"))?,
             ))
         } else {
@@ -259,7 +320,7 @@ impl Engine {
 
     fn create(&self, name: &str) -> Result<Keyspace> {
         self.db
-            .keyspace(name, KeyspaceCreateOptions::default)
+            .keyspace(name, || self.options_for(name))
             .with_context(|| format!("create keyspace {name}"))
     }
 
@@ -586,6 +647,9 @@ impl Engine {
 }
 
 #[cfg(test)]
+mod options_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
@@ -620,7 +684,7 @@ mod tests {
     }
 
     fn reopen(dir: &Path) -> Engine {
-        Engine::open(dir).unwrap()
+        Engine::open(dir, &StateStoreOptions::default()).unwrap()
     }
 
     /// A keyspace's memtable is sealed only once its writes since the last rotation
@@ -629,7 +693,7 @@ mod tests {
     #[test]
     fn a_commit_rotates_a_keyspace_s_memtable_once_its_writes_reach_the_threshold() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         // Two commits of about half the threshold each: the first leaves the memtable
         // active, the second takes the pending count past the threshold and rotates it.
         // Neither commit alone is larger than the threshold, so a count reset at every
@@ -667,7 +731,7 @@ mod tests {
                 (b"gone".to_vec(), Some(b"old".to_vec())),
             ]),
         );
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         commit(&engine, &rows);
         drop(engine);
         // Reopened, no checkpoint remembers the table's keys, so an update would probe the
@@ -705,7 +769,7 @@ mod tests {
     #[test]
     fn a_ranged_table_reads_back_only_the_key_groups_asked_for() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         let key = |group: u16, rest: u8| {
             let mut key = group.to_be_bytes().to_vec();
             key.push(rest);
@@ -769,7 +833,7 @@ mod tests {
     #[test]
     fn scan_returns_one_tables_real_keys_in_key_order() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         let rows: Rows = [
             ("t", vec![0x80]),
             ("t/due", vec![0x01, 0xff]),
@@ -797,7 +861,7 @@ mod tests {
     #[test]
     fn get_many_returns_results_in_input_order() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         // Ask in the reverse of hash order, so the probes run in a different order from the
         // caller's keys and the results must still come back in the caller's order.
         let mut keys: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i]).collect();
@@ -817,7 +881,7 @@ mod tests {
     #[test]
     fn an_empty_source_or_meta_key_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         let rows = Rows::new();
         let layouts = HashMap::new();
         let offsets = Offsets::from([(String::new(), BTreeMap::from([(0, 1)]))]);
@@ -833,7 +897,7 @@ mod tests {
     #[test]
     fn a_commit_removes_the_meta_keys_it_is_told_to() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         let (rows, offsets, layouts) = (Rows::new(), Offsets::new(), HashMap::new());
         let meta = [("a".to_string(), b"1".to_vec()), ("b".to_string(), b"2".to_vec())];
         engine.commit(&changes(&rows, &offsets, &layouts, &meta)).unwrap();
@@ -849,7 +913,7 @@ mod tests {
     #[test]
     fn meta_keys_offsets_and_layouts_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         let meta: Vec<(String, Vec<u8>)> = [
             "window/0.0/1",
             "window/0.0/1/definition",
@@ -879,7 +943,7 @@ mod tests {
     fn a_row_without_its_key_is_reported_as_damaged() {
         let h = key_hash(b"k");
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         engine
             .db
             .keyspace(&state_name("t"), KeyspaceCreateOptions::default)
@@ -891,7 +955,7 @@ mod tests {
         drop(engine);
 
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         engine
             .db
             .keyspace(&keys_name("t"), KeyspaceCreateOptions::default)
@@ -905,7 +969,7 @@ mod tests {
     #[test]
     fn a_key_longer_than_65535_bytes_is_stored() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         let key = vec![7u8; 100_000];
         let value = b"v".to_vec();
         commit(&engine, &one_row("t", &key, &value));
@@ -930,7 +994,7 @@ mod tests {
     fn a_state_directory_written_by_redb_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(REDB), b"redb").unwrap();
-        let err = match Engine::open(dir.path()) {
+        let err = match Engine::open(dir.path(), &StateStoreOptions::default()) {
             Ok(_) => panic!("a redb state directory was opened"),
             Err(err) => err,
         };
@@ -945,8 +1009,8 @@ mod tests {
     #[test]
     fn a_store_that_fails_to_open_names_its_path() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
-        let err = match Engine::open(dir.path()) {
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
+        let err = match Engine::open(dir.path(), &StateStoreOptions::default()) {
             Ok(_) => panic!("the store was opened twice"),
             Err(err) => err,
         };
@@ -985,7 +1049,7 @@ mod tests {
         std::fs::create_dir_all(fresh.join("keyspaces")).unwrap();
         std::fs::write(fresh.join("lock"), b"").unwrap();
         std::fs::write(fresh.join("0.jnl"), b"").unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         assert!(!fresh.exists());
         commit(&engine, &one_row("t", b"k", b"v"));
         drop(engine);
@@ -1001,7 +1065,7 @@ mod tests {
         let err = check_table_name("").unwrap_err();
         assert!(err.to_string().contains("empty"), "{err}");
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &StateStoreOptions::default()).unwrap();
         let name = "t".repeat(249);
         commit(&engine, &one_row(&name, b"k", b"v"));
         assert_eq!(engine.scan(&name).unwrap(), vec![(b"k".to_vec(), b"v".to_vec())]);

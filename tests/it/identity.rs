@@ -141,6 +141,7 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
     koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: Duration::from_millis(200),
+        state_store: Default::default(),
         group_cache: koral::group::CACHE_GROUPS,
         cores: crate::kafka::test_cores(),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,

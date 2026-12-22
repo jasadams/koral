@@ -257,6 +257,88 @@ docker build -t koral .
 docker run -v $PWD/job.sql:/job/job.sql:ro -v koral-state:/state koral
 ```
 
+### Tuning the state store
+
+The state store is a fjall database. Every setting below is a `--state-*` flag with a `KORAL_STATE_*`
+environment variable (the flag name upper-cased, dashes as underscores), and none is needed:
+a setting that is not given leaves fjall's own default, so the store behaves exactly as without
+these options. Sizes are plain bytes. Per-level settings are comma-separated lists from level 0 (the
+newest, smallest tables) down, and the last value repeats for deeper levels (a store has 7 levels), so
+`4096` is every level and `4096,16384` is L0 at 4 KiB and L1 and deeper at 16 KiB. Invalid values (such as 0
+worker threads, a block size outside 1 KiB to 1 MiB, or a malformed list) are refused at start-up, and
+the startup log prints every setting, `default` where it was not given.
+
+**Database-wide settings** apply on every start, so they can change between runs of one `--state-dir`.
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--state-cache-size BYTES` | 32 MiB | The block cache for table data, index and filter blocks. Memory use grows to this size and no further. Raise it when the state is larger than the cache and lookups read from disk. |
+| `--state-worker-threads N` | cores, at most 4 | Threads that flush memtables and compact tables in the background. At least 1. Raise it when compaction falls behind a heavy write rate; each thread can use a core. |
+| `--state-max-cached-files N` | 150 on macOS, 900 on Linux | Table files kept open. At least 10. Raise it when the state spans more files than that, and lookups reopen them; the process's open-file limit must allow it. |
+| `--state-max-journal-size BYTES` | 512 MiB | The most journal data kept. At least 64 MiB. Disk use grows to this size; past it fjall flushes the memtables the oldest journal holds. Lower it to bound disk use and the replay after a crash, raise it to flush less often. |
+| `--state-journal-compression none\|lz4` | lz4 | Compression of large values in the journal. Each journal entry records its own, so a journal written under another setting still replays. lz4 writes less to disk for some CPU; choose `none` when the values do not compress. |
+
+**Sizing the cache.** The cache does not accept every block: the largest one it keeps is about
+0.8 x cache size / shards, where shards is 4 x cores rounded up to a power of two (a very high core count, above 64, uses
+fewer shards). The default 32 MiB cache on 10 cores has 64 shards of 512 KiB, so it accepts blocks up to
+about 410 KiB. A larger filter or index block that is not pinned is read from disk again on every lookup
+that needs it (upstream: lsm-tree issues [326](https://github.com/fjall-rs/lsm-tree/issues/326),
+[327](https://github.com/fjall-rs/lsm-tree/issues/327) and
+[343](https://github.com/fjall-rs/lsm-tree/issues/343)). Raise `--state-cache-size`, or partition the
+filters and indexes (`--state-filter-partitioning`, `--state-index-partitioning`) so each block stays small,
+or pin them.
+
+**Per-keyspace settings** apply to every state, key and ranged keyspace Koral creates. They are
+fixed when a keyspace is created: fjall ignores them for a keyspace that exists and uses the configuration
+stored with it. They therefore take effect
+for a new `--state-dir`. At start-up Koral compares every one of these flags that was given with each existing keyspace,
+and refuses to start when one differs, naming the keyspace, the stored value and the flag value; a flag that was not
+given is never compared. Use a new `--state-dir` to change one.
+Pass the same flags on every run: a keyspace first created by a run without a flag gets fjall's default, and a
+later run with the flag is then refused for that keyspace.
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--state-data-block-size LIST` | 4096 | Bytes of a data block, 1024 to 1048576. Larger blocks compress better and need less index memory, but read more bytes per lookup. |
+| `--state-filter-policy LIST` | fpr:0.0001,bits:10 | The Bloom filter per level: `none`, `bits:N` (whole bits per key, 1 to 100) or `fpr:P` (false-positive rate, at least 0.0000001). More bits per key means fewer wasted reads and more filter memory and disk. |
+| `--state-filter-pinning LIST` | true,false | `true` keeps a level's filter blocks in memory outside the cache, never evicted; costs memory proportional to the filters. |
+| `--state-index-pinning LIST` | true,true,false | The same for index blocks. |
+| `--state-filter-partitioning LIST` | false,false,false,true | `true` splits a level's filters into partitions, so a lookup loads one small block instead of the whole filter. |
+| `--state-index-partitioning LIST` | false,false,false,true | The same for index blocks. |
+| `--state-data-block-compression LIST` | none,none,lz4 | `none` or `lz4` per level. lz4 shrinks the disk use of a level for some CPU. Use it on more levels when disk space is short, on fewer when reads are CPU-bound. |
+| `--state-index-block-compression LIST` | none | The same for index blocks. |
+| `--state-expect-point-read-hits true\|false` | false | `true` builds no filter for the last level, cutting filter size by about 90%; a lookup of a missing key then reads that level. Use it only when lookups nearly always find their key. |
+| `--state-data-block-hash-ratio LIST` | 0 | A hash index inside data blocks, about that many bytes per entry, from 0 to 8; 0 builds none. Speeds lookups inside a block for more space. |
+| `--state-data-block-restart-interval LIST` | 10,16 | Entries between full keys in a data block, at least 1. A higher value saves space and slows lookups inside a block. |
+| `--state-leveled-l0-threshold N` | 4 | Level-0 tables that trigger a compaction into level 1, 1 to 20 (fjall throttles writes from 20 level-0 runs and halts them at 30). Higher compacts less often and reads more tables per lookup. |
+| `--state-leveled-target-size BYTES` | 64 MiB | The target size of a table on disk, 16 MiB to 1 TiB (see the limits below); level sizes scale from it, so a larger one keeps more data in the upper levels, rewrites in larger pieces and needs more spare disk while compacting. Raise it for a very large state with too many table files. |
+| `--state-leveled-level-ratio LIST` | 10 | The growth ratio between levels, 2 to 25 (see the limits below). A lower ratio keeps more levels, so less spare disk and more reads per lookup. Lower it when disk space matters more than lookup speed. |
+
+**What the leveled limits are for.** fjall compacts only the level that is most over its size, and merges at most
+50 times the target size at once. When that level has no merge that fits, nothing is compacted, level 0 included,
+and writes stop for good once level 0 holds 30 runs. A table can be merged down only when what it overlaps in
+the next level, about ratio times its size, is within that 50 times the target size. A flushed table can be 64 MiB,
+so the target size has a 16 MiB floor (enough at the default ratio). The ratio stops at 25, half of the roughly 50
+at which even a table of the target size no longer fits. The L0 threshold stops at 20, where fjall starts throttling
+writes while level 0 waits to be compacted.
+
+They do **not** rule it out, because the last level is never compacted and takes all the remaining data. Keep each
+keyspace's last level under about 50 x the level-5 target, where the level-5 target is target size x L0 threshold x
+the first four level ratios multiplied together (a shorter ratio list repeats its last value):
+
+- defaults (64 MiB, 4, ratio 10): 64 MiB x 4 x 10^4 x 50, about 122 TiB per keyspace;
+- smallest accepted values (16 MiB, 1, ratio 2): 16 MiB x 1 x 2^4 x 50, only about 12.5 GiB per keyspace.
+
+This assumes keys spread evenly (Koral stores rows under hashes); stay well below it. The limit on the last level is
+derived from fjall's source and has not been observed. The stall from a high ratio has: with ratio 100 (now refused),
+a 4 MiB target and an L0 threshold of 1, writes stopped for good after about 1.7 GiB.
+
+Koral always uses leveled compaction and has no flag to change it: fjall's FIFO compaction deletes the oldest tables
+once a size or age limit is reached, which would delete state. fjall 3.1.13 has a setting for the total size of all
+memtables, but it is deprecated and unimplemented (its builder setter is marked `deprecated = "todo"` and its value is
+read nowhere, `builder.rs` lines 125-146), so Koral has no flag for it. The bound on unflushed data is Koral's own memtable rotation
+described above, together with `--state-max-journal-size`.
+
 [examples/arcstream](examples/arcstream) holds example jobs from the Arcstream demo application that run on Koral today.
 
 ## How it is built

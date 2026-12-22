@@ -9,6 +9,7 @@
 //! logs and the checkpoint order.
 
 mod engine;
+pub mod options;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use datafusion::arrow::array::Array as _;
@@ -63,9 +64,9 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path, options: &options::StateStoreOptions) -> Result<Self> {
         Ok(Store {
-            engine: Arc::new(Engine::open(dir)?),
+            engine: Arc::new(Engine::open(dir, options)?),
             new_layouts: Mutex::new(HashMap::new()),
             dir: dir.to_path_buf(),
         })
@@ -206,7 +207,11 @@ pub struct StateStore {
 impl StateStore {
     /// A store used alone, with its own engine.
     pub fn open(dir: &Path) -> Result<Self> {
-        Ok(Self::attach(Arc::new(Engine::open(dir)?), dir, "alone"))
+        Ok(Self::attach(
+            Arc::new(Engine::open(dir, &options::StateStoreOptions::default())?),
+            dir,
+            "alone",
+        ))
     }
 
     fn attach(engine: Arc<Engine>, dir: &Path, owner: &str) -> Self {
@@ -1705,7 +1710,7 @@ mod tests {
     #[test]
     fn a_frozen_epoch_is_read_until_it_completes_and_its_commit_makes_it_durable() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), &Default::default()).unwrap();
         let mut a = store.part("s1@0");
         let mut b = store.part("s2@0");
         a.put("t1", b"k".to_vec(), Some(b"1".to_vec()));
@@ -1746,7 +1751,7 @@ mod tests {
     #[test]
     fn an_instance_removes_its_logs_of_an_epoch_only_when_it_completes() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), &Default::default()).unwrap();
         let mut a = store.part("s1@0");
         let mut b = store.part("s1@1");
         a.log_written("0.0", "q", &[b"a".to_vec()]).unwrap();
@@ -1784,7 +1789,7 @@ mod tests {
     #[should_panic(expected = "two instances wrote the same key")]
     fn two_instances_writing_one_key_is_refused_in_debug_builds() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), &Default::default()).unwrap();
         let mut a = store.part("a@0");
         let mut b = store.part("b@0");
         a.put("t", b"k".to_vec(), Some(b"1".to_vec()));
@@ -1799,7 +1804,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("written")).unwrap();
         std::fs::write(dir.path().join("written").join("0.0.log"), b"old").unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), &Default::default()).unwrap();
         let error = store.written("0.0").unwrap_err().to_string();
         assert!(error.contains("earlier version"), "{error}");
         assert!(
