@@ -1,12 +1,12 @@
 //! A source instance: one thread that reads the partitions it owns, stamps their rows with
 //! its watermark, and runs the first stage of every `INSERT` on its table.
 
-use super::{Ack, Control, Event, Item, Positions, Report, Wires, emit, flush, send_on};
+use super::{Ack, Control, Event, Exchange, JoinSourceOut, Positions, Report, Wires, emit, flush, send_on};
 use crate::connector::{Incoming, KafkaSink, KafkaSource};
-use crate::pipeline::{Msg, Pipeline, Rows};
+use crate::pipeline::{JoinSource, Msg, Pipeline, Rows};
 use crate::state::StateStore;
 use anyhow::{Result, bail};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use std::sync::Arc;
 
 /// One `INSERT`'s part in a source instance.
@@ -16,7 +16,11 @@ pub(crate) struct SourceInsert {
     /// INSERT is a join).
     pub local: Option<Pipeline>,
     /// The channel to the next stage's instance; `None` when the first stage here is the last.
-    pub out: Option<Sender<Item>>,
+    pub out: Option<Exchange>,
+    /// For a join of results, its sides' leading stateless stages on this source instance.
+    pub join: Option<JoinSource>,
+    /// Its edges to the join stage and each side's next keyed stage.
+    pub join_out: Option<JoinSourceOut>,
     /// The writer this instance hands the INSERT's rows to, when the first stage is the last.
     pub sink: Option<Arc<KafkaSink>>,
     /// Its steps run as one batch each: `Reach` is sent, not `Step`.
@@ -54,7 +58,10 @@ impl SourceInstance {
             // Nothing to hold the stages after it back.
             for insert in &self.inserts {
                 if let Some(out) = &insert.out {
-                    self.wires.send(out, Item::Idle)?;
+                    out.idle(&self.wires)?;
+                }
+                if let Some(out) = &insert.join_out {
+                    out.idle(&self.wires)?;
                 }
             }
         }
@@ -83,7 +90,20 @@ impl SourceInstance {
                 }
                 Wake::Control(Err(_)) => bail!("the coordinator is gone"),
                 Wake::Control(Ok(control)) => match control {
-                    Control::Start => run.started = true,
+                    Control::Start => {
+                        run.started = true;
+                        // After a restart, tell the stages after it the watermark the source
+                        // resumes at, so a stage that stored a lower watermark (waiting on a
+                        // parked upstream) can advance without new input.
+                        if !self.source.finished()
+                            && let Some(watermark) = self.source.watermark()
+                            && watermark > i64::MIN
+                        {
+                            for p in 0..self.inserts.len() {
+                                self.step(p, watermark, &mut run)?;
+                            }
+                        }
+                    }
                     Control::Trigger(epoch) => self.cut(epoch, &mut run)?,
                     Control::Complete(epoch) => self.store.complete(epoch)?,
                     Control::Stop => {
@@ -95,8 +115,13 @@ impl SourceInstance {
                             if let Some(local) = &insert.local {
                                 run.report.largest_step_batch =
                                     run.report.largest_step_batch.max(local.largest_step_batch());
-                                run.report.half_changes += local.half_changes();
                                 run.report.late_rows += local.late_rows();
+                            }
+                            if let Some(out) = &insert.out {
+                                run.report.half_changes += out.halves();
+                            }
+                            if let Some(out) = &insert.join_out {
+                                run.report.half_changes += out.halves();
                             }
                         }
                         return Ok(run.report);
@@ -127,6 +152,7 @@ impl SourceInstance {
         let rows = self.source.take(partition, batch?);
         self.wires.point("batch")?;
         run.report.rows_read += rows.batch.num_rows() as u64;
+        self.wires.point_rows_read(run.report.rows_read)?;
         // The batch changed state even when it writes no row (a group whose row the sink
         // already holds, or a key a HAVING keeps out): it must still reach a checkpoint,
         // or the offsets would wait for a later batch that writes one.
@@ -148,7 +174,23 @@ impl SourceInstance {
 
     /// Run a batch through INSERT `p`'s first stage here, or hand it on whole.
     fn process(&mut self, p: usize, rows: Rows, run: &mut Run) -> Result<()> {
-        let SourceInsert { local, out, sink, .. } = &mut self.inserts[p];
+        let SourceInsert {
+            local,
+            join,
+            out,
+            join_out,
+            sink,
+            ..
+        } = &mut self.inserts[p];
+        if let Some(join) = join {
+            join.process(rows, &mut self.store)?;
+            let messages = join.take_exported();
+            join_out
+                .as_mut()
+                .expect("a join source instance has its edges")
+                .send_batch(&self.wires, messages)?;
+            return Ok(());
+        }
         let messages = match local {
             Some(local) => {
                 let changes = local.process(rows, &mut self.store)?;
@@ -179,10 +221,20 @@ impl SourceInstance {
     fn step(&mut self, p: usize, watermark: i64, run: &mut Run) -> Result<()> {
         let SourceInsert {
             local,
+            join,
             out,
+            join_out,
             sink,
             unchunked,
         } = &mut self.inserts[p];
+        if let Some(join) = join {
+            let messages = join.step_messages(watermark, *unchunked);
+            join_out
+                .as_mut()
+                .expect("a join source instance has its edges")
+                .send_batch(&self.wires, messages)?;
+            return Ok(());
+        }
         match local {
             Some(local) => {
                 let mut step = local.advance(watermark, &mut self.store)?;
@@ -243,7 +295,10 @@ impl SourceInstance {
         }
         for insert in &self.inserts {
             if let Some(out) = &insert.out {
-                self.wires.send(out, Item::Barrier(epoch))?;
+                out.barrier(&self.wires, epoch)?;
+            }
+            if let Some(out) = &insert.join_out {
+                out.barrier(&self.wires, epoch)?;
             }
         }
         let sinks: Vec<Arc<KafkaSink>> = self.inserts.iter().filter_map(|i| i.sink.clone()).collect();

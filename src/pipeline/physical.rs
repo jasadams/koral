@@ -16,27 +16,31 @@
 //! The routing key of an operator is its own key; of a row-wise segment (a MERGE together
 //! with the lookups of the tables its MERGEs write) the columns common to the keys of all
 //! its operators, because the segment is one serial state owner: every state key it
-//! touches contains them, so each key's events run in order on one instance. Stateless
-//! operators, lookups of tables nothing writes, a HAVING after a keyed operator and the
-//! sink hand-off are chained onto the stage before them.
+//! touches contains them, so each key's events run in order on one instance. A join side's
+//! interior GROUP BY whose key contains the join key runs in the join stage, routed by the
+//! coarser join key: the join key determines each of its groups, so each group still lives
+//! on one instance, and the side's changes reach the join in the same source batch as the
+//! directly fed sides'. Stateless operators, lookups of tables nothing writes, a HAVING
+//! after a keyed operator and the sink hand-off are chained onto the stage before them.
 //!
 //! A cut never separates a MERGE from a lookup of the table it writes: the two would
 //! share one state table across stages. Such operators are fused into one stage that
 //! runs at parallelism 1, with the reason printed.
 //!
-//! The plan describes how the job is meant to run at `--cores` instances per stage. What
-//! runs today: the source stage at one instance per core (a stage whose plan says one
-//! instance, and a join of results, are fed the source's rows whole), and every stage after
-//! it as one instance until keyed stages run in parallel (KOR-86). The executor
+//! The plan describes how the job runs at `--cores` instances per stage: the source stage
+//! at one instance per core, keyed stages at one instance per core by their key groups, and
+//! a join's join stage (with each side's last GROUP BY and any interior GROUP BY whose key
+//! contains the join key) and its other side stages as their own stages (windows and
+//! row-wise state-table chains still run at one instance, with their reason printed). The executor
 //! ([`super::Pipeline`]) builds one [`Stage`] per planned stage, each running its range of
-//! the operator list; [`crate::runtime`] runs a stage on a thread of its own, which takes the
-//! messages the stage before it sends, in order.
+//! the operator list; [`crate::runtime`] runs a stage's instances on threads of their own,
+//! taking the messages the stage before them sends, in order.
 
 use super::{Op, Stage, segment_end};
 use crate::window;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -94,14 +98,14 @@ pub enum Parallelism {
     One(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Edge {
     /// The stage the rows come from; `None` is the source.
     pub from: Option<usize>,
     pub kind: EdgeKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum EdgeKind {
     Forward,
     Keyed(Key),
@@ -121,7 +125,7 @@ impl Key {
     }
 }
 
-fn expr_name(expr: &Arc<dyn PhysicalExpr>) -> String {
+pub(crate) fn expr_name(expr: &Arc<dyn PhysicalExpr>) -> String {
     match expr.downcast_ref::<Column>() {
         Some(column) => column.name().to_string(),
         None => expr.to_string(),
@@ -147,6 +151,8 @@ struct Keyed {
     half_changes: bool,
     /// Which columns of the rows it hands on hold the key it is hashed by.
     out: Option<Vec<usize>>,
+    /// Why a stage that runs it runs as one instance, until its kind runs on every core.
+    one_instance: Option<&'static str>,
 }
 
 /// A stage of one lane before it has an id.
@@ -164,6 +170,9 @@ enum Entry {
     Single,
 }
 
+const WINDOWS_LATER: &str = "windows run on every core in a later milestone (KOR-91)";
+const SEGMENTS_LATER: &str = "state-table chains run on every core in a later milestone (KOR-87)";
+
 /// Plan one pipeline.
 pub fn plan(pipeline: &Stage) -> Plan {
     let mut stages: Vec<StagePlan> = Vec::new();
@@ -176,7 +185,20 @@ pub fn plan(pipeline: &Stage) -> Plan {
         None => {
             let (cuts, _) = lane_cuts(pipeline, &pipeline.ops, pipeline.ops.len());
             let last = cuts.len() - 1;
-            for (n, cut) in cuts.into_iter().enumerate() {
+            for (n, mut cut) in cuts.into_iter().enumerate() {
+                // A MERGE of a result runs in the result's stage on every core only when
+                // the target key is determined by that stage's routing key: the builder
+                // proved the MERGE's ON key equates the target's primary key with the
+                // result's GROUP BY keys, each selected as a plain column that keeps keys
+                // distinct, and the stage's entry edge carries that result key. A stage
+                // without such a key runs at one instance with its reason.
+                if pipeline.merged.is_some()
+                    && matches!(cut.parallelism, Parallelism::Instances)
+                    && matches!(cut.entry, Entry::Single)
+                {
+                    cut.parallelism =
+                        Parallelism::One("a MERGE of a result without a routing key runs at one instance".to_string());
+                }
                 let from = (n > 0).then(|| n - 1);
                 let mut items = names(&pipeline.ops, &(cut.start..cut.end));
                 if n == last {
@@ -216,7 +238,48 @@ pub fn plan(pipeline: &Stage) -> Plan {
             let mut items_join: Vec<String> = Vec::new();
             for (s, side) in join.sides.iter().enumerate() {
                 let terminal = side.terminal();
-                let (cuts, part) = lane_cuts(side, &side.ops, terminal);
+                let (cuts, _) = lane_cuts(side, &side.ops, terminal);
+                let Op::Group(group) = &side.ops[terminal] else {
+                    unreachable!("a side ends in a GROUP BY")
+                };
+                // The join key in the join's key order: the side's own keys may list the
+                // same key in another order.
+                let key = Key {
+                    exprs: join
+                        .side_key_order(s)
+                        .iter()
+                        .map(|&i| group.keys()[i].clone())
+                        .collect(),
+                };
+                let join_names: Vec<String> = key.names();
+                // A side's interior GROUP BY whose key contains the join key runs in the
+                // join stage, routed by the join key: the join key determines its groups,
+                // so every group still lives on one instance, and the side's changes then
+                // reach the join in the same source batch as the direct sides'. Fuse the
+                // contiguous suffix of interior stages whose key contains the join key.
+                let mut first_fused = cuts.len();
+                for n in (1..cuts.len()).rev() {
+                    let cut = &cuts[n];
+                    if !matches!(side.ops.get(cut.start), Some(Op::Group(_))) {
+                        break;
+                    }
+                    let Some(inner) = (match &cut.entry {
+                        Entry::Keyed(k) | Entry::HalfChanges(k) => Some(k),
+                        _ => None,
+                    }) else {
+                        break;
+                    };
+                    let names: Vec<String> = inner.exprs.iter().map(expr_name).collect();
+                    if join_names.iter().all(|name| names.contains(name)) {
+                        first_fused = n;
+                    } else {
+                        break;
+                    }
+                }
+                let fused_start = (first_fused < cuts.len()).then(|| {
+                    let cut = &cuts[first_fused];
+                    (cut.start, matches!(cut.entry, Entry::HalfChanges(_)))
+                });
                 let mut last = 0;
                 for (n, cut) in cuts.into_iter().enumerate() {
                     let items = names(&side.ops, &(cut.start..cut.end));
@@ -232,6 +295,9 @@ pub fn plan(pipeline: &Stage) -> Plan {
                             }
                             first.push_str(&format!("side {s}: {}", items.join(", ")));
                         }
+                        continue;
+                    }
+                    if n >= first_fused {
                         continue;
                     }
                     let id = stages.len();
@@ -250,25 +316,40 @@ pub fn plan(pipeline: &Stage) -> Plan {
                     });
                     last = id;
                 }
-                let Op::Group(group) = &side.ops[terminal] else {
-                    unreachable!("a side ends in a GROUP BY")
-                };
-                let key = Key {
-                    exprs: group.keys().to_vec(),
-                };
-                let kind = match group.key_columns() {
-                    Some(columns) if same(&part, &columns) => EdgeKind::Forward,
-                    _ if group.reads_changes() => EdgeKind::HalfChanges(key),
-                    _ => EdgeKind::Keyed(key),
+                // A join stage is keyed by the join key, which every side's last GROUP BY
+                // produces; its exchange hashes by the join key order, not necessarily the
+                // side's own order. A side stage's output is never assumed already hashed
+                // by the join key (forward edges between stages are only for chains whose
+                // key stays in the same order within one pipeline). When interior GROUP
+                // BYs are fused into the join stage, the join stage's side starts at the
+                // first fused one and is fed by its input kind, with the coarsened join key
+                // (the key it is routed by).
+                let (start, kind) = match fused_start {
+                    Some((start, half)) => {
+                        let kind = if half {
+                            EdgeKind::HalfChanges(key.clone())
+                        } else {
+                            EdgeKind::Keyed(key.clone())
+                        };
+                        (start, kind)
+                    }
+                    None => {
+                        let kind = if group.reads_changes() {
+                            EdgeKind::HalfChanges(key.clone())
+                        } else {
+                            EdgeKind::Keyed(key.clone())
+                        };
+                        (terminal, kind)
+                    }
                 };
                 inputs.push(Edge { from: Some(last), kind });
                 parts.push(Part {
                     lane: Lane::Side(s),
-                    ops: terminal..side.ops.len(),
+                    ops: start..side.ops.len(),
                 });
                 items_join.push(format!(
                     "side {s}: {}",
-                    names(&side.ops, &(terminal..side.ops.len())).join(", ")
+                    names(&side.ops, &(start..side.ops.len())).join(", ")
                 ));
             }
             items_join.push("join".to_string());
@@ -361,16 +442,21 @@ fn lane_cuts(owner: &Stage, ops: &[Op], upto: usize) -> (Vec<Cut>, Option<Vec<us
                 });
             }
         }
+        if let (Some(reason), Parallelism::Instances) = (keyed.one_instance, &cuts.last().expect("a stage").parallelism)
+        {
+            cuts.last_mut().expect("a stage").parallelism = Parallelism::One(reason.to_string());
+        }
         part = keyed.out;
         i = keyed.end;
     }
     (cuts, part)
 }
 
-/// Whether rows hashed by `part` are hashed by exactly `columns`.
+/// Whether rows hashed by `part` are hashed by exactly `columns`: the same columns in the
+/// same order, so that a key's group, which hashes its values in key order, is the same
+/// for the operator before and the operator after.
 fn same(part: &Option<Vec<usize>>, columns: &[usize]) -> bool {
-    part.as_ref()
-        .is_some_and(|part| part.iter().collect::<BTreeSet<_>>() == columns.iter().collect::<BTreeSet<_>>())
+    part.as_deref() == Some(columns)
 }
 
 /// The boundaries (an operator index a stage would start at) that may not be cut because
@@ -440,6 +526,7 @@ fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
                 need,
                 half_changes: false,
                 out: Some((0..width).map(|k| if k < at { k } else { k + 1 }).collect()),
+                one_instance: Some(WINDOWS_LATER),
             })
         }
         Op::GroupBy(group) => {
@@ -453,6 +540,7 @@ fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
                 need,
                 half_changes: false,
                 out: Some((0..group.key_types().len()).collect()),
+                one_instance: Some(WINDOWS_LATER),
             })
         }
         Op::Group(group) => {
@@ -466,6 +554,7 @@ fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
                 need,
                 half_changes: group.reads_changes(),
                 out: Some((0..group.key_types().len()).collect()),
+                one_instance: None,
             })
         }
         op if op.row_wise() => {
@@ -482,6 +571,7 @@ fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
                 need,
                 half_changes: false,
                 out: None,
+                one_instance: Some(SEGMENTS_LATER),
             })
         }
         _ => None,
@@ -600,14 +690,8 @@ impl fmt::Display for Plan {
             }
             let inputs: Vec<String> = stage.inputs.iter().map(|e| e.describe(&self.source)).collect();
             write!(f, "; {}", inputs.join(", "))?;
-            // The plan says how many instances the stage may run at: the source stage one per core,
-            // keyed stages one until KOR-86.
             match &stage.parallelism {
-                Parallelism::Instances if stage.id == 0 => write!(f, "; runs at one instance per core")?,
-                Parallelism::Instances => write!(
-                    f,
-                    "; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)"
-                )?,
+                Parallelism::Instances => write!(f, "; runs at one instance per core")?,
                 Parallelism::One(reason) => write!(f, "; runs at 1 ({reason})")?,
             }
         }
@@ -687,7 +771,7 @@ mod tests {
                 // The lookup of anonymous_bindings and the two MERGEs share one state owner,
                 // whose keys (tenant, anonymous), (tenant, user) and (tenant, anonymous) have
                 // only the tenant in common.
-                "  stage 1: lookup anonymous_bindings, project, merge user_bindings, project, merge anonymous_bindings, project; hash(tenant_id) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                "  stage 1: lookup anonymous_bindings, project, merge user_bindings, project, merge anonymous_bindings, project; hash(tenant_id) from stage 0; runs at 1 (state-table chains run on every core in a later milestone (KOR-87))",
             ]
         );
     }
@@ -721,7 +805,7 @@ mod tests {
             [
                 "INSERT 0.0 INTO out reads events",
                 "  stage 0: project; source events; runs at one instance per core",
-                "  stage 1: group by, project, group by over changes, project; hash(user_id) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                "  stage 1: group by, project, group by over changes, project; hash(user_id) from stage 0; runs at one instance per core",
             ]
         );
     }
@@ -738,8 +822,8 @@ mod tests {
             [
                 "INSERT 0.0 INTO out reads events",
                 "  stage 0: project; source events; runs at one instance per core",
-                "  stage 1: group by, project; hash(user_id, page) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
-                "  stage 2: group by over changes, project; half-changes hash(user_id) from stage 1; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                "  stage 1: group by, project; hash(user_id, page) from stage 0; runs at one instance per core",
+                "  stage 2: group by over changes, project; half-changes hash(user_id) from stage 1; runs at one instance per core",
             ]
         );
     }
@@ -759,8 +843,8 @@ mod tests {
             [
                 "INSERT 0.0 INTO out2 reads events",
                 "  stage 0: project; source events; runs at one instance per core",
-                "  stage 1: session window, project; hash(user_id) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
-                "  stage 2: group by window, project; hash(w) from stage 1; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                "  stage 1: session window, project; hash(user_id) from stage 0; runs at 1 (windows run on every core in a later milestone (KOR-91))",
+                "  stage 2: group by window, project; hash(w) from stage 1; runs at 1 (windows run on every core in a later milestone (KOR-91))",
             ]
         );
     }
@@ -787,14 +871,15 @@ mod tests {
             [
                 "INSERT 0.0 INTO profile reads events",
                 "  stage 0: side 0: project; side 1: project; side 2: project; source events; runs at one instance per core",
-                // top_pages' GROUP BY (tenant, user, page) is hashed by all three.
-                "  stage 1: side 1: group by, project; hash(tenant, user_id, page) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                // top_pages' GROUP BY (tenant, user, page) contains the join key
+                // (tenant, user), so it runs in the join stage, routed by that coarser key.
+                // Its input rows and core's are hashed by (tenant, user) from the source.
                 // closed sessions are hashed by (tenant, user, session), which the window keys on.
-                "  stage 2: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                "  stage 1: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; runs at 1 (windows run on every core in a later milestone (KOR-91))",
                 // Each side's last GROUP BY runs in the join stage, hashed by (tenant, user):
-                // core directly from the source, top_pages as half-changes, the sessions'
-                // result rows by their own key.
-                "  stage 3: side 0: group by, project; side 1: group by over changes, project; side 2: group by, project; join; project; hash(tenant, user_id) from stage 0, half-changes hash(tenant, user_id) from stage 1, hash(tenant, user_id) from stage 2; runs at 1 (one instance per core once keyed stages run in parallel, KOR-86)",
+                // core directly from the source, page_counts and top_pages together from the
+                // source by the coarsened join key, the sessions' result rows from the window.
+                "  stage 2: side 0: group by, project; side 1: group by, project, group by over changes, project; side 2: group by, project; join; project; hash(tenant, user_id) from stage 0, hash(tenant, user_id) from stage 0, hash(tenant, user_id) from stage 1; runs at one instance per core",
             ]
         );
     }

@@ -715,9 +715,10 @@ mod profiles {
             .collect()
     }
 
-    async fn start(
+    async fn start_on(
         script: &str,
         dir: &std::path::Path,
+        cores: usize,
         interval_ms: u64,
         cache: usize,
     ) -> (
@@ -727,9 +728,46 @@ mod profiles {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let plan = koral::plan(script).await.unwrap();
         let mut config = config(dir, interval_ms);
+        config.cores = cores;
         config.group_cache = cache;
         let running = tokio::spawn(async move { koral::run(plan, &config, stopped).await });
         (stop, running)
+    }
+
+    async fn start(
+        script: &str,
+        dir: &std::path::Path,
+        interval_ms: u64,
+        cache: usize,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<koral::Result<koral::JobReport>>,
+    ) {
+        start_on(script, dir, crate::kafka::test_cores(), interval_ms, cache).await
+    }
+
+    /// Wait until every row the model reaches after a wave has reached the sink: through
+    /// the join's re-keying steps a wave is over when every profile it changes is at its row.
+    async fn until_table(client: &Client, output: &str, table: &BTreeMap<String, Row>) {
+        let mut rows = BTreeMap::new();
+        for _ in 0..600 {
+            rows = written(client, output).await;
+            if table
+                .iter()
+                .all(|(u, row)| rows.get(u).and_then(|rows| rows.last()).is_some_and(|t| &t.new == row))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut diffs = Vec::new();
+        for (u, row) in table {
+            let got = rows.get(u).map(|r| r.last().map(|t| (&t.action, &t.new)));
+            if got.and_then(|g| g.map(|g| g.1)) != Some(row) {
+                diffs.push(format!("{u}: want {row:?}, got {got:?}, all {:?}", rows.get(u)));
+            }
+        }
+        panic!("the sink did not reach the wave's rows: {}", diffs.join("; "));
     }
 
     /// The model after every wave, with every case this test is about.
@@ -883,6 +921,40 @@ mod profiles {
                 assert!(
                     waves[4].iter().any(|e| &e.u == u),
                     "{u} was rewritten without being touched by the fifth wave"
+                );
+            }
+        }
+    }
+    /// The profile shape at one and four cores: the join's page_counts side runs in the
+    /// join stage by the coarsened join key, so a user's leave and page change from one
+    /// wave reach the join together and the MERGE target equals the model's.
+    #[tokio::test]
+    async fn the_profile_snapshot_and_last_rows_match_the_model_at_one_and_four_cores() {
+        let waves = waves();
+        let model = model(&waves);
+        for cores in [1, 4] {
+            let client = Client::new(&broker());
+            let (input, output) = (topic("events"), topic("profile-updates"));
+            create_topic(&input, 1).await;
+            create_topic(&output, 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (stop, running) = start_on(&job(&input, &output), dir.path(), cores, 300, 0).await;
+            let mut partial = Model::default();
+            for wave in waves.iter() {
+                produce(&client, &input, wave).await;
+                partial.wave(wave);
+                until_table(&client, &output, &partial.table).await;
+            }
+            stop.send(true).unwrap();
+            running.await.unwrap().unwrap();
+            let rows = written(&client, &output).await;
+            assert_eq!(snapshot(dir.path()), model.table, "cores {cores}");
+            for (u, transitions) in &model.transitions {
+                let got = rows.get(u).unwrap_or_else(|| panic!("{u}: no row written"));
+                assert_eq!(
+                    got.last().expect("a transition").new,
+                    transitions.last().expect("a transition").new,
+                    "{u}: cores {cores}: the last row"
                 );
             }
         }

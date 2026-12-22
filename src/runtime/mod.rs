@@ -4,9 +4,10 @@
 //! A source stage runs as one *source instance* per core: instance `i` owns the partitions
 //! `p % cores == i` of every source table, reads them, stamps their rows with its
 //! watermark, and runs the first stage of every `INSERT` on the table in the same thread.
-//! A keyed stage runs as one instance, a thread that reads one bounded channel from each
-//! upstream instance and sends what it makes to the next stage's. Each instance that hands
-//! rows to a sink has a writer of its own.
+//! A keyed stage runs as one instance per core (or one, with its reason in the plan), each
+//! a thread that reads one bounded channel from each upstream instance and sends what it
+//! makes to the next stage's instances by key group. Each instance that hands rows to a
+//! sink has a writer of its own.
 //!
 //! The *coordinator* ([`coordinator`]) is the async task that runs the job: it starts the
 //! instances in phases (re-emit, drain, read), triggers checkpoints, commits them, and
@@ -21,12 +22,14 @@
 //! take rows through their own channel. So the job runs on a current-thread runtime too.
 
 mod coordinator;
+mod exchange;
 mod keyed;
 mod source;
 mod stash;
 pub(crate) mod valve;
 
 pub(crate) use coordinator::{Dataflow, run_dataflow};
+pub(crate) use exchange::{Exchange, JoinSourceOut, Route, SourceSide};
 pub(crate) use keyed::KeyedInstance;
 pub(crate) use source::{SourceInsert, SourceInstance};
 pub(crate) use stash::stored as stored_stash;
@@ -46,6 +49,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 pub(crate) enum Item {
     /// The messages one upstream step made, in order.
     Msgs(Vec<Msg>),
+    /// Messages for a join stage, each tagged with the side of the join it belongs to.
+    /// All sides' messages of one upstream source batch arrive in one item.
+    Sides(Vec<(usize, Msg)>),
     /// The barrier of a checkpoint (the epoch): everything before it on this channel is
     /// part of it, everything after belongs to the next.
     Barrier(u64),
@@ -120,6 +126,12 @@ pub(crate) struct Positions {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Report {
     pub rows_read: u64,
+    /// Rows a keyed instance took in from the stage before it.
+    pub rows_in: u64,
+    /// Logged keys a keyed instance re-emitted at start-up.
+    pub rows_reemitted: u64,
+    /// Time spent scanning calendar schedules at start-up, in nanoseconds.
+    pub schedule_scan_nanos: u64,
     pub rows_written: u64,
     pub largest_step_batch: usize,
     pub most_groups_in_memory: usize,
@@ -213,6 +225,14 @@ impl Wires {
         self.hook.map_or(Ok(()), |hook| hook(name))
     }
 
+    /// Tell the test hook how many rows this source instance has read so far.
+    pub fn point_rows_read(&self, rows: u64) -> Result<()> {
+        match self.hook {
+            Some(hook) => hook(&format!("rows-read:{rows}")),
+            None => Ok(()),
+        }
+    }
+
     pub fn event(&self, event: Event) {
         // The coordinator ends after every instance has exited: a closed receiver only
         // means the job is already over.
@@ -228,18 +248,19 @@ impl Wires {
     }
 }
 
-/// Send what a stage sent on to the next stage's channel. A stage with none sends nothing.
-pub(crate) fn send_on(wires: &Wires, out: &Option<Sender<Item>>, messages: Vec<Msg>) -> Result<()> {
+/// Send what a stage sent on to the next stage's instances. A stage with none sends nothing.
+pub(crate) fn send_on(wires: &Wires, out: &mut Option<Exchange>, messages: Vec<Msg>) -> Result<()> {
     if messages.is_empty() {
         return Ok(());
     }
     match out {
-        Some(out) => wires.send(out, Item::Msgs(messages)),
+        Some(out) => out.send(wires, messages),
         None => bail!("the last stage of an INSERT sent messages on"),
     }
 }
 
-/// Hand a sink the rows of `changes`, and count them.
+/// Hand a sink the rows of `changes`, and count them. Time spent hashing keys for
+/// exchanges is reported separately (CPU line, KOR-86 point 5).
 pub(crate) fn hand(sink: &KafkaSink, changes: &[Changes], report: &mut Report, wires: &Wires) -> Result<()> {
     let Some((batch, deleted)) = merged_batch(changes)? else {
         return Ok(());

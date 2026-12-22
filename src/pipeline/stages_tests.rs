@@ -373,60 +373,6 @@ async fn a_merge_of_a_cut_join_returns_the_rows_of_one_list() {
     }
 }
 
-/// Each key's rows in order, as text: with several owners the rows of different keys come
-/// in another order, and the batches are cut differently.
-fn by_key(outputs: &[Output]) -> std::collections::BTreeMap<String, Vec<String>> {
-    use datafusion::arrow::util::display::array_value_to_string;
-    let mut out: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
-    for (batch, deleted) in outputs {
-        for row in 0..batch.num_rows() {
-            let cells: Vec<String> = batch
-                .columns()
-                .iter()
-                .map(|c| array_value_to_string(c, row).unwrap())
-                .collect();
-            let gone = deleted.as_ref().is_some_and(|d| d[row]);
-            out.entry(cells[0].clone()).or_default().push(format!(
-                "{}{}",
-                if gone { "-" } else { "" },
-                cells.join("|")
-            ));
-        }
-    }
-    out
-}
-
-#[tokio::test]
-async fn a_group_by_over_changes_run_as_two_owners_gets_halves_and_gives_the_rows_of_one() {
-    // A key's count moves it from one group (by count) to another: some moves stay with
-    // one owner, some cross.
-    let query = "CREATE VIEW per AS SELECT k, COUNT(*) AS c FROM events GROUP BY k;
-         INSERT INTO outc SELECT c, COUNT(*) FROM per GROUP BY c;";
-    let mut halved = 0;
-    for chunk_keys in [1, 3, 1000] {
-        for seed in 0..5u64 {
-            let (mut whole, _) = pair(query, "outc", chunk_keys).await;
-            let job = crate::plan(&format!("{TABLES}{query}")).await.unwrap();
-            let plan = crate::pipeline::branches(&job.inserts[0].plan).unwrap().remove(0);
-            let (mut owned, _) =
-                Pipeline::build_with_owners(&job.context.state(), &job, &plan, &job.tables["outc"], 2).unwrap();
-            owned.set_insert("0.0".to_string());
-            owned.set_chunk_keys(chunk_keys);
-            let want = run(&mut whole, &script(seed, false));
-            let got = run(&mut owned, &script(seed, false));
-            assert!(!want.is_empty(), "the script writes rows");
-            // Each key's rows, in order, are the same.
-            assert_eq!(
-                by_key(&got),
-                by_key(&want),
-                "seed {seed}, chunk_keys {chunk_keys}: each key's rows"
-            );
-            halved += owned.half_changes();
-        }
-    }
-    assert!(halved > 0, "some changes were sent as two halves: {halved}");
-}
-
 #[tokio::test]
 async fn a_step_with_nothing_due_asks_no_stage_for_work() {
     // Rows leave the first stage for a GROUP BY after a session window; the watermark has

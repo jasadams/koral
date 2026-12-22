@@ -11,12 +11,12 @@
 //! the step and then runs the queue (see [`super::stash`]).
 
 use super::valve::Valve;
-use super::{Ack, Control, Event, Item, Report, Wires, emit, flush, hand, send_on, stash};
+use super::{Ack, Control, Event, Exchange, Item, Report, Wires, emit, flush, hand, send_on, stash};
 use crate::connector::KafkaSink;
 use crate::pipeline::{Changes, Msg, Pipeline};
 use crate::state::StateStore;
 use anyhow::{Result, bail};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -27,8 +27,8 @@ pub(crate) struct KeyedInstance {
     pub store: StateStore,
     /// One channel from each upstream instance.
     pub inputs: Vec<Receiver<Item>>,
-    /// The next stage's channel; none for the last stage of its INSERT.
-    pub out: Option<Sender<Item>>,
+    /// The edge to the next stage's instances; none for the last stage of its INSERT.
+    pub out: Option<Exchange>,
     /// The writer of the INSERT's sink this instance hands rows to: set for the last stage.
     pub sink: Option<Arc<KafkaSink>>,
     /// The instance watermark of the last checkpoint: its channels' watermarks start here.
@@ -54,12 +54,18 @@ enum Entry {
 impl Entry {
     fn rows(&self) -> usize {
         match self {
-            Entry::Live(message) => match message.as_ref() {
-                Msg::Rows(rows) => rows.batch.num_rows(),
-                _ => 0,
-            },
+            Entry::Live(message) => rows_in(message),
             Entry::Stored { rows } => *rows,
         }
+    }
+}
+
+/// The rows a message carries (for the stash's size report).
+fn rows_in(message: &Msg) -> usize {
+    match message {
+        Msg::Rows(rows) => rows.batch.num_rows(),
+        Msg::Sides(entries) => entries.iter().map(|(_, message)| rows_in(message)).sum(),
+        _ => 0,
     }
 }
 
@@ -108,14 +114,20 @@ impl KeyedInstance {
             cut_epoch: 0,
             report: Report::default(),
         };
+        // No input is read before this instance's Control::Drain: a parked step finishes
+        // and its stash runs first, and an upstream instance's drain rows wait in the
+        // channels until then.
+        let mut accepting_input = false;
         loop {
             // Channels with a barrier in are not read until the checkpoint is cut.
             let mut select = crossbeam_channel::Select::new();
             let mut open = Vec::new();
-            for (c, input) in self.inputs.iter().enumerate() {
-                if !run.blocked[c] && !run.closed[c] {
-                    select.recv(input);
-                    open.push(c);
+            if accepting_input {
+                for (c, input) in self.inputs.iter().enumerate() {
+                    if !run.blocked[c] && !run.closed[c] {
+                        select.recv(input);
+                        open.push(c);
+                    }
                 }
             }
             let control_at = select.recv(&self.control);
@@ -130,8 +142,12 @@ impl KeyedInstance {
                 let Ok(control) = operation.recv(&self.control) else {
                     bail!("the coordinator is gone");
                 };
+                let drain = matches!(control, Control::Drain(_));
                 if self.on_control(control, &mut run)? {
                     return Ok(run.report);
+                }
+                if drain {
+                    accepting_input = true;
                 }
                 continue;
             }
@@ -153,6 +169,7 @@ impl KeyedInstance {
                     let Some(sink) = self.sink.clone() else {
                         bail!("keys were logged for a stage that has no sink");
                     };
+                    run.report.rows_reemitted += keys.len() as u64;
                     let mut step = self.segment.reemit(keys, &mut self.store)?;
                     while let Some(chunk) = step.chunk()? {
                         hand(&sink, &chunk, &mut run.report, &self.wires)?;
@@ -172,6 +189,20 @@ impl KeyedInstance {
                 // The stage now stands where the input it stored took it: its channels do too,
                 // or the next watermark message would set the stage back.
                 run.valve.lift(run.seen);
+                // Tell the stage after it the watermark it resumes at, even when it had no
+                // step work to send: a restart can leave that stage at a lower stored
+                // watermark while this one was ahead, and a multi-channel valve needs every
+                // channel to reach the new watermark before it can advance.
+                if self.out.is_some() && run.seen > i64::MIN {
+                    send_on(
+                        &self.wires,
+                        &mut self.out,
+                        vec![Msg::Step {
+                            watermark: run.seen,
+                            before: None,
+                        }],
+                    )?;
+                }
                 self.wires.event(Event::Drained);
             }
             Control::Complete(epoch) => self.completed(epoch, run)?,
@@ -179,7 +210,8 @@ impl KeyedInstance {
             Control::Trigger(_) => {}
             Control::Shutdown => {
                 run.report.largest_step_batch = self.segment.largest_step_batch();
-                run.report.half_changes = self.segment.half_changes();
+                run.report.half_changes = self.out.as_ref().map_or(0, Exchange::halves);
+                run.report.schedule_scan_nanos = self.segment.restore_scan_nanos();
                 run.report.late_rows = self.segment.late_rows();
                 return Ok(true);
             }
@@ -199,6 +231,19 @@ impl KeyedInstance {
                 self.run_stash(run)?;
                 self.export_and_check()?;
             }
+            Item::Sides(entries) => {
+                let mut transformed = Vec::with_capacity(entries.len());
+                for (side, message) in entries {
+                    for judged in self.judge(c, message, run) {
+                        transformed.push((side, judged));
+                    }
+                }
+                if !transformed.is_empty() {
+                    self.push_stash(Msg::Sides(transformed), run);
+                }
+                self.run_stash(run)?;
+                self.export_and_check()?;
+            }
             Item::Barrier(epoch) => {
                 run.blocked[c] = true;
                 run.barrier = Some(epoch);
@@ -206,7 +251,16 @@ impl KeyedInstance {
                     self.cut(epoch, None, run)?;
                 }
             }
-            Item::Idle => run.valve.set_idle(c),
+            Item::Idle => {
+                let messages = self.idle(c, run);
+                if !messages.is_empty() {
+                    for message in messages {
+                        self.push_stash(message, run);
+                    }
+                    self.run_stash(run)?;
+                    self.export_and_check()?;
+                }
+            }
         }
         Ok(())
     }
@@ -215,10 +269,117 @@ impl KeyedInstance {
         run.blocked.iter().zip(&run.closed).all(|(b, closed)| *b || *closed)
     }
 
-    /// Take in a message of channel `c`: the valve updates, and the message the segment
-    /// will run is queued, judged as it stands now.
+    /// Take in a message of channel `c`: the valve updates, and the messages the segment
+    /// will run are queued, judged as they stand now.
     fn read(&mut self, c: usize, message: Msg, run: &mut Run) {
-        let message = match message {
+        for message in self.judge(c, message, run) {
+            self.push_stash(message, run);
+        }
+    }
+
+    /// The message that raises the stage's watermark gate to `watermark` from `before`.
+    fn gate(watermark: i64, before: i64) -> Msg {
+        Msg::Step {
+            watermark,
+            before: Some(before),
+        }
+    }
+
+    /// The gate and step trigger when the channel valve's watermark rose to `gate` from
+    /// `old_gate`.
+    fn rise(gate: i64, old_gate: i64, run: &mut Run) -> Vec<Msg> {
+        run.seen = run.seen.max(gate);
+        vec![
+            Self::gate(gate, old_gate),
+            Msg::Advance {
+                watermark: gate,
+                before: old_gate,
+            },
+        ]
+    }
+
+    /// Channel `c` is idle: its upstream holds nobody back, so the instance watermark can
+    /// rise; settle it as a watermark rise.
+    fn idle(&mut self, c: usize, run: &mut Run) -> Vec<Msg> {
+        if run.valve.single() {
+            run.valve.set_idle(c);
+            return Vec::new();
+        }
+        let old_gate = run.valve.instance();
+        run.valve.set_idle(c);
+        let gate = run.valve.instance();
+        if gate > old_gate {
+            Self::rise(gate, old_gate, run)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Judge `message` as it enters channel `c` at the valve's standing. On a stage with
+    /// several input channels a channel's watermark rises when its upstream has finished
+    /// with it: a source's Step/Reach, or a keyed stage's Advance (after its step's rows).
+    /// A Step with `before: Some` or a Mark only announces an upstream field before that
+    /// stage's step rows, so it is not a channel watermark yet; a step of this instance
+    /// starts when the lowest active channel's watermark rises.
+    fn judge(&mut self, c: usize, message: Msg, run: &mut Run) -> Vec<Msg> {
+        if run.valve.single() {
+            return vec![self.judge_single(c, message, run)];
+        }
+        match message {
+            Msg::Rows(mut rows) => {
+                run.valve.judge(c, &mut rows);
+                vec![Msg::Rows(rows)]
+            }
+            Msg::Mark(_) | Msg::Rewind(_) => Vec::new(),
+            Msg::Step {
+                watermark,
+                before: None,
+            }
+            | Msg::Reach { watermark } => {
+                let old_gate = run.valve.instance();
+                run.valve.reach(c, watermark);
+                let gate = run.valve.instance();
+                run.seen = run.seen.max(gate);
+                if gate > old_gate {
+                    vec![
+                        Self::gate(gate, old_gate),
+                        Msg::Advance {
+                            watermark: gate,
+                            before: old_gate,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            Msg::Step {
+                watermark: _,
+                before: Some(_),
+            } => Vec::new(),
+            Msg::Advance { watermark, before: _ } => {
+                let old_gate = run.valve.instance();
+                run.valve.reach(c, watermark);
+                let gate = run.valve.instance();
+                run.seen = run.seen.max(gate);
+                if gate > old_gate {
+                    vec![
+                        Self::gate(gate, old_gate),
+                        Msg::Advance {
+                            watermark: gate,
+                            before: old_gate,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            other => vec![other],
+        }
+    }
+
+    /// The single-channel valve is the identity: watermarks pass through untouched.
+    fn judge_single(&mut self, c: usize, message: Msg, run: &mut Run) -> Msg {
+        match message {
             Msg::Rows(mut rows) => {
                 run.valve.judge(c, &mut rows);
                 Msg::Rows(rows)
@@ -260,7 +421,10 @@ impl KeyedInstance {
                 Msg::Reach { watermark: target }
             }
             other => other,
-        };
+        }
+    }
+
+    fn push_stash(&mut self, message: Msg, run: &mut Run) {
         let seq = run.next_seq;
         run.next_seq += 1;
         run.stash.push_back((seq, Entry::Live(Box::new(message))));
@@ -304,12 +468,53 @@ impl KeyedInstance {
     }
 
     fn apply(&mut self, message: Msg, run: &mut Run) -> Result<()> {
+        if let Msg::Sides(entries) = message {
+            let mut joined = false;
+            for (side, message) in entries {
+                match message {
+                    Msg::Rows(rows) => {
+                        run.report.rows_in += rows.batch.num_rows() as u64;
+                        self.segment.receive_side(side, Msg::Rows(rows), &mut self.store)?;
+                        joined = true;
+                    }
+                    Msg::Updates(updates) => {
+                        run.report.rows_in += updates.len() as u64;
+                        self.segment
+                            .receive_side(side, Msg::Updates(updates), &mut self.store)?;
+                        joined = true;
+                    }
+                    other => {
+                        if joined {
+                            self.finish_join(run)?;
+                            joined = false;
+                        }
+                        self.apply_plain(other, run)?;
+                    }
+                }
+            }
+            if joined {
+                self.finish_join(run)?;
+            }
+            return self.export();
+        }
+        self.apply_plain(message, run)?;
+        self.export()
+    }
+
+    /// Run what follows a join's sides after their messages for one upstream item.
+    fn finish_join(&mut self, run: &mut Run) -> Result<()> {
+        let out = self.segment.join_after_sides(&mut self.store)?;
+        self.emit(&out, run)
+    }
+
+    fn apply_plain(&mut self, message: Msg, run: &mut Run) -> Result<()> {
         if let Msg::Step { watermark, .. } | Msg::Reach { watermark } = &message {
             run.seen = run.seen.max(*watermark);
         }
         match message {
             Msg::Rows(rows) => {
                 // A join of results runs its sides' stages itself, from the source's rows.
+                run.report.rows_in += rows.batch.num_rows() as u64;
                 let out = if self.segment.is_join() {
                     self.segment.process(rows, &mut self.store)?
                 } else {
@@ -332,7 +537,7 @@ impl KeyedInstance {
                 self.segment.begin_step(watermark, Some(before), &mut self.store)?;
             }
             Msg::Advance { watermark, before } => {
-                if self.segment.steps_unchunked() {
+                if self.segment.steps_unchunked() && !self.segment.is_join() {
                     let out = self
                         .segment
                         .receive(Msg::Advance { watermark, before }, &mut self.store)?;
@@ -342,12 +547,18 @@ impl KeyedInstance {
                 }
             }
             Msg::Reach { watermark } if self.segment.is_join() => self.run_step(watermark, run)?,
+            Msg::Sides(_) => unreachable!("nested side messages"),
+            Msg::Updates(updates) => {
+                run.report.rows_in += updates.len() as u64;
+                let out = self.segment.receive(Msg::Updates(updates), &mut self.store)?;
+                self.emit(&out, run)?;
+            }
             other => {
                 let out = self.segment.receive(other, &mut self.store)?;
                 self.emit(&out, run)?;
             }
         }
-        self.export()
+        Ok(())
     }
 
     /// Hand a message's rows to the sink.
@@ -373,7 +584,7 @@ impl KeyedInstance {
 
     fn export(&mut self) -> Result<()> {
         let messages = self.segment.take_exported();
-        send_on(&self.wires, &self.out, messages)
+        send_on(&self.wires, &mut self.out, messages)
     }
 
     /// Run the step to `watermark` that has begun (or begin it), in chunks, each handed on
@@ -391,7 +602,7 @@ impl KeyedInstance {
                     hand(sink, &chunk, &mut run.report, &self.wires)?;
                 }
                 let messages = step.take_exported();
-                send_on(&self.wires, &self.out, messages)?;
+                send_on(&self.wires, &mut self.out, messages)?;
                 if step.can_park() {
                     // A GROUP BY over its cache share parks the step at once and asks for
                     // a checkpoint, which trims it. A checkpoint pending parks it too, except
@@ -487,23 +698,36 @@ impl KeyedInstance {
                 Ok(Item::Msgs(messages)) => {
                     // (Never true: the instance waits for a trigger first. It guards that.)
                     if self.wires.flags.pending.load(Ordering::Acquire) <= run.cut_epoch {
-                        run.report.stashed_before_a_trigger += messages
-                            .iter()
-                            .map(|m| match m {
-                                Msg::Rows(rows) => rows.batch.num_rows() as u64,
-                                _ => 0,
-                            })
-                            .sum::<u64>();
+                        run.report.stashed_before_a_trigger += messages.iter().map(|m| rows_in(m) as u64).sum::<u64>();
                     }
                     for message in messages {
                         self.read(c, message, run);
+                    }
+                }
+                Ok(Item::Sides(entries)) => {
+                    if self.wires.flags.pending.load(Ordering::Acquire) <= run.cut_epoch {
+                        run.report.stashed_before_a_trigger +=
+                            entries.iter().map(|(_, m)| rows_in(m) as u64).sum::<u64>();
+                    }
+                    let mut transformed = Vec::with_capacity(entries.len());
+                    for (side, message) in entries {
+                        for judged in self.judge(c, message, run) {
+                            transformed.push((side, judged));
+                        }
+                    }
+                    if !transformed.is_empty() {
+                        self.push_stash(Msg::Sides(transformed), run);
                     }
                 }
                 Ok(Item::Barrier(epoch)) => {
                     run.blocked[c] = true;
                     run.barrier = Some(epoch);
                 }
-                Ok(Item::Idle) => run.valve.set_idle(c),
+                Ok(Item::Idle) => {
+                    for message in self.idle(c, run) {
+                        self.push_stash(message, run);
+                    }
+                }
             }
         }
         run.barrier
@@ -536,6 +760,14 @@ impl KeyedInstance {
             self.watermark_key.clone(),
             serde_json::to_vec(&Some(stored_watermark).filter(|w| *w > i64::MIN))?,
         ));
+        // Whether this instance held a parked step at this checkpoint: on restart only
+        // such an instance must finish a step before upstream stages send the rest of it.
+        let parked_key = self
+            .watermark_key
+            .strip_prefix("watermarks/")
+            .map(|rest| format!("parked/{rest}"))
+            .expect("a keyed instance's watermark key");
+        meta.push((parked_key, vec![u8::from(parked.is_some())]));
         // What is queued is stored: new entries are written, and those that were run since
         // the last checkpoint are removed.
         let queued: BTreeSet<u64> = run.stash.iter().map(|(seq, _)| *seq).collect();
@@ -568,7 +800,7 @@ impl KeyedInstance {
         self.segment.forget_logged();
         let frozen = self.store.freeze(epoch);
         if let Some(out) = &self.out {
-            self.wires.send(out, Item::Barrier(epoch))?;
+            out.barrier(&self.wires, epoch)?;
         }
         run.blocked.iter_mut().for_each(|b| *b = false);
         run.barrier = None;

@@ -144,7 +144,6 @@ fn config(dir: &std::path::Path) -> koral::JobConfig {
         group_cache: koral::group::CACHE_GROUPS,
         cores: crate::kafka::test_cores(),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
-        key_group_owners: 1,
         channel_capacity: 2,
         hook: Some(crate::kafka::note_a_batch),
     }

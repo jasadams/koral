@@ -134,6 +134,29 @@ impl Join {
         self.lane_stage_mut(s, depth)
     }
 
+    /// For side `s`, the side's own key index of each join key, in the join's key order.
+    pub(crate) fn side_key_order(&self, side: usize) -> &[usize] {
+        &self.positions[side]
+    }
+
+    /// The key types, in the join's key order.
+    pub(crate) fn key_types(&self) -> &[DataType] {
+        &self.key_types
+    }
+
+    /// The key groups of logged result keys, in the join's row format.
+    pub(crate) fn key_groups(&self, keys: &[Vec<u8>]) -> Result<Vec<usize>> {
+        let parser = self.converter.parser();
+        let columns = self
+            .converter
+            .convert_rows(keys.iter().map(|k| parser.parse(k)))?
+            .iter()
+            .zip(&self.key_types)
+            .map(|(c, t)| Ok(cast(c, t)?))
+            .collect::<Result<Vec<_>>>()?;
+        crate::keygroup::key_groups(&columns)
+    }
+
     /// Each key in `keys` (row format of side `s`'s own GROUP BY keys) as a join key, in
     /// the join's row format. Every side of a step takes the same ranges of these, so a
     /// key's rows from all sides are computed in one chunk.

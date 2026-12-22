@@ -638,6 +638,99 @@ impl Updates {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
+
+    /// How many changes there are.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+}
+
+/// Where rows (and a GROUP BY's changes) go: to the instance that owns the key group of
+/// their key, the GROUP BY's own key evaluated on them and cast to its key types
+/// ([`crate::keygroup`]).
+#[derive(Clone)]
+pub struct Router {
+    keys: Vec<std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    key_types: Vec<DataType>,
+}
+
+impl Router {
+    /// A key router from the key expressions and the key's column types.
+    pub(crate) fn new(
+        keys: Vec<std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+        key_types: Vec<DataType>,
+    ) -> Router {
+        Router { keys, key_types }
+    }
+
+    /// The key columns of `batch`'s rows, in key order and the keys' types.
+    pub fn columns_of(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        self.keys
+            .iter()
+            .zip(&self.key_types)
+            .map(|(key, ty)| {
+                let value = key.evaluate(batch)?;
+                Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
+            })
+            .collect()
+    }
+
+    /// The key group of each key held as columns of the key types.
+    pub fn groups_of_keys(&self, columns: &[ArrayRef]) -> Result<Vec<usize>> {
+        crate::keygroup::key_groups(columns)
+    }
+
+    /// Split changes between `owners` instances of a GROUP BY over changes, each owning a
+    /// range of key groups. A change that moves an upstream key from a group of one owner
+    /// to a group of another is sent as two halves: one removes the key from the group it
+    /// leaves, for that group's owner, and one sets it in the group it joins, for that
+    /// group's owner. Any other change goes whole to the owner of its group. Returns each
+    /// owner's changes and how many changes were halved.
+    pub fn split_updates(&self, updates: Updates, owners: usize) -> Result<(Vec<Updates>, usize)> {
+        let new_columns = self.columns_of(&updates.new)?;
+        let old_columns = self.columns_of(&updates.old)?;
+        let new_groups = self.groups_of_keys(&new_columns)?;
+        let old_groups = self.groups_of_keys(&old_columns)?;
+        let new_owner: Vec<usize> = new_groups
+            .into_iter()
+            .map(|group| crate::keygroup::owner(group, owners))
+            .collect();
+        let old_owner: Vec<usize> = old_groups
+            .into_iter()
+            .map(|group| crate::keygroup::owner(group, owners))
+            .collect();
+        // Per owner: the changes it takes (index, deleted, had an old row).
+        let mut parts: Vec<Vec<(usize, bool, bool)>> = vec![Vec::new(); owners];
+        let mut halves = 0;
+        for c in 0..updates.keys.len() {
+            let (deleted, had_old) = (updates.deleted.value(c), updates.had_old.value(c));
+            let new = (!deleted).then(|| new_owner[c]);
+            let old = had_old.then(|| old_owner[c]);
+            match (old, new) {
+                (Some(o), Some(n)) if o != n => {
+                    parts[o].push((c, true, true));
+                    parts[n].push((c, false, false));
+                    halves += 1;
+                }
+                (Some(o), _) | (None, Some(o)) => parts[o].push((c, deleted, had_old)),
+                // A key with no row before and none after changes nothing.
+                (None, None) => {}
+            }
+        }
+        let mut out = Vec::with_capacity(owners);
+        for part in parts {
+            let at = UInt32Array::from_iter_values(part.iter().map(|&(c, _, _)| c as u32));
+            out.push(Updates {
+                keys: part.iter().map(|&(c, _, _)| updates.keys[c].clone()).collect(),
+                new: take_record_batch(&updates.new, &at)?,
+                deleted: BooleanArray::from_iter(part.iter().map(|&(_, d, _)| Some(d))),
+                old: take_record_batch(&updates.old, &at)?,
+                had_old: BooleanArray::from_iter(part.iter().map(|&(_, _, h)| Some(h))),
+                times: take(&updates.times, &at, None)?.as_primitive::<Int64Type>().clone(),
+            });
+        }
+        Ok((out, halves))
+    }
 }
 
 pub struct GroupAggregate {
@@ -888,14 +981,15 @@ impl GroupAggregate {
 
     /// The key columns of `batch`'s rows, in key order and the keys' types.
     fn key_columns_of(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
-        self.keys
-            .iter()
-            .zip(&self.key_types)
-            .map(|(key, ty)| {
-                let value = key.evaluate(batch)?;
-                Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
-            })
-            .collect()
+        self.router().columns_of(batch)
+    }
+
+    /// How rows are routed to the instance that owns their key's group.
+    pub fn router(&self) -> Router {
+        Router {
+            keys: self.keys.clone(),
+            key_types: self.key_types.clone(),
+        }
     }
 
     fn encode_columns(&self, columns: &[ArrayRef]) -> Result<Vec<Key>> {
@@ -1636,59 +1730,6 @@ impl GroupAggregate {
         })
     }
 
-    /// Split changes between `owners` instances of this GROUP BY over changes, each owning
-    /// a range of key groups ([`crate::keygroup`]). A change that moves an upstream key
-    /// from a group of one owner to a group of another is sent as two halves: one
-    /// removes the key from the group it leaves, for that group's owner, and one sets it
-    /// in the group it joins, for that group's owner. Any other change goes whole to the
-    /// owner of its group. Returns each owner's changes and how many changes were halved.
-    pub fn split_updates(&self, updates: Updates, owners: usize) -> Result<(Vec<Updates>, usize)> {
-        let owner_of = |batch: &RecordBatch| -> Result<Vec<usize>> {
-            let columns = self.key_columns_of(batch)?;
-            (0..batch.num_rows())
-                .map(|row| {
-                    let values = columns
-                        .iter()
-                        .map(|c| ScalarValue::try_from_array(c, row))
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    Ok(crate::keygroup::owner(crate::keygroup::key_group(&values)?, owners))
-                })
-                .collect()
-        };
-        let (new_owner, old_owner) = (owner_of(&updates.new)?, owner_of(&updates.old)?);
-        // Per owner: the changes it takes (index, deleted, had an old row).
-        let mut parts: Vec<Vec<(usize, bool, bool)>> = vec![Vec::new(); owners];
-        let mut halves = 0;
-        for c in 0..updates.keys.len() {
-            let (deleted, had_old) = (updates.deleted.value(c), updates.had_old.value(c));
-            let new = (!deleted).then(|| new_owner[c]);
-            let old = had_old.then(|| old_owner[c]);
-            match (old, new) {
-                (Some(o), Some(n)) if o != n => {
-                    parts[o].push((c, true, true));
-                    parts[n].push((c, false, false));
-                    halves += 1;
-                }
-                (Some(o), _) | (None, Some(o)) => parts[o].push((c, deleted, had_old)),
-                // A key with no row before and none after changes nothing.
-                (None, None) => {}
-            }
-        }
-        let mut out = Vec::with_capacity(owners);
-        for part in parts {
-            let at = UInt32Array::from_iter_values(part.iter().map(|&(c, _, _)| c as u32));
-            out.push(Updates {
-                keys: part.iter().map(|&(c, _, _)| updates.keys[c].clone()).collect(),
-                new: take_record_batch(&updates.new, &at)?,
-                deleted: BooleanArray::from_iter(part.iter().map(|&(_, d, _)| Some(d))),
-                old: take_record_batch(&updates.old, &at)?,
-                had_old: BooleanArray::from_iter(part.iter().map(|&(_, _, h)| Some(h))),
-                times: take(&updates.times, &at, None)?.as_primitive::<Int64Type>().clone(),
-            });
-        }
-        Ok((out, halves))
-    }
-
     /// Add changes to the GROUP BY's input: move each upstream key from the group of its
     /// old row to the group of its new one, then evaluate every group touched again from
     /// its members, as of the latest change that touched it. A group left with no
@@ -1829,9 +1870,33 @@ impl GroupAggregate {
         format!("{table}/due")
     }
 
-    /// Load the scheduled changes stored by the last checkpoint.
-    pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        let stored = store.scan(&Self::due_table(table))?;
+    /// Load the scheduled changes stored by the last checkpoint that belong to this
+    /// instance (`index` of `parallelism`): those of the keys in the key groups it owns.
+    /// Every instance reads the whole schedule, whatever number of instances stored it.
+    /// `order` maps the key's own columns to the stage's routing key order when they
+    /// differ (a side of a join whose keys are listed in another order).
+    pub fn restore(
+        &mut self,
+        store: &StateStore,
+        table: &str,
+        (index, parallelism): (usize, usize),
+        order: Option<&[usize]>,
+    ) -> Result<()> {
+        let mine = crate::keygroup::range(index, parallelism);
+        let mut stored = Vec::new();
+        for (key, time) in store.scan(&Self::due_table(table))? {
+            let group = match order {
+                None => crate::keygroup::key_group_of_encoded(&key),
+                Some(order) => {
+                    let values = state::decode(&key, &self.key_types)?;
+                    let ordered: Vec<ScalarValue> = order.iter().map(|&i| values[i].clone()).collect();
+                    crate::keygroup::key_group(&ordered)?
+                }
+            };
+            if mine.contains(&group) {
+                stored.push((key, time));
+            }
+        }
         if stored.is_empty() {
             return Ok(());
         }

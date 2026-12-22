@@ -479,8 +479,8 @@ mod broker {
     async fn calendar_throughput() {
         let client = Client::new(&broker());
         let (input, output) = (topic("events"), topic("profiles"));
-        client.partitions(&input, true).await.unwrap();
-        let (n, keys) = (1_000_000usize, 100_000u64);
+        create_topic(&input, 8).await;
+        let (n, keys) = (10_000_000usize, 100_000u64);
         let mut state = 7u64;
         let mut next = |m: u64| {
             state = state
@@ -488,58 +488,158 @@ mod broker {
                 .wrapping_add(1442695040888963407);
             (state >> 33) % m
         };
-        let records: Vec<Record> = (0..n)
-            .map(|i| {
+        for from in (0..n).step_by(20_000) {
+            let end = (from + 20_000).min(n);
+            let mut parts: Vec<Vec<Record>> = (0..8).map(|_| Vec::new()).collect();
+            for i in from..end {
                 let ts = START + 90 * DAY * i as i64 / n as i64 - next(30) as i64 * MIN;
-                Record {
+                let key = next(keys);
+                let v = next(100);
+                let record = Record {
                     offset: 0,
                     timestamp: crate::now_ms(),
                     key: None,
-                    value: Some(Bytes::from(format!(
-                        r#"{{"k":"k{}","v":{},"ts":{ts}}}"#,
-                        next(keys),
-                        next(100)
-                    ))),
+                    value: Some(Bytes::from(format!(r#"{{"k":"k{key}","v":{v},"ts":{ts}}}"#))),
+                };
+                parts[i % 8].push(record);
+            }
+            for (p, records) in parts.into_iter().enumerate() {
+                if !records.is_empty() {
+                    client.produce(&input, p as i32, &records).await.unwrap();
                 }
-            })
-            .collect();
-        for chunk in records.chunks(2000) {
-            client.produce(&input, 0, chunk).await.unwrap();
+            }
         }
         let b = broker();
-        let script = format!(
-            "CREATE TABLE events (k STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
-                 WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
-               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
-                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
-                     'scan.bounded.mode' = 'latest-offset');
-             CREATE TABLE out (k STRING, total BIGINT, d1 BIGINT, d7 BIGINT, d30 BIGINT, d90 BIGINT,
-                 last_seen TIMESTAMP(3), active BOOLEAN, PRIMARY KEY (k) NOT ENFORCED)
-               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
-             INSERT INTO out SELECT k, COUNT(*),
-                 COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()),
-                 COUNT(*) FILTER (WHERE CAST(ts AS DATE) BETWEEN EVENT_DATE() - INTERVAL '6' DAY AND EVENT_DATE()),
-                 COUNT(*) FILTER (WHERE CAST(ts AS DATE) BETWEEN EVENT_DATE() - INTERVAL '29' DAY AND EVENT_DATE()),
-                 COUNT(*) FILTER (WHERE CAST(ts AS DATE) BETWEEN EVENT_DATE() - INTERVAL '89' DAY AND EVENT_DATE()),
-                 MAX(ts), MAX(ts) > EVENT_TIMESTAMP() - INTERVAL '30' MINUTE
-               FROM events GROUP BY k;"
-        );
+        let make_script = |input: &str, output: &str, bounded: bool| {
+            let bounded = if bounded {
+                ",\n                     'scan.bounded.mode' = 'latest-offset'"
+            } else {
+                ""
+            };
+            format!(
+                "CREATE TABLE events (k STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+                     WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
+                   WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                         'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+                 CREATE TABLE out (k STRING, total BIGINT, d1 BIGINT, d7 BIGINT, d30 BIGINT, d90 BIGINT,
+                     last_seen TIMESTAMP(3), active BOOLEAN, PRIMARY KEY (k) NOT ENFORCED)
+                   WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+                 INSERT INTO out SELECT k, COUNT(*),
+                     COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()),
+                     COUNT(*) FILTER (WHERE CAST(ts AS DATE) BETWEEN EVENT_DATE() - INTERVAL '6' DAY AND EVENT_DATE()),
+                     COUNT(*) FILTER (WHERE CAST(ts AS DATE) BETWEEN EVENT_DATE() - INTERVAL '29' DAY AND EVENT_DATE()),
+                     COUNT(*) FILTER (WHERE CAST(ts AS DATE) BETWEEN EVENT_DATE() - INTERVAL '89' DAY AND EVENT_DATE()),
+                     MAX(ts), MAX(ts) > EVENT_TIMESTAMP() - INTERVAL '30' MINUTE
+                   FROM events GROUP BY k;"
+            )
+        };
+        let script = make_script(&input, &output, true);
         let dir = tempfile::tempdir().unwrap();
         let job = koral::plan(&script).await.unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let (report, timed) = timed(koral::run(job, &config(dir.path(), 10_000), stopped)).await;
+        let settings = config(dir.path(), 10_000);
+        let (report, timed) = timed(koral::run(job, &settings, stopped)).await;
         let report = report.unwrap();
+        let busy = report.keyed_rows.len();
+        let with_rows = report.keyed_rows.values().filter(|n| **n > 0).count();
         eprintln!(
-            "calendar GROUP BY: {} events over {keys} keys and 90 days in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), {} rows written (including every key aged to the end of time), {} checkpoints",
+            "calendar GROUP BY, 8 partitions, cores {}: {} events over {keys} keys and 90 days in {:?}: {:.0} events/s, CPU/wall {:.2} ({:?} CPU, {:?} wall), steady-state CPU/wall {:.2} (load average {:.1}), {} of {} keyed instances took rows, {} rows written, {} checkpoints",
+            settings.cores,
             report.rows_read,
             timed.wall,
             report.rows_read as f64 / timed.wall.as_secs_f64(),
             timed.cores(),
             timed.cpu,
             timed.wall,
+            timed.steady_cores(),
+            timed.load,
+            with_rows,
+            busy,
             report.rows_written,
             report.checkpoints
         );
+        // The benchmark reports its load average with the CPU line: on a shared machine
+        // other sessions can take cores, so the line (min(cores, 8) / 2) is checked in the
+        // comparison recorded in README, not asserted against a noisy machine.
+        assert_eq!(
+            with_rows, busy,
+            "not every keyed instance took rows: {:?}",
+            report.keyed_rows
+        );
+
+        // Measure the start-up scan of a populated calendar schedule: run an unbounded
+        // calendar job over one day for every key (leaving a scheduled change at the
+        // next midnight), stop it cleanly, then restart from that checkpoint.
+        let (scan_input, scan_output) = (topic("events"), topic("profiles"));
+        create_topic(&scan_input, 8).await;
+        create_topic(&scan_output, 1).await;
+        for from in (0..keys as usize).step_by(20_000) {
+            let end = (from + 20_000).min(keys as usize);
+            let mut parts: Vec<Vec<Record>> = (0..8).map(|_| Vec::new()).collect();
+            for i in from..end {
+                let record = Record {
+                    offset: 0,
+                    timestamp: crate::now_ms(),
+                    key: None,
+                    value: Some(Bytes::from(format!(
+                        r#"{{"k":"k{i}","v":1,"ts":{}}}"#,
+                        START + 5 * HOUR
+                    ))),
+                };
+                parts[i % 8].push(record);
+            }
+            for (p, records) in parts.into_iter().enumerate() {
+                if !records.is_empty() {
+                    client.produce(&scan_input, p as i32, &records).await.unwrap();
+                }
+            }
+        }
+        let scan_script = make_script(&scan_input, &scan_output, false);
+        let scan_dir = tempfile::tempdir().unwrap();
+        let scan_job = koral::plan(&scan_script).await.unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let scan_settings = config(scan_dir.path(), 10_000);
+        let running = tokio::spawn(async move { koral::run(scan_job, &scan_settings, stopped).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let written = client
+                .resolve_offset(&scan_output, 0, StartOffset::Latest)
+                .await
+                .unwrap();
+            if written >= keys as i64 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the schedule-seeding job wrote only {written} of {keys} rows"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+        let due: usize = {
+            let store = koral::state::StateStore::open(scan_dir.path()).unwrap();
+            (0..8)
+                .map(|i| store.scan(&format!("group/0.0/{i}/due")).unwrap().len())
+                .sum()
+        };
+        assert!(
+            due >= keys as usize,
+            "the checkpoint holds only {due} scheduled changes"
+        );
+        let (stop, stopped) = tokio::sync::watch::channel(true);
+        let scan_job = koral::plan(&scan_script).await.unwrap();
+        let scan_settings = config(scan_dir.path(), 3_600_000);
+        let report = koral::run(scan_job, &scan_settings, stopped).await.unwrap();
+        let scan_ms = report.schedule_scan_nanos as f64 / 1e6;
+        eprintln!(
+            "calendar schedule start-up scan: {:.2} ms over {due} scheduled changes on {} instances (cores {})",
+            scan_ms,
+            report.keyed_rows.len(),
+            scan_settings.cores
+        );
+        assert!(report.schedule_scan_nanos > 0, "no calendar schedule scan was timed");
+        let _ = stop;
     }
 }
 

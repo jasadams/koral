@@ -6,10 +6,10 @@
 //! once in the job) and puts the batches in the inbox of the *source instance* that owns the
 //! partition (`p % --cores`). A source instance stamps each row with the watermark the rows
 //! before it set, keeps the offsets of its partitions and runs the first stage of every
-//! `INSERT` on its table; each later stage is one instance that reads a channel from each
-//! instance before it. Every instance that hands rows to a sink has a writer task of its own
-//! (`--cores` writers per sink), which encodes and sends, adding batches queued while a send
-//! is in flight to its next send.
+//! `INSERT` on its table; each later stage runs as one instance per core (or one, with a
+//! reason), each reading a channel from every instance before it. Every instance that hands
+//! rows to a sink has a writer task of its own (`--cores` writers per sink), which encodes
+//! and sends, adding batches queued while a send is in flight to its next send.
 //!
 //! An instance counts a batch's input as taken when it takes it, and checkpoints are
 //! aligned barriers (see [`crate::runtime`]): an instance flushes its sinks before it
@@ -25,13 +25,15 @@
 //! may have written, finish a step the checkpoint left unfinished (the drain), and read.
 
 use crate::connector::{Clients, Decoding, KafkaSink, KafkaSource, wait_for_topic};
-use crate::pipeline::Pipeline;
+use crate::pipeline::physical::{self, EdgeKind, Parallelism};
+use crate::pipeline::{JoinSource, Pipeline};
 use crate::runtime::{
-    Control, Dataflow, Flags, Item, KeyedInstance, SourceInsert, SourceInstance, Wires, run_dataflow, stored_stash,
+    Control, Dataflow, Exchange, Flags, Item, JoinSourceOut, KeyedInstance, Route, SourceInsert, SourceInstance,
+    SourceSide, Wires, run_dataflow, stored_stash,
 };
 use crate::sql::Job;
 use crate::state::{Offsets, Store};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,20 +47,17 @@ pub struct JobConfig {
     pub state_dir: PathBuf,
     pub checkpoint_interval: Duration,
     /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
-    /// changed since the last checkpoint; the rest stay in the state store.
+    /// changed since the last checkpoint; the rest stay in the state store. Divided among
+    /// the instances of a stage that runs on every core (at least one each).
     pub group_cache: usize,
     /// How many cores the job may use: the chunks of one fetch decoded at once, the source
-    /// instances (and so the first stage's instances) and the writers of each sink. 0 is refused.
+    /// instances (and so the first stage's instances), the instances of keyed stages and
+    /// the writers of each sink. 0 is refused.
     pub cores: usize,
     /// The keys one chunk of a step carries, at most: [`crate::pipeline::STEP_CHUNK_KEYS`]
     /// in production. A test sets it above a job's key count to run the same job as one
     /// unbounded batch, and compares the rows.
     pub chunk_keys: usize,
-    /// A test setting: how many key-group owners a GROUP BY over changes that another
-    /// GROUP BY of a different key feeds runs as (in turn, in its stage's thread), so that a
-    /// change moving a key between groups of different owners is sent as two halves.
-    /// 1 in production: `koral` never sets it.
-    pub key_group_owners: usize,
     /// The messages a channel between two instances holds, at most: 2 in production. A
     /// test sets 1 to stress the deadlock freedom of the instances' waits.
     pub channel_capacity: usize,
@@ -67,10 +66,12 @@ pub struct JobConfig {
     /// cut checkpoint n, before it is committed), `"commit"` (in the commit, before the
     /// store is written: an `Err` is a failed commit), `"committed"` (after the commit,
     /// before the instances are told), `"stashed"` (after the commit of a checkpoint that
-    /// holds input a parked step read ahead), `"parked"` (an instance parked a step and
-    /// reads ahead to the barriers), `"batch"` (a source instance took a batch of input)
-    /// and `"source-cut"` (a source instance cut a checkpoint, before it acks). An `Err`
-    /// ends the job. `None` in production.
+    /// holds input a parked step read ahead), `"parked-committed"` (after a commit whose
+    /// checkpoint cut a parked step), `"parked"` (an instance parked a step and reads
+    /// ahead to the barriers), `"batch"` (a source instance took a batch of input),
+    /// `"rows-read:<n>"` (a source instance has read n rows of input so far) and
+    /// `"source-cut"` (a source instance cut a checkpoint, before it acks). An `Err` ends
+    /// the job. `None` in production.
     pub hook: Option<fn(&str) -> Result<()>>,
 }
 
@@ -89,8 +90,7 @@ pub struct JobReport {
     /// The most state writes pending after a chunk of a step, before its hand-off and
     /// any checkpoint.
     pub most_pending_writes: usize,
-    /// Changes sent to two key-group owners as two halves (see
-    /// [`JobConfig::key_group_owners`]).
+    /// Changes sent to two key-group owners as two halves.
     pub half_changes: u64,
     /// The most rows of input one instance held stored at a checkpoint it cut inside a
     /// step: what it had read ahead of the barriers, and had not yet run (input stored by
@@ -109,6 +109,20 @@ pub struct JobReport {
     pub largest_window_checkpoint_bytes: u64,
     /// The rows each source instance took, by instance name ("source events @2").
     pub source_rows: BTreeMap<String, u64>,
+    /// The rows each keyed instance took in from the stage before it, by instance name.
+    pub keyed_rows: BTreeMap<String, u64>,
+    /// The rows each keyed instance wrote to its sink, by instance name (only instances
+    /// that wrote a row). Used by `keyed::every_aggregate_kind_is_exact_per_key_at_four_cores_against_one`,
+    /// `keyed::merge_from_a_joined_result_is_exact_per_key_at_four_cores` and
+    /// `keyed::a_stream_sink_fed_by_a_keyed_stage_receives_rows_from_several_sink_instances`.
+    pub keyed_written: BTreeMap<String, u64>,
+    /// The logged keys each keyed instance re-emitted at start-up, by instance name (only
+    /// instances that re-emitted a key). Used by
+    /// `keyed::a_reemitted_key_reaches_its_owner_at_four_after_a_restart_from_two`.
+    pub keyed_reemitted: BTreeMap<String, u64>,
+    /// Nanoseconds spent restoring calendar schedules at start-up, summed over the
+    /// instances (which restore one after another while the run is built).
+    pub schedule_scan_nanos: u64,
 }
 
 /// What the start-up checks need to know of one INSERT (or branch of its `UNION ALL`).
@@ -122,9 +136,15 @@ struct BranchInfo {
 }
 
 /// Run a job until every source is finished (bounded sources) or `stop` is set.
-pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) -> Result<JobReport> {
+pub async fn run(job: Job, config: &JobConfig, stop: watch::Receiver<bool>) -> Result<JobReport> {
     if config.cores == 0 {
         bail!("--cores must be at least 1: 0 cores leaves a job nothing to run on");
+    }
+    if config.cores > crate::keygroup::MAX_KEY_GROUPS {
+        bail!(
+            "--cores must be at most {}: there are only that many key groups",
+            crate::keygroup::MAX_KEY_GROUPS
+        );
     }
     if config.channel_capacity == 0 {
         bail!("the channel capacity must be at least 1: a channel that holds nothing cannot carry a message");
@@ -133,31 +153,74 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         .with_context(|| format!("create state directory {}", config.state_dir.display()))?;
     let store = Arc::new(Store::open(&config.state_dir)?);
     let restored = store.offsets()?;
+    let format = check_store_format(&store, &restored)?;
+    // A checkpoint holding a parked step is recovered at its own parallelism first (so
+    // every instance gets back its own stash and step), checkpointed, and then the job is
+    // rebuilt at the parallelism asked for.
+    if format.unfinished
+        && let Some(old) = format.parallelism
+        && old != config.cores
+    {
+        tracing::info!(stored_parallelism = old, "recovering at stored parallelism");
+        let old_config = JobConfig {
+            cores: old,
+            ..config.clone()
+        };
+        let _ = run_once(
+            &job,
+            &old_config,
+            stop.clone(),
+            store.clone(),
+            restored.clone(),
+            true,
+            format,
+        )
+        .await?;
+        tracing::info!(parallelism = config.cores, "switching to the requested parallelism");
+        let restored = store.offsets()?;
+        let format = check_store_format(&store, &restored)?;
+        return run_once(&job, config, stop, store, restored, false, format).await;
+    }
+    run_once(&job, config, stop, store, restored, false, format).await
+}
+
+/// One run of a job: at `config.cores`, against the open `store`. A recovery-only run
+/// only re-emits, drains and checkpoints with no input read, then stops.
+#[allow(clippy::too_many_arguments)]
+async fn run_once(
+    job: &Job,
+    config: &JobConfig,
+    mut stop: watch::Receiver<bool>,
+    store: Arc<Store>,
+    restored: Offsets,
+    recover_only: bool,
+    format: StoredFormat,
+) -> Result<JobReport> {
     let state = job.context.state();
     let mut clients = Clients::default();
     let cores = config.cores;
+    let stored_parallelism = format.parallelism;
+    let stored_unfinished = format.unfinished;
 
-    // Each INSERT's stages. The first runs at every source instance when its plan says
-    // so; the others are one instance each.
+    // Each INSERT's stages, built as the instances that will run them.
     let mut branches: Vec<Branch> = Vec::new();
+    // A stored watermark that cannot be resumed from is reported after the job's stored
+    // state has been checked against the job (a changed job is refused for the change it
+    // made, not for state the changed job never wrote). Construction finishes with
+    // placeholder watermarks, and nothing runs when this is set.
+    let mut watermark_error: Option<anyhow::Error> = None;
     // State table or MERGE view -> (INSERT position, sink) of the INSERT using it.
     let mut owners: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for (i, insert) in job.inserts.iter().enumerate() {
         for (b, branch) in crate::pipeline::branches(&insert.plan)?.iter().enumerate() {
             let build = || -> Result<(Pipeline, BTreeSet<String>)> {
-                let (mut pipeline, used) = Pipeline::build_with_owners(
-                    &state,
-                    &job,
-                    branch,
-                    &job.tables[&insert.sink],
-                    config.key_group_owners,
-                )?;
+                let (mut pipeline, used) = Pipeline::build(&state, job, branch, &job.tables[&insert.sink])?;
                 pipeline.set_insert(format!("{i}.{b}"));
                 pipeline.set_group_cache(config.group_cache);
                 pipeline.set_chunk_keys(config.chunk_keys);
                 Ok((pipeline, used))
             };
-            let (pipeline, used) = build()?;
+            let (base, used) = build()?;
             // Each state table and MERGE view belongs to one INSERT for now, so writes
             // happen in one order. Sharing them between INSERTs comes in a later milestone.
             for name in used {
@@ -175,43 +238,144 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
                     );
                 }
             }
-            for line in pipeline.plan().lines() {
+            let plan = base.shared_plan();
+            for line in plan.lines() {
                 tracing::info!("{line}");
             }
-            if pipeline.is_join() {
-                tracing::info!(
-                    "INSERT INTO {}: the join and the stages of its sides share one thread: the join reads its sides' stages in a fixed order, which separate threads would make depend on timing (each side's stages run apart when a join runs on every core)",
-                    pipeline.sink
-                );
-            }
-            if let Some(reason) = pipeline.unchunked_reason() {
-                tracing::warn!("INSERT INTO {}: a step runs as one batch: {reason}", pipeline.sink);
+            let join = base.is_join();
+            if let Some(reason) = base.unchunked_reason() {
+                tracing::warn!("INSERT INTO {}: a step runs as one batch: {reason}", base.sink);
             }
             let info = BranchInfo {
-                insert: pipeline.insert.clone(),
-                sink: pipeline.sink.clone(),
-                source: pipeline.source.clone(),
-                query: pipeline.query().to_string(),
-                definitions: pipeline.definition_keys(),
+                insert: base.insert.clone(),
+                sink: base.sink.clone(),
+                source: base.source.clone(),
+                query: base.query().to_string(),
+                definitions: base.definition_keys(),
             };
-            let local = !pipeline.is_join()
-                && matches!(
-                    pipeline.plan().stages[0].parallelism,
-                    crate::pipeline::physical::Parallelism::Instances
-                );
-            let unchunked = pipeline.steps_unchunked();
-            let mut segments = pipeline.into_segments();
+            let local = !join && matches!(plan.stages[0].parallelism, Parallelism::Instances);
+            let unchunked = base.steps_unchunked();
             let mut first = Vec::new();
-            if local {
-                first.push(segments.remove(0));
-                for _ in 1..cores {
-                    first.push(build()?.0.into_segments().remove(0));
+            let mut join_sources = Vec::new();
+            let mut keyed_stages = Vec::new();
+            if join {
+                // Split the join branch into its source stage, each side's earlier keyed
+                // stages, and the join stage (with each side's last GROUP BY).
+                let copies = cores;
+                let mut built = Vec::with_capacity(copies);
+                built.push(base);
+                for _ in 1..copies {
+                    built.push(build()?.0);
+                }
+                let join_stage_id = plan
+                    .stages
+                    .iter()
+                    .rposition(|stage| stage.parts.iter().any(|part| part.lane == physical::Lane::Main))
+                    .ok_or_else(|| anyhow!("INSERT INTO {}: no join stage in its plan", info.sink))?;
+                let mut lane_instances: BTreeMap<usize, Vec<Pipeline>> = BTreeMap::new();
+                let mut join_instances = Vec::with_capacity(copies);
+                for pipeline in built {
+                    let parts = pipeline.into_join_parts(&plan)?;
+                    join_sources.push(parts.source);
+                    for (_, plan_stage, lane) in parts.lanes {
+                        lane_instances.entry(plan_stage).or_default().push(lane);
+                    }
+                    join_instances.push(parts.join);
+                }
+                for source in &mut join_sources {
+                    source.set_instance(0, cores);
+                }
+                for (plan_stage, instances) in lane_instances {
+                    let count = stage_instances(&plan.stages[plan_stage].parallelism, cores);
+                    let mut instances = instances;
+                    ensure!(
+                        instances.len() >= count,
+                        "INSERT INTO {} stage {plan_stage}: {count} instances planned, {} built",
+                        info.sink,
+                        instances.len()
+                    );
+                    instances.truncate(count);
+                    for (index, pipeline) in instances.iter_mut().enumerate() {
+                        pipeline.set_instance(index, count);
+                        pipeline.set_group_cache(instance_group_cache(config.group_cache, count));
+                    }
+                    keyed_stages.push((plan_stage, instances));
+                }
+                let count = stage_instances(&plan.stages[join_stage_id].parallelism, cores);
+                let mut instances = join_instances;
+                ensure!(
+                    instances.len() >= count,
+                    "INSERT INTO {} join stage: {count} instances planned, {} built",
+                    info.sink,
+                    instances.len()
+                );
+                instances.truncate(count);
+                for (index, pipeline) in instances.iter_mut().enumerate() {
+                    pipeline.set_instance(index, count);
+                    pipeline.set_group_cache(instance_group_cache(config.group_cache, count));
+                    pipeline.set_join_key_orders();
+                }
+                keyed_stages.push((join_stage_id, instances));
+            } else {
+                let copies = cores;
+                let mut built = Vec::with_capacity(copies);
+                built.push(base);
+                for _ in 1..copies {
+                    built.push(build()?.0);
+                }
+                let m = plan.stages.len();
+                let mut per_stage: Vec<Vec<Pipeline>> = (0..m).map(|_| Vec::new()).collect();
+                for pipeline in built {
+                    let segments = pipeline.into_segments();
+                    ensure!(
+                        segments.len() == m,
+                        "INSERT INTO {}: the plan has {m} stages, but the executor built {}",
+                        info.sink,
+                        segments.len()
+                    );
+                    for (k, segment) in segments.into_iter().enumerate() {
+                        per_stage[k].push(segment);
+                    }
+                }
+                let start = if local {
+                    let count = stage_instances(&plan.stages[0].parallelism, cores);
+                    let mut instances: Vec<Pipeline> = per_stage[0].drain(..count).collect();
+                    for (index, pipeline) in instances.iter_mut().enumerate() {
+                        pipeline.set_instance(index, count);
+                        pipeline.set_group_cache(instance_group_cache(config.group_cache, count));
+                    }
+                    first = instances;
+                    1
+                } else {
+                    0
+                };
+                for (k, planned) in plan.stages.iter().enumerate().skip(start) {
+                    let count = stage_instances(&planned.parallelism, cores);
+                    let mut instances: Vec<Pipeline> = per_stage[k].drain(..count).collect();
+                    ensure!(
+                        instances.len() == count,
+                        "INSERT INTO {} stage {k}: planned {count} instances, built {}",
+                        info.sink,
+                        instances.len()
+                    );
+                    for (index, pipeline) in instances.iter_mut().enumerate() {
+                        pipeline.set_instance(index, count);
+                        pipeline.set_group_cache(instance_group_cache(config.group_cache, count));
+                    }
+                    keyed_stages.push((k, instances));
                 }
             }
+            keyed_stages.sort_by_key(|(plan_stage, _)| *plan_stage);
             branches.push(Branch {
                 info,
+                plan,
+                join,
                 first,
-                keyed: segments,
+                join_sources,
+                keyed: keyed_stages
+                    .into_iter()
+                    .map(|(plan_stage, instances)| KeyedStage { plan_stage, instances })
+                    .collect(),
                 unchunked,
             });
         }
@@ -223,6 +387,10 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
             store.check_layout(name, &table.schema, key)?;
         }
     }
+    let infos: Vec<BranchInfo> = branches.iter().map(|b| b.info.clone()).collect();
+    // Check logged keys against the job's queries before any stage reads them: a changed
+    // query's logged keys may not even decode in the new query's key format.
+    check_logged_queries(&infos, &store)?;
     // Sinks first: opening one creates its topic, which another INSERT of this job may
     // read, and a source waits for its topic to exist. Each has a writer per instance that
     // hands it rows.
@@ -267,7 +435,6 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     }
     // Wire the instances. A stage restores the state its operators stored (and refuses a
     // query that changed since).
-    let infos: Vec<BranchInfo> = branches.iter().map(|b| b.info.clone()).collect();
     let (cancel, cancel_rx) = crate::runtime::cancellation();
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
     let flags = Arc::new(Flags::default());
@@ -307,104 +474,428 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
     let mut keyed_instances: Vec<KeyedInstance> = Vec::new();
     let mut reemit: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
     let mut drain: BTreeMap<usize, Option<i64>> = BTreeMap::new();
+    let capacity = config.channel_capacity;
     for branch in branches {
         let Branch {
             info,
+            plan,
+            join,
             first,
+            join_sources,
             keyed,
             unchunked,
         } = branch;
         let first_source = at[&info.source];
-        let table_sources = &source_instances[first_source..first_source + cores];
+        let source_range = first_source..first_source + cores;
         // The watermark the checkpoint stored for the table, which a keyed stage drains to.
-        let finished = table_sources.iter().all(|s| s.source.finished());
-        let live = table_sources.iter().filter_map(|s| s.source.watermark()).min();
+        let finished = source_instances[source_range.clone()]
+            .iter()
+            .all(|s| s.source.finished());
+        let live = source_instances[source_range.clone()]
+            .iter()
+            .filter_map(|s| s.source.watermark())
+            .min();
         let sink = sinks[&info.sink].clone();
-        let mut inputs: Vec<crossbeam_channel::Receiver<Item>> = Vec::new();
-        let mut locals = first.into_iter();
-        let keyed_count = keyed.len();
-        for (i, instance) in source_instances[first_source..first_source + cores]
-            .iter_mut()
+
+        // Keyed stages of this branch, by their plan stage id, with the channels each
+        // instance will read and (unless it is the last stage) write.
+        let mut keyed: Vec<KeyedStage> = keyed;
+        let by_plan: BTreeMap<usize, usize> = keyed
+            .iter()
             .enumerate()
-        {
-            let mut local = locals.next();
-            if let Some(local) = &mut local {
-                local.restore(&instance.store)?;
+            .map(|(idx, stage)| (stage.plan_stage, idx))
+            .collect();
+        let mut inputs: Vec<Vec<Vec<crossbeam_channel::Receiver<Item>>>> = keyed
+            .iter()
+            .map(|stage| (0..stage.instances.len()).map(|_| Vec::new()).collect())
+            .collect();
+        let mut outs: Vec<Option<Vec<Exchange>>> = keyed.iter().map(|_| None).collect();
+
+        let join_plan = if join {
+            Some(
+                plan.stages
+                    .iter()
+                    .rposition(|stage| stage.parts.iter().any(|part| part.lane == physical::Lane::Main))
+                    .expect("a join stage"),
+            )
+        } else {
+            None
+        };
+        let join_routers: Vec<crate::group::Router> = match join_plan {
+            Some(jp) => {
+                let idx = by_plan[&jp];
+                let side_count = plan.stages[jp]
+                    .parts
+                    .iter()
+                    .filter(|part| matches!(part.lane, physical::Lane::Side(_)))
+                    .count();
+                (0..side_count)
+                    .map(|side| keyed[idx].instances[0].join_side_router(side))
+                    .collect::<Result<_>>()?
             }
-            let out = if keyed_count > 0 {
-                let (tx, rx) = crossbeam_channel::bounded(config.channel_capacity);
-                inputs.push(rx);
-                Some(tx)
-            } else {
-                None
-            };
-            instance.inserts.push(SourceInsert {
-                sink: (keyed_count == 0).then(|| sink[i].clone()),
-                local,
-                out,
-                unchunked,
-            });
-        }
-        let mut upstream = inputs;
-        for (k, mut segment) in keyed.into_iter().enumerate() {
-            let (id, control) = new_control(format!("INSERT {} stage {k}", info.insert));
-            let part_name = format!("insert-{}-{k}", info.insert);
-            let part = store.part(&part_name);
-            segment.restore(&part)?;
-            let watermark_key = format!("watermarks/{}/{k}", info.insert);
-            let stored = part
-                .meta(&watermark_key)?
-                .map(|bytes| serde_json::from_slice::<Option<i64>>(&bytes))
-                .transpose()?
-                .flatten();
-            // A stored end of time is a bounded source that was finished; if records were
-            // added since, it is no longer finished and the drain must not pin the stage at
-            // MAX (no window would close again). The live watermark is then the target.
-            let stored = stored.filter(|watermark| *watermark != i64::MAX || finished);
-            // Only the first keyed stage drains by the source's watermark. A stage fed by
-            // another keyed stage runs what that stage sends, in its order: a step the stage
-            // before it was parked in reaches it when that stage finishes it, and draining it
-            // to the source's watermark first would close its work before the rows that
-            // belong to it arrive.
-            drain.insert(id, if k == 0 { stored.or(live) } else { None });
-            // Its channels start at the watermark it stored: rows after a restart are judged
-            // against what the uninterrupted run had, not the beginning of time. (What it had
-            // read ahead of a parked step is stored with the step and raises the stage's own
-            // watermark when it runs, so nothing more is needed for the channels.)
-            let start = stored.unwrap_or(i64::MIN);
-            let last = k + 1 == keyed_count;
-            let (out, next_inputs) = if last {
-                (None, Vec::new())
-            } else {
-                let (tx, rx) = crossbeam_channel::bounded(config.channel_capacity);
-                (Some(tx), vec![rx])
-            };
-            if last {
-                // The keys the crashed run logged were written by the last stage.
-                let keys = store.written(&info.insert)?;
-                if !keys.is_empty() {
-                    reemit.insert(id, keys);
+            None => Vec::new(),
+        };
+
+        // Source edges.
+        if join {
+            let sides = join_sources[0].sides.len();
+            let join_plan = join_plan.expect("a join stage");
+            let join_idx = by_plan[&join_plan];
+            let join_count = keyed[join_idx].instances.len();
+            let mut side_first = vec![join_plan; sides];
+            for stage in &keyed {
+                for part in &plan.stages[stage.plan_stage].parts {
+                    if let physical::Lane::Side(side) = part.lane
+                        && side_first[side] == join_plan
+                    {
+                        side_first[side] = stage.plan_stage;
+                    }
                 }
             }
-            // `channel/<stage>/<instance>/<sequence>`: a keyed stage is one instance for now.
-            let stash_prefix = format!("channel/{}/{k}/0/", info.insert);
-            keyed_instances.push(KeyedInstance {
-                id,
-                segment,
-                stash: stored_stash(&part, &stash_prefix)?,
-                stash_prefix,
-                store: part,
-                inputs: std::mem::replace(&mut upstream, next_inputs),
-                out,
-                sink: last.then(|| sink[0].clone()),
-                start,
-                watermark_key,
-                control,
-                wires: wires.clone(),
-            });
+            let mut sides_by_source: Vec<Vec<Option<SourceSide>>> =
+                (0..cores).map(|_| (0..sides).map(|_| None).collect()).collect();
+            let mut join_targets: Vec<Vec<crossbeam_channel::Sender<Item>>> = (0..cores).map(|_| Vec::new()).collect();
+            let direct: Vec<usize> = (0..sides).filter(|&side| side_first[side] == join_plan).collect();
+            if !direct.is_empty() {
+                for (source, target) in join_targets.iter_mut().enumerate() {
+                    let mut targets = Vec::with_capacity(join_count);
+                    for input in &mut inputs[join_idx][..join_count] {
+                        let (tx, rx) = crossbeam_channel::bounded(capacity);
+                        targets.push(tx);
+                        input.push(rx);
+                    }
+                    *target = targets;
+                    for &side in &direct {
+                        sides_by_source[source][side] = Some(SourceSide::Join(join_routers[side].clone()));
+                    }
+                }
+            }
+            for side in 0..sides {
+                let first_plan = side_first[side];
+                if first_plan == join_plan {
+                    continue;
+                }
+                let idx = by_plan[&first_plan];
+                let edge = plan.stages[first_plan].inputs[0].kind.clone();
+                let (exchanges, stage_inputs) = wire_edge(cores, &keyed[idx].instances, &edge, capacity)?;
+                for (instance, mut input) in stage_inputs.into_iter().enumerate() {
+                    inputs[idx][instance].append(&mut input);
+                }
+                for (source, exchange) in exchanges.into_iter().enumerate() {
+                    sides_by_source[source][side] = Some(SourceSide::Stage(exchange));
+                }
+            }
+            let mut join_outs = Vec::with_capacity(cores);
+            for source in 0..cores {
+                let sides_vec: Vec<SourceSide> = sides_by_source[source]
+                    .drain(..)
+                    .map(|side| side.expect("every side starts at the source or its own stage"))
+                    .collect();
+                let targets = std::mem::take(&mut join_targets[source]);
+                join_outs.push(JoinSourceOut::new(sides_vec, targets));
+            }
+            let mut source_iter = join_sources.into_iter();
+            for s in 0..cores {
+                let source = source_iter.next().expect("one join source per source instance");
+                let instance = &mut source_instances[first_source + s];
+                let out = join_outs.remove(0);
+                instance.inserts.push(SourceInsert {
+                    local: None,
+                    join: Some(source),
+                    out: None,
+                    join_out: Some(out),
+                    sink: None,
+                    unchunked,
+                });
+            }
+            ensure!(
+                source_iter.next().is_none(),
+                "INSERT INTO {}: more join source instances than cores",
+                info.sink
+            );
+        } else {
+            let (source_exchanges, stage_inputs) = match keyed.first() {
+                Some(first_keyed) => {
+                    let edge = if first_keyed.plan_stage == 0 {
+                        EdgeKind::Single
+                    } else {
+                        plan.stages[first_keyed.plan_stage].inputs[0].kind.clone()
+                    };
+                    let (exchanges, inputs) = wire_edge(cores, &first_keyed.instances, &edge, capacity)?;
+                    (Some(exchanges), Some(inputs))
+                }
+                None => (None, None),
+            };
+            if let (Some(stage_inputs), Some(first_keyed)) = (stage_inputs, keyed.first()) {
+                let idx = by_plan[&first_keyed.plan_stage];
+                for (instance, mut input) in stage_inputs.into_iter().enumerate() {
+                    inputs[idx][instance].append(&mut input);
+                }
+            }
+            let has_local = !first.is_empty();
+            ensure!(
+                !has_local || first.len() == cores,
+                "INSERT INTO {}: the source stage has {} instances for {cores} cores",
+                info.sink,
+                first.len()
+            );
+            let mut first_iter = first.into_iter();
+            let mut exchanges_iter = source_exchanges.unwrap_or_default().into_iter();
+            for s in 0..cores {
+                let instance = &mut source_instances[first_source + s];
+                let mut local = if has_local {
+                    Some(first_iter.next().expect("one source stage per instance"))
+                } else {
+                    None
+                };
+                if let Some(local) = &mut local {
+                    local.restore(&instance.store)?;
+                }
+                let out = if keyed.is_empty() {
+                    None
+                } else {
+                    Some(exchanges_iter.next().expect("one exchange per source instance"))
+                };
+                let sink_slot = if keyed.is_empty() { Some(sink[s].clone()) } else { None };
+                instance.inserts.push(SourceInsert {
+                    local,
+                    join: None,
+                    out,
+                    join_out: None,
+                    sink: sink_slot,
+                    unchunked,
+                });
+            }
+            ensure!(
+                first_iter.next().is_none(),
+                "INSERT INTO {}: more source stage instances than cores",
+                info.sink
+            );
+        }
+
+        // Edges between keyed stages, in plan order: each stage's inputs are earlier
+        // stages, so every upstream stage's instances exist when its edges are made.
+        for idx in 0..keyed.len() {
+            let plan_stage = keyed[idx].plan_stage;
+            let stage_inputs = plan.stages[plan_stage].inputs.clone();
+            for (edge_index, edge) in stage_inputs.iter().enumerate() {
+                let Some(up) = edge.from.filter(|&up| up != 0) else {
+                    continue;
+                };
+                let upstream_idx = by_plan[&up];
+                let upstream_count = keyed[upstream_idx].instances.len();
+                let target_count = keyed[idx].instances.len();
+                let is_join = join_plan == Some(plan_stage);
+                let (exchanges, stage_inputs) = if is_join {
+                    let side = edge_index;
+                    let router = join_routers
+                        .get(side)
+                        .ok_or_else(|| anyhow!("INSERT INTO {}: join stage input {side} has no side", info.sink))?
+                        .clone();
+                    let route = match &edge.kind {
+                        EdgeKind::HalfChanges(_) => Route::Halves(router),
+                        EdgeKind::Keyed(_) => Route::Hash(router),
+                        EdgeKind::Forward => {
+                            bail!("INSERT INTO {}: a join stage input must be hashed", info.sink)
+                        }
+                        EdgeKind::Single => {
+                            bail!("INSERT INTO {}: a join stage input cannot take all rows", info.sink)
+                        }
+                    };
+                    wire_hashed(upstream_count, target_count, route, capacity, Some(side))?
+                } else {
+                    wire_edge(upstream_count, &keyed[idx].instances, &edge.kind, capacity)?
+                };
+                for (instance, mut input) in stage_inputs.into_iter().enumerate() {
+                    inputs[idx][instance].append(&mut input);
+                }
+                ensure!(
+                    outs[upstream_idx].is_none(),
+                    "INSERT INTO {} stage {up}: more than one edge leaves it",
+                    info.sink
+                );
+                outs[upstream_idx] = Some(exchanges);
+            }
+        }
+
+        // Build the keyed instances of this branch.
+        let last_plan = plan.stages.len() - 1;
+        for idx in 0..keyed.len() {
+            let plan_stage = keyed[idx].plan_stage;
+            let mut instances = std::mem::take(&mut keyed[idx].instances);
+            let count = instances.len();
+            let last = plan_stage == last_plan;
+            ensure!(
+                last || outs[idx].is_some(),
+                "INSERT INTO {} stage {plan_stage}: a stage before the last has no outgoing edge",
+                info.sink
+            );
+            ensure!(
+                last || outs[idx].as_ref().is_some_and(|o| o.len() == count),
+                "INSERT INTO {} stage {plan_stage}: exchanges do not match its instances",
+                info.sink
+            );
+            let source_fed = plan.stages[plan_stage]
+                .inputs
+                .iter()
+                .any(|edge| edge.from.is_none() || edge.from == Some(0));
+            // The stored watermark this stage resumes from. Outside a parked step every
+            // instance of a stage stood at the same watermark at the last barrier: a
+            // restart refuses unequal stored watermarks rather than guess. A stored run at
+            // another parallelism maps all instances to that common watermark; a run with
+            // a parked step recovers at its own parallelism and each instance keeps its
+            // own watermark.
+            let mut per_instance: Vec<Option<i64>> = vec![None; count];
+            if let Some(stored_parallelism) = stored_parallelism {
+                let old_count = match plan.stages[plan_stage].parallelism {
+                    Parallelism::Instances => stored_parallelism,
+                    Parallelism::One(_) => 1,
+                };
+                let mut present = Vec::with_capacity(old_count);
+                let mut parsed = Vec::with_capacity(old_count);
+                for i in 0..old_count {
+                    let key = format!("watermarks/{}/{}/{}", info.insert, plan_stage, i);
+                    match store.meta(&key)? {
+                        Some(bytes) => {
+                            present.push(true);
+                            parsed.push(serde_json::from_slice::<Option<i64>>(&bytes)?);
+                        }
+                        None => {
+                            present.push(false);
+                            parsed.push(None);
+                        }
+                    }
+                }
+                if !present.iter().all(|present| *present) {
+                    watermark_error.get_or_insert_with(|| {
+                        anyhow!(
+                            "INSERT INTO {}: the stored watermarks of stage {plan_stage} are incomplete; it needs a new state directory",
+                            info.sink
+                        )
+                    });
+                    per_instance = vec![None; count];
+                } else if stored_unfinished {
+                    if old_count != count {
+                        watermark_error.get_or_insert_with(|| {
+                            anyhow!(
+                                "INSERT INTO {}: stage {plan_stage} holds a parked step for {old_count} instances but would run as {count}",
+                                info.sink
+                            )
+                        });
+                        per_instance = vec![None; count];
+                    } else {
+                        per_instance = parsed;
+                    }
+                } else {
+                    let first = parsed[0];
+                    let first_value = first.unwrap_or(i64::MIN);
+                    if parsed.iter().any(|value| value.unwrap_or(i64::MIN) != first_value) {
+                        watermark_error.get_or_insert_with(|| {
+                            anyhow!(
+                                "INSERT INTO {}: the stored watermarks of stage {plan_stage} differ across its instances ({parsed:?}) without a parked step; the job cannot resume safely",
+                                info.sink
+                            )
+                        });
+                    }
+                    per_instance = vec![first; count];
+                }
+            }
+            // Restore the first instance before reading its logged keys, so a query
+            // changed since its state was stored is refused before the keys are read
+            // through the new query's key type.
+            let mut restored_first = Some(store.part(&format!("insert-{}-{}@0", info.insert, plan_stage)));
+            if last {
+                instances[0].restore(restored_first.as_ref().expect("created above"))?;
+            }
+            let mut reemit_keys: Vec<Vec<Vec<u8>>> = vec![Vec::new(); count];
+            if last {
+                let keys = store.written(&info.insert)?;
+                if !keys.is_empty() {
+                    if count == 1 {
+                        reemit_keys[0] = keys;
+                    } else {
+                        let groups = instances[0].logged_key_groups(&keys)?.ok_or_else(|| {
+                            anyhow!(
+                                "INSERT INTO {}: its last stage runs at {count} instances, but its logged keys are not its routing key and cannot be routed by key group",
+                                info.sink
+                            )
+                        })?;
+                        for (key, group) in keys.into_iter().zip(groups) {
+                            reemit_keys[crate::keygroup::owner(group, count)].push(key);
+                        }
+                    }
+                }
+            }
+            let mut instances_iter = instances.into_iter();
+            let mut out_iter = outs[idx].take().map(|exchanges| exchanges.into_iter());
+            for p in 0..count {
+                let mut segment = instances_iter.next().expect("one pipeline per instance");
+                let input = std::mem::take(&mut inputs[idx][p]);
+                let out = out_iter
+                    .as_mut()
+                    .map(|iter| iter.next().expect("one exchange per instance"));
+                let part_name = format!("insert-{}-{}@{}", info.insert, plan_stage, p);
+                let part = match restored_first.take() {
+                    Some(part) => part,
+                    None => store.part(&part_name),
+                };
+                if p > 0 || !last {
+                    segment.restore(&part)?;
+                }
+                let watermark_key = format!("watermarks/{}/{}/{}", info.insert, plan_stage, p);
+                let stored = per_instance[p]
+                    // A stored end of time is a bounded source that was finished; if records
+                    // were added since, it is no longer finished and the drain must not pin
+                    // the stage at MAX (no window would close again). The live watermark is
+                    // then the target.
+                    .filter(|watermark| *watermark != i64::MAX || finished);
+                let (id, control) = new_control(format!("INSERT {} stage {} @{}", info.insert, plan_stage, p));
+                // A source-fed stage resumes at its stored watermark before input is read;
+                // a stage fed by another keyed stage only drains its own step when this
+                // checkpoint parked that step, since otherwise its upstream's rows for the
+                // stored watermark have not all arrived yet. A bounded source that was
+                // finished and has records again drains by its live watermark.
+                let parked = stored_unfinished
+                    && store
+                        .meta(&format!("parked/{}/{}/{}", info.insert, plan_stage, p))?
+                        .is_some_and(|bytes| bytes.first() == Some(&1));
+                drain.insert(
+                    id,
+                    if drains_on_restart(source_fed, stored_unfinished, parked) {
+                        stored.or(live)
+                    } else {
+                        None
+                    },
+                );
+                // Its channels start at the watermark it stored: rows after a restart are
+                // judged against what the uninterrupted run had, not the beginning of time.
+                let start = stored.unwrap_or(i64::MIN);
+                if last && !reemit_keys[p].is_empty() {
+                    reemit.insert(id, std::mem::take(&mut reemit_keys[p]));
+                }
+                let stash_prefix = format!("channel/{}/{}/{}/", info.insert, plan_stage, p);
+                let stash = stored_stash(&part, &stash_prefix)?;
+                keyed_instances.push(KeyedInstance {
+                    id,
+                    segment,
+                    store: part,
+                    inputs: input,
+                    out,
+                    sink: last.then(|| sink[p].clone()),
+                    start,
+                    watermark_key,
+                    stash,
+                    stash_prefix,
+                    control,
+                    wires: wires.clone(),
+                });
+            }
         }
     }
     check_state_matches(&infos, &store, &restored)?;
+    if let Some(error) = watermark_error {
+        return Err(error);
+    }
     let flow = Dataflow {
         sources: source_instances,
         keyed: keyed_instances,
@@ -418,40 +909,199 @@ pub async fn run(job: Job, config: &JobConfig, mut stop: watch::Receiver<bool>) 
         store,
         flags,
         checkpoint_interval: config.checkpoint_interval,
+        parallelism: cores,
+        recover_only,
         hook: config.hook,
     };
     run_dataflow(flow, stop).await
 }
 
-/// One INSERT (or branch of a `UNION ALL`) as the stages that make it.
+/// The share of `--group-cache` one instance of a stage at `count` instances keeps: the
+/// cache is shared, divided by the number of instances, at least one group each (0, a
+/// test's cache of none, stays none).
+fn instance_group_cache(cache: usize, count: usize) -> usize {
+    if cache == 0 { 0 } else { (cache / count).max(1) }
+}
+
+/// The number of instances a stage created with `parallelism` runs as.
+fn stage_instances(parallelism: &Parallelism, cores: usize) -> usize {
+    match parallelism {
+        Parallelism::Instances => cores,
+        Parallelism::One(_) => 1,
+    }
+}
+
+/// The channels of one edge between stages: an [`Exchange`] per upstream instance and the
+/// inputs of each downstream instance. A forward edge pairs instance `i` with `i`; every
+/// other edge reaches all downstream instances (or the one there is). When `tag` names a
+/// join side, every message on the edge carries that side.
+type ChannelInputs = Vec<Vec<crossbeam_channel::Receiver<Item>>>;
+
+fn wire_hashed(
+    upstream: usize,
+    down: usize,
+    route: Route,
+    capacity: usize,
+    tag: Option<usize>,
+) -> Result<(Vec<Exchange>, ChannelInputs)> {
+    ensure!(down > 0, "an edge leads to a stage with no instances");
+    let mut exchanges = Vec::with_capacity(upstream);
+    let mut inputs: ChannelInputs = (0..down).map(|_| Vec::new()).collect();
+    for _ in 0..upstream {
+        let mut targets = Vec::with_capacity(down);
+        for input in &mut inputs {
+            let (tx, rx) = crossbeam_channel::bounded(capacity);
+            targets.push(tx);
+            input.push(rx);
+        }
+        exchanges.push(match tag {
+            Some(side) => Exchange::new_side(targets, route.clone(), side),
+            None => Exchange::new(targets, route.clone()),
+        });
+    }
+    Ok((exchanges, inputs))
+}
+
+fn wire_edge(
+    upstream: usize,
+    downstream: &[Pipeline],
+    edge: &EdgeKind,
+    capacity: usize,
+) -> Result<(Vec<Exchange>, ChannelInputs)> {
+    let down = downstream.len();
+    ensure!(down > 0, "an edge leads to a stage with no instances");
+    if matches!(edge, EdgeKind::Forward) && down > 1 {
+        ensure!(
+            upstream == down,
+            "a forward edge needs the same number of instances on both sides ({upstream} and {down})"
+        );
+        let mut exchanges = Vec::with_capacity(upstream);
+        let mut inputs: ChannelInputs = (0..down).map(|_| Vec::new()).collect();
+        for input in &mut inputs {
+            let (tx, rx) = crossbeam_channel::bounded(capacity);
+            input.push(rx);
+            exchanges.push(Exchange::new(vec![tx], Route::Forward(0)));
+        }
+        return Ok((exchanges, inputs));
+    }
+    let route = if down == 1 {
+        Route::Single
+    } else {
+        match edge {
+            EdgeKind::Keyed(_) => Route::Hash(downstream[0].router_at_entry()?),
+            EdgeKind::HalfChanges(_) => Route::Halves(downstream[0].router_at_entry()?),
+            EdgeKind::Single => bail!("a stage that takes all rows runs at one instance, but has {down}"),
+            EdgeKind::Forward => unreachable!("a forward edge with several instances was handled above"),
+        }
+    };
+    wire_hashed(upstream, down, route, capacity, None)
+}
+
+/// One INSERT (or branch of its `UNION ALL`) as the stages that make it.
 struct Branch {
     info: BranchInfo,
+    plan: Arc<physical::Plan>,
+    join: bool,
     /// The first stage at every source instance, when it runs there.
     first: Vec<Pipeline>,
-    /// The stages that are one instance each.
-    keyed: Vec<Pipeline>,
+    /// For a join of results, its sides' leading stateless stages on each source instance.
+    join_sources: Vec<JoinSource>,
+    /// The stages after the source stage, each with its instances.
+    keyed: Vec<KeyedStage>,
     /// Its steps run as one batch each.
     unchunked: bool,
+}
+
+struct KeyedStage {
+    /// Its position in the physical plan, which names its state part and metadata.
+    plan_stage: usize,
+    instances: Vec<Pipeline>,
 }
 
 fn watermark_key(table: &str) -> String {
     format!("watermarks/{table}")
 }
 
-/// Refuse to resume when the stored operator state does not belong to this job's
-/// queries: state no query claims means the INSERTs changed, and a stateful query with
-/// no stored state, in a job that has already run, would resume mid-stream without the
-/// events before. Either way the job needs a new state directory.
-fn check_state_matches(branches: &[BranchInfo], store: &Store, offsets: &Offsets) -> Result<()> {
-    let claimed: BTreeSet<String> = branches.iter().flat_map(|b| b.definitions.iter().cloned()).collect();
-    for key in store.meta_keys("window/")? {
-        if key.ends_with("/definition") && !claimed.contains(&key) {
-            bail!(
-                "the job's INSERTs changed since its state was stored ({key} is no longer used); it needs a new state directory"
-            );
+/// Whether a keyed stage instance finishes a step before reading input on restart: a
+/// source-fed stage drains to its stored watermark, and another stage only when the
+/// checkpoint cut a parked step in it. A parked marker from an earlier, clean checkpoint
+/// (or an earlier parallelism) must not make a stage drain early.
+fn drains_on_restart(source_fed: bool, stored_unfinished: bool, parked: bool) -> bool {
+    source_fed || (stored_unfinished && parked)
+}
+
+/// What a state directory records of the run that wrote it: the parallelism it ran at
+/// and whether its last checkpoint holds a parked step (or a stash not yet run).
+#[derive(Debug, Clone, Copy)]
+struct StoredFormat {
+    parallelism: Option<usize>,
+    unfinished: bool,
+}
+
+/// Refuse a state directory that does not record the key-group count this Koral uses.
+/// A store from before key groups (`koral/key-groups` absent) or with another count
+/// cannot be resumed; an empty directory starts as a new store.
+fn check_store_format(store: &Store, offsets: &Offsets) -> Result<StoredFormat> {
+    let has_state = !offsets.is_empty() || !store.meta_keys("")?.is_empty();
+    match store.meta("koral/key-groups")? {
+        Some(bytes) => {
+            let count =
+                u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| {
+                    anyhow!("the koral/key-groups marker is damaged; the job needs a new state directory")
+                })?);
+            if count != crate::keygroup::MAX_KEY_GROUPS as u64 {
+                bail!(
+                    "the state directory stores {count} key groups, but this Koral uses {}; it needs a new state directory",
+                    crate::keygroup::MAX_KEY_GROUPS
+                );
+            }
+        }
+        None => {
+            if has_state {
+                bail!(
+                    "the state directory was written before Koral recorded key groups (no koral/key-groups marker); it needs a new state directory"
+                );
+            }
+            return Ok(StoredFormat {
+                parallelism: None,
+                unfinished: false,
+            });
         }
     }
-    // Keys logged for the sink belong to the query that logged them.
+    let parallelism = match store.meta("koral/parallelism")? {
+        Some(bytes) => {
+            let value =
+                u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| {
+                    anyhow!("the koral/parallelism marker is damaged; the job needs a new state directory")
+                })?) as usize;
+            if !(1..=crate::keygroup::MAX_KEY_GROUPS).contains(&value) {
+                bail!(
+                    "the state directory records parallelism {value}, which is out of range; it needs a new state directory"
+                );
+            }
+            Some(value)
+        }
+        None if has_state => {
+            bail!("the state directory has no koral/parallelism marker; it needs a new state directory")
+        }
+        None => None,
+    };
+    let unfinished = match store.meta("koral/unfinished")? {
+        Some(bytes) if bytes.len() == 1 => bytes[0] != 0,
+        Some(_) => bail!("the koral/unfinished marker is damaged; the job needs a new state directory"),
+        None if has_state => {
+            bail!("the state directory has no koral/unfinished marker; it needs a new state directory")
+        }
+        None => false,
+    };
+    Ok(StoredFormat {
+        parallelism,
+        unfinished,
+    })
+}
+
+/// Refuse keys logged for an INSERT whose query has changed (or that is gone).
+fn check_logged_queries(branches: &[BranchInfo], store: &Store) -> Result<()> {
     let logged = store.written_queries()?;
     for (insert, query) in &logged {
         match branches.iter().find(|b| &b.insert == insert) {
@@ -463,6 +1113,23 @@ fn check_state_matches(branches: &[BranchInfo], store: &Store, offsets: &Offsets
                 branch.sink
             ),
             Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to resume when the stored operator state does not belong to this job's
+/// queries: state no query claims means the INSERTs changed, and a stateful query with
+/// no stored state, in a job that has already run, would resume mid-stream without the
+/// events before. Either way the job needs a new state directory. Logged keys were
+/// already checked against the queries before the topics were opened.
+fn check_state_matches(branches: &[BranchInfo], store: &Store, offsets: &Offsets) -> Result<()> {
+    let claimed: BTreeSet<String> = branches.iter().flat_map(|b| b.definitions.iter().cloned()).collect();
+    for key in store.meta_keys("window/")? {
+        if key.ends_with("/definition") && !claimed.contains(&key) {
+            bail!(
+                "the job's INSERTs changed since its state was stored ({key} is no longer used); it needs a new state directory"
+            );
         }
     }
     for branch in branches {
@@ -479,4 +1146,17 @@ fn check_state_matches(branches: &[BranchInfo], store: &Store, offsets: &Offsets
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clean_checkpoint_ignores_a_stale_parked_marker() {
+        assert!(!drains_on_restart(false, false, true));
+        assert!(drains_on_restart(false, true, true));
+        assert!(!drains_on_restart(false, true, false));
+        assert!(drains_on_restart(true, false, false));
+    }
 }
