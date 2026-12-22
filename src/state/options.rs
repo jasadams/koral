@@ -684,7 +684,11 @@ impl StoredLeveled {
                 b"leveled_target_size" => target_size = value.as_ref().try_into().ok().map(u64::from_le_bytes),
                 b"leveled_level_ratio_policy" => {
                     level_ratio = Some(
-                        value[1..].as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes))
+                        value[1..]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|bytes| f32::from_le_bytes(*bytes))
                             .collect::<Vec<_>>(),
                     );
                 }

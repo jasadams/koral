@@ -67,7 +67,11 @@ impl Db {
     }
 
     fn list_keyspace_names(&self) -> Vec<String> {
-        self.inner.list_keyspace_names().iter().map(ToString::to_string).collect()
+        self.inner
+            .list_keyspace_names()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     fn snapshot(&self) -> fjall::Snapshot {

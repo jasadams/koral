@@ -238,10 +238,7 @@ fn invalid_values_are_refused_before_anything_opens() {
         (&["--state-data-block-size", "4096,2097152"], "--state-data-block-size"),
         (&["--state-filter-policy", "fpr:1.5"], "--state-filter-policy"),
         (&["--state-filter-policy", "bits:0"], "--state-filter-policy"),
-        (
-            &["--state-data-block-hash-ratio=-1"],
-            "--state-data-block-hash-ratio",
-        ),
+        (&["--state-data-block-hash-ratio=-1"], "--state-data-block-hash-ratio"),
         (
             &["--state-data-block-restart-interval", "0"],
             "--state-data-block-restart-interval",
