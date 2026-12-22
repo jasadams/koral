@@ -364,7 +364,6 @@ fn the_max_cached_files_reach_fjall() {
     // The keys do not overlap, so compaction only moves tables down and never merges
     // their files away, and level 0 stays one run.
     const TABLES: usize = 100;
-    // Every table stays in level 0: no compaction merges the files away.
     let open_after_reading = |files: &[&str]| {
         let dir = tempfile::tempdir().unwrap();
         let mut args = vec!["--state-leveled-l0-threshold", "20"];
