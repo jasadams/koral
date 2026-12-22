@@ -4,7 +4,9 @@
 use super::*;
 use crate::state::options::StateStoreOptions;
 use clap::{CommandFactory, Parser};
+use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 struct Cli {
@@ -268,4 +270,141 @@ fn invalid_values_are_refused_before_anything_opens() {
     ] {
         assert!(Cli::try_parse_from(["koral", args[0], args[1]]).is_err(), "{args:?}");
     }
+}
+
+/// The threads of this process.
+fn threads() -> usize {
+    if cfg!(target_os = "linux") {
+        std::fs::read_dir("/proc/self/task").unwrap().count()
+    } else {
+        let out = Command::new("ps")
+            .args(["-M", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().lines().count() - 1
+    }
+}
+
+const THREADS_CHILD: &str = "KORAL_TEST_STATE_WORKER_THREADS";
+
+/// The threads an opened store with `workers` worker threads adds, measured in a process
+/// of its own so that no other test's threads are counted.
+fn threads_added(workers: usize) -> usize {
+    let test = "state::engine::options_tests::the_worker_threads_reach_fjall";
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(THREADS_CHILD, workers.to_string())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    let at = text.find("threads-added=").expect("the child reported no count") + "threads-added=".len();
+    text[at..].split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn the_worker_threads_reach_fjall() {
+    if let Ok(workers) = std::env::var(THREADS_CHILD) {
+        let dir = tempfile::tempdir().unwrap();
+        // Created first, so the measured open is of an existing store, with one database.
+        drop(open(dir.path(), &StateStoreOptions::default()).unwrap());
+        let before = threads();
+        let _engine = open(dir.path(), &parse(&["--state-worker-threads", &workers])).unwrap();
+        println!("threads-added={}", threads() - before);
+        return;
+    }
+    assert_eq!(threads_added(6) - threads_added(1), 5);
+}
+
+/// The files under `dir` this process holds open.
+fn open_files_under(dir: &Path) -> usize {
+    let dir = dir.canonicalize().unwrap();
+    if cfg!(target_os = "linux") {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.unwrap().path()).ok())
+            .filter(|target| target.starts_with(&dir) && target.to_string_lossy().contains("/tables/"))
+            .count()
+    } else {
+        let out = Command::new("lsof")
+            .args(["-n", "-P", "-Fn", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix('n'))
+            .filter(|path| Path::new(path).starts_with(&dir) && path.contains("/tables/"))
+            .count()
+    }
+}
+
+#[test]
+fn the_max_cached_files_reach_fjall() {
+    const TABLES: usize = 100;
+    // Every table stays in level 0: no compaction merges the files away.
+    let open_after_reading = |files: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = vec!["--state-leveled-l0-threshold", "255"];
+        args.extend_from_slice(files);
+        let engine = open(dir.path(), &parse(&args)).unwrap();
+        let ks = engine.create(&state_name("t")).unwrap();
+        for i in 0..TABLES {
+            ks.insert(format!("key{i:03}"), "value").unwrap();
+            ks.rotate_memtable_and_wait().unwrap();
+        }
+        for i in 0..TABLES {
+            assert!(ks.get(format!("key{i:03}")).unwrap().is_some());
+        }
+        open_files_under(dir.path())
+    };
+    let default = open_after_reading(&[]);
+    let ten = open_after_reading(&["--state-max-cached-files", "10"]);
+    // fjall's descriptor cache splits its capacity over at most 32 shards (quick_cache,
+    // sized for 1,000 items) and each keeps at least one file, so 10 bounds it to 32.
+    assert!(ten <= 32, "{ten} table files open with --state-max-cached-files 10");
+    assert!(default >= 64, "{default} table files open by default");
+}
+
+#[test]
+fn the_max_journal_size_reaches_fjall() {
+    const MIB: usize = 1024 * 1024;
+    // Incompressible values, so the journal holds what is written.
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut value = vec![0u8; 4 * MIB];
+    for byte in &mut value {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *byte = seed as u8;
+    }
+    // An idle keyspace holds one unflushed row, which pins every journal until fjall
+    // rotates it to get the journals under the bound.
+    let write = |options: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path(), &parse(options)).unwrap();
+        let idle = engine.create(&state_name("idle")).unwrap();
+        idle.insert("k", "v").unwrap();
+        let busy = engine.create(&state_name("busy")).unwrap();
+        for i in 0..50 {
+            busy.insert(format!("k{i}"), value.clone()).unwrap();
+            busy.rotate_memtable_and_wait().unwrap();
+        }
+        (dir, engine)
+    };
+    let (_dir, bounded) = write(&["--state-max-journal-size", "67108864"]);
+    let (_dir2, default) = write(&[]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while bounded.db.inner.journal_count() > 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        bounded.db.inner.journal_count() <= 2,
+        "{}",
+        bounded.db.inner.journal_count()
+    );
+    assert!(
+        default.db.inner.journal_count() >= 3,
+        "{}",
+        default.db.inner.journal_count()
+    );
 }
