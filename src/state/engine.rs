@@ -941,7 +941,7 @@ mod tests {
     #[test]
     fn a_dropped_sort_does_not_keep_the_journals_it_was_written_in() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(dir.path()).unwrap();
+        let engine = Engine::open(dir.path(), &Default::default()).unwrap();
         let other = engine.create("state/other").unwrap();
         // fjall seals a journal at a flush once 64 MB have been written to it, and it
         // compresses large values, so these must not compress.
