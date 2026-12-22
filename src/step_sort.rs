@@ -299,6 +299,31 @@ mod tests {
     }
 
     #[test]
+    fn rows_held_in_memory_move_to_the_store_when_a_later_add_outgrows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(dir.path()).unwrap();
+        let mut sort = StepSort::holding("t".to_string(), 2);
+        for rows in [
+            vec![(&b"c"[..], timer(1, 0, b"k3")), (&b"a"[..], timer(1, 0, b"k1"))],
+            vec![(&b"b"[..], timer(1, 0, b"k2")), (&b"a"[..], timer(2, 0, b"k0"))],
+        ] {
+            sort.add(&store, 0, rows.iter().map(|(result, timer)| (*result, timer)))
+                .unwrap();
+        }
+        assert_eq!(store.scan_scratch("t", &[], 10).unwrap().len(), 4);
+        assert_eq!(
+            untagged(sort.next(&store, 10)),
+            vec![
+                timer(1, 0, b"k1"),
+                timer(2, 0, b"k0"),
+                timer(1, 0, b"k2"),
+                timer(1, 0, b"k3")
+            ]
+        );
+        sort.finish(&store).unwrap();
+    }
+
+    #[test]
     fn a_sort_that_fits_in_memory_writes_nothing_to_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::open(dir.path()).unwrap();
