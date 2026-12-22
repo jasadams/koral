@@ -2,17 +2,21 @@
 //! rows end in, so that a step's chunks are cut by result key without holding every due
 //! key in memory.
 //!
-//! The scratch table holds one key per due timer and no value:
+//! The scratch table holds one row per due timer:
 //!
 //! ```text
-//! [result key, escaped][due time: 8 bytes, sign bit flipped][key group: 2 bytes][encoded key]
+//! key   = [result key, escaped][due time: 8 bytes, sign bit flipped][key group: 2 bytes][encoded key]
+//! value = empty
 //! ```
 //!
 //! The result key is written with each `0x00` as `0x00 0xFF` and ends with `0x00 0x01`,
 //! which keeps the order of result keys and lets no key be a prefix of another. Rows of one
 //! result key therefore sort together, in (due time, key group, key) order, the order their
-//! timers have. The table is not part of a checkpoint: the timers table stays the only
-//! record of what is due.
+//! timers have. A result key or encoded key too long for a store key is cut and followed by
+//! its 16-byte XXH3 hash (the result key then ends with `0x00 0x02` and the hash), with the
+//! whole encoded key as the value: rows of one result key stay together, and only keys that
+//! share their first bytes come out in the order of their hashes. The table is not part of a
+//! checkpoint: the timers table stays the only record of what is due.
 
 use crate::state::StateStore;
 use crate::timers::Timer;
@@ -28,8 +32,24 @@ pub(crate) struct StepSort {
     from: Vec<u8>,
 }
 
+/// The most bytes of an escaped result key, and of an encoded key, a row's key holds as they
+/// are: together, with their hashes, the due time and the key group, within fjall's longest
+/// key.
+const MAX_ORDERED: usize = 32_000;
+
+fn hash(bytes: &[u8]) -> [u8; 16] {
+    xxhash_rust::xxh3::xxh3_128(bytes).to_be_bytes()
+}
+
 fn escape(out: &mut Vec<u8>, key: &[u8]) {
+    let start = out.len();
     for &byte in key {
+        let width = if byte == 0 { 2 } else { 1 };
+        if out.len() - start + width > MAX_ORDERED {
+            out.extend_from_slice(&[0, 2]);
+            out.extend_from_slice(&hash(key));
+            return;
+        }
         out.push(byte);
         if byte == 0 {
             out.push(0xFF);
@@ -38,12 +58,13 @@ fn escape(out: &mut Vec<u8>, key: &[u8]) {
     out.extend_from_slice(&[0, 1]);
 }
 
-/// How many bytes of `row` are its escaped result key and terminator.
+/// How many bytes of `row` are its escaped result key and what ends it.
 fn result_len(row: &[u8]) -> Result<usize> {
     let mut at = 0;
     while at + 1 < row.len() {
         match (row[at], row[at + 1]) {
             (0, 1) => return Ok(at + 2),
+            (0, 2) if at + 18 <= row.len() => return Ok(at + 18),
             (0, _) => at += 2,
             _ => at += 1,
         }
@@ -51,14 +72,33 @@ fn result_len(row: &[u8]) -> Result<usize> {
     Err(anyhow!("a scratch row has no end of its result key"))
 }
 
-fn timer_of(row: &[u8]) -> Result<Timer> {
+/// The row of a timer whose rows end in the result `result`.
+fn row_of(result: &[u8], timer: &Timer) -> (Vec<u8>, Vec<u8>) {
+    let cut = &timer.key[..timer.key.len().min(MAX_ORDERED)];
+    let mut key = Vec::with_capacity(result.len() + cut.len() + 12);
+    escape(&mut key, result);
+    key.extend_from_slice(&(timer.due as u64 ^ (1 << 63)).to_be_bytes());
+    key.extend_from_slice(&(timer.group as u16).to_be_bytes());
+    key.extend_from_slice(cut);
+    if cut.len() == timer.key.len() {
+        return (key, Vec::new());
+    }
+    key.extend_from_slice(&hash(&timer.key));
+    (key, timer.key.clone())
+}
+
+fn timer_of(row: &[u8], value: &[u8]) -> Result<Timer> {
     let rest = &row[result_len(row)?..];
     ensure!(rest.len() > 10, "a scratch row is too short");
     let due = u64::from_be_bytes(rest[..8].try_into().expect("eight bytes")) ^ (1 << 63);
     Ok(Timer {
         due: due as i64,
         group: u16::from_be_bytes([rest[8], rest[9]]) as usize,
-        key: rest[10..].to_vec(),
+        key: if value.is_empty() {
+            rest[10..].to_vec()
+        } else {
+            value.to_vec()
+        },
     })
 }
 
@@ -66,26 +106,16 @@ impl StepSort {
     /// An empty sort in the scratch table `table`.
     pub(crate) fn begin(table: String, store: &StateStore) -> Result<StepSort> {
         store.clear_scratch(&table)?;
-        Ok(StepSort { table, from: Vec::new() })
+        Ok(StepSort {
+            table,
+            from: Vec::new(),
+        })
     }
 
     /// Add due timers, each with the key of the result its rows end in.
-    pub(crate) fn add<'a>(
-        &self,
-        store: &StateStore,
-        rows: impl Iterator<Item = (&'a [u8], &'a Timer)>,
-    ) -> Result<()> {
-        let keys: Vec<Vec<u8>> = rows
-            .map(|(result, timer)| {
-                let mut key = Vec::with_capacity(result.len() + timer.key.len() + 12);
-                escape(&mut key, result);
-                key.extend_from_slice(&(timer.due as u64 ^ (1 << 63)).to_be_bytes());
-                key.extend_from_slice(&(timer.group as u16).to_be_bytes());
-                key.extend_from_slice(&timer.key);
-                key
-            })
-            .collect();
-        store.put_scratch(&self.table, &keys)
+    pub(crate) fn add<'a>(&self, store: &StateStore, rows: impl Iterator<Item = (&'a [u8], &'a Timer)>) -> Result<()> {
+        let rows: Vec<_> = rows.map(|(result, timer)| row_of(result, timer)).collect();
+        store.put_scratch(&self.table, &rows)
     }
 
     /// The timers of the next `results` result keys (all the timers of each), in the order
@@ -99,7 +129,7 @@ impl StepSort {
             if page.is_empty() {
                 return Ok(out);
             }
-            for row in &page {
+            for (row, value) in &page {
                 let result = &row[..result_len(row)?];
                 if result != current.as_slice() {
                     if taken == results {
@@ -110,9 +140,9 @@ impl StepSort {
                     current.clear();
                     current.extend_from_slice(result);
                 }
-                out.push(timer_of(row)?);
+                out.push(timer_of(row, value)?);
             }
-            self.from = page.last().expect("a page with rows").clone();
+            self.from = page.last().expect("a page with rows").0.clone();
             self.from.push(0);
         }
     }
@@ -149,12 +179,21 @@ mod tests {
             (b"a", timer(-5, 9, b"w")),
             (b"a", timer(5, 2, b"v")),
         ];
-        sort.add(&store, rows.iter().map(|(result, timer)| (*result, timer))).unwrap();
+        sort.add(&store, rows.iter().map(|(result, timer)| (*result, timer)))
+            .unwrap();
         assert_eq!(
             sort.next(&store, 2).unwrap(),
-            vec![timer(-5, 9, b"w"), timer(5, 2, b"v"), timer(5, 7, b"y"), timer(2, 3, b"x")]
+            vec![
+                timer(-5, 9, b"w"),
+                timer(5, 2, b"v"),
+                timer(5, 7, b"y"),
+                timer(2, 3, b"x")
+            ]
         );
-        assert_eq!(sort.next(&store, 2).unwrap(), vec![timer(9, 1, b"c"), timer(1, 0, b"z")]);
+        assert_eq!(
+            sort.next(&store, 2).unwrap(),
+            vec![timer(9, 1, b"c"), timer(1, 0, b"z")]
+        );
         assert_eq!(sort.next(&store, 2).unwrap(), vec![]);
         // A result key with more rows than a page is still one chunk.
         let many: Vec<Timer> = (0..PAGE as i64 * 2 + 3).map(|due| timer(due, 0, b"k")).collect();
@@ -166,10 +205,41 @@ mod tests {
     }
 
     #[test]
+    fn keys_longer_than_a_store_key_stay_whole_and_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(dir.path()).unwrap();
+        let mut sort = StepSort::begin("t".to_string(), &store).unwrap();
+        let result = vec![0; 100_000];
+        let mut other = result.clone();
+        other.push(3);
+        let long = vec![5; 100_000];
+        let rows = [
+            (&result[..], timer(1, 0, &long)),
+            (&other[..], timer(1, 0, b"a")),
+            (&result[..], timer(2, 0, b"b")),
+            (&b"z"[..], timer(1, 0, b"c")),
+        ];
+        sort.add(&store, rows.iter().map(|(result, timer)| (*result, timer)))
+            .unwrap();
+        let mut got = Vec::new();
+        loop {
+            let next = sort.next(&store, 1).unwrap();
+            if next.is_empty() {
+                break;
+            }
+            got.push(next);
+        }
+        assert_eq!(got.len(), 3, "three result keys");
+        assert!(got.contains(&vec![timer(1, 0, &long), timer(2, 0, b"b")]));
+        assert!(got.contains(&vec![timer(1, 0, b"a")]));
+        assert_eq!(got[2], vec![timer(1, 0, b"c")]);
+    }
+
+    #[test]
     fn opening_the_store_drops_the_scratch_tables() {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::open(dir.path()).unwrap();
-        store.put_scratch("t", &[b"k".to_vec()]).unwrap();
+        store.put_scratch("t", &[(b"k".to_vec(), Vec::new())]).unwrap();
         drop(store);
         let store = StateStore::open(dir.path()).unwrap();
         assert!(store.scan_scratch("t", &[], 10).unwrap().is_empty());

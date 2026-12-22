@@ -40,3 +40,20 @@ pub fn now_ms() -> i64 {
         .unwrap()
         .as_millis() as i64
 }
+
+/// The due times of the GROUP BY timers a store holds for the INSERT `insert`.
+pub(crate) fn timers(store: &koral::state::StateStore, insert: &str) -> Vec<i64> {
+    let groups = 0..=koral::keygroup::MAX_KEY_GROUPS - 1;
+    (0..8)
+        .flat_map(|i| {
+            store
+                .scan_ranged(&format!("group/{insert}/{i}/timers"), groups.clone())
+                .unwrap()
+        })
+        .map(|(key, _)| {
+            // A timer's key is its key group, then its due time with the sign bit flipped.
+            let time: [u8; 8] = key[2..10].try_into().expect("an 8-byte due time");
+            (u64::from_be_bytes(time) ^ (1 << 63)) as i64
+        })
+        .collect()
+}

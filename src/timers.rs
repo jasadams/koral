@@ -7,6 +7,11 @@
 //! value = empty
 //! ```
 //!
+//! An encoded key too long for a store key ([`MAX_ORDERED`]) is cut there and followed by
+//! its 16-byte XXH3 hash, with the whole key as the value: keys of any length are timed, and
+//! only keys that share their first [`MAX_ORDERED`] bytes come out in the order of their
+//! hashes instead of their bytes.
+//!
 //! so a key group's timers are in due-time order and a range of them is one read served by
 //! fjall's cache. A key has at most one timer per due time. The rows are written through
 //! the store's ranged overlay, so they commit with the rest of a checkpoint and a read
@@ -47,23 +52,36 @@ fn unflip(bytes: [u8; 8]) -> i64 {
     (u64::from_be_bytes(bytes) ^ (1 << 63)) as i64
 }
 
-/// The stored key of a timer.
-fn row_key(group: usize, due: i64, key: &[u8]) -> Vec<u8> {
-    let mut row = Vec::with_capacity(10 + key.len());
+/// The most bytes of an encoded key a timer's store key holds as they are: within fjall's longest
+/// key with the key group, the due time, the hash of a longer key and a range bound just after it.
+const MAX_ORDERED: usize = 65_000;
+
+/// The stored row of a timer: its key, and its value.
+fn row(group: usize, due: i64, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let cut = &key[..key.len().min(MAX_ORDERED)];
+    let mut row = Vec::with_capacity(10 + cut.len());
     row.extend_from_slice(&(group as u16).to_be_bytes());
     row.extend_from_slice(&flip(due));
-    row.extend_from_slice(key);
-    row
+    row.extend_from_slice(cut);
+    if cut.len() == key.len() {
+        return (row, Vec::new());
+    }
+    row.extend_from_slice(&xxhash_rust::xxh3::xxh3_128(key).to_be_bytes());
+    (row, key.to_vec())
 }
 
-fn decode(row: &[u8]) -> Result<Timer> {
+fn decode(row: &[u8], value: &[u8]) -> Result<Timer> {
     ensure!(row.len() > 10, "a stored timer is too short");
     let group = u16::from_be_bytes([row[0], row[1]]) as usize;
     ensure!(group < MAX_KEY_GROUPS, "a stored timer is not under a key group");
     Ok(Timer {
         due: unflip(row[2..10].try_into().expect("eight bytes")),
         group,
-        key: row[10..].to_vec(),
+        key: if value.is_empty() {
+            row[10..].to_vec()
+        } else {
+            value.to_vec()
+        },
     })
 }
 
@@ -128,8 +146,8 @@ impl Timers {
         if let Some(old) = self.heads.remove(&group) {
             self.order.remove(&(old, group));
         }
-        if let Some((row, _)) = first.first() {
-            let timer = decode(row)?;
+        if let Some((row, value)) = first.first() {
+            let timer = decode(row, value)?;
             self.heads.insert(group, timer.due);
             self.order.insert((timer.due, group));
         }
@@ -149,8 +167,12 @@ impl Timers {
 
     /// Set a timer for `key` at `due`. The key group is `key`'s.
     pub fn put(&mut self, store: &mut StateStore, group: usize, key: &[u8], due: i64) {
-        debug_assert!(self.groups.contains(&group), "a timer of a key group this operator does not own");
-        store.put_ranged(&self.table, row_key(group, due, key), Some(Vec::new()));
+        debug_assert!(
+            self.groups.contains(&group),
+            "a timer of a key group this operator does not own"
+        );
+        let (row, value) = row(group, due, key);
+        store.put_ranged(&self.table, row, Some(value));
         if self.stale.contains(&group) {
             return;
         }
@@ -168,7 +190,7 @@ impl Timers {
 
     /// Remove the timer of `key` due at `due`.
     pub fn remove(&mut self, store: &mut StateStore, group: usize, key: &[u8], due: i64) {
-        store.put_ranged(&self.table, row_key(group, due, key), None);
+        store.put_ranged(&self.table, row(group, due, key).0, None);
         if self.heads.get(&group) == Some(&due) {
             self.stale.insert(group);
         }
@@ -199,7 +221,10 @@ impl Timers {
     /// A reader of the timers due at `watermark` or before, from the first. Call
     /// [`Self::refresh`] first.
     pub fn reader(&self, watermark: i64) -> DueReader {
-        debug_assert!(self.stale.is_empty(), "timers were read before their heads were refreshed");
+        debug_assert!(
+            self.stale.is_empty(),
+            "timers were read before their heads were refreshed"
+        );
         DueReader {
             watermark,
             frontier: self.order.range(..=(watermark, usize::MAX)).copied().collect(),
@@ -236,8 +261,8 @@ impl DueReader {
             let from = self.resume.take().unwrap_or_else(|| prefix.clone());
             let want = max - out.len();
             let rows = store.range_ranged(&timers.table, &from, to.as_deref(), want)?;
-            for (row, _) in &rows {
-                out.push(decode(row)?);
+            for (row, value) in &rows {
+                out.push(decode(row, value)?);
             }
             if rows.len() == want {
                 let mut next = rows.last().expect("a full read has rows").0.clone();
@@ -249,11 +274,11 @@ impl DueReader {
             // The key group's next time, after this one.
             let beyond = to.unwrap_or_else(|| (group as u16 + 1).to_be_bytes().to_vec());
             let end = group_end(group);
-            if let Some((row, _)) = store
+            if let Some((row, value)) = store
                 .range_ranged(&timers.table, &beyond, end.as_ref().map(|e| &e[..]), 1)?
                 .first()
             {
-                let next = decode(row)?;
+                let next = decode(row, value)?;
                 if next.due <= self.watermark {
                     self.frontier.insert((next.due, group));
                 }
@@ -298,7 +323,15 @@ mod tests {
     fn timers_come_out_in_due_time_then_key_group_then_key_order_however_they_are_read() {
         let (_dir, mut store) = store();
         let mut timers = Timers::new("t", 0..=MAX_KEY_GROUPS - 1);
-        let rows = [(5, 10, 2), (5, 10, 1), (3, 10, 9), (7, 4, 1), (3, 12, 1), (0, -5, 3), (9, 30, 1)];
+        let rows = [
+            (5, 10, 2),
+            (5, 10, 1),
+            (3, 10, 9),
+            (7, 4, 1),
+            (3, 12, 1),
+            (0, -5, 3),
+            (9, 30, 1),
+        ];
         for (group, due, key) in rows {
             timers.put(&mut store, group, &[key], due);
         }
@@ -339,10 +372,21 @@ mod tests {
         timers.refresh(&store).unwrap();
         assert_eq!(timers.next(), Some(8));
         assert_eq!(timers.groups_with_timers(), 1);
-        assert_eq!(all(&timers, &store, 100, 10), vec![
-            Timer { due: 8, group: 1, key: b"b".to_vec() },
-            Timer { due: 9, group: 1, key: b"a".to_vec() },
-        ]);
+        assert_eq!(
+            all(&timers, &store, 100, 10),
+            vec![
+                Timer {
+                    due: 8,
+                    group: 1,
+                    key: b"b".to_vec()
+                },
+                Timer {
+                    due: 9,
+                    group: 1,
+                    key: b"a".to_vec()
+                },
+            ]
+        );
         // A timer set after a head was lost and before the refresh is not lost.
         timers.remove(&mut store, 1, b"b", 8);
         timers.put(&mut store, 1, b"d", 7);
@@ -364,6 +408,26 @@ mod tests {
         let reader = timers.reader(1999);
         assert_eq!(reader.frontier.len(), 1000, "one entry per key group whose head is due");
         assert_eq!(all(&timers, &store, 1999, 7).len(), 1000 * 20);
+    }
+
+    #[test]
+    fn a_key_longer_than_a_store_key_is_timed_and_removed() {
+        let (_dir, mut store) = store();
+        let mut timers = Timers::new("t", 0..=3);
+        let long = vec![7; 100_000];
+        let mut longer = long.clone();
+        longer.push(1);
+        timers.put(&mut store, 1, &long, 5);
+        timers.put(&mut store, 1, &longer, 5);
+        timers.put(&mut store, 1, &long[..10], 5);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        let got = all(&timers, &store, 10, 1);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].key, long[..10]);
+        assert!(got[1..].iter().any(|t| t.key == long) && got[1..].iter().any(|t| t.key == longer));
+        timers.remove(&mut store, 1, &long, 5);
+        timers.refresh(&store).unwrap();
+        assert_eq!(all(&timers, &store, 10, 10).len(), 2);
     }
 
     #[test]

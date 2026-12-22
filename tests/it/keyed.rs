@@ -556,9 +556,7 @@ async fn a_restart_with_calendar_changes_pending_rescales_exactly() {
     .await;
     // Calendar changes are still scheduled for the next day.
     let store = StateStore::open(dir.path()).unwrap();
-    let due: usize = (0..8)
-        .map(|i| store.scan(&format!("group/0.0/{i}/due")).unwrap().len())
-        .sum();
+    let due = crate::timers(&store, "0.0").len();
     assert!(due >= 80, "the checkpoint holds no pending calendar changes: {due}");
     drop(store);
 

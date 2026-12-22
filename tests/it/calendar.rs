@@ -86,16 +86,40 @@ async fn keys_out_of_memory_keep_their_scheduled_changes() {
     pipeline.process(rows(&[("b", 3, D0 + 2 * HOUR)]), &mut store).unwrap();
     checkpoint(&mut pipeline, &mut store);
     // Each changes once at midnight: a read back for it, b with the schedule it kept.
-    assert_eq!(advance(&mut pipeline, D0 + DAY, &mut store), ["a|1|0|1|1", "b|2|0|2|5"]);
+    // Both are due at midnight, so they come out in key group order, b's before a's.
+    assert_eq!(advance(&mut pipeline, D0 + DAY, &mut store), ["b|2|0|2|5", "a|1|0|1|1"]);
     checkpoint(&mut pipeline, &mut store);
     assert!(advance(&mut pipeline, D0 + DAY + HOUR, &mut store).is_empty());
 }
 
+/// A crash after a key is rescheduled but before the next checkpoint leaves the stored
+/// due time, so the restart makes the change again and then sets the next one.
+#[tokio::test]
+async fn a_crash_after_a_reschedule_recovers_the_stored_due_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = {
+        let mut pipeline = pipeline(&days()).await.unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        pipeline.process(rows(&[("a", 1, D0 + HOUR)]), &mut store).unwrap();
+        let meta = pipeline.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        // Rescheduled to the end of the week, and not saved.
+        advance(&mut pipeline, D0 + DAY + HOUR, &mut store)
+    };
+    assert_eq!(first, ["a|1|0|1|1"]);
+    let mut pipeline = pipeline(&days()).await.unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    pipeline.restore(&store).unwrap();
+    assert_eq!(stored_changes(&store), 1);
+    assert_eq!(advance(&mut pipeline, D0 + DAY + HOUR, &mut store), first);
+    let meta = pipeline.snapshot(&mut store).unwrap();
+    store.checkpoint(&Default::default(), &meta).unwrap();
+    assert_eq!(advance(&mut pipeline, D0 + 8 * DAY, &mut store), ["a|1|0|0|NULL"]);
+}
+
 /// The scheduled changes the store holds, over every GROUP BY of the job.
 fn stored_changes(store: &StateStore) -> usize {
-    (0..8)
-        .map(|i| store.scan(&format!("group/0.0/{i}/due")).unwrap().len())
-        .sum()
+    crate::timers(store, "0.0").len()
 }
 
 /// A change that comes due while its key is out of memory leaves the store's schedule
@@ -619,9 +643,7 @@ mod broker {
         running.await.unwrap().unwrap();
         let due: usize = {
             let store = koral::state::StateStore::open(scan_dir.path()).unwrap();
-            (0..8)
-                .map(|i| store.scan(&format!("group/0.0/{i}/due")).unwrap().len())
-                .sum()
+            crate::timers(&store, "0.0").len()
         };
         assert!(
             due >= keys as usize,

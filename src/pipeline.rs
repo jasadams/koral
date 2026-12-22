@@ -24,7 +24,9 @@
 //! input by its own operators' close times from the messages it gets, and a stage that
 //! has time-driven stages after it sends every rise of the watermark. At one instance per
 //! stage the order of operator calls is that of one list. The operators are not renumbered,
-//! so state keeps its names. A step walks the stages in turn; a join of results has each
+//! so state keeps its names. A step walks the stages in turn, taking each operator's due
+//! work from its timers a chunk of at most [`STEP_CHUNK_KEYS`] keys at a time (sorted by
+//! result key through the store where the chunks are cut by another key than the one due); a join of results has each
 //! side cut the same way, and its step stays one unit across the sides' stages.
 
 use crate::event_time;
@@ -1175,8 +1177,10 @@ impl<'a> Step<'a> {
                             .ops
                             .len();
                         for i in 0..ops {
-                            let Some(mut taken) =
-                                pipeline.stage_mut(0).lane_owner(Some(side), i).take_op(i, *watermark, store)?
+                            let Some(mut taken) = pipeline
+                                .stage_mut(0)
+                                .lane_owner(Some(side), i)
+                                .take_op(i, *watermark, store)?
                             else {
                                 continue;
                             };
@@ -2413,7 +2417,10 @@ impl Stage {
                 _ => unreachable!("only an operator with timers has a reader"),
             };
             let keys = self.producer_keys(i, &mut taken, store)?;
-            ensure!(keys.len() == timers.len(), "a step's due keys and their result keys differ in number");
+            ensure!(
+                keys.len() == timers.len(),
+                "a step's due keys and their result keys differ in number"
+            );
             let sort = match &mut sort {
                 Some(sort) => sort,
                 None => sort.insert(StepSort::begin(name.clone(), store)?),
@@ -3413,18 +3420,15 @@ impl Stage {
     /// Window state to checkpoint: (key, bytes) per window operator.
     /// A continuously updated GROUP BY holds more groups than its cache: checkpoint now.
     pub fn over_capacity(&self) -> bool {
-        self.ops
-            .iter()
-            .any(|op| match op {
-                Op::Group(g) => g.over_capacity(),
-                Op::Window(w) => w.over_capacity(),
-                Op::GroupBy(g) => g.over_capacity(),
-                _ => false,
-            })
-            || self
-                .join
-                .as_ref()
-                .is_some_and(|join| join.all_stages().any(Stage::over_capacity))
+        self.ops.iter().any(|op| match op {
+            Op::Group(g) => g.over_capacity(),
+            Op::Window(w) => w.over_capacity(),
+            Op::GroupBy(g) => g.over_capacity(),
+            _ => false,
+        }) || self
+            .join
+            .as_ref()
+            .is_some_and(|join| join.all_stages().any(Stage::over_capacity))
     }
 
     /// The `meta` keys of the operator definitions this pipeline stores.
@@ -5983,5 +5987,264 @@ mod tests {
         );
         // Both MERGEs and the lookup of the table the second writes.
         assert_eq!(pipeline.stage_ref().waves[&segments[0].0].keys.len(), 3);
+    }
+
+    /// A calendar GROUP BY per user, on tumbling-free keys: the query idle-key tests use.
+    const CALENDAR: &str = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                 'properties.bootstrap.servers' = 'x');
+         CREATE TABLE out (k STRING, today BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                 'properties.bootstrap.servers' = 'x');";
+    const TODAY: &str = "INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE())
+             FROM events GROUP BY k;";
+    /// 2026-12-10 00:00 UTC.
+    const DAY0: i64 = 1_796_860_800_000;
+    const ONE_DAY: i64 = 24 * 3_600_000;
+
+    fn checkpoint(pipeline: &mut Pipeline, store: &mut StateStore) {
+        let meta = pipeline.snapshot(store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+
+    /// Process `keys` keys of `events`-shaped rows, 10,000 to a batch and a checkpoint.
+    fn fill(pipeline: &mut Pipeline, store: &mut StateStore, keys: usize) {
+        for from in (0..keys).step_by(10_000) {
+            let names: Vec<String> = (from..keys.min(from + 10_000)).map(|k| format!("k{k}")).collect();
+            let rows: Vec<(&str, i64, i64)> = names.iter().map(|k| (k.as_str(), 1, DAY0 + 1)).collect();
+            pipeline.process(event_rows(&rows), store).unwrap();
+            checkpoint(pipeline, store);
+        }
+    }
+
+    /// Keys that wait for a later time cost no memory: what is held is one time per key
+    /// group and the cache, at any number of keys, and a restart reads one row per key
+    /// group and no timer beyond it.
+    #[tokio::test]
+    async fn idle_keys_cost_no_memory_and_a_restore_reads_only_the_key_group_heads() {
+        const CACHE: usize = 1_000;
+        let mut restore_reads = Vec::new();
+        for keys in [10_000, 1_000_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let mut pipeline = build_in(CALENDAR, TODAY).await;
+            pipeline.set_group_cache(CACHE);
+            fill(&mut pipeline, &mut store, keys);
+            assert!(pipeline.groups_in_memory() <= CACHE, "{keys} keys");
+            drop(pipeline);
+            drop(store);
+
+            let store = StateStore::open(dir.path()).unwrap();
+            let mut again = build_in(CALENDAR, TODAY).await;
+            again.set_group_cache(CACHE);
+            let before = store.committed_reads();
+            again.restore(&store).unwrap();
+            restore_reads.push(store.committed_reads() - before);
+            assert_eq!(again.groups_in_memory(), 0, "{keys} keys: a restore loads no group");
+            let i = again
+                .stage_ref()
+                .ops
+                .iter()
+                .position(|op| matches!(op, Op::Group(_)))
+                .unwrap();
+            let Op::Group(group) = again.op_mut(i) else {
+                unreachable!()
+            };
+            let heads = group.timer_heads();
+            assert!(
+                heads <= keys.min(crate::keygroup::MAX_KEY_GROUPS),
+                "{keys} keys: {heads} heads"
+            );
+            assert!(
+                heads > keys.min(crate::keygroup::MAX_KEY_GROUPS) / 2,
+                "{keys} keys: {heads} heads"
+            );
+        }
+        let groups = crate::keygroup::MAX_KEY_GROUPS as u64;
+        assert_eq!(
+            restore_reads[0], restore_reads[1],
+            "a restore's reads do not grow with the keys"
+        );
+        assert!(
+            restore_reads[0] <= groups + 8,
+            "one read per key group: {}",
+            restore_reads[0]
+        );
+    }
+
+    /// Open windows are not loaded by a restore and are held only up to the cache.
+    #[tokio::test]
+    async fn open_windows_are_not_loaded_at_restore_and_memory_stays_within_the_cache() {
+        const CACHE: usize = 100;
+        const KEYS: usize = 20_000;
+        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (k STRING, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');";
+        let insert = "CREATE VIEW days AS SELECT k, TUMBLE(INTERVAL '1' DAY) AS w, COUNT(*) AS n
+             FROM events GROUP BY k, w;
+             INSERT INTO out SELECT k, n FROM days;";
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut pipeline = build_in(tables, insert).await;
+        pipeline.set_group_cache(CACHE);
+        fill(&mut pipeline, &mut store, KEYS);
+        assert!(pipeline.groups_in_memory() <= CACHE);
+        drop(pipeline);
+        drop(store);
+
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut again = build_in(tables, insert).await;
+        again.set_group_cache(CACHE);
+        let before = store.committed_reads();
+        again.restore(&store).unwrap();
+        let groups = crate::keygroup::MAX_KEY_GROUPS as u64;
+        assert!(store.committed_reads() - before <= groups + 8, "one read per key group");
+        assert_eq!(again.groups_in_memory(), 0, "a restore loads no window");
+
+        // Closing them all: a chunk loads its own keys, and a closed window leaves memory.
+        again.set_chunk_keys(1_000);
+        let (mut rows, mut most) = (0, 0);
+        let mut step = again.advance(DAY0 + 2 * ONE_DAY, &mut store).unwrap();
+        while let Some(chunk) = step.chunk().unwrap() {
+            rows += chunk.iter().map(|c| c.batch.num_rows()).sum::<usize>();
+            most = most.max(step.groups_in_memory());
+        }
+        assert_eq!(rows, KEYS);
+        assert!(most <= CACHE + 1_000, "{most} windows in memory");
+    }
+
+    /// Rows of each chunk of a step to `watermark`, as `user|total` text, and the step
+    /// parked after `park_after` chunks and resumed.
+    fn step_chunks(
+        pipeline: &mut Pipeline,
+        store: &mut StateStore,
+        watermark: i64,
+        park_after: Option<usize>,
+    ) -> Vec<Vec<String>> {
+        let mut chunks = Vec::new();
+        let mut parked = false;
+        loop {
+            let mut step = pipeline.advance(watermark, store).unwrap();
+            loop {
+                let Some(chunk) = step.chunk().unwrap() else {
+                    return chunks;
+                };
+                let rows = chunk_text(&chunk);
+                if !rows.is_empty() {
+                    chunks.push(rows);
+                }
+                if !parked && park_after == Some(chunks.len()) {
+                    parked = true;
+                    step.park().unwrap();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn chunk_text(chunk: &[Changes]) -> Vec<String> {
+        let options = datafusion::arrow::util::display::FormatOptions::default();
+        chunk
+            .iter()
+            .flat_map(|change| {
+                (0..change.batch.num_rows()).map(|row| {
+                    change
+                        .batch
+                        .columns()
+                        .iter()
+                        .map(|column| {
+                            datafusion::arrow::util::display::ArrayFormatter::try_new(column, &options)
+                                .unwrap()
+                                .value(row)
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+            })
+            .collect()
+    }
+
+    /// Each user's pages counted today, summed: the due keys are (user, page), and the
+    /// result's key is the user, so a step sorts the due keys by user.
+    const BY_USER: &str =
+        "CREATE VIEW pages AS SELECT k, v, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS n
+             FROM events GROUP BY k, v;
+         CREATE VIEW users AS SELECT k, SUM(n) AS today FROM pages GROUP BY k;
+         INSERT INTO out SELECT k, today FROM users;";
+
+    /// Seven users of twelve pages each, visited on the first day.
+    async fn by_user(dir: &std::path::Path) -> (Pipeline, StateStore) {
+        let mut store = StateStore::open(dir).unwrap();
+        let mut pipeline = build_in(CALENDAR, BY_USER).await;
+        let users: Vec<String> = (0..7).map(|u| format!("u{u}")).collect();
+        let rows: Vec<(&str, i64, i64)> = users
+            .iter()
+            .flat_map(|u| (0..12).map(move |page| (u.as_str(), page, DAY0 + 1)))
+            .collect();
+        pipeline.process(event_rows(&rows), &mut store).unwrap();
+        (pipeline, store)
+    }
+
+    fn all_zero() -> Vec<String> {
+        (0..7).map(|u| format!("u{u}|0")).collect()
+    }
+
+    /// A result key whose due keys fill several chunks' worth is in one chunk, and the
+    /// rows are those of the step run as one chunk.
+    #[tokio::test]
+    async fn a_result_key_s_due_keys_are_never_split_between_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut whole, mut store) = by_user(dir.path()).await;
+        let want: Vec<String> = step_chunks(&mut whole, &mut store, DAY0 + ONE_DAY, None).concat();
+        assert_eq!(want, all_zero());
+
+        for keys in [1, 2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut pipeline, mut store) = by_user(dir.path()).await;
+            pipeline.set_chunk_keys(keys);
+            let chunks = step_chunks(&mut pipeline, &mut store, DAY0 + ONE_DAY, None);
+            assert_eq!(chunks.len(), 7_usize.div_ceil(keys), "{keys} keys a chunk");
+            assert_eq!(chunks.concat(), want, "{keys} keys a chunk");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parked_sorted_step_resumes_where_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pipeline, mut store) = by_user(dir.path()).await;
+        pipeline.set_chunk_keys(2);
+        checkpoint(&mut pipeline, &mut store);
+        let chunks = step_chunks(&mut pipeline, &mut store, DAY0 + ONE_DAY, Some(2));
+        assert_eq!(chunks.concat(), all_zero(), "each user once");
+    }
+
+    /// The timer table alone says what is due: a crash between chunks, after a checkpoint,
+    /// finds the rest of it, and nothing of the first chunk.
+    #[tokio::test]
+    async fn a_crash_between_sorted_chunks_recovers_from_the_timers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pipeline, mut store) = by_user(dir.path()).await;
+        pipeline.set_chunk_keys(2);
+        let mut got = {
+            let mut step = pipeline.advance(DAY0 + ONE_DAY, &mut store).unwrap();
+            let first = chunk_text(&step.chunk().unwrap().expect("a chunk"));
+            step.park().unwrap();
+            first
+        };
+        checkpoint(&mut pipeline, &mut store);
+        drop(pipeline);
+        drop(store);
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut again = build_in(CALENDAR, BY_USER).await;
+        again.set_chunk_keys(2);
+        again.restore(&store).unwrap();
+        got.extend(step_chunks(&mut again, &mut store, DAY0 + ONE_DAY, None).concat());
+        assert_eq!(got, all_zero());
     }
 }

@@ -30,8 +30,9 @@
 //! batched.
 //!
 //! **Quiet keys.** A key's result changes only when a bucket's range starts or ends, or a
-//! comparison with the clock in the select list or HAVING flips. Each key records the
-//! next such time in an index ordered by time; when the watermark passes it, the key is
+//! comparison with the clock in the select list or HAVING flips. Each key's next such time
+//! is stored with its group and in a timer table ([`crate::timers`]); when the watermark
+//! passes it, the key is
 //! re-evaluated as of its last change point (no wall clock, no synthetic input), and the
 //! row is emitted only if it changed. Buckets no later trigger can count are dropped, and
 //! a key left with nothing is dropped, unless it has lifetime aggregates.
@@ -50,13 +51,12 @@
 //! Changed groups are written back at each checkpoint, and then, beyond the cache's size
 //! ([`CACHE_GROUPS`] by default), the least recently used (all of them saved) are dropped
 //! from memory. When a batch takes the groups in memory past the cache's size, the job
-//! checkpoints early. A step is one batch for this purpose: it can load more groups than
-//! the cache before the next checkpoint (a step is not checkpointed part-way), so a step's
-//! groups and the checkpoint's writes are not bounded by the cache alone. The index of
-//! scheduled changes holds one entry per key with a change to come.
+//! checkpoints early. A step runs in chunks of bounded size, between which the job may
+//! checkpoint, so a step's groups are bounded by a chunk and the cache. Memory holds only
+//! each key group's earliest due time, whatever the number of keys waiting.
 
-use crate::clock::{self, Term};
 use crate::cache::KeyedCache;
+use crate::clock::{self, Term};
 use crate::keygroup::{MAX_KEY_GROUPS, key_group_of_encoded};
 use crate::native::{self, Native};
 use crate::state::{self, StateStore};
@@ -2001,6 +2001,12 @@ impl GroupAggregate {
     pub fn in_memory(&self) -> usize {
         self.cache.len()
     }
+
+    /// The key groups whose earliest due time is held in memory; exists only in tests.
+    #[cfg(test)]
+    pub(crate) fn timer_heads(&self) -> usize {
+        self.timers.as_ref().map_or(0, Timers::groups_with_timers)
+    }
 }
 
 /// `schema` with every field nullable.
@@ -2039,7 +2045,8 @@ fn evaluate(
 
 /// A group's stored bytes.
 ///
-/// A group is stored as: the time it was evaluated as of (`i64`), the row last sent
+/// A group is stored as: the time it was evaluated as of (`i64`), when it is next due (a
+/// flag byte, then, if it is, the time as `i64`), the row last sent
 /// (a flag byte, then, if there is a row, its length as `u32` and its bytes), each
 /// aggregate's state (rolling aggregates keep theirs in their family's panes), then per
 /// family its pane count (`u64`) and each pane's clock values (`i64`s) and state, and for

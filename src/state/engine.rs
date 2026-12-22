@@ -325,10 +325,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Write rows to the scratch table `table`, each with an empty value. Nothing is
+    /// Write rows (key and value) to the scratch table `table`. Nothing is
     /// synced: the table is rebuilt from the state after a restart.
-    pub fn put_scratch(&self, table: &str, keys: &[Vec<u8>]) -> Result<()> {
-        if keys.is_empty() {
+    pub fn put_scratch(&self, table: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        if rows.is_empty() {
             return Ok(());
         }
         let name = scratch_name(table);
@@ -336,10 +336,15 @@ impl Engine {
         let keyspace = self.create(&name)?;
         let mut batch = self.db.batch();
         let mut bytes = 0;
-        for key in keys {
+        for (key, value) in rows {
             check_len(&format_args!("a key of scratch table {table}"), key.len(), MAX_KEY)?;
-            bytes += key.len() as u64;
-            batch.insert(&keyspace, key.as_slice(), Vec::new());
+            check_len(
+                &format_args!("a value of scratch table {table}"),
+                value.len(),
+                MAX_VALUE - 1,
+            )?;
+            bytes += (key.len() + value.len()) as u64;
+            batch.insert(&keyspace, key.as_slice(), value.as_slice());
         }
         batch.commit().with_context(|| format!("write keyspace {name}"))?;
         // Sealed memtables flush to disk, so a large sort is not held in memory.
@@ -355,15 +360,16 @@ impl Engine {
         Ok(())
     }
 
-    /// At most `limit` keys of the scratch table `table` from `from` on, in key order.
-    pub fn scan_scratch(&self, table: &str, from: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
+    /// At most `limit` rows of the scratch table `table` from `from` on, in key order.
+    pub fn scan_scratch(&self, table: &str, from: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let Some(keyspace) = self.existing(&scratch_name(table))? else {
             return Ok(Vec::new());
         };
         let snapshot = self.db.snapshot();
         let mut out = Vec::new();
         for row in snapshot.range(&keyspace, from.to_vec()..).take(limit) {
-            out.push(row.key()?.to_vec());
+            let (key, value) = row.into_inner()?;
+            out.push((key.to_vec(), value.to_vec()));
         }
         Ok(out)
     }

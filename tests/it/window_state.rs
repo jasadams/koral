@@ -255,7 +255,7 @@ async fn null_states_round_trip() {
 }
 
 #[tokio::test]
-async fn keys_closing_at_one_end_keep_their_serial_order_after_restore() {
+async fn keys_closing_at_one_end_close_in_key_group_order_after_restore() {
     let script = format!(
         "{SOURCE}{}
          CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
@@ -264,20 +264,17 @@ async fn keys_closing_at_one_end_keep_their_serial_order_after_restore() {
         out("k STRING, n BIGINT, s TIMESTAMP(3), e TIMESTAMP(3)")
     );
     let mut keys: Vec<&str> = vec!["alpha", "beta", "gamma", "delta", "epsilon"];
-    // The arrival order is the reverse of the key-group scan order, so restoring by range
-    // reads the keys in the opposite order from the serials it must keep.
+    // The keys arrive in the reverse of their key-group order, the order windows that end
+    // together close in, whether or not a restart is in between.
     keys.sort_by_key(|key| {
         std::cmp::Reverse(koral::keygroup::key_group(&[ScalarValue::Utf8(Some((*key).to_string()))]).unwrap())
     });
     let before: Vec<(&str, i64, i64)> = keys.iter().enumerate().map(|(i, k)| (*k, i as i64, 0)).collect();
     let after: Vec<(&str, i64, i64)> = keys.iter().map(|k| (*k, 100, MIN)).collect();
-    let keys_owned = keys.clone();
-    let expected = assert_same_after_restore("serial order", &script, || rows(&before), || rows(&after)).await;
+    let keys_owned: Vec<&str> = keys.iter().rev().copied().collect();
+    let expected = assert_same_after_restore("key group order", &script, || rows(&before), || rows(&after)).await;
     let got_order: Vec<&str> = expected.iter().map(|line| line.split('|').next().unwrap()).collect();
-    assert_eq!(
-        got_order, keys_owned,
-        "keys close in the order they entered the open map"
-    );
+    assert_eq!(got_order, keys_owned, "keys close in key group order");
 }
 
 /// The window scalar `w` of a TUMBLE over `start..end`.
@@ -293,7 +290,7 @@ fn window_scalar(start: i64, end: i64) -> ScalarValue {
 }
 
 #[tokio::test]
-async fn window_group_by_keeps_its_serial_order_after_restore() {
+async fn window_group_by_closes_in_key_group_order_after_restore() {
     let script = format!(
         "{SOURCE}{}
          CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, COUNT(*) AS n
@@ -311,19 +308,16 @@ async fn window_group_by_keeps_its_serial_order_after_restore() {
     });
     let before: Vec<(&str, i64, i64)> = keys.iter().enumerate().map(|(i, k)| (*k, i as i64, 0)).collect();
     let after: Vec<(&str, i64, i64)> = keys.iter().map(|k| (*k, 1, MIN)).collect();
-    let keys_owned = keys.clone();
+    let keys_owned: Vec<&str> = keys.iter().rev().copied().collect();
     let expected = assert_same_after_restore(
-        "window group by serial order",
+        "window group by key group order",
         &script,
         || rows(&before),
         || rows(&after),
     )
     .await;
     let got_order: Vec<&str> = expected.iter().map(|line| line.split('|').next().unwrap()).collect();
-    assert_eq!(
-        got_order, keys_owned,
-        "groups close in the order they entered the open map"
-    );
+    assert_eq!(got_order, keys_owned, "groups close in key group order");
 }
 
 #[tokio::test]
@@ -349,8 +343,8 @@ async fn window_state_in_the_old_format_is_refused() {
                     .iter_mut()
                     .find(|(key, _)| key.ends_with("/format"))
                     .expect("a window format is stored");
-                assert_eq!(format.1, b"1");
-                format.1 = b"0".to_vec();
+                assert_eq!(format.1, b"2");
+                format.1 = b"1".to_vec();
             }
             store.checkpoint(&Default::default(), &meta).unwrap();
         }

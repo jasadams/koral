@@ -13,6 +13,9 @@ is and what runs today, and [SQL.md](SQL.md) for the language contract.
 - Never pretend. Anything not implemented is refused with a clear error before a job runs.
   Never silently ignore an option or a clause.
 - Never lose data: a checkpoint must not record input whose output was not acknowledged.
+- All state lives in fjall; process memory holds fjall's caches, capacity-bounded operator
+  caches, changes since the last checkpoint and the current step/chunk. A structure sized by
+  total keys, windows or members is a defect.
 - Prove features end to end: every feature has a test that runs a real job against a real
   broker. Behaviour comes from SQL.md, not from any one application: Arcstream is a demo
   workload, useful as an example, never the definition of what is correct.

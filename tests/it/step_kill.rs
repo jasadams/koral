@@ -360,14 +360,10 @@ fn due_keys(dir: &Path, watermark: i64) -> usize {
     let store = StateStore::open(dir).unwrap();
     let mut due = 0;
     for insert in ["0.0", "0.0.s0", "0.0.s1", "0.0.1"] {
-        for i in 0..8 {
-            for (_, value) in store.scan(&format!("group/{insert}/{i}/due")).unwrap() {
-                let time: [u8; 8] = value.as_slice().try_into().expect("an 8-byte due time");
-                if i64::from_be_bytes(time) <= watermark {
-                    due += 1;
-                }
-            }
-        }
+        due += crate::timers(&store, insert)
+            .iter()
+            .filter(|&&time| time <= watermark)
+            .count();
     }
     due
 }

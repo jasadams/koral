@@ -12,6 +12,11 @@
 //! window has already been emitted is late and is dropped, as in Flink SQL. The window column is a struct `{start, end}` (`window.start`,
 //! `window.end`), and an emitted row's event time is `end - 1 ms`, as in Flink.
 //!
+//! A window's open state is a row of its operator's table, one per key, held in memory
+//! only while in use ([`crate::cache`], with `GROUP BY`'s capacity) and written back at each
+//! checkpoint. When each window closes is a timer ([`crate::timers`]); windows close in
+//! (end time, key group, key) order, and a restart loads no window.
+//!
 //! A later `GROUP BY` that includes a window column (for example to aggregate a
 //! window's rows again after `UNNEST`) groups per window and is emitted when that
 //! window is complete.
@@ -802,6 +807,12 @@ struct KeyWindows {
     windows: Vec<Open>,
 }
 
+/// The latest window end a watermark closes: a window closes once the watermark passes
+/// `end - 1 ms`, its rows' last instant ([`WindowAggregate::next_close`]).
+fn closing(watermark: i64) -> i64 {
+    watermark.saturating_add(1)
+}
+
 /// `GROUP BY keys, SESSION(...)` or `TUMBLE(...)`.
 pub struct WindowAggregate {
     kind: WindowKind,
@@ -816,6 +827,8 @@ pub struct WindowAggregate {
     /// When each open window closes, in fjall (made when first needed, for the table the
     /// windows are stored in).
     timers: Option<Timers>,
+    /// The bytes of the deletes written for closed windows since the last checkpoint.
+    deleted_bytes: u64,
     /// Row format of the keys, made when the first batch arrives.
     converter: Option<RowConverter>,
     /// The types of its keys, in key order, to encode a closed window's key from its values.
@@ -1097,6 +1110,8 @@ pub struct WindowGroupBy {
     cache: KeyedCache<Vec<u8>, GroupState>,
     /// When each open group closes, in fjall (made when first needed).
     timers: Option<Timers>,
+    /// The bytes of the deletes written for closed windows since the last checkpoint.
+    deleted_bytes: u64,
     /// Row format of the keys, made when the first batch arrives.
     converter: Option<RowConverter>,
     /// The types of its keys, in key order, to encode a closed window's key from its values.
@@ -1230,6 +1245,7 @@ impl WindowAggregate {
             schema,
             cache: KeyedCache::new(CACHE_GROUPS),
             timers: None,
+            deleted_bytes: 0,
             converter: None,
             key_types,
         }
@@ -1321,8 +1337,7 @@ impl WindowAggregate {
         // Per key: its windows, and where its first kept row is.
         let mut windows_of = Vec::with_capacity(grouped.firsts.len());
         let mut state_of = Vec::with_capacity(grouped.firsts.len());
-        for g in 0..grouped.firsts.len() {
-            let existing = ids[g];
+        for (g, existing) in ids.into_iter().enumerate() {
             // The ends its windows close at now, to keep the timers whose end does not
             // change (a tumbling window keeps its end, so nothing moves).
             let mut old_ends: Vec<i64> = Vec::new();
@@ -1671,7 +1686,7 @@ impl WindowAggregate {
     pub fn next_closes(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Timer>> {
         let timers = self.timers(table);
         timers.refresh(store)?;
-        timers.reader(watermark).next(timers, store, max)
+        timers.reader(closing(watermark)).next(timers, store, max)
     }
 
     /// A reader over every window closed by `watermark`, for a step that sorts them before
@@ -1679,7 +1694,7 @@ impl WindowAggregate {
     pub(crate) fn due_reader(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<DueReader> {
         let timers = self.timers(table);
         timers.refresh(store)?;
-        Ok(timers.reader(watermark))
+        Ok(timers.reader(closing(watermark)))
     }
 
     /// The next `max` timers of a [`Self::due_reader`].
@@ -1721,7 +1736,9 @@ impl WindowAggregate {
             let emptied = entry.windows.is_empty();
             if emptied {
                 self.cache.remove(id);
-                store.put_ranged(table, stored_key(&timer.key), None);
+                let stored = stored_key(&timer.key);
+                self.deleted_bytes += stored.len() as u64;
+                store.put_ranged(table, stored, None);
             } else {
                 self.cache.touch(id);
             }
@@ -1745,7 +1762,7 @@ impl WindowAggregate {
         let mut reader = {
             let timers = self.timers(table);
             timers.refresh(store)?;
-            timers.reader(watermark)
+            timers.reader(closing(watermark))
         };
         let mut read = Vec::new();
         loop {
@@ -1813,7 +1830,7 @@ impl WindowAggregate {
     /// end (`i64`) and its aggregates' states, each as [`state::encode_one`] writes it;
     /// numbers are big-endian.
     pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<u64> {
-        let mut written = 0;
+        let mut written = std::mem::take(&mut self.deleted_bytes);
         for id in self.cache.take_dirty() {
             let entry = self.cache.get_mut(id);
             let encoded = state::encode(&entry.key)?;
@@ -1882,6 +1899,7 @@ impl WindowGroupBy {
             schema,
             cache: KeyedCache::new(CACHE_GROUPS),
             timers: None,
+            deleted_bytes: 0,
             converter: None,
             key_types,
         }
@@ -1963,14 +1981,7 @@ impl WindowGroupBy {
                     let accumulators = self.aggregates.accumulators()?;
                     self.timers(table)
                         .put(store, key_group_of_encoded(&encoded), &encoded, end);
-                    self.cache.insert(
-                        encoded,
-                        GroupState {
-                            key,
-                            end,
-                            accumulators,
-                        },
-                    )
+                    self.cache.insert(encoded, GroupState { key, end, accumulators })
                 }
             };
             self.cache.touch(id);
@@ -2114,7 +2125,7 @@ impl WindowGroupBy {
     pub fn next_closes(&mut self, watermark: i64, max: usize, store: &StateStore, table: &str) -> Result<Vec<Timer>> {
         let timers = self.timers(table);
         timers.refresh(store)?;
-        timers.reader(watermark).next(timers, store, max)
+        timers.reader(closing(watermark)).next(timers, store, max)
     }
 
     /// A reader over every window closed by `watermark`, for a step that sorts them before
@@ -2122,7 +2133,7 @@ impl WindowGroupBy {
     pub(crate) fn due_reader(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<DueReader> {
         let timers = self.timers(table);
         timers.refresh(store)?;
-        Ok(timers.reader(watermark))
+        Ok(timers.reader(closing(watermark)))
     }
 
     /// The next `max` timers of a [`Self::due_reader`].
@@ -2151,7 +2162,9 @@ impl WindowGroupBy {
             let id = id.ok_or_else(|| anyhow!("a group's timer has no group state"))?;
             let group = self.cache.remove(id);
             ensure!(group.end == timer.due, "a group's timer is not at its window's end");
-            store.put_ranged(table, stored_key(&timer.key), None);
+            let stored = stored_key(&timer.key);
+            self.deleted_bytes += stored.len() as u64;
+            store.put_ranged(table, stored, None);
             self.timers(table).remove(store, timer.group, &timer.key, timer.due);
             out.push(Closed {
                 end: group.end,
@@ -2172,7 +2185,7 @@ impl WindowGroupBy {
         let mut reader = {
             let timers = self.timers(table);
             timers.refresh(store)?;
-            timers.reader(watermark)
+            timers.reader(closing(watermark))
         };
         let mut read = Vec::new();
         loop {
@@ -2223,7 +2236,7 @@ impl WindowGroupBy {
     /// hash; its value starts with its full encoded key, then its end (`i64`) and its
     /// aggregates' states, each as [`state::encode_one`] writes it; numbers are big-endian.
     pub fn checkpoint(&mut self, store: &mut StateStore, table: &str) -> Result<u64> {
-        let mut written = 0;
+        let mut written = std::mem::take(&mut self.deleted_bytes);
         for id in self.cache.take_dirty() {
             let group = self.cache.get_mut(id);
             let encoded = state::encode(&group.key)?;

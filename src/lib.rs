@@ -21,9 +21,9 @@ pub mod native;
 pub mod pipeline;
 mod runtime;
 pub mod sql;
+pub mod state;
 mod step_sort;
 pub mod timers;
-pub mod state;
 pub mod window;
 
 pub use job::{JobConfig, JobReport, run};

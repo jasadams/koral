@@ -19,9 +19,9 @@ use datafusion::arrow::datatypes::{
 use datafusion::common::ScalarValue;
 use engine::{Changes, Engine};
 use std::collections::{BTreeMap, HashMap};
-use std::ops::Bound;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::ops::Bound;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -377,14 +377,14 @@ impl StateStore {
         self.engine.clear_scratch(table)
     }
 
-    /// Write keys to the scratch table `table`, which a step sorts through. It is not part
+    /// Write rows to the scratch table `table`, which a step sorts through. It is not part
     /// of a checkpoint, and opening the store drops it.
-    pub fn put_scratch(&self, table: &str, keys: &[Vec<u8>]) -> Result<()> {
-        self.engine.put_scratch(table, keys)
+    pub fn put_scratch(&self, table: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        self.engine.put_scratch(table, rows)
     }
 
-    /// At most `limit` keys of the scratch table `table` from `from` on, in key order.
-    pub fn scan_scratch(&self, table: &str, from: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
+    /// At most `limit` rows of the scratch table `table` from `from` on, in key order.
+    pub fn scan_scratch(&self, table: &str, from: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.engine.scan_scratch(table, from, limit)
     }
 
@@ -409,7 +409,10 @@ impl StateStore {
                 }
             }
         }
-        for (i, value) in missing_at.into_iter().zip(self.engine.get_ranged_many(table, &missing)?) {
+        for (i, value) in missing_at
+            .into_iter()
+            .zip(self.engine.get_ranged_many(table, &missing)?)
+        {
             out[i] = value;
         }
         Ok(out)
@@ -551,6 +554,12 @@ impl StateStore {
         self.logs.clear();
         self.log_files.clear();
         clear_log_dir(&self.dir)
+    }
+
+    /// How many reads of the committed store have been made; exists only in tests.
+    #[cfg(test)]
+    pub(crate) fn committed_reads(&self) -> u64 {
+        self.engine.reads()
     }
 
     /// The number of writes waiting for the next checkpoint.

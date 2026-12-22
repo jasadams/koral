@@ -17,7 +17,7 @@ const CHILD: &str = "KORAL_CHECKPOINT_KILL_CHILD";
 /// The test the child runs, as this binary addresses it.
 const TEST: &str = "checkpoint_kill::a_checkpoint_is_all_or_nothing_under_a_process_kill";
 /// The tables the child writes, named as the engine's own state tables are.
-const TABLES: [&str; 3] = ["t", "group/0.0/1", "group/0.0/1/due"];
+const TABLES: [&str; 3] = ["t", "group/0.0/1", "window/0.0/1"];
 /// Rows each table holds after a checkpoint, besides the row under `n`.
 const ROWS: u64 = 8;
 /// Kills. Every even round completes at least one checkpoint.
