@@ -2573,6 +2573,32 @@ async fn a_session_close_and_a_core_leave_follow_the_documented_saved_row_guaran
     }
 }
 
+/// Wait until `out` holds the joined row (`n`, `top`) of every page in `pages`.
+async fn wait_for_joined_rows(client: &Client, out: &str, pages: &[&String], n: i64, top: i64) {
+    let started = Instant::now();
+    loop {
+        let written: std::collections::BTreeSet<String> = read_all(client, out)
+            .await
+            .iter()
+            .filter(|row| row["n"] == n && row["top"] == top)
+            .map(|row| row["k"].as_str().unwrap().to_string())
+            .collect();
+        let missing = pages
+            .iter()
+            .filter(|page| !written.contains(&page.to_lowercase()))
+            .count();
+        if missing == 0 {
+            return;
+        }
+        assert!(
+            started.elapsed() < KEYED_TEST_HANG_GUARD,
+            "hang guard: {missing} of {} keys have no joined row ({n}, {top}) in the output",
+            pages.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 static INTERIOR_PROBE_ROWS_READ: AtomicU64 = AtomicU64::new(0);
 
 fn note_interior_probe_rows_read(point: &str) -> anyhow::Result<()> {
@@ -2663,6 +2689,20 @@ async fn an_interior_key_not_containing_the_join_key_follows_the_documented_save
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Having read a wave is not having joined it: the max side has one stage more
+            // than the count side, so the next wave waits for this one's joined rows. In
+            // the last wave the leaving keys have left, so there is no row to wait for.
+            match wave {
+                0 => {
+                    let every: Vec<&String> = leaving.iter().chain(&stay_once).chain(&stay_twice).collect();
+                    wait_for_joined_rows(&client, &out, &every, 1, 1).await;
+                }
+                1 => {
+                    let changed: Vec<&String> = leaving.iter().chain(&stay_twice).collect();
+                    wait_for_joined_rows(&client, &out, &changed, 2, 2).await;
+                }
+                _ => {}
             }
         }
         stop.send(true).unwrap();
