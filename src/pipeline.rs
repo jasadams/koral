@@ -2200,6 +2200,15 @@ impl Stage {
         }
     }
 
+    /// Note that an operator is asked for the work a watermark made due; counted only in
+    /// tests.
+    fn count_asked(&mut self) {
+        #[cfg(test)]
+        {
+            self.take_calls += 1;
+        }
+    }
+
     /// Operator `i` as one whose work comes due by timers.
     fn timed(&mut self, i: usize) -> Result<&mut dyn Timed> {
         match &mut self.ops[i] {
@@ -2252,6 +2261,7 @@ impl Stage {
     /// keys of it, or `None` when none is left. A window's closes are taken; a GROUP BY's
     /// keys stay scheduled until the chunk evaluates them.
     fn next_chunk(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<Work>> {
+        self.count_asked();
         let (table, max) = (self.op_table(i), self.chunk_keys);
         let timers = self.timed(i)?.next_timers(watermark, max, store, &table)?;
         self.work_of(i, timers, store)
@@ -2274,6 +2284,7 @@ impl Stage {
     /// A reader over operator `i`'s timers due at `watermark`, for a step that sorts them
     /// before it takes any.
     fn due_reader(&mut self, i: usize, watermark: i64, store: &StateStore) -> Result<DueReader> {
+        self.count_asked();
         let table = self.op_table(i);
         self.timed(i)?.due_reader(watermark, store, &table)
     }
@@ -2307,10 +2318,7 @@ impl Stage {
 
     /// The work operator `i` makes due at `watermark`, taken but not evaluated.
     fn take_op(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<Taken>> {
-        #[cfg(test)]
-        {
-            self.take_calls += 1;
-        }
+        self.count_asked();
         let taken = match &mut self.ops[i] {
             Op::Window(window) => {
                 let closed = window.take_closed(watermark, store, &format!("window/{}/{i}", self.insert))?;
