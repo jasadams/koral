@@ -3172,6 +3172,11 @@ impl Stage {
                 // This row may cross a close point: advance first, exactly as a row at
                 // a time. It is added with the next run.
                 let watermark = rows.watermarks.as_ref().expect("a run ends at a watermark").value(hi);
+                // The bound may be a removed timer's: read what this watermark reaches before
+                // deciding that anything closes.
+                if watermark >= self.next_close(i) {
+                    self.refresh_closes(i, watermark, store)?;
+                }
                 if watermark >= self.next_close(i) {
                     if watermark > self.wm() && self.merge_closes[i] && watermark >= self.own_close(i) {
                         // A window of operator `i` closes, and running this batch's closes
@@ -3261,7 +3266,20 @@ impl Stage {
         self.late_rows
     }
 
-    /// The lowest watermark that closes a window in the operators from `start` on.
+    /// Make exact which windows `watermark` closes in the operators from `start` on.
+    fn refresh_closes(&mut self, start: usize, watermark: i64, store: &StateStore) -> Result<()> {
+        for i in start..self.stage_end {
+            let table = self.op_table(i);
+            match &mut self.ops[i] {
+                Op::Window(w) => w.refresh_due(watermark, store, &table)?,
+                Op::GroupBy(g) => g.refresh_due(watermark, store, &table)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The lowest watermark that may close a window in the operators from `start` on.
     fn next_close(&self, start: usize) -> i64 {
         self.ops[start.min(self.stage_end)..self.stage_end]
             .iter()

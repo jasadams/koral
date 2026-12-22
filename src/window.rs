@@ -1470,7 +1470,6 @@ impl WindowAggregate {
                 self.reschedule(store, table, encoded, &old_ends, &ends);
             }
         }
-        self.timers(table).refresh(store)?;
         Ok(late)
     }
 
@@ -1738,7 +1737,6 @@ impl WindowAggregate {
                 accumulators: w.accumulators,
             });
         }
-        self.timers(table).refresh(store)?;
         Ok(out)
     }
 
@@ -1947,7 +1945,7 @@ impl WindowGroupBy {
                 update_in_order(&self.aggregates, a, &mut accumulators[a], &input, offset, len)?;
             }
         }
-        self.timers(table).refresh(store)
+        Ok(())
     }
 
     /// The numbers of `keys` (values and encoding) in the cache, loading the ones that are
@@ -2076,7 +2074,6 @@ impl WindowGroupBy {
                 accumulators: group.accumulators,
             });
         }
-        self.timers(table).refresh(store)?;
         Ok(out)
     }
 

@@ -112,9 +112,10 @@ pub struct Timers {
     heads: BTreeMap<usize, i64>,
     /// The same heads, by time then key group.
     order: BTreeSet<(i64, usize)>,
-    /// Key groups that lost the timer their head names: their head is read again by
-    /// [`Self::refresh`].
-    stale: BTreeSet<usize>,
+    /// Key groups that lost the timer their head names, by that time then key group. Their
+    /// head is a lower bound until a watermark reaches it and [`Self::refresh_until`]
+    /// reads it again: nothing is read for a group no watermark is near.
+    stale: BTreeSet<(i64, usize)>,
 }
 
 impl Timers {
@@ -173,8 +174,9 @@ impl Timers {
         self.heads.len()
     }
 
-    /// The earliest due time of any timer, `None` when there is none. It is exact once
-    /// [`Self::refresh`] has run after the last [`Self::remove`].
+    /// A time no timer is due before, `None` when there is none: enough to say nothing
+    /// is due, or to cut a batch no later than a close. It is the earliest due time, when
+    /// that is at or before `by`, after [`Self::refresh_until`]`(by)`.
     pub fn next(&self) -> Option<i64> {
         self.order.first().map(|(due, _)| *due)
     }
@@ -194,9 +196,11 @@ impl Timers {
                 if let Some(&head) = old {
                     self.order.remove(&(head, group));
                 }
+                if let Some(&head) = old {
+                    self.stale.remove(&(head, group));
+                }
                 self.heads.insert(group, due);
                 self.order.insert((due, group));
-                self.stale.remove(&group);
             }
         }
     }
@@ -205,7 +209,7 @@ impl Timers {
     pub fn remove(&mut self, store: &mut StateStore, group: usize, key: &[u8], due: i64) {
         store.put_ranged(&self.table, row(group, due, key).0, None);
         if self.heads.get(&group) == Some(&due) {
-            self.stale.insert(group);
+            self.stale.insert((due, group));
         }
     }
 
@@ -222,21 +226,25 @@ impl Timers {
         }
     }
 
-    /// Read again the head of every key group that lost its head timer, so [`Self::next`]
-    /// and the readers are exact. One seek per such key group.
-    pub fn refresh(&mut self, store: &StateStore) -> Result<()> {
-        for group in std::mem::take(&mut self.stale) {
-            let floor = self.heads.get(&group).copied();
-            self.read_head(store, group, floor)?;
+    /// Read again the head of every key group that lost its head timer and whose head is at
+    /// or before `by`, so that what is due by then is exact. One seek per such key group.
+    /// Call it before anything is emitted, left for later or reported not due at `by`.
+    pub fn refresh_until(&mut self, store: &StateStore, by: i64) -> Result<()> {
+        // A head read again is exact, so a key group is read here once.
+        while let Some(&(floor, group)) = self.stale.first()
+            && floor <= by
+        {
+            self.stale.pop_first();
+            self.read_head(store, group, Some(floor))?;
         }
         Ok(())
     }
 
     /// A reader of the timers due at `watermark` or before, from the first. Call
-    /// [`Self::refresh`] first.
+    /// [`Self::refresh_until`] with it first.
     pub fn reader(&self, watermark: i64) -> DueReader {
         debug_assert!(
-            self.stale.is_empty(),
+            self.stale.first().is_none_or(|&(floor, _)| floor > watermark),
             "timers were read before their heads were refreshed"
         );
         DueReader {
@@ -259,8 +267,15 @@ pub(crate) trait Timed {
     fn due_reader(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<DueReader> {
         let by = self.due_by(watermark);
         let timers = self.timers(table);
-        timers.refresh(store)?;
+        timers.refresh_until(store, by)?;
         Ok(timers.reader(by))
+    }
+
+    /// Make what `watermark` reaches exact (see [`Timers::refresh_until`]), for a decision
+    /// taken on [`Timers::next`].
+    fn refresh_due(&mut self, watermark: i64, store: &StateStore, table: &str) -> Result<()> {
+        let by = self.due_by(watermark);
+        self.timers(table).refresh_until(store, by)
     }
 
     /// The next `max` timers of a [`Self::due_reader`].
@@ -409,10 +424,10 @@ mod tests {
         timers.put(&mut store, 2, b"c", 6);
         assert_eq!(timers.next(), Some(5));
         timers.reschedule(&mut store, 1, b"a", Some(5), Some(9));
-        timers.refresh(&store).unwrap();
+        timers.refresh_until(&store, i64::MAX).unwrap();
         assert_eq!(timers.next(), Some(6), "group 2's head is now the earliest");
         timers.reschedule(&mut store, 2, b"c", Some(6), None);
-        timers.refresh(&store).unwrap();
+        timers.refresh_until(&store, i64::MAX).unwrap();
         assert_eq!(timers.next(), Some(8));
         assert_eq!(timers.groups_with_timers(), 1);
         assert_eq!(
@@ -434,7 +449,7 @@ mod tests {
         timers.remove(&mut store, 1, b"b", 8);
         timers.put(&mut store, 1, b"d", 7);
         assert_eq!(timers.next(), Some(7), "a timer below the removed head is the head");
-        timers.refresh(&store).unwrap();
+        timers.refresh_until(&store, i64::MAX).unwrap();
         assert_eq!(timers.next(), Some(7));
     }
 
@@ -470,8 +485,32 @@ mod tests {
         assert_eq!(got[0].key, long[..10]);
         assert!(got[1..].iter().any(|t| t.key == long) && got[1..].iter().any(|t| t.key == longer));
         timers.remove(&mut store, 1, &long, 5);
-        timers.refresh(&store).unwrap();
+        timers.refresh_until(&store, i64::MAX).unwrap();
         assert_eq!(all(&timers, &store, 10, 10).len(), 2);
+    }
+
+    #[test]
+    fn a_removed_head_is_a_lower_bound_until_a_watermark_reaches_it() {
+        let (_dir, mut store) = store();
+        let mut timers = Timers::new("t", 0..=3);
+        timers.put(&mut store, 1, b"a", 5);
+        timers.put(&mut store, 1, b"b", 20);
+        timers.remove(&mut store, 1, b"a", 5);
+        assert_eq!(timers.next(), Some(5), "nothing is read on a removal");
+        // A watermark short of the bound reads nothing and finds nothing due.
+        timers.refresh_until(&store, 4).unwrap();
+        assert_eq!(all(&timers, &store, 4, 10), vec![]);
+        assert_eq!(timers.next(), Some(5));
+        // One that reaches it reads the head before anything is said to be due.
+        timers.refresh_until(&store, 10).unwrap();
+        assert_eq!(timers.next(), Some(20));
+        assert_eq!(all(&timers, &store, 10, 10), vec![]);
+        // A timer set below a bound lowers it.
+        timers.remove(&mut store, 1, b"b", 20);
+        timers.put(&mut store, 1, b"c", 7);
+        assert_eq!(timers.next(), Some(7));
+        timers.refresh_until(&store, 100).unwrap();
+        assert_eq!(timers.next(), Some(7));
     }
 
     #[test]
@@ -486,7 +525,7 @@ mod tests {
             timers.remove(&mut store, 1, &n.to_be_bytes(), 5);
         }
         let before = store.committed_reads();
-        timers.refresh(&store).unwrap();
+        timers.refresh_until(&store, i64::MAX).unwrap();
         assert_eq!(store.committed_reads() - before, 1);
         assert_eq!(all(&timers, &store, 10, 7).len(), 100);
     }

@@ -1476,7 +1476,7 @@ impl GroupAggregate {
             let group = self.routing_group(&stored)?;
             self.timers(table).reschedule(store, group, &stored, old, next);
         }
-        self.timers(table).refresh(store)
+        Ok(())
     }
 
     /// For each comparison in the select list or HAVING, and each output row, the times
@@ -1802,8 +1802,8 @@ impl GroupAggregate {
         // A key parked for a step is due at the earliest timer; pruning past that would
         // drop a pane its evaluation needs (and the trigger time it stores). Prune only
         // where no parked key can still count.
+        // A lower bound on the earliest is enough: it prunes no more than the exact time would.
         let timers = self.timers(table);
-        timers.refresh(store)?;
         let pending = timers.next().map(|time| time.saturating_sub(1)).unwrap_or(i64::MAX);
         let prune_at = self.watermark.min(pending);
         for id in self.cache.take_dirty() {
