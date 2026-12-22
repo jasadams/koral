@@ -44,12 +44,20 @@ const MAX_HASH_RATIO: f32 = 8.0;
 /// only after a flush, and level 0 is compacted when it outranks the other levels, so a
 /// threshold near 30 can leave writes halted for good.
 const MAX_L0_THRESHOLD: u8 = 20;
-/// lsm-tree merges at most 50 times the target size at once and a flushed table is up to
-/// 64 MiB (`leveled/mod.rs` `pick_minimal_compaction`, `tree/mod.rs` `flush_to_tables`): a
-/// small target finds nothing it may merge, and writes halt for good.
-const MIN_TARGET_SIZE: u64 = 4 * MIB;
+/// lsm-tree compacts only the level with the highest score, and merges at most 50 times the
+/// target size at once (`leveled/mod.rs` `choose`, `pick_minimal_compaction`): when that
+/// level has no merge that fits, nothing is compacted, level 0 included, and writes halt.
+/// A flushed table is up to 64 MiB (`tree/mod.rs` `flush_to_tables`), so a small target
+/// finds nothing it may merge.
+const MIN_TARGET_SIZE: u64 = 16 * MIB;
 /// lsm-tree multiplies the target size by the L0 threshold and by 50 in `u64`.
 const MAX_TARGET_SIZE: u64 = 1 << 40;
+/// With evenly spread keys a table overlaps about `ratio` times the target size in the next
+/// level, and above about 50 times no merge fits; 25 leaves room for a level over its size.
+const MAX_LEVEL_RATIO: f32 = 25.0;
+/// The last level is never compacted, so it takes all the remaining data; a low ratio keeps
+/// the level above it small against it. This does not rule out the halt: see the README.
+const MIN_LEVEL_RATIO: f32 = 2.0;
 
 /// A compression type as written on the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -319,7 +327,7 @@ pub struct StateStoreOptions {
     )]
     pub leveled_l0_threshold: Option<u8>,
 
-    /// Leveled compaction: the target table size on disk in bytes, at least 4 MiB (fjall default 67108864
+    /// Leveled compaction: the target table size on disk in bytes, at least 16 MiB (fjall default 67108864
     /// = 64 MiB). Level sizes scale from it. Fixed when a keyspace is created.
     #[arg(
         long = "state-leveled-target-size",
@@ -328,7 +336,7 @@ pub struct StateStoreOptions {
     )]
     pub leveled_target_size: Option<u64>,
 
-    /// Leveled compaction: the growth ratio between levels, more than 1, a
+    /// Leveled compaction: the growth ratio between levels, 2 to 25, a
     /// comma-separated list whose last value repeats (fjall default 10). A lower ratio
     /// keeps more levels and compacts more. Fixed when a keyspace is created.
     #[arg(
@@ -447,13 +455,13 @@ impl StateStoreOptions {
         if let Some(size) = self.leveled_target_size {
             ensure!(
                 (MIN_TARGET_SIZE..=MAX_TARGET_SIZE).contains(&size),
-                "--state-leveled-target-size {size} must be from {MIN_TARGET_SIZE} (4 MiB) to {MAX_TARGET_SIZE} (1 TiB) bytes"
+                "--state-leveled-target-size {size} must be from {MIN_TARGET_SIZE} (16 MiB) to {MAX_TARGET_SIZE} (1 TiB) bytes"
             );
         }
         for ratio in self.leveled_level_ratio.iter().flatten() {
             ensure!(
-                ratio.is_finite() && *ratio > 1.0,
-                "--state-leveled-level-ratio {ratio} must be more than 1"
+                (MIN_LEVEL_RATIO..=MAX_LEVEL_RATIO).contains(ratio),
+                "--state-leveled-level-ratio {ratio} must be from {MIN_LEVEL_RATIO} to {MAX_LEVEL_RATIO}"
             );
         }
         Ok(())

@@ -311,8 +311,25 @@ later run with the flag is then refused for that keyspace.
 | `--state-data-block-hash-ratio LIST` | 0 | A hash index inside data blocks, about that many bytes per entry, from 0 to 8; 0 builds none. Speeds lookups inside a block for more space. |
 | `--state-data-block-restart-interval LIST` | 10,16 | Entries between full keys in a data block, at least 1. A higher value saves space and slows lookups inside a block. |
 | `--state-leveled-l0-threshold N` | 4 | Level-0 tables that trigger a compaction into level 1, 1 to 20 (fjall throttles writes from 20 level-0 runs and halts them at 30). Higher compacts less often and reads more tables per lookup. |
-| `--state-leveled-target-size BYTES` | 64 MiB | The target size of a table on disk, 4 MiB to 1 TiB (a smaller one can stop compaction and halt writes); level sizes scale from it, so a larger one keeps more data in the upper levels, rewrites in larger pieces and needs more spare disk while compacting. Raise it for a very large state with too many table files. |
-| `--state-leveled-level-ratio LIST` | 10 | The growth ratio between levels, more than 1. A lower ratio keeps more levels, so less spare disk and more reads per lookup. Lower it when disk space matters more than lookup speed. |
+| `--state-leveled-target-size BYTES` | 64 MiB | The target size of a table on disk, 16 MiB to 1 TiB (see the limits below); level sizes scale from it, so a larger one keeps more data in the upper levels, rewrites in larger pieces and needs more spare disk while compacting. Raise it for a very large state with too many table files. |
+| `--state-leveled-level-ratio LIST` | 10 | The growth ratio between levels, 2 to 25 (see the limits below). A lower ratio keeps more levels, so less spare disk and more reads per lookup. Lower it when disk space matters more than lookup speed. |
+
+**What the leveled limits are for.** fjall compacts only the level that is most over its size, and merges at most
+50 times the target size at once. When that level has no merge that fits, nothing is compacted, level 0 included,
+and writes stop for good once level 0 holds 30 runs. The accepted ranges each prevent one way of getting there: a
+target below 16 MiB cannot fit a flushed table into a merge; an L0 threshold above 20 leaves level 0 waiting while
+fjall is already throttling writes; a ratio above 25 makes a table overlap too much of the next level.
+
+They do **not** rule it out, because the last level is never compacted and takes all the remaining data. Keep each
+keyspace's last level under about 50 x the level-5 target, where the level-5 target is target size x L0 threshold x
+the first four level ratios multiplied together (a shorter ratio list repeats its last value):
+
+- defaults (64 MiB, 4, ratio 10): 64 MiB x 4 x 10^4 x 50, about 122 TiB per keyspace;
+- smallest accepted values (16 MiB, 1, ratio 2): 16 MiB x 1 x 2^4 x 50, only about 12.5 GiB per keyspace.
+
+This assumes keys spread evenly (Koral stores rows under hashes); stay well below it. The limit on the last level is
+derived from fjall's source and has not been observed. The stall from a high ratio has: with ratio 100 (now refused),
+a 4 MiB target and an L0 threshold of 1, writes stopped for good after about 1.7 GiB.
 
 Koral always uses leveled compaction and has no flag to change it: fjall's FIFO compaction deletes the oldest tables
 once a size or age limit is reached, which would delete state. fjall 3.1.13 has a setting for the total size of all

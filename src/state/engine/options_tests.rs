@@ -251,7 +251,7 @@ fn invalid_values_are_refused_before_anything_opens() {
         ),
         (&["--state-leveled-l0-threshold", "21"], "--state-leveled-l0-threshold"),
         (
-            &["--state-leveled-target-size", "4194303"],
+            &["--state-leveled-target-size", "16777215"],
             "--state-leveled-target-size",
         ),
         (
@@ -265,7 +265,11 @@ fn invalid_values_are_refused_before_anything_opens() {
         ),
         (&["--state-leveled-l0-threshold", "0"], "--state-leveled-l0-threshold"),
         (&["--state-leveled-target-size", "0"], "--state-leveled-target-size"),
-        (&["--state-leveled-level-ratio", "10,1"], "--state-leveled-level-ratio"),
+        (
+            &["--state-leveled-level-ratio", "10,1.9"],
+            "--state-leveled-level-ratio",
+        ),
+        (&["--state-leveled-level-ratio", "26"], "--state-leveled-level-ratio"),
     ];
     for (args, flag) in invalid {
         let dir = tempfile::tempdir().unwrap();
@@ -459,10 +463,13 @@ fn the_extreme_accepted_values_keep_writing() {
         &["--state-filter-policy", "bits:100,fpr:0.0000001"],
         &[
             "--state-leveled-target-size",
-            "4194304",
+            "16777216",
             "--state-leveled-l0-threshold",
             "1",
+            "--state-leveled-level-ratio",
+            "2",
         ],
+        &["--state-leveled-level-ratio", "25"],
     ];
     for args in extremes {
         let dir = tempfile::tempdir().unwrap();
