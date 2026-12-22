@@ -454,9 +454,6 @@ pub struct Due {
     pub time: i64,
 }
 
-/// Hash maps over keys the job itself produced (no untrusted input chooses the hashing).
-type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
-
 struct Slot {
     aggs: Vec<AggState>,
     /// Per family of rolling aggregates, its panes, ordered by their values.
@@ -1050,10 +1047,6 @@ impl GroupAggregate {
         self.aggregates.inner.resume_arrivals(next);
     }
 
-    fn slot(&mut self, id: u32) -> &mut Slot {
-        self.cache.get_mut(id)
-    }
-
     fn new_slot(&self, key: Key, stored_key: Key) -> Result<Slot> {
         // A group over changes keeps members, not aggregate states.
         let aggregates = if self.over_changes { 0 } else { self.aggregates.len() };
@@ -1108,7 +1101,7 @@ impl GroupAggregate {
         for ((i, stored_key), bytes) in missing.into_iter().zip(stored_keys).zip(stored) {
             let key: Key = rows[i].into();
             let stored_key: Key = stored_key.into();
-            let mut slot = match bytes {
+            let slot = match bytes {
                 Some(bytes) => self.decode_slot(&bytes, key.clone(), stored_key)?,
                 None => self.new_slot(key.clone(), stored_key)?,
             };

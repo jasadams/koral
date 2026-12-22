@@ -453,6 +453,22 @@ impl Engine {
         Ok(out)
     }
 
+    /// The committed rows of ranged table `table` under these keys, in one read, in the
+    /// caller's order. Probing in key order walks the keyspace forwards.
+    pub fn get_ranged_many(&self, table: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
+        let Some(ks) = self.existing(&ranged_name(table))? else {
+            return Ok(keys.iter().map(|_| None).collect());
+        };
+        let snapshot = self.db.snapshot();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by_key(|&i| keys[i]);
+        let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        for i in order {
+            values[i] = snapshot.get(&ks, keys[i])?.map(|value| value.to_vec());
+        }
+        Ok(values)
+    }
+
     /// At most `limit` committed rows of ranged table `table` whose key is at least `from`
     /// and below `to` (no upper bound for `None`), in key order. It reads nothing outside
     /// the range, and no more rows than it returns.

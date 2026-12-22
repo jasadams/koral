@@ -372,6 +372,33 @@ impl StateStore {
         self.engine.scan_ranged(table, groups)
     }
 
+    /// The rows of a ranged table under these keys as the next checkpoint would leave
+    /// them, in one read, in the caller's order.
+    pub fn get_ranged_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        let written = self.overlay.ranged.get(table);
+        let frozen = self.frozen.as_ref().and_then(|f| f.ranged.get(table));
+        let mut out = Vec::with_capacity(keys.len());
+        let mut missing: Vec<&[u8]> = Vec::new();
+        let mut missing_at = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            match written
+                .and_then(|t| t.get(key))
+                .or_else(|| frozen.and_then(|t| t.get(key)))
+            {
+                Some(value) => out.push(value.clone()),
+                None => {
+                    out.push(None);
+                    missing.push(key);
+                    missing_at.push(i);
+                }
+            }
+        }
+        for (i, value) in missing_at.into_iter().zip(self.engine.get_ranged_many(table, &missing)?) {
+            out[i] = value;
+        }
+        Ok(out)
+    }
+
     /// At most `limit` rows of a ranged table whose key is at least `from` and below `to`
     /// (no upper bound for `None`), in key order, as the next checkpoint would leave them:
     /// the committed rows with the frozen epoch's and this epoch's writes applied (a

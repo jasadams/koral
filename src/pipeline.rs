@@ -2405,14 +2405,14 @@ impl Stage {
         }
         let taken = match &mut self.ops[i] {
             Op::Window(window) => {
-                let closed = window.take_closed(watermark)?;
+                let closed = window.take_closed(watermark, store, &format!("window/{}/{i}", self.insert))?;
                 if closed.is_empty() {
                     return Ok(None);
                 }
                 Taken::Closes(closed)
             }
             Op::GroupBy(group) => {
-                let closed = group.take_closed(watermark)?;
+                let closed = group.take_closed(watermark, store, &format!("window/{}/{i}", self.insert))?;
                 if closed.is_empty() {
                     return Ok(None);
                 }
@@ -2513,8 +2513,8 @@ impl Stage {
                 _ => bail!("a due key does not come from this operator"),
             },
             Work::Closes(closed) => match &mut self.ops[op] {
-                Op::Window(window) => window.give_back(closed),
-                Op::GroupBy(group) => group.give_back(closed),
+                Op::Window(window) => window.give_back(closed, store, &format!("window/{}/{op}", self.insert)),
+                Op::GroupBy(group) => group.give_back(closed, store, &format!("window/{}/{op}", self.insert)),
                 _ => bail!("a closed window does not come from this operator"),
             },
         }
@@ -2537,6 +2537,8 @@ impl Stage {
             .iter()
             .map(|op| match op {
                 Op::Group(group) => group.in_memory(),
+                Op::Window(window) => window.in_memory(),
+                Op::GroupBy(group) => group.in_memory(),
                 _ => 0,
             })
             .sum();
@@ -3275,7 +3277,7 @@ impl Stage {
                     self.set_watermark(seen);
                 }
             }
-            late += self.add_run(i, &prepared, lo..hi, &judged)?;
+            late += self.add_run(i, &prepared, lo..hi, &judged, store)?;
             advanced = hi < rows_in;
             if advanced {
                 // This row may cross a close point: advance first, exactly as a row at
@@ -3287,9 +3289,10 @@ impl Stage {
                         // together gives the same rows in the same order (see
                         // [`closes_merge`]): take it now, and emit and run it after the
                         // batch's rows, with the batch's other closes.
+                        let table = format!("window/{}/{i}", self.insert);
                         let closed = match &mut self.ops[i] {
-                            Op::Window(w) => w.take_closed(watermark)?,
-                            Op::GroupBy(g) => g.take_closed(watermark)?,
+                            Op::Window(w) => w.take_closed(watermark, store, &table)?,
+                            Op::GroupBy(g) => g.take_closed(watermark, store, &table)?,
                             _ => unreachable!(),
                         };
                         if !closed.is_empty() {
@@ -3348,10 +3351,18 @@ impl Stage {
 
     /// Add rows `run` of a batch to buffering operator `i`, each judged against the
     /// watermark in `judged`. Returns how many were late.
-    fn add_run(&mut self, i: usize, prepared: &window::Prepared, run: Range<usize>, judged: &[i64]) -> Result<usize> {
+    fn add_run(
+        &mut self,
+        i: usize,
+        prepared: &window::Prepared,
+        run: Range<usize>,
+        judged: &[i64],
+        store: &mut StateStore,
+    ) -> Result<usize> {
+        let table = format!("window/{}/{i}", self.insert);
         match &mut self.ops[i] {
-            Op::Window(w) => w.add_run(prepared, run, judged),
-            Op::GroupBy(g) => g.add_run(prepared, run).map(|()| 0),
+            Op::Window(w) => w.add_run(prepared, run, judged, store, &table),
+            Op::GroupBy(g) => g.add_run(prepared, run, store, &table).map(|()| 0),
             _ => unreachable!(),
         }
     }
@@ -3379,7 +3390,12 @@ impl Stage {
     pub fn over_capacity(&self) -> bool {
         self.ops
             .iter()
-            .any(|op| matches!(op, Op::Group(g) if g.over_capacity()))
+            .any(|op| match op {
+                Op::Group(g) => g.over_capacity(),
+                Op::Window(w) => w.over_capacity(),
+                Op::GroupBy(g) => g.over_capacity(),
+                _ => false,
+            })
             || self
                 .join
                 .as_ref()
@@ -3483,8 +3499,11 @@ impl Stage {
             }
         }
         for op in &mut self.ops {
-            if let Op::Group(g) = op {
-                g.set_capacity(groups);
+            match op {
+                Op::Group(g) => g.set_capacity(groups),
+                Op::Window(w) => w.set_capacity(groups),
+                Op::GroupBy(g) => g.set_capacity(groups),
+                _ => {}
             }
         }
     }

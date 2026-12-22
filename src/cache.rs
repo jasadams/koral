@@ -52,11 +52,6 @@ impl<K: Hash + Eq + Clone, V> KeyedCache<K, V> {
         self.batches += 1;
     }
 
-    /// The number of the batch in progress.
-    pub fn batch(&self) -> u64 {
-        self.batches
-    }
-
     /// The number of the entry for `key`, if it is in memory.
     pub fn id_of<Q>(&self, key: &Q) -> Option<u32>
     where
@@ -98,10 +93,6 @@ impl<K: Hash + Eq + Clone, V> KeyedCache<K, V> {
         &mut self.entries[id as usize].as_mut().expect("an entry in memory").value
     }
 
-    pub fn key(&self, id: u32) -> &K {
-        &self.entries[id as usize].as_ref().expect("an entry in memory").key
-    }
-
     /// Mark an entry as used by this batch.
     pub fn used(&mut self, id: u32) {
         let batches = self.batches;
@@ -119,14 +110,17 @@ impl<K: Hash + Eq + Clone, V> KeyedCache<K, V> {
         }
     }
 
-    /// The entries changed since the last checkpoint, which are no longer marked as changed.
+    /// The entries changed since the last checkpoint (those still in memory), which are no
+    /// longer marked as changed.
     pub fn take_dirty(&mut self) -> Vec<u32> {
-        let dirty = std::mem::take(&mut self.dirty);
-        for &id in &dirty {
-            if let Some(entry) = self.entries[id as usize].as_mut() {
+        let mut dirty = std::mem::take(&mut self.dirty);
+        dirty.retain(|&id| match self.entries[id as usize].as_mut() {
+            Some(entry) if entry.dirty => {
                 entry.dirty = false;
+                true
             }
-        }
+            _ => false,
+        });
         dirty
     }
 
@@ -178,11 +172,6 @@ impl<K: Hash + Eq + Clone, V> KeyedCache<K, V> {
     /// Entries in memory.
     pub fn len(&self) -> usize {
         self.ids.len()
-    }
-
-    /// Every entry in memory.
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.entries.iter().flatten().map(|e| (&e.key, &e.value))
     }
 }
 

@@ -1949,7 +1949,6 @@ dependencies = [
  "fjall",
  "foldhash 0.2.0",
  "futures",
- "indexmap",
  "kafka-protocol",
  "libc",
  "lz4_flex 0.14.2",
