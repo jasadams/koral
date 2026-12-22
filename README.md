@@ -278,6 +278,17 @@ the startup log prints every setting, `default` where it was not given.
 | `--state-max-journal-size BYTES` | 512 MiB | The most journal data kept. At least 64 MiB. Disk use grows to this size; past it fjall flushes the memtables the oldest journal holds. Lower it to bound disk use and the replay after a crash, raise it to flush less often. |
 | `--state-journal-compression none\|lz4` | lz4 | Compression of large values in the journal. Each journal entry records its own, so a journal written under another setting still replays. |
 
+**Sizing the cache.** The cache does not accept every block: the largest one it keeps is about
+0.8 x cache size / shards, where shards is 4 x cores rounded up to a power of two (quick_cache 0.6.24,
+`options.rs` line 128 and `shard.rs` lines 341 and 1083; a very high core count, above about 78, uses
+fewer shards). The default 32 MiB cache on 10 cores has 64 shards of 512 KiB, so it accepts blocks up to
+about 410 KiB. A larger filter or index block that is not pinned is read from disk again on every lookup
+that needs it (upstream: lsm-tree issues [326](https://github.com/fjall-rs/lsm-tree/issues/326),
+[327](https://github.com/fjall-rs/lsm-tree/issues/327) and
+[343](https://github.com/fjall-rs/lsm-tree/issues/343)). Raise `--state-cache-size`, or partition the
+filters and indexes (`--state-filter-partitioning`, `--state-index-partitioning`) so each block stays small,
+or pin them.
+
 **Per-keyspace settings** apply to every state, key and ranged keyspace Koral creates. They are
 fixed when a keyspace is created: fjall ignores them for a keyspace that exists and uses the configuration
 stored with it (fjall 3.1.13, `db.rs` lines 468-475 and `recovery.rs` line 76). They therefore take effect

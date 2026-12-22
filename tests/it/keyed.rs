@@ -430,7 +430,7 @@ async fn a_store_missing_its_instance_watermarks_needs_a_new_state_directory() {
     run_at(&count_job(&input, &output, true), dir.path(), 1, 100)
         .await
         .unwrap();
-    let store = koral::state::Store::open(dir.path()).unwrap();
+    let store = koral::state::Store::open(dir.path(), &Default::default()).unwrap();
     let offsets = store.offsets().unwrap();
     let removed: Vec<String> = store
         .meta_keys("watermarks/")
