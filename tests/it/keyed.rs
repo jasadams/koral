@@ -1907,20 +1907,25 @@ async fn run_half_changes(cores: usize) -> (BTreeMap<String, Value>, koral::JobR
             })
             .collect();
         produce_json(&client, &input, &wave).await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-    }
-    let mut expected: BTreeMap<i64, i64> = BTreeMap::new();
-    for n in counts {
-        *expected.entry(n).or_default() += 1;
-    }
-    let expected: BTreeMap<String, Value> = expected
-        .into_iter()
-        .map(|(c, n)| (format!("{{\"c\":{c}}}"), serde_json::json!({"c": c, "n": n})))
-        .collect();
-    let started = std::time::Instant::now();
-    while keyed_sink(&client, &output).await != expected {
-        assert!(started.elapsed() < Duration::from_secs(30), "rows did not settle");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // A key moves from one count to another only when its waves are read apart, so
+        // the next wave waits for this one's rows.
+        let mut frequencies: BTreeMap<i64, i64> = BTreeMap::new();
+        for n in counts {
+            *frequencies.entry(n).or_default() += 1;
+        }
+        let expected: BTreeMap<String, Value> = frequencies
+            .into_iter()
+            .map(|(c, n)| (format!("{{\"c\":{c}}}"), serde_json::json!({"c": c, "n": n})))
+            .collect();
+        let started = std::time::Instant::now();
+        while keyed_sink(&client, &output).await != expected {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "wave {w}: rows did not settle"
+            );
+            assert!(!running.is_finished(), "the job ended early");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     stop.send(true).unwrap();
     let report = tokio::time::timeout(Duration::from_secs(30), running)

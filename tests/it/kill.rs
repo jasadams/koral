@@ -711,7 +711,7 @@ async fn topic_rows(client: &Client, topic: &str, partitions: i32) -> u64 {
 }
 
 /// The rows of `input` this job has not checkpointed yet.
-async fn unread_rows(client: &Client, dir: &Path, input: &str, partitions: i32) -> u64 {
+pub(crate) async fn unread_rows(client: &Client, dir: &Path, input: &str, partitions: i32) -> u64 {
     let offsets = StateStore::open(dir).unwrap().offsets().unwrap();
     let mut total = 0u64;
     for partition in 0..partitions {

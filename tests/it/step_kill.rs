@@ -12,6 +12,7 @@ use koral::kafka::{Client, Record, StartOffset};
 use koral::state::StateStore;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Set on the child: the job to run and the state directory to run it into.
@@ -371,9 +372,46 @@ fn due_keys(dir: &Path, watermark: i64) -> usize {
     due
 }
 
-/// Start a job in this process and stop it once no more rows arrive for a while: the
-/// clean first run, the last run after the kills, and the uninterrupted comparison.
-async fn run_to_rest(script: &str, dir: &Path, client: &Client, output: &str) -> koral::JobReport {
+/// How many input rows the job in one [`run_to_rest`] has read, and the hook that counts
+/// them. Each test that runs to rest has its own, as tests run side by side.
+#[derive(Clone, Copy)]
+struct Reading {
+    rows: &'static AtomicU64,
+    hook: fn(&str) -> anyhow::Result<()>,
+}
+
+/// The jobs' one input partition has one source instance, whose count is the job's.
+fn note_read(rows: &AtomicU64, point: &str) -> anyhow::Result<()> {
+    if let Some(n) = point.strip_prefix("rows-read:") {
+        rows.fetch_max(n.parse()?, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+macro_rules! reading {
+    ($name:ident, $rows:ident, $hook:ident) => {
+        static $rows: AtomicU64 = AtomicU64::new(0);
+
+        fn $hook(point: &str) -> anyhow::Result<()> {
+            note_read(&$rows, point)
+        }
+
+        const $name: Reading = Reading {
+            rows: &$rows,
+            hook: $hook,
+        };
+    };
+}
+
+reading!(CALENDAR_READING, CALENDAR_ROWS, note_calendar_read);
+reading!(WINDOW_READING, WINDOW_ROWS, note_window_read);
+reading!(TWO_INSERT_READING, TWO_INSERT_ROWS, note_two_insert_read);
+
+/// Run the job in this process until it has read all of `input` its checkpoint does not
+/// cover, then stop it: a clean stop finishes every step those rows made due, and
+/// checkpoints.
+async fn run_to_rest(script: &str, dir: &Path, client: &Client, input: &str, reading: Reading) -> koral::JobReport {
+    let unread = crate::kill::unread_rows(client, dir, input, 1).await;
     let config = koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: INTERVAL,
@@ -382,25 +420,20 @@ async fn run_to_rest(script: &str, dir: &Path, client: &Client, output: &str) ->
         cores: crate::kafka::test_cores(),
         chunk_keys: CHUNK,
         channel_capacity: 2,
-        hook: None,
+        hook: Some(reading.hook),
     };
+    reading.rows.store(0, Ordering::SeqCst);
     let job = koral::plan(script).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
-    let mut last = rows(client, output).await;
-    let mut still = 0;
-    while still < 20 {
-        if running.is_finished() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let now = rows(client, output).await;
-        if now == last {
-            still += 1;
-        } else {
-            last = now;
-            still = 0;
-        }
+    let started = std::time::Instant::now();
+    while reading.rows.load(Ordering::SeqCst) < unread && !running.is_finished() {
+        assert!(
+            started.elapsed() < STEP_KILL_HANG_GUARD,
+            "hang guard: the job read {} of {unread} unread rows",
+            reading.rows.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     stop.send(true).unwrap();
     running.await.unwrap().unwrap()
@@ -461,7 +494,7 @@ fn assert_keyed(got: &BTreeMap<String, String>, want: &BTreeMap<String, String>,
     );
 }
 
-async fn step_kill_rounds(job: &str, make_script: fn(&str, &str) -> String, what: &str) {
+async fn step_kill_rounds(job: &str, make_script: fn(&str, &str) -> String, what: &str, reading: Reading) {
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -526,7 +559,7 @@ async fn step_kill_rounds(job: &str, make_script: fn(&str, &str) -> String, what
     }
 
     // The final run finishes the step, the replay and every logged key.
-    run_to_rest(&script, dir.path(), &client, &output).await;
+    run_to_rest(&script, dir.path(), &client, &input, reading).await;
     let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap();
     assert!(logged.is_empty(), "the clean stop left {} logged keys", logged.len());
 
@@ -542,7 +575,8 @@ async fn step_kill_rounds(job: &str, make_script: fn(&str, &str) -> String, what
         &make_script(&again_input, &again_output),
         again.path(),
         &client,
-        &again_output,
+        &again_input,
+        reading,
     )
     .await;
     assert_keyed(
@@ -559,7 +593,7 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
         run_child(Path::new(&dir)).await;
         return;
     }
-    step_kill_rounds("one", calendar_script, "the calendar job's rows").await;
+    step_kill_rounds("one", calendar_script, "the calendar job's rows", CALENDAR_READING).await;
 }
 
 /// The same kills with a session window side: the closed sessions are window work of an
@@ -570,7 +604,7 @@ async fn a_step_killed_with_window_work_handed_back_ends_with_an_uninterrupted_r
         run_child(Path::new(&dir)).await;
         return;
     }
-    step_kill_rounds("window", window_script, "the window job's rows").await;
+    step_kill_rounds("window", window_script, "the window job's rows", WINDOW_READING).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -626,7 +660,7 @@ async fn a_step_that_checkpoints_mid_way_leaves_the_other_insert_s_batch_for_the
 
     // The restart finishes both INSERTs' steps and replays the batch they may not have
     // processed.
-    run_to_rest(&script, dir.path(), &client, &first).await;
+    run_to_rest(&script, dir.path(), &client, &input, TWO_INSERT_READING).await;
 
     // An uninterrupted run of the same job writes the same rows to both sinks.
     let (again_input, again_first, again_second) = (topic("events"), topic("first"), topic("second"));
@@ -639,7 +673,8 @@ async fn a_step_that_checkpoints_mid_way_leaves_the_other_insert_s_batch_for_the
         &two_insert_script(&again_input, &again_first, &again_second),
         again.path(),
         &client,
-        &again_first,
+        &again_input,
+        TWO_INSERT_READING,
     )
     .await;
     let first_rows = keyed_table(&client, &first).await;
