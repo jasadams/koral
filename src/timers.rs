@@ -106,7 +106,9 @@ fn group_end(group: usize) -> Option<[u8; 2]> {
 pub struct Timers {
     table: String,
     groups: RangeInclusive<usize>,
-    /// The earliest due time of each key group that has a timer.
+    /// The earliest due time of each key group that has a timer. For a group in `stale`
+    /// it is the time of the timer removed, which no timer left is before: the group's
+    /// next read starts there, past the delete markers of the timers removed before it.
     heads: BTreeMap<usize, i64>,
     /// The same heads, by time then key group.
     order: BTreeSet<(i64, usize)>,
@@ -143,13 +145,17 @@ impl Timers {
         self.order.clear();
         self.stale.clear();
         for group in self.groups.clone() {
-            self.read_head(store, group)?;
+            self.read_head(store, group, None)?;
         }
         Ok(())
     }
 
-    fn read_head(&mut self, store: &StateStore, group: usize) -> Result<()> {
-        let from = (group as u16).to_be_bytes();
+    /// Read the first timer of `group`, from the time `floor` on when none is before it.
+    fn read_head(&mut self, store: &StateStore, group: usize, floor: Option<i64>) -> Result<()> {
+        let mut from = (group as u16).to_be_bytes().to_vec();
+        if let Some(floor) = floor {
+            from.extend_from_slice(&flip(floor));
+        }
         let first = store.range_ranged(&self.table, &from, group_end(group).as_ref().map(|e| &e[..]), 1)?;
         if let Some(old) = self.heads.remove(&group) {
             self.order.remove(&(old, group));
@@ -181,17 +187,16 @@ impl Timers {
         );
         let (row, value) = row(group, due, key);
         store.put_ranged(&self.table, row, Some(value));
-        if self.stale.contains(&group) {
-            return;
-        }
         match self.heads.get(&group) {
-            Some(&head) if head <= due => {}
+            Some(&head) if head < due => {}
+            // A timer at the head's time, or before it: the head is exact again.
             old => {
                 if let Some(&head) = old {
                     self.order.remove(&(head, group));
                 }
                 self.heads.insert(group, due);
                 self.order.insert((due, group));
+                self.stale.remove(&group);
             }
         }
     }
@@ -221,7 +226,8 @@ impl Timers {
     /// and the readers are exact. One seek per such key group.
     pub fn refresh(&mut self, store: &StateStore) -> Result<()> {
         for group in std::mem::take(&mut self.stale) {
-            self.read_head(store, group)?;
+            let floor = self.heads.get(&group).copied();
+            self.read_head(store, group, floor)?;
         }
         Ok(())
     }
@@ -427,6 +433,7 @@ mod tests {
         // A timer set after a head was lost and before the refresh is not lost.
         timers.remove(&mut store, 1, b"b", 8);
         timers.put(&mut store, 1, b"d", 7);
+        assert_eq!(timers.next(), Some(7), "a timer below the removed head is the head");
         timers.refresh(&store).unwrap();
         assert_eq!(timers.next(), Some(7));
     }
