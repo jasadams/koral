@@ -274,13 +274,12 @@ the startup log prints every setting, `default` where it was not given.
 | --- | --- | --- |
 | `--state-cache-size BYTES` | 32 MiB | The block cache for table data, index and filter blocks. Memory use grows to this size and no further. Raise it when the state is larger than the cache and lookups read from disk. |
 | `--state-worker-threads N` | cores, at most 4 | Threads that flush memtables and compact tables in the background. At least 1. Raise it when compaction falls behind a heavy write rate; each thread can use a core. |
-| `--state-max-cached-files N` | 150 on macOS, 900 elsewhere | Table files kept open. At least 10. Raise it when the state spans more files than that, and lookups reopen them; the process's open-file limit must allow it. |
+| `--state-max-cached-files N` | 150 on macOS, 900 on Linux | Table files kept open. At least 10. Raise it when the state spans more files than that, and lookups reopen them; the process's open-file limit must allow it. |
 | `--state-max-journal-size BYTES` | 512 MiB | The most journal data kept. At least 64 MiB. Disk use grows to this size; past it fjall flushes the memtables the oldest journal holds. Lower it to bound disk use and the replay after a crash, raise it to flush less often. |
-| `--state-journal-compression none\|lz4` | lz4 | Compression of large values in the journal. Each journal entry records its own, so a journal written under another setting still replays. |
+| `--state-journal-compression none\|lz4` | lz4 | Compression of large values in the journal. Each journal entry records its own, so a journal written under another setting still replays. lz4 writes less to disk for some CPU; choose `none` when the values do not compress. |
 
 **Sizing the cache.** The cache does not accept every block: the largest one it keeps is about
-0.8 x cache size / shards, where shards is 4 x cores rounded up to a power of two (quick_cache 0.6.24,
-`options.rs` line 128 and `shard.rs` lines 341 and 1083; a very high core count, above about 78, uses
+0.8 x cache size / shards, where shards is 4 x cores rounded up to a power of two (a very high core count, above 64, uses
 fewer shards). The default 32 MiB cache on 10 cores has 64 shards of 512 KiB, so it accepts blocks up to
 about 410 KiB. A larger filter or index block that is not pinned is read from disk again on every lookup
 that needs it (upstream: lsm-tree issues [326](https://github.com/fjall-rs/lsm-tree/issues/326),
@@ -291,32 +290,34 @@ or pin them.
 
 **Per-keyspace settings** apply to every state, key and ranged keyspace Koral creates. They are
 fixed when a keyspace is created: fjall ignores them for a keyspace that exists and uses the configuration
-stored with it (fjall 3.1.13, `db.rs` lines 468-475 and `recovery.rs` line 76). They therefore take effect
+stored with it. They therefore take effect
 for a new `--state-dir`. At start-up Koral compares every one of these flags that was given with each existing keyspace,
 and refuses to start when one differs, naming the keyspace, the stored value and the flag value; a flag that was not
 given is never compared. Use a new `--state-dir` to change one.
+Pass the same flags on every run: a keyspace first created by a run without a flag gets fjall's default, and a
+later run with the flag is then refused for that keyspace.
 
 | Flag | Default | What it does |
 | --- | --- | --- |
 | `--state-data-block-size LIST` | 4096 | Bytes of a data block, 1024 to 1048576. Larger blocks compress better and need less index memory, but read more bytes per lookup. |
-| `--state-filter-policy LIST` | fpr:0.0001,bits:10 | The Bloom filter per level: `none`, `bits:N` (bits per key) or `fpr:P` (false-positive rate). More bits per key means fewer wasted reads and more filter memory and disk. |
+| `--state-filter-policy LIST` | fpr:0.0001,bits:10 | The Bloom filter per level: `none`, `bits:N` (whole bits per key, 1 to 100) or `fpr:P` (false-positive rate, at least 0.0000001). More bits per key means fewer wasted reads and more filter memory and disk. |
 | `--state-filter-pinning LIST` | true,false | `true` keeps a level's filter blocks in memory outside the cache, never evicted; costs memory proportional to the filters. |
 | `--state-index-pinning LIST` | true,true,false | The same for index blocks. |
 | `--state-filter-partitioning LIST` | false,false,false,true | `true` splits a level's filters into partitions, so a lookup loads one small block instead of the whole filter. |
 | `--state-index-partitioning LIST` | false,false,false,true | The same for index blocks. |
-| `--state-data-block-compression LIST` | none,none,lz4 | `none` or `lz4` per level. lz4 shrinks the disk use of a level for some CPU. |
+| `--state-data-block-compression LIST` | none,none,lz4 | `none` or `lz4` per level. lz4 shrinks the disk use of a level for some CPU. Use it on more levels when disk space is short, on fewer when reads are CPU-bound. |
 | `--state-index-block-compression LIST` | none | The same for index blocks. |
 | `--state-expect-point-read-hits true\|false` | false | `true` builds no filter for the last level, cutting filter size by about 90%; a lookup of a missing key then reads that level. Use it only when lookups nearly always find their key. |
-| `--state-data-block-hash-ratio LIST` | 0 | A hash index inside data blocks, about that many bytes per entry; 0 builds none. Speeds lookups inside a block for more space. |
+| `--state-data-block-hash-ratio LIST` | 0 | A hash index inside data blocks, about that many bytes per entry, from 0 to 8; 0 builds none. Speeds lookups inside a block for more space. |
 | `--state-data-block-restart-interval LIST` | 10,16 | Entries between full keys in a data block, at least 1. A higher value saves space and slows lookups inside a block. |
-| `--state-leveled-l0-threshold N` | 4 | Level-0 tables that trigger a compaction into level 1, 1 to 255. Higher compacts less often and reads more tables per lookup. |
-| `--state-leveled-target-size BYTES` | 64 MiB | The target size of a table on disk; level sizes scale from it. |
-| `--state-leveled-level-ratio LIST` | 10 | The growth ratio between levels, more than 1. A lower ratio keeps more levels and compacts more. |
+| `--state-leveled-l0-threshold N` | 4 | Level-0 tables that trigger a compaction into level 1, 1 to 20 (fjall throttles writes from 20 level-0 runs and halts them at 30). Higher compacts less often and reads more tables per lookup. |
+| `--state-leveled-target-size BYTES` | 64 MiB | The target size of a table on disk, 4 MiB to 1 TiB (a smaller one can stop compaction and halt writes); level sizes scale from it, so a larger one keeps more data in the upper levels, rewrites in larger pieces and needs more spare disk while compacting. Raise it for a very large state with too many table files. |
+| `--state-leveled-level-ratio LIST` | 10 | The growth ratio between levels, more than 1. A lower ratio keeps more levels, so less spare disk and more reads per lookup. Lower it when disk space matters more than lookup speed. |
 
 Koral always uses leveled compaction and has no flag to change it: fjall's FIFO compaction deletes the oldest tables
 once a size or age limit is reached, which would delete state. fjall 3.1.13 has a setting for the total size of all
 memtables, but it is deprecated and unimplemented (its builder setter is marked `deprecated = "todo"` and its value is
-read nowhere, `builder.rs` lines 121-134), so Koral has no flag for it. The bound on unflushed data is Koral's own memtable rotation
+read nowhere, `builder.rs` lines 125-146), so Koral has no flag for it. The bound on unflushed data is Koral's own memtable rotation
 described above, together with `--state-max-journal-size`.
 
 [examples/arcstream](examples/arcstream) holds example jobs from the Arcstream demo application that run on Koral today.

@@ -27,6 +27,13 @@ use super::{Offsets, key_hash};
 
 pub(super) type Hash = [u8; 16];
 
+/// Whether `name` is a state, key or ranged keyspace.
+fn holds_state(name: &str) -> bool {
+    [STATE_PREFIX, KEYS_PREFIX, RANGED_PREFIX]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// The configuration fjall stored with an existing keyspace and uses for it.
 ///
 /// This reads `KeyspaceInner::config`, a `#[doc(hidden)]` public field that is fjall's
@@ -268,10 +275,7 @@ impl Engine {
         for name in self.db.list_keyspace_names() {
             let name = name.to_string();
             let name = name.as_str();
-            if [STATE_PREFIX, KEYS_PREFIX, RANGED_PREFIX]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-            {
+            if holds_state(name) {
                 let keyspace = self.db.keyspace(name, KeyspaceCreateOptions::default)?;
                 self.options.check_stored(name, stored_options(&keyspace))?;
             }
@@ -291,12 +295,22 @@ impl Engine {
         self.db.reads()
     }
 
+    /// What the keyspace `name` is created with: the per-keyspace settings are for the
+    /// state, key and ranged keyspaces; Koral's own bookkeeping keeps fjall's defaults.
+    fn options_for(&self, name: &str) -> KeyspaceCreateOptions {
+        if holds_state(name) {
+            self.options.keyspace_options()
+        } else {
+            KeyspaceCreateOptions::default()
+        }
+    }
+
     /// The keyspace `name` if it exists; never creates one.
     fn existing(&self, name: &str) -> Result<Option<Keyspace>> {
         if self.db.keyspace_exists(name) {
             Ok(Some(
                 self.db
-                    .keyspace(name, || self.options.keyspace_options())
+                    .keyspace(name, || self.options_for(name))
                     .with_context(|| format!("open keyspace {name}"))?,
             ))
         } else {
@@ -306,7 +320,7 @@ impl Engine {
 
     fn create(&self, name: &str) -> Result<Keyspace> {
         self.db
-            .keyspace(name, || self.options.keyspace_options())
+            .keyspace(name, || self.options_for(name))
             .with_context(|| format!("create keyspace {name}"))
     }
 

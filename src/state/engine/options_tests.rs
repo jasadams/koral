@@ -240,6 +240,24 @@ fn invalid_values_are_refused_before_anything_opens() {
         (&["--state-data-block-size", "4096,2097152"], "--state-data-block-size"),
         (&["--state-filter-policy", "fpr:1.5"], "--state-filter-policy"),
         (&["--state-filter-policy", "bits:0"], "--state-filter-policy"),
+        (&["--state-filter-policy", "bits:0.5"], "--state-filter-policy"),
+        (&["--state-filter-policy", "bits:10.5"], "--state-filter-policy"),
+        (&["--state-filter-policy", "bits:1e30"], "--state-filter-policy"),
+        (&["--state-filter-policy", "fpr:0.00000001"], "--state-filter-policy"),
+        (&["--state-data-block-hash-ratio=-0"], "--state-data-block-hash-ratio"),
+        (
+            &["--state-data-block-hash-ratio", "1000"],
+            "--state-data-block-hash-ratio",
+        ),
+        (&["--state-leveled-l0-threshold", "21"], "--state-leveled-l0-threshold"),
+        (
+            &["--state-leveled-target-size", "4194303"],
+            "--state-leveled-target-size",
+        ),
+        (
+            &["--state-leveled-target-size", "9223372036854775807"],
+            "--state-leveled-target-size",
+        ),
         (&["--state-data-block-hash-ratio=-1"], "--state-data-block-hash-ratio"),
         (
             &["--state-data-block-restart-interval", "0"],
@@ -286,14 +304,19 @@ fn threads() -> usize {
 }
 
 const THREADS_CHILD: &str = "KORAL_TEST_STATE_WORKER_THREADS";
+const THREADS_STORE: &str = "KORAL_TEST_STATE_WORKER_STORE";
 
 /// The threads an opened store with `workers` worker threads adds, measured in a process
-/// of its own so that no other test's threads are counted.
+/// of its own so that no other test's threads are counted. The store is made here, so
+/// that no database of the child's own is still closing while it counts.
 fn threads_added(workers: usize) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path(), &StateStoreOptions::default()).unwrap());
     let test = "state::engine::options_tests::the_worker_threads_reach_fjall";
     let out = Command::new(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env(THREADS_CHILD, workers.to_string())
+        .env(THREADS_STORE, dir.path())
         .output()
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
@@ -305,11 +328,9 @@ fn threads_added(workers: usize) -> usize {
 #[test]
 fn the_worker_threads_reach_fjall() {
     if let Ok(workers) = std::env::var(THREADS_CHILD) {
-        let dir = tempfile::tempdir().unwrap();
-        // Created first, so the measured open is of an existing store, with one database.
-        drop(open(dir.path(), &StateStoreOptions::default()).unwrap());
+        let store = std::env::var(THREADS_STORE).unwrap();
         let before = threads();
-        let _engine = open(dir.path(), &parse(&["--state-worker-threads", &workers])).unwrap();
+        let _engine = open(Path::new(&store), &parse(&["--state-worker-threads", &workers])).unwrap();
         println!("threads-added={}", threads() - before);
         return;
     }
@@ -340,11 +361,13 @@ fn open_files_under(dir: &Path) -> usize {
 
 #[test]
 fn the_max_cached_files_reach_fjall() {
+    // The keys do not overlap, so compaction only moves tables down and never merges
+    // their files away, and level 0 stays one run.
     const TABLES: usize = 100;
     // Every table stays in level 0: no compaction merges the files away.
     let open_after_reading = |files: &[&str]| {
         let dir = tempfile::tempdir().unwrap();
-        let mut args = vec!["--state-leveled-l0-threshold", "255"];
+        let mut args = vec!["--state-leveled-l0-threshold", "20"];
         args.extend_from_slice(files);
         let engine = open(dir.path(), &parse(&args)).unwrap();
         let ks = engine.create(&state_name("t")).unwrap();
@@ -407,4 +430,52 @@ fn the_max_journal_size_reaches_fjall() {
         "{}",
         default.db.inner.journal_count()
     );
+}
+
+/// Koral's bookkeeping keyspaces keep fjall's defaults whatever the flags say.
+#[test]
+fn the_keyspace_settings_leave_bookkeeping_keyspaces_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), &parse_pairs(KEYSPACE_FLAGS)).unwrap();
+    for name in [OFFSETS, LAYOUTS, META] {
+        let ks = engine.create(name).unwrap();
+        same_options(stored_options(&ks), &KeyspaceCreateOptions::default());
+    }
+}
+
+/// The extreme accepted values still flush, compact and keep taking commits: keys that
+/// overlap, over more memtable rotations than the level-0 write halt.
+#[test]
+fn the_extreme_accepted_values_keep_writing() {
+    let extremes: &[&[&str]] = &[
+        &["--state-leveled-l0-threshold", "20"],
+        &[
+            "--state-filter-policy",
+            "bits:1",
+            "--state-data-block-hash-ratio",
+            "8",
+            "--state-leveled-target-size",
+            "1099511627776",
+        ],
+        &["--state-filter-policy", "bits:100,fpr:0.0000001"],
+        &[
+            "--state-leveled-target-size",
+            "4194304",
+            "--state-leveled-l0-threshold",
+            "1",
+        ],
+    ];
+    for args in extremes {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path(), &parse(args)).unwrap();
+        let ks = engine.create(&state_name("t")).unwrap();
+        for round in 0..45 {
+            let mut batch = engine.db.batch();
+            batch.insert(&ks, "a", format!("{round}"));
+            batch.insert(&ks, "z", format!("{round}"));
+            batch.commit().unwrap();
+            ks.rotate_memtable_and_wait().unwrap();
+        }
+        assert_eq!(&*ks.get("a").unwrap().unwrap(), b"44", "{args:?}");
+    }
 }

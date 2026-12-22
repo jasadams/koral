@@ -35,6 +35,21 @@ use std::sync::Arc;
 const LEVELS: usize = 7;
 const KIB: u32 = 1024;
 const MIB: u64 = 1024 * 1024;
+const MAX_BITS_PER_KEY: f32 = 100.0;
+/// The lowest rate lsm-tree builds (`standard_bloom/builder.rs` `with_fp_rate`).
+const MIN_FALSE_POSITIVE_RATE: f32 = 0.000_000_1;
+const MAX_HASH_RATIO: f32 = 8.0;
+/// fjall throttles writes from this many level-0 runs and halts them at 30
+/// (`keyspace/mod.rs` `local_backpressure`, `check_write_halt`). It asks for compaction
+/// only after a flush, and level 0 is compacted when it outranks the other levels, so a
+/// threshold near 30 can leave writes halted for good.
+const MAX_L0_THRESHOLD: u8 = 20;
+/// lsm-tree merges at most 50 times the target size at once and a flushed table is up to
+/// 64 MiB (`leveled/mod.rs` `pick_minimal_compaction`, `tree/mod.rs` `flush_to_tables`): a
+/// small target finds nothing it may merge, and writes halt for good.
+const MIN_TARGET_SIZE: u64 = 4 * MIB;
+/// lsm-tree multiplies the target size by the L0 threshold and by 50 in `u64`.
+const MAX_TARGET_SIZE: u64 = 1 << 40;
 
 /// A compression type as written on the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -142,7 +157,7 @@ pub struct StateStoreOptions {
     pub worker_threads: Option<usize>,
 
     /// How many state table files stay open at once, at least 10 (fjall default 150 on
-    /// macOS, 900 elsewhere). Raise it when the state spans more files than that and
+    /// macOS, 900 on Linux). Raise it when the state spans more files than that and
     /// reads reopen them; the process's open-file limit must allow it. Applies on every
     /// start.
     #[arg(
@@ -295,7 +310,7 @@ pub struct StateStoreOptions {
     )]
     pub data_block_restart_interval: Option<Vec<u8>>,
 
-    /// Leveled compaction: how many level-0 tables trigger a compaction, 1 to 255 (fjall
+    /// Leveled compaction: how many level-0 tables trigger a compaction, 1 to 20 (fjall
     /// default 4). Koral always compacts leveled. Fixed when a keyspace is created.
     #[arg(
         long = "state-leveled-l0-threshold",
@@ -304,7 +319,7 @@ pub struct StateStoreOptions {
     )]
     pub leveled_l0_threshold: Option<u8>,
 
-    /// Leveled compaction: the target table size on disk in bytes (fjall default 67108864
+    /// Leveled compaction: the target table size on disk in bytes, at least 4 MiB (fjall default 67108864
     /// = 64 MiB). Level sizes scale from it. Fixed when a keyspace is created.
     #[arg(
         long = "state-leveled-target-size",
@@ -398,30 +413,42 @@ impl StateStoreOptions {
         for entry in self.filter_policy.iter().flatten() {
             match *entry {
                 FilterEntry::None => {}
+                // lsm-tree sizes a filter with `bits as usize`: below 1 that is an empty
+                // filter, which panics every flush, and a fraction is dropped.
                 FilterEntry::Bits(bits) => ensure!(
-                    bits.is_finite() && bits > 0.0,
-                    "--state-filter-policy bits:{bits} must be more than 0"
+                    (1.0..=MAX_BITS_PER_KEY).contains(&bits) && bits.fract() == 0.0,
+                    "--state-filter-policy bits:{bits} must be a whole number from 1 to {MAX_BITS_PER_KEY}"
                 ),
+                // lsm-tree raises a lower rate to this one.
                 FilterEntry::Fpr(rate) => ensure!(
-                    rate > 0.0 && rate < 1.0,
-                    "--state-filter-policy fpr:{rate} must be between 0 and 1, exclusive"
+                    (MIN_FALSE_POSITIVE_RATE..1.0).contains(&rate),
+                    "--state-filter-policy fpr:{rate} must be at least {MIN_FALSE_POSITIVE_RATE} and less than 1"
                 ),
             }
         }
         for ratio in self.data_block_hash_ratio.iter().flatten() {
+            // lsm-tree panics on a negative sign, `-0` included, and allocates `ratio`
+            // buckets per item.
             ensure!(
-                ratio.is_finite() && *ratio >= 0.0,
-                "--state-data-block-hash-ratio {ratio} must be 0 or more"
+                ratio.is_sign_positive() && *ratio <= MAX_HASH_RATIO,
+                "--state-data-block-hash-ratio {ratio} must be from 0 to {MAX_HASH_RATIO}"
             );
         }
         for interval in self.data_block_restart_interval.iter().flatten() {
             ensure!(*interval >= 1, "--state-data-block-restart-interval must be at least 1");
         }
         if let Some(threshold) = self.leveled_l0_threshold {
-            ensure!(threshold >= 1, "--state-leveled-l0-threshold must be at least 1");
+            ensure!(
+                (1..=MAX_L0_THRESHOLD).contains(&threshold),
+                "--state-leveled-l0-threshold {threshold} must be from 1 to {MAX_L0_THRESHOLD}: \
+                 fjall throttles and then halts writes while level 0 waits for a higher one"
+            );
         }
         if let Some(size) = self.leveled_target_size {
-            ensure!(size > 0, "--state-leveled-target-size must be at least 1 byte");
+            ensure!(
+                (MIN_TARGET_SIZE..=MAX_TARGET_SIZE).contains(&size),
+                "--state-leveled-target-size {size} must be from {MIN_TARGET_SIZE} (4 MiB) to {MAX_TARGET_SIZE} (1 TiB) bytes"
+            );
         }
         for ratio in self.leveled_level_ratio.iter().flatten() {
             ensure!(
@@ -537,13 +564,6 @@ impl StateStoreOptions {
             }
             Ok(())
         }
-        let flag_error = |flag: &str, stored: String, given: String| {
-            anyhow::anyhow!(
-                "keyspace {keyspace} was created with {flag} {stored}, but {flag} is {given}; \
-                 this setting is fixed when a keyspace is created, so use a new --state-dir \
-                 or remove the flag"
-            )
-        };
         check(
             keyspace,
             "--state-data-block-size",
@@ -609,15 +629,12 @@ impl StateStoreOptions {
                 &stored_kinds,
             )?;
         }
-        if let Some(given) = self.expect_point_read_hits
-            && given != stored.expect_point_read_hits
-        {
-            return Err(flag_error(
-                "--state-expect-point-read-hits",
-                stored.expect_point_read_hits.to_string(),
-                given.to_string(),
-            ));
-        }
+        check(
+            keyspace,
+            "--state-expect-point-read-hits",
+            self.expect_point_read_hits.as_ref().map(std::slice::from_ref),
+            std::slice::from_ref(&stored.expect_point_read_hits),
+        )?;
         check(
             keyspace,
             "--state-data-block-hash-ratio",
@@ -632,24 +649,18 @@ impl StateStoreOptions {
         )?;
         if self.leveled_given() {
             let leveled = StoredLeveled::of(stored)?;
-            if let Some(given) = self.leveled_l0_threshold
-                && given != leveled.l0_threshold
-            {
-                return Err(flag_error(
-                    "--state-leveled-l0-threshold",
-                    leveled.l0_threshold.to_string(),
-                    given.to_string(),
-                ));
-            }
-            if let Some(given) = self.leveled_target_size
-                && given != leveled.target_size
-            {
-                return Err(flag_error(
-                    "--state-leveled-target-size",
-                    leveled.target_size.to_string(),
-                    given.to_string(),
-                ));
-            }
+            check(
+                keyspace,
+                "--state-leveled-l0-threshold",
+                self.leveled_l0_threshold.as_ref().map(std::slice::from_ref),
+                std::slice::from_ref(&leveled.l0_threshold),
+            )?;
+            check(
+                keyspace,
+                "--state-leveled-target-size",
+                self.leveled_target_size.as_ref().map(std::slice::from_ref),
+                std::slice::from_ref(&leveled.target_size),
+            )?;
             check(
                 keyspace,
                 "--state-leveled-level-ratio",
