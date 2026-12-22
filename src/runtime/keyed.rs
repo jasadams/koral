@@ -817,3 +817,172 @@ impl KeyedInstance {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::Rows;
+    use crate::runtime::{Cancel, CancelSwitch, Flags, Route, cancellation};
+    use crossbeam_channel::{Sender, unbounded};
+    use datafusion::arrow::array::{Int64Array, RecordBatch, StringViewArray, TimestampMillisecondArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+    /// A window stage as a keyed instance with two input channels, driven by hand: what a
+    /// test sends on a channel is read in the order the test reads it.
+    struct Harness {
+        instance: KeyedInstance,
+        run: Run,
+        channels: Vec<Sender<Item>>,
+        out: crossbeam_channel::Receiver<Item>,
+        _control: Sender<Control>,
+        _events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+        _cancel: CancelSwitch,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn window_stage() -> Harness {
+        let job = crate::plan(
+            "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (s TIMESTAMP(3), n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+               FROM events GROUP BY k, w;
+             INSERT INTO out SELECT w.start, SUM(n) FROM sessions GROUP BY w;",
+        )
+        .await
+        .unwrap();
+        let insert = &job.inserts[0];
+        let (pipeline, _) =
+            Pipeline::build(&job.context.state(), &job, &insert.plan, &job.tables[&insert.sink]).unwrap();
+        let mut segments = pipeline.into_segments().into_iter();
+        let mut source = segments.next().expect("a source stage");
+        let segment = segments.next().expect("the window stage");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        // One row of the source, through its stage, is what the window stage is sent.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, false),
+            Field::new("v", DataType::Int64, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from(vec!["a"])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(TimestampMillisecondArray::from(vec![0])),
+            ],
+        )
+        .unwrap();
+        let rows = Rows {
+            batch,
+            times: Some(Int64Array::from(vec![0])),
+            watermarks: None,
+            judged: None,
+        };
+        source.receive(Msg::Rows(rows), &mut store).unwrap();
+        let sent = source.take_exported();
+
+        let (out, received) = unbounded();
+        let (control, controls) = unbounded();
+        let (events, event_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_switch, cancel): (CancelSwitch, Cancel) = cancellation();
+        let (channels, inputs): (Vec<_>, Vec<_>) = (0..2).map(|_| unbounded()).unzip();
+        let instance = KeyedInstance {
+            id: 0,
+            segment,
+            store,
+            inputs,
+            out: Some(Exchange::new(vec![out], Route::Single)),
+            sink: None,
+            start: i64::MIN,
+            watermark_key: "watermarks/0.0/1/0".to_string(),
+            stash: Vec::new(),
+            stash_prefix: "channel/0.0/1/0/".to_string(),
+            control: controls,
+            wires: Wires {
+                cancel,
+                events,
+                flags: Arc::new(Flags::default()),
+                hook: None,
+            },
+        };
+        let run = Run {
+            valve: Valve::new(2, i64::MIN),
+            seen: i64::MIN,
+            blocked: vec![false; 2],
+            closed: vec![false; 2],
+            barrier: None,
+            stored: BTreeSet::new(),
+            written: Vec::new(),
+            next_seq: 0,
+            stash: VecDeque::new(),
+            cut_epoch: 0,
+            report: Report::default(),
+        };
+        let mut harness = Harness {
+            instance,
+            run,
+            channels,
+            out: received,
+            _control: control,
+            _events: event_receiver,
+            _cancel: cancel_switch,
+            _dir: dir,
+        };
+        // The window is open, and the end of time has come on one channel: the other still
+        // holds the watermark back, so nothing is emitted.
+        harness.read(0, Item::Msgs(sent));
+        harness.read(
+            0,
+            Item::Msgs(vec![Msg::Step {
+                watermark: i64::MAX,
+                before: None,
+            }]),
+        );
+        assert_eq!(harness.rows_sent(), 0, "the other channel holds the window open");
+        harness
+    }
+
+    impl Harness {
+        fn read(&mut self, channel: usize, item: Item) {
+            self.instance.on_item(channel, item, &mut self.run).unwrap();
+        }
+
+        /// The rows the stage has sent on since the last call.
+        fn rows_sent(&self) -> usize {
+            self.out
+                .try_iter()
+                .map(|item| match item {
+                    Item::Msgs(messages) => messages.iter().map(rows_in).sum(),
+                    _ => 0,
+                })
+                .sum()
+        }
+    }
+
+    /// The last channel going idle after the end of time was read on the other raises the
+    /// watermark, and the step that closes the window runs.
+    #[tokio::test]
+    async fn a_channel_going_idle_after_the_final_step_emits_the_open_window() {
+        let mut stage = window_stage().await;
+        stage.read(1, Item::Idle);
+        assert_eq!(stage.rows_sent(), 1, "the open window's row");
+    }
+
+    /// The same, where the idleness is read while reading ahead to a checkpoint's
+    /// barriers: the step it starts is queued, and runs.
+    #[tokio::test]
+    async fn a_channel_going_idle_read_ahead_of_a_barrier_emits_the_open_window() {
+        let mut stage = window_stage().await;
+        stage.channels[0].send(Item::Barrier(1)).unwrap();
+        stage.channels[1].send(Item::Idle).unwrap();
+        stage.channels[1].send(Item::Barrier(1)).unwrap();
+        assert_eq!(stage.instance.read_ahead(&mut stage.run).unwrap(), 1);
+        stage.instance.run_stash(&mut stage.run).unwrap();
+        stage.instance.export().unwrap();
+        assert_eq!(stage.rows_sent(), 1, "the open window's row");
+    }
+}

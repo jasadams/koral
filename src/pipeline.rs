@@ -812,8 +812,8 @@ pub(crate) enum Taken {
 }
 
 impl Taken {
-    /// The key of each item in its own operator's key format, in item order: a stream
-    /// sink's chunk keys. A keyed result's key is read from the rows instead
+    /// The key of each item in its own operator's key format, in item order, where that is
+    /// the result's key. A keyed result's key that differs is read from the rows instead
     /// ([`Stage::producer_keys`]), so it is not encoded twice.
     fn keys(&self, key_types: &[DataType]) -> Result<Vec<Key>> {
         match self {

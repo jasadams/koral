@@ -759,7 +759,7 @@ impl Pipeline {
             }
             let sort = match sort {
                 Some(sort) => sort,
-                None => sort.insert(StepSort::begin(name.to_string(), store)?),
+                None => sort.insert(StepSort::begin(name.to_string())),
             };
             sort.add(store, tag, keys.iter().map(|key| &key[..]).zip(&timers))?;
         }

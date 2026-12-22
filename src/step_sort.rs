@@ -1,6 +1,8 @@
 //! A step's sort through the store: due timers put in the order of the result keys their
 //! rows end in, so that a step's chunks are cut by result key without holding every due
 //! key in memory.
+//! A sort of at most 10,000 timers, about one chunk's work, stays in memory; only a larger
+//! one goes through the store.
 //!
 //! The scratch table holds one row per due timer:
 //!
@@ -26,10 +28,20 @@ use anyhow::{Result, anyhow, ensure};
 /// How many scratch keys one read takes.
 const PAGE: usize = 1_000;
 
-/// One step's sort for one operator: where it has read to.
+/// How many rows a sort holds in memory before it goes through the store: about one
+/// chunk's work, so a small sort costs no store I/O.
+const HELD: usize = 10_000;
+
+/// One step's sort: its rows, and where it has read to.
 pub(crate) struct StepSort {
     table: String,
-    /// The first key of the scratch table not yet handed out.
+    /// The rows of a sort of at most `limit`, sorted before the first is handed out.
+    held: Vec<(Vec<u8>, Vec<u8>)>,
+    sorted: bool,
+    limit: usize,
+    /// The sort outgrew memory: all its rows are in the scratch table.
+    spilled: bool,
+    /// The first key not yet handed out.
     from: Vec<u8>,
 }
 
@@ -104,34 +116,66 @@ fn timer_of(row: &[u8], value: &[u8]) -> Result<(u32, Timer)> {
 }
 
 impl StepSort {
-    /// An empty sort in the scratch table `table`.
-    pub(crate) fn begin(table: String, store: &StateStore) -> Result<StepSort> {
-        store.clear_scratch(&table)?;
-        Ok(StepSort {
-            table,
-            from: Vec::new(),
-        })
+    /// An empty sort, which uses the scratch table `table` if it outgrows memory.
+    pub(crate) fn begin(table: String) -> StepSort {
+        StepSort::holding(table, HELD)
     }
 
-    /// Add due timers, each with the key of the result its rows end in.
+    /// An empty sort that holds at most `limit` rows in memory.
+    fn holding(table: String, limit: usize) -> StepSort {
+        StepSort {
+            table,
+            held: Vec::new(),
+            sorted: false,
+            limit,
+            spilled: false,
+            from: Vec::new(),
+        }
+    }
+
+    /// Add due timers, each with the key of the result its rows end in. All are added
+    /// before the first is handed out.
     pub(crate) fn add<'a>(
-        &self,
+        &mut self,
         store: &StateStore,
         tag: u32,
         rows: impl Iterator<Item = (&'a [u8], &'a Timer)>,
     ) -> Result<()> {
-        let rows: Vec<_> = rows.map(|(result, timer)| row_of(result, tag, timer)).collect();
+        let mut rows: Vec<_> = rows.map(|(result, timer)| row_of(result, tag, timer)).collect();
+        if !self.spilled {
+            if self.held.len() + rows.len() <= self.limit {
+                self.held.append(&mut rows);
+                return Ok(());
+            }
+            // What an earlier step left under this name goes first.
+            store.clear_scratch(&self.table)?;
+            store.put_scratch(&self.table, &std::mem::take(&mut self.held))?;
+            self.spilled = true;
+        }
         store.put_scratch(&self.table, &rows)
+    }
+
+    /// The next rows from `from` on, in key order.
+    fn page(&self, store: &StateStore) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self.spilled {
+            return store.scan_scratch(&self.table, &self.from, PAGE);
+        }
+        let at = self.held.partition_point(|(key, _)| key < &self.from);
+        Ok(self.held[at..].iter().take(PAGE).cloned().collect())
     }
 
     /// The timers of the next `results` result keys (all the timers of each), in the order
     /// of their result keys. Empty when all have been handed out.
     pub(crate) fn next(&mut self, store: &StateStore, results: usize) -> Result<Vec<(u32, Timer)>> {
+        if !self.spilled && !self.sorted {
+            self.held.sort_unstable();
+            self.sorted = true;
+        }
         let mut out = Vec::new();
         let mut current: Vec<u8> = Vec::new();
         let mut taken = 0;
         loop {
-            let page = store.scan_scratch(&self.table, &self.from, PAGE)?;
+            let page = self.page(store)?;
             if page.is_empty() {
                 return Ok(out);
             }
@@ -155,7 +199,10 @@ impl StepSort {
 
     /// Drop the sort's rows.
     pub(crate) fn finish(self, store: &StateStore) -> Result<()> {
-        store.clear_scratch(&self.table)
+        if self.spilled {
+            store.clear_scratch(&self.table)?;
+        }
+        Ok(())
     }
 }
 
@@ -177,72 +224,91 @@ mod tests {
 
     #[test]
     fn timers_come_out_by_result_key_whole_and_in_timer_order_within_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = StateStore::open(dir.path()).unwrap();
-        let mut sort = StepSort::begin("t".to_string(), &store).unwrap();
-        // Result keys that are prefixes of each other and hold the escaped bytes.
-        let rows: Vec<(&[u8], Timer)> = vec![
-            (b"b", timer(1, 0, b"z")),
-            (b"a\0\x01", timer(9, 1, b"c")),
-            (b"a", timer(5, 7, b"y")),
-            (b"a\0", timer(2, 3, b"x")),
-            (b"a", timer(-5, 9, b"w")),
-            (b"a", timer(5, 2, b"v")),
-        ];
-        sort.add(&store, 0, rows.iter().map(|(result, timer)| (*result, timer)))
-            .unwrap();
-        assert_eq!(
-            untagged(sort.next(&store, 2)),
-            vec![
-                timer(-5, 9, b"w"),
-                timer(5, 2, b"v"),
-                timer(5, 7, b"y"),
-                timer(2, 3, b"x")
-            ]
-        );
-        assert_eq!(
-            untagged(sort.next(&store, 2)),
-            vec![timer(9, 1, b"c"), timer(1, 0, b"z")]
-        );
-        assert_eq!(untagged(sort.next(&store, 2)), vec![]);
-        // A result key with more rows than a page is still one chunk.
-        let many: Vec<Timer> = (0..PAGE as i64 * 2 + 3).map(|due| timer(due, 0, b"k")).collect();
-        let mut sort = StepSort::begin("t".to_string(), &store).unwrap();
-        sort.add(&store, 0, many.iter().map(|t| (&b"r"[..], t))).unwrap();
-        assert_eq!(untagged(sort.next(&store, 1)), many);
-        sort.finish(&store).unwrap();
-        assert!(store.scan_scratch("t", &[], 10).unwrap().is_empty());
+        // Through the store, and held in memory.
+        for limit in [0, HELD] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = StateStore::open(dir.path()).unwrap();
+            let mut sort = StepSort::holding("t".to_string(), limit);
+            // Result keys that are prefixes of each other and hold the escaped bytes.
+            let rows: Vec<(&[u8], Timer)> = vec![
+                (b"b", timer(1, 0, b"z")),
+                (b"a\0\x01", timer(9, 1, b"c")),
+                (b"a", timer(5, 7, b"y")),
+                (b"a\0", timer(2, 3, b"x")),
+                (b"a", timer(-5, 9, b"w")),
+                (b"a", timer(5, 2, b"v")),
+            ];
+            sort.add(&store, 0, rows.iter().map(|(result, timer)| (*result, timer)))
+                .unwrap();
+            assert_eq!(
+                untagged(sort.next(&store, 2)),
+                vec![
+                    timer(-5, 9, b"w"),
+                    timer(5, 2, b"v"),
+                    timer(5, 7, b"y"),
+                    timer(2, 3, b"x")
+                ]
+            );
+            assert_eq!(
+                untagged(sort.next(&store, 2)),
+                vec![timer(9, 1, b"c"), timer(1, 0, b"z")]
+            );
+            assert_eq!(untagged(sort.next(&store, 2)), vec![]);
+            // A result key with more rows than a page is still one chunk.
+            let many: Vec<Timer> = (0..PAGE as i64 * 2 + 3).map(|due| timer(due, 0, b"k")).collect();
+            let mut sort = StepSort::holding("t".to_string(), limit);
+            sort.add(&store, 0, many.iter().map(|t| (&b"r"[..], t))).unwrap();
+            assert_eq!(untagged(sort.next(&store, 1)), many);
+            sort.finish(&store).unwrap();
+            assert!(store.scan_scratch("t", &[], 10).unwrap().is_empty());
+        }
     }
 
     #[test]
     fn keys_longer_than_a_store_key_stay_whole_and_together() {
+        // Through the store, and held in memory.
+        for limit in [0, HELD] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = StateStore::open(dir.path()).unwrap();
+            let mut sort = StepSort::holding("t".to_string(), limit);
+            let result = vec![0; 100_000];
+            let mut other = result.clone();
+            other.push(3);
+            let long = vec![5; 100_000];
+            let rows = [
+                (&result[..], timer(1, 0, &long)),
+                (&other[..], timer(1, 0, b"a")),
+                (&result[..], timer(2, 0, b"b")),
+                (&b"z"[..], timer(1, 0, b"c")),
+            ];
+            sort.add(&store, 0, rows.iter().map(|(result, timer)| (*result, timer)))
+                .unwrap();
+            let mut got = Vec::new();
+            loop {
+                let next = untagged(sort.next(&store, 1));
+                if next.is_empty() {
+                    break;
+                }
+                got.push(next);
+            }
+            assert_eq!(got.len(), 3, "three result keys");
+            assert!(got.contains(&vec![timer(1, 0, &long), timer(2, 0, b"b")]));
+            assert!(got.contains(&vec![timer(1, 0, b"a")]));
+            assert_eq!(got[2], vec![timer(1, 0, b"c")]);
+        }
+    }
+
+    #[test]
+    fn a_sort_that_fits_in_memory_writes_nothing_to_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::open(dir.path()).unwrap();
-        let mut sort = StepSort::begin("t".to_string(), &store).unwrap();
-        let result = vec![0; 100_000];
-        let mut other = result.clone();
-        other.push(3);
-        let long = vec![5; 100_000];
-        let rows = [
-            (&result[..], timer(1, 0, &long)),
-            (&other[..], timer(1, 0, b"a")),
-            (&result[..], timer(2, 0, b"b")),
-            (&b"z"[..], timer(1, 0, b"c")),
-        ];
+        let mut sort = StepSort::begin("t".to_string());
+        let rows = [(&b"a"[..], timer(1, 0, b"k"))];
         sort.add(&store, 0, rows.iter().map(|(result, timer)| (*result, timer)))
             .unwrap();
-        let mut got = Vec::new();
-        loop {
-            let next = untagged(sort.next(&store, 1));
-            if next.is_empty() {
-                break;
-            }
-            got.push(next);
-        }
-        assert_eq!(got.len(), 3, "three result keys");
-        assert!(got.contains(&vec![timer(1, 0, &long), timer(2, 0, b"b")]));
-        assert!(got.contains(&vec![timer(1, 0, b"a")]));
-        assert_eq!(got[2], vec![timer(1, 0, b"c")]);
+        assert!(store.scan_scratch("t", &[], 10).unwrap().is_empty());
+        assert_eq!(untagged(sort.next(&store, 2)), vec![timer(1, 0, b"k")]);
+        sort.finish(&store).unwrap();
     }
 
     #[test]

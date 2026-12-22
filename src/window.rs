@@ -804,6 +804,10 @@ struct KeyWindows {
     windows: Vec<Open>,
 }
 
+/// How many timers [`WindowAggregate::take_closed`] and [`WindowGroupBy::take_closed`]
+/// read at a time.
+const CLOSE_READ: usize = 10_000;
+
 /// The latest window end a watermark closes: a window closes once the watermark passes
 /// `end - 1 ms`, its rows' last instant ([`WindowAggregate::next_close`]).
 fn closing(watermark: i64) -> i64 {
@@ -1743,8 +1747,16 @@ impl WindowAggregate {
         if self.next_close() > watermark {
             return Ok(Vec::new());
         }
-        let timers = self.next_timers(watermark, usize::MAX, store, table)?;
-        self.take_timers(&timers, store, table)
+        // Read and take a bounded number at a time: the closes are all returned together,
+        // but nothing read to make them is held for all of them at once.
+        let mut out = Vec::new();
+        loop {
+            let timers = self.next_timers(watermark, CLOSE_READ, store, table)?;
+            if timers.is_empty() {
+                return Ok(out);
+            }
+            out.extend(self.take_timers(&timers, store, table)?);
+        }
     }
 
     /// Evaluate and emit the windows [`Self::take_closed`] returned.
@@ -2073,8 +2085,16 @@ impl WindowGroupBy {
         if self.next_close() > watermark {
             return Ok(Vec::new());
         }
-        let timers = self.next_timers(watermark, usize::MAX, store, table)?;
-        self.take_timers(&timers, store, table)
+        // Read and take a bounded number at a time: the closes are all returned together,
+        // but nothing read to make them is held for all of them at once.
+        let mut out = Vec::new();
+        loop {
+            let timers = self.next_timers(watermark, CLOSE_READ, store, table)?;
+            if timers.is_empty() {
+                return Ok(out);
+            }
+            out.extend(self.take_timers(&timers, store, table)?);
+        }
     }
 
     /// Evaluate and emit the groups [`Self::take_closed`] returned.
