@@ -617,7 +617,7 @@ impl Engine {
                     bail!("a key of ranged state table {table} is empty; the state store needs a key");
                 }
                 check_len(&format_args!("a key of ranged state table {table}"), key.len(), MAX_KEY)?;
-                match value {
+                match &value.value {
                     None => batch.remove(&ranged, key.as_slice()),
                     Some(value) => {
                         check_len(
@@ -707,7 +707,7 @@ impl Engine {
         for (table, rows) in changes.ranged.iter().copied().flatten() {
             let ranged: u64 = rows
                 .iter()
-                .map(|(key, value)| (key.len() + value.as_ref().map_or(0, |value| value.len())) as u64)
+                .map(|(key, value)| (key.len() + value.value.as_ref().map_or(0, |value| value.len())) as u64)
                 .sum();
             *bytes.entry(ranged_name(table)).or_default() += ranged;
         }
@@ -879,7 +879,7 @@ mod tests {
             "w".to_string(),
             [(0, 1), (0, 2), (5, 1), (6, 1), (32_767, 9)]
                 .into_iter()
-                .map(|(group, rest)| (key(group, rest), Some(vec![rest])))
+                .map(|(group, rest)| (key(group, rest), Some(vec![rest]).into()))
                 .collect(),
         )]);
         let (offsets, layouts, rows) = (Offsets::new(), HashMap::new(), Rows::new());
@@ -932,7 +932,7 @@ mod tests {
         // A delete removes the row and another write replaces one.
         let changed: crate::state::RangedRows = HashMap::from([(
             "w".to_string(),
-            std::collections::BTreeMap::from([(key(5, 1), None), (key(0, 1), Some(vec![42]))]),
+            std::collections::BTreeMap::from([(key(5, 1), None.into()), (key(0, 1), Some(vec![42]).into())]),
         )]);
         commit(&engine, &changed);
         assert_eq!(rows(&engine, 0..=5), vec![(key(0, 1), vec![42]), (key(0, 2), vec![2])]);

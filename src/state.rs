@@ -37,8 +37,24 @@ type Written = (String, Vec<u8>, Option<Option<Vec<u8>>>);
 pub type Rows = HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>;
 
 /// Rows of the ranged tables written since the last checkpoint, per table, in key order
-/// so a range of them is read without visiting the rest: `None` is a delete.
-pub type RangedRows = HashMap<String, BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
+/// so a range of them is read without visiting the rest.
+pub type RangedRows = HashMap<String, BTreeMap<Vec<u8>, Pending>>;
+
+/// One row's write waiting for a checkpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+    /// The row's value; `None` deletes it.
+    pub value: Option<Vec<u8>>,
+    /// The row is new: neither the frozen epoch nor the committed store has it, so
+    /// deleting it leaves nothing to write (see [`StateStore::insert_ranged`]).
+    inserted: bool,
+}
+
+impl From<Option<Vec<u8>>> for Pending {
+    fn from(value: Option<Vec<u8>>) -> Self {
+        Pending { value, inserted: false }
+    }
+}
 
 /// What an instance has written since its last checkpoint: ordinary state-table rows
 /// and the rows of its ranged tables (whose leading bytes are a key group, so a range of
@@ -359,11 +375,53 @@ impl StateStore {
     /// is stored as it is, so its leading bytes decide where it sorts: a ranged table's
     /// keys start with a key group (see [`Self::range_ranged`]).
     pub fn put_ranged(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
-        self.overlay
-            .ranged
-            .entry(table.to_string())
-            .or_default()
-            .insert(key, value);
+        let rows = self.overlay.ranged.entry(table.to_string()).or_default();
+        match rows.get_mut(&key) {
+            // A row no checkpoint has seen is deleted by forgetting it: a delete marker
+            // for it would be written, and every later read of its range would pass it.
+            Some(pending) if pending.inserted && value.is_none() => {
+                rows.remove(&key);
+            }
+            Some(pending) => pending.value = value,
+            None => {
+                rows.insert(key, value.into());
+            }
+        }
+    }
+
+    /// Write a row the committed store does not have, unless a write of it is waiting for
+    /// a checkpoint: the caller never writes a row that is already there, as a timer is
+    /// only set when a key's due time changes. A row with nothing waiting, in this epoch
+    /// or the frozen one, is then known to be new, and deleting it before the next
+    /// checkpoint leaves nothing behind. A row written over a waiting delete is not: the
+    /// delete still has a committed row to remove.
+    pub fn insert_ranged(&mut self, table: &str, key: Vec<u8>, value: Vec<u8>) {
+        let frozen = self
+            .frozen
+            .as_ref()
+            .and_then(|f| f.ranged.get(table))
+            .is_some_and(|rows| rows.contains_key(&key));
+        let rows = self.overlay.ranged.entry(table.to_string()).or_default();
+        match rows.get_mut(&key) {
+            Some(pending) => pending.value = Some(value),
+            None => {
+                debug_assert!(
+                    frozen
+                        || self
+                            .engine
+                            .get_ranged_many(table, &[&key])
+                            .is_ok_and(|rows| rows[0].is_none()),
+                    "a row inserted into {table} is already committed"
+                );
+                rows.insert(
+                    key,
+                    Pending {
+                        value: Some(value),
+                        inserted: !frozen,
+                    },
+                );
+            }
+        }
     }
 
     /// Empty the scratch table `table` (see [`Self::put_scratch`]).
@@ -395,7 +453,7 @@ impl StateStore {
                 .and_then(|t| t.get(key))
                 .or_else(|| frozen.and_then(|t| t.get(key)))
             {
-                Some(value) => out.push(value.clone()),
+                Some(pending) => out.push(pending.value.clone()),
                 None => {
                     out.push(None);
                     missing.push(key);
@@ -454,7 +512,7 @@ impl StateStore {
         self.engine.walk_ranged(table, from, to, |key, value| {
             // The writes before this row, then the row or the write that replaces it.
             while let Some((new, written)) = pending.next_if(|(new, _)| new.as_slice() < key) {
-                if let Some(written) = written {
+                if let Some(written) = &written.value {
                     out.push((new.clone(), written.clone()));
                     if out.len() == limit {
                         return false;
@@ -462,8 +520,11 @@ impl StateStore {
                 }
             }
             match pending.next_if(|(new, _)| new.as_slice() == key) {
-                Some((_, Some(written))) => out.push((key.to_vec(), written.clone())),
-                Some((_, None)) => {}
+                Some((_, written)) => {
+                    if let Some(written) = &written.value {
+                        out.push((key.to_vec(), written.clone()));
+                    }
+                }
                 None => out.push((key.to_vec(), value.to_vec())),
             }
             out.len() < limit
@@ -472,7 +533,7 @@ impl StateStore {
             let Some((key, value)) = pending.next() else {
                 break;
             };
-            if let Some(value) = value {
+            if let Some(value) = &value.value {
                 out.push((key.clone(), value.clone()));
             }
         }
@@ -1605,6 +1666,108 @@ mod tests {
         let store = StateStore::open(dir.path()).unwrap();
         assert_eq!(read(&store, 0, 6), vec![(key(3), b"a".to_vec())]);
         assert_eq!(read(&store, 6, 10), vec![(key(9), b"b".to_vec())]);
+    }
+
+    /// The rows the next checkpoint would leave in table `t`.
+    fn ranged(store: &StateStore) -> Vec<(Vec<u8>, Vec<u8>)> {
+        store.range_ranged("t", &[], None, usize::MAX).unwrap()
+    }
+
+    #[test]
+    fn a_row_inserted_and_deleted_before_a_checkpoint_leaves_nothing_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.insert_ranged("t", vec![1], vec![1]);
+        store.put_ranged("t", vec![1], None);
+        assert_eq!(store.pending_writes(), 0);
+        // Over a waiting delete of a committed row, the delete stays.
+        store.insert_ranged("t", vec![2], vec![2]);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        store.put_ranged("t", vec![2], None);
+        store.insert_ranged("t", vec![2], vec![3]);
+        store.put_ranged("t", vec![2], None);
+        assert_eq!(
+            store.pending_writes(),
+            1,
+            "the committed row still has a delete to make"
+        );
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        assert_eq!(ranged(&store), vec![]);
+    }
+
+    #[test]
+    fn a_row_the_frozen_epoch_holds_is_deleted_by_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), &Default::default()).unwrap();
+        let mut part = store.part("s@0");
+        // Inserted before the cut, deleted after it: the commit writes the row, so the
+        // delete must reach the store too.
+        part.insert_ranged("t", vec![1], vec![1]);
+        let frozen = [part.freeze(1)];
+        part.put_ranged("t", vec![1], None);
+        assert_eq!(part.pending_writes(), 1);
+        assert_eq!(ranged(&part), vec![]);
+        store.commit(&frozen, &Offsets::new(), &[], &[]).unwrap();
+        part.complete(1).unwrap();
+        assert_eq!(ranged(&part), vec![], "the marker hides the committed row");
+        let frozen = [part.freeze(2)];
+        // A row the frozen epoch deletes, inserted again and deleted again.
+        part.insert_ranged("t", vec![1], vec![2]);
+        part.put_ranged("t", vec![1], None);
+        store.commit(&frozen, &Offsets::new(), &[], &[]).unwrap();
+        part.complete(2).unwrap();
+        assert_eq!(ranged(&part), vec![]);
+    }
+
+    /// A frozen epoch still to commit: its number, its writes and the rows it leaves.
+    type Cut = (u64, [Arc<Overlay>; 1], BTreeMap<Vec<u8>, Vec<u8>>);
+
+    #[test]
+    fn inserts_and_deletes_across_checkpoints_and_crashes_leave_exactly_the_live_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut committed = BTreeMap::new();
+        let mut random = 7u64;
+        let mut next = |m: u64| {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (random >> 33) % m
+        };
+        for round in 0..40 {
+            let store = Store::open(dir.path(), &Default::default()).unwrap();
+            let mut part = store.part("s@0");
+            let mut live: BTreeMap<Vec<u8>, Vec<u8>> = committed.clone();
+            let mut frozen: Option<Cut> = None;
+            let mut epoch = 1;
+            for step in 0..next(200) {
+                let key = vec![next(12) as u8];
+                if live.remove(&key).is_some() {
+                    part.put_ranged("t", key, None);
+                } else {
+                    let value = vec![round as u8, step as u8];
+                    live.insert(key.clone(), value.clone());
+                    part.insert_ranged("t", key, value);
+                }
+                if next(9) == 0 {
+                    match frozen.take() {
+                        None => frozen = Some((epoch, [part.freeze(epoch)], live.clone())),
+                        Some((at, overlays, rows)) => {
+                            store.commit(&overlays, &Offsets::new(), &[], &[]).unwrap();
+                            part.complete(at).unwrap();
+                            committed = rows;
+                            epoch = at + 1;
+                        }
+                    }
+                }
+                let want: Vec<_> = live.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                assert_eq!(ranged(&part), want, "round {round} step {step}");
+            }
+            // Dropped without a checkpoint: a crash keeps what was committed.
+            drop((part, store));
+            let store = StateStore::open(dir.path()).unwrap();
+            let want: Vec<_> = committed.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert_eq!(ranged(&store), want, "after the crash of round {round}");
+        }
     }
 
     #[test]

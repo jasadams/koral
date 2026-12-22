@@ -188,7 +188,7 @@ impl Timers {
             "a timer of a key group this operator does not own"
         );
         let (row, value) = row(group, due, key);
-        store.put_ranged(&self.table, row, Some(value));
+        store.insert_ranged(&self.table, row, value);
         match self.heads.get(&group) {
             Some(&head) if head < due => {}
             // A timer at the head's time, or before it: the head is exact again.
