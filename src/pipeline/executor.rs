@@ -707,7 +707,22 @@ impl Pipeline {
         if matches!(&self.sort, Some((d, o, _)) if (*d, *o) == (depth, op)) {
             return Ok(true);
         }
-        let Some(sort) = self.stages[depth].sort_due(op, watermark, store)? else {
+        let stage = &mut self.stages[depth];
+        let name = format!("{}/sort/{}", stage.op_table(op), stage.instance.0);
+        let mut reader = stage.due_reader(op, watermark, store)?;
+        let mut sort: Option<StepSort> = None;
+        loop {
+            let (timers, keys) = stage.result_keys(op, &mut reader, store)?;
+            if timers.is_empty() {
+                break;
+            }
+            let sort = match &mut sort {
+                Some(sort) => sort,
+                None => sort.insert(StepSort::begin(name.clone(), store)?),
+            };
+            sort.add(store, 0, keys.iter().map(|key| &key[..]).zip(&timers))?;
+        }
+        let Some(sort) = sort else {
             return Ok(false);
         };
         self.sort = Some((depth, op, sort));
@@ -728,6 +743,7 @@ impl Pipeline {
             }
             return Ok(None);
         }
+        let timers = timers.into_iter().map(|(_, timer)| timer).collect();
         self.stages[depth].work_of(op, timers, store)
     }
 
@@ -746,12 +762,15 @@ impl Pipeline {
     }
 
     /// The step of a join of results: each side's lane begins it with a message down the
-    /// lane, then every side's work is taken at once, so each chunk is the same range of keys
-    /// on every side and the join writes a key once, as one batch would.
+    /// lane, and the chunks are then cut by the join's key, so each is the same keys on
+    /// every side and the join writes a key once, as one batch would.
     fn advance_join(&mut self, watermark: i64, store: &mut StateStore) -> Result<Kind> {
-        let sides = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
-        let mut taken: Vec<(usize, i64, Vec<TakenWork>)> = Vec::new();
-        for s in 0..sides {
+        let count = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
+        if self.lane_steps.iter().all(Option::is_none) {
+            self.sort = None;
+        }
+        let (mut sides, mut drain, mut last) = (Vec::new(), Vec::new(), Vec::new());
+        for s in 0..count {
             let before = match self.lane_steps[s] {
                 Some((at, before)) => {
                     ensure!(at == watermark, "a side's step to {at} was resumed at {watermark}");
@@ -776,58 +795,85 @@ impl Pipeline {
                     }
                 }
             };
-            // Every operator's work for the step, so the chunk loop can give a chunk's
-            // share back and run the side's operators in order for its keys.
-            let mut work = Vec::new();
+            sides.push((s, before));
             let join = self.stages[0].join.as_mut().expect("a join");
-            for i in 0..join.sides[s].ops.len() {
-                if let Some(taken) = join.lane_owner_mut(s, i).take_op(i, watermark, store)? {
-                    work.push(taken);
-                }
-            }
-            // Each side's items in its own result's key format.
-            for taken in &mut work {
-                taken.keys = join
-                    .lane_owner_mut(s, taken.op)
-                    .producer_keys(taken.op, &mut taken.taken, store)?;
-            }
-            taken.push((s, before, work));
-        }
-        // Order every key by the join's key, which orders the combined rows.
-        let chunk_keys = self.stages[0].chunk_keys;
-        let join = self.stages[0].join.as_ref().expect("a join");
-        let mut all: Vec<Key> = Vec::new();
-        for (side, _, work) in &mut taken {
-            for taken in work {
-                taken.order = join.join_keys(*side, &taken.keys)?.into_iter().map(Key::from).collect();
-                all.extend(taken.order.iter().cloned());
+            let mut timed: Vec<usize> = (0..join.sides[s].ops.len())
+                .filter(|&i| join.lane_owner_mut(s, i).has_timers(i))
+                .collect();
+            if let Some(i) = timed.pop() {
+                last.push((s, i));
+                drain.extend(timed.into_iter().map(|i| (s, i)));
             }
         }
-        all.sort_unstable();
-        all.dedup();
-        // Each chunk starts at a whole key, so a key is never split between chunks.
-        let bounds: Vec<Key> = all.iter().step_by(chunk_keys).cloned().collect();
-        let mut lanes = Vec::with_capacity(taken.len());
-        for (side, before, work) in taken {
-            let mut producers = Vec::with_capacity(work.len());
-            for work in work {
-                producers.push(Producer {
-                    op: work.op,
-                    chunks: work.taken.chunks(&work.order, &bounds)?,
-                });
-            }
-            lanes.push(Lane {
-                side,
-                before,
-                producers,
-            });
-        }
+        drain.reverse();
         Ok(Kind::Join {
             watermark,
-            lanes,
-            bounds,
-            at: 0,
+            sides,
+            drain,
+            last,
         })
+    }
+
+    /// The next chunk of a join's step after its earlier operators are drained: the work of
+    /// the next `chunk_keys` join keys, by operator. The first call sorts the due work of
+    /// each side's last operator with timers (`last`) by the join's key. `None` when done.
+    pub(crate) fn join_chunk(
+        &mut self,
+        last: &[(usize, usize)],
+        watermark: i64,
+        store: &mut StateStore,
+    ) -> Result<Option<Vec<(usize, usize, Work)>>> {
+        if self.sort.is_none() {
+            let name = format!("join/{}/sort/{}", self.insert, self.stages[0].instance.0);
+            let mut sort: Option<StepSort> = None;
+            for &(s, i) in last {
+                let tag = (s as u32) << 16 | i as u32;
+                let mut reader = self.stages[0].lane_owner(Some(s), i).due_reader(i, watermark, store)?;
+                loop {
+                    let (timers, keys) = self.stages[0]
+                        .lane_owner(Some(s), i)
+                        .result_keys(i, &mut reader, store)?;
+                    if timers.is_empty() {
+                        break;
+                    }
+                    let keys = self.stages[0].join.as_ref().expect("a join").join_keys(s, &keys)?;
+                    let sort = match &mut sort {
+                        Some(sort) => sort,
+                        None => sort.insert(StepSort::begin(name.clone(), store)?),
+                    };
+                    sort.add(store, tag, keys.iter().map(|key| &key[..]).zip(&timers))?;
+                }
+            }
+            let Some(sort) = sort else {
+                return Ok(None);
+            };
+            self.sort = Some((usize::MAX, usize::MAX, sort));
+        }
+        let chunk_keys = self.stages[0].chunk_keys;
+        let Some((_, _, sort)) = &mut self.sort else {
+            bail!("a step's sort is gone");
+        };
+        let rows = sort.next(store, chunk_keys)?;
+        if rows.is_empty() {
+            if let Some((_, _, sort)) = self.sort.take() {
+                sort.finish(store)?;
+            }
+            return Ok(None);
+        }
+        let mut by_operator: BTreeMap<u32, Vec<Timer>> = BTreeMap::new();
+        for (tag, timer) in rows {
+            by_operator.entry(tag).or_default().push(timer);
+        }
+        let mut out = Vec::with_capacity(by_operator.len());
+        for (tag, mut timers) in by_operator {
+            // Each operator takes its keys in the order of its timers.
+            timers.sort_by(|a, b| (a.due, a.group, &a.key).cmp(&(b.due, b.group, &b.key)));
+            let (s, i) = ((tag >> 16) as usize, (tag & 0xFFFF) as usize);
+            if let Some(work) = self.stages[0].lane_owner(Some(s), i).work_of(i, timers, store)? {
+                out.push((s, i, work));
+            }
+        }
+        Ok(Some(out))
     }
 
     /// The one-batch form of a step: reach the watermark in the first stage that reads it,
@@ -966,11 +1012,6 @@ impl Pipeline {
 
     pub(crate) fn stage_count(&self) -> usize {
         self.stages.len()
-    }
-
-    /// Give work for a join's side back to its operator.
-    pub(crate) fn give_back_to(&mut self, side: usize, op: usize, work: Work, store: &mut StateStore) -> Result<()> {
-        self.stages[0].give_back_to(side, op, work, store)
     }
 
     pub(crate) fn lane_depth_of(&self, side: usize, op: usize) -> usize {

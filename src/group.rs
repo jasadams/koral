@@ -1403,9 +1403,8 @@ impl GroupAggregate {
 
     /// Every key whose result changes by `watermark`, taken from the schedule: their
     /// timers are removed, so none is due again until it is given back or evaluated. The
-    /// keys are returned as they will be evaluated, so a caller may hand them back to
-    /// [`Self::give_back`] or [`Self::maintain`]: no key is scheduled twice, and nothing
-    /// is evaluated here. Empty when none are due.
+    /// keys are returned as they will be evaluated, for [`Self::maintain`]: no key is
+    /// scheduled twice, and nothing is evaluated here. Empty when none are due.
     pub fn take_due(&mut self, watermark: i64, store: &mut StateStore, table: &str) -> Result<Vec<Due>> {
         self.watermark = self.watermark.max(watermark);
         let timers = self.timers(table);
@@ -1430,24 +1429,6 @@ impl GroupAggregate {
             }
         }
         Ok(due)
-    }
-
-    /// Put keys [`Self::take_due`] returned back in the schedule exactly as they were
-    /// before it took them, so a checkpoint stores them as due and a later `take_due`
-    /// returns them again with the same times. The inverse of `take_due`; called between
-    /// the chunks of a join's step.
-    pub fn give_back(&mut self, due: Vec<Due>, store: &mut StateStore, table: &str) -> Result<()> {
-        for due in due {
-            let group = self.routing_group(&due.stored)?;
-            if let Some(id) = self.cache.id_of(&due.key) {
-                let slot = self.cache.get_mut(id);
-                ensure!(slot.due.is_none(), "a due key given back was already scheduled again");
-                slot.due = Some(due.time);
-            }
-            self.timers(table).put(store, group, &due.stored, due.time);
-        }
-        let timers = self.timers(table);
-        timers.refresh(store)
     }
 
     /// Re-evaluate the keys [`Self::take_due`] returned, each as of its last change point,

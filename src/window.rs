@@ -862,8 +862,6 @@ type Accumulators = Vec<Box<dyn Accumulator>>;
 /// be evaluated and emitted together.
 pub struct Closed {
     end: i64,
-    /// The window's start, for a window aggregate (a window group's row carries it).
-    start: Option<i64>,
     row: Vec<ScalarValue>,
     accumulators: Accumulators,
 }
@@ -1545,7 +1543,6 @@ impl WindowAggregate {
                     row.insert(self.window_at, window_value(w.start, w.end));
                     out.push(Closed {
                         end: timer.due,
-                        start: Some(w.start),
                         row,
                         accumulators: w.accumulators,
                     });
@@ -1561,7 +1558,6 @@ impl WindowAggregate {
             row.insert(self.window_at, window_value(w.start, w.end));
             out.push(Closed {
                 end: timer.due,
-                start: Some(w.start),
                 row,
                 accumulators: self.aggregates.restore(&state)?,
             });
@@ -1745,7 +1741,6 @@ impl WindowAggregate {
             self.timers(table).remove(store, timer.group, &timer.key, timer.due);
             out.push(Closed {
                 end: timer.due,
-                start: Some(w.start),
                 row,
                 accumulators: w.accumulators,
             });
@@ -1777,44 +1772,6 @@ impl WindowAggregate {
             out.extend(self.take_timers(chunk, store, table)?);
         }
         Ok(out)
-    }
-
-    /// Put closed windows back into the open windows and the timers exactly as
-    /// [`Self::take_closed`] found them, so a checkpoint stores them and a later step runs
-    /// them again. The inverse of `take_closed`; called between the chunks of a parked step.
-    pub fn give_back(&mut self, closed: Vec<Closed>, store: &mut StateStore, table: &str) -> Result<()> {
-        self.cache.begin_batch();
-        for window in closed {
-            let start = window.start.expect("a window aggregate's close has a start");
-            let mut key = window.row;
-            key.remove(self.window_at);
-            let encoded = state::encode(&key)?;
-            let ids = self.load(std::iter::once((&key, &encoded)), store, table)?;
-            let id = match ids[0] {
-                Some(id) => id,
-                None => self.cache.insert(
-                    encoded.clone(),
-                    KeyWindows {
-                        key,
-                        windows: Vec::new(),
-                    },
-                ),
-            };
-            let entry = self.cache.get_mut(id);
-            let at = entry.windows.partition_point(|w| w.start < start);
-            entry.windows.insert(
-                at,
-                Open {
-                    start,
-                    end: window.end,
-                    accumulators: window.accumulators,
-                },
-            );
-            self.cache.touch(id);
-            self.timers(table)
-                .put(store, key_group_of_encoded(&encoded), &encoded, window.end);
-        }
-        self.timers(table).refresh(store)
     }
 
     /// Evaluate and emit the windows [`Self::take_closed`] returned.
@@ -2090,7 +2047,6 @@ impl WindowGroupBy {
             };
             out.push(Closed {
                 end: group.end,
-                start: None,
                 row: group.key,
                 accumulators: group.accumulators,
             });
@@ -2168,7 +2124,6 @@ impl WindowGroupBy {
             self.timers(table).remove(store, timer.group, &timer.key, timer.due);
             out.push(Closed {
                 end: group.end,
-                start: None,
                 row: group.key,
                 accumulators: group.accumulators,
             });
@@ -2200,29 +2155,6 @@ impl WindowGroupBy {
             out.extend(self.take_timers(chunk, store, table)?);
         }
         Ok(out)
-    }
-
-    /// Put closed window groups back into the open groups and the timers exactly as
-    /// [`Self::take_closed`] found them. The inverse of `take_closed`.
-    pub fn give_back(&mut self, closed: Vec<Closed>, store: &mut StateStore, table: &str) -> Result<()> {
-        self.cache.begin_batch();
-        for window in closed {
-            let encoded = state::encode(&window.row)?;
-            let ids = self.load(std::iter::once((&window.row, &encoded)), store, table)?;
-            ensure!(ids[0].is_none(), "a window group given back was already open");
-            let id = self.cache.insert(
-                encoded.clone(),
-                GroupState {
-                    key: window.row,
-                    end: window.end,
-                    accumulators: window.accumulators,
-                },
-            );
-            self.cache.touch(id);
-            self.timers(table)
-                .put(store, key_group_of_encoded(&encoded), &encoded, window.end);
-        }
-        self.timers(table).refresh(store)
     }
 
     /// Evaluate and emit the groups [`Self::take_closed`] returned.

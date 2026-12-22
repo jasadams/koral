@@ -37,7 +37,7 @@ use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
 use crate::step_sort::StepSort;
-use crate::timers::Timer;
+use crate::timers::{DueReader, Timer};
 use crate::window::{self, WindowAggregate, WindowGroupBy};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
@@ -760,18 +760,21 @@ pub(crate) enum Kind {
         /// The operator whose chunks are being run, if any, and where they come from.
         current: Option<(usize, Source)>,
     },
-    /// A join's step: every side's work, taken at once and cut into the same key ranges, so
-    /// a chunk holds a key's rows from all sides and the join writes the key once.
+    /// A join's step. The chunks are cut by the join's key, so each holds a key's rows from
+    /// all sides and the join writes the key once: the last operator with timers of each
+    /// side is sorted by that key through the store. An earlier one of a side feeds only the
+    /// operator after it, which holds its rows until the watermark closes them, so those are
+    /// drained first, a chunk at a time.
     Join {
         /// The watermark the step advances to.
         watermark: i64,
-        /// One lane per side of the join.
-        lanes: Vec<Lane>,
-        /// The first key of each chunk, ascending: chunk `i` holds the keys from
-        /// `bounds[i]` up to `bounds[i + 1]`. A bound is a key's own value, so equal keys
-        /// never straddle one and every key is in exactly one chunk.
-        bounds: Vec<Key>,
-        at: usize,
+        /// Each side that began the step, and the watermark from before the step, which the
+        /// rows a window emits are judged at.
+        sides: Vec<(usize, i64)>,
+        /// The earlier operators still to drain, as `(side, operator)`, the next one last.
+        drain: Vec<(usize, usize)>,
+        /// Each side's last operator with timers.
+        last: Vec<(usize, usize)>,
     },
     /// A re-emit's logged keys, in key order, in chunks of the same size.
     Reemit { keys: Vec<Vec<u8>>, at: usize },
@@ -792,23 +795,6 @@ pub(crate) enum Source {
     Sorted,
 }
 
-/// One side of a join at one step: its operators' work, taken at once.
-pub(crate) struct Lane {
-    /// The side's index among the join's sides.
-    side: usize,
-    /// The watermark from before the step, which the rows a window emits are judged at.
-    before: i64,
-    /// What each operator that has work took, in operator order.
-    producers: Vec<Producer>,
-}
-
-/// The keys one operator took for the step, cut into the step's chunks.
-pub(crate) struct Producer {
-    op: usize,
-    /// What each chunk runs, in chunk order.
-    chunks: Vec<Work>,
-}
-
 /// What one operator made due at a watermark: the rows it will emit, for one chunk.
 pub(crate) enum Work {
     /// A continuously updated GROUP BY's due keys, with their times and whether the store
@@ -816,20 +802,6 @@ pub(crate) enum Work {
     Due(Vec<Due>),
     /// Windows the watermark closes, evaluated when the chunk runs.
     Closes(Vec<window::Closed>),
-}
-
-impl Work {
-    /// A placeholder of no work: a producer's chunk slot after it is given back.
-    fn empty() -> Work {
-        Work::Due(Vec::new())
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Work::Closes(closed) => closed.is_empty(),
-            Work::Due(due) => due.is_empty(),
-        }
-    }
 }
 
 /// What one operator took for a step: its items in its own order, and the key of each (its
@@ -847,46 +819,6 @@ impl Taken {
         match self {
             Taken::Due(due) => Ok(due.iter().map(|due| due.key.clone()).collect()),
             Taken::Closes(closed) => window::key_rows(key_types, closed),
-        }
-    }
-
-    /// Its items as the step's chunks, each in the chunk its key in `order` falls in: every
-    /// side of a join takes the same key ranges. A key below the first chunk cannot be
-    /// placed: the side's operators are not all keyed by its result key (the plan marks
-    /// such a side `OneChunk`, so the chunked path should never see it), and that drift is
-    /// an error, never an underflow.
-    fn chunks(self, order: &[Key], bounds: &[Key]) -> Result<Vec<Work>> {
-        let chunk_of = |key: &[u8]| {
-            bounds
-                .partition_point(|bound| &bound[..] <= key)
-                .checked_sub(1)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "a join step's key is below every chunk: a side's operators are not all keyed by its result key"
-                    )
-                })
-        };
-        match self {
-            Taken::Due(due) => {
-                let mut chunks: Vec<Work> = (0..bounds.len()).map(|_| Work::Due(Vec::new())).collect();
-                for (due, key) in due.into_iter().zip(order) {
-                    let Work::Due(chunk) = &mut chunks[chunk_of(key)?] else {
-                        unreachable!("a due key's chunk is due")
-                    };
-                    chunk.push(due);
-                }
-                Ok(chunks)
-            }
-            Taken::Closes(closed) => {
-                let mut chunks: Vec<Work> = (0..bounds.len()).map(|_| Work::Closes(Vec::new())).collect();
-                for (closed, key) in closed.into_iter().zip(order) {
-                    let Work::Closes(chunk) = &mut chunks[chunk_of(key)?] else {
-                        unreachable!("a closed window's chunk is closed")
-                    };
-                    chunk.push(closed);
-                }
-                Ok(chunks)
-            }
         }
     }
 
@@ -990,17 +922,6 @@ enum KeySource {
     Evaluate(usize),
     /// The key cannot be read from the rows that make it due: the step runs as one batch.
     OneChunk(String),
-}
-
-/// What one operator took for a step, and the keys that order it, until a join's step is
-/// cut into chunks.
-pub(crate) struct TakenWork {
-    op: usize,
-    taken: Taken,
-    /// Each item's key in the result's own key format.
-    keys: Vec<Key>,
-    /// Each item's key in the join's key order.
-    order: Vec<Key>,
 }
 
 impl<'a> Step<'a> {
@@ -1153,97 +1074,71 @@ impl<'a> Step<'a> {
             },
             Kind::Join {
                 watermark,
-                lanes,
-                bounds,
-                at,
-            } => {
-                if *at < bounds.len() {
-                    let which = *at;
-                    *at += 1;
-                    pipeline.set_stepping(true);
-                    let mut out = Vec::new();
-                    for lane in lanes.iter_mut() {
-                        let (side, before) = (lane.side, lane.before);
-                        // Give this chunk's pre-taken work back to its operators: each then
-                        // holds its work for this chunk's keys, and the operators run in
-                        // order for them, so a later window sees the rows before it.
-                        for producer in &mut lane.producers {
-                            let work = std::mem::replace(&mut producer.chunks[which], Work::empty());
-                            if !work.is_empty() {
-                                pipeline.give_back_to(side, producer.op, work, store)?;
-                            }
+                sides,
+                drain,
+                last,
+            } => loop {
+                let before_of = |side: usize| {
+                    sides
+                        .iter()
+                        .find(|(s, _)| *s == side)
+                        .map(|(_, before)| *before)
+                        .ok_or_else(|| anyhow!("a join's step has work of a side that did not begin it"))
+                };
+                // The chunk's work, by operator, each a side's in operator order.
+                let work = if let Some(&(side, i)) = drain.last() {
+                    match pipeline
+                        .stage_mut(0)
+                        .lane_owner(Some(side), i)
+                        .next_chunk(i, *watermark, store)?
+                    {
+                        Some(work) => vec![(side, i, work)],
+                        None => {
+                            drain.pop();
+                            continue;
                         }
-                        let ops = pipeline.stage_mut(0).join.as_ref().expect("a join").sides[side]
-                            .ops
-                            .len();
-                        for i in 0..ops {
-                            let Some(mut taken) = pipeline
+                    }
+                } else {
+                    let Some(work) = pipeline.join_chunk(last, *watermark, store)? else {
+                        pipeline.end_step();
+                        return Ok(None);
+                    };
+                    work
+                };
+                pipeline.set_stepping(true);
+                let mut out = Vec::new();
+                let ran = (|| {
+                    for (side, i, work) in work {
+                        let before = before_of(side)?;
+                        out.extend(
+                            pipeline
                                 .stage_mut(0)
                                 .lane_owner(Some(side), i)
-                                .take_op(i, *watermark, store)?
-                            else {
-                                continue;
-                            };
-                            let keys = pipeline.stage_mut(0).lane_owner(Some(side), i).producer_keys(
-                                i,
-                                &mut taken.taken,
-                                store,
-                            )?;
-                            let order: Vec<Key> = pipeline
-                                .stage_mut(0)
-                                .join
-                                .as_ref()
-                                .expect("a join")
-                                .join_keys(side, &keys)?
-                                .into_iter()
-                                .map(Key::from)
-                                .collect();
-                            let mut chunks = taken.taken.chunks(&order, bounds)?;
-                            // Every operator that hands rows on reaches the side's result
-                            // key through key_source; a side whose key does not trace is
-                            // OneChunk (plan_step_chunks) and never takes this path, so a
-                            // result key's work cannot fall outside its chunk.
-                            ensure!(
-                                chunks.iter().enumerate().all(|(j, work)| j == which || work.is_empty()),
-                                "a side of a join made a step's work due outside the chunk of the keys that made it due"
-                            );
-                            let work = std::mem::replace(&mut chunks[which], Work::empty());
-                            if !work.is_empty() {
-                                out.extend(
-                                    pipeline
-                                        .stage_mut(0)
-                                        .lane_owner(Some(side), i)
-                                        .run_work(i, before, *watermark, work, store)?,
-                                );
-                                // What the stage sent goes on through the rest of the lane.
-                                let depth = pipeline.lane_depth_of(side, i);
-                                out.extend(pipeline.deliver(Some(side), depth, store)?);
-                            }
-                        }
+                                .run_work(i, before, *watermark, work, store)?,
+                        );
+                        // What the stage sent goes on through the rest of the lane.
+                        let depth = pipeline.lane_depth_of(side, i);
+                        out.extend(pipeline.deliver(Some(side), depth, store)?);
                     }
-                    // The sides of the join changed these keys: their combined rows are
-                    // this chunk's.
-                    let out = pipeline.join_step(store).and_then(|joined| {
-                        out.extend(joined);
-                        pipeline.merge(out, store)
-                    });
-                    if let Ok(out) = &out {
-                        pipeline.saw_changes(out);
-                    }
-                    pipeline.set_stepping(false);
-                    let out = out?;
-                    pipeline.assert_watermarks();
-                    if out.is_empty() {
-                        pipeline.take_written();
-                        return Ok(Some(out));
-                    }
-                    let written = pipeline.take_written();
-                    pipeline.log_written(store, written)?;
+                    // The sides of the join changed these keys: their combined rows are this
+                    // chunk's.
+                    out.extend(pipeline.join_step(store)?);
+                    pipeline.merge(out, store)
+                })();
+                if let Ok(out) = &ran {
+                    pipeline.saw_changes(out);
+                }
+                pipeline.set_stepping(false);
+                let out = ran?;
+                pipeline.assert_watermarks();
+                if out.is_empty() {
+                    pipeline.take_written();
                     return Ok(Some(out));
                 }
-                pipeline.end_step();
-                Ok(None)
-            }
+                let written = pipeline.take_written();
+                pipeline.log_written(store, written)?;
+                return Ok(Some(out));
+            },
         }
     }
 }
@@ -1261,30 +1156,13 @@ impl<'a> Step<'a> {
         matches!(self.kind, Kind::Ops { .. } | Kind::Join { .. })
     }
 
-    /// Leave the step between chunks, its state kept (in memory, and the sort it was
-    /// reading), so `advance` to the same watermark resumes it. A pipeline's own step
-    /// holds nothing to give back, as what it has not run is still in the timers; a join's
-    /// gives the work it took but has not run back to its operators. Called only between
-    /// chunks.
+    /// Leave the step between chunks, so `advance` to the same watermark resumes it. It
+    /// holds nothing to give back: what it has not run is still in the operators' timers,
+    /// and the pipeline keeps where its sort had got to. Called only between chunks.
     pub fn park(self) -> Result<()> {
         match self.kind {
-            Kind::Ops { .. } => Ok(()),
-            Kind::Join { lanes, at, .. } => {
-                for lane in lanes {
-                    for mut producer in lane.producers {
-                        for c in at..producer.chunks.len() {
-                            let work = std::mem::replace(&mut producer.chunks[c], Work::empty());
-                            if !work.is_empty() {
-                                self.pipeline.give_back_to(lane.side, producer.op, work, self.store)?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Kind::One { .. } | Kind::Reemit { .. } => {
-                bail!("a one-batch step or a re-emit cannot be parked")
-            }
+            Kind::Ops { .. } | Kind::Join { .. } => Ok(()),
+            Kind::One { .. } | Kind::Reemit { .. } => bail!("a one-batch step or a re-emit cannot be parked"),
         }
     }
 
@@ -2388,49 +2266,52 @@ impl Stage {
         }))
     }
 
-    /// Sort operator `i`'s timers due at `watermark` by the key of the result their rows
-    /// end in, a bounded number at a time, without taking any: `None` when none are due.
-    fn sort_due(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<StepSort>> {
+    /// A reader over operator `i`'s timers due at `watermark`, for a step that sorts them
+    /// before it takes any.
+    fn due_reader(&mut self, i: usize, watermark: i64, store: &StateStore) -> Result<DueReader> {
         let table = self.op_table(i);
-        let mut reader = match &mut self.ops[i] {
-            Op::Window(window) => window.due_reader(watermark, store, &table)?,
-            Op::GroupBy(group) => group.due_reader(watermark, store, &table)?,
-            Op::Group(group) => group.due_reader(watermark, store, &table)?,
-            _ => return Ok(None),
-        };
-        let name = format!("{table}/sort/{}", self.instance.0);
-        let mut sort: Option<StepSort> = None;
-        loop {
-            let timers = match &mut self.ops[i] {
-                Op::Window(window) => window.read_due(&mut reader, SORT_READ, store, &table)?,
-                Op::GroupBy(group) => group.read_due(&mut reader, SORT_READ, store, &table)?,
-                Op::Group(group) => group.read_due(&mut reader, SORT_READ, store, &table)?,
-                _ => unreachable!("only an operator with timers has a reader"),
-            };
-            if timers.is_empty() {
-                return Ok(sort);
-            }
-            let mut taken = match &mut self.ops[i] {
-                Op::Window(window) => Taken::Closes(window.peek_timers(&timers, store, &table)?),
-                Op::GroupBy(group) => Taken::Closes(group.peek_timers(&timers, store, &table)?),
-                Op::Group(group) => Taken::Due(group.dues(timers.clone())?),
-                _ => unreachable!("only an operator with timers has a reader"),
-            };
-            let keys = self.producer_keys(i, &mut taken, store)?;
-            ensure!(
-                keys.len() == timers.len(),
-                "a step's due keys and their result keys differ in number"
-            );
-            let sort = match &mut sort {
-                Some(sort) => sort,
-                None => sort.insert(StepSort::begin(name.clone(), store)?),
-            };
-            sort.add(store, keys.iter().map(|key| &key[..]).zip(&timers))?;
+        match &mut self.ops[i] {
+            Op::Window(window) => window.due_reader(watermark, store, &table),
+            Op::GroupBy(group) => group.due_reader(watermark, store, &table),
+            Op::Group(group) => group.due_reader(watermark, store, &table),
+            _ => bail!("only an operator with timers is sorted"),
         }
     }
 
+    /// The next timers of a [`Self::due_reader`], with the key of the result each one's
+    /// rows end in, taking none. Empty when the rest have been read.
+    fn result_keys(
+        &mut self,
+        i: usize,
+        reader: &mut DueReader,
+        store: &mut StateStore,
+    ) -> Result<(Vec<Timer>, Vec<Key>)> {
+        let table = self.op_table(i);
+        let timers = match &mut self.ops[i] {
+            Op::Window(window) => window.read_due(reader, SORT_READ, store, &table)?,
+            Op::GroupBy(group) => group.read_due(reader, SORT_READ, store, &table)?,
+            Op::Group(group) => group.read_due(reader, SORT_READ, store, &table)?,
+            _ => bail!("only an operator with timers is sorted"),
+        };
+        if timers.is_empty() {
+            return Ok((timers, Vec::new()));
+        }
+        let mut taken = match &mut self.ops[i] {
+            Op::Window(window) => Taken::Closes(window.peek_timers(&timers, store, &table)?),
+            Op::GroupBy(group) => Taken::Closes(group.peek_timers(&timers, store, &table)?),
+            Op::Group(group) => Taken::Due(group.dues(timers.clone())?),
+            _ => unreachable!("only an operator with timers has a reader"),
+        };
+        let keys = self.producer_keys(i, &mut taken, store)?;
+        ensure!(
+            keys.len() == timers.len(),
+            "a step's due keys and their result keys differ in number"
+        );
+        Ok((timers, keys))
+    }
+
     /// The work operator `i` makes due at `watermark`, taken but not evaluated.
-    fn take_op(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<TakenWork>> {
+    fn take_op(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<Taken>> {
         #[cfg(test)]
         {
             self.take_calls += 1;
@@ -2459,12 +2340,7 @@ impl Stage {
             }
             _ => return Ok(None),
         };
-        Ok(Some(TakenWork {
-            op: i,
-            taken,
-            keys: Vec::new(),
-            order: Vec::new(),
-        }))
+        Ok(Some(taken))
     }
 
     /// Run one operator's chunk: evaluate the keys it took for the step, and run the rows
@@ -2531,30 +2407,6 @@ impl Stage {
         if self.in_step {
             self.largest = self.largest.max(rows);
         }
-    }
-
-    /// Give work a step took for `op` back to its operator. Empty work is skipped, so a
-    /// placeholder of any kind is harmless.
-    fn give_back(&mut self, op: usize, work: Work, store: &mut StateStore) -> Result<()> {
-        if work.is_empty() {
-            return Ok(());
-        }
-        match work {
-            Work::Due(due) => match &mut self.ops[op] {
-                Op::Group(group) => group.give_back(due, store, &format!("group/{}/{op}", self.insert)),
-                _ => bail!("a due key does not come from this operator"),
-            },
-            Work::Closes(closed) => match &mut self.ops[op] {
-                Op::Window(window) => window.give_back(closed, store, &format!("window/{}/{op}", self.insert)),
-                Op::GroupBy(group) => group.give_back(closed, store, &format!("window/{}/{op}", self.insert)),
-                _ => bail!("a closed window does not come from this operator"),
-            },
-        }
-    }
-
-    /// Give work for a join's side back to its operator.
-    fn give_back_to(&mut self, side: usize, op: usize, work: Work, store: &mut StateStore) -> Result<()> {
-        self.lane_owner(Some(side), op).give_back(op, work, store)
     }
 
     /// The groups the pipeline and its join's sides hold in memory.
@@ -2933,7 +2785,7 @@ impl Stage {
         let Some(taken) = self.take_op(i, watermark, store)? else {
             return Ok(());
         };
-        out.extend(self.run_work(i, before, watermark, taken.taken.whole(), store)?);
+        out.extend(self.run_work(i, before, watermark, taken.whole(), store)?);
         Ok(())
     }
 
@@ -4955,110 +4807,11 @@ mod tests {
         evaluated.times.value(row)
     }
 
-    /// Giving a step's due keys back leaves the schedule exactly as it was: a second take
-    /// returns the same keys and times, and so does a take after the checkpoint and a
-    /// restore (the keys out of memory keep the times the store holds).
+    /// A step parked between windows and restored closes the rest the same: a session key
+    /// whose later session is still open keeps it, and the restored pipeline emits the rows
+    /// an unparked one did.
     #[tokio::test]
-    async fn due_keys_given_back_are_taken_again_the_same_in_memory_and_after_a_restore() {
-        const HOUR: i64 = 3_600_000;
-        /// 2026-12-10 00:00 UTC.
-        const D0: i64 = 1_796_860_800_000;
-        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
-                 WATERMARK FOR ts AS ts)
-               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
-                     'properties.bootstrap.servers' = 'x');
-             CREATE TABLE out (k STRING, today BIGINT, PRIMARY KEY (k) NOT ENFORCED)
-               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
-                     'properties.bootstrap.servers' = 'x');";
-        let insert = "INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE())
-             FROM events GROUP BY k;";
-        let w = D0 + 24 * HOUR;
-        // A key in memory: take, give back, take gives the same items, untouched.
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = StateStore::open(dir.path()).unwrap();
-        let mut memory = build_in(tables, insert).await;
-        memory
-            .process(
-                event_rows(&[("a", 1, D0 + 10 * HOUR), ("b", 1, D0 + 10 * HOUR)]),
-                &mut store,
-            )
-            .unwrap();
-        let i = memory
-            .stage_ref()
-            .ops
-            .iter()
-            .position(|op| matches!(op, Op::Group(_)))
-            .unwrap();
-        let table = memory.group_table(i);
-        let Op::Group(group) = memory.op_mut(i) else {
-            unreachable!()
-        };
-        let due = group.take_due(w, &mut store, &table).unwrap();
-        assert_eq!(due.len(), 2, "both keys are due in memory");
-        group.give_back(due.clone(), &mut store, &table).unwrap();
-        assert_eq!(
-            group.take_due(w, &mut store, &table).unwrap(),
-            due,
-            "the in-memory take is unchanged"
-        );
-
-        // No group stays in memory: the take reads the stored schedule (held keys).
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = StateStore::open(dir.path()).unwrap();
-        let mut pipe = build_in(tables, insert).await;
-        pipe.set_group_cache(0);
-        pipe.process(
-            event_rows(&[("a", 1, D0 + 10 * HOUR), ("b", 1, D0 + 10 * HOUR)]),
-            &mut store,
-        )
-        .unwrap();
-        let meta = pipe.snapshot(&mut store).unwrap();
-        store.checkpoint(&Default::default(), &meta).unwrap();
-        let i = pipe
-            .stage_ref()
-            .ops
-            .iter()
-            .position(|op| matches!(op, Op::Group(_)))
-            .unwrap();
-        let table = pipe.group_table(i);
-        let Op::Group(group) = pipe.op_mut(i) else {
-            unreachable!()
-        };
-        let due = group.take_due(w, &mut store, &table).unwrap();
-        assert_eq!(due.len(), 2, "both keys are due");
-        group.give_back(due.clone(), &mut store, &table).unwrap();
-        assert_eq!(
-            group.take_due(w, &mut store, &table).unwrap(),
-            due,
-            "the schedule is unchanged"
-        );
-        group.give_back(due.clone(), &mut store, &table).unwrap();
-        let meta = pipe.snapshot(&mut store).unwrap();
-        store.checkpoint(&Default::default(), &meta).unwrap();
-
-        // A fresh pipeline sees the same keys and times from the store.
-        let mut fresh = build_in(tables, insert).await;
-        fresh.set_group_cache(0);
-        fresh.restore(&store).unwrap();
-        let j = fresh
-            .stage_ref()
-            .ops
-            .iter()
-            .position(|op| matches!(op, Op::Group(_)))
-            .unwrap();
-        let table = fresh.group_table(j);
-        let Op::Group(group) = fresh.op_mut(j) else {
-            unreachable!()
-        };
-        let again = group.take_due(w, &mut store, &table).unwrap();
-        assert_eq!(again, due, "the restored schedule is the same, in the same order");
-    }
-
-    /// Windows given back close again the same: a session key whose later session is still
-    /// open is re-inserted at its start, the snapshot keeps the order, and the restored
-    /// pipeline emits the rows an unparked one did.
-    #[tokio::test]
-    async fn closed_windows_given_back_close_again_the_same() {
+    async fn a_parked_and_restored_window_step_closes_the_rest_the_same() {
         const MIN: i64 = 60_000;
         /// 2026-12-10 00:00 UTC.
         const D0: i64 = 1_796_860_800_000;
@@ -5097,7 +4850,7 @@ mod tests {
         }
         assert!(!want.is_empty(), "the step closes a window");
 
-        // Run one chunk, give the rest back, checkpoint, restore, and finish.
+        // Run one chunk, park, checkpoint, restore, and finish.
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         let mut parked = build_in(tables, insert).await;
@@ -5123,51 +4876,6 @@ mod tests {
             concat_batches(&schema, &got).unwrap(),
             "the rows of the parked, restored step"
         );
-    }
-
-    /// A key above the last bound is in the last chunk, which has no upper bound: the
-    /// mapping stays in range for every key at or above the first chunk's key.
-    #[test]
-    fn a_join_step_s_key_above_the_last_bound_is_in_the_last_chunk() {
-        let key = |bytes: &[u8]| Key::from(bytes);
-        let taken = Taken::Due(vec![
-            group::Due {
-                key: key(b"b"),
-                stored: key(b"b"),
-                time: 0,
-            },
-            group::Due {
-                key: key(b"z"),
-                stored: key(b"z"),
-                time: 0,
-            },
-        ]);
-        let bounds = vec![key(b"b"), key(b"d")];
-        let order = vec![key(b"b"), key(b"z")];
-        let chunks = taken.chunks(&order, &bounds).unwrap();
-        assert_eq!(chunks.len(), 2);
-        assert!(!chunks[0].is_empty(), "the bound's own key is in the first chunk");
-        assert!(!chunks[1].is_empty(), "a key above the last bound is in the last chunk");
-    }
-
-    /// A key below a join step's first chunk cannot be placed. Before the fix the slice
-    /// subtraction in `Taken::chunks` underflowed (panic in debug) instead of reporting
-    /// the key drift the chunk loop's `ensure!` exists for.
-    #[test]
-    fn a_key_below_a_join_step_s_first_chunk_is_an_error() {
-        let key = |bytes: &[u8]| Key::from(bytes);
-        let taken = Taken::Due(vec![group::Due {
-            key: key(b"a"),
-            stored: key(b"a"),
-            time: 0,
-        }]);
-        let bounds = vec![key(b"b"), key(b"d")];
-        let order = vec![key(b"a")];
-        let error = match taken.chunks(&order, &bounds) {
-            Ok(_) => panic!("a key below every chunk must be an error"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains("chunk"), "{error}");
     }
 
     /// A restarted pipeline reads its first batch at the restored watermark, not at the
@@ -5257,7 +4965,7 @@ mod tests {
         let want = time_of(&evaluated, "b");
         assert_eq!(want, D0 + 24 * HOUR, "the day boundary made it due");
 
-        // Take both, run a's chunk, give b back, checkpoint, and resume b.
+        // Run one key's chunk, checkpoint with the other still in its timer, and run it.
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         let mut parked = build_in(tables, insert).await;
@@ -5266,30 +4974,26 @@ mod tests {
         let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w, &mut store, &table).unwrap();
-        let keys = due.iter().map(|due| due.key.clone()).collect::<Vec<_>>();
-        let decoded = group.decode_keys(&keys).unwrap();
-        let decoded = datafusion::arrow::compute::cast(&decoded[0], &DataType::Utf8).unwrap();
-        let decoded = decoded
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::StringArray>()
-            .unwrap();
-        let at = (0..decoded.len()).find(|&r| decoded.value(r) == "a").expect("a is due");
-        let (a, rest): (Vec<_>, Vec<_>) = due.into_iter().enumerate().partition(|(r, _)| *r == at);
-        let a: Vec<_> = a.into_iter().map(|(_, due)| due).collect();
-        let rest: Vec<_> = rest.into_iter().map(|(_, due)| due).collect();
-        assert_eq!((a.len(), rest.len()), (1, 1));
-        group.maintain(&a, w, &mut store, &table).unwrap();
-        group.give_back(rest, &mut store, &table).unwrap();
+        let first = group.next_due(w, 1, &store, &table).unwrap();
+        assert_eq!(first.len(), 1);
+        group.maintain(&first, w, &mut store, &table).unwrap();
         let meta = parked.snapshot(&mut store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
         let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
         let due = group.take_due(w, &mut store, &table).unwrap();
-        assert_eq!(due.len(), 1, "b is still due after the checkpoint");
+        assert_eq!(due.len(), 1, "one key is still due after the checkpoint");
+        let keys = vec![due[0].key.clone()];
+        let decoded = group.decode_keys(&keys).unwrap();
+        let decoded = datafusion::arrow::compute::cast(&decoded[0], &DataType::Utf8).unwrap();
+        let decoded = decoded
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .unwrap();
+        let second = decoded.value(0).to_string();
         let evaluated = group.maintain(&due, w, &mut store, &table).unwrap().unwrap();
-        assert_eq!(time_of(&evaluated, "b"), want, "b's trigger time after the park");
+        assert_eq!(time_of(&evaluated, &second), want, "its trigger time after the park");
 
         // The stored group holds the same `as_of` as one that was never parked.
         let meta = parked.snapshot(&mut store).unwrap();
