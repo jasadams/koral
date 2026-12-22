@@ -31,6 +31,8 @@ enum Command {
         /// How many cores the job may use (default: every core available).
         #[arg(long, env = "KORAL_CORES", default_value_t = available_cores())]
         cores: usize,
+        #[command(flatten)]
+        state_store: koral::state::options::StateStoreOptions,
     },
 }
 
@@ -56,6 +58,7 @@ async fn main() -> Result<()> {
             checkpoint_interval_ms,
             group_cache,
             cores,
+            state_store,
         } => {
             let text = std::fs::read_to_string(&script).with_context(|| format!("read {}", script.display()))?;
             let job = koral::plan(&text).await?;
@@ -64,6 +67,7 @@ async fn main() -> Result<()> {
                 checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
                 group_cache,
                 cores,
+                state_store,
                 chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
                 channel_capacity: 2,
                 hook: None,

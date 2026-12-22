@@ -1,0 +1,274 @@
+//! The state store options reach fjall, default to fjall's own settings, and refuse a
+//! per-keyspace setting that differs from the one an existing keyspace was created with.
+
+use super::*;
+use crate::state::options::StateStoreOptions;
+use clap::{CommandFactory, Parser};
+use std::sync::Arc;
+
+#[derive(Parser)]
+struct Cli {
+    #[command(flatten)]
+    options: StateStoreOptions,
+}
+
+fn parse(args: &[&str]) -> StateStoreOptions {
+    Cli::try_parse_from(std::iter::once("koral").chain(args.iter().copied()))
+        .unwrap()
+        .options
+}
+
+/// Every per-keyspace setting, each different from fjall's default.
+const KEYSPACE_FLAGS: &[(&str, &str)] = &[
+    ("--state-data-block-size", "8192,16384"),
+    ("--state-filter-policy", "fpr:0.001,bits:12,none"),
+    ("--state-filter-pinning", "true,true"),
+    ("--state-index-pinning", "true,false"),
+    ("--state-filter-partitioning", "true,false"),
+    ("--state-index-partitioning", "true,true,false"),
+    ("--state-data-block-compression", "lz4,none"),
+    ("--state-index-block-compression", "lz4"),
+    ("--state-expect-point-read-hits", "true"),
+    ("--state-data-block-hash-ratio", "0.5,0.75"),
+    ("--state-data-block-restart-interval", "4,8"),
+    ("--state-leveled-l0-threshold", "6"),
+    ("--state-leveled-target-size", "33554432"),
+    ("--state-leveled-level-ratio", "8,6"),
+];
+
+fn flags(pairs: &[(&str, &str)]) -> Vec<String> {
+    pairs
+        .iter()
+        .flat_map(|(flag, value)| [flag.to_string(), value.to_string()])
+        .collect()
+}
+
+fn parse_pairs(pairs: &[(&str, &str)]) -> StateStoreOptions {
+    let args = flags(pairs);
+    parse(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn open(dir: &Path, options: &StateStoreOptions) -> Result<Engine> {
+    Engine::open(dir, options)
+}
+
+/// A store with every keyspace kind created under `options`.
+fn create_store(dir: &Path, options: &StateStoreOptions) {
+    let engine = open(dir, options).unwrap();
+    for name in [state_name("t"), keys_name("t"), ranged_name("r")] {
+        engine.create(&name).unwrap();
+    }
+}
+
+fn same_options(a: &KeyspaceCreateOptions, b: &KeyspaceCreateOptions) {
+    assert_eq!(a.data_block_size_policy, b.data_block_size_policy);
+    assert_eq!(a.filter_policy, b.filter_policy);
+    assert_eq!(a.filter_block_pinning_policy, b.filter_block_pinning_policy);
+    assert_eq!(a.index_block_pinning_policy, b.index_block_pinning_policy);
+    assert_eq!(a.filter_block_partitioning_policy, b.filter_block_partitioning_policy);
+    assert_eq!(a.index_block_partitioning_policy, b.index_block_partitioning_policy);
+    assert_eq!(a.data_block_compression_policy, b.data_block_compression_policy);
+    assert_eq!(a.index_block_compression_policy, b.index_block_compression_policy);
+    assert_eq!(a.expect_point_read_hits, b.expect_point_read_hits);
+    assert_eq!(a.data_block_hash_ratio_policy, b.data_block_hash_ratio_policy);
+    assert_eq!(
+        a.data_block_restart_interval_policy,
+        b.data_block_restart_interval_policy
+    );
+    assert_eq!(
+        a.index_block_restart_interval_policy,
+        b.index_block_restart_interval_policy
+    );
+    assert_eq!(a.compaction_strategy.get_name(), b.compaction_strategy.get_name());
+    assert_eq!(a.compaction_strategy.get_config(), b.compaction_strategy.get_config());
+    assert_eq!(a.kv_separation_opts, b.kv_separation_opts);
+}
+
+#[test]
+fn every_option_has_a_flag_and_an_environment_variable() {
+    let command = Cli::command();
+    let mut seen = 0;
+    for arg in command.get_arguments() {
+        let long = arg.get_long().unwrap();
+        let env = arg.get_env().unwrap().to_str().unwrap();
+        assert_eq!(env, format!("KORAL_{}", long.to_uppercase().replace('-', "_")));
+        seen += 1;
+    }
+    // 5 database-wide settings, then the per-keyspace ones.
+    assert_eq!(seen, 5 + KEYSPACE_FLAGS.len());
+}
+
+#[test]
+fn no_options_leave_fjalls_defaults() {
+    let none = StateStoreOptions::default();
+    none.validate().unwrap();
+    same_options(&none.keyspace_options(), &KeyspaceCreateOptions::default());
+    let dir = tempfile::tempdir().unwrap();
+    let ours = none.database_builder(&dir.path().join("a")).open().unwrap();
+    let fjalls = Database::builder(dir.path().join("b")).open().unwrap();
+    assert_eq!(ours.cache_capacity(), fjalls.cache_capacity());
+    assert_eq!(ours.cache_capacity(), 32 * 1024 * 1024);
+    // A store created with no options has fjall's defaults, and the start-up check
+    // accepts them.
+    let store = dir.path().join("store");
+    create_store(&store, &none);
+    let engine = open(&store, &none).unwrap();
+    let ks = engine.existing(&state_name("t")).unwrap().unwrap();
+    same_options(stored_options(&ks), &KeyspaceCreateOptions::default());
+}
+
+#[test]
+fn the_cache_size_reaches_fjall() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), &parse(&["--state-cache-size", "5242880"])).unwrap();
+    assert_eq!(engine.db.inner.cache_capacity(), 5_242_880);
+}
+
+#[test]
+fn the_journal_compression_reaches_fjall() {
+    // A large compressible value is journaled compressed under lz4 and verbatim under none.
+    let size = |compression: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path(), &parse(&["--state-journal-compression", compression])).unwrap();
+        let ks = engine.create(&state_name("t")).unwrap();
+        ks.insert("k", vec![7u8; 1024 * 1024]).unwrap();
+        engine.db.inner.journal_disk_space().unwrap()
+    };
+    let (lz4, none) = (size("lz4"), size("none"));
+    assert!(lz4 < none / 10, "lz4 journal {lz4} bytes, uncompressed {none} bytes");
+}
+
+#[test]
+fn the_keyspace_settings_reach_fjall_and_stay_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = parse_pairs(KEYSPACE_FLAGS);
+    create_store(dir.path(), &options);
+    // Reopened: fjall rebuilds each keyspace from what it stored, so these are the
+    // persisted values, not the ones the process passed.
+    let engine = open(dir.path(), &StateStoreOptions::default()).unwrap();
+    for name in [state_name("t"), keys_name("t"), ranged_name("r")] {
+        let ks = engine.existing(&name).unwrap().unwrap();
+        let stored = stored_options(&ks);
+        assert_eq!(&*stored.data_block_size_policy, &[8192, 16384]);
+        assert_eq!(
+            &*stored.filter_policy,
+            &[
+                fjall::config::FilterPolicyEntry::Bloom(fjall::config::BloomConstructionPolicy::FalsePositiveRate(
+                    0.001
+                )),
+                fjall::config::FilterPolicyEntry::Bloom(fjall::config::BloomConstructionPolicy::BitsPerKey(12.0)),
+                fjall::config::FilterPolicyEntry::None,
+            ]
+        );
+        assert_eq!(&*stored.filter_block_pinning_policy, &[true, true]);
+        assert_eq!(&*stored.index_block_pinning_policy, &[true, false]);
+        assert_eq!(&*stored.filter_block_partitioning_policy, &[true, false]);
+        assert_eq!(&*stored.index_block_partitioning_policy, &[true, true, false]);
+        assert_eq!(
+            &*stored.data_block_compression_policy,
+            &[fjall::CompressionType::Lz4, fjall::CompressionType::None]
+        );
+        assert_eq!(&*stored.index_block_compression_policy, &[fjall::CompressionType::Lz4]);
+        assert!(stored.expect_point_read_hits);
+        assert_eq!(&*stored.data_block_hash_ratio_policy, &[0.5, 0.75]);
+        assert_eq!(&*stored.data_block_restart_interval_policy, &[4, 8]);
+        let expected = fjall::compaction::Leveled::default()
+            .with_l0_threshold(6)
+            .with_table_target_size(33_554_432)
+            .with_level_ratio_policy(vec![8.0, 6.0]);
+        let expected = KeyspaceCreateOptions::default().compaction_strategy(Arc::new(expected));
+        assert_eq!(
+            stored.compaction_strategy.get_config(),
+            expected.compaction_strategy.get_config()
+        );
+    }
+}
+
+#[test]
+fn a_setting_that_differs_from_a_stored_keyspace_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    create_store(dir.path(), &StateStoreOptions::default());
+    // No flag, and the flag at the stored value (also written per level), open.
+    open(dir.path(), &StateStoreOptions::default()).unwrap();
+    open(dir.path(), &parse(&["--state-data-block-size", "4096"])).unwrap();
+    open(dir.path(), &parse(&["--state-data-block-size", "4096,4096"])).unwrap();
+    // The database-wide settings are not stored, so they may differ.
+    open(
+        dir.path(),
+        &parse(&["--state-cache-size", "1048576", "--state-worker-threads", "2"]),
+    )
+    .unwrap();
+    for (flag, value) in KEYSPACE_FLAGS {
+        let error = match open(dir.path(), &parse(&[flag, value])) {
+            Ok(_) => panic!("{flag} {value} was accepted"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains(flag), "{error}");
+        assert!(
+            error.contains("state/t") || error.contains("keys/t") || error.contains("ranged/r"),
+            "{error}"
+        );
+    }
+    let error = format!(
+        "{:#}",
+        open(dir.path(), &parse(&["--state-data-block-size", "8192"]))
+            .err()
+            .unwrap()
+    );
+    assert!(error.contains("--state-data-block-size 4096"), "{error}");
+    assert!(error.contains("is 8192"), "{error}");
+}
+
+#[test]
+fn a_keyspace_created_later_gets_the_flag_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), &parse(&["--state-data-block-size", "8192"])).unwrap();
+    let ks = engine.create(&state_name("later")).unwrap();
+    assert_eq!(&*stored_options(&ks).data_block_size_policy, &[8192]);
+}
+
+#[test]
+fn invalid_values_are_refused_before_anything_opens() {
+    let invalid: &[(&[&str], &str)] = &[
+        (&["--state-cache-size", "0"], "--state-cache-size"),
+        (&["--state-worker-threads", "0"], "--state-worker-threads"),
+        (&["--state-max-cached-files", "9"], "--state-max-cached-files"),
+        (&["--state-max-journal-size", "1048576"], "--state-max-journal-size"),
+        (&["--state-data-block-size", "512"], "--state-data-block-size"),
+        (&["--state-data-block-size", "4096,2097152"], "--state-data-block-size"),
+        (&["--state-filter-policy", "fpr:1.5"], "--state-filter-policy"),
+        (&["--state-filter-policy", "bits:0"], "--state-filter-policy"),
+        (
+            &["--state-data-block-hash-ratio=-1"],
+            "--state-data-block-hash-ratio",
+        ),
+        (
+            &["--state-data-block-restart-interval", "0"],
+            "--state-data-block-restart-interval",
+        ),
+        (&["--state-leveled-l0-threshold", "0"], "--state-leveled-l0-threshold"),
+        (&["--state-leveled-target-size", "0"], "--state-leveled-target-size"),
+        (&["--state-leveled-level-ratio", "10,1"], "--state-leveled-level-ratio"),
+    ];
+    for (args, flag) in invalid {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("never");
+        let error = match open(&path, &parse(args)) {
+            Ok(_) => panic!("{args:?} was accepted"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains(flag), "{error}");
+        assert!(!path.exists(), "{args:?} opened a store before it was refused");
+    }
+    // Malformed lists and values are refused by the parser.
+    for args in [
+        ["--state-filter-policy", "bloom"],
+        ["--state-filter-policy", "bits:x"],
+        ["--state-data-block-size", "4096,abc"],
+        ["--state-data-block-compression", "zstd"],
+        ["--state-filter-pinning", "yes,no"],
+        ["--state-journal-compression", "gzip"],
+    ] {
+        assert!(Cli::try_parse_from(["koral", args[0], args[1]]).is_err(), "{args:?}");
+    }
+}

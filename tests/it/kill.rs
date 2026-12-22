@@ -82,6 +82,7 @@ fn config(dir: &Path) -> koral::JobConfig {
     koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: INTERVAL,
+        state_store: Default::default(),
         group_cache: CACHE,
         cores: 4,
         chunk_keys: CHUNK,

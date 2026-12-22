@@ -152,6 +152,7 @@ async fn run_child(dir: &Path) {
     let config = koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: INTERVAL,
+        state_store: Default::default(),
         group_cache: CACHE,
         cores: crate::kafka::test_cores(),
         chunk_keys: CHUNK,
@@ -376,6 +377,7 @@ async fn run_to_rest(script: &str, dir: &Path, client: &Client, output: &str) ->
     let config = koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: INTERVAL,
+        state_store: Default::default(),
         group_cache: CACHE,
         cores: crate::kafka::test_cores(),
         chunk_keys: CHUNK,
@@ -410,6 +412,7 @@ async fn run_until(script: &str, dir: &Path, client: &Client, output: &str, want
     let config = koral::JobConfig {
         state_dir: dir.to_path_buf(),
         checkpoint_interval: INTERVAL,
+        state_store: Default::default(),
         group_cache: CACHE,
         cores: crate::kafka::test_cores(),
         chunk_keys: CHUNK,
