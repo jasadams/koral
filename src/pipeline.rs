@@ -154,6 +154,10 @@ pub enum Msg {
     Step { watermark: i64, before: Option<i64> },
     /// A GROUP BY's changes, for the GROUP BY over them that begins the next stage.
     Updates(group::Updates),
+    /// The rows of a batch that stopped at a large close (see [`Stage::buffer`]), from the
+    /// row that closes on, to run from operator `at` once the step to it has run. It is
+    /// never sent between stages.
+    Resume { at: usize, rows: Rows },
     /// Messages for a join stage from one upstream item, each tagged with its side, applied
     /// together: all sides of a source batch reach the join before its rows are combined.
     Sides(Vec<(usize, Msg)>),
@@ -175,7 +179,7 @@ impl Msg {
                 watermark: *watermark,
                 before: *before,
             }),
-            Msg::Rows(_) | Msg::Updates(_) | Msg::Sides(_) => {
+            Msg::Rows(_) | Msg::Updates(_) | Msg::Sides(_) | Msg::Resume { .. } => {
                 bail!("only watermark messages are copied between instances")
             }
         }
@@ -215,6 +219,15 @@ impl Op {
     fn buffers(&self) -> bool {
         matches!(self, Op::Window(_) | Op::GroupBy(_))
     }
+}
+
+/// A batch that stopped at a close of more windows than a chunk: the step to
+/// [`Stopped::watermark`] closes them, and then the rows not yet added run.
+pub(crate) struct Stopped {
+    pub watermark: i64,
+    /// The operator the rows are for.
+    pub at: usize,
+    pub rows: Rows,
 }
 
 /// Rows with each row's event time in milliseconds, when the source declares one.
@@ -644,6 +657,11 @@ pub struct Stage {
     restore_scan_nanos: u64,
     /// The capacity of each operator's cache.
     group_cache: usize,
+    /// Whether a batch may stop at a large close for its instance to run it as a step:
+    /// set for the batch being received.
+    may_stop: bool,
+    /// Where the last batch received stopped, until its instance takes it.
+    stopped: Option<Stopped>,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
@@ -1491,6 +1509,8 @@ impl Stage {
             instance: (0, 1),
             restore_scan_nanos: 0,
             group_cache: crate::group::CACHE_GROUPS,
+            may_stop: false,
+            stopped: None,
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
@@ -2132,6 +2152,7 @@ impl Stage {
             }
             Msg::Updates(updates) => applied.changes = self.enter_updates(updates, store)?.into_iter().collect(),
             Msg::Sides(_) => bail!("a join's grouped side messages are read by its instance"),
+            Msg::Resume { at, rows } => applied.changes = self.run_from(at, rows, store)?,
         }
         Ok(applied)
     }
@@ -3184,7 +3205,17 @@ impl Stage {
                 if watermark >= self.next_close(i) {
                     self.refresh_closes(i, watermark, store)?;
                 }
-                if watermark >= self.next_close(i) {
+                if watermark >= self.next_close(i) && self.may_stop && self.large_close(i, watermark, store)? {
+                    // Too many to take at once: everything earlier happens, and the rows
+                    // from this one wait for a step to close them.
+                    out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
+                    self.stopped = Some(Stopped {
+                        watermark,
+                        at: i,
+                        rows: rows.slice(hi, rows_in - hi),
+                    });
+                    break;
+                } else if watermark >= self.next_close(i) {
                     if watermark > self.wm() && self.merge_closes[i] && watermark >= self.own_close(i) {
                         // A window of operator `i` closes, and running this batch's closes
                         // together gives the same rows in the same order (see
@@ -3230,6 +3261,24 @@ impl Stage {
             );
         }
         Ok(out)
+    }
+
+    /// Whether `watermark` closes more windows in the operators from `start` on than a
+    /// chunk of a step holds.
+    fn large_close(&self, start: usize, watermark: i64, store: &StateStore) -> Result<bool> {
+        let mut closing = 0;
+        for op in &self.ops[start..self.stage_end] {
+            let room = self.chunk_keys.saturating_add(1) - closing;
+            closing += match op {
+                Op::Window(w) => w.closing_count(watermark, room, store)?,
+                Op::GroupBy(g) => g.closing_count(watermark, room, store)?,
+                _ => 0,
+            };
+            if closing > self.chunk_keys {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Send the stages after this one a rise of the watermark to `watermark` (from `before`):
@@ -4465,6 +4514,8 @@ impl Builder<'_> {
             instance: (0, 1),
             restore_scan_nanos: 0,
             group_cache: crate::group::CACHE_GROUPS,
+            may_stop: false,
+            stopped: None,
             join: None,
             side: true,
             changed: BTreeMap::new(),

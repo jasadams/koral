@@ -1662,6 +1662,14 @@ impl WindowAggregate {
         })
     }
 
+    /// How many windows `watermark` closes, counting no further than `limit`. Call
+    /// [`Timed::refresh_due`] with it first.
+    pub(crate) fn closing_count(&self, watermark: i64, limit: usize, store: &StateStore) -> Result<usize> {
+        self.timers
+            .as_ref()
+            .map_or(Ok(0), |timers| timers.due_count(store, closing(watermark), limit))
+    }
+
     /// The lowest watermark that may close a window.
     pub fn next_close(&self) -> i64 {
         self.timers
@@ -1971,6 +1979,14 @@ impl WindowGroupBy {
         });
         self.cache = cache;
         ids
+    }
+
+    /// How many windows `watermark` closes, counting no further than `limit`. Call
+    /// [`Timed::refresh_due`] with it first.
+    pub(crate) fn closing_count(&self, watermark: i64, limit: usize, store: &StateStore) -> Result<usize> {
+        self.timers
+            .as_ref()
+            .map_or(Ok(0), |timers| timers.due_count(store, closing(watermark), limit))
     }
 
     /// The lowest watermark that may close a window.

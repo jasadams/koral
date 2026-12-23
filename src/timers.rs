@@ -242,6 +242,24 @@ impl Timers {
             .or_else(|| self.horizon.as_deref().map(due_of))
     }
 
+    /// How many timers are due at `by` or before, counting no further than `limit`: from
+    /// the buffer, and past its horizon from the store. Call [`Self::refresh_until`] with
+    /// `by` first.
+    pub fn due_count(&self, store: &StateStore, by: i64, limit: usize) -> Result<usize> {
+        let buffered = self
+            .buffer
+            .keys()
+            .take_while(|rank| due_of(rank) <= by)
+            .take(limit)
+            .count();
+        match &self.horizon {
+            Some(horizon) if buffered < limit && due_of(horizon) <= by => {
+                Ok(buffered + self.stored(store, Some(horizon), by, limit - buffered)?.len())
+            }
+            _ => Ok(buffered),
+        }
+    }
+
     /// Set a timer for `key` at `due`. The key group is `key`'s.
     pub fn put(&mut self, store: &mut StateStore, group: usize, key: &[u8], due: i64) {
         debug_assert!(
@@ -593,6 +611,25 @@ mod tests {
         assert_eq!(taken, (0..1_000).collect::<Vec<_>>());
         // Nine refills of one read a block, not one at each of the thousand close points.
         assert!(reads <= 10 * BLOCKS as u64, "{reads} reads");
+    }
+
+    #[test]
+    fn due_timers_are_counted_past_the_buffer_and_no_further_than_asked() {
+        let (_dir, mut store) = store();
+        let mut timers = small(0..=MAX_KEY_GROUPS - 1, 4);
+        for n in 0..20u32 {
+            timers.put(
+                &mut store,
+                n as usize * 2048 % MAX_KEY_GROUPS,
+                &n.to_be_bytes(),
+                n as i64,
+            );
+        }
+        assert_eq!(timers.due_count(&store, -1, 100).unwrap(), 0);
+        assert_eq!(timers.due_count(&store, 2, 100).unwrap(), 3);
+        assert_eq!(timers.due_count(&store, 11, 100).unwrap(), 12, "past the buffer");
+        assert_eq!(timers.due_count(&store, 100, 7).unwrap(), 7);
+        assert_eq!(timers.due_count(&store, 100, 3).unwrap(), 3);
     }
 
     #[test]

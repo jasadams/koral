@@ -989,9 +989,18 @@ impl Pipeline {
 
     /// Take in a message the stage before this pipeline sent. What reaches the sink comes back.
     pub fn receive(&mut self, message: Msg, store: &mut StateStore) -> Result<Vec<Changes>> {
+        // A batch of rows may stop at a large close, where a step can run in chunks; the
+        // instance then takes it with [`Self::take_stopped`].
+        self.stages[0].may_stop = matches!(message, Msg::Rows(_) | Msg::Resume { .. }) && !self.steps_unchunked();
         let changes = self.feed(None, message, store)?;
+        self.stages[0].may_stop = false;
         self.assert_watermarks();
         self.stages[0].merge(changes, store)
+    }
+
+    /// Where the last batch received stopped, if it did.
+    pub(crate) fn take_stopped(&mut self) -> Option<crate::pipeline::Stopped> {
+        self.stages[0].stopped.take()
     }
 
     /// What the last stage sent on since the last call, in order.

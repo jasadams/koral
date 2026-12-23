@@ -8,7 +8,7 @@ use crate::kafka::{broker, config, create_topic, read_all, topic};
 use bytes::Bytes;
 use koral::kafka::{Client, Record};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// The most rows of input a source instance takes at once (`SLICE_ROWS`).
@@ -58,12 +58,12 @@ fn slow_commits(point: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A million windows, all open until the input ends and then closed by one watermark step,
-/// and a `GROUP BY` of the same million keys, while every checkpoint is slow to commit:
-/// neither instance holds more groups than its cache and one slice, nor more pending rows
-/// than three times the cache and what one slice or chunk adds.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_million_keys_stay_within_the_bound_while_commits_are_slow() {
+/// A million windows that close at once, by one watermark step at the end of the input or
+/// by one row that moves the watermark past them, and a `GROUP BY` of the same million
+/// keys, while every checkpoint is slow to commit: no instance holds more groups than its
+/// cache and one slice, more pending rows than three times the cache and what one slice or
+/// chunk adds, or closes more than a chunk at a time.
+async fn a_million_windows(closing_row: bool) {
     const KEYS: usize = 1_000_000;
     const CACHE: usize = 10_000;
     let client = Client::new(&broker());
@@ -72,6 +72,14 @@ async fn a_million_keys_stay_within_the_bound_while_commits_are_slow() {
         create_topic(name, 1).await;
     }
     produce(&client, &input, KEYS, |i| i, |_| DAY0).await;
+    let rows = if closing_row {
+        // Two rows two hours on, in one fetch: the first raises the watermark, and every
+        // window before them closes as the second is added.
+        produce(&client, &input, 2, |i| KEYS + i, |_| DAY0 + 120 * MINUTE).await;
+        KEYS + 2
+    } else {
+        KEYS
+    };
     let script = format!(
         "{}{}{}
          CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
@@ -89,9 +97,8 @@ async fn a_million_keys_stay_within_the_bound_while_commits_are_slow() {
     let job = koral::plan(&script).await.unwrap();
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let report = koral::run(job, &settings, stopped).await.unwrap();
-    assert_eq!(report.rows_read, KEYS as u64);
-    assert_eq!(report.rows_written, 2 * KEYS as u64, "each key's window and total");
-    eprintln!("{report:?}");
+    assert_eq!(report.rows_read, rows as u64);
+    assert_eq!(report.rows_written, 2 * rows as u64, "each key's window and total");
     assert!(
         report.most_groups_in_memory <= CACHE + SLICE,
         "{} groups held",
@@ -109,6 +116,217 @@ async fn a_million_keys_stay_within_the_bound_while_commits_are_slow() {
         "a step batch of {} rows",
         report.largest_step_batch
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_million_windows_closed_by_a_watermark_step_stay_within_the_bound() {
+    a_million_windows(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_million_windows_closed_by_one_row_stay_within_the_bound() {
+    a_million_windows(true).await;
+}
+
+/// A batch with many small closes, one close larger than a chunk and rows after it: late
+/// ones and ones that open new windows.
+fn mixed_rows() -> Vec<(usize, i64)> {
+    let mut rows = Vec::new();
+    // Small closes: ten keys a minute.
+    for minute in 0..20 {
+        rows.extend((0..10).map(|k| (k, minute * MINUTE)));
+    }
+    // Many keys in one minute, closed together by the next row.
+    rows.extend((0..1_000).map(|k| (k, 30 * MINUTE)));
+    rows.push((1, 40 * MINUTE));
+    // Behind the watermark now, and ahead of it.
+    rows.extend((0..100).map(|k| (k, 30 * MINUTE)));
+    rows.extend((0..300).map(|k| (k, 41 * MINUTE)));
+    for minute in 50..60 {
+        rows.extend((0..10).map(|k| (k, minute * MINUTE)));
+    }
+    rows
+}
+
+async fn produce_mixed(client: &Client) -> (String, usize) {
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    let rows = mixed_rows();
+    produce(client, &input, rows.len(), |i| rows[i].0, |i| DAY0 + rows[i].1).await;
+    (input, rows.len())
+}
+
+/// The windows of a job, and what a `GROUP BY` over them sums for each window.
+fn mixed_script(input: &str, windows: &str, sums: &str) -> String {
+    format!(
+        "{}{}{}
+         CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+         INSERT INTO windows SELECT k, w.start, n FROM w;
+         INSERT INTO sums SELECT w.start, SUM(n) FROM w GROUP BY w;",
+        source(input),
+        sink("windows", windows, "k STRING, s TIMESTAMP(3), n BIGINT"),
+        sink("sums", sums, "s TIMESTAMP(3), n BIGINT"),
+    )
+}
+
+/// A close larger than a chunk, run as a step, writes the rows a close taken whole writes,
+/// in the same order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_close_in_a_batch_writes_what_it_would_taken_whole() {
+    let client = Client::new(&broker());
+    let (input, rows) = produce_mixed(&client).await;
+    let mut results = Vec::new();
+    for chunk_keys in [50, 1_000_000] {
+        let (windows, sums) = (topic("windows"), topic("sums"));
+        create_topic(&windows, 1).await;
+        create_topic(&sums, 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = config(dir.path(), 3_600_000);
+        settings.cores = 1;
+        settings.chunk_keys = chunk_keys;
+        let job = koral::plan(&mixed_script(&input, &windows, &sums)).await.unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let report = koral::run(job, &settings, stopped).await.unwrap();
+        assert_eq!(report.rows_read, rows as u64);
+        assert_eq!(report.late_rows, 2 * 100, "each INSERT drops the late rows");
+        results.push((
+            report.largest_step_batch,
+            read_all(&client, &windows).await,
+            read_all(&client, &sums).await,
+        ));
+    }
+    assert_eq!(results[0].0, 50, "the large close ran as a step, in chunks");
+    assert_eq!(results[0].1, results[1].1, "the windows");
+    assert_eq!(results[0].2, results[1].2, "the sums over them");
+}
+
+/// Closes no larger than a chunk are taken as the batch is added: no step is run for them,
+/// and no checkpoint stores any of the batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_closes_in_a_batch_run_no_step_and_store_no_input() {
+    let client = Client::new(&broker());
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    // A hundred minutes of fifty keys each: a close of fifty windows every fifty rows.
+    let rows = 5_000;
+    produce(&client, &input, rows, |i| i % 50, |i| DAY0 + (i / 50) as i64 * MINUTE).await;
+    let output = topic("windows");
+    create_topic(&output, 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path(), 3_600_000);
+    settings.cores = 1;
+    settings.chunk_keys = 50;
+    let job = koral::plan(&windows_script(&input, &output)).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let report = koral::run(job, &settings, stopped).await.unwrap();
+    assert_eq!(report.rows_written, rows as u64);
+    assert_eq!(report.largest_stash, 0, "no checkpoint was taken inside a close");
+}
+
+static PARKS: AtomicUsize = AtomicUsize::new(0);
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold the job at the commit of the second checkpoint of a run that was cut inside a step.
+fn hold_inside_a_step(point: &str) -> anyhow::Result<()> {
+    if point == "parked-committed" && PARKS.fetch_add(1, Ordering::SeqCst) == 1 {
+        HELD.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+/// A job ended again and again in the middle of large closes that rows made, each time
+/// with a checkpoint that stored the rows not yet added, ends with an uninterrupted run's
+/// rows: what was added is not added again, and nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_ended_inside_a_large_close_again_and_again_loses_and_repeats_nothing() {
+    ended_inside_large_closes(None).await;
+}
+
+/// The same, where the windows' stage is fed by an earlier keyed stage, a `MERGE` on
+/// another key, not by the source.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_ended_inside_a_large_close_of_a_stage_fed_by_a_keyed_stage() {
+    ended_inside_large_closes(Some("ts")).await;
+}
+
+/// The same, where a `MERGE` on the windows' own key runs ahead of them in their stage:
+/// the rows left when the batch stops go on from the windows, not through the `MERGE` again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_ended_inside_a_large_close_behind_a_merge_in_the_same_stage() {
+    ended_inside_large_closes(Some("k")).await;
+}
+
+/// `merged_on`: the key column of a `MERGE` the rows go through before the windows.
+async fn ended_inside_large_closes(merged_on: Option<&str>) {
+    const KEYS: usize = 3_000;
+    let client = Client::new(&broker());
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    // Each minute every key has a row, and the first of them closes the minute before.
+    let rows = 6 * KEYS;
+    produce(
+        &client,
+        &input,
+        rows,
+        |i| i % KEYS,
+        |i| DAY0 + (i / KEYS) as i64 * MINUTE,
+    )
+    .await;
+    let output = topic("windows");
+    create_topic(&output, 1).await;
+    let script = match merged_on {
+        Some(on) => format!(
+            "{}{}
+             CREATE STATE TABLE seen (k STRING, ts TIMESTAMP(3), PRIMARY KEY ({on}));
+             CREATE VIEW merged AS MERGE INTO seen AS t USING events AS s ON t.{on} = s.{on}
+               WHEN MATCHED THEN UPDATE SET {other} = s.{other}
+               WHEN NOT MATCHED THEN INSERT (k, ts) VALUES (s.k, s.ts)
+               RETURNING source AS source;
+             CREATE VIEW w AS SELECT r.source.k AS k, TUMBLE(INTERVAL '1' MINUTE) AS w, COUNT(*) AS n
+               FROM merged r GROUP BY r.source.k, w;
+             INSERT INTO out SELECT k, w.start, n FROM w;",
+            source(&input),
+            sink("out", &output, "k STRING, s TIMESTAMP(3), n BIGINT"),
+            other = if on == "k" { "ts" } else { "k" },
+        ),
+        None => windows_script(&input, &output),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path(), 3_600_000);
+    settings.cores = 1;
+    settings.group_cache = 1_000;
+    settings.chunk_keys = 100;
+    settings.hook = Some(hold_inside_a_step);
+    let mut ended = 0;
+    loop {
+        PARKS.store(0, Ordering::SeqCst);
+        HELD.store(false, Ordering::SeqCst);
+        let job = koral::plan(&script).await.unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let held = settings.clone();
+        let running = tokio::spawn(async move { koral::run(job, &held, stopped).await });
+        let started = std::time::Instant::now();
+        while !HELD.load(Ordering::SeqCst) && !running.is_finished() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the job neither ended nor parked"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if running.is_finished() {
+            running.await.unwrap().unwrap();
+            break;
+        }
+        running.abort();
+        let _ = running.await;
+        ended += 1;
+        assert!(ended < 500, "the job makes no progress");
+    }
+    assert!(ended > 5, "the job was ended {ended} times");
+    let got = counts(&client, &output).await;
+    assert_eq!(got.len(), rows, "a window for each key and minute");
+    assert!(got.values().all(|n| *n == 1), "a row was counted twice or lost");
 }
 
 /// Each window's count by its key and start, from the last row the sink has for it.

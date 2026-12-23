@@ -63,7 +63,7 @@ impl Entry {
 /// The rows a message carries (for the stash's size report).
 fn rows_in(message: &Msg) -> usize {
     match message {
-        Msg::Rows(rows) => rows.batch.num_rows(),
+        Msg::Rows(rows) | Msg::Resume { rows, .. } => rows.batch.num_rows(),
         Msg::Sides(entries) => entries.iter().map(|(_, message)| rows_in(message)).sum(),
         _ => 0,
     }
@@ -86,6 +86,9 @@ struct Run {
     stash: VecDeque<(u64, Entry)>,
     /// The sequence numbers the last checkpoint stored.
     stored: BTreeSet<u64>,
+    /// Those of them whose message has changed since: what is left of a batch that
+    /// stopped at a large close.
+    changed: BTreeSet<u64>,
     /// The entries the checkpoint last cut wrote: once it completes they are in the store
     /// and leave memory.
     written: Vec<u64>,
@@ -114,6 +117,7 @@ impl KeyedInstance {
             barrier: None,
             stored: stash.iter().map(|(seq, _)| *seq).collect(),
             written: Vec::new(),
+            changed: BTreeSet::new(),
             next_seq: stash.back().map_or(0, |(seq, _)| seq + 1),
             stash,
             cut_epoch: 0,
@@ -447,6 +451,7 @@ impl KeyedInstance {
                 Entry::Stored { .. } => self.load(seq)?,
             };
             self.apply(message, run)?;
+            self.finish_stopped(seq, run)?;
             run.report.most_groups_in_memory = run.report.most_groups_in_memory.max(self.segment.groups_in_memory());
             run.report.most_pending_writes = run.report.most_pending_writes.max(self.store.pending_writes());
             if self.segment.input_full(self.store.pending_writes()) {
@@ -454,6 +459,32 @@ impl KeyedInstance {
             }
         }
         self.release(run);
+        Ok(())
+    }
+
+    /// A batch that stopped at a large close (message `seq`): its rows from there on go
+    /// back to the front of the queue, so a checkpoint taken inside the step stores them
+    /// ahead of everything read since, and the close runs as a step, in chunks. They run
+    /// when it ends.
+    fn finish_stopped(&mut self, seq: u64, run: &mut Run) -> Result<()> {
+        let Some(stopped) = self.segment.take_stopped() else {
+            return Ok(());
+        };
+        // The store may hold the whole message under this number: it is written again.
+        run.changed.insert(seq);
+        run.written.retain(|written| *written != seq);
+        let rest = Msg::Resume {
+            at: stopped.at,
+            rows: stopped.rows,
+        };
+        run.stash.push_front((seq, Entry::Live(Box::new(rest))));
+        if self
+            .segment
+            .begin_step(stopped.watermark, None, &mut self.store)?
+            .is_some()
+        {
+            self.run_step(stopped.watermark, run)?;
+        }
         Ok(())
     }
 
@@ -611,6 +642,7 @@ impl KeyedInstance {
                 let out = self.segment.receive(Msg::Updates(updates), &mut self.store)?;
                 self.emit(&out, run)?;
             }
+            // Its rows were counted when the batch was first taken.
             other => {
                 let out = self.segment.receive(other, &mut self.store)?;
                 self.emit(&out, run)?;
@@ -842,7 +874,7 @@ impl KeyedInstance {
             .max(run.stash.iter().map(|(_, entry)| entry.rows()).sum());
         run.written.clear();
         for (seq, entry) in &run.stash {
-            if let (false, Entry::Live(message)) = (run.stored.contains(seq), entry) {
+            if let (false, Entry::Live(message)) = (run.stored.contains(seq) && !run.changed.contains(seq), entry) {
                 meta.push((format!("{}{seq:020}", self.stash_prefix), stash::encode(message)?));
                 run.written.push(*seq);
             }
@@ -853,6 +885,7 @@ impl KeyedInstance {
             .map(|seq| format!("{}{seq:020}", self.stash_prefix))
             .collect();
         run.stored = queued;
+        run.changed.clear();
         self.segment.forget_logged();
         self.hold(run);
         let frozen = self.store.freeze(epoch);
@@ -975,6 +1008,7 @@ mod tests {
             barrier: None,
             stored: BTreeSet::new(),
             written: Vec::new(),
+            changed: BTreeSet::new(),
             next_seq: 0,
             stash: VecDeque::new(),
             cut_epoch: 0,

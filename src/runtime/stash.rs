@@ -21,6 +21,7 @@ const ADVANCE: u8 = 5;
 const STEP: u8 = 6;
 const UPDATES: u8 = 7;
 const SIDES: u8 = 8;
+const RESUME: u8 = 9;
 
 pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -59,6 +60,14 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
                 }
                 None => out.push(0),
             }
+        }
+        Msg::Resume { at, rows } => {
+            out.push(RESUME);
+            out.extend_from_slice(&(*at as u32).to_le_bytes());
+            put_batch(&mut out, &rows.batch)?;
+            put_i64s(&mut out, rows.times.as_ref())?;
+            put_i64s(&mut out, rows.watermarks.as_ref())?;
+            put_i64s(&mut out, rows.judged.as_ref())?;
         }
         Msg::Updates(updates) => {
             out.push(UPDATES);
@@ -104,6 +113,15 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
             };
             Msg::Step { watermark, before }
         }
+        RESUME => Msg::Resume {
+            at: u32::from_le_bytes(take(input, 4)?.try_into()?) as usize,
+            rows: Rows {
+                batch: get_batch(input)?,
+                times: get_i64s(input)?,
+                watermarks: get_i64s(input)?,
+                judged: get_i64s(input)?,
+            },
+        },
         UPDATES => Msg::Updates(Updates::decode(input)?),
         SIDES => {
             let count = u32::from_le_bytes(take(input, 4)?.try_into()?) as usize;
