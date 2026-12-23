@@ -139,7 +139,11 @@ async fn a_group_by_over_windows_writes_while_the_job_runs_at_one_core_and_at_fo
             assert!(!running.is_finished(), "the job ended early");
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
-        assert_eq!(sums, [3, 2, 2], "{cores} cores, with the last minute still open");
+        // Each window's sum is its own key's row, and keys of different instances have
+        // writers of their own: the rows are compared whatever order they arrived in.
+        let mut sums = sums;
+        sums.sort_unstable();
+        assert_eq!(sums, [2, 2, 3], "{cores} cores, with the last minute still open");
         stop.send(true).unwrap();
         running.await.unwrap().unwrap();
     }
