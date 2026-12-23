@@ -102,6 +102,13 @@ pub struct JobReport {
     /// Rows a parked step's instance read ahead before any checkpoint was triggered: none,
     /// as it waits for the trigger before it reads a channel.
     pub stashed_before_a_trigger: u64,
+    /// The most rows of input one instance still had to run that an earlier checkpoint
+    /// had stored.
+    pub most_carried_rows: usize,
+    /// The most of those still held in memory (they are read from the store as they run).
+    pub most_carried_rows_in_memory: usize,
+    /// The most rows one message held that a keyed instance ran.
+    pub largest_message: usize,
     /// Rows windows dropped because their window had already closed.
     pub late_rows: u64,
     /// The most bytes of window state (keys and values, nothing else) one instance wrote

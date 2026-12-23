@@ -652,3 +652,192 @@ async fn stored_input_that_has_run_is_checkpointed_though_nothing_more_arrives()
     );
     assert_eq!(store.meta("koral/unfinished").unwrap().unwrap(), vec![0]);
 }
+
+/// A join of two calendar `GROUP BY`s fed by the source, one side through an `UNNEST` that
+/// makes several slices of a fetch and one side not, on a fetch that crosses midnight: the
+/// rows of every slice are added before the day passes, as with fetches too small to cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_side_cut_into_slices_counts_as_uncut_across_midnight() {
+    const RECORDS: usize = 1_000;
+    const ELEMENTS: usize = 100;
+    const USERS: usize = 50;
+    let client = Client::new(&broker());
+    let tags = vec!["\"t\""; ELEMENTS].join(",");
+    // Half before midnight and half after it.
+    let records: Vec<Record> = (0..RECORDS)
+        .map(|i| {
+            let ts = DAY0 + if i < RECORDS / 2 { 23 } else { 25 } * 60 * MINUTE;
+            Record {
+                offset: 0,
+                timestamp: crate::now_ms(),
+                key: None,
+                value: Some(Bytes::from(format!(
+                    r#"{{"u":"u{}","tags":[{tags}],"ts":{ts}}}"#,
+                    i % USERS
+                ))),
+            }
+        })
+        .collect();
+    let today = (RECORDS / 2 / USERS) as i64;
+    let expected: BTreeMap<String, (i64, i64)> = (0..USERS)
+        .map(|u| (format!("u{u}"), (today, today * ELEMENTS as i64)))
+        .collect();
+    for cores in [1, 4] {
+        let mut finals = Vec::new();
+        // All in one fetch, then fed a few records at a time.
+        for few in [RECORDS, 20] {
+            let (input, output) = (topic("events"), topic("today"));
+            create_topic(&input, 1).await;
+            create_topic(&output, 1).await;
+            let script = format!(
+                "CREATE TABLE events (u STRING NOT NULL, tags ARRAY<STRING> NOT NULL, ts TIMESTAMP(3) NOT NULL,
+                     WATERMARK FOR ts AS ts)
+                   WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                         'properties.bootstrap.servers' = '{}', 'scan.startup.mode' = 'earliest-offset');
+                 {}
+                 CREATE VIEW t AS SELECT u, UNNEST(tags) AS tag, ts FROM events;
+                 CREATE VIEW a AS SELECT u, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS n
+                   FROM events GROUP BY u;
+                 CREATE VIEW b AS SELECT u, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS m
+                   FROM t GROUP BY u;
+                 INSERT INTO out SELECT a.u, a.n, b.m FROM a LEFT JOIN b ON b.u = a.u;",
+                broker(),
+                sink(
+                    "out",
+                    &output,
+                    "u STRING, n BIGINT, m BIGINT, PRIMARY KEY (u) NOT ENFORCED"
+                ),
+            );
+            if few == RECORDS {
+                client.produce(&input, 0, &records).await.unwrap();
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = config(dir.path(), 100);
+            settings.cores = cores;
+            let job = koral::plan(&script).await.unwrap();
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
+            if few < RECORDS {
+                for some in records.chunks(few) {
+                    client.produce(&input, 0, some).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            let started = std::time::Instant::now();
+            let got = loop {
+                let mut last = BTreeMap::new();
+                for row in read_all(&client, &output).await {
+                    let count = |column: &str| row[column].as_i64().unwrap_or(-1);
+                    last.insert(row["u"].as_str().unwrap().to_string(), (count("n"), count("m")));
+                }
+                if last == expected || started.elapsed() > Duration::from_secs(30) {
+                    break last;
+                }
+                assert!(!running.is_finished(), "the job ended early");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            stop.send(true).unwrap();
+            running.await.unwrap().unwrap();
+            finals.push(got);
+        }
+        assert_eq!(finals[0], finals[1], "{cores} cores: cut and uncut");
+        assert_eq!(finals[0], expected, "{cores} cores");
+    }
+}
+
+static STOPPED_AFTER_UNNEST: AtomicBool = AtomicBool::new(false);
+
+/// Hold the second stage of the windows' job at its third stop, between two pieces.
+fn hold_after_the_unnest(point: &str) -> anyhow::Result<()> {
+    static STOPS: AtomicUsize = AtomicUsize::new(0);
+    if point == "stopped"
+        && std::thread::current().name() == Some("INSERT 0.0 stage 2 @0")
+        && STOPS.fetch_add(1, Ordering::SeqCst) == 2
+    {
+        STOPPED_AFTER_UNNEST.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+/// Windows whose rows `UNNEST` multiplies ahead of a `GROUP BY` on the windows' own key: the
+/// `GROUP BY` is a stage of its own, fed at most a slice at a time, so it stops for a
+/// checkpoint between pieces, and a job ended there counts every row once.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_unnest_makes_of_windows_are_cut_ahead_of_a_group_by_on_their_key() {
+    const KEYS: usize = 3_000;
+    const ELEMENTS: usize = 200;
+    const CACHE: usize = 1_000;
+    let client = Client::new(&broker());
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    produce(&client, &input, KEYS, |i| i, |_| DAY0).await;
+    for ended in [false, true] {
+        let output = topic("counts");
+        create_topic(&output, 1).await;
+        let script = format!(
+            "{}{}
+             CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+             CREATE VIEW u AS SELECT k, UNNEST(range(0, {ELEMENTS})) AS x FROM w;
+             INSERT INTO out SELECT k, COUNT(*) FROM u GROUP BY k;",
+            source(&input),
+            sink("out", &output, "k STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = config(dir.path(), 3_600_000);
+        settings.cores = 1;
+        settings.group_cache = CACHE;
+        if ended {
+            settings.hook = Some(hold_after_the_unnest);
+            let job = koral::plan(&script).await.unwrap();
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            let held = settings.clone();
+            let running = tokio::spawn(async move { koral::run(job, &held, stopped).await });
+            let started = std::time::Instant::now();
+            while !STOPPED_AFTER_UNNEST.load(Ordering::SeqCst) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "the GROUP BY never stopped"
+                );
+                assert!(!running.is_finished(), "the first run ended early");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            running.abort();
+            let _ = running.await;
+            settings.hook = None;
+        }
+        let job = koral::plan(&script).await.unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let report = koral::run(job, &settings, stopped).await.unwrap();
+        if !ended {
+            // Input stored by one stop is still to run at the next, and has left memory.
+            assert!(report.most_carried_rows > 0, "no input was carried: {report:?}");
+            assert_eq!(report.most_carried_rows_in_memory, 0, "{report:?}");
+            assert_eq!(report.keyed_rows.values().sum::<u64>(), (KEYS + KEYS * ELEMENTS) as u64);
+            assert!(
+                report.largest_message <= SLICE,
+                "a message of {} rows",
+                report.largest_message
+            );
+            assert!(
+                report.most_groups_in_memory <= CACHE + SLICE,
+                "{} groups held",
+                report.most_groups_in_memory
+            );
+            assert!(
+                report.most_pending_writes <= 3 * CACHE + 2 * SLICE,
+                "{} rows pending",
+                report.most_pending_writes
+            );
+        }
+        // A restart deletes the keys the ended run had written and no checkpoint held,
+        // before it counts them again.
+        let counts = crate::kafka::keyed_values(&client, &output, "k", "n").await;
+        assert_eq!(counts.len(), KEYS, "ended: {ended}");
+        assert!(
+            counts.values().all(|n| *n == ELEMENTS as i64),
+            "ended: {ended}: {:?}",
+            counts.values().find(|n| **n != ELEMENTS as i64)
+        );
+    }
+}

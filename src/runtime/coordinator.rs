@@ -551,6 +551,11 @@ impl Coordinator {
             report.schedule_scan_nanos += instance.schedule_scan_nanos;
             report.largest_stash = report.largest_stash.max(instance.largest_stash);
             report.late_rows += instance.late_rows;
+            report.largest_message = report.largest_message.max(instance.largest_message);
+            report.most_carried_rows = report.most_carried_rows.max(instance.most_carried_rows);
+            report.most_carried_rows_in_memory = report
+                .most_carried_rows_in_memory
+                .max(instance.most_carried_rows_in_memory);
             report.largest_window_checkpoint_bytes = report
                 .largest_window_checkpoint_bytes
                 .max(instance.largest_window_checkpoint_bytes);

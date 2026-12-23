@@ -67,7 +67,7 @@ fn ranged_of<'a>(ranged: &'a mut RangedRows, table: &str) -> &'a mut BTreeMap<Ve
 
 /// What an instance has written since its last checkpoint: ordinary state-table rows
 /// and the rows of its ranged tables (whose leading bytes are a key group, so a range of
-/// them is read back without reading the rest; see [`StateStore::range_ranged`]).
+/// them is read back without reading the rest; see [`StateStore::cursor_ranged`]).
 #[derive(Default)]
 pub struct Overlay {
     rows: Rows,
@@ -382,7 +382,7 @@ impl StateStore {
 
     /// Write one row of a ranged table at the next checkpoint (`None` deletes it). The key
     /// is stored as it is, so its leading bytes decide where it sorts: a ranged table's
-    /// keys start with a key group (see [`Self::range_ranged`]).
+    /// keys start with a key group (see [`Self::cursor_ranged`]).
     pub fn put_ranged(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
         let rows = ranged_of(&mut self.overlay.ranged, table);
         match rows.get_mut(&key) {
@@ -477,22 +477,6 @@ impl StateStore {
             out[i] = value;
         }
         Ok(out)
-    }
-
-    /// At most `limit` rows of a ranged table whose key is at least `from` and below `to`
-    /// (no upper bound for `None`), in key order: the first `limit` of
-    /// [`Self::cursor_ranged`].
-    pub fn range_ranged(
-        &self,
-        table: &str,
-        from: &[u8],
-        to: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        self.cursor_ranged(table, from, to)?.take(limit).collect()
     }
 
     /// The rows of a ranged table whose key is at least `from` and below `to` (no upper
@@ -1679,7 +1663,11 @@ mod tests {
         drop(store);
         let mut store = StateStore::open(dir.path()).unwrap();
         let read = |store: &StateStore, from: u16, to: u16| {
-            store.range_ranged("w", &key(from), Some(&key(to)), usize::MAX).unwrap()
+            store
+                .cursor_ranged("w", &key(from), Some(&key(to)))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
         };
         assert!(read(&store, 0, 101).is_empty(), "nothing was committed");
         store.put_ranged("w", key(3), Some(b"a".to_vec()));
@@ -1694,7 +1682,11 @@ mod tests {
 
     /// The rows the next checkpoint would leave in table `t`.
     fn ranged(store: &StateStore) -> Vec<(Vec<u8>, Vec<u8>)> {
-        store.range_ranged("t", &[], None, usize::MAX).unwrap()
+        store
+            .cursor_ranged("t", &[], None)
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect::<Vec<_>>()
     }
 
     #[test]
@@ -1806,8 +1798,11 @@ mod tests {
         store.checkpoint(&Offsets::new(), &[]).unwrap();
         let read = |store: &StateStore, from: &[u8], to: Option<&[u8]>, limit| {
             store
-                .range_ranged("t", from, to, limit)
+                .cursor_ranged("t", from, to)
                 .unwrap()
+                .take(limit)
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
                 .into_iter()
                 .map(|(key, _)| key)
                 .collect::<Vec<_>>()

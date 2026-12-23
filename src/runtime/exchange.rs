@@ -223,11 +223,16 @@ impl JoinSourceOut {
     /// all directly-fed sides' messages for a join instance in one item. A side with more
     /// rows than a slice (`UNNEST`) makes several items, the `n`th holding the `n`th slice
     /// of each side.
+    ///
+    /// A directly-fed side's call holds a batch's rows or its watermark messages, never
+    /// both: the join stage runs a watermark message for all its sides, so one sent with a
+    /// batch's first slice would run before the other sides' later slices were added.
     pub(crate) fn send_batch(&mut self, wires: &Wires, messages: Vec<(usize, Vec<Msg>)>) -> Result<()> {
         let owners = self.join_targets.len();
         // The items, in the order they are sent, each with one part for each instance.
         let mut items: Vec<Vec<Vec<(usize, Msg)>>> = Vec::new();
         let empty = || (0..owners).map(|_| Vec::new()).collect::<Vec<_>>();
+        let (mut rows_sent, mut watermarks_sent) = (false, false);
         for (side, side_messages) in messages {
             if side_messages.is_empty() {
                 continue;
@@ -235,10 +240,12 @@ impl JoinSourceOut {
             match &mut self.sides[side] {
                 SourceSide::Stage(exchange) => exchange.send(wires, side_messages)?,
                 SourceSide::Join(router) => {
+                    // The item the side's next slice goes in.
                     let mut at = 0;
                     for message in side_messages {
                         match message {
                             Msg::Rows(rows) => {
+                                rows_sent = true;
                                 for slice in slices(rows) {
                                     if items.len() <= at {
                                         items.push(empty());
@@ -257,15 +264,14 @@ impl JoinSourceOut {
                                 }
                             }
                             other => {
+                                watermarks_sent = true;
                                 if owners == 0 {
                                     bail!("a join side's message has no join instance to go to");
                                 }
                                 if items.is_empty() {
                                     items.push(empty());
                                 }
-                                // After the side's rows so far.
-                                let parts = &mut items[at.saturating_sub(1)];
-                                for part in parts.iter_mut() {
+                                for part in items[0].iter_mut() {
                                     part.push((side, other.copy_of_a_watermark_message()?));
                                 }
                             }
@@ -273,6 +279,9 @@ impl JoinSourceOut {
                     }
                 }
             }
+        }
+        if rows_sent && watermarks_sent {
+            bail!("a join's batch of rows was sent together with a watermark message");
         }
         for parts in items {
             for (owner, part) in parts.into_iter().enumerate() {

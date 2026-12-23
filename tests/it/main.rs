@@ -49,8 +49,10 @@ pub(crate) fn timers(store: &koral::state::StateStore, insert: &str) -> Vec<i64>
     (0..8)
         .flat_map(|i| {
             store
-                .range_ranged(&format!("group/{insert}/{i}/timers"), &[], None, usize::MAX)
+                .cursor_ranged(&format!("group/{insert}/{i}/timers"), &[], None)
                 .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
         })
         .map(|(key, _)| {
             // A timer's key is its block, then its due time with the sign bit flipped.

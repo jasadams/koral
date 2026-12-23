@@ -145,6 +145,9 @@ pub(crate) struct Report {
     pub half_changes: u64,
     pub largest_stash: usize,
     pub stashed_before_a_trigger: u64,
+    pub largest_message: usize,
+    pub most_carried_rows: usize,
+    pub most_carried_rows_in_memory: usize,
     pub late_rows: u64,
     pub largest_window_checkpoint_bytes: u64,
 }

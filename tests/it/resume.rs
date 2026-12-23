@@ -316,8 +316,10 @@ fn stored_work(store: &StateStore, watermark: i64) -> usize {
     for insert in ["0.0", "0.0.s0", "0.0.s1", "0.0.s2"] {
         for i in 0..8 {
             windows += store
-                .range_ranged(&format!("window/{insert}/{i}"), &[], None, usize::MAX)
+                .cursor_ranged(&format!("window/{insert}/{i}"), &[], None)
                 .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
                 .len();
         }
     }

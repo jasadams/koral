@@ -381,7 +381,11 @@ async fn window_keys_are_stored_under_their_key_group_and_read_by_range() {
         .expect("a window operator stores its definition")
         .to_string();
     store.checkpoint(&Default::default(), &meta).unwrap();
-    let stored = store.range_ranged(&table, &[], None, usize::MAX).unwrap();
+    let stored = store
+        .cursor_ranged(&table, &[], None)
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(stored.len(), keys.len());
     let mut names = std::collections::BTreeSet::new();
     for (key, value) in &stored {
@@ -399,13 +403,14 @@ async fn window_keys_are_stored_under_their_key_group_and_read_by_range() {
         names.insert(name);
         let group = u16::from_be_bytes([key[0], key[1]]) as usize;
         let one = store
-            .range_ranged(
+            .cursor_ranged(
                 &table,
                 &(group as u16).to_be_bytes(),
                 Some(&(group as u16 + 1).to_be_bytes()),
-                usize::MAX,
             )
-            .unwrap();
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect::<Vec<_>>();
         assert!(one.iter().any(|(k, _)| k == key), "a key is in its own group's range");
         assert!(
             one.iter()
@@ -441,7 +446,15 @@ async fn a_checkpoint_writes_only_the_windows_that_changed() {
         .to_string();
     let opened = pipeline.take_window_bytes();
     store.checkpoint(&Default::default(), &meta).unwrap();
-    assert_eq!(store.range_ranged(&table, &[], None, usize::MAX).unwrap().len(), 2);
+    assert_eq!(
+        store
+            .cursor_ranged(&table, &[], None)
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect::<Vec<_>>()
+            .len(),
+        2
+    );
 
     // Only a changed (a row at its own start); its session still ends at 30 minutes. One
     // key is written, not the two open windows.
@@ -463,7 +476,11 @@ async fn a_checkpoint_writes_only_the_windows_that_changed() {
         stored_string_key("a").len() as u64,
         "a closed key is deleted by its stored key alone"
     );
-    let left = store.range_ranged(&table, &[], None, usize::MAX).unwrap();
+    let left = store
+        .cursor_ranged(&table, &[], None)
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(left.len(), 1, "only the open window remains");
     assert_eq!(left[0].0, stored_string_key("b"), "the key that stayed open is b's");
 }
@@ -547,8 +564,10 @@ mod broker_test {
         (0..8)
             .map(|i| {
                 store
-                    .range_ranged(&format!("window/0.0/{i}"), &[], None, usize::MAX)
+                    .cursor_ranged(&format!("window/0.0/{i}"), &[], None)
                     .unwrap()
+                    .map(|row| row.unwrap())
+                    .collect::<Vec<_>>()
                     .len()
             })
             .sum()

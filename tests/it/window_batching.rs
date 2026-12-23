@@ -407,8 +407,10 @@ async fn window_state_after_runs_equals_state_after_a_row_at_a_time() {
                 (0..8)
                     .flat_map(|i| {
                         store
-                            .range_ranged(&format!("window/0.0/{i}"), &[], None, usize::MAX)
+                            .cursor_ranged(&format!("window/0.0/{i}"), &[], None)
                             .unwrap()
+                            .map(|row| row.unwrap())
+                            .collect::<Vec<_>>()
                     })
                     .collect()
             };

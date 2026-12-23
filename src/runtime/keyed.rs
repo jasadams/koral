@@ -450,6 +450,7 @@ impl KeyedInstance {
                 Entry::Live(message) => *message,
                 Entry::Stored { .. } => self.load(seq)?,
             };
+            run.report.largest_message = run.report.largest_message.max(rows_in(&message));
             self.apply(message, run)?;
             self.finish_stopped(seq, run)?;
             run.report.most_groups_in_memory = run.report.most_groups_in_memory.max(self.segment.groups_in_memory());
@@ -875,6 +876,23 @@ impl KeyedInstance {
             .report
             .largest_stash
             .max(run.stash.iter().map(|(_, entry)| entry.rows()).sum());
+        let carried: Vec<&Entry> = run
+            .stash
+            .iter()
+            .filter(|(seq, _)| run.stored.contains(seq) && !run.changed.contains(seq))
+            .map(|(_, entry)| entry)
+            .collect();
+        run.report.most_carried_rows = run
+            .report
+            .most_carried_rows
+            .max(carried.iter().map(|entry| entry.rows()).sum());
+        run.report.most_carried_rows_in_memory = run.report.most_carried_rows_in_memory.max(
+            carried
+                .iter()
+                .filter(|entry| matches!(entry, Entry::Live(_)))
+                .map(|entry| entry.rows())
+                .sum(),
+        );
         run.written.clear();
         for (seq, entry) in &run.stash {
             if let (false, Entry::Live(message)) = (run.stored.contains(seq) && !run.changed.contains(seq), entry) {

@@ -809,8 +809,7 @@ struct KeyWindows {
     windows: Vec<Open>,
 }
 
-/// How many timers [`WindowAggregate::take_closed`] and [`WindowGroupBy::take_closed`]
-/// read at a time.
+/// How many timers [`Closes::take_closed`] reads at a time.
 const CLOSE_READ: usize = 10_000;
 
 /// The latest window end a watermark closes: a window closes once the watermark passes
