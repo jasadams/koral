@@ -340,6 +340,49 @@ impl Timers {
     }
 }
 
+/// An operator instance's timers: made when first needed, for the key groups the instance
+/// owns.
+pub(crate) struct OwnedTimers {
+    timers: Option<Timers>,
+    /// The key groups this instance owns, whose timers are its own.
+    key_groups: RangeInclusive<usize>,
+}
+
+impl Default for OwnedTimers {
+    /// The only instance, which owns every key group.
+    fn default() -> Self {
+        OwnedTimers {
+            timers: None,
+            key_groups: 0..=MAX_KEY_GROUPS - 1,
+        }
+    }
+}
+
+impl OwnedTimers {
+    /// Own the key groups `groups`: the timers of others in the table are not this
+    /// instance's. Set before any row or restore.
+    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
+        self.key_groups = groups;
+    }
+
+    /// Fill the timer buffer with the earliest stored timers of the owned key groups.
+    pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
+        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
+        Ok(())
+    }
+
+    /// The timers of the operator whose state is `table`.
+    pub fn of(&mut self, table: &str) -> &mut Timers {
+        self.timers
+            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
+    }
+
+    /// The timers, when any has been needed.
+    pub fn made(&self) -> Option<&Timers> {
+        self.timers.as_ref()
+    }
+}
+
 /// An operator whose work comes due by timers.
 pub(crate) trait Timed {
     /// Its timers, for the table `table` holds its state in.

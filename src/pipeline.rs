@@ -3489,7 +3489,8 @@ impl Stage {
         self.restore_scan_nanos
     }
 
-    /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.
+    /// Set the capacity of the cache of each GROUP BY and window: the keys kept in memory,
+    /// and changed between two checkpoints.
     pub fn set_group_cache(&mut self, groups: usize) {
         self.group_cache = groups;
         if let Some(join) = &mut self.join {
@@ -5886,6 +5887,49 @@ mod tests {
 
     /// One read per timer block, and the few that are not of timers.
     const RESTORE_READS: u64 = crate::timers::BLOCKS as u64 + 8;
+
+    /// A key with many windows due is read once, not once for each of them, whether the
+    /// step takes its windows as they come or sorts them by another key first: a key's
+    /// windows are one row, and copying it for each would take memory by their square.
+    #[tokio::test]
+    async fn a_key_with_many_windows_due_is_read_once() {
+        const WINDOWS: usize = 3_000;
+        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts - INTERVAL '2' HOUR)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');";
+        let view = "CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, COUNT(*) AS n
+             FROM events GROUP BY k, w;";
+        let direct = "CREATE TABLE out (k STRING, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             INSERT INTO out SELECT k, n FROM w;";
+        let sorted = "CREATE TABLE out (n BIGINT, c BIGINT, PRIMARY KEY (n) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             INSERT INTO out SELECT n, COUNT(*) FROM w GROUP BY n;";
+        for (path, insert) in [("direct", direct), ("sorted", sorted)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let insert = format!("{view}{insert}");
+            let mut pipeline = build_in(tables, &insert).await;
+            let rows: Vec<(&str, i64, i64)> = (0..WINDOWS as i64).map(|i| ("a", 1, DAY0 + i * 1_000)).collect();
+            pipeline.process(event_rows(&rows), &mut store).unwrap();
+            checkpoint(&mut pipeline, &mut store);
+            drop(pipeline);
+            let mut again = build_in(tables, &insert).await;
+            again.restore(&store).unwrap();
+            let before = store.ranged_rows_asked();
+            let mut written = 0;
+            let mut step = again.advance(DAY0 + ONE_DAY, &mut store).unwrap();
+            while let Some(chunk) = step.chunk().unwrap() {
+                written += chunk.iter().map(|c| c.batch.num_rows()).sum::<usize>();
+            }
+            assert!(written > 0, "{path}");
+            let asked = store.ranged_rows_asked() - before;
+            assert!(asked <= 2, "{path}: the key's row was asked for {asked} times");
+        }
+    }
 
     /// A session job reads its timers from the store only to fill its buffer again, not at
     /// each point where windows close.

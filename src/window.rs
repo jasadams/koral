@@ -25,7 +25,7 @@ use crate::cache::KeyedCache;
 use crate::group::CACHE_GROUPS;
 use crate::keygroup::{MAX_KEY_GROUPS, key_group_of_encoded};
 use crate::state::{self, StateStore};
-use crate::timers::{Timed, Timer, Timers};
+use crate::timers::{OwnedTimers, Timed, Timer, Timers};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, NullArray, RecordBatch, RecordBatchOptions,
@@ -47,7 +47,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
 use datafusion::prelude::SessionContext;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, LazyLock};
 
@@ -818,42 +818,27 @@ fn closing(watermark: i64) -> i64 {
     watermark.saturating_add(1)
 }
 
-/// When an operator's open windows close: its timers, and the key groups they are of.
+/// When an operator's open windows close: its timers.
+#[derive(Default)]
 pub(crate) struct Closing {
-    /// In fjall, made when first needed.
-    timers: Option<Timers>,
-    /// The key groups this instance owns, whose timers are its own.
-    key_groups: RangeInclusive<usize>,
-}
-
-impl Default for Closing {
-    /// The only instance, which owns every key group.
-    fn default() -> Self {
-        Closing {
-            timers: None,
-            key_groups: 0..=MAX_KEY_GROUPS - 1,
-        }
-    }
+    timers: OwnedTimers,
 }
 
 impl Closing {
-    /// Own the key groups `groups`: the timers of others in the table are not this
-    /// instance's. Set before any row or restore.
+    /// See [`OwnedTimers::set_key_groups`].
     pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
-        self.key_groups = groups;
+        self.timers.set_key_groups(groups);
     }
 
-    /// Find where the windows are: fill the timer buffer with the earliest timers of the
-    /// owned key groups. No window state is loaded.
+    /// Find where the windows are (see [`OwnedTimers::restore`]). No window state is loaded.
     pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
-        Ok(())
+        self.timers.restore(store, table)
     }
 
     /// The lowest watermark that may close a window.
     pub fn next_close(&self) -> i64 {
         self.timers
-            .as_ref()
+            .made()
             .and_then(Timers::next)
             .map_or(i64::MAX, |end| end.saturating_sub(1))
     }
@@ -862,21 +847,20 @@ impl Closing {
     /// [`Timed::refresh_due`] with it first.
     pub fn due_count(&self, watermark: i64, limit: usize, store: &StateStore) -> Result<usize> {
         self.timers
-            .as_ref()
+            .made()
             .map_or(Ok(0), |timers| timers.due_count(store, closing(watermark), limit))
     }
 
     /// How many times the stored timers have been read; exists only in tests.
     #[cfg(test)]
     pub fn store_reads(&self) -> u64 {
-        self.timers.as_ref().map_or(0, Timers::store_reads)
+        self.timers.made().map_or(0, Timers::store_reads)
     }
 }
 
 impl Timed for Closing {
     fn timers(&mut self, table: &str) -> &mut Timers {
-        self.timers
-            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
+        self.timers.of(table)
     }
 
     fn due_by(&mut self, watermark: i64) -> i64 {
@@ -1335,21 +1319,27 @@ fn load_entries<V>(
     decode: impl Fn(&[u8], &[u8]) -> Result<V>,
 ) -> Result<Vec<Option<u32>>> {
     let mut ids: Vec<Option<u32>> = encoded.iter().map(|key| cache.id_of(*key)).collect();
-    let missing: Vec<usize> = (0..encoded.len()).filter(|&i| ids[i].is_none()).collect();
+    // Each key once, however often it is asked for: a key with many windows due has a
+    // timer for each, and one row.
+    let mut asked = HashSet::new();
+    let missing: Vec<&Vec<u8>> = encoded
+        .iter()
+        .zip(&ids)
+        .filter(|(key, id)| id.is_none() && asked.insert(**key))
+        .map(|(key, _)| *key)
+        .collect();
     if missing.is_empty() {
         return Ok(ids);
     }
-    let stored: Vec<Vec<u8>> = missing.iter().map(|&i| stored_key(encoded[i])).collect();
+    let stored: Vec<Vec<u8>> = missing.iter().map(|key| stored_key(key)).collect();
     let rows = store.get_ranged_many(table, &stored)?;
-    for ((i, stored), row) in missing.into_iter().zip(stored).zip(rows) {
-        let Some(row) = row else {
-            continue;
-        };
-        // A key twice in one read is loaded once.
-        ids[i] = match cache.id_of(encoded[i]) {
-            Some(id) => Some(id),
-            None => Some(cache.insert(encoded[i].clone(), decode(&stored, &row)?)),
-        };
+    for ((key, stored), row) in missing.into_iter().zip(stored).zip(rows) {
+        if let Some(row) = row {
+            cache.insert(key.clone(), decode(&stored, &row)?);
+        }
+    }
+    for (id, key) in ids.iter_mut().zip(encoded) {
+        *id = id.or_else(|| cache.id_of(*key));
     }
     Ok(ids)
 }
@@ -1616,10 +1606,11 @@ impl WindowAggregate {
     fn reschedule(&mut self, store: &mut StateStore, table: &str, encoded: &[u8], old: &[i64], new: &[i64]) {
         let group = key_group_of_encoded(encoded);
         let timers = self.closing.timers(table);
-        for end in old.iter().filter(|end| !new.contains(end)) {
+        // Both in order: a key may have thousands of open windows.
+        for end in old.iter().filter(|end| new.binary_search(end).is_err()) {
             timers.remove(store, group, encoded, *end);
         }
-        for end in new.iter().filter(|end| !old.contains(end)) {
+        for end in new.iter().filter(|end| old.binary_search(end).is_err()) {
             timers.put(store, group, encoded, *end);
         }
     }
@@ -1679,45 +1670,51 @@ impl WindowAggregate {
         let mut key_types = self.key_types.clone();
         key_types.remove(self.window_at);
         let state_types = self.aggregates.all_state_types()?;
-        let stored: Vec<Vec<u8>> = timers.iter().map(|timer| stored_key(&timer.key)).collect();
-        let rows = store.get_ranged_many(table, &stored)?;
+        // The keys not in memory, each read and decoded once however many of its windows
+        // these timers name.
+        let mut asked = HashMap::new();
+        let mut stored = Vec::new();
+        for timer in timers {
+            if self.cache.id_of(&timer.key).is_none() && !asked.contains_key(&timer.key) {
+                asked.insert(&timer.key, stored.len());
+                stored.push(stored_key(&timer.key));
+            }
+        }
+        let mut loaded = Vec::with_capacity(stored.len());
+        for (stored, row) in stored.iter().zip(store.get_ranged_many(table, &stored)?) {
+            let row = row.ok_or_else(|| anyhow!("a window's timer has no window state"))?;
+            let key = self.decode_row(stored, &row, &key_types, &state_types)?;
+            let ends: Vec<i64> = key.windows.iter().map(|w| w.end).collect();
+            let windows: Vec<Option<Open>> = key.windows.into_iter().map(Some).collect();
+            loaded.push((key.key, ends, windows));
+        }
+        let missing = || anyhow!("a window's timer names a window the key does not have");
         let mut out = Vec::with_capacity(timers.len());
-        for ((timer, stored), row) in timers.iter().zip(stored).zip(rows) {
+        for timer in timers {
             // The cache holds what the store does not yet.
-            let (key, windows) = match self.cache.id_of(&timer.key) {
+            let (mut row, start, end, accumulators) = match self.cache.id_of(&timer.key) {
                 Some(id) => {
                     let entry = self.cache.get_mut(id);
-                    (&entry.key, &mut entry.windows)
-                }
-                None => {
-                    let row = row.ok_or_else(|| anyhow!("a window's timer has no window state"))?;
-                    let mut loaded = self.decode_row(&stored, &row, &key_types, &state_types)?;
-                    let at = loaded
+                    let at = entry
                         .windows
                         .binary_search_by_key(&timer.due, |w| w.end)
-                        .map_err(|_| anyhow!("a window's timer names a window the key does not have"))?;
-                    let w = loaded.windows.swap_remove(at);
-                    let mut row = loaded.key;
-                    row.insert(self.window_at, window_value(w.start, w.end));
-                    out.push(Closed {
-                        end: timer.due,
-                        row,
-                        accumulators: w.accumulators,
-                    });
-                    continue;
+                        .map_err(|_| missing())?;
+                    let w = &mut entry.windows[at];
+                    let state = self.aggregates.state(&mut w.accumulators)?;
+                    (entry.key.clone(), w.start, w.end, self.aggregates.restore(&state)?)
+                }
+                None => {
+                    let (key, ends, windows) = &mut loaded[asked[&timer.key]];
+                    let at = ends.binary_search(&timer.due).map_err(|_| missing())?;
+                    let w = windows[at].take().ok_or_else(missing)?;
+                    (key.clone(), w.start, w.end, w.accumulators)
                 }
             };
-            let at = windows
-                .binary_search_by_key(&timer.due, |w| w.end)
-                .map_err(|_| anyhow!("a window's timer names a window the key does not have"))?;
-            let w = &mut windows[at];
-            let state = self.aggregates.state(&mut w.accumulators)?;
-            let mut row = key.clone();
-            row.insert(self.window_at, window_value(w.start, w.end));
+            row.insert(self.window_at, window_value(start, end));
             out.push(Closed {
                 end: timer.due,
                 row,
-                accumulators: self.aggregates.restore(&state)?,
+                accumulators,
             });
         }
         Ok(out)

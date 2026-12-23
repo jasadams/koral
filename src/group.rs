@@ -57,10 +57,10 @@
 
 use crate::cache::KeyedCache;
 use crate::clock::{self, Term};
-use crate::keygroup::{MAX_KEY_GROUPS, key_group_of_encoded};
+use crate::keygroup::key_group_of_encoded;
 use crate::native::{self, Native};
 use crate::state::{self, StateStore};
-use crate::timers::{Timed, Timer, Timers};
+use crate::timers::{OwnedTimers, Timed, Timer, Timers};
 use crate::window::{Aggregates, Inputs};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
@@ -749,9 +749,7 @@ pub struct GroupAggregate {
     cache: KeyedCache<Key, Slot>,
     /// The scheduled changes, in fjall: one timer per key with a change to come (made when
     /// first needed, for the table the groups are stored in).
-    timers: Option<Timers>,
-    /// The key groups this instance owns, whose timers are its own.
-    key_groups: RangeInclusive<usize>,
+    timers: OwnedTimers,
     /// The key's columns its stage is routed by, when not all of them in order.
     routing: Option<Vec<usize>>,
     /// The groups of the last rows returned, in order, until they are settled.
@@ -770,8 +768,7 @@ pub struct GroupAggregate {
 
 impl Timed for GroupAggregate {
     fn timers(&mut self, table: &str) -> &mut Timers {
-        self.timers
-            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
+        self.timers.of(table)
     }
 
     fn due_by(&mut self, watermark: i64) -> i64 {
@@ -885,8 +882,7 @@ impl GroupAggregate {
             watches: Vec::new(),
             schema,
             cache: KeyedCache::new(capacity),
-            timers: None,
-            key_groups: 0..=MAX_KEY_GROUPS - 1,
+            timers: OwnedTimers::default(),
             routing: None,
             pending: Vec::new(),
             sent: None,
@@ -1789,16 +1785,15 @@ impl GroupAggregate {
         self.routing = Some(order);
     }
 
-    /// Own the key groups `groups`: the timers of others in the table are not this
-    /// instance's. Set before any row or restore.
+    /// See [`OwnedTimers::set_key_groups`].
     pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
-        self.key_groups = groups;
+        self.timers.set_key_groups(groups);
     }
 
     /// Read where the scheduled changes are: only the earliest timers of the owned key
     /// groups, into the bounded timer buffer.
     pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
+        self.timers.restore(store, table)?;
         Ok(())
     }
 
@@ -1923,7 +1918,7 @@ impl GroupAggregate {
     /// The timers held in memory; exists only in tests.
     #[cfg(test)]
     pub(crate) fn timers_buffered(&self) -> usize {
-        self.timers.as_ref().map_or(0, Timers::buffered)
+        self.timers.made().map_or(0, Timers::buffered)
     }
 }
 

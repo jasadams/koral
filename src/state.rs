@@ -218,6 +218,10 @@ impl Store {
 /// ([`StateStore::checkpoint`]); a job gets its parts from [`Store::part`] and the
 /// coordinator commits for all of them.
 pub struct StateStore {
+    /// How many ranged rows [`Self::get_ranged_many`] has been asked for, each of which
+    /// comes back as a copy; counted only in tests.
+    #[cfg(test)]
+    rows_asked: std::sync::atomic::AtomicU64,
     /// The storage engine: the only part that knows about fjall and hashed keys.
     engine: Arc<Engine>,
     /// Rows written since the last checkpoint: `None` is a delete.
@@ -254,6 +258,8 @@ impl StateStore {
 
     fn attach(engine: Arc<Engine>, dir: &Path, owner: &str) -> Self {
         StateStore {
+            #[cfg(test)]
+            rows_asked: Default::default(),
             engine,
             overlay: Overlay::default(),
             frozen: None,
@@ -452,6 +458,9 @@ impl StateStore {
     /// The rows of a ranged table under these keys as the next checkpoint would leave
     /// them, in one read, in the caller's order.
     pub fn get_ranged_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        #[cfg(test)]
+        self.rows_asked
+            .fetch_add(keys.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let written = self.overlay.ranged.get(table);
         let frozen = self.frozen.as_ref().and_then(|f| f.ranged.get(table));
         let mut out = Vec::with_capacity(keys.len());
@@ -636,6 +645,12 @@ impl StateStore {
     #[cfg(test)]
     pub(crate) fn committed_reads(&self) -> u64 {
         self.engine.reads()
+    }
+
+    /// How many ranged rows have been asked for by key; exists only in tests.
+    #[cfg(test)]
+    pub(crate) fn ranged_rows_asked(&self) -> u64 {
+        self.rows_asked.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The number of writes waiting for the next checkpoint.
