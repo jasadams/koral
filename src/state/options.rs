@@ -3,8 +3,8 @@
 //! printed in the startup log.
 //!
 //! A setting that is not given leaves fjall's own default untouched (no fjall setter is
-//! called for it), so with no options the store behaves exactly as before these options
-//! existed.
+//! called for it), except filter and index partitioning: Koral creates a keyspace with both
+//! partitioned at every level. An existing keyspace keeps what it was created with.
 //!
 //! **Database-wide settings** (cache size, worker threads, cached files, journal size and
 //! journal compression) are applied by [`StateStoreOptions::database_builder`] on every
@@ -150,7 +150,10 @@ impl Display for FilterEntry {
     }
 }
 
-/// The state store's settings; `None` is "not given: fjall's default".
+/// The state store's settings; `None` is "not given": fjall's default, except for the two
+/// partitioning settings, whose defaults [`StateStoreOptions::keyspace_options`] sets.
+/// They are not clap defaults: [`StateStoreOptions::check_stored`] compares what was given,
+/// so a clap default would refuse every store with another layout.
 #[derive(Clone, Debug, Default, PartialEq, Args)]
 pub struct StateStoreOptions {
     /// State store block cache size in bytes (fjall default 33554432 = 32 MiB). Memory use
@@ -242,9 +245,13 @@ pub struct StateStoreOptions {
     )]
     pub index_pinning: Option<Vec<bool>>,
 
-    /// Split filters into partitions loaded one at a time, per level (fjall default
-    /// false,false,false,true). A partitioned filter loads one small block per lookup
-    /// instead of the whole filter. Fixed when a keyspace is created.
+    /// Split filters into partitions loaded one at a time, per level (default true: every
+    /// level). A partitioned filter loads one small block per lookup instead of the whole
+    /// filter. With indexes partitioned too, a state of about 8.5 GB took 43% less CPU per
+    /// event and ran about 60% more events per second than fjall's layout; a state of about
+    /// 1 GB took about 3% more CPU. The default applies to newly created stores and
+    /// keyspaces; existing ones keep their layout. fjall's layout, which older stores
+    /// have, is false,false,false,true. Fixed when a keyspace is created.
     #[arg(
         long = "state-filter-partitioning",
         env = "KORAL_STATE_FILTER_PARTITIONING",
@@ -253,8 +260,12 @@ pub struct StateStoreOptions {
     )]
     pub filter_partitioning: Option<Vec<bool>>,
 
-    /// Split indexes into partitions loaded one at a time, per level (fjall default
-    /// false,false,false,true). Fixed when a keyspace is created.
+    /// Split indexes into partitions loaded one at a time, per level (default true: every
+    /// level). With filters partitioned too, a state of about 8.5 GB took 43% less CPU per
+    /// event and ran about 60% more events per second than fjall's layout; a state of about
+    /// 1 GB took about 3% more CPU. The default applies to newly created stores and
+    /// keyspaces; existing ones keep their layout. fjall's layout, which older stores
+    /// have, is false,false,false,true. Fixed when a keyspace is created.
     #[arg(
         long = "state-index-partitioning",
         env = "KORAL_STATE_INDEX_PARTITIONING",
@@ -494,10 +505,19 @@ impl StateStoreOptions {
         self.leveled_l0_threshold.is_some() || self.leveled_target_size.is_some() || self.leveled_level_ratio.is_some()
     }
 
-    /// The options a new keyspace is created with: fjall's defaults, with only the
-    /// per-keyspace settings that were given applied.
+    /// The options a new keyspace is created with: fjall's defaults, with filters and
+    /// indexes partitioned at every level, and the per-keyspace settings that were given
+    /// applied.
     pub fn keyspace_options(&self) -> KeyspaceCreateOptions {
-        let mut options = KeyspaceCreateOptions::default();
+        let partitioning = |given: &Option<Vec<bool>>| {
+            given.as_ref().map_or_else(
+                || PartitioningPolicy::all(true),
+                |parts| PartitioningPolicy::new(parts.clone()),
+            )
+        };
+        let mut options = KeyspaceCreateOptions::default()
+            .filter_block_partitioning_policy(partitioning(&self.filter_partitioning))
+            .index_block_partitioning_policy(partitioning(&self.index_partitioning));
         if let Some(sizes) = &self.data_block_size {
             options = options.data_block_size_policy(BlockSizePolicy::new(sizes.clone()));
         }
@@ -510,12 +530,6 @@ impl StateStoreOptions {
         }
         if let Some(pins) = &self.index_pinning {
             options = options.index_block_pinning_policy(PinningPolicy::new(pins.clone()));
-        }
-        if let Some(parts) = &self.filter_partitioning {
-            options = options.filter_block_partitioning_policy(PartitioningPolicy::new(parts.clone()));
-        }
-        if let Some(parts) = &self.index_partitioning {
-            options = options.index_block_partitioning_policy(PartitioningPolicy::new(parts.clone()));
         }
         if let Some(kinds) = &self.data_block_compression {
             let kinds: Vec<_> = kinds.iter().map(|kind| kind.fjall()).collect();

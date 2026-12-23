@@ -1,9 +1,12 @@
-//! The state store options reach fjall, default to fjall's own settings, and refuse a
-//! per-keyspace setting that differs from the one an existing keyspace was created with.
+//! The state store options reach fjall, default to fjall's own settings except for filter
+//! and index partitioning, and refuse a per-keyspace setting that differs from the one an
+//! existing keyspace was created with.
 
 use super::*;
+use crate::state::Rows;
 use crate::state::options::StateStoreOptions;
 use clap::{CommandFactory, Parser};
+use fjall::config::PartitioningPolicy;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -100,23 +103,120 @@ fn every_option_has_a_flag_and_an_environment_variable() {
     assert_eq!(seen, 5 + KEYSPACE_FLAGS.len());
 }
 
+/// What a keyspace gets when no option is given: fjall's defaults, with filters and indexes
+/// partitioned at every level.
+fn default_keyspace_options() -> KeyspaceCreateOptions {
+    KeyspaceCreateOptions::default()
+        .filter_block_partitioning_policy(PartitioningPolicy::all(true))
+        .index_block_partitioning_policy(PartitioningPolicy::all(true))
+}
+
 #[test]
-fn no_options_leave_fjalls_defaults() {
+fn no_options_leave_fjalls_defaults_except_partitioning() {
     let none = StateStoreOptions::default();
     none.validate().unwrap();
-    same_options(&none.keyspace_options(), &KeyspaceCreateOptions::default());
+    same_options(&none.keyspace_options(), &default_keyspace_options());
     let dir = tempfile::tempdir().unwrap();
     let ours = none.database_builder(&dir.path().join("a")).open().unwrap();
     let fjalls = Database::builder(dir.path().join("b")).open().unwrap();
     assert_eq!(ours.cache_capacity(), fjalls.cache_capacity());
     assert_eq!(ours.cache_capacity(), 32 * 1024 * 1024);
-    // A store created with no options has fjall's defaults, and the start-up check
-    // accepts them.
+    // A store created with no options stores those options in every keyspace that takes
+    // the settings, and the start-up check accepts them.
     let store = dir.path().join("store");
     create_store(&store, &none);
     let engine = open(&store, &none).unwrap();
-    let ks = engine.existing(&state_name("t")).unwrap().unwrap();
-    same_options(stored_options(&ks), &KeyspaceCreateOptions::default());
+    for name in [state_name("t"), keys_name("t"), ranged_name("r")] {
+        let ks = engine.existing(&name).unwrap().unwrap();
+        assert_eq!(&*stored_options(&ks).filter_block_partitioning_policy, &[true]);
+        assert_eq!(&*stored_options(&ks).index_block_partitioning_policy, &[true]);
+        same_options(stored_options(&ks), &default_keyspace_options());
+    }
+}
+
+/// The partitioning fjall stored for the keyspace `name`: filter, then index.
+fn stored_partitioning(engine: &Engine, name: &str) -> (Vec<bool>, Vec<bool>) {
+    let ks = engine.existing(name).unwrap().unwrap();
+    let stored = stored_options(&ks);
+    (
+        stored.filter_block_partitioning_policy.to_vec(),
+        stored.index_block_partitioning_policy.to_vec(),
+    )
+}
+
+/// fjall's own layout, partitioned only from level 3, which stores made before
+/// partitioning became the default have.
+const OLD_LAYOUT: &[(&str, &str)] = &[
+    ("--state-filter-partitioning", "false,false,false,true"),
+    ("--state-index-partitioning", "false,false,false,true"),
+];
+
+#[test]
+fn a_store_with_the_old_layout_keeps_it_and_opens_with_no_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), &parse_pairs(OLD_LAYOUT)).unwrap();
+    let rows: Rows = HashMap::from([("t".to_string(), HashMap::from([(b"k".to_vec(), Some(b"v".to_vec()))]))]);
+    engine
+        .commit(&Changes {
+            rows: vec![&rows],
+            ranged: Vec::new(),
+            offsets: &Offsets::new(),
+            layouts: &HashMap::new(),
+            meta: &[],
+            meta_removed: &[],
+        })
+        .unwrap();
+    drop(engine);
+
+    let old = vec![false, false, false, true];
+    let engine = open(dir.path(), &StateStoreOptions::default()).unwrap();
+    assert_eq!(engine.get("t", b"k").unwrap(), Some(b"v".to_vec()));
+    for name in [state_name("t"), keys_name("t")] {
+        assert_eq!(stored_partitioning(&engine, &name), (old.clone(), old.clone()));
+    }
+    // A keyspace first created now takes the default, so the store is mixed, and it
+    // still opens with no flags.
+    engine.create(&state_name("later")).unwrap();
+    drop(engine);
+    let engine = open(dir.path(), &StateStoreOptions::default()).unwrap();
+    assert_eq!(engine.get("t", b"k").unwrap(), Some(b"v".to_vec()));
+    assert_eq!(
+        stored_partitioning(&engine, &state_name("t")),
+        (old.clone(), old.clone())
+    );
+    assert_eq!(
+        stored_partitioning(&engine, &state_name("later")),
+        (vec![true], vec![true])
+    );
+}
+
+#[test]
+fn partitioning_can_be_turned_off_for_a_new_store_filter_and_index_apart() {
+    for (flags, filter, index) in [
+        (&["--state-filter-partitioning", "false"][..], false, true),
+        (&["--state-index-partitioning", "false"][..], true, false),
+        (
+            &[
+                "--state-filter-partitioning",
+                "false",
+                "--state-index-partitioning",
+                "false",
+            ][..],
+            false,
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        create_store(dir.path(), &parse(flags));
+        let engine = open(dir.path(), &StateStoreOptions::default()).unwrap();
+        for name in [state_name("t"), keys_name("t"), ranged_name("r")] {
+            assert_eq!(
+                stored_partitioning(&engine, &name),
+                (vec![filter], vec![index]),
+                "{flags:?}"
+            );
+        }
+    }
 }
 
 #[test]

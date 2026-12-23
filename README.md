@@ -261,8 +261,8 @@ docker run -v $PWD/job.sql:/job/job.sql:ro -v koral-state:/state koral
 
 The state store is a fjall database. Every setting below is a `--state-*` flag with a `KORAL_STATE_*`
 environment variable (the flag name upper-cased, dashes as underscores), and none is needed:
-a setting that is not given leaves fjall's own default, so the store behaves exactly as without
-these options. Sizes are plain bytes. Per-level settings are comma-separated lists from level 0 (the
+a setting that is not given leaves fjall's own default, except filter and index partitioning,
+which Koral turns on at every level (below). Sizes are plain bytes. Per-level settings are comma-separated lists from level 0 (the
 newest, smallest tables) down, and the last value repeats for deeper levels (a store has 7 levels), so
 `4096` is every level and `4096,16384` is L0 at 4 KiB and L1 and deeper at 16 KiB. Invalid values (such as 0
 worker threads, a block size outside 1 KiB to 1 MiB, or a malformed list) are refused at start-up, and
@@ -284,9 +284,8 @@ fewer shards). The default 32 MiB cache on 10 cores has 64 shards of 512 KiB, so
 about 410 KiB. A larger filter or index block that is not pinned is read from disk again on every lookup
 that needs it (upstream: lsm-tree issues [326](https://github.com/fjall-rs/lsm-tree/issues/326),
 [327](https://github.com/fjall-rs/lsm-tree/issues/327) and
-[343](https://github.com/fjall-rs/lsm-tree/issues/343)). Raise `--state-cache-size`, or partition the
-filters and indexes (`--state-filter-partitioning`, `--state-index-partitioning`) so each block stays small,
-or pin them.
+[343](https://github.com/fjall-rs/lsm-tree/issues/343)). Koral partitions filters and indexes by default
+(below) so each block stays small. For a keyspace that is not partitioned, raise `--state-cache-size` or pin them.
 
 **Per-keyspace settings** apply to every state, key and ranged keyspace Koral creates. They are
 fixed when a keyspace is created: fjall ignores them for a keyspace that exists and uses the configuration
@@ -294,8 +293,17 @@ stored with it. They therefore take effect
 for a new `--state-dir`. At start-up Koral compares every one of these flags that was given with each existing keyspace,
 and refuses to start when one differs, naming the keyspace, the stored value and the flag value; a flag that was not
 given is never compared. Use a new `--state-dir` to change one.
-Pass the same flags on every run: a keyspace first created by a run without a flag gets fjall's default, and a
+Pass the same flags on every run: a keyspace first created by a run without a flag gets the default, and a
 later run with the flag is then refused for that keyspace.
+
+**Partitioned filters and indexes are the default** for every newly created store and keyspace. Existing ones
+keep the layout they were created with and open with no flags. A keyspace first created in an older store gets
+the new default, so that store then holds both layouts, which also opens with no flags (a partitioning flag
+would be refused for the keyspaces that differ from it). The old layout is fjall's own,
+`--state-filter-partitioning false,false,false,true --state-index-partitioning false,false,false,true`;
+pass both on every run to create a store that way, or to keep an older store's new keyspaces in it.
+Measured on a 4-core Linux machine with the default cache, against the old layout: on a state of about 8.5 GB,
+43% less CPU per event and about 60% more events per second; on a state of about 1 GB, about 3% more CPU.
 
 | Flag | Default | What it does |
 | --- | --- | --- |
@@ -303,8 +311,8 @@ later run with the flag is then refused for that keyspace.
 | `--state-filter-policy LIST` | fpr:0.0001,bits:10 | The Bloom filter per level: `none`, `bits:N` (whole bits per key, 1 to 100) or `fpr:P` (false-positive rate, at least 0.0000001). More bits per key means fewer wasted reads and more filter memory and disk. |
 | `--state-filter-pinning LIST` | true,false | `true` keeps a level's filter blocks in memory outside the cache, never evicted; costs memory proportional to the filters. |
 | `--state-index-pinning LIST` | true,true,false | The same for index blocks. |
-| `--state-filter-partitioning LIST` | false,false,false,true | `true` splits a level's filters into partitions, so a lookup loads one small block instead of the whole filter. |
-| `--state-index-partitioning LIST` | false,false,false,true | The same for index blocks. |
+| `--state-filter-partitioning LIST` | true | `true` splits a level's filters into partitions, so a lookup loads one small block instead of the whole filter. |
+| `--state-index-partitioning LIST` | true | The same for index blocks. |
 | `--state-data-block-compression LIST` | none,none,lz4 | `none` or `lz4` per level. lz4 shrinks the disk use of a level for some CPU. Use it on more levels when disk space is short, on fewer when reads are CPU-bound. |
 | `--state-index-block-compression LIST` | none | The same for index blocks. |
 | `--state-expect-point-read-hits true\|false` | false | `true` builds no filter for the last level, cutting filter size by about 90%; a lookup of a missing key then reads that level. Use it only when lookups nearly always find their key. |
