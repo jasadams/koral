@@ -642,6 +642,8 @@ pub struct Stage {
     instance: (usize, usize),
     /// Time spent filling its timer buffers when this stage was restored, in nanoseconds.
     restore_scan_nanos: u64,
+    /// The capacity of each operator's cache.
+    group_cache: usize,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
@@ -1166,10 +1168,14 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// Whether a GROUP BY in the step's pipelines is over its cache, so a checkpoint
-    /// should trim them.
-    pub fn over_capacity(&self) -> bool {
-        self.pipeline.over_capacity()
+    /// Whether a checkpoint is due (see [`Pipeline::checkpoint_due`]).
+    pub fn checkpoint_due(&self) -> bool {
+        self.pipeline.checkpoint_due(self.store.pending_writes())
+    }
+
+    /// Whether the step must stop for a checkpoint (see [`Pipeline::input_full`]).
+    pub fn full(&self) -> bool {
+        self.pipeline.input_full(self.store.pending_writes())
     }
 
     /// The groups the step's pipelines hold in memory, for the job's report.
@@ -1484,6 +1490,7 @@ impl Stage {
             window_bytes: 0,
             instance: (0, 1),
             restore_scan_nanos: 0,
+            group_cache: crate::group::CACHE_GROUPS,
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
@@ -3292,8 +3299,7 @@ impl Stage {
             .unwrap_or(i64::MAX)
     }
 
-    /// Window state to checkpoint: (key, bytes) per window operator.
-    /// A continuously updated GROUP BY holds more groups than its cache: checkpoint now.
+    /// An operator holds half its cache or more in changes: a checkpoint is due.
     pub fn over_capacity(&self) -> bool {
         self.ops.iter().any(|op| match op {
             Op::Group(g) => g.over_capacity(),
@@ -3304,6 +3310,24 @@ impl Stage {
             .join
             .as_ref()
             .is_some_and(|join| join.all_stages().any(Stage::over_capacity))
+    }
+
+    /// An operator's changes fill its cache: no more input until a checkpoint.
+    pub fn full(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            Op::Group(g) => g.full(),
+            Op::Window(w) => w.full(),
+            Op::GroupBy(g) => g.full(),
+            _ => false,
+        }) || self
+            .join
+            .as_ref()
+            .is_some_and(|join| join.all_stages().any(Stage::full))
+    }
+
+    /// The capacity of each operator's cache.
+    pub fn group_cache(&self) -> usize {
+        self.group_cache
     }
 
     /// The `meta` keys of the operator definitions this pipeline stores.
@@ -3397,6 +3421,7 @@ impl Stage {
 
     /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.
     pub fn set_group_cache(&mut self, groups: usize) {
+        self.group_cache = groups;
         if let Some(join) = &mut self.join {
             for side in join.all_stages_mut() {
                 side.set_group_cache(groups);
@@ -4439,6 +4464,7 @@ impl Builder<'_> {
             window_bytes: 0,
             instance: (0, 1),
             restore_scan_nanos: 0,
+            group_cache: crate::group::CACHE_GROUPS,
             join: None,
             side: true,
             changed: BTreeMap::new(),

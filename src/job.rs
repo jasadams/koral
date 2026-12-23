@@ -48,8 +48,8 @@ pub struct JobConfig {
     pub checkpoint_interval: Duration,
     /// The state store's tuning settings; see the type for what one not given means.
     pub state_store: crate::state::options::StateStoreOptions,
-    /// Keys of a continuously updated GROUP BY, or of a window, kept in memory, at most,
-    /// beyond those changed since the last checkpoint; the rest stay in the state store. Divided among
+    /// Keys of a continuously updated GROUP BY, or of a window, kept in memory, and at most
+    /// changed since the last checkpoint; the rest stay in the state store. Divided among
     /// the instances of a stage that runs on every core (at least one each).
     pub group_cache: usize,
     /// How many cores the job may use: the chunks of one fetch decoded at once, the source
@@ -86,11 +86,11 @@ pub struct JobReport {
     /// The most rows one batch of a step held on its way to the sink, across every pipeline
     /// (see [`crate::pipeline::Pipeline::largest_step_batch`]).
     pub largest_step_batch: usize,
-    /// The most GROUPs held in memory after a chunk of a step, before its hand-off and
-    /// any checkpoint.
+    /// The most keys one instance held in memory after a message or a chunk of a step,
+    /// before any checkpoint.
     pub most_groups_in_memory: usize,
-    /// The most state writes pending after a chunk of a step, before its hand-off and
-    /// any checkpoint.
+    /// The most state writes one instance had pending after a message or a chunk of a
+    /// step, before any checkpoint.
     pub most_pending_writes: usize,
     /// Changes sent to two key-group owners as two halves.
     pub half_changes: u64,
@@ -98,9 +98,6 @@ pub struct JobReport {
     /// step: what it had read ahead of the barriers, and had not yet run (input stored by
     /// an earlier run counts when it is read back, not before).
     pub largest_stash: usize,
-    /// The most of those rows still held in memory (the rest are in the store, and are read
-    /// from it when they run).
-    pub largest_resident_stash: usize,
     /// Rows a parked step's instance read ahead before any checkpoint was triggered: none,
     /// as it waits for the trigger before it reads a channel.
     pub stashed_before_a_trigger: u64,
@@ -861,9 +858,14 @@ async fn run_once(
                     && store
                         .meta(&format!("parked/{}/{}/{}", info.insert, plan_stage, p))?
                         .is_some_and(|bytes| bytes.first() == Some(&1));
+                let stash_prefix = format!("channel/{}/{}/{}/", info.insert, plan_stage, p);
+                let stash = stored_stash(&part, &stash_prefix)?;
+                // Input stored without a parked step has not run, so the stage runs it
+                // before any step: a step now would close windows its rows belong to.
+                let unrun = !stash.is_empty() && !parked;
                 drain.insert(
                     id,
-                    if drains_on_restart(source_fed, stored_unfinished, parked) {
+                    if drains_on_restart(source_fed, stored_unfinished, parked) && !unrun {
                         stored.or(live)
                     } else {
                         None
@@ -875,8 +877,6 @@ async fn run_once(
                 if last && !reemit_keys[p].is_empty() {
                     reemit.insert(id, std::mem::take(&mut reemit_keys[p]));
                 }
-                let stash_prefix = format!("channel/{}/{}/{}/", info.insert, plan_stage, p);
-                let stash = stored_stash(&part, &stash_prefix)?;
                 keyed_instances.push(KeyedInstance {
                     id,
                     segment,

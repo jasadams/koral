@@ -5,6 +5,7 @@
 mod allocator;
 mod arrival_order;
 mod audit;
+mod bounds;
 mod calendar;
 mod checkpoint_kill;
 mod distinct;

@@ -48,12 +48,12 @@
 //!
 //! **Memory.** Groups are kept in memory while in use and in the state store otherwise. A
 //! group not in memory is loaded on first use (all of a batch's misses in one read).
-//! Changed groups are written back at each checkpoint, and then, beyond the cache's size
-//! ([`CACHE_GROUPS`] by default), the least recently used (all of them saved) are dropped
-//! from memory. When a batch takes the groups in memory past the cache's size, the job
-//! checkpoints early. A step runs in chunks of bounded size, between which the job may
-//! checkpoint, so a step's groups are bounded by a chunk and the cache. Memory holds only
-//! each key group's earliest due time, whatever the number of keys waiting.
+//! Changed groups are written back at each checkpoint. Unchanged groups beyond the cache's
+//! size ([`CACHE_GROUPS`] by default) are dropped, least recently used first, and the size
+//! bounds the changed ones too ([`crate::cache`]): the job checkpoints early at half of it,
+//! and an instance takes no more input at all of it. A step runs in chunks of bounded size,
+//! between which the job may checkpoint, so a step's groups are bounded by a chunk and the
+//! cache. Of the keys waiting, memory holds only the earliest timers ([`crate::timers`]).
 
 use crate::cache::KeyedCache;
 use crate::clock::{self, Term};
@@ -1371,6 +1371,7 @@ impl GroupAggregate {
         if due.is_empty() {
             return Ok(None);
         }
+        self.cache.begin_batch();
         // The keys as columns, then their groups.
         let parser = self.converter.parser();
         let key_columns = self
@@ -1416,7 +1417,7 @@ impl GroupAggregate {
             slot.prune(watermark);
             at.push(t);
         }
-        let out = self.output(key_columns, values)?;
+        let mut out = self.output(key_columns, values)?;
         // A comparison in the select list or HAVING that flips later, but by the
         // watermark, is the last change point: the values are the same, the time later.
         let watched = self.watch_changes(&out)?;
@@ -1438,10 +1439,19 @@ impl GroupAggregate {
                 );
             }
         }
-        self.pending = ids;
+        // Back from the order the groups are held in to the order `due` gave them.
+        let mut back = vec![0u32; ids.len()];
+        for (held, &i) in order.values().iter().enumerate() {
+            back[i as usize] = held as u32;
+        }
+        let back = UInt32Array::from(back);
+        out = take_record_batch(&out, &back)?;
+        self.pending = back.values().iter().map(|&held| ids[held as usize]).collect();
         Ok(Some(Evaluated {
             batch: out,
-            times: Int64Array::from(at),
+            times: take(&Int64Array::from(at), &back, None)?
+                .as_primitive::<Int64Type>()
+                .clone(),
             present: None,
         }))
     }
@@ -1820,7 +1830,8 @@ impl GroupAggregate {
             store.put(table, slot.stored_key.to_vec(), Some(bytes));
         }
         // Every group is saved at this point.
-        self.cache.trim();
+        // Saved entries beyond the capacity leave.
+        self.cache.begin_batch();
         Ok(())
     }
 
@@ -1901,6 +1912,11 @@ impl GroupAggregate {
     /// then trims the cache) is due.
     pub fn over_capacity(&self) -> bool {
         self.cache.over_capacity()
+    }
+
+    /// Changed entries are at the capacity: no more input until a checkpoint.
+    pub fn full(&self) -> bool {
+        self.cache.full()
     }
 
     /// Groups currently in memory.

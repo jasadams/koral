@@ -92,6 +92,11 @@ struct Run {
     next_seq: u64,
     /// The last epoch this instance cut.
     cut_epoch: u64,
+    /// The highest watermark the stage has been run to: what a checkpoint that holds input
+    /// still to run stores, as that input's watermarks are not reached yet.
+    applied: i64,
+    /// This instance is counted in [`super::Flags::backlog`].
+    holding: bool,
     report: Report,
 }
 
@@ -112,8 +117,11 @@ impl KeyedInstance {
             next_seq: stash.back().map_or(0, |(seq, _)| seq + 1),
             stash,
             cut_epoch: 0,
+            applied: self.start,
+            holding: false,
             report: Report::default(),
         };
+        self.hold(&mut run);
         // No input is read before this instance's Control::Drain: a parked step finishes
         // and its stash runs first, and an upstream instance's drain rows wait in the
         // channels until then.
@@ -215,7 +223,7 @@ impl KeyedInstance {
                 run.report.late_rows = self.segment.late_rows();
                 return Ok(true);
             }
-            Control::Start | Control::Stop => {
+            Control::Start | Control::Stop | Control::Resume => {
                 bail!("a keyed instance was sent a control for sources")
             }
         }
@@ -430,7 +438,8 @@ impl KeyedInstance {
         run.stash.push_back((seq, Entry::Live(Box::new(message))));
     }
 
-    /// Run the queued messages in order.
+    /// Run the queued messages in order. Between them, an instance whose changes fill its
+    /// caches takes no more until a checkpoint has written them.
     fn run_stash(&mut self, run: &mut Run) -> Result<()> {
         while let Some((seq, entry)) = run.stash.pop_front() {
             let message = match entry {
@@ -438,8 +447,47 @@ impl KeyedInstance {
                 Entry::Stored { .. } => self.load(seq)?,
             };
             self.apply(message, run)?;
+            run.report.most_groups_in_memory = run.report.most_groups_in_memory.max(self.segment.groups_in_memory());
+            run.report.most_pending_writes = run.report.most_pending_writes.max(self.store.pending_writes());
+            if self.segment.input_full(self.store.pending_writes()) {
+                self.stop_for_checkpoint(run)?;
+            }
         }
+        self.release(run);
         Ok(())
+    }
+
+    /// Ask for a checkpoint and take it before running anything more: what arrives before
+    /// its barriers is queued, and stored with it.
+    fn stop_for_checkpoint(&mut self, run: &mut Run) -> Result<()> {
+        self.export()?;
+        self.wires.point("stopped")?;
+        // A trigger comes only for work no checkpoint has recorded.
+        self.wires.dirty();
+        if !self.wires.flags.early.swap(true, Ordering::AcqRel) {
+            self.wires.event(Event::Early);
+        }
+        self.wait_for_a_trigger(run)?;
+        let epoch = self.read_ahead(run)?;
+        self.cut(epoch, None, run)
+    }
+
+    /// Count this instance as holding input to run, so the sources take none meanwhile.
+    fn hold(&self, run: &mut Run) {
+        if !run.holding && !run.stash.is_empty() {
+            run.holding = true;
+            self.wires.flags.backlog.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The queued input has run: once no instance holds any, the sources read on.
+    fn release(&self, run: &mut Run) {
+        if run.holding {
+            run.holding = false;
+            if self.wires.flags.backlog.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.wires.event(Event::CaughtUp);
+            }
+        }
     }
 
     /// Read a stored message back from the checkpoint that holds it.
@@ -508,9 +556,19 @@ impl KeyedInstance {
     }
 
     fn apply_plain(&mut self, message: Msg, run: &mut Run) -> Result<()> {
-        if let Msg::Step { watermark, .. } | Msg::Reach { watermark } = &message {
+        if let Msg::Step { watermark, .. } | Msg::Reach { watermark } | Msg::Advance { watermark, .. } = &message {
             run.seen = run.seen.max(*watermark);
         }
+        // A step announced ahead of its rows has not been run yet.
+        let reaches = match &message {
+            Msg::Step {
+                watermark,
+                before: None,
+            }
+            | Msg::Reach { watermark }
+            | Msg::Advance { watermark, .. } => Some(*watermark),
+            _ => None,
+        };
         match message {
             Msg::Rows(rows) => {
                 // A join of results runs its sides' stages itself, from the source's rows.
@@ -558,6 +616,9 @@ impl KeyedInstance {
                 self.emit(&out, run)?;
             }
         }
+        if let Some(watermark) = reaches {
+            run.applied = run.applied.max(watermark);
+        }
         Ok(())
     }
 
@@ -573,10 +634,12 @@ impl KeyedInstance {
         )
     }
 
-    /// Send what the segment sent on, and say if a GROUP BY is over its cache share.
+    /// Send what the segment sent on, and ask for a checkpoint if one is due.
     fn export_and_check(&mut self) -> Result<()> {
         self.export()?;
-        if self.segment.over_capacity() && !self.wires.flags.early.swap(true, Ordering::AcqRel) {
+        if self.segment.checkpoint_due(self.store.pending_writes())
+            && !self.wires.flags.early.swap(true, Ordering::AcqRel)
+        {
             self.wires.event(Event::Early);
         }
         Ok(())
@@ -604,14 +667,14 @@ impl KeyedInstance {
                 let messages = step.take_exported();
                 send_on(&self.wires, &mut self.out, messages)?;
                 if step.can_park() {
-                    // A GROUP BY over its cache share parks the step at once and asks for
-                    // a checkpoint, which trims it. A checkpoint pending parks it too, except
-                    // when the job is ending: its last checkpoint waits for the end of the
-                    // step, as a stopped job's does not.
-                    let over = step.over_capacity();
-                    if over && !flags.early.swap(true, Ordering::AcqRel) {
+                    // A checkpoint is asked for at half the cache's changes; a step that
+                    // fills the cache before it is triggered parks at once. A checkpoint
+                    // pending parks it too, except when the job is ending: its last
+                    // checkpoint waits for the end of the step, as a stopped job's does not.
+                    if step.checkpoint_due() && !flags.early.swap(true, Ordering::AcqRel) {
                         self.wires.event(Event::Early);
                     }
+                    let over = step.full();
                     let pending = flags.pending.load(Ordering::Acquire) > run.cut_epoch;
                     // (Only the last stage skips it: an earlier one would send its whole step to a
                     // stage that can only queue it.)
@@ -624,6 +687,7 @@ impl KeyedInstance {
                 }
             }
             if !parked {
+                run.applied = run.applied.max(watermark);
                 // The step's end is sent on as an advance.
                 return self.export();
             }
@@ -635,7 +699,7 @@ impl KeyedInstance {
         }
     }
 
-    /// A step parked over its cache share reads nothing until a checkpoint is triggered: its
+    /// A step or input stopped at its cache share reads nothing until a checkpoint is triggered: its
     /// barriers come only then, and what arrives before them is what the checkpoint holds.
     /// Input that waits meanwhile stays in the channels, which hold the instances before it.
     fn wait_for_a_trigger(&mut self, run: &mut Run) -> Result<()> {
@@ -755,7 +819,8 @@ impl KeyedInstance {
             .report
             .largest_window_checkpoint_bytes
             .max(self.segment.take_window_bytes());
-        let stored_watermark = parked.unwrap_or(run.seen);
+        // With input still to run, the stage stands where what it has run took it.
+        let stored_watermark = parked.unwrap_or(if run.stash.is_empty() { run.seen } else { run.applied });
         meta.push((
             self.watermark_key.clone(),
             serde_json::to_vec(&Some(stored_watermark).filter(|w| *w > i64::MIN))?,
@@ -775,15 +840,6 @@ impl KeyedInstance {
             .report
             .largest_stash
             .max(run.stash.iter().map(|(_, entry)| entry.rows()).sum());
-        run.report.largest_resident_stash = run.report.largest_resident_stash.max(
-            run.stash
-                .iter()
-                .map(|(_, entry)| match entry {
-                    Entry::Live(_) => entry.rows(),
-                    Entry::Stored { .. } => 0,
-                })
-                .sum(),
-        );
         run.written.clear();
         for (seq, entry) in &run.stash {
             if let (false, Entry::Live(message)) = (run.stored.contains(seq), entry) {
@@ -798,6 +854,7 @@ impl KeyedInstance {
             .collect();
         run.stored = queued;
         self.segment.forget_logged();
+        self.hold(run);
         let frozen = self.store.freeze(epoch);
         if let Some(out) = &self.out {
             out.barrier(&self.wires, epoch)?;
@@ -812,6 +869,7 @@ impl KeyedInstance {
             removed,
             unfinished: parked.is_some() || !run.stash.is_empty(),
             stashed: !run.stash.is_empty(),
+            parked: parked.map(|_| std::thread::current().name().unwrap_or_default().to_string()),
             positions: Vec::new(),
         })));
         Ok(())
@@ -920,6 +978,8 @@ mod tests {
             next_seq: 0,
             stash: VecDeque::new(),
             cut_epoch: 0,
+            applied: i64::MIN,
+            holding: false,
             report: Report::default(),
         };
         let mut harness = Harness {

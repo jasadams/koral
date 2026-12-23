@@ -97,7 +97,6 @@ static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 static CHILD_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set in the test process when an `a_job_killed_at_every_point...` child says it took its first batch.
 static JOB_CHILD_PARKED: AtomicBool = AtomicBool::new(false);
-static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Source instances that took a batch not yet cut into a checkpoint, by instance index.
 static PENDING_BATCHES: AtomicU64 = AtomicU64::new(0);
 /// Source instances whose batch has been included in a checkpoint that committed, by
@@ -140,25 +139,24 @@ fn wait_for_the_kill(point: &str) -> anyhow::Result<()> {
         let ready = INCLUDED_BATCHES.load(Ordering::SeqCst) & 0b11 == 0b11;
         COMMITTED_BATCHES.store(ready, Ordering::SeqCst);
     }
-    if point == "parked" {
-        // A test that names a stage parks that stage only; every other parked hook is
-        // left for a test whose marker is not tied to one stage.
-        let stage = std::env::var(KILL_STAGE).ok();
-        let thread = std::thread::current();
-        if stage.as_deref().is_none_or(|stage| thread.name() == Some(stage)) {
-            PARKED.store(true, Ordering::SeqCst);
-        }
-    }
     // A restart test feeds input once the job has taken its first batch: say so.
     if point == "batch" && std::env::var_os(CHILD_FEED).is_some() && !FED.swap(true, Ordering::SeqCst) {
         println!("\nSEEN batch");
     }
     let at = std::env::var(KILL_AT).unwrap_or_default();
+    // A test that names a stage waits for that stage's parked step only.
+    let stage = std::env::var(KILL_STAGE).ok();
+    let parked = |what: &str| {
+        point
+            .strip_prefix(what)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|name| stage.as_deref().is_none_or(|stage| name == stage))
+    };
     let reached = match at.as_str() {
         // A checkpoint that was cut inside a parked step has committed.
-        "parked-committed" => point == "committed" && PARKED.load(Ordering::SeqCst),
+        "parked-committed" => parked("parked-committed"),
         // A checkpoint that holds input a parked step read ahead has committed.
-        "parked-stashed" => point == "stashed" && PARKED.load(Ordering::SeqCst),
+        "parked-stashed" => parked("parked-stashed"),
         // Both source instances of a two-partition input included their batch in a
         // checkpoint that has committed.
         "two-sources-committed" => point == "committed" && COMMITTED_BATCHES.swap(false, Ordering::SeqCst),
@@ -430,6 +428,9 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
         // More tries at the points that need a step in flight when the job restarts.
         Some("parked"),
         Some("parked"),
+        // Input stopped at a full cache, before and after its checkpoint is asked for.
+        Some("stopped"),
+        Some("stopped"),
     ];
     let mut reached: BTreeMap<String, usize> = BTreeMap::new();
     let mut with_stored_input = 0;
@@ -452,7 +453,7 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
     }
     drop(advance);
     feeder.await.unwrap();
-    for point in ["acks", "committed", "parked", "reemit"] {
+    for point in ["acks", "committed", "parked", "reemit", "stopped"] {
         assert!(
             reached.contains_key(point),
             "no round was killed at {point}: {reached:?}"

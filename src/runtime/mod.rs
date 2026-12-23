@@ -43,7 +43,7 @@ use datafusion::arrow::array::{BooleanArray, RecordBatch};
 use datafusion::arrow::compute::concat_batches;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 /// What travels on a channel between two instances.
 pub(crate) enum Item {
@@ -73,6 +73,8 @@ pub(crate) enum Control {
     Trigger(u64),
     /// Checkpoint `n` is committed: drop its frozen rows and remove its logs.
     Complete(u64),
+    /// Sources: no instance holds input a checkpoint stored any more; read on.
+    Resume,
     /// Sources: take no more input.
     Stop,
     /// The job is over: leave.
@@ -89,8 +91,10 @@ pub(crate) enum Event {
     Ended,
     /// A source instance was told to stop: it takes no more input.
     Stopped,
-    /// A GROUP BY is over its cache share: checkpoint soon.
+    /// An operator is over its cache share: checkpoint soon.
     Early,
+    /// The last instance that held input a checkpoint stored has run it.
+    CaughtUp,
     /// Work a checkpoint must record began after the last one was triggered.
     Dirty,
     /// The instance's thread is over.
@@ -112,6 +116,8 @@ pub(crate) struct Ack {
     pub unfinished: bool,
     /// The checkpoint holds input a parked step read ahead, stored beside the step.
     pub stashed: bool,
+    /// The thread name of the instance, when it cut the checkpoint inside a parked step.
+    pub parked: Option<String>,
     /// A source instance's next offsets and partition watermarks, by table.
     pub positions: Vec<Positions>,
 }
@@ -138,7 +144,6 @@ pub(crate) struct Report {
     pub most_pending_writes: usize,
     pub half_changes: u64,
     pub largest_stash: usize,
-    pub largest_resident_stash: usize,
     pub stashed_before_a_trigger: u64,
     pub late_rows: u64,
     pub largest_window_checkpoint_bytes: u64,
@@ -156,6 +161,9 @@ pub(crate) struct Flags {
     pub pending: AtomicU64,
     /// Every source has ended: the last checkpoint waits for the steps still running.
     pub ending: AtomicBool,
+    /// How many keyed instances hold input that a checkpoint stored and have not run it.
+    /// Sources take no input meanwhile, so it cannot pile up.
+    pub backlog: AtomicUsize,
 }
 
 /// Dropping the switch tells every instance the job is stopping.

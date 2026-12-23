@@ -1008,20 +1008,12 @@ fn join_of_calendar_sides_job(input: &str, output: &str, bounded: bool) -> Strin
     )
 }
 
-static JOIN_STAGE_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static JOIN_STAGE_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Hold the commit of a checkpoint that parked the join stage (stage 3 of INSERT 0.0),
-/// so the test can abort the run with that checkpoint as the last committed one.
+/// Hold the run at the commit of a checkpoint that parked the join stage (stage 3 of
+/// INSERT 0.0), so the test can abort it with that checkpoint as the last committed one.
 fn hold_after_the_join_stage_parked(point: &str) -> anyhow::Result<()> {
-    if point == "parked"
-        && let Some(name) = std::thread::current().name()
-        && name.starts_with("INSERT 0.0 stage 3 @")
-    {
-        JOIN_STAGE_PARKED.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    if point == "committed"
-        && JOIN_STAGE_PARKED.swap(false, std::sync::atomic::Ordering::SeqCst)
+    if point.starts_with("parked-committed:INSERT 0.0 stage 3 @")
         && !JOIN_STAGE_COMMITTED.swap(true, std::sync::atomic::Ordering::SeqCst)
     {
         std::thread::sleep(Duration::from_millis(400));
@@ -1045,7 +1037,6 @@ async fn a_non_source_fed_stage_restores_its_parked_step_and_drains_it() {
     rows.push(serde_json::json!({"u": "tick", "ts": crate::kafka::iso(D0 + 24 * HOUR + 3 * HOUR)}));
     produce_json(&client, &input, &rows).await;
     let dir = tempfile::tempdir().unwrap();
-    JOIN_STAGE_PARKED.store(false, std::sync::atomic::Ordering::SeqCst);
     JOIN_STAGE_COMMITTED.store(false, std::sync::atomic::Ordering::SeqCst);
     let script = join_of_calendar_sides_job(&input, &output, false);
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -2045,8 +2036,8 @@ async fn group_cache_100_with_thousands_of_keys_at_four_cores_gives_the_same_row
     assert_eq!(report.keyed_rows.len(), 4, "{report:?}");
     assert!(report.keyed_rows.values().all(|n| *n > 0), "{report:?}");
     assert!(
-        report.most_groups_in_memory <= share + CHUNKS,
-        "the step held {} groups, over the shared cache of {CACHE} ({share} per instance plus one chunk)",
+        report.most_groups_in_memory <= share + CHUNKS.max(WAVE_KEYS),
+        "an instance held {} groups, over the shared cache of {CACHE} ({share} per instance plus one batch or chunk)",
         report.most_groups_in_memory
     );
     let four = keyed_sink(&client, &output).await;

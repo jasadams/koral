@@ -626,11 +626,12 @@ async fn a_batch_that_writes_no_row_still_checkpoints() {
     create_topic(&input, 1).await;
     create_topic(&output, 1).await;
     const KEYS: usize = 5_000;
-    // Five events for each key: no key can satisfy COUNT(*) < 4, so no row is written.
-    let mut all = Vec::new();
-    for _ in 0..5 {
-        all.extend(events(0, KEYS, D0 + HOUR));
-    }
+    // Five events for each key, next to each other, so the slice a source takes of a fetch
+    // holds all of a key's: no key satisfies COUNT(*) < 4 in any batch, and no row is
+    // written.
+    let all: Vec<_> = (0..KEYS)
+        .flat_map(|key| (0..5).flat_map(move |_| events(key, key + 1, D0 + HOUR)))
+        .collect();
     produce(&client, &input, &all).await;
     let script = format!(
         "CREATE TABLE events (u STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,

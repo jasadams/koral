@@ -36,15 +36,16 @@ async fn day_ranges_age_for_keys_with_no_new_events() {
     assert_eq!(text(&out), ["a|2|2|2|3", "b|1|1|1|5"]);
     // Nothing changes before midnight.
     assert!(advance(&mut pipeline, D0 + 20 * HOUR, &mut store).is_empty());
-    // Past midnight, without any new event: "today" falls to 0 for both.
+    // Past midnight, without any new event: "today" falls to 0 for both. Keys due at the
+    // same time come out in key group order, b's before a's.
     assert_eq!(
         advance(&mut pipeline, D0 + DAY + 5 * HOUR, &mut store),
-        ["a|2|0|2|3", "b|1|0|1|5"]
+        ["b|1|0|1|5", "a|2|0|2|3"]
     );
     // A week on, the week is empty too: COUNT is 0, SUM of no rows is NULL.
     assert_eq!(
         advance(&mut pipeline, D0 + 7 * DAY, &mut store),
-        ["a|2|0|0|NULL", "b|1|0|0|NULL"]
+        ["b|1|0|0|NULL", "a|2|0|0|NULL"]
     );
     // The lifetime total stays; a new event counts in its own day.
     let out = pipeline.process(rows(&[("a", 10, D0 + 8 * DAY)]), &mut store).unwrap();

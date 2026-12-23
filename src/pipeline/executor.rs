@@ -490,8 +490,24 @@ impl Pipeline {
         self.every_stage().map(Stage::late_rows).sum()
     }
 
+    /// An operator holds half its cache or more in changes.
     pub fn over_capacity(&self) -> bool {
         self.every_stage().any(Stage::over_capacity)
+    }
+
+    /// Whether to ask for a checkpoint: changes fill half of an operator's cache, or the
+    /// `pending` rows waiting for one come to one and a half times a cache's capacity.
+    pub fn checkpoint_due(&self, pending: usize) -> bool {
+        let rows = self.head().group_cache().saturating_mul(3) / 2;
+        self.over_capacity() || (pending > 0 && pending >= rows)
+    }
+
+    /// Whether to take no more input until a checkpoint: changes fill an operator's cache,
+    /// or the `pending` rows waiting for one come to three times a cache's capacity. A
+    /// closed window or a moved timer leaves a row to write that no cache counts.
+    pub fn input_full(&self, pending: usize) -> bool {
+        let rows = self.head().group_cache().saturating_mul(3);
+        self.every_stage().any(Stage::full) || (pending > 0 && pending >= rows)
     }
 
     /// The groups the pipeline holds in memory.

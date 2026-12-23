@@ -1787,7 +1787,8 @@ impl WindowAggregate {
             store.put_ranged(table, stored, Some(out));
         }
         // Every key is saved at this point.
-        self.cache.trim();
+        // Saved entries beyond the capacity leave.
+        self.cache.begin_batch();
         Ok(written)
     }
 
@@ -1801,6 +1802,11 @@ impl WindowAggregate {
     /// More keys are in memory than the cache holds: a checkpoint is due.
     pub fn over_capacity(&self) -> bool {
         self.cache.over_capacity()
+    }
+
+    /// Changed entries are at the capacity: no more input until a checkpoint.
+    pub fn full(&self) -> bool {
+        self.cache.full()
     }
 
     /// Keys with open windows in memory.
@@ -2118,7 +2124,8 @@ impl WindowGroupBy {
             store.put_ranged(table, stored, Some(out));
         }
         // Every group is saved at this point.
-        self.cache.trim();
+        // Saved entries beyond the capacity leave.
+        self.cache.begin_batch();
         Ok(written)
     }
 
@@ -2132,6 +2139,11 @@ impl WindowGroupBy {
     /// More groups are in memory than the cache holds: a checkpoint is due.
     pub fn over_capacity(&self) -> bool {
         self.cache.over_capacity()
+    }
+
+    /// Changed entries are at the capacity: no more input until a checkpoint.
+    pub fn full(&self) -> bool {
+        self.cache.full()
     }
 
     /// Groups in memory.
