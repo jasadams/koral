@@ -33,6 +33,8 @@ use std::sync::Arc;
 /// fjall fixes every tree at seven levels (`options.rs` `from_kvs`, "Levels are currently
 /// hard coded to 7"); a per-level list repeats its last value for the levels after it.
 const LEVELS: usize = 7;
+/// Filter and index partitioning when not given: every level.
+const DEFAULT_PARTITIONING: &[bool] = &[true];
 const KIB: u32 = 1024;
 const MIB: u64 = 1024 * 1024;
 const MAX_BITS_PER_KEY: f32 = 100.0;
@@ -228,7 +230,8 @@ pub struct StateStoreOptions {
     /// true,false). Pinned blocks cost memory outside the cache and are never evicted or
     /// reloaded. Acts only on a level whose filters are not partitioned, so with the default
     /// --state-filter-partitioning it does nothing: turn partitioning off for the levels to
-    /// pin. Fixed when a keyspace is created.
+    /// pin. A warning is logged at start-up when it asks to pin a partitioned level. Fixed
+    /// when a keyspace is created.
     #[arg(
         long = "state-filter-pinning",
         env = "KORAL_STATE_FILTER_PINNING",
@@ -240,7 +243,8 @@ pub struct StateStoreOptions {
     /// Keep index blocks pinned in memory, per level (fjall default true,true,false). Acts
     /// only on a level whose indexes are not partitioned, so with the default
     /// --state-index-partitioning it does nothing: turn partitioning off for the levels to
-    /// pin. See --state-filter-pinning. Fixed when a keyspace is created.
+    /// pin. A warning is logged at start-up when it asks to pin a partitioned level. See
+    /// --state-filter-pinning. Fixed when a keyspace is created.
     #[arg(
         long = "state-index-pinning",
         env = "KORAL_STATE_INDEX_PINNING",
@@ -512,12 +516,8 @@ impl StateStoreOptions {
     /// indexes partitioned at every level, and the per-keyspace settings that were given
     /// applied.
     pub fn keyspace_options(&self) -> KeyspaceCreateOptions {
-        let partitioning = |given: &Option<Vec<bool>>| {
-            given.as_ref().map_or_else(
-                || PartitioningPolicy::all(true),
-                |parts| PartitioningPolicy::new(parts.clone()),
-            )
-        };
+        let partitioning =
+            |given: &Option<Vec<bool>>| PartitioningPolicy::new(given.as_deref().unwrap_or(DEFAULT_PARTITIONING));
         let mut options = KeyspaceCreateOptions::default()
             .filter_block_partitioning_policy(partitioning(&self.filter_partitioning))
             .index_block_partitioning_policy(partitioning(&self.index_partitioning));
@@ -565,6 +565,44 @@ impl StateStoreOptions {
             options = options.compaction_strategy(Arc::new(leveled));
         }
         options
+    }
+
+    /// One warning for each pinning setting that asks to pin a level which a new keyspace
+    /// partitions: lsm-tree pins only the blocks of an unpartitioned filter or index, so
+    /// the request does nothing there.
+    pub fn pinning_warnings(&self) -> Vec<String> {
+        [
+            (
+                "--state-filter-pinning",
+                &self.filter_pinning,
+                "--state-filter-partitioning",
+                &self.filter_partitioning,
+                "filters",
+            ),
+            (
+                "--state-index-pinning",
+                &self.index_pinning,
+                "--state-index-partitioning",
+                &self.index_partitioning,
+                "indexes",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(pinning_flag, pinning, partitioning_flag, partitioning, blocks)| {
+            let pinning = pinning.as_deref()?;
+            let partitioning = partitioning.as_deref().unwrap_or(DEFAULT_PARTITIONING);
+            let levels: Vec<usize> = (0..LEVELS)
+                .filter(|&level| at(pinning, level) && at(partitioning, level))
+                .collect();
+            (!levels.is_empty()).then(|| {
+                format!(
+                    "{pinning_flag} has no effect at levels {} of newly created keyspaces, whose {blocks} are \
+                     partitioned there; to pin them, turn {partitioning_flag} off for those levels",
+                    show(&levels)
+                )
+            })
+        })
+        .collect()
     }
 
     /// Refuse a per-keyspace setting that was given and differs from the one `stored`

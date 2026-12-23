@@ -309,8 +309,8 @@ Measured on a 4-core Linux machine with the default cache, against the old layou
 | --- | --- | --- |
 | `--state-data-block-size LIST` | 4096 | Bytes of a data block, 1024 to 1048576. Larger blocks compress better and need less index memory, but read more bytes per lookup. |
 | `--state-filter-policy LIST` | fpr:0.0001,bits:10 | The Bloom filter per level: `none`, `bits:N` (whole bits per key, 1 to 100) or `fpr:P` (false-positive rate, at least 0.0000001). More bits per key means fewer wasted reads and more filter memory and disk. |
-| `--state-filter-pinning LIST` | true,false | `true` keeps a level's filter blocks in memory outside the cache, never evicted; costs memory proportional to the filters. Acts only on a level whose filters are not partitioned, so turn partitioning off for the levels to pin: with the default partitioning it does nothing. |
-| `--state-index-pinning LIST` | true,true,false | The same for index blocks: acts only on a level whose indexes are not partitioned. |
+| `--state-filter-pinning LIST` | true,false | `true` keeps a level's filter blocks in memory outside the cache, never evicted; costs memory proportional to the filters. Acts only on a level whose filters are not partitioned, so turn partitioning off for the levels to pin: with the default partitioning it does nothing. A warning is logged at start-up when it asks to pin a partitioned level. |
+| `--state-index-pinning LIST` | true,true,false | The same for index blocks: acts only on a level whose indexes are not partitioned, and a warning is logged at start-up when it asks to pin a partitioned one. |
 | `--state-filter-partitioning LIST` | true | `true` splits a level's filters into partitions, so a lookup loads one small block instead of the whole filter. |
 | `--state-index-partitioning LIST` | true | The same for index blocks. |
 | `--state-data-block-compression LIST` | none,none,lz4 | `none` or `lz4` per level. lz4 shrinks the disk use of a level for some CPU. Use it on more levels when disk space is short, on fewer when reads are CPU-bound. |

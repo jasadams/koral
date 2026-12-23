@@ -210,6 +210,9 @@ impl Engine {
     pub fn open(dir: &Path, options: &StateStoreOptions) -> Result<Engine> {
         options.validate()?;
         tracing::info!("state store options: {options}");
+        for warning in options.pinning_warnings() {
+            tracing::warn!("{warning}");
+        }
         let redb = dir.join(REDB);
         if redb
             .try_exists()

@@ -180,6 +180,88 @@ fn a_store_with_the_old_layout_keeps_it_and_opens_with_no_flags() {
     );
 }
 
+/// The warning for `--state-{kind}-pinning` naming `levels`.
+fn pinning_warning(kind: &str, blocks: &str, levels: &str) -> String {
+    format!(
+        "--state-{kind}-pinning has no effect at levels {levels} of newly created keyspaces, whose {blocks} are \
+         partitioned there; to pin them, turn --state-{kind}-partitioning off for those levels"
+    )
+}
+
+#[test]
+fn pinning_a_partitioned_level_warns_naming_the_levels() {
+    let filter = |levels| pinning_warning("filter", "filters", levels);
+    let index = |levels| pinning_warning("index", "indexes", levels);
+    let cases: &[(&[&str], Vec<String>)] = &[
+        // The default partitioning, with filter and index checked apart; a list's last
+        // value repeats to the seventh level.
+        (&["--state-filter-pinning", "true"], vec![filter("0,1,2,3,4,5,6")]),
+        (
+            &[
+                "--state-filter-pinning",
+                "true,false",
+                "--state-index-pinning",
+                "true,true,false",
+            ],
+            vec![filter("0"), index("0,1")],
+        ),
+        // A partly partitioned list: only the overlapping levels.
+        (
+            &[
+                "--state-index-pinning",
+                "false,true",
+                "--state-index-partitioning",
+                "false,false,true,false,true",
+            ],
+            vec![index("2,4,5,6")],
+        ),
+        // Partitioning off where the pinning asks, for that kind only.
+        (
+            &[
+                "--state-filter-pinning",
+                "true,true,false",
+                "--state-filter-partitioning",
+                "false,false,true",
+                "--state-index-pinning",
+                "true",
+                "--state-index-partitioning",
+                "false",
+            ],
+            vec![],
+        ),
+        (
+            &["--state-filter-pinning", "true", "--state-index-partitioning", "false"],
+            vec![filter("0,1,2,3,4,5,6")],
+        ),
+        // Pinning given as false, or not given.
+        (
+            &["--state-filter-pinning", "false", "--state-index-pinning", "false"],
+            vec![],
+        ),
+        (&[], vec![]),
+        (&["--state-filter-partitioning", "true"], vec![]),
+    ];
+    for (args, warnings) in cases {
+        assert_eq!(&parse(args).pinning_warnings(), warnings, "{args:?}");
+    }
+}
+
+#[test]
+fn an_old_layout_store_opens_with_the_pinning_it_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    create_store(dir.path(), &parse_pairs(OLD_LAYOUT));
+    let pinning = parse(&[
+        "--state-filter-pinning",
+        "true,false",
+        "--state-index-pinning",
+        "true,true,false",
+    ]);
+    // It warns for keyspaces still to be created, and does not refuse the existing ones,
+    // where the pinning acts.
+    assert_eq!(pinning.pinning_warnings().len(), 2);
+    open(dir.path(), &pinning).unwrap();
+}
+
 #[test]
 fn partitioning_can_be_turned_off_for_a_new_store_filter_and_index_apart() {
     for (flags, filter, index) in [
