@@ -2,8 +2,8 @@
 //! and index partitioning, and refuse a per-keyspace setting that differs from the one an
 //! existing keyspace was created with.
 
+use super::tests::{commit, one_row};
 use super::*;
-use crate::state::Rows;
 use crate::state::options::StateStoreOptions;
 use clap::{CommandFactory, Parser};
 use fjall::config::PartitioningPolicy;
@@ -155,17 +155,7 @@ const OLD_LAYOUT: &[(&str, &str)] = &[
 fn a_store_with_the_old_layout_keeps_it_and_opens_with_no_flags() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path(), &parse_pairs(OLD_LAYOUT)).unwrap();
-    let rows: Rows = HashMap::from([("t".to_string(), HashMap::from([(b"k".to_vec(), Some(b"v".to_vec()))]))]);
-    engine
-        .commit(&Changes {
-            rows: vec![&rows],
-            ranged: Vec::new(),
-            offsets: &Offsets::new(),
-            layouts: &HashMap::new(),
-            meta: &[],
-            meta_removed: &[],
-        })
-        .unwrap();
+    commit(&engine, &one_row("t", b"k", b"v"));
     drop(engine);
 
     let old = vec![false, false, false, true];

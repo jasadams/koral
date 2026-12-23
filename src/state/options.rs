@@ -226,7 +226,9 @@ pub struct StateStoreOptions {
 
     /// Keep filter blocks pinned in memory, per level: true,false,.. (fjall default
     /// true,false). Pinned blocks cost memory outside the cache and are never evicted or
-    /// reloaded. Fixed when a keyspace is created.
+    /// reloaded. Acts only on a level whose filters are not partitioned, so with the default
+    /// --state-filter-partitioning it does nothing: turn partitioning off for the levels to
+    /// pin. Fixed when a keyspace is created.
     #[arg(
         long = "state-filter-pinning",
         env = "KORAL_STATE_FILTER_PINNING",
@@ -235,8 +237,10 @@ pub struct StateStoreOptions {
     )]
     pub filter_pinning: Option<Vec<bool>>,
 
-    /// Keep index blocks pinned in memory, per level (fjall default true,true,false). See
-    /// --state-filter-pinning. Fixed when a keyspace is created.
+    /// Keep index blocks pinned in memory, per level (fjall default true,true,false). Acts
+    /// only on a level whose indexes are not partitioned, so with the default
+    /// --state-index-partitioning it does nothing: turn partitioning off for the levels to
+    /// pin. See --state-filter-pinning. Fixed when a keyspace is created.
     #[arg(
         long = "state-index-pinning",
         env = "KORAL_STATE_INDEX_PINNING",
@@ -261,11 +265,10 @@ pub struct StateStoreOptions {
     pub filter_partitioning: Option<Vec<bool>>,
 
     /// Split indexes into partitions loaded one at a time, per level (default true: every
-    /// level). With filters partitioned too, a state of about 8.5 GB took 43% less CPU per
-    /// event and ran about 60% more events per second than fjall's layout; a state of about
-    /// 1 GB took about 3% more CPU. The default applies to newly created stores and
-    /// keyspaces; existing ones keep their layout. fjall's layout, which older stores
-    /// have, is false,false,false,true. Fixed when a keyspace is created.
+    /// level). The default applies to newly created stores and keyspaces; existing ones keep
+    /// their layout. fjall's layout, which older stores have, is false,false,false,true. See
+    /// --state-filter-partitioning for what the default gains and costs. Fixed when a
+    /// keyspace is created.
     #[arg(
         long = "state-index-partitioning",
         env = "KORAL_STATE_INDEX_PARTITIONING",
