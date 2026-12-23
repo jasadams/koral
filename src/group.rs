@@ -1341,15 +1341,21 @@ impl GroupAggregate {
         if timers.is_empty() {
             return Ok(Vec::new());
         }
-        let mut values = Vec::with_capacity(timers.len());
+        // The keys' values by column, each moved into its column's array.
+        let mut values: Vec<Vec<ScalarValue>> = self
+            .key_types
+            .iter()
+            .map(|_| Vec::with_capacity(timers.len()))
+            .collect();
         for timer in &timers {
-            values.push(state::decode(&timer.key, &self.key_types)?);
+            for (column, value) in values.iter_mut().zip(state::decode(&timer.key, &self.key_types)?) {
+                column.push(value);
+            }
         }
-        let columns = (0..self.key_types.len())
-            .map(|c| {
-                let array = ScalarValue::iter_to_array(values.iter().map(|v| v[c].clone()))?;
-                Ok(cast(&array, &self.key_types[c])?)
-            })
+        let columns = values
+            .into_iter()
+            .zip(&self.key_types)
+            .map(|(values, key_type)| Ok(cast(&ScalarValue::iter_to_array(values)?, key_type)?))
             .collect::<Result<Vec<_>>>()?;
         let rows = self.converter.convert_columns(&columns)?;
         Ok(timers
@@ -1387,16 +1393,6 @@ impl GroupAggregate {
             .collect::<Result<Vec<_>>>()?;
         let due_rows: Vec<&[u8]> = due.iter().map(|d| d.key.as_ref()).collect();
         let ids = self.resolve(&due_rows, &key_columns, store, table)?;
-        // In the order the groups are held, so memory is read ahead of use.
-        let mut order: Vec<u32> = (0..ids.len() as u32).collect();
-        order.sort_unstable_by_key(|&i| ids[i as usize]);
-        let ids: Vec<u32> = order.iter().map(|&i| ids[i as usize]).collect();
-        let order = UInt32Array::from(order);
-        let key_columns = key_columns
-            .iter()
-            .map(|c| Ok(take(c, &order, None)?))
-            .collect::<Result<Vec<_>>>()?;
-
         // Evaluate each as of its last change point by `watermark`.
         let mut values: Vec<Column> = (0..self.aggregates.len())
             .map(|a| self.aggregates.column(a, due.len()))
@@ -1421,7 +1417,7 @@ impl GroupAggregate {
             slot.prune(watermark);
             at.push(t);
         }
-        let mut out = self.output(key_columns, values)?;
+        let out = self.output(key_columns, values)?;
         // A comparison in the select list or HAVING that flips later, but by the
         // watermark, is the last change point: the values are the same, the time later.
         let watched = self.watch_changes(&out)?;
@@ -1443,19 +1439,10 @@ impl GroupAggregate {
                 );
             }
         }
-        // Back from the order the groups are held in to the order `due` gave them.
-        let mut back = vec![0u32; ids.len()];
-        for (held, &i) in order.values().iter().enumerate() {
-            back[i as usize] = held as u32;
-        }
-        let back = UInt32Array::from(back);
-        out = take_record_batch(&out, &back)?;
-        self.pending = back.values().iter().map(|&held| ids[held as usize]).collect();
+        self.pending = ids;
         Ok(Some(Evaluated {
             batch: out,
-            times: take(&Int64Array::from(at), &back, None)?
-                .as_primitive::<Int64Type>()
-                .clone(),
+            times: Int64Array::from(at),
             present: None,
         }))
     }

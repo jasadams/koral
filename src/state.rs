@@ -56,6 +56,15 @@ impl From<Option<Vec<u8>>> for Pending {
     }
 }
 
+/// The pending rows of the ranged table `table`, made with its first: the name is copied
+/// only then, not for every row.
+fn ranged_of<'a>(ranged: &'a mut RangedRows, table: &str) -> &'a mut BTreeMap<Vec<u8>, Pending> {
+    if !ranged.contains_key(table) {
+        ranged.insert(table.to_string(), BTreeMap::new());
+    }
+    ranged.get_mut(table).expect("made above")
+}
+
 /// What an instance has written since its last checkpoint: ordinary state-table rows
 /// and the rows of its ranged tables (whose leading bytes are a key group, so a range of
 /// them is read back without reading the rest; see [`StateStore::range_ranged`]).
@@ -375,7 +384,7 @@ impl StateStore {
     /// is stored as it is, so its leading bytes decide where it sorts: a ranged table's
     /// keys start with a key group (see [`Self::range_ranged`]).
     pub fn put_ranged(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
-        let rows = self.overlay.ranged.entry(table.to_string()).or_default();
+        let rows = ranged_of(&mut self.overlay.ranged, table);
         match rows.get_mut(&key) {
             // A row no checkpoint has seen is deleted by forgetting it: a delete marker
             // for it would be written, and every later read of its range would pass it.
@@ -401,7 +410,7 @@ impl StateStore {
             .as_ref()
             .and_then(|f| f.ranged.get(table))
             .is_some_and(|rows| rows.contains_key(&key));
-        let rows = self.overlay.ranged.entry(table.to_string()).or_default();
+        let rows = ranged_of(&mut self.overlay.ranged, table);
         match rows.get_mut(&key) {
             Some(pending) => pending.value = Some(value),
             None => {

@@ -1393,7 +1393,7 @@ impl WindowAggregate {
             let encoded = state::encode(&key)?;
             keys.push((key, encoded));
         }
-        let ids = self.load(keys.iter().map(|(key, encoded)| (key, encoded)), store, table)?;
+        let ids = self.load(keys.iter().map(|(_, encoded)| encoded), store, table)?;
         // Per key: its windows, and where its first kept row is.
         let mut windows_of = Vec::with_capacity(grouped.firsts.len());
         let mut state_of = Vec::with_capacity(grouped.firsts.len());
@@ -1506,11 +1506,11 @@ impl WindowAggregate {
         }
     }
 
-    /// The numbers of `keys` (values and encoding) in the cache, loading the ones that are
+    /// The numbers of `keys` (encoded) in the cache, loading the ones that are
     /// not in memory but in the store, in one read. `None` where a key has no windows.
     fn load<'a>(
         &mut self,
-        keys: impl Iterator<Item = (&'a Vec<ScalarValue>, &'a Vec<u8>)>,
+        keys: impl Iterator<Item = &'a Vec<u8>>,
         store: &StateStore,
         table: &str,
     ) -> Result<Vec<Option<u32>>> {
@@ -1518,7 +1518,7 @@ impl WindowAggregate {
         // The stored key is the key columns only: `key_types` has the window's too.
         let mut key_types = self.key_types.clone();
         key_types.remove(self.window_at);
-        let encoded: Vec<&Vec<u8>> = keys.map(|(_, encoded)| encoded).collect();
+        let encoded: Vec<&Vec<u8>> = keys.collect();
         // Borrowed apart from the cache, which the load fills.
         let mut cache = std::mem::replace(&mut self.cache, KeyedCache::new(0));
         let ids = load_entries(&mut cache, &encoded, store, table, |stored, row| {
@@ -1735,13 +1735,7 @@ impl WindowAggregate {
     /// without evaluating them: their timers are removed, and the key's other windows stay.
     pub fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
         self.cache.begin_batch();
-        let mut key_types = self.key_types.clone();
-        key_types.remove(self.window_at);
-        let keys = timers
-            .iter()
-            .map(|timer| Ok((state::decode(&timer.key, &key_types)?, timer.key.clone())))
-            .collect::<Result<Vec<_>>>()?;
-        let ids = self.load(keys.iter().map(|(key, encoded)| (key, encoded)), store, table)?;
+        let ids = self.load(timers.iter().map(|timer| &timer.key), store, table)?;
         let mut out = Vec::with_capacity(timers.len());
         for (timer, id) in timers.iter().zip(ids) {
             let id = id.ok_or_else(|| anyhow!("a window's timer has no window state"))?;
@@ -1968,7 +1962,7 @@ impl WindowGroupBy {
             let encoded = state::encode(&key)?;
             keys.push((key, encoded, prepared.end(first)));
         }
-        let loaded = self.load(keys.iter().map(|(key, encoded, _)| (key, encoded)), store, table)?;
+        let loaded = self.load(keys.iter().map(|(_, encoded, _)| encoded), store, table)?;
         let mut ids = Vec::with_capacity(keys.len());
         for ((key, encoded, end), id) in keys.into_iter().zip(loaded) {
             let id = match id {
@@ -1995,16 +1989,16 @@ impl WindowGroupBy {
         Ok(())
     }
 
-    /// The numbers of `keys` (values and encoding) in the cache, loading the ones that are
+    /// The numbers of `keys` (encoded) in the cache, loading the ones that are
     /// not in memory but in the store, in one read. `None` where a key has no group.
     fn load<'a>(
         &mut self,
-        keys: impl Iterator<Item = (&'a Vec<ScalarValue>, &'a Vec<u8>)>,
+        keys: impl Iterator<Item = &'a Vec<u8>>,
         store: &StateStore,
         table: &str,
     ) -> Result<Vec<Option<u32>>> {
         let state_types = self.aggregates.all_state_types()?;
-        let encoded: Vec<&Vec<u8>> = keys.map(|(_, encoded)| encoded).collect();
+        let encoded: Vec<&Vec<u8>> = keys.collect();
         // Borrowed apart from the cache, which the load fills.
         let mut cache = std::mem::replace(&mut self.cache, KeyedCache::new(0));
         let ids = load_entries(&mut cache, &encoded, store, table, |stored, row| {
@@ -2109,11 +2103,7 @@ impl WindowGroupBy {
     /// without evaluating them: their timers and stored rows are removed.
     pub fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
         self.cache.begin_batch();
-        let keys = timers
-            .iter()
-            .map(|timer| Ok((state::decode(&timer.key, &self.key_types)?, timer.key.clone())))
-            .collect::<Result<Vec<_>>>()?;
-        let ids = self.load(keys.iter().map(|(key, encoded)| (key, encoded)), store, table)?;
+        let ids = self.load(timers.iter().map(|timer| &timer.key), store, table)?;
         let mut out = Vec::with_capacity(timers.len());
         for (timer, id) in timers.iter().zip(ids) {
             let id = id.ok_or_else(|| anyhow!("a group's timer has no group state"))?;
