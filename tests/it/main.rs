@@ -53,7 +53,7 @@ pub(crate) fn timers(store: &koral::state::StateStore, insert: &str) -> Vec<i64>
                 .unwrap()
         })
         .map(|(key, _)| {
-            // A timer's key is its key group, then its due time with the sign bit flipped.
+            // A timer's key is its block, then its due time with the sign bit flipped.
             let time: [u8; 8] = key[2..10].try_into().expect("an 8-byte due time");
             (u64::from_be_bytes(time) ^ (1 << 63)) as i64
         })

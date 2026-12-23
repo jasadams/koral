@@ -143,6 +143,15 @@ async fn a_million_windows(closing: Closing) {
         "a step batch of {} rows",
         report.largest_step_batch
     );
+    // Every key has its one window and its total, each of one row.
+    for output in [&windows, &totals] {
+        let mut counts = BTreeMap::new();
+        for row in read_all(&client, output).await {
+            counts.insert(row["k"].as_str().unwrap().to_string(), row["n"].as_i64());
+        }
+        assert_eq!(counts.len(), rows, "a key for each row");
+        assert!(counts.values().all(|n| *n == Some(1)), "a count is wrong");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -516,4 +525,130 @@ async fn a_first_run_at_several_instances_reads_each_instance_its_own_timers() {
     let report = koral::run(job, &settings, stopped).await.unwrap();
     assert_eq!(report.keyed_rows.len(), 2, "{report:?}");
     assert_eq!(report.rows_written, 2 * KEYS as u64);
+}
+
+/// Records that `UNNEST` expands into many rows each: what reaches a keyed stage is taken a
+/// slice at a time, so its cache stays within the bound, for a `GROUP BY`, for windows and
+/// for a join of two results.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_that_unnest_multiplies_stay_within_the_bound() {
+    const RECORDS: usize = 3_000;
+    const ELEMENTS: usize = 100;
+    const CACHE: usize = 10_000;
+    let client = Client::new(&broker());
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    for from in (0..RECORDS).step_by(500) {
+        let records: Vec<Record> = (from..from + 500)
+            .map(|r| {
+                let tags: Vec<String> = (0..ELEMENTS).map(|e| format!("\"t{r}_{e}\"")).collect();
+                Record {
+                    offset: 0,
+                    timestamp: crate::now_ms(),
+                    key: None,
+                    value: Some(Bytes::from(format!(r#"{{"tags":[{}],"ts":{DAY0}}}"#, tags.join(",")))),
+                }
+            })
+            .collect();
+        client.produce(&input, 0, &records).await.unwrap();
+    }
+    let queries = [
+        ("GROUP BY", "INSERT INTO out SELECT tag, COUNT(*) FROM u GROUP BY tag;"),
+        (
+            "windows",
+            "CREATE VIEW w AS SELECT tag, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS n FROM u GROUP BY tag, w;
+             INSERT INTO out SELECT tag, n FROM w;",
+        ),
+        (
+            "a join",
+            "CREATE VIEW a AS SELECT tag, COUNT(*) AS n FROM u GROUP BY tag;
+             CREATE VIEW b AS SELECT tag, COUNT(*) AS n FROM u GROUP BY tag;
+             INSERT INTO out SELECT a.tag, b.n FROM a LEFT JOIN b ON b.tag = a.tag;",
+        ),
+    ];
+    for (what, query) in queries {
+        let output = topic("counts");
+        create_topic(&output, 1).await;
+        let script = format!(
+            "CREATE TABLE events (tags ARRAY<STRING> NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{}', 'scan.startup.mode' = 'earliest-offset',
+                     'scan.bounded.mode' = 'latest-offset');
+             {}
+             CREATE VIEW u AS SELECT UNNEST(tags) AS tag, ts FROM events;
+             {query}",
+            broker(),
+            sink("out", &output, "tag STRING, n BIGINT, PRIMARY KEY (tag) NOT ENFORCED"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = config(dir.path(), 3_600_000);
+        settings.cores = 1;
+        settings.group_cache = CACHE;
+        let job = koral::plan(&script).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let report = koral::run(job, &settings, stopped).await.unwrap();
+        assert_eq!(report.rows_read, RECORDS as u64, "{what}");
+        // A join's stage holds the groups of both sides.
+        let sides = if what == "a join" { 2 } else { 1 };
+        assert!(
+            report.most_groups_in_memory <= sides * (CACHE + SLICE),
+            "{what}: {} groups held",
+            report.most_groups_in_memory
+        );
+        let mut counts = BTreeMap::new();
+        for row in read_all(&client, &output).await {
+            counts.insert(row["tag"].as_str().unwrap().to_string(), row["n"].as_i64());
+        }
+        assert_eq!(counts.len(), RECORDS * ELEMENTS, "{what}");
+        assert!(counts.values().all(|n| *n == Some(1)), "{what}: a count is wrong");
+    }
+}
+
+static FIRST_STOP: AtomicBool = AtomicBool::new(false);
+
+fn wait_at_the_first_stop(point: &str) -> anyhow::Result<()> {
+    if point == "stopped" && !FIRST_STOP.swap(true, Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+/// An instance that stopped its input for a checkpoint, then ran what it had stored and
+/// heard no more, checkpoints again: the job does not stay marked as holding unfinished
+/// work, which would refuse a restart at another number of cores.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_input_that_has_run_is_checkpointed_though_nothing_more_arrives() {
+    const ROWS: usize = 30_000;
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("windows"));
+    create_topic(&input, 1).await;
+    create_topic(&output, 1).await;
+    // Rows that only open windows: nothing is written, and no window closes.
+    produce(&client, &input, ROWS, |i| i, |_| DAY0).await;
+    let script = windows_script(&input, &output).replace("'latest-offset'", "'unbounded'");
+    let dir = tempfile::tempdir().unwrap();
+    // Long enough that no checkpoint but the ones the stops ask for is taken while input
+    // is read: one asked for by the interval would be followed by another anyway.
+    let mut settings = config(dir.path(), 3_000);
+    settings.cores = 1;
+    settings.group_cache = 1_000;
+    // Room for the source to send everything while the first stop waits, so nothing is
+    // taken after a later checkpoint is asked for.
+    settings.channel_capacity = 64;
+    settings.hook = Some(wait_at_the_first_stop);
+    let job = koral::plan(&script).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
+    // Time for every row to be read and intervals to pass after it.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!running.is_finished(), "the job ended early");
+    running.abort();
+    let _ = running.await;
+    let store = koral::state::StateStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store.offsets().unwrap()["events"][&0],
+        ROWS as i64,
+        "the input was read"
+    );
+    assert_eq!(store.meta("koral/unfinished").unwrap().unwrap(), vec![0]);
 }

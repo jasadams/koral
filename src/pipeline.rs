@@ -38,7 +38,7 @@ use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
 use crate::step_sort::StepSort;
 use crate::timers::{DueReader, Timed, Timer};
-use crate::window::{self, WindowAggregate, WindowGroupBy};
+use crate::window::{self, Closes, WindowAggregate, WindowGroupBy};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
@@ -277,7 +277,7 @@ impl Rows {
             .collect()
     }
 
-    fn slice(&self, offset: usize, len: usize) -> Rows {
+    pub(crate) fn slice(&self, offset: usize, len: usize) -> Rows {
         Rows {
             batch: self.batch.slice(offset, len),
             times: self.times.as_ref().map(|t| t.slice(offset, len)),
@@ -2240,8 +2240,8 @@ impl Stage {
     /// Operator `i` as one whose work comes due by timers.
     fn timed(&mut self, i: usize) -> Result<&mut dyn Timed> {
         match &mut self.ops[i] {
-            Op::Window(window) => Ok(window),
-            Op::GroupBy(group) => Ok(group),
+            Op::Window(window) => Ok(&mut window.closing),
+            Op::GroupBy(group) => Ok(&mut group.closing),
             Op::Group(group) => Ok(group.as_mut()),
             _ => bail!("only an operator with timers is asked for them"),
         }
@@ -2347,23 +2347,23 @@ impl Stage {
     /// The work operator `i` makes due at `watermark`, taken but not evaluated.
     fn take_op(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<Taken>> {
         self.count_asked();
+        let table = self.op_table(i);
         let taken = match &mut self.ops[i] {
             Op::Window(window) => {
-                let closed = window.take_closed(watermark, store, &format!("window/{}/{i}", self.insert))?;
+                let closed = window.take_closed(watermark, store, &table)?;
                 if closed.is_empty() {
                     return Ok(None);
                 }
                 Taken::Closes(closed)
             }
             Op::GroupBy(group) => {
-                let closed = group.take_closed(watermark, store, &format!("window/{}/{i}", self.insert))?;
+                let closed = group.take_closed(watermark, store, &table)?;
                 if closed.is_empty() {
                     return Ok(None);
                 }
                 Taken::Closes(closed)
             }
             Op::Group(group) => {
-                let table = format!("group/{}/{i}", self.insert);
                 let timers = group.next_timers(watermark, usize::MAX, store, &table)?;
                 let due = group.dues(timers)?;
                 if due.is_empty() {
@@ -3233,7 +3233,7 @@ impl Stage {
                         // together gives the same rows in the same order (see
                         // [`closes_merge`]): take it now, and emit and run it after the
                         // batch's rows, with the batch's other closes.
-                        let table = format!("window/{}/{i}", self.insert);
+                        let table = self.op_table(i);
                         let closed = match &mut self.ops[i] {
                             Op::Window(w) => w.take_closed(watermark, store, &table)?,
                             Op::GroupBy(g) => g.take_closed(watermark, store, &table)?,
@@ -3282,8 +3282,8 @@ impl Stage {
         let mut due = 0;
         for op in &self.ops[start..self.stage_end] {
             due += match op {
-                Op::Window(w) => w.closing_count(watermark, limit - due, store)?,
-                Op::GroupBy(g) => g.closing_count(watermark, limit - due, store)?,
+                Op::Window(w) => w.closing.due_count(watermark, limit - due, store)?,
+                Op::GroupBy(g) => g.closing.due_count(watermark, limit - due, store)?,
                 _ => 0,
             };
             if due == limit {
@@ -3305,8 +3305,8 @@ impl Stage {
     /// operators after it.
     fn own_close(&self, i: usize) -> i64 {
         match &self.ops[i] {
-            Op::Window(w) => w.next_close(),
-            Op::GroupBy(g) => g.next_close(),
+            Op::Window(w) => w.closing.next_close(),
+            Op::GroupBy(g) => g.closing.next_close(),
             _ => i64::MAX,
         }
     }
@@ -3321,7 +3321,7 @@ impl Stage {
         judged: &[i64],
         store: &mut StateStore,
     ) -> Result<usize> {
-        let table = format!("window/{}/{i}", self.insert);
+        let table = self.op_table(i);
         match &mut self.ops[i] {
             Op::Window(w) => w.add_run(prepared, run, judged, store, &table),
             Op::GroupBy(g) => g.add_run(prepared, run, store, &table).map(|()| 0),
@@ -3339,8 +3339,8 @@ impl Stage {
         for i in start..self.stage_end {
             let table = self.op_table(i);
             match &mut self.ops[i] {
-                Op::Window(w) => w.refresh_due(watermark, store, &table)?,
-                Op::GroupBy(g) => g.refresh_due(watermark, store, &table)?,
+                Op::Window(w) => w.closing.refresh_due(watermark, store, &table)?,
+                Op::GroupBy(g) => g.closing.refresh_due(watermark, store, &table)?,
                 _ => {}
             }
         }
@@ -3352,8 +3352,8 @@ impl Stage {
         self.ops[start.min(self.stage_end)..self.stage_end]
             .iter()
             .filter_map(|op| match op {
-                Op::Window(w) => Some(w.next_close()),
-                Op::GroupBy(g) => Some(g.next_close()),
+                Op::Window(w) => Some(w.closing.next_close()),
+                Op::GroupBy(g) => Some(g.closing.next_close()),
                 _ => None,
             })
             .min()
@@ -3415,8 +3415,8 @@ impl Stage {
         let groups = keygroup::range(index, parallelism);
         for op in &mut self.ops {
             match op {
-                Op::Window(w) => w.set_key_groups(groups.clone()),
-                Op::GroupBy(g) => g.set_key_groups(groups.clone()),
+                Op::Window(w) => w.closing.set_key_groups(groups.clone()),
+                Op::GroupBy(g) => g.closing.set_key_groups(groups.clone()),
                 Op::Group(g) => g.set_key_groups(groups.clone()),
                 _ => {}
             }
@@ -3630,11 +3630,11 @@ impl Stage {
             let table = self.group_table(i);
             match &mut self.ops[i] {
                 Op::Window(w) => {
-                    w.restore(store, &key)?;
+                    w.closing.restore(store, &key)?;
                     w.resume_arrivals(next_arrival);
                 }
                 Op::GroupBy(g) => {
-                    g.restore(store, &key)?;
+                    g.closing.restore(store, &key)?;
                     g.resume_arrivals(next_arrival);
                 }
                 Op::Group(g) => {
@@ -5935,7 +5935,7 @@ mod tests {
             unreachable!()
         };
         // One refill for each buffer of timers, and a little over.
-        let reads = window.timer_store_reads();
+        let reads = window.closing.store_reads();
         assert!(
             (1..=8).contains(&reads),
             "{reads} reads of the stored timers at {CLOSE_POINTS} close points"

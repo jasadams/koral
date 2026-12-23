@@ -48,9 +48,10 @@ pub struct JobConfig {
     pub checkpoint_interval: Duration,
     /// The state store's tuning settings; see the type for what one not given means.
     pub state_store: crate::state::options::StateStoreOptions,
-    /// Keys of a continuously updated GROUP BY, or of a window, kept in memory, and at most
-    /// changed since the last checkpoint; the rest stay in the state store. Divided among
-    /// the instances of a stage that runs on every core (at least one each).
+    /// The keys of a continuously updated GROUP BY, or of a window, that are kept in
+    /// memory, and that may change between two checkpoints; the rest stay in the state
+    /// store. Divided among the instances of a stage that runs on every core (at least one
+    /// each).
     pub group_cache: usize,
     /// How many cores the job may use: the chunks of one fetch decoded at once, the source
     /// instances (and so the first stage's instances), the instances of keyed stages and

@@ -33,9 +33,10 @@ const PRODUCE_BATCH_BYTES: usize = 512 * 1024;
 const READER_FETCH_WAIT: Duration = Duration::from_millis(500);
 /// Decoded batches a source partition's reader may hold ahead of its instance.
 const READER_AHEAD: usize = 2;
-/// The most rows of a fetch its instance takes at once: its caches are bounded between
-/// batches, so this bounds what one batch adds to them.
-const SLICE_ROWS: usize = 10_000;
+/// The most rows of a fetch its instance takes at once, and the most a keyed instance is
+/// sent in one message: its caches are bounded between messages, so this bounds what one
+/// adds to them, however many rows `UNNEST` makes of one.
+pub(crate) const SLICE_ROWS: usize = 10_000;
 /// Batches an instance may hand a sink before its writer catches up.
 const SINK_CHANNEL: usize = 4;
 

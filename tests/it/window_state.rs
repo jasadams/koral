@@ -1,5 +1,5 @@
 //! Window state stored by key under its key group: aggregate state round trips, the
-//! serial order keys closing together keeps, only changed keys are rewritten, and the
+//! order keys closing together come out in, only changed keys are rewritten, and the
 //! old whole-snapshot format is refused.
 
 use crate::windows::{MIN, SOURCE, advance, pipeline, rows};

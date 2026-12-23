@@ -81,3 +81,38 @@ async fn a_group_by_over_windows_by_time_alone_restarts_with_its_groups_open() {
     let got = stopped_then_closed(query, &[0, 1, 2], &[3, 4, 120]).await;
     assert_eq!(got, rows(&[("00:00", 5), ("02:00", 1)]));
 }
+
+/// Its closes feed a result on another key, so the step sorts the closed windows, whose
+/// keys are empty.
+#[tokio::test]
+async fn keyless_windows_grouped_by_their_counts_restart_open_and_close() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("totals"));
+    create_topic(&input, 1).await;
+    create_topic(&output, 1).await;
+    let script = |bounded: &str| {
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+             CREATE TABLE out (n BIGINT, c BIGINT, PRIMARY KEY (n) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW h AS SELECT TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS n FROM events GROUP BY w;
+             INSERT INTO out SELECT n, COUNT(*) AS c FROM h GROUP BY n;",
+            b = broker()
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    produce_json(&client, &input, &events(&[0, 1, 2])).await;
+    run_then_stop(&script(""), dir.path(), 3).await;
+    assert!(read_all(&client, &output).await.is_empty(), "the window is still open");
+    produce_json(&client, &input, &events(&[3, 4, 120])).await;
+    run_bounded(&script(", 'scan.bounded.mode' = 'latest-offset'"), dir.path()).await;
+    let mut counts = std::collections::BTreeMap::new();
+    for row in read_all(&client, &output).await {
+        counts.insert(row["n"].as_i64().unwrap(), row["c"].as_i64().unwrap());
+    }
+    // One window of five rows, and one of one.
+    assert_eq!(counts, [(1, 1), (5, 1)].into());
+}

@@ -515,6 +515,9 @@ impl KeyedInstance {
     fn release(&self, run: &mut Run) {
         if run.holding {
             run.holding = false;
+            // What ran since the checkpoint that stored it is in no checkpoint yet, though
+            // it may have written no row: one is due, or the job stays marked unfinished.
+            self.wires.dirty();
             if self.wires.flags.backlog.fetch_sub(1, Ordering::AcqRel) == 1 {
                 self.wires.event(Event::CaughtUp);
             }

@@ -819,6 +819,99 @@ fn closing(watermark: i64) -> i64 {
     watermark.saturating_add(1)
 }
 
+/// When an operator's open windows close: its timers, and the key groups they are of.
+pub(crate) struct Closing {
+    /// In fjall, made when first needed.
+    timers: Option<Timers>,
+    /// The key groups this instance owns, whose timers are its own.
+    key_groups: RangeInclusive<usize>,
+}
+
+impl Default for Closing {
+    /// The only instance, which owns every key group.
+    fn default() -> Self {
+        Closing {
+            timers: None,
+            key_groups: 0..=MAX_KEY_GROUPS - 1,
+        }
+    }
+}
+
+impl Closing {
+    /// Own the key groups `groups`: the timers of others in the table are not this
+    /// instance's. Set before any row or restore.
+    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
+        self.key_groups = groups;
+    }
+
+    /// Find where the windows are: fill the timer buffer with the earliest timers of the
+    /// owned key groups. No window state is loaded.
+    pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
+        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
+        Ok(())
+    }
+
+    /// The lowest watermark that may close a window.
+    pub fn next_close(&self) -> i64 {
+        self.timers
+            .as_ref()
+            .and_then(Timers::next)
+            .map_or(i64::MAX, |end| end.saturating_sub(1))
+    }
+
+    /// How many windows `watermark` closes, counting no further than `limit`. Call
+    /// [`Timed::refresh_due`] with it first.
+    pub fn due_count(&self, watermark: i64, limit: usize, store: &StateStore) -> Result<usize> {
+        self.timers
+            .as_ref()
+            .map_or(Ok(0), |timers| timers.due_count(store, closing(watermark), limit))
+    }
+
+    /// How many times the stored timers have been read; exists only in tests.
+    #[cfg(test)]
+    pub fn store_reads(&self) -> u64 {
+        self.timers.as_ref().map_or(0, Timers::store_reads)
+    }
+}
+
+impl Timed for Closing {
+    fn timers(&mut self, table: &str) -> &mut Timers {
+        self.timers
+            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
+    }
+
+    fn due_by(&mut self, watermark: i64) -> i64 {
+        closing(watermark)
+    }
+}
+
+/// A window operator, whose windows close by timers.
+pub(crate) trait Closes {
+    fn closing(&mut self) -> &mut Closing;
+
+    /// Take the windows `timers` name (from [`Timed::next_timers`]) out of the open windows,
+    /// without evaluating them: their timers are removed, and the rows of keys left with
+    /// none are deleted.
+    fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>>;
+
+    /// Take every window whose end the watermark has reached, without evaluating them.
+    fn take_closed(&mut self, watermark: i64, store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
+        if self.closing().next_close() > watermark {
+            return Ok(Vec::new());
+        }
+        // Read and take a bounded number at a time: the closes are all returned together,
+        // but nothing read to make them is held for all of them at once.
+        let mut out = Vec::new();
+        loop {
+            let timers = self.closing().next_timers(watermark, CLOSE_READ, store, table)?;
+            if timers.is_empty() {
+                return Ok(out);
+            }
+            out.extend(self.take_timers(&timers, store, table)?);
+        }
+    }
+}
+
 /// `GROUP BY keys, SESSION(...)` or `TUMBLE(...)`.
 pub struct WindowAggregate {
     kind: WindowKind,
@@ -830,11 +923,8 @@ pub struct WindowAggregate {
     /// The keys whose windows are in memory, by encoded key, and those changed since the
     /// last checkpoint: opened, changed or closed. A checkpoint writes exactly these.
     cache: KeyedCache<Vec<u8>, KeyWindows>,
-    /// When each open window closes, in fjall (made when first needed, for the table the
-    /// windows are stored in).
-    timers: Option<Timers>,
-    /// The key groups this instance owns, whose timers are its own.
-    key_groups: RangeInclusive<usize>,
+    /// When each open one closes.
+    pub(crate) closing: Closing,
     /// The bytes of the deletes written for closed windows since the last checkpoint.
     deleted_bytes: u64,
     /// Row format of the keys, made when the first batch arrives.
@@ -1124,10 +1214,8 @@ pub struct WindowGroupBy {
     /// The groups in memory, by encoded key, and those changed since the last
     /// checkpoint: opened, changed or closed.
     cache: KeyedCache<Vec<u8>, GroupState>,
-    /// When each open group closes, in fjall (made when first needed).
-    timers: Option<Timers>,
-    /// The key groups this instance owns, whose timers are its own.
-    key_groups: RangeInclusive<usize>,
+    /// When each open one closes.
+    pub(crate) closing: Closing,
     /// The bytes of the deletes written for closed windows since the last checkpoint.
     deleted_bytes: u64,
     /// Row format of the keys, made when the first batch arrives.
@@ -1267,14 +1355,46 @@ fn load_entries<V>(
     Ok(ids)
 }
 
-impl Timed for WindowAggregate {
-    fn timers(&mut self, table: &str) -> &mut Timers {
-        self.timers
-            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
+impl Closes for WindowAggregate {
+    fn closing(&mut self) -> &mut Closing {
+        &mut self.closing
     }
 
-    fn due_by(&mut self, watermark: i64) -> i64 {
-        closing(watermark)
+    fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
+        self.cache.begin_batch();
+        let ids = self.load(timers.iter().map(|timer| &timer.key), store, table)?;
+        let mut out = Vec::with_capacity(timers.len());
+        for (timer, id) in timers.iter().zip(ids) {
+            let id = id.ok_or_else(|| anyhow!("a window's timer has no window state"))?;
+            let entry = self.cache.get_mut(id);
+            // A key's windows are disjoint and kept in start order, so their ends are in
+            // order too.
+            let at = entry
+                .windows
+                .binary_search_by_key(&timer.due, |w| w.end)
+                .map_err(|_| anyhow!("a window's timer names a window the key does not have"))?;
+            let w = entry.windows.remove(at);
+            let mut row = entry.key.clone();
+            row.insert(self.window_at, window_value(w.start, w.end));
+            let emptied = entry.windows.is_empty();
+            if emptied {
+                self.cache.remove(id);
+                let stored = stored_key(&timer.key);
+                self.deleted_bytes += stored.len() as u64;
+                store.put_ranged(table, stored, None);
+            } else {
+                self.cache.touch(id);
+            }
+            self.closing
+                .timers(table)
+                .remove(store, timer.group, &timer.key, timer.due);
+            out.push(Closed {
+                end: timer.due,
+                row,
+                accumulators: w.accumulators,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -1303,8 +1423,7 @@ impl WindowAggregate {
             aggregates,
             schema,
             cache: KeyedCache::new(CACHE_GROUPS),
-            timers: None,
-            key_groups: 0..=MAX_KEY_GROUPS - 1,
+            closing: Closing::default(),
             deleted_bytes: 0,
             converter: None,
             key_types,
@@ -1497,7 +1616,7 @@ impl WindowAggregate {
     /// end that went away or came is touched.
     fn reschedule(&mut self, store: &mut StateStore, table: &str, encoded: &[u8], old: &[i64], new: &[i64]) {
         let group = key_group_of_encoded(encoded);
-        let timers = self.timers(table);
+        let timers = self.closing.timers(table);
         for end in old.iter().filter(|end| !new.contains(end)) {
             timers.remove(store, group, encoded, *end);
         }
@@ -1682,28 +1801,6 @@ impl WindowAggregate {
         })
     }
 
-    /// How many windows `watermark` closes, counting no further than `limit`. Call
-    /// [`Timed::refresh_due`] with it first.
-    pub(crate) fn closing_count(&self, watermark: i64, limit: usize, store: &StateStore) -> Result<usize> {
-        self.timers
-            .as_ref()
-            .map_or(Ok(0), |timers| timers.due_count(store, closing(watermark), limit))
-    }
-
-    /// How many times its stored timers have been read; exists only in tests.
-    #[cfg(test)]
-    pub(crate) fn timer_store_reads(&self) -> u64 {
-        self.timers.as_ref().map_or(0, Timers::store_reads)
-    }
-
-    /// The lowest watermark that may close a window.
-    pub fn next_close(&self) -> i64 {
-        self.timers
-            .as_ref()
-            .and_then(Timers::next)
-            .map_or(i64::MAX, |end| end.saturating_sub(1))
-    }
-
     /// Where the window column is among the emitted rows.
     pub fn window_output(&self) -> usize {
         self.window_at
@@ -1729,60 +1826,6 @@ impl WindowAggregate {
     /// their keys before it runs them.
     pub fn emitted(&self, closed: &mut [Closed]) -> Result<(RecordBatch, Int64Array)> {
         emitted_rows(&self.schema, closed)
-    }
-
-    /// Take the windows `timers` name (from [`Timed::next_timers`]) out of the open windows,
-    /// without evaluating them: their timers are removed, and the key's other windows stay.
-    pub fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
-        self.cache.begin_batch();
-        let ids = self.load(timers.iter().map(|timer| &timer.key), store, table)?;
-        let mut out = Vec::with_capacity(timers.len());
-        for (timer, id) in timers.iter().zip(ids) {
-            let id = id.ok_or_else(|| anyhow!("a window's timer has no window state"))?;
-            let entry = self.cache.get_mut(id);
-            // A key's windows are disjoint and kept in start order, so their ends are in
-            // order too.
-            let at = entry
-                .windows
-                .binary_search_by_key(&timer.due, |w| w.end)
-                .map_err(|_| anyhow!("a window's timer names a window the key does not have"))?;
-            let w = entry.windows.remove(at);
-            let mut row = entry.key.clone();
-            row.insert(self.window_at, window_value(w.start, w.end));
-            let emptied = entry.windows.is_empty();
-            if emptied {
-                self.cache.remove(id);
-                let stored = stored_key(&timer.key);
-                self.deleted_bytes += stored.len() as u64;
-                store.put_ranged(table, stored, None);
-            } else {
-                self.cache.touch(id);
-            }
-            self.timers(table).remove(store, timer.group, &timer.key, timer.due);
-            out.push(Closed {
-                end: timer.due,
-                row,
-                accumulators: w.accumulators,
-            });
-        }
-        Ok(out)
-    }
-
-    /// Take every window whose end the watermark has reached, without evaluating them.
-    pub fn take_closed(&mut self, watermark: i64, store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
-        if self.next_close() > watermark {
-            return Ok(Vec::new());
-        }
-        // Read and take a bounded number at a time: the closes are all returned together,
-        // but nothing read to make them is held for all of them at once.
-        let mut out = Vec::new();
-        loop {
-            let timers = self.next_timers(watermark, CLOSE_READ, store, table)?;
-            if timers.is_empty() {
-                return Ok(out);
-            }
-            out.extend(self.take_timers(&timers, store, table)?);
-        }
     }
 
     /// Evaluate and emit the windows [`Self::take_closed`] returned.
@@ -1820,19 +1863,6 @@ impl WindowAggregate {
         Ok(written)
     }
 
-    /// Own the key groups `groups`: the timers of others in the table are not this
-    /// instance's. Set before any row or restore.
-    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
-        self.key_groups = groups;
-    }
-
-    /// Find where they are: fill the timer buffer with the earliest timers of the owned key
-    /// groups. No window state is loaded.
-    pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
-        Ok(())
-    }
-
     /// Changed keys are at half the cache or more: a checkpoint is due.
     pub fn over_capacity(&self) -> bool {
         self.cache.over_capacity()
@@ -1853,14 +1883,32 @@ impl WindowAggregate {
     }
 }
 
-impl Timed for WindowGroupBy {
-    fn timers(&mut self, table: &str) -> &mut Timers {
-        self.timers
-            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
+impl Closes for WindowGroupBy {
+    fn closing(&mut self) -> &mut Closing {
+        &mut self.closing
     }
 
-    fn due_by(&mut self, watermark: i64) -> i64 {
-        closing(watermark)
+    fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
+        self.cache.begin_batch();
+        let ids = self.load(timers.iter().map(|timer| &timer.key), store, table)?;
+        let mut out = Vec::with_capacity(timers.len());
+        for (timer, id) in timers.iter().zip(ids) {
+            let id = id.ok_or_else(|| anyhow!("a group's timer has no group state"))?;
+            let group = self.cache.remove(id);
+            ensure!(group.end == timer.due, "a group's timer is not at its window's end");
+            let stored = stored_key(&timer.key);
+            self.deleted_bytes += stored.len() as u64;
+            store.put_ranged(table, stored, None);
+            self.closing
+                .timers(table)
+                .remove(store, timer.group, &timer.key, timer.due);
+            out.push(Closed {
+                end: group.end,
+                row: group.key,
+                accumulators: group.accumulators,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -1887,8 +1935,7 @@ impl WindowGroupBy {
             aggregates,
             schema,
             cache: KeyedCache::new(CACHE_GROUPS),
-            timers: None,
-            key_groups: 0..=MAX_KEY_GROUPS - 1,
+            closing: Closing::default(),
             deleted_bytes: 0,
             converter: None,
             key_types,
@@ -1969,7 +2016,8 @@ impl WindowGroupBy {
                 Some(id) => id,
                 None => {
                     let accumulators = self.aggregates.accumulators()?;
-                    self.timers(table)
+                    self.closing
+                        .timers(table)
                         .put(store, key_group_of_encoded(&encoded), &encoded, end);
                     self.cache.insert(encoded, GroupState { key, end, accumulators })
                 }
@@ -2006,22 +2054,6 @@ impl WindowGroupBy {
         });
         self.cache = cache;
         ids
-    }
-
-    /// How many windows `watermark` closes, counting no further than `limit`. Call
-    /// [`Timed::refresh_due`] with it first.
-    pub(crate) fn closing_count(&self, watermark: i64, limit: usize, store: &StateStore) -> Result<usize> {
-        self.timers
-            .as_ref()
-            .map_or(Ok(0), |timers| timers.due_count(store, closing(watermark), limit))
-    }
-
-    /// The lowest watermark that may close a window.
-    pub fn next_close(&self) -> i64 {
-        self.timers
-            .as_ref()
-            .and_then(Timers::next)
-            .map_or(i64::MAX, |end| end.saturating_sub(1))
     }
 
     /// Where the window column is among the emitted rows.
@@ -2099,46 +2131,6 @@ impl WindowGroupBy {
         emitted_rows(&self.schema, closed)
     }
 
-    /// Take the groups `timers` name (from [`Timed::next_timers`]) out of the open groups,
-    /// without evaluating them: their timers and stored rows are removed.
-    pub fn take_timers(&mut self, timers: &[Timer], store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
-        self.cache.begin_batch();
-        let ids = self.load(timers.iter().map(|timer| &timer.key), store, table)?;
-        let mut out = Vec::with_capacity(timers.len());
-        for (timer, id) in timers.iter().zip(ids) {
-            let id = id.ok_or_else(|| anyhow!("a group's timer has no group state"))?;
-            let group = self.cache.remove(id);
-            ensure!(group.end == timer.due, "a group's timer is not at its window's end");
-            let stored = stored_key(&timer.key);
-            self.deleted_bytes += stored.len() as u64;
-            store.put_ranged(table, stored, None);
-            self.timers(table).remove(store, timer.group, &timer.key, timer.due);
-            out.push(Closed {
-                end: group.end,
-                row: group.key,
-                accumulators: group.accumulators,
-            });
-        }
-        Ok(out)
-    }
-
-    /// Take every group whose window the watermark has reached, without evaluating them.
-    pub fn take_closed(&mut self, watermark: i64, store: &mut StateStore, table: &str) -> Result<Vec<Closed>> {
-        if self.next_close() > watermark {
-            return Ok(Vec::new());
-        }
-        // Read and take a bounded number at a time: the closes are all returned together,
-        // but nothing read to make them is held for all of them at once.
-        let mut out = Vec::new();
-        loop {
-            let timers = self.next_timers(watermark, CLOSE_READ, store, table)?;
-            if timers.is_empty() {
-                return Ok(out);
-            }
-            out.extend(self.take_timers(&timers, store, table)?);
-        }
-    }
-
     /// Evaluate and emit the groups [`Self::take_closed`] returned.
     pub fn emit(&self, closed: Vec<Closed>) -> Result<Option<(RecordBatch, Int64Array)>> {
         emit_closed(&self.schema, closed)
@@ -2166,19 +2158,6 @@ impl WindowGroupBy {
         // Saved entries beyond the capacity leave.
         self.cache.begin_batch();
         Ok(written)
-    }
-
-    /// Own the key groups `groups`: the timers of others in the table are not this
-    /// instance's. Set before any row or restore.
-    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
-        self.key_groups = groups;
-    }
-
-    /// Find where they are: fill the timer buffer with the earliest timers of the owned key
-    /// groups. No window state is loaded.
-    pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
-        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
-        Ok(())
     }
 
     /// Changed keys are at half the cache or more: a checkpoint is due.

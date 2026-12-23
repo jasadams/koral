@@ -22,7 +22,7 @@
 //! checkpoint: the timers table stays the only record of what is due.
 
 use crate::state::{StateStore, key_hash};
-use crate::timers::Timer;
+use crate::timers::{Timer, flip, unflip};
 use anyhow::{Result, anyhow, ensure};
 
 /// How many scratch keys one read takes.
@@ -87,7 +87,7 @@ fn row_of(result: &[u8], tag: u32, timer: &Timer) -> (Vec<u8>, Vec<u8>) {
     let mut key = Vec::with_capacity(result.len() + cut.len() + 12);
     escape(&mut key, result);
     key.extend_from_slice(&tag.to_be_bytes());
-    key.extend_from_slice(&(timer.due as u64 ^ (1 << 63)).to_be_bytes());
+    key.extend_from_slice(&flip(timer.due));
     key.extend_from_slice(&(timer.group as u16).to_be_bytes());
     key.extend_from_slice(cut);
     if cut.len() == timer.key.len() {
@@ -99,12 +99,13 @@ fn row_of(result: &[u8], tag: u32, timer: &Timer) -> (Vec<u8>, Vec<u8>) {
 
 fn timer_of(row: &[u8], value: &[u8]) -> Result<(u32, Timer)> {
     let rest = &row[result_len(row)?..];
-    ensure!(rest.len() > 14, "a scratch row is too short");
+    // A tag, a due time, a key group, and a key that may be empty.
+    ensure!(rest.len() >= 14, "a scratch row is too short");
     let tag = u32::from_be_bytes(rest[..4].try_into().expect("four bytes"));
     let rest = &rest[4..];
-    let due = u64::from_be_bytes(rest[..8].try_into().expect("eight bytes")) ^ (1 << 63);
+    let due = unflip(rest[..8].try_into().expect("eight bytes"));
     let timer = Timer {
-        due: due as i64,
+        due,
         group: u16::from_be_bytes([rest[8], rest[9]]) as usize,
         key: if value.is_empty() {
             rest[10..].to_vec()
@@ -261,6 +262,19 @@ mod tests {
             assert_eq!(untagged(sort.next(&store, 1)), many);
             sort.finish(&store).unwrap();
             assert!(store.scan_scratch("t", &[], 10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_empty_key_of_a_window_with_no_key_sorts_held_and_through_the_store() {
+        for limit in [0, HELD] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = StateStore::open(dir.path()).unwrap();
+            let mut sort = StepSort::holding("t".to_string(), limit);
+            let rows = [timer(5, 7, b""), timer(3, 7, b"")];
+            sort.add(&store, 0, rows.iter().map(|t| (&b"r"[..], t))).unwrap();
+            assert_eq!(untagged(sort.next(&store, 1)), vec![timer(3, 7, b""), timer(5, 7, b"")]);
+            sort.finish(&store).unwrap();
         }
     }
 

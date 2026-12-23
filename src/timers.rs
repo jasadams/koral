@@ -57,11 +57,11 @@ pub fn table_of(table: &str) -> String {
     format!("{table}/timers")
 }
 
-fn flip(due: i64) -> [u8; 8] {
+pub(crate) fn flip(due: i64) -> [u8; 8] {
     (due as u64 ^ (1 << 63)).to_be_bytes()
 }
 
-fn unflip(bytes: [u8; 8]) -> i64 {
+pub(crate) fn unflip(bytes: [u8; 8]) -> i64 {
     (u64::from_be_bytes(bytes) ^ (1 << 63)) as i64
 }
 

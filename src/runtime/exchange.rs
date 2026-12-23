@@ -9,10 +9,27 @@
 //! idleness) goes to every instance, in its place among the rows.
 
 use super::{Item, Wires};
+use crate::connector::SLICE_ROWS;
 use crate::group::Router;
 use crate::pipeline::{Msg, Rows};
 use anyhow::{Result, bail};
 use crossbeam_channel::Sender;
+
+/// `rows` in slices of at most [`SLICE_ROWS`], in order: what a keyed instance takes at
+/// once.
+fn slices(rows: Rows) -> impl Iterator<Item = Rows> {
+    let total = rows.batch.num_rows();
+    let count = total.div_ceil(SLICE_ROWS).max(1);
+    let mut rows = Some(rows);
+    (0..count).map(move |i| {
+        if count == 1 {
+            return rows.take().expect("taken once");
+        }
+        let at = i * SLICE_ROWS;
+        let rows = rows.as_ref().expect("kept while there are several");
+        rows.slice(at, SLICE_ROWS.min(total - at))
+    })
+}
 
 /// Split `rows` between `owners` instances by their key groups.
 fn split_rows(router: &Router, rows: Rows, owners: usize) -> Result<Vec<Option<Rows>>> {
@@ -78,6 +95,14 @@ impl Exchange {
         if messages.is_empty() {
             return Ok(());
         }
+        // A batch may have more rows than it was read as (`UNNEST`), so it is cut here.
+        let messages: Vec<Msg> = messages
+            .into_iter()
+            .flat_map(|message| match message {
+                Msg::Rows(rows) => slices(rows).map(Msg::Rows).collect(),
+                other => vec![other],
+            })
+            .collect();
         let owners = self.targets.len();
         // One instance gets everything, as it did before there were several; N = 1 does
         // not hash keys either.
@@ -195,10 +220,14 @@ impl JoinSourceOut {
     }
 
     /// Send one batch's side-tagged messages: each side's messages in their order, with
-    /// all directly-fed sides' messages for a join instance in one item.
+    /// all directly-fed sides' messages for a join instance in one item. A side with more
+    /// rows than a slice (`UNNEST`) makes several items, the `n`th holding the `n`th slice
+    /// of each side.
     pub(crate) fn send_batch(&mut self, wires: &Wires, messages: Vec<(usize, Vec<Msg>)>) -> Result<()> {
         let owners = self.join_targets.len();
-        let mut parts: Vec<Vec<(usize, Msg)>> = (0..owners).map(|_| Vec::new()).collect();
+        // The items, in the order they are sent, each with one part for each instance.
+        let mut items: Vec<Vec<Vec<(usize, Msg)>>> = Vec::new();
+        let empty = || (0..owners).map(|_| Vec::new()).collect::<Vec<_>>();
         for (side, side_messages) in messages {
             if side_messages.is_empty() {
                 continue;
@@ -206,16 +235,24 @@ impl JoinSourceOut {
             match &mut self.sides[side] {
                 SourceSide::Stage(exchange) => exchange.send(wires, side_messages)?,
                 SourceSide::Join(router) => {
+                    let mut at = 0;
                     for message in side_messages {
                         match message {
                             Msg::Rows(rows) => {
-                                if owners == 1 {
-                                    parts[0].push((side, Msg::Rows(rows)));
-                                    continue;
-                                }
-                                for (owner, part) in split_rows(router, rows, owners)?.into_iter().enumerate() {
-                                    if let Some(part) = part {
-                                        parts[owner].push((side, Msg::Rows(part)));
+                                for slice in slices(rows) {
+                                    if items.len() <= at {
+                                        items.push(empty());
+                                    }
+                                    let parts = &mut items[at];
+                                    at += 1;
+                                    if owners == 1 {
+                                        parts[0].push((side, Msg::Rows(slice)));
+                                        continue;
+                                    }
+                                    for (owner, part) in split_rows(router, slice, owners)?.into_iter().enumerate() {
+                                        if let Some(part) = part {
+                                            parts[owner].push((side, Msg::Rows(part)));
+                                        }
                                     }
                                 }
                             }
@@ -223,6 +260,11 @@ impl JoinSourceOut {
                                 if owners == 0 {
                                     bail!("a join side's message has no join instance to go to");
                                 }
+                                if items.is_empty() {
+                                    items.push(empty());
+                                }
+                                // After the side's rows so far.
+                                let parts = &mut items[at.saturating_sub(1)];
                                 for part in parts.iter_mut() {
                                     part.push((side, other.copy_of_a_watermark_message()?));
                                 }
@@ -232,9 +274,11 @@ impl JoinSourceOut {
                 }
             }
         }
-        for (owner, part) in parts.into_iter().enumerate() {
-            if !part.is_empty() {
-                wires.send(&self.join_targets[owner], Item::Sides(part))?;
+        for parts in items {
+            for (owner, part) in parts.into_iter().enumerate() {
+                if !part.is_empty() {
+                    wires.send(&self.join_targets[owner], Item::Sides(part))?;
+                }
             }
         }
         Ok(())
