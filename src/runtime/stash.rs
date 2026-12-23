@@ -23,15 +23,29 @@ const UPDATES: u8 = 7;
 const SIDES: u8 = 8;
 const RESUME: u8 = 9;
 
+fn put_rows(out: &mut Vec<u8>, rows: &Rows) -> Result<()> {
+    put_batch(out, &rows.batch)?;
+    put_i64s(out, rows.times.as_ref())?;
+    put_i64s(out, rows.watermarks.as_ref())?;
+    put_i64s(out, rows.judged.as_ref())?;
+    Ok(())
+}
+
+fn get_rows(input: &mut &[u8]) -> Result<Rows> {
+    Ok(Rows {
+        batch: get_batch(input)?,
+        times: get_i64s(input)?,
+        watermarks: get_i64s(input)?,
+        judged: get_i64s(input)?,
+    })
+}
+
 pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match message {
         Msg::Rows(rows) => {
             out.push(ROWS);
-            put_batch(&mut out, &rows.batch)?;
-            put_i64s(&mut out, rows.times.as_ref())?;
-            put_i64s(&mut out, rows.watermarks.as_ref())?;
-            put_i64s(&mut out, rows.judged.as_ref())?;
+            put_rows(&mut out, rows)?;
         }
         Msg::Mark(watermark) => {
             out.push(MARK);
@@ -64,10 +78,7 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
         Msg::Resume { at, rows } => {
             out.push(RESUME);
             out.extend_from_slice(&(*at as u32).to_le_bytes());
-            put_batch(&mut out, &rows.batch)?;
-            put_i64s(&mut out, rows.times.as_ref())?;
-            put_i64s(&mut out, rows.watermarks.as_ref())?;
-            put_i64s(&mut out, rows.judged.as_ref())?;
+            put_rows(&mut out, rows)?;
         }
         Msg::Updates(updates) => {
             out.push(UPDATES);
@@ -90,12 +101,7 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
 pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
     let input = &mut bytes;
     Ok(match take(input, 1)?[0] {
-        ROWS => Msg::Rows(Rows {
-            batch: get_batch(input)?,
-            times: get_i64s(input)?,
-            watermarks: get_i64s(input)?,
-            judged: get_i64s(input)?,
-        }),
+        ROWS => Msg::Rows(get_rows(input)?),
         MARK => Msg::Mark(get_i64(input)?),
         REWIND => Msg::Rewind(get_i64(input)?),
         REACH => Msg::Reach {
@@ -115,12 +121,7 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
         }
         RESUME => Msg::Resume {
             at: u32::from_le_bytes(take(input, 4)?.try_into()?) as usize,
-            rows: Rows {
-                batch: get_batch(input)?,
-                times: get_i64s(input)?,
-                watermarks: get_i64s(input)?,
-                judged: get_i64s(input)?,
-            },
+            rows: get_rows(input)?,
         },
         UPDATES => Msg::Updates(Updates::decode(input)?),
         SIDES => {

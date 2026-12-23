@@ -807,6 +807,11 @@ impl Pipeline {
         self.stages[depth].work_of(op, timers, store)
     }
 
+    /// Whether a step has begun and not ended.
+    pub(crate) fn step_begun(&self) -> bool {
+        self.step.is_some()
+    }
+
     /// Begin a step to `watermark`: the stages set their watermarks and tell the stages
     /// after them. `before` is what a stage before this pipeline's gated on, or `None`
     /// when none did. Returns the watermark the step began from, `None` if no stage here

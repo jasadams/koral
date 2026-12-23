@@ -65,6 +65,33 @@ fn ranged_of<'a>(ranged: &'a mut RangedRows, table: &str) -> &'a mut BTreeMap<Ve
     ranged.get_mut(table).expect("made above")
 }
 
+/// The values of `keys` as the next checkpoint would leave them, in the caller's order:
+/// what `pending` says of a key (`Some(None)` for a delete), and `committed` for the keys
+/// it says nothing of, read at once.
+fn layered(
+    keys: &[Vec<u8>],
+    pending: impl Fn(&Vec<u8>) -> Option<Option<Vec<u8>>>,
+    committed: impl FnOnce(&[&[u8]]) -> Result<Vec<Option<Vec<u8>>>>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut missing: Vec<&[u8]> = Vec::new();
+    let mut missing_at = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        match pending(key) {
+            Some(value) => out.push(value),
+            None => {
+                out.push(None);
+                missing.push(key);
+                missing_at.push(i);
+            }
+        }
+    }
+    for (i, value) in missing_at.into_iter().zip(committed(&missing)?) {
+        out[i] = value;
+    }
+    Ok(out)
+}
+
 /// What an instance has written since its last checkpoint: ordinary state-table rows
 /// and the rows of its ranged tables (whose leading bytes are a key group, so a range of
 /// them is read back without reading the rest; see [`StateStore::cursor_ranged`]).
@@ -318,26 +345,16 @@ impl StateStore {
     pub fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
         let written = self.overlay.rows.get(table);
         let frozen = self.frozen.as_ref().and_then(|f| f.rows.get(table));
-        let mut out = Vec::with_capacity(keys.len());
-        let mut missing: Vec<&[u8]> = Vec::new();
-        let mut missing_at = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            match written
-                .and_then(|t| t.get(key))
-                .or_else(|| frozen.and_then(|t| t.get(key)))
-            {
-                Some(value) => out.push(value.clone()),
-                None => {
-                    out.push(None);
-                    missing.push(key);
-                    missing_at.push(i);
-                }
-            }
-        }
-        for (i, value) in missing_at.into_iter().zip(self.engine.get_many(table, &missing)?) {
-            out[i] = value;
-        }
-        Ok(out)
+        layered(
+            keys,
+            |key| {
+                written
+                    .and_then(|t| t.get(key))
+                    .or_else(|| frozen.and_then(|t| t.get(key)))
+                    .cloned()
+            },
+            |missing| self.engine.get_many(table, missing),
+        )
     }
 
     /// Start recording `put` writes, so that [`Self::undo_journal`] can take them back,
@@ -463,29 +480,16 @@ impl StateStore {
             .fetch_add(keys.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let written = self.overlay.ranged.get(table);
         let frozen = self.frozen.as_ref().and_then(|f| f.ranged.get(table));
-        let mut out = Vec::with_capacity(keys.len());
-        let mut missing: Vec<&[u8]> = Vec::new();
-        let mut missing_at = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            match written
-                .and_then(|t| t.get(key))
-                .or_else(|| frozen.and_then(|t| t.get(key)))
-            {
-                Some(pending) => out.push(pending.value.clone()),
-                None => {
-                    out.push(None);
-                    missing.push(key);
-                    missing_at.push(i);
-                }
-            }
-        }
-        for (i, value) in missing_at
-            .into_iter()
-            .zip(self.engine.get_ranged_many(table, &missing)?)
-        {
-            out[i] = value;
-        }
-        Ok(out)
+        layered(
+            keys,
+            |key| {
+                written
+                    .and_then(|t| t.get(key))
+                    .or_else(|| frozen.and_then(|t| t.get(key)))
+                    .map(|pending| pending.value.clone())
+            },
+            |missing| self.engine.get_ranged_many(table, missing),
+        )
     }
 
     /// The rows of a ranged table whose key is at least `from` and below `to` (no upper

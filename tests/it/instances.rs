@@ -88,3 +88,59 @@ async fn windows_and_what_groups_them_give_the_same_rows_at_one_instance_and_at_
     assert_eq!(results[0].1[0].len(), 3 * KEYS);
     assert_eq!(results[1].0, results[0].0);
 }
+
+/// A `GROUP BY` over a window's results, fed by one instance, writes a window's sum while
+/// the job runs, as soon as a later row closes it: at one core as at four.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_by_over_windows_writes_while_the_job_runs_at_one_core_and_at_four() {
+    let client = Client::new(&broker());
+    for cores in [1, 4] {
+        let (input, output) = (topic("events"), topic("sums"));
+        create_topic(&input, 1).await;
+        create_topic(&output, 1).await;
+        let script = format!(
+            "CREATE TABLE events (k STRING NOT NULL, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset');
+             CREATE TABLE out (s TIMESTAMP(3), n BIGINT) WITH ('connector' = 'kafka', 'topic' = '{output}',
+               'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+             INSERT INTO out SELECT w.start, SUM(n) FROM w GROUP BY w;",
+            b = broker()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = config(dir.path(), 100);
+        settings.cores = cores;
+        let job = koral::plan(&script).await.unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
+        let rows = |minute: i64, keys: &[&str]| -> Vec<serde_json::Value> {
+            keys.iter()
+                .map(|k| json!({"k": k, "ts": crate::kafka::iso(DAY0 + minute * MINUTE)}))
+                .collect()
+        };
+        // Three rows of minute 0, then two of each later minute, each pair closing what
+        // came before it.
+        produce_json(&client, &input, &rows(0, &["a", "b", "c"])).await;
+        for minute in 1..4 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            produce_json(&client, &input, &rows(minute, &["a", "b"])).await;
+        }
+        let started = std::time::Instant::now();
+        let sums = loop {
+            let sums: Vec<i64> = read_all(&client, &output)
+                .await
+                .iter()
+                .map(|row| row["n"].as_i64().unwrap())
+                .collect();
+            if sums.len() >= 3 || started.elapsed() > std::time::Duration::from_secs(20) {
+                break sums;
+            }
+            assert!(!running.is_finished(), "the job ended early");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert_eq!(sums, [3, 2, 2], "{cores} cores, with the last minute still open");
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+    }
+}

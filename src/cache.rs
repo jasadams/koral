@@ -38,6 +38,9 @@ pub struct KeyedCache<K, V> {
     /// The entries changed since the last checkpoint. A number may be in it whose entry
     /// has left memory since.
     dirty: Vec<u32>,
+    /// By number: whether it is in `dirty`, which lists each once however often its
+    /// entry leaves and another takes the number.
+    listed: Vec<bool>,
     /// How many entries in memory are changed.
     changed: usize,
     /// The unchanged entries' list: the least and most recently used.
@@ -54,6 +57,7 @@ impl<K: Hash + Eq + Clone, V> KeyedCache<K, V> {
             free: Vec::new(),
             ids: HashMap::default(),
             dirty: Vec::new(),
+            listed: Vec::new(),
             changed: 0,
             oldest: NONE,
             newest: NONE,
@@ -99,6 +103,7 @@ impl<K: Hash + Eq + Clone, V> KeyedCache<K, V> {
             }
             None => {
                 self.entries.push(Some(entry));
+                self.listed.push(false);
                 (self.entries.len() - 1) as u32
             }
         };
@@ -168,7 +173,9 @@ impl<K: Hash + Eq + Clone, V> KeyedCache<K, V> {
             self.unlink(id);
             self.entry(id).dirty = true;
             self.changed += 1;
-            self.dirty.push(id);
+            if !std::mem::replace(&mut self.listed[id as usize], true) {
+                self.dirty.push(id);
+            }
         }
     }
 
@@ -176,6 +183,9 @@ impl<K: Hash + Eq + Clone, V> KeyedCache<K, V> {
     /// longer marked as changed: the caller writes them all.
     pub fn take_dirty(&mut self) -> Vec<u32> {
         let mut dirty = std::mem::take(&mut self.dirty);
+        for &id in &dirty {
+            self.listed[id as usize] = false;
+        }
         dirty.retain(|&id| match self.entries[id as usize].as_mut() {
             Some(entry) if entry.dirty => {
                 entry.dirty = false;
@@ -283,5 +293,24 @@ mod tests {
         assert!(cache.take_dirty().is_empty());
         cache.begin_batch();
         assert_eq!(cache.len(), 4);
+    }
+
+    /// Entries that are changed, removed and replaced again and again between two
+    /// checkpoints take no more room than the entries there are at once.
+    #[test]
+    fn a_number_reused_many_times_is_listed_once() {
+        let mut cache: KeyedCache<u32, &str> = KeyedCache::new(4);
+        cache.begin_batch();
+        for key in 0..1_000 {
+            let id = cache.insert(key, "x");
+            cache.touch(id);
+            cache.remove(id);
+        }
+        assert_eq!(cache.dirty.len(), 1);
+        let id = cache.insert(1_000, "y");
+        cache.touch(id);
+        assert_eq!(cache.take_dirty(), vec![id]);
+        cache.touch(id);
+        assert_eq!(cache.take_dirty(), vec![id], "it is listed again after a checkpoint");
     }
 }

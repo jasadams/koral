@@ -1624,22 +1624,24 @@ impl WindowAggregate {
         table: &str,
     ) -> Result<Vec<Option<u32>>> {
         let state_types = self.aggregates.all_state_types()?;
-        // The stored key is the key columns only: `key_types` has the window's too.
-        let mut key_types = self.key_types.clone();
-        key_types.remove(self.window_at);
+        let key_types = self.stored_key_types();
         let encoded: Vec<&Vec<u8>> = keys.collect();
-        // Borrowed apart from the cache, which the load fills.
-        let mut cache = std::mem::replace(&mut self.cache, KeyedCache::new(0));
-        let ids = load_entries(&mut cache, &encoded, store, table, |stored, row| {
-            self.decode_row(stored, row, &key_types, &state_types)
-        });
-        self.cache = cache;
-        ids
+        let aggregates = &self.aggregates;
+        load_entries(&mut self.cache, &encoded, store, table, |stored, row| {
+            Self::decode_row(aggregates, stored, row, &key_types, &state_types)
+        })
+    }
+
+    /// The types of a stored key's columns: the key's, without the window's place in it.
+    fn stored_key_types(&self) -> Vec<DataType> {
+        let mut types = self.key_types.clone();
+        types.remove(self.window_at);
+        types
     }
 
     /// A key's windows from its stored row under `stored`.
     fn decode_row(
-        &self,
+        aggregates: &Aggregates,
         stored: &[u8],
         row: &[u8],
         key_types: &[DataType],
@@ -1657,7 +1659,7 @@ impl WindowAggregate {
             windows.push(Open {
                 start,
                 end,
-                accumulators: self.aggregates.restore(&state)?,
+                accumulators: aggregates.restore(&state)?,
             });
         }
         ensure!(bytes.is_empty(), "window state of a key is longer than it says");
@@ -1667,8 +1669,7 @@ impl WindowAggregate {
     /// The closes `timers` name, as copies, leaving the windows open and nothing loaded
     /// into the cache: a step reads their result keys before it takes them.
     pub(crate) fn peek_timers(&mut self, timers: &[Timer], store: &StateStore, table: &str) -> Result<Vec<Closed>> {
-        let mut key_types = self.key_types.clone();
-        key_types.remove(self.window_at);
+        let key_types = self.stored_key_types();
         let state_types = self.aggregates.all_state_types()?;
         // The keys not in memory, each read and decoded once however many of its windows
         // these timers name.
@@ -1683,7 +1684,7 @@ impl WindowAggregate {
         let mut loaded = Vec::with_capacity(stored.len());
         for (stored, row) in stored.iter().zip(store.get_ranged_many(table, &stored)?) {
             let row = row.ok_or_else(|| anyhow!("a window's timer has no window state"))?;
-            let key = self.decode_row(stored, &row, &key_types, &state_types)?;
+            let key = Self::decode_row(&self.aggregates, stored, &row, &key_types, &state_types)?;
             let ends: Vec<i64> = key.windows.iter().map(|w| w.end).collect();
             let windows: Vec<Option<Open>> = key.windows.into_iter().map(Some).collect();
             loaded.push((key.key, ends, windows));
@@ -2043,13 +2044,10 @@ impl WindowGroupBy {
     ) -> Result<Vec<Option<u32>>> {
         let state_types = self.aggregates.all_state_types()?;
         let encoded: Vec<&Vec<u8>> = keys.collect();
-        // Borrowed apart from the cache, which the load fills.
-        let mut cache = std::mem::replace(&mut self.cache, KeyedCache::new(0));
-        let ids = load_entries(&mut cache, &encoded, store, table, |stored, row| {
-            self.decode_row(stored, row, &state_types)
-        });
-        self.cache = cache;
-        ids
+        let (aggregates, key_types) = (&self.aggregates, &self.key_types);
+        load_entries(&mut self.cache, &encoded, store, table, |stored, row| {
+            Self::decode_row(aggregates, key_types, stored, row, &state_types)
+        })
     }
 
     /// Where the window column is among the emitted rows.
@@ -2058,9 +2056,15 @@ impl WindowGroupBy {
     }
 
     /// A group from its stored row under `stored`.
-    fn decode_row(&self, stored: &[u8], row: &[u8], state_types: &[DataType]) -> Result<GroupState> {
+    fn decode_row(
+        aggregates: &Aggregates,
+        key_types: &[DataType],
+        stored: &[u8],
+        row: &[u8],
+        state_types: &[DataType],
+    ) -> Result<GroupState> {
         let mut bytes = row;
-        let key = key_from_value(&mut bytes, &self.key_types)?;
+        let key = key_from_value(&mut bytes, key_types)?;
         check_stored_key(stored, &row[..row.len() - bytes.len()])?;
         let end = read_u64(&mut bytes)? as i64;
         let state = read_states(&mut bytes, state_types)?;
@@ -2068,7 +2072,7 @@ impl WindowGroupBy {
         Ok(GroupState {
             key,
             end,
-            accumulators: self.aggregates.restore(&state)?,
+            accumulators: aggregates.restore(&state)?,
         })
     }
 
@@ -2076,10 +2080,16 @@ impl WindowGroupBy {
     /// into the cache: a step reads their result keys before it takes them.
     pub(crate) fn peek_timers(&mut self, timers: &[Timer], store: &StateStore, table: &str) -> Result<Vec<Closed>> {
         let state_types = self.aggregates.all_state_types()?;
-        let stored: Vec<Vec<u8>> = timers.iter().map(|timer| stored_key(&timer.key)).collect();
+        // The groups not in memory, read at once: each timer is another group.
+        let stored: Vec<Vec<u8>> = timers
+            .iter()
+            .filter(|timer| self.cache.id_of(&timer.key).is_none())
+            .map(|timer| stored_key(&timer.key))
+            .collect();
         let rows = store.get_ranged_many(table, &stored)?;
+        let mut read = stored.iter().zip(rows);
         let mut out = Vec::with_capacity(timers.len());
-        for ((timer, stored), row) in timers.iter().zip(stored).zip(rows) {
+        for timer in timers {
             // The cache holds what the store does not yet.
             let group = match self.cache.id_of(&timer.key) {
                 Some(id) => {
@@ -2092,8 +2102,9 @@ impl WindowGroupBy {
                     }
                 }
                 None => {
+                    let (stored, row) = read.next().expect("one read for each group not in memory");
                     let row = row.ok_or_else(|| anyhow!("a group's timer has no group state"))?;
-                    self.decode_row(&stored, &row, &state_types)?
+                    Self::decode_row(&self.aggregates, &self.key_types, stored, &row, &state_types)?
                 }
             };
             out.push(Closed {

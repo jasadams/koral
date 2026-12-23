@@ -636,6 +636,13 @@ impl KeyedInstance {
                         .receive(Msg::Advance { watermark, before }, &mut self.store)?;
                     self.emit(&out, run)?;
                 } else {
+                    // The advance is run whether or not a mark ahead of its rows has
+                    // already set the stage's watermark there: a step begun from the
+                    // stage's own watermark would find nothing to do, and what `watermark`
+                    // closes would wait for a later one.
+                    if !self.segment.is_join() && !self.segment.step_begun() {
+                        self.segment.begin_step(watermark, Some(before), &mut self.store)?;
+                    }
                     self.run_step(watermark, run)?;
                 }
             }

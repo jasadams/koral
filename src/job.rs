@@ -161,7 +161,7 @@ pub async fn run(job: Job, config: &JobConfig, stop: watch::Receiver<bool>) -> R
     let store = Arc::new(Store::open(&config.state_dir, &config.state_store)?);
     let restored = store.offsets()?;
     let format = check_store_format(&store, &restored)?;
-    // A checkpoint holding a parked step is recovered at its own parallelism first (so
+    // A checkpoint holding a parked step or unrun input is recovered at its own parallelism first (so
     // every instance gets back its own stash and step), checkpointed, and then the job is
     // rebuilt at the parallelism asked for.
     if format.unfinished
