@@ -49,7 +49,7 @@ use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
 use datafusion::prelude::SessionContext;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::{Range, RangeInclusive};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// The version of the stored window format, kept with the checkpoint: state in another
 /// format is refused, not misread. 1: open windows by key, under their key group and key
@@ -61,11 +61,15 @@ pub const STATE_FORMAT: &str = "3";
 
 /// The type of a window column: `STRUCT<start TIMESTAMP(3), end TIMESTAMP(3)>`.
 pub fn window_type() -> DataType {
-    let ts = DataType::Timestamp(TimeUnit::Millisecond, None);
-    DataType::Struct(Fields::from(vec![
-        Field::new("start", ts.clone(), false),
-        Field::new("end", ts, false),
-    ]))
+    // Built once: every window value made or read takes it.
+    static TYPE: LazyLock<DataType> = LazyLock::new(|| {
+        let ts = DataType::Timestamp(TimeUnit::Millisecond, None);
+        DataType::Struct(Fields::from(vec![
+            Field::new("start", ts.clone(), false),
+            Field::new("end", ts, false),
+        ]))
+    });
+    TYPE.clone()
 }
 
 /// `SESSION(gap)` and `TUMBLE(size)` as placeholders DataFusion can plan; Koral turns a

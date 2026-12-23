@@ -31,7 +31,6 @@ use crate::keygroup::MAX_KEY_GROUPS;
 use crate::state::StateStore;
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
-use std::iter::Peekable;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
 
@@ -71,19 +70,22 @@ fn unflip(bytes: [u8; 8]) -> i64 {
 /// just after it.
 const MAX_ORDERED: usize = 65_000;
 
-/// A timer's rank, which its place among all timers is: its store key without the block,
-/// `[due][key group][key]`. With it, the row's value.
-fn ranked(group: usize, due: i64, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// The store key of the timer of `key` due at `due`, and the row's value: the key is the
+/// block, then the timer's *rank*, `[due][key group][key]`, which is its place among all
+/// timers. One allocation, as every timer set or removed makes it.
+fn store_row(group: usize, due: i64, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let cut = &key[..key.len().min(MAX_ORDERED)];
-    let mut rank = Vec::with_capacity(10 + cut.len());
-    rank.extend_from_slice(&flip(due));
-    rank.extend_from_slice(&(group as u16).to_be_bytes());
-    rank.extend_from_slice(cut);
-    if cut.len() == key.len() {
-        return (rank, Vec::new());
+    let long = cut.len() < key.len();
+    let mut row = Vec::with_capacity(12 + cut.len() + if long { 16 } else { 0 });
+    row.extend_from_slice(&((group / BLOCK_GROUPS) as u16).to_be_bytes());
+    row.extend_from_slice(&flip(due));
+    row.extend_from_slice(&(group as u16).to_be_bytes());
+    row.extend_from_slice(cut);
+    if !long {
+        return (row, Vec::new());
     }
-    rank.extend_from_slice(&crate::state::key_hash(key));
-    (rank, key.to_vec())
+    row.extend_from_slice(&crate::state::key_hash(key));
+    (row, key.to_vec())
 }
 
 /// The store key of the timer of rank `rank` in block `block`.
@@ -166,7 +168,8 @@ impl Timers {
         self.horizon = (rows.len() == room)
             .then(|| rows.last().map(|(rank, _)| rank.clone()))
             .flatten();
-        self.buffer.extend(rows);
+        // They are in order and after all that is held: built and joined in one pass.
+        self.buffer.append(&mut BTreeMap::from_iter(rows));
         Ok(())
     }
 
@@ -186,7 +189,7 @@ impl Timers {
         }
         #[cfg(test)]
         self.store_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut blocks: Vec<Peekable<_>> = Vec::new();
+        let mut blocks = Vec::new();
         for block in self.groups.start() / BLOCK_GROUPS..=self.groups.end() / BLOCK_GROUPS {
             let mut from = stored_in(block, after.unwrap_or_default());
             if after.is_some() {
@@ -204,31 +207,30 @@ impl Timers {
                     Ok((key, _)) => key.len() < 12 || owned.contains(&group_of(&key[2..])),
                     Err(_) => true,
                 });
-            blocks.push(rows.peekable());
+            blocks.push(rows);
+        }
+        // Each block's next timer, taken from it and not yet given out.
+        let mut heads = Vec::with_capacity(blocks.len());
+        for rows in &mut blocks {
+            heads.push(rows.next().transpose()?);
         }
         while out.len() < limit {
-            // The block whose next timer is the earliest; an error is taken at once.
-            let mut first: Option<(usize, Vec<u8>)> = None;
-            for (i, rows) in blocks.iter_mut().enumerate() {
-                match rows.peek() {
-                    Some(Ok((key, _))) => {
-                        if first.as_ref().is_none_or(|(_, best)| key[2..] < best[2..]) {
-                            first = Some((i, key.clone()));
-                        }
+            // The block whose next timer is the earliest.
+            let mut first: Option<(usize, &[u8])> = None;
+            for (i, head) in heads.iter().enumerate() {
+                if let Some((key, _)) = head {
+                    // A block, a rank's due time and key group, and a key that may be empty.
+                    ensure!(key.len() >= 12, "a stored timer is too short");
+                    if first.is_none_or(|(_, best)| key[2..] < *best) {
+                        first = Some((i, &key[2..]));
                     }
-                    Some(Err(_)) => {
-                        first = Some((i, Vec::new()));
-                        break;
-                    }
-                    None => {}
                 }
             }
             let Some((i, _)) = first else {
                 break;
             };
-            let (mut key, value) = blocks[i].next().expect("a row was seen")?;
-            // A block, a rank's due time and key group, and a key that may be empty.
-            ensure!(key.len() >= 12, "a stored timer is too short");
+            let next = blocks[i].next().transpose()?;
+            let (mut key, value) = std::mem::replace(&mut heads[i], next).expect("a head was seen");
             key.drain(..2);
             out.push((key, value));
         }
@@ -280,12 +282,15 @@ impl Timers {
             self.groups.contains(&group),
             "a timer of a key group this operator does not own"
         );
-        let (rank, value) = ranked(group, due, key);
-        store.insert_ranged(&self.table, stored_in(group / BLOCK_GROUPS, &rank), value.clone());
-        if self.horizon.as_ref().is_some_and(|horizon| rank > *horizon) {
+        let (row, value) = store_row(group, due, key);
+        // A timer past the horizon stays in the store alone, and takes no copy.
+        let buffered = self.horizon.as_ref().is_none_or(|horizon| row[2..] <= horizon[..]);
+        if !buffered {
+            store.insert_ranged(&self.table, row, value);
             return;
         }
-        self.buffer.insert(rank, value);
+        self.buffer.insert(row[2..].to_vec(), value.clone());
+        store.insert_ranged(&self.table, row, value);
         if self.buffer.len() > self.capacity {
             self.buffer.pop_last();
             self.horizon = self.buffer.last_key_value().map(|(rank, _)| rank.clone());
@@ -294,9 +299,9 @@ impl Timers {
 
     /// Remove the timer of `key` due at `due`.
     pub fn remove(&mut self, store: &mut StateStore, group: usize, key: &[u8], due: i64) {
-        let (rank, _) = ranked(group, due, key);
-        store.put_ranged(&self.table, stored_in(group / BLOCK_GROUPS, &rank), None);
-        self.buffer.remove(&rank);
+        let (row, _) = store_row(group, due, key);
+        self.buffer.remove(&row[2..]);
+        store.put_ranged(&self.table, row, None);
     }
 
     /// Move a key's timer from `old` to `new` (either may be absent).
@@ -394,8 +399,9 @@ impl DueReader {
             .take(max)
         {
             out.push(decode(rank, value));
-            last = Some(rank.clone());
+            last = Some(rank);
         }
+        let mut last = last.cloned();
         if out.len() < max
             && let Some(horizon) = &timers.horizon
             && due_of(horizon) <= self.watermark
