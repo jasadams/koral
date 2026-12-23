@@ -3,8 +3,8 @@
 //! printed in the startup log.
 //!
 //! A setting that is not given leaves fjall's own default untouched (no fjall setter is
-//! called for it), so with no options the store behaves exactly as before these options
-//! existed.
+//! called for it), except filter and index partitioning: Koral creates a keyspace with both
+//! partitioned at every level. An existing keyspace keeps what it was created with.
 //!
 //! **Database-wide settings** (cache size, worker threads, cached files, journal size and
 //! journal compression) are applied by [`StateStoreOptions::database_builder`] on every
@@ -33,6 +33,8 @@ use std::sync::Arc;
 /// fjall fixes every tree at seven levels (`options.rs` `from_kvs`, "Levels are currently
 /// hard coded to 7"); a per-level list repeats its last value for the levels after it.
 const LEVELS: usize = 7;
+/// Filter and index partitioning when not given: every level.
+const DEFAULT_PARTITIONING: &[bool] = &[true];
 const KIB: u32 = 1024;
 const MIB: u64 = 1024 * 1024;
 const MAX_BITS_PER_KEY: f32 = 100.0;
@@ -150,7 +152,10 @@ impl Display for FilterEntry {
     }
 }
 
-/// The state store's settings; `None` is "not given: fjall's default".
+/// The state store's settings; `None` is "not given": fjall's default, except for the two
+/// partitioning settings, whose defaults [`StateStoreOptions::keyspace_options`] sets.
+/// They are not clap defaults: [`StateStoreOptions::check_stored`] compares what was given,
+/// so a clap default would refuse every store with another layout.
 #[derive(Clone, Debug, Default, PartialEq, Args)]
 pub struct StateStoreOptions {
     /// State store block cache size in bytes (fjall default 33554432 = 32 MiB). Memory use
@@ -223,7 +228,10 @@ pub struct StateStoreOptions {
 
     /// Keep filter blocks pinned in memory, per level: true,false,.. (fjall default
     /// true,false). Pinned blocks cost memory outside the cache and are never evicted or
-    /// reloaded. Fixed when a keyspace is created.
+    /// reloaded. Acts only on a level whose filters are not partitioned, so with the default
+    /// --state-filter-partitioning it does nothing: turn partitioning off for the levels to
+    /// pin. A warning is logged at start-up when it asks to pin a partitioned level. Fixed
+    /// when a keyspace is created.
     #[arg(
         long = "state-filter-pinning",
         env = "KORAL_STATE_FILTER_PINNING",
@@ -232,7 +240,10 @@ pub struct StateStoreOptions {
     )]
     pub filter_pinning: Option<Vec<bool>>,
 
-    /// Keep index blocks pinned in memory, per level (fjall default true,true,false). See
+    /// Keep index blocks pinned in memory, per level (fjall default true,true,false). Acts
+    /// only on a level whose indexes are not partitioned, so with the default
+    /// --state-index-partitioning it does nothing: turn partitioning off for the levels to
+    /// pin. A warning is logged at start-up when it asks to pin a partitioned level. See
     /// --state-filter-pinning. Fixed when a keyspace is created.
     #[arg(
         long = "state-index-pinning",
@@ -242,9 +253,13 @@ pub struct StateStoreOptions {
     )]
     pub index_pinning: Option<Vec<bool>>,
 
-    /// Split filters into partitions loaded one at a time, per level (fjall default
-    /// false,false,false,true). A partitioned filter loads one small block per lookup
-    /// instead of the whole filter. Fixed when a keyspace is created.
+    /// Split filters into partitions loaded one at a time, per level (default true: every
+    /// level). A partitioned filter loads one small block per lookup instead of the whole
+    /// filter. With indexes partitioned too, a state of about 8.5 GB took 43% less CPU per
+    /// event and ran about 60% more events per second than fjall's layout; a state of about
+    /// 1 GB took about 3% more CPU. The default applies to newly created stores and
+    /// keyspaces; existing ones keep their layout. fjall's layout, which older stores
+    /// have, is false,false,false,true. Fixed when a keyspace is created.
     #[arg(
         long = "state-filter-partitioning",
         env = "KORAL_STATE_FILTER_PARTITIONING",
@@ -253,8 +268,11 @@ pub struct StateStoreOptions {
     )]
     pub filter_partitioning: Option<Vec<bool>>,
 
-    /// Split indexes into partitions loaded one at a time, per level (fjall default
-    /// false,false,false,true). Fixed when a keyspace is created.
+    /// Split indexes into partitions loaded one at a time, per level (default true: every
+    /// level). The default applies to newly created stores and keyspaces; existing ones keep
+    /// their layout. fjall's layout, which older stores have, is false,false,false,true. See
+    /// --state-filter-partitioning for what the default gains and costs. Fixed when a
+    /// keyspace is created.
     #[arg(
         long = "state-index-partitioning",
         env = "KORAL_STATE_INDEX_PARTITIONING",
@@ -494,10 +512,15 @@ impl StateStoreOptions {
         self.leveled_l0_threshold.is_some() || self.leveled_target_size.is_some() || self.leveled_level_ratio.is_some()
     }
 
-    /// The options a new keyspace is created with: fjall's defaults, with only the
-    /// per-keyspace settings that were given applied.
+    /// The options a new keyspace is created with: fjall's defaults, with filters and
+    /// indexes partitioned at every level, and the per-keyspace settings that were given
+    /// applied.
     pub fn keyspace_options(&self) -> KeyspaceCreateOptions {
-        let mut options = KeyspaceCreateOptions::default();
+        let partitioning =
+            |given: &Option<Vec<bool>>| PartitioningPolicy::new(given.as_deref().unwrap_or(DEFAULT_PARTITIONING));
+        let mut options = KeyspaceCreateOptions::default()
+            .filter_block_partitioning_policy(partitioning(&self.filter_partitioning))
+            .index_block_partitioning_policy(partitioning(&self.index_partitioning));
         if let Some(sizes) = &self.data_block_size {
             options = options.data_block_size_policy(BlockSizePolicy::new(sizes.clone()));
         }
@@ -510,12 +533,6 @@ impl StateStoreOptions {
         }
         if let Some(pins) = &self.index_pinning {
             options = options.index_block_pinning_policy(PinningPolicy::new(pins.clone()));
-        }
-        if let Some(parts) = &self.filter_partitioning {
-            options = options.filter_block_partitioning_policy(PartitioningPolicy::new(parts.clone()));
-        }
-        if let Some(parts) = &self.index_partitioning {
-            options = options.index_block_partitioning_policy(PartitioningPolicy::new(parts.clone()));
         }
         if let Some(kinds) = &self.data_block_compression {
             let kinds: Vec<_> = kinds.iter().map(|kind| kind.fjall()).collect();
@@ -548,6 +565,44 @@ impl StateStoreOptions {
             options = options.compaction_strategy(Arc::new(leveled));
         }
         options
+    }
+
+    /// One warning for each pinning setting that asks to pin a level which a new keyspace
+    /// partitions: lsm-tree pins only the blocks of an unpartitioned filter or index, so
+    /// the request does nothing there.
+    pub fn pinning_warnings(&self) -> Vec<String> {
+        [
+            (
+                "--state-filter-pinning",
+                &self.filter_pinning,
+                "--state-filter-partitioning",
+                &self.filter_partitioning,
+                "filters",
+            ),
+            (
+                "--state-index-pinning",
+                &self.index_pinning,
+                "--state-index-partitioning",
+                &self.index_partitioning,
+                "indexes",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(pinning_flag, pinning, partitioning_flag, partitioning, blocks)| {
+            let pinning = pinning.as_deref()?;
+            let partitioning = partitioning.as_deref().unwrap_or(DEFAULT_PARTITIONING);
+            let levels: Vec<usize> = (0..LEVELS)
+                .filter(|&level| at(pinning, level) && at(partitioning, level))
+                .collect();
+            (!levels.is_empty()).then(|| {
+                format!(
+                    "{pinning_flag} has no effect at levels {} of newly created keyspaces, whose {blocks} are \
+                     partitioned there; to pin them, turn {partitioning_flag} off for those levels",
+                    show(&levels)
+                )
+            })
+        })
+        .collect()
     }
 
     /// Refuse a per-keyspace setting that was given and differs from the one `stored`

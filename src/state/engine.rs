@@ -210,6 +210,9 @@ impl Engine {
     pub fn open(dir: &Path, options: &StateStoreOptions) -> Result<Engine> {
         options.validate()?;
         tracing::info!("state store options: {options}");
+        for warning in options.pinning_warnings() {
+            tracing::warn!("{warning}");
+        }
         let redb = dir.join(REDB);
         if redb
             .try_exists()
@@ -673,13 +676,13 @@ mod tests {
         }
     }
 
-    fn commit(engine: &Engine, rows: &Rows) {
+    pub(super) fn commit(engine: &Engine, rows: &Rows) {
         let offsets = Offsets::new();
         let layouts = HashMap::new();
         engine.commit(&changes(rows, &offsets, &layouts, &[])).unwrap();
     }
 
-    fn one_row(table: &str, key: &[u8], value: &[u8]) -> Rows {
+    pub(super) fn one_row(table: &str, key: &[u8], value: &[u8]) -> Rows {
         HashMap::from([(table.to_string(), HashMap::from([(key.to_vec(), Some(value.to_vec()))]))])
     }
 

@@ -46,7 +46,7 @@ pub struct JobConfig {
     /// Where checkpoints are kept. A job resumes from the checkpoint found here.
     pub state_dir: PathBuf,
     pub checkpoint_interval: Duration,
-    /// The state store's tuning settings: fjall's defaults for every one not given.
+    /// The state store's tuning settings; see the type for what one not given means.
     pub state_store: crate::state::options::StateStoreOptions,
     /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
     /// changed since the last checkpoint; the rest stay in the state store. Divided among
