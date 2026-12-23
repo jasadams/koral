@@ -58,34 +58,61 @@ fn slow_commits(point: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A million windows that close at once, by one watermark step at the end of the input or
-/// by one row that moves the watermark past them, and a `GROUP BY` of the same million
-/// keys, while every checkpoint is slow to commit: no instance holds more groups than its
-/// cache and one slice, more pending rows than three times the cache and what one slice or
-/// chunk adds, or closes more than a chunk at a time.
-async fn a_million_windows(closing_row: bool) {
+/// How a test closes its million windows.
+#[derive(Clone, Copy, PartialEq)]
+enum Closing {
+    /// By one watermark step at the end of the input.
+    Step,
+    /// By one row, which closes them all.
+    Row,
+    /// By two hundred rows of one batch, each closing fewer windows than a chunk holds.
+    Rows,
+}
+
+/// A million windows, and a `GROUP BY` of the same million keys, while every checkpoint is
+/// slow to commit: no instance holds more groups than its cache and one slice, more pending
+/// rows than three times the cache and what one slice or chunk adds, or closes more than a
+/// chunk at a time.
+async fn a_million_windows(closing: Closing) {
     const KEYS: usize = 1_000_000;
     const CACHE: usize = 10_000;
+    const CLOSES: usize = 200;
+    const SECOND: i64 = 1_000;
     let client = Client::new(&broker());
     let (input, windows, totals) = (topic("events"), topic("windows"), topic("totals"));
     for name in [&input, &windows, &totals] {
         create_topic(name, 1).await;
     }
-    produce(&client, &input, KEYS, |i| i, |_| DAY0).await;
-    let rows = if closing_row {
-        // Two rows two hours on, in one fetch: the first raises the watermark, and every
+    // Windows of a second, 5,000 keys in each of 200, with a watermark an hour behind.
+    let spread = |i: usize| DAY0 + (i / (KEYS / CLOSES)) as i64 * SECOND;
+    produce(&client, &input, KEYS, |i| i, spread).await;
+    let extra = match closing {
+        Closing::Step => 0,
+        // Two rows three hours on, in one fetch: the first raises the watermark, and every
         // window before them closes as the second is added.
-        produce(&client, &input, 2, |i| KEYS + i, |_| DAY0 + 120 * MINUTE).await;
-        KEYS + 2
-    } else {
-        KEYS
+        Closing::Row => {
+            produce(&client, &input, 2, |i| KEYS + i, |_| DAY0 + 180 * MINUTE).await;
+            2
+        }
+        // Each row raises the watermark past one more second's windows.
+        Closing::Rows => {
+            let after = |i: usize| DAY0 + 60 * MINUTE + (i as i64 + 2) * SECOND;
+            produce(&client, &input, CLOSES, |i| KEYS + i, after).await;
+            CLOSES
+        }
     };
+    let rows = KEYS + extra;
     let script = format!(
-        "{}{}{}
-         CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+        "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts - INTERVAL '1' HOUR)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         {}{}
+         CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
          INSERT INTO windows SELECT k, n FROM w;
          INSERT INTO totals SELECT k, COUNT(*) FROM events GROUP BY k;",
-        source(&input),
+        broker(),
         sink("windows", &windows, "k STRING, n BIGINT"),
         sink("totals", &totals, "k STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED"),
     );
@@ -120,12 +147,17 @@ async fn a_million_windows(closing_row: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_million_windows_closed_by_a_watermark_step_stay_within_the_bound() {
-    a_million_windows(false).await;
+    a_million_windows(Closing::Step).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_million_windows_closed_by_one_row_stay_within_the_bound() {
-    a_million_windows(true).await;
+    a_million_windows(Closing::Row).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_million_windows_closed_by_many_rows_of_a_batch_stay_within_the_bound() {
+    a_million_windows(Closing::Rows).await;
 }
 
 /// A batch with many small closes, one close larger than a chunk and rows after it: late
@@ -455,4 +487,33 @@ async fn two_keyed_stages_with_a_cache_of_one_finish_with_the_same_rows() {
         "the small cache took more checkpoints: {results:?}"
     );
     assert_eq!(results[0].1, results[1].1);
+}
+
+/// A first run of a `GROUP BY` with a clock at several instances, each with more timers than
+/// its buffer holds: each instance reads back its own key groups' timers only, so each key
+/// is written once for its event and once when its day has passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_run_at_several_instances_reads_each_instance_its_own_timers() {
+    const KEYS: usize = 6 * koral::timers::BUFFERED;
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("today"));
+    create_topic(&input, 1).await;
+    create_topic(&output, 1).await;
+    produce(&client, &input, KEYS, |i| i, |_| DAY0).await;
+    let script = format!(
+        "{}{}
+         INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) FROM events GROUP BY k;",
+        source(&input),
+        sink("out", &output, "k STRING, today BIGINT, PRIMARY KEY (k) NOT ENFORCED"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path(), 100);
+    settings.cores = 2;
+    // Small, so checkpoints commit both instances' timers while the input is read.
+    settings.group_cache = 4_000;
+    let job = koral::plan(&script).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let report = koral::run(job, &settings, stopped).await.unwrap();
+    assert_eq!(report.keyed_rows.len(), 2, "{report:?}");
+    assert_eq!(report.rows_written, 2 * KEYS as u64);
 }

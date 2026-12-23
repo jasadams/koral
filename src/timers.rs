@@ -124,6 +124,9 @@ pub struct Timers {
     horizon: Option<Vec<u8>>,
     /// [`BUFFERED`], or less in tests.
     capacity: usize,
+    /// How many times the stored timers have been read; counted only in tests.
+    #[cfg(test)]
+    store_reads: std::sync::atomic::AtomicU64,
 }
 
 impl Timers {
@@ -136,6 +139,8 @@ impl Timers {
             buffer: BTreeMap::new(),
             horizon: None,
             capacity: BUFFERED,
+            #[cfg(test)]
+            store_reads: Default::default(),
         }
     }
 
@@ -179,6 +184,8 @@ impl Timers {
         if limit == 0 {
             return Ok(out);
         }
+        #[cfg(test)]
+        self.store_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut blocks: Vec<Peekable<_>> = Vec::new();
         for block in self.groups.start() / BLOCK_GROUPS..=self.groups.end() / BLOCK_GROUPS {
             let mut from = stored_in(block, after.unwrap_or_default());
@@ -220,11 +227,18 @@ impl Timers {
                 break;
             };
             let (mut key, value) = blocks[i].next().expect("a row was seen")?;
-            ensure!(key.len() > 12, "a stored timer is too short");
+            // A block, a rank's due time and key group, and a key that may be empty.
+            ensure!(key.len() >= 12, "a stored timer is too short");
             key.drain(..2);
             out.push((key, value));
         }
         Ok(out)
+    }
+
+    /// How many times the stored timers have been read; exists only in tests.
+    #[cfg(test)]
+    pub(crate) fn store_reads(&self) -> u64 {
+        self.store_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The timers held in memory.
@@ -650,6 +664,21 @@ mod tests {
             .flat_map(|b| (0..10).map(move |n| b * 100 + n))
             .collect();
         assert_eq!(due, want);
+    }
+
+    #[test]
+    fn the_empty_key_of_a_window_with_no_key_is_timed_and_read_back() {
+        let (_dir, mut store) = store();
+        let mut timers = small(0..=MAX_KEY_GROUPS - 1, 1);
+        timers.put(&mut store, 7, &[], 5);
+        timers.put(&mut store, 7, &[], 9);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        timers.seed(&store).unwrap();
+        let got = all(&mut timers, &store, 10, 1);
+        assert_eq!(
+            got.iter().map(|t| (t.due, t.key.len())).collect::<Vec<_>>(),
+            [(5, 0), (9, 0)]
+        );
     }
 
     #[test]

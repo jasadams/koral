@@ -3154,6 +3154,9 @@ impl Stage {
         // The row after a possible close point has been advanced for, so it starts the
         // next run whatever its watermark.
         let mut advanced = false;
+        // The windows closed so far in this batch: their deletes wait for a checkpoint,
+        // and the closes held for the end of the batch wait in memory.
+        let mut taken = 0;
         while lo < rows_in {
             let mut hi = rows_in;
             if let Some(watermarks) = &rows.watermarks {
@@ -3205,9 +3208,16 @@ impl Stage {
                 if watermark >= self.next_close(i) {
                     self.refresh_closes(i, watermark, store)?;
                 }
-                if watermark >= self.next_close(i) && self.may_stop && self.large_close(i, watermark, store)? {
-                    // Too many to take at once: everything earlier happens, and the rows
-                    // from this one wait for a step to close them.
+                // How many this watermark closes: none are counted where the batch cannot
+                // stop, or where nothing can close.
+                let due = if self.may_stop && watermark >= self.next_close(i) {
+                    self.closes_due(i, watermark, self.chunk_keys - taken, store)?
+                } else {
+                    0
+                };
+                if due > self.chunk_keys - taken {
+                    // More than a chunk in this batch: everything earlier happens, and the
+                    // rows from this one wait for a step to close them.
                     out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
                     self.stopped = Some(Stopped {
                         watermark,
@@ -3215,7 +3225,9 @@ impl Stage {
                         rows: rows.slice(hi, rows_in - hi),
                     });
                     break;
-                } else if watermark >= self.next_close(i) {
+                }
+                taken += due;
+                if watermark >= self.next_close(i) {
                     if watermark > self.wm() && self.merge_closes[i] && watermark >= self.own_close(i) {
                         // A window of operator `i` closes, and running this batch's closes
                         // together gives the same rows in the same order (see
@@ -3263,22 +3275,22 @@ impl Stage {
         Ok(out)
     }
 
-    /// Whether `watermark` closes more windows in the operators from `start` on than a
-    /// chunk of a step holds.
-    fn large_close(&self, start: usize, watermark: i64, store: &StateStore) -> Result<bool> {
-        let mut closing = 0;
+    /// How many windows `watermark` closes in the operators from `start` on, counting one
+    /// past `room` at most.
+    fn closes_due(&self, start: usize, watermark: i64, room: usize, store: &StateStore) -> Result<usize> {
+        let limit = room.saturating_add(1);
+        let mut due = 0;
         for op in &self.ops[start..self.stage_end] {
-            let room = self.chunk_keys.saturating_add(1) - closing;
-            closing += match op {
-                Op::Window(w) => w.closing_count(watermark, room, store)?,
-                Op::GroupBy(g) => g.closing_count(watermark, room, store)?,
+            due += match op {
+                Op::Window(w) => w.closing_count(watermark, limit - due, store)?,
+                Op::GroupBy(g) => g.closing_count(watermark, limit - due, store)?,
                 _ => 0,
             };
-            if closing > self.chunk_keys {
-                return Ok(true);
+            if due == limit {
+                break;
             }
         }
-        Ok(false)
+        Ok(due)
     }
 
     /// Send the stages after this one a rise of the watermark to `watermark` (from `before`):
@@ -3400,6 +3412,15 @@ impl Stage {
             }
         }
         self.instance = (index, parallelism);
+        let groups = keygroup::range(index, parallelism);
+        for op in &mut self.ops {
+            match op {
+                Op::Window(w) => w.set_key_groups(groups.clone()),
+                Op::GroupBy(g) => g.set_key_groups(groups.clone()),
+                Op::Group(g) => g.set_key_groups(groups.clone()),
+                _ => {}
+            }
+        }
     }
 
     /// How rows entering this stage are routed to the instance that owns their key's
@@ -3607,22 +3628,19 @@ impl Stage {
             // A maintained GROUP BY loads its groups from the store as it meets them, and
             // its scheduled changes now.
             let table = self.group_table(i);
-            // A window stage is one instance until KOR-88, so it owns every key group.
-            let groups = keygroup::range(0, 1);
             match &mut self.ops[i] {
                 Op::Window(w) => {
-                    w.restore(store, &key, groups)?;
+                    w.restore(store, &key)?;
                     w.resume_arrivals(next_arrival);
                 }
                 Op::GroupBy(g) => {
-                    g.restore(store, &key, groups)?;
+                    g.restore(store, &key)?;
                     g.resume_arrivals(next_arrival);
                 }
                 Op::Group(g) => {
                     g.resume_arrivals(next_arrival);
                     let started = std::time::Instant::now();
-                    let groups = crate::keygroup::range(self.instance.0, self.instance.1);
-                    g.restore(store, &table, groups)?;
+                    g.restore(store, &table)?;
                     self.restore_scan_nanos += started.elapsed().as_nanos() as u64;
                 }
                 _ => unreachable!(),
@@ -5868,6 +5886,61 @@ mod tests {
 
     /// One read per timer block, and the few that are not of timers.
     const RESTORE_READS: u64 = crate::timers::BLOCKS as u64 + 8;
+
+    /// A session job reads its timers from the store only to fill its buffer again, not at
+    /// each point where windows close.
+    #[tokio::test]
+    async fn a_session_job_reads_timers_from_the_store_only_to_refill_the_buffer() {
+        const KEYS: usize = 4 * crate::timers::BUFFERED;
+        const CLOSE_POINTS: i64 = 200;
+        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (k STRING, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');";
+        let insert = "CREATE VIEW s AS SELECT k, SESSION(INTERVAL '1' MINUTE) AS w, COUNT(*) AS n
+             FROM events GROUP BY k, w;
+             INSERT INTO out SELECT k, n FROM s;";
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut pipeline = build_in(tables, insert).await;
+        // A key every millisecond, so the sessions end one after another.
+        for from in (0..KEYS).step_by(10_000) {
+            let names: Vec<String> = (from..from + 10_000).map(|k| format!("k{k}")).collect();
+            let rows: Vec<(&str, i64, i64)> = (from..)
+                .zip(&names)
+                .map(|(i, k)| (k.as_str(), 1, DAY0 + i as i64))
+                .collect();
+            pipeline.process(event_rows(&rows), &mut store).unwrap();
+            checkpoint(&mut pipeline, &mut store);
+        }
+        let mut closed = 0;
+        for point in 1..=CLOSE_POINTS {
+            let watermark = DAY0 + 60_000 + point * KEYS as i64 / CLOSE_POINTS;
+            let mut step = pipeline.advance(watermark, &mut store).unwrap();
+            while let Some(chunk) = step.chunk().unwrap() {
+                closed += chunk.iter().map(|c| c.batch.num_rows()).sum::<usize>();
+            }
+        }
+        assert_eq!(closed, KEYS);
+        let i = pipeline
+            .stage_ref()
+            .ops
+            .iter()
+            .position(|op| matches!(op, Op::Window(_)))
+            .unwrap();
+        let Op::Window(window) = pipeline.op_mut(i) else {
+            unreachable!()
+        };
+        // One refill for each buffer of timers, and a little over.
+        let reads = window.timer_store_reads();
+        assert!(
+            (1..=8).contains(&reads),
+            "{reads} reads of the stored timers at {CLOSE_POINTS} close points"
+        );
+    }
 
     /// Open windows are not loaded by a restore and are held only up to the cache.
     #[tokio::test]

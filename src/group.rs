@@ -78,7 +78,8 @@ use std::sync::Arc;
 
 /// The version of the stored group format, kept with the checkpoint: state in another
 /// format is refused, not misread. 2: Koral's own state for the common aggregates. 3: the
-/// native states, pane values and counts as fixed-width bytes (see [`encode_slot`]).
+/// native states, pane values and counts as fixed-width bytes (see [`encode_slot`]). 4: a
+/// group holds when it is next due. 5: timers are stored by block of key groups.
 pub const STATE_FORMAT: &str = "5";
 
 /// Groups kept in memory, by default.
@@ -749,6 +750,8 @@ pub struct GroupAggregate {
     /// The scheduled changes, in fjall: one timer per key with a change to come (made when
     /// first needed, for the table the groups are stored in).
     timers: Option<Timers>,
+    /// The key groups this instance owns, whose timers are its own.
+    key_groups: RangeInclusive<usize>,
     /// The key's columns its stage is routed by, when not all of them in order.
     routing: Option<Vec<usize>>,
     /// The groups of the last rows returned, in order, until they are settled.
@@ -768,7 +771,7 @@ pub struct GroupAggregate {
 impl Timed for GroupAggregate {
     fn timers(&mut self, table: &str) -> &mut Timers {
         self.timers
-            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
+            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
     }
 
     fn due_by(&mut self, watermark: i64) -> i64 {
@@ -883,6 +886,7 @@ impl GroupAggregate {
             schema,
             cache: KeyedCache::new(capacity),
             timers: None,
+            key_groups: 0..=MAX_KEY_GROUPS - 1,
             routing: None,
             pending: Vec::new(),
             sent: None,
@@ -1798,10 +1802,16 @@ impl GroupAggregate {
         self.routing = Some(order);
     }
 
-    /// Read where the scheduled changes are, for the key groups `groups` (those this
-    /// instance owns): only the earliest timers, into the bounded timer buffer.
-    pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
-        self.timers = Some(Timers::seeded(table, groups, store)?);
+    /// Own the key groups `groups`: the timers of others in the table are not this
+    /// instance's. Set before any row or restore.
+    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
+        self.key_groups = groups;
+    }
+
+    /// Read where the scheduled changes are: only the earliest timers of the owned key
+    /// groups, into the bounded timer buffer.
+    pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
+        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
         Ok(())
     }
 
@@ -1908,8 +1918,7 @@ impl GroupAggregate {
         self.cache.set_capacity(groups);
     }
 
-    /// More groups are in memory than the cache holds: a checkpoint (which saves them,
-    /// then trims the cache) is due.
+    /// Changed groups are at half the cache or more: a checkpoint is due.
     pub fn over_capacity(&self) -> bool {
         self.cache.over_capacity()
     }

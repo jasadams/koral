@@ -28,8 +28,8 @@ use crate::state::{self, StateStore};
 use crate::timers::{Timed, Timer, Timers};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StructArray,
-    UInt32Array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, NullArray, RecordBatch, RecordBatchOptions,
+    StructArray, UInt32Array, new_null_array,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::cast;
@@ -55,7 +55,8 @@ use std::sync::Arc;
 /// format is refused, not misread. 1: open windows by key, under their key group and key
 /// hash with the full key in the value, in a ranged table (earlier versions kept every
 /// open window in one value, with no marker). 2: no per-key serial, because windows that
-/// close together are ordered by key group and key (see [`crate::timers`]).
+/// close together are ordered by key group and key (see [`crate::timers`]). 3: timers are
+/// stored by block of key groups.
 pub const STATE_FORMAT: &str = "3";
 
 /// The type of a window column: `STRUCT<start TIMESTAMP(3), end TIMESTAMP(3)>`.
@@ -828,6 +829,8 @@ pub struct WindowAggregate {
     /// When each open window closes, in fjall (made when first needed, for the table the
     /// windows are stored in).
     timers: Option<Timers>,
+    /// The key groups this instance owns, whose timers are its own.
+    key_groups: RangeInclusive<usize>,
     /// The bytes of the deletes written for closed windows since the last checkpoint.
     deleted_bytes: u64,
     /// Row format of the keys, made when the first batch arrives.
@@ -924,11 +927,21 @@ fn prepare(
 ) -> Result<Prepared> {
     // Keys are compiled with the event times appended (see the pipeline's compile).
     let keys = evaluate_keys(keys, &crate::event_time::batch_with(batch, times)?)?;
+    // A window with no key has one group: its rows are grouped by a column of nulls, as
+    // no columns would make no rows.
+    let grouped_by: Vec<ArrayRef> = if keys.is_empty() {
+        vec![Arc::new(NullArray::new(batch.num_rows()))]
+    } else {
+        keys.clone()
+    };
     if converter.is_none() {
-        let fields = keys.iter().map(|k| SortField::new(k.data_type().clone())).collect();
+        let fields = grouped_by
+            .iter()
+            .map(|k| SortField::new(k.data_type().clone()))
+            .collect();
         *converter = Some(RowConverter::new(fields)?);
     }
-    let key_rows = converter.as_ref().expect("set above").convert_columns(&keys)?;
+    let key_rows = converter.as_ref().expect("set above").convert_columns(&grouped_by)?;
     Ok(Prepared {
         keys,
         key_rows,
@@ -1109,6 +1122,8 @@ pub struct WindowGroupBy {
     cache: KeyedCache<Vec<u8>, GroupState>,
     /// When each open group closes, in fjall (made when first needed).
     timers: Option<Timers>,
+    /// The key groups this instance owns, whose timers are its own.
+    key_groups: RangeInclusive<usize>,
     /// The bytes of the deletes written for closed windows since the last checkpoint.
     deleted_bytes: u64,
     /// Row format of the keys, made when the first batch arrives.
@@ -1251,7 +1266,7 @@ fn load_entries<V>(
 impl Timed for WindowAggregate {
     fn timers(&mut self, table: &str) -> &mut Timers {
         self.timers
-            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
+            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
     }
 
     fn due_by(&mut self, watermark: i64) -> i64 {
@@ -1285,6 +1300,7 @@ impl WindowAggregate {
             schema,
             cache: KeyedCache::new(CACHE_GROUPS),
             timers: None,
+            key_groups: 0..=MAX_KEY_GROUPS - 1,
             deleted_bytes: 0,
             converter: None,
             key_types,
@@ -1670,6 +1686,12 @@ impl WindowAggregate {
             .map_or(Ok(0), |timers| timers.due_count(store, closing(watermark), limit))
     }
 
+    /// How many times its stored timers have been read; exists only in tests.
+    #[cfg(test)]
+    pub(crate) fn timer_store_reads(&self) -> u64 {
+        self.timers.as_ref().map_or(0, Timers::store_reads)
+    }
+
     /// The lowest watermark that may close a window.
     pub fn next_close(&self) -> i64 {
         self.timers
@@ -1800,14 +1822,20 @@ impl WindowAggregate {
         Ok(written)
     }
 
-    /// Find where they are: fill the timer buffer with the earliest timers of the key
-    /// groups `groups`. No window state is loaded.
-    pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
-        self.timers = Some(Timers::seeded(table, groups, store)?);
+    /// Own the key groups `groups`: the timers of others in the table are not this
+    /// instance's. Set before any row or restore.
+    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
+        self.key_groups = groups;
+    }
+
+    /// Find where they are: fill the timer buffer with the earliest timers of the owned key
+    /// groups. No window state is loaded.
+    pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
+        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
         Ok(())
     }
 
-    /// More keys are in memory than the cache holds: a checkpoint is due.
+    /// Changed keys are at half the cache or more: a checkpoint is due.
     pub fn over_capacity(&self) -> bool {
         self.cache.over_capacity()
     }
@@ -1830,7 +1858,7 @@ impl WindowAggregate {
 impl Timed for WindowGroupBy {
     fn timers(&mut self, table: &str) -> &mut Timers {
         self.timers
-            .get_or_insert_with(|| Timers::new(table, 0..=MAX_KEY_GROUPS - 1))
+            .get_or_insert_with(|| Timers::new(table, self.key_groups.clone()))
     }
 
     fn due_by(&mut self, watermark: i64) -> i64 {
@@ -1862,6 +1890,7 @@ impl WindowGroupBy {
             schema,
             cache: KeyedCache::new(CACHE_GROUPS),
             timers: None,
+            key_groups: 0..=MAX_KEY_GROUPS - 1,
             deleted_bytes: 0,
             converter: None,
             key_types,
@@ -2145,14 +2174,20 @@ impl WindowGroupBy {
         Ok(written)
     }
 
-    /// Find where they are: fill the timer buffer with the earliest timers of the key
-    /// groups `groups`. No window state is loaded.
-    pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
-        self.timers = Some(Timers::seeded(table, groups, store)?);
+    /// Own the key groups `groups`: the timers of others in the table are not this
+    /// instance's. Set before any row or restore.
+    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
+        self.key_groups = groups;
+    }
+
+    /// Find where they are: fill the timer buffer with the earliest timers of the owned key
+    /// groups. No window state is loaded.
+    pub fn restore(&mut self, store: &StateStore, table: &str) -> Result<()> {
+        self.timers = Some(Timers::seeded(table, self.key_groups.clone(), store)?);
         Ok(())
     }
 
-    /// More groups are in memory than the cache holds: a checkpoint is due.
+    /// Changed keys are at half the cache or more: a checkpoint is due.
     pub fn over_capacity(&self) -> bool {
         self.cache.over_capacity()
     }

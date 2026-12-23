@@ -119,7 +119,7 @@ pub struct JobReport {
     /// instances that re-emitted a key). Used by
     /// `keyed::a_reemitted_key_reaches_its_owner_at_four_after_a_restart_from_two`.
     pub keyed_reemitted: BTreeMap<String, u64>,
-    /// Nanoseconds spent reading the timer heads of calendar GROUP BYs at start-up, summed over the
+    /// Nanoseconds spent filling the timer buffers of calendar GROUP BYs at start-up, summed over the
     /// instances (which restore one after another while the run is built).
     pub schedule_scan_nanos: u64,
 }
