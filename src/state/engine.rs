@@ -16,7 +16,7 @@
 //! the row, since a blind write is cheaper than probing whether it already exists.
 
 use anyhow::{Context, Result, anyhow, bail};
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable};
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable, UserKey, UserValue};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs::File;
@@ -546,31 +546,26 @@ impl Engine {
         Ok(values)
     }
 
-    /// Visit the committed rows of ranged table `table` whose key is at least `from` and
-    /// below `to` (no upper bound for `None`), in key order, in one read, until `visit`
-    /// says to stop. It reads nothing outside the range or past where it stops.
-    pub fn walk_ranged(
+    /// The committed rows of ranged table `table` whose key is at least `from` and below
+    /// `to` (no upper bound for `None`), in key order, from one snapshot, read as they are
+    /// asked for: nothing outside the range or past the last row asked for.
+    pub fn ranged_rows(
         &self,
         table: &str,
         from: &[u8],
         to: Option<&[u8]>,
-        mut visit: impl FnMut(&[u8], &[u8]) -> bool,
-    ) -> Result<()> {
-        let Some(ks) = self.existing(&ranged_name(table))? else {
-            return Ok(());
-        };
-        let snapshot = self.db.snapshot();
-        let rows = match to {
-            Some(to) => snapshot.range(&ks, from.to_vec()..to.to_vec()),
-            None => snapshot.range(&ks, from.to_vec()..),
-        };
-        for row in rows {
-            let (key, value) = row.into_inner()?;
-            if !visit(&key, &value) {
-                break;
+    ) -> Result<impl Iterator<Item = Result<(UserKey, UserValue)>> + use<>> {
+        let rows = self.existing(&ranged_name(table))?.map(|ks| {
+            let snapshot = self.db.snapshot();
+            match to {
+                Some(to) => snapshot.range(&ks, from.to_vec()..to.to_vec()),
+                None => snapshot.range(&ks, from.to_vec()..),
             }
-        }
-        Ok(())
+        });
+        Ok(rows
+            .into_iter()
+            .flatten()
+            .map(|row| row.into_inner().map_err(anyhow::Error::from)))
     }
 
     /// The batch a checkpoint of `changes` writes. Changes nothing in the engine (it may
@@ -901,14 +896,12 @@ mod tests {
         let rows = |engine: &Engine, groups: RangeInclusive<usize>| {
             let from = (*groups.start() as u16).to_be_bytes();
             let to = u16::try_from(*groups.end() + 1).ok().map(u16::to_be_bytes);
-            let mut out = Vec::new();
             engine
-                .walk_ranged("w", &from, to.as_ref().map(|to| &to[..]), |key, value| {
-                    out.push((key.to_vec(), value.to_vec()));
-                    true
-                })
-                .unwrap();
-            out
+                .ranged_rows("w", &from, to.as_ref().map(|to| &to[..]))
+                .unwrap()
+                .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())))
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
         };
         let keys = |groups| {
             rows(&engine, groups)
@@ -925,9 +918,7 @@ mod tests {
         assert_eq!(keys(6..=32_767), vec![key(6, 1), key(32_767, 9)]);
         assert_eq!(keys(7..=32_766), Vec::<Vec<u8>>::new());
         assert_eq!(keys(65_535..=65_535), Vec::<Vec<u8>>::new());
-        engine
-            .walk_ranged("never", &[], None, |_, _| panic!("a table with no rows"))
-            .unwrap();
+        assert_eq!(engine.ranged_rows("never", &[], None).unwrap().count(), 0);
         assert!(!engine.db.keyspace_exists("ranged/never"));
         // A delete removes the row and another write replaces one.
         let changed: crate::state::RangedRows = HashMap::from([(

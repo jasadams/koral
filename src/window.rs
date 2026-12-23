@@ -56,7 +56,7 @@ use std::sync::Arc;
 /// hash with the full key in the value, in a ranged table (earlier versions kept every
 /// open window in one value, with no marker). 2: no per-key serial, because windows that
 /// close together are ordered by key group and key (see [`crate::timers`]).
-pub const STATE_FORMAT: &str = "2";
+pub const STATE_FORMAT: &str = "3";
 
 /// The type of a window column: `STRUCT<start TIMESTAMP(3), end TIMESTAMP(3)>`.
 pub fn window_type() -> DataType {
@@ -1791,8 +1791,8 @@ impl WindowAggregate {
         Ok(written)
     }
 
-    /// Find where the windows are: seed the timers of the key groups `groups` with one
-    /// seek per key group. No window is loaded.
+    /// Find where they are: fill the timer buffer with the earliest timers of the key
+    /// groups `groups`. No window state is loaded.
     pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
         self.timers = Some(Timers::seeded(table, groups, store)?);
         Ok(())
@@ -2122,8 +2122,8 @@ impl WindowGroupBy {
         Ok(written)
     }
 
-    /// Find where the groups are: seed the timers of the key groups `groups` with one
-    /// seek per key group. No group is loaded.
+    /// Find where they are: fill the timer buffer with the earliest timers of the key
+    /// groups `groups`. No window state is loaded.
     pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
         self.timers = Some(Timers::seeded(table, groups, store)?);
         Ok(())

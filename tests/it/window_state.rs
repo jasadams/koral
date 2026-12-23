@@ -343,8 +343,8 @@ async fn window_state_in_the_old_format_is_refused() {
                     .iter_mut()
                     .find(|(key, _)| key.ends_with("/format"))
                     .expect("a window format is stored");
-                assert_eq!(format.1, b"2");
-                format.1 = b"1".to_vec();
+                assert_eq!(format.1, b"3");
+                format.1 = b"2".to_vec();
             }
             store.checkpoint(&Default::default(), &meta).unwrap();
         }

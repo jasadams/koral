@@ -303,7 +303,7 @@ impl Pipeline {
         self.stages.last().expect("a stage").logged_key_groups(keys)
     }
 
-    /// Nanoseconds this stage spent reading its timers' heads when restored.
+    /// Nanoseconds this stage spent filling its timer buffers when restored.
     pub(crate) fn restore_scan_nanos(&self) -> u64 {
         self.every_stage().map(Stage::restore_scan_nanos).sum()
     }

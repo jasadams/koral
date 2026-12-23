@@ -471,10 +471,8 @@ impl StateStore {
     }
 
     /// At most `limit` rows of a ranged table whose key is at least `from` and below `to`
-    /// (no upper bound for `None`), in key order, as the next checkpoint would leave them:
-    /// the committed rows with the frozen epoch's and this epoch's writes applied (a
-    /// delete hides a row). It is one read of the committed rows, and reads nothing outside
-    /// the range or past the last row it returns.
+    /// (no upper bound for `None`), in key order: the first `limit` of
+    /// [`Self::cursor_ranged`].
     pub fn range_ranged(
         &self,
         table: &str,
@@ -482,19 +480,41 @@ impl StateStore {
         to: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        if limit == 0 || to.is_some_and(|to| to <= from) {
-            return Ok(out);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
+        self.cursor_ranged(table, from, to)?.take(limit).collect()
+    }
+
+    /// The rows of a ranged table whose key is at least `from` and below `to` (no upper
+    /// bound for `None`), in key order, as the next checkpoint would leave them: the
+    /// committed rows with the frozen epoch's and this epoch's writes applied (a delete
+    /// hides a row). It is one read of the committed rows, made as the rows are asked for:
+    /// nothing outside the range or past the last row taken is read, so several ranges can
+    /// be merged while each is read only as far as the merge goes.
+    pub fn cursor_ranged<'a>(
+        &'a self,
+        table: &str,
+        from: &[u8],
+        to: Option<&[u8]>,
+    ) -> Result<impl Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + use<'a>> {
+        let to = to.map(|to| to.max(from));
         let range = (
             Bound::Included(from.to_vec()),
             to.map_or(Bound::Unbounded, |to| Bound::Excluded(to.to_vec())),
         );
-        let empty = BTreeMap::new();
-        let written = self.overlay.ranged.get(table).unwrap_or(&empty);
-        let frozen = self.frozen.as_ref().and_then(|f| f.ranged.get(table)).unwrap_or(&empty);
-        let mut written = written.range::<Vec<u8>, _>(range.clone()).peekable();
-        let mut frozen = frozen.range::<Vec<u8>, _>(range).peekable();
+        let written = self.overlay.ranged.get(table);
+        let frozen = self.frozen.as_ref().and_then(|f| f.ranged.get(table));
+        let mut written = written
+            .map(|rows| rows.range::<Vec<u8>, _>(range.clone()))
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut frozen = frozen
+            .map(|rows| rows.range::<Vec<u8>, _>(range))
+            .into_iter()
+            .flatten()
+            .peekable();
         // The writes of both epochs in key order, this epoch's over the frozen one's.
         let mut pending = std::iter::from_fn(move || match (frozen.peek(), written.peek()) {
             (Some((old, _)), Some((new, _))) => match old.cmp(new) {
@@ -509,35 +529,30 @@ impl StateStore {
             (None, _) => written.next(),
         })
         .peekable();
-        self.engine.walk_ranged(table, from, to, |key, value| {
-            // The writes before this row, then the row or the write that replaces it.
-            while let Some((new, written)) = pending.next_if(|(new, _)| new.as_slice() < key) {
-                if let Some(written) = &written.value {
-                    out.push((new.clone(), written.clone()));
-                    if out.len() == limit {
-                        return false;
-                    }
+        let mut committed = self.engine.ranged_rows(table, from, to)?.peekable();
+        Ok(std::iter::from_fn(move || {
+            loop {
+                // Where the next write sits against the next committed row.
+                let order = match (committed.peek(), pending.peek()) {
+                    (None, None) => return None,
+                    (Some(Err(_)), _) | (Some(_), None) => Ordering::Greater,
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(Ok((key, _))), Some((new, _))) => new.as_slice().cmp(key),
+                };
+                if order == Ordering::Greater {
+                    return committed
+                        .next()
+                        .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())));
+                }
+                if order == Ordering::Equal {
+                    committed.next();
+                }
+                let (key, written) = pending.next()?;
+                if let Some(value) = &written.value {
+                    return Some(Ok((key.clone(), value.clone())));
                 }
             }
-            match pending.next_if(|(new, _)| new.as_slice() == key) {
-                Some((_, written)) => {
-                    if let Some(written) = &written.value {
-                        out.push((key.to_vec(), written.clone()));
-                    }
-                }
-                None => out.push((key.to_vec(), value.to_vec())),
-            }
-            out.len() < limit
-        })?;
-        while out.len() < limit {
-            let Some((key, value)) = pending.next() else {
-                break;
-            };
-            if let Some(value) = &value.value {
-                out.push((key.clone(), value.clone()));
-            }
-        }
-        Ok(out)
+        }))
     }
 
     /// The log of `insert`'s keys for this instance and epoch: `written/<insert>/<owner>.<epoch>.log`.

@@ -3,24 +3,26 @@
 //! An operator's timers are one ranged table, `<operator>/timers`, whose rows are
 //!
 //! ```text
-//! key   = [key group: 2 bytes, big-endian][due time: 8 bytes, big-endian, sign bit flipped][encoded key]
+//! key   = [block: 2 bytes][due time: 8 bytes, sign bit flipped][key group: 2 bytes][encoded key]
 //! value = empty
 //! ```
+//!
+//! all big-endian, where the block is the key group's top bits: the key groups are cut into
+//! [`BLOCKS`] blocks of neighbours, and within a block timers are in due-time order. The
+//! block count is part of the stored format.
 //!
 //! An encoded key too long for a store key ([`MAX_ORDERED`]) is cut there and followed by
 //! its 16-byte XXH3 hash, with the whole key as the value: keys of any length are timed, and
 //! only keys that share their first [`MAX_ORDERED`] bytes come out in the order of their
-//! hashes instead of their bytes.
+//! hashes instead of their bytes. A key has at most one timer per due time. The rows are
+//! written through the store's ranged overlay, so they commit with the rest of a checkpoint
+//! and a read sees what is pending. The store is the only complete copy of the timers.
 //!
-//! so a key group's timers are in due-time order and a range of them is one read served by
-//! fjall's cache. A key has at most one timer per due time. The rows are written through
-//! the store's ranged overlay, so they commit with the rest of a checkpoint and a read
-//! sees what is pending.
-//!
-//! Memory holds one number per key group: the earliest due time of the key group's timers
-//! (its head), at most [`MAX_KEY_GROUPS`] of them, however many keys there are. A watermark
-//! advance reads only the key groups whose head it has reached ([`DueReader`]); restoring
-//! seeds the heads with one seek per owned key group and loads no timer.
+//! Memory holds the earliest timers, at most [`BUFFERED`] of them however many keys there
+//! are: every timer up to a horizon. A timer set at or before the horizon joins them and a
+//! removed one leaves, so what is due is found without a read until a watermark reaches
+//! past the horizon. The buffer is then filled again by merging the blocks, each read only
+//! as far as the merge goes; restoring fills it the same way.
 //!
 //! Timers come out in (due time, key group, key) order, which is the same on every run and
 //! after any restart.
@@ -28,8 +30,20 @@
 use crate::keygroup::MAX_KEY_GROUPS;
 use crate::state::StateStore;
 use anyhow::{Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::iter::Peekable;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
+
+/// The most timers an operator holds in memory.
+pub const BUFFERED: usize = 10_000;
+
+/// The blocks of key groups timers are stored under. Stored: a change to it is a change of
+/// format.
+pub const BLOCKS: usize = 16;
+
+/// The key groups of one block.
+const BLOCK_GROUPS: usize = MAX_KEY_GROUPS / BLOCKS;
 
 /// One timer: a key (as [`crate::state::encode`] writes it) due at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,85 +67,79 @@ fn unflip(bytes: [u8; 8]) -> i64 {
 }
 
 /// The most bytes of an encoded key a timer's store key holds as they are: within fjall's longest
-/// key with the key group, the due time, the hash of a longer key and a range bound just after it.
+/// key with the block, the due time, the key group, the hash of a longer key and a range bound
+/// just after it.
 const MAX_ORDERED: usize = 65_000;
 
-/// The stored row of a timer: its key, and its value.
-fn row(group: usize, due: i64, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// A timer's rank, which its place among all timers is: its store key without the block,
+/// `[due][key group][key]`. With it, the row's value.
+fn ranked(group: usize, due: i64, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let cut = &key[..key.len().min(MAX_ORDERED)];
-    let mut row = Vec::with_capacity(10 + cut.len());
-    row.extend_from_slice(&(group as u16).to_be_bytes());
-    row.extend_from_slice(&flip(due));
-    row.extend_from_slice(cut);
+    let mut rank = Vec::with_capacity(10 + cut.len());
+    rank.extend_from_slice(&flip(due));
+    rank.extend_from_slice(&(group as u16).to_be_bytes());
+    rank.extend_from_slice(cut);
     if cut.len() == key.len() {
-        return (row, Vec::new());
+        return (rank, Vec::new());
     }
-    row.extend_from_slice(&crate::state::key_hash(key));
-    (row, key.to_vec())
+    rank.extend_from_slice(&crate::state::key_hash(key));
+    (rank, key.to_vec())
 }
 
-fn decode(row: &[u8], value: &[u8]) -> Result<Timer> {
-    ensure!(row.len() > 10, "a stored timer is too short");
-    let group = u16::from_be_bytes([row[0], row[1]]) as usize;
-    ensure!(group < MAX_KEY_GROUPS, "a stored timer is not under a key group");
-    Ok(Timer {
-        due: unflip(row[2..10].try_into().expect("eight bytes")),
-        group,
+/// The store key of the timer of rank `rank` in block `block`.
+fn stored_in(block: usize, rank: &[u8]) -> Vec<u8> {
+    let mut row = Vec::with_capacity(2 + rank.len());
+    row.extend_from_slice(&(block as u16).to_be_bytes());
+    row.extend_from_slice(rank);
+    row
+}
+
+fn due_of(rank: &[u8]) -> i64 {
+    unflip(rank[..8].try_into().expect("a rank starts with its due time"))
+}
+
+fn group_of(rank: &[u8]) -> usize {
+    u16::from_be_bytes([rank[8], rank[9]]) as usize
+}
+
+fn decode(rank: &[u8], value: &[u8]) -> Timer {
+    Timer {
+        due: due_of(rank),
+        group: group_of(rank),
         key: if value.is_empty() {
-            row[10..].to_vec()
+            rank[10..].to_vec()
         } else {
             value.to_vec()
         },
-    })
-}
-
-/// The first key after every key that starts with `prefix` (`None` when there is none).
-fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut end = prefix.to_vec();
-    while let Some(last) = end.pop() {
-        if last < u8::MAX {
-            end.push(last + 1);
-            return Some(end);
-        }
     }
-    None
 }
 
-/// The first key of the key group after `group`.
-fn group_end(group: usize) -> Option<[u8; 2]> {
-    u16::try_from(group + 1).ok().map(u16::to_be_bytes)
-}
-
-/// An operator's timers: the head of each owned key group, over the timers table.
+/// An operator's timers: the earliest of them in memory, over the timers table.
 pub struct Timers {
     table: String,
     groups: RangeInclusive<usize>,
-    /// The earliest due time of each key group that has a timer. For a group in `stale`
-    /// it is the time of the timer removed, which no timer left is before: the group's
-    /// next read starts there, past the delete markers of the timers removed before it.
-    heads: BTreeMap<usize, i64>,
-    /// The same heads, by time then key group.
-    order: BTreeSet<(i64, usize)>,
-    /// Key groups that lost the timer their head names, by that time then key group. Their
-    /// head is a lower bound until a watermark reaches it and [`Self::refresh_until`]
-    /// reads it again: nothing is read for a group no watermark is near.
-    stale: BTreeSet<(i64, usize)>,
+    /// Every timer whose rank is at or before the horizon, by rank.
+    buffer: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// How far the buffer goes; `None` when it holds every timer.
+    horizon: Option<Vec<u8>>,
+    /// [`BUFFERED`], or less in tests.
+    capacity: usize,
 }
 
 impl Timers {
-    /// The timers of the operator whose state is `table`, for the key groups `groups`.
-    /// Nothing is read until [`Self::seed`].
+    /// The timers of the operator whose state is `table`, for the key groups `groups`, of a
+    /// table that has none. [`Self::seed`] reads those of a table that has.
     pub fn new(table: &str, groups: RangeInclusive<usize>) -> Self {
         Timers {
             table: table_of(table),
             groups,
-            heads: BTreeMap::new(),
-            order: BTreeSet::new(),
-            stale: BTreeSet::new(),
+            buffer: BTreeMap::new(),
+            horizon: None,
+            capacity: BUFFERED,
         }
     }
 
-    /// The timers of the operator whose state is `table`, with each key group's head read
+    /// The timers of the operator whose state is `table`, with the buffer filled
     /// ([`Self::seed`]).
     pub fn seeded(table: &str, groups: RangeInclusive<usize>, store: &StateStore) -> Result<Self> {
         let mut timers = Timers::new(table, groups);
@@ -139,46 +147,99 @@ impl Timers {
         Ok(timers)
     }
 
-    /// Read each owned key group's first timer: one seek per key group, and no timer is
-    /// kept.
+    /// Fill the buffer with the earliest stored timers of the owned key groups.
     pub fn seed(&mut self, store: &StateStore) -> Result<()> {
-        self.heads.clear();
-        self.order.clear();
-        self.stale.clear();
-        for group in self.groups.clone() {
-            self.read_head(store, group, None)?;
-        }
+        self.buffer.clear();
+        self.fill(store, None)
+    }
+
+    /// Add to the buffer the stored timers after `after` (all of them for `None`), as many
+    /// as there is room for.
+    fn fill(&mut self, store: &StateStore, after: Option<&[u8]>) -> Result<()> {
+        let room = self.capacity - self.buffer.len();
+        let rows = self.stored(store, after, i64::MAX, room)?;
+        self.horizon = (rows.len() == room)
+            .then(|| rows.last().map(|(rank, _)| rank.clone()))
+            .flatten();
+        self.buffer.extend(rows);
         Ok(())
     }
 
-    /// Read the first timer of `group`, from the time `floor` on when none is before it.
-    fn read_head(&mut self, store: &StateStore, group: usize, floor: Option<i64>) -> Result<()> {
-        let mut from = (group as u16).to_be_bytes().to_vec();
-        if let Some(floor) = floor {
-            from.extend_from_slice(&flip(floor));
+    /// The first `limit` stored timers of the owned key groups after the rank `after` that
+    /// are due at `until` or before, as ranks and values: a merge of the blocks, each read
+    /// only as far as the merge takes it.
+    fn stored(
+        &self,
+        store: &StateStore,
+        after: Option<&[u8]>,
+        until: i64,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
         }
-        let first = store.range_ranged(&self.table, &from, group_end(group).as_ref().map(|e| &e[..]), 1)?;
-        if let Some(old) = self.heads.remove(&group) {
-            self.order.remove(&(old, group));
+        let mut blocks: Vec<Peekable<_>> = Vec::new();
+        for block in self.groups.start() / BLOCK_GROUPS..=self.groups.end() / BLOCK_GROUPS {
+            let mut from = stored_in(block, after.unwrap_or_default());
+            if after.is_some() {
+                // The first key after it.
+                from.push(0);
+            }
+            let to = match until.checked_add(1) {
+                Some(next) => stored_in(block, &flip(next)),
+                None => stored_in(block + 1, &[]),
+            };
+            let owned = &self.groups;
+            let rows = store
+                .cursor_ranged(&self.table, &from, Some(&to))?
+                .filter(move |row| match row {
+                    Ok((key, _)) => key.len() < 12 || owned.contains(&group_of(&key[2..])),
+                    Err(_) => true,
+                });
+            blocks.push(rows.peekable());
         }
-        if let Some((row, value)) = first.first() {
-            let timer = decode(row, value)?;
-            self.heads.insert(group, timer.due);
-            self.order.insert((timer.due, group));
+        while out.len() < limit {
+            // The block whose next timer is the earliest; an error is taken at once.
+            let mut first: Option<(usize, Vec<u8>)> = None;
+            for (i, rows) in blocks.iter_mut().enumerate() {
+                match rows.peek() {
+                    Some(Ok((key, _))) => {
+                        if first.as_ref().is_none_or(|(_, best)| key[2..] < best[2..]) {
+                            first = Some((i, key.clone()));
+                        }
+                    }
+                    Some(Err(_)) => {
+                        first = Some((i, Vec::new()));
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            let Some((i, _)) = first else {
+                break;
+            };
+            let (mut key, value) = blocks[i].next().expect("a row was seen")?;
+            ensure!(key.len() > 12, "a stored timer is too short");
+            key.drain(..2);
+            out.push((key, value));
         }
-        Ok(())
+        Ok(out)
     }
 
-    /// Key groups that have a timer.
-    pub fn groups_with_timers(&self) -> usize {
-        self.heads.len()
+    /// The timers held in memory.
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
     }
 
     /// A time no timer is due before, `None` when there is none: enough to say nothing
     /// is due, or to cut a batch no later than a close. It is the earliest due time, when
     /// that is at or before `by`, after [`Self::refresh_until`]`(by)`.
     pub fn next(&self) -> Option<i64> {
-        self.order.first().map(|(due, _)| *due)
+        self.buffer
+            .first_key_value()
+            .map(|(rank, _)| due_of(rank))
+            .or_else(|| self.horizon.as_deref().map(due_of))
     }
 
     /// Set a timer for `key` at `due`. The key group is `key`'s.
@@ -187,30 +248,23 @@ impl Timers {
             self.groups.contains(&group),
             "a timer of a key group this operator does not own"
         );
-        let (row, value) = row(group, due, key);
-        store.insert_ranged(&self.table, row, value);
-        match self.heads.get(&group) {
-            Some(&head) if head < due => {}
-            // A timer at the head's time, or before it: the head is exact again.
-            old => {
-                if let Some(&head) = old {
-                    self.order.remove(&(head, group));
-                }
-                if let Some(&head) = old {
-                    self.stale.remove(&(head, group));
-                }
-                self.heads.insert(group, due);
-                self.order.insert((due, group));
-            }
+        let (rank, value) = ranked(group, due, key);
+        store.insert_ranged(&self.table, stored_in(group / BLOCK_GROUPS, &rank), value.clone());
+        if self.horizon.as_ref().is_some_and(|horizon| rank > *horizon) {
+            return;
+        }
+        self.buffer.insert(rank, value);
+        if self.buffer.len() > self.capacity {
+            self.buffer.pop_last();
+            self.horizon = self.buffer.last_key_value().map(|(rank, _)| rank.clone());
         }
     }
 
     /// Remove the timer of `key` due at `due`.
     pub fn remove(&mut self, store: &mut StateStore, group: usize, key: &[u8], due: i64) {
-        store.put_ranged(&self.table, row(group, due, key).0, None);
-        if self.heads.get(&group) == Some(&due) {
-            self.stale.insert((due, group));
-        }
+        let (rank, _) = ranked(group, due, key);
+        store.put_ranged(&self.table, stored_in(group / BLOCK_GROUPS, &rank), None);
+        self.buffer.remove(&rank);
     }
 
     /// Move a key's timer from `old` to `new` (either may be absent).
@@ -226,16 +280,18 @@ impl Timers {
         }
     }
 
-    /// Read again the head of every key group that lost its head timer and whose head is at
-    /// or before `by`, so that what is due by then is exact. One seek per such key group.
-    /// Call it before anything is emitted, left for later or reported not due at `by`.
+    /// Fill the buffer again when `by` reaches past what it holds, so that what is due by
+    /// then is exact. Call it before anything is emitted, left for later or reported not
+    /// due at `by`.
     pub fn refresh_until(&mut self, store: &StateStore, by: i64) -> Result<()> {
-        // A head read again is exact, so a key group is read here once.
-        while let Some(&(floor, group)) = self.stale.first()
-            && floor <= by
+        // A horizon at or before `by` means everything buffered is due by it too. A buffer
+        // that is full has its earliest timers already.
+        if let Some(horizon) = &self.horizon
+            && due_of(horizon) <= by
+            && self.buffer.len() < self.capacity
         {
-            self.stale.pop_first();
-            self.read_head(store, group, Some(floor))?;
+            let horizon = horizon.clone();
+            self.fill(store, Some(&horizon))?;
         }
         Ok(())
     }
@@ -243,15 +299,7 @@ impl Timers {
     /// A reader of the timers due at `watermark` or before, from the first. Call
     /// [`Self::refresh_until`] with it first.
     pub fn reader(&self, watermark: i64) -> DueReader {
-        debug_assert!(
-            self.stale.first().is_none_or(|&(floor, _)| floor > watermark),
-            "timers were read before their heads were refreshed"
-        );
-        DueReader {
-            watermark,
-            frontier: self.order.range(..=(watermark, usize::MAX)).copied().collect(),
-            resume: None,
-        }
+        DueReader { watermark, after: None }
     }
 }
 
@@ -292,55 +340,42 @@ pub(crate) trait Timed {
 }
 
 /// A read of the timers due by a watermark, in (due time, key group, key) order, a bounded
-/// number at a time. It holds one entry per key group still to read and no timer. The
-/// timers must not change while it is read; a reader of the timers left after a change is
-/// made again from [`Timers::reader`].
+/// number at a time: from the buffer, and past its horizon from the store. It holds the
+/// place it has reached and no timer. The timers must not change while it is read; a reader
+/// of the timers left after a change is made again from [`Timers::reader`].
 pub struct DueReader {
     watermark: i64,
-    /// The next due time of each key group still to read, which is at or before the
-    /// watermark.
-    frontier: BTreeSet<(i64, usize)>,
-    /// Where the first frontier entry's rows go on, when a read stopped in the middle.
-    resume: Option<Vec<u8>>,
+    /// The rank of the last timer read.
+    after: Option<Vec<u8>>,
 }
 
 impl DueReader {
     /// The next `max` timers (fewer when the rest are fewer).
     pub fn next(&mut self, timers: &Timers, store: &StateStore, max: usize) -> Result<Vec<Timer>> {
+        let from = self.after.clone().map_or(Unbounded, Excluded);
         let mut out = Vec::new();
-        while out.len() < max {
-            let Some(&(due, group)) = self.frontier.first() else {
-                break;
-            };
-            // All of one key group's timers due at one time are contiguous.
-            let mut prefix = (group as u16).to_be_bytes().to_vec();
-            prefix.extend_from_slice(&flip(due));
-            let to = prefix_end(&prefix);
-            let from = self.resume.take().unwrap_or_else(|| prefix.clone());
-            let want = max - out.len();
-            let rows = store.range_ranged(&timers.table, &from, to.as_deref(), want)?;
-            for (row, value) in &rows {
-                out.push(decode(row, value)?);
+        let mut last = None;
+        for (rank, value) in timers
+            .buffer
+            .range((from, Unbounded))
+            .take_while(|(rank, _)| due_of(rank) <= self.watermark)
+            .take(max)
+        {
+            out.push(decode(rank, value));
+            last = Some(rank.clone());
+        }
+        if out.len() < max
+            && let Some(horizon) = &timers.horizon
+            && due_of(horizon) <= self.watermark
+        {
+            let beyond = self.after.as_ref().map_or(horizon, |after| after.max(horizon));
+            for (rank, value) in timers.stored(store, Some(beyond), self.watermark, max - out.len())? {
+                out.push(decode(&rank, &value));
+                last = Some(rank);
             }
-            if rows.len() == want {
-                let mut next = rows.last().expect("a full read has rows").0.clone();
-                next.push(0);
-                self.resume = Some(next);
-                break;
-            }
-            self.frontier.pop_first();
-            // The key group's next time, after this one.
-            let beyond = to.unwrap_or_else(|| (group as u16 + 1).to_be_bytes().to_vec());
-            let end = group_end(group);
-            if let Some((row, value)) = store
-                .range_ranged(&timers.table, &beyond, end.as_ref().map(|e| &e[..]), 1)?
-                .first()
-            {
-                let next = decode(row, value)?;
-                if next.due <= self.watermark {
-                    self.frontier.insert((next.due, group));
-                }
-            }
+        }
+        if last.is_some() {
+            self.after = last;
         }
         Ok(out)
     }
@@ -350,6 +385,7 @@ impl DueReader {
 mod tests {
     use super::*;
     use crate::state::Offsets;
+    use std::collections::BTreeSet;
 
     fn store() -> (tempfile::TempDir, StateStore) {
         let dir = tempfile::tempdir().unwrap();
@@ -357,7 +393,15 @@ mod tests {
         (dir, store)
     }
 
-    fn all(timers: &Timers, store: &StateStore, watermark: i64, chunk: usize) -> Vec<Timer> {
+    fn small(groups: RangeInclusive<usize>, capacity: usize) -> Timers {
+        let mut timers = Timers::new("t", groups);
+        timers.capacity = capacity;
+        timers
+    }
+
+    /// The timers due at `watermark`, read `chunk` at a time without removing any.
+    fn all(timers: &mut Timers, store: &StateStore, watermark: i64, chunk: usize) -> Vec<Timer> {
+        timers.refresh_until(store, watermark).unwrap();
         let mut reader = timers.reader(watermark);
         let mut out = Vec::new();
         loop {
@@ -378,101 +422,203 @@ mod tests {
     }
 
     #[test]
-    fn timers_come_out_in_due_time_then_key_group_then_key_order_however_they_are_read() {
-        let (_dir, mut store) = store();
-        let mut timers = Timers::new("t", 0..=MAX_KEY_GROUPS - 1);
+    fn timers_come_out_in_due_time_then_key_group_then_key_order_across_blocks() {
+        // Both sides of block edges, and the first and last key groups.
         let rows = [
-            (5, 10, 2),
-            (5, 10, 1),
-            (3, 10, 9),
-            (7, 4, 1),
-            (3, 12, 1),
+            (2048, 10, 2),
+            (2048, 10, 1),
+            (2047, 10, 9),
+            (32_767, 4, 1),
+            (2047, 12, 1),
             (0, -5, 3),
-            (9, 30, 1),
+            (4096, 30, 1),
         ];
-        for (group, due, key) in rows {
-            timers.put(&mut store, group, &[key], due);
-        }
         let want = vec![
             timer(0, -5, 3),
-            timer(7, 4, 1),
-            timer(3, 10, 9),
-            timer(5, 10, 1),
-            timer(5, 10, 2),
-            timer(3, 12, 1),
+            timer(32_767, 4, 1),
+            timer(2047, 10, 9),
+            timer(2048, 10, 1),
+            timer(2048, 10, 2),
+            timer(2047, 12, 1),
         ];
-        for chunk in [1, 2, 3, 100] {
-            assert_eq!(all(&timers, &store, 20, chunk), want, "chunk {chunk}");
+        for capacity in [1, 2, 3, 100] {
+            let (_dir, mut store) = store();
+            let mut timers = small(0..=MAX_KEY_GROUPS - 1, capacity);
+            for (group, due, key) in rows {
+                timers.put(&mut store, group, &[key], due);
+            }
+            for chunk in [1, 2, 3, 100] {
+                assert_eq!(all(&mut timers, &store, 20, chunk), want, "{capacity}/{chunk}");
+            }
+            assert_eq!(timers.next(), Some(-5));
+            // Committed or pending makes no difference, and nor does a restart.
+            store.checkpoint(&Offsets::new(), &[]).unwrap();
+            assert_eq!(all(&mut timers, &store, 20, 2), want);
+            let mut fresh = small(0..=MAX_KEY_GROUPS - 1, capacity);
+            fresh.seed(&store).unwrap();
+            assert_eq!(fresh.next(), Some(-5));
+            assert_eq!(fresh.buffered(), capacity.min(7));
+            assert_eq!(all(&mut fresh, &store, 20, 2), want);
         }
-        assert_eq!(timers.next(), Some(-5));
-        // Committed or pending makes no difference, and nor does a restart.
+    }
+
+    #[test]
+    fn instances_that_share_blocks_each_get_their_own_timers() {
+        // Three instances do not divide 16 blocks, and forty share them.
+        for instances in [3, 40] {
+            let (_dir, mut store) = store();
+            let mut whole = Timers::new("t", 0..=MAX_KEY_GROUPS - 1);
+            for n in 0..2_000usize {
+                let group = n * 7919 % MAX_KEY_GROUPS;
+                whole.put(&mut store, group, &(n as u32).to_be_bytes(), (n % 13) as i64);
+            }
+            store.checkpoint(&Offsets::new(), &[]).unwrap();
+            let mut got = Vec::new();
+            for i in 0..instances {
+                let owned = crate::keygroup::range(i, instances);
+                let mut one = small(owned.clone(), 16);
+                one.seed(&store).unwrap();
+                let timers = all(&mut one, &store, 100, 7);
+                assert!(timers.iter().all(|t| owned.contains(&t.group)));
+                got.extend(timers);
+            }
+            got.sort_by_key(|t| (t.due, t.group, t.key.clone()));
+            assert_eq!(got, all(&mut whole, &store, 100, 1_000), "{instances} instances");
+        }
+    }
+
+    /// Random adds, moves and removals on both sides of the horizon, checkpoints, crashes
+    /// and restores, against a plain set of what there should be.
+    #[test]
+    fn the_buffer_stays_right_and_within_its_size() {
+        let (dir, mut store) = store();
+        let mut timers = small(0..=MAX_KEY_GROUPS - 1, 8);
+        let (mut model, mut saved) = (BTreeSet::new(), BTreeSet::new());
+        let mut state = 11u64;
+        let mut random = move |below: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % below
+        };
+        let mut watermark = 0i64;
+        for step in 0..20_000 {
+            let (group, key) = (random(5) as usize * 7000, random(30) as u32);
+            let due = watermark + random(50) as i64 - 3;
+            let old = model
+                .iter()
+                .find(|(_, g, k)| (*g, *k) == (group, key))
+                .map(|&(d, _, _)| d);
+            let new = (random(4) != 0).then_some(due);
+            timers.reschedule(&mut store, group, &key.to_be_bytes(), old, new);
+            if let Some(old) = old {
+                model.remove(&(old, group, key));
+            }
+            if let Some(new) = new {
+                model.insert((new, group, key));
+            }
+            assert!(timers.buffered() <= 8);
+            match random(40) {
+                // What is due is taken, a few at a time.
+                0..6 => {
+                    watermark += random(4) as i64;
+                    let max = 1 + random(12) as usize;
+                    timers.refresh_until(&store, watermark).unwrap();
+                    let got = timers.reader(watermark).next(&timers, &store, max).unwrap();
+                    let want: Vec<_> = model
+                        .iter()
+                        .take_while(|t| t.0 <= watermark)
+                        .take(max)
+                        .copied()
+                        .collect();
+                    let got: Vec<_> = got
+                        .iter()
+                        .map(|t| (t.due, t.group, u32::from_be_bytes(t.key[..].try_into().unwrap())))
+                        .collect();
+                    assert_eq!(got, want, "step {step}");
+                    for (due, group, key) in want {
+                        timers.remove(&mut store, group, &key.to_be_bytes(), due);
+                        model.remove(&(due, group, key));
+                    }
+                }
+                6 => {
+                    store.checkpoint(&Offsets::new(), &[]).unwrap();
+                    saved = model.clone();
+                }
+                // A crash: what was pending is gone, and the buffer is filled from the store.
+                7 if step % 5 == 0 => {
+                    drop(store);
+                    store = StateStore::open(dir.path()).unwrap();
+                    model = saved.clone();
+                    timers.seed(&store).unwrap();
+                }
+                _ => {}
+            }
+            let first = model.first().map(|t| t.0);
+            assert!(
+                timers
+                    .next()
+                    .is_none_or(|next| first.is_some_and(|first| next <= first) || first.is_none()),
+                "step {step}: {:?} is past {first:?}",
+                timers.next()
+            );
+            assert!(
+                first.is_none() || timers.next().is_some(),
+                "step {step}: a timer is lost"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_buffer_holds_is_found_due_without_a_read() {
+        let (_dir, mut store) = store();
+        let mut timers = small(0..=MAX_KEY_GROUPS - 1, 100);
+        for n in 0..1_000u32 {
+            timers.put(&mut store, n as usize * 31 % MAX_KEY_GROUPS, &n.to_be_bytes(), n as i64);
+        }
         store.checkpoint(&Offsets::new(), &[]).unwrap();
-        assert_eq!(all(&timers, &store, 20, 2), want);
-        let mut fresh = Timers::new("t", 0..=MAX_KEY_GROUPS - 1);
-        fresh.seed(&store).unwrap();
-        assert_eq!(fresh.next(), Some(-5));
-        assert_eq!(fresh.groups_with_timers(), 5);
-        assert_eq!(all(&fresh, &store, 20, 2), want);
-    }
-
-    #[test]
-    fn rescheduling_and_removing_keep_the_heads_exact() {
-        let (_dir, mut store) = store();
-        let mut timers = Timers::new("t", 0..=9);
-        timers.put(&mut store, 1, b"a", 5);
-        timers.put(&mut store, 1, b"b", 8);
-        timers.put(&mut store, 2, b"c", 6);
-        assert_eq!(timers.next(), Some(5));
-        timers.reschedule(&mut store, 1, b"a", Some(5), Some(9));
-        timers.refresh_until(&store, i64::MAX).unwrap();
-        assert_eq!(timers.next(), Some(6), "group 2's head is now the earliest");
-        timers.reschedule(&mut store, 2, b"c", Some(6), None);
-        timers.refresh_until(&store, i64::MAX).unwrap();
-        assert_eq!(timers.next(), Some(8));
-        assert_eq!(timers.groups_with_timers(), 1);
-        assert_eq!(
-            all(&timers, &store, 100, 10),
-            vec![
-                Timer {
-                    due: 8,
-                    group: 1,
-                    key: b"b".to_vec()
-                },
-                Timer {
-                    due: 9,
-                    group: 1,
-                    key: b"a".to_vec()
-                },
-            ]
-        );
-        // A timer set after a head was lost and before the refresh is not lost.
-        timers.remove(&mut store, 1, b"b", 8);
-        timers.put(&mut store, 1, b"d", 7);
-        assert_eq!(timers.next(), Some(7), "a timer below the removed head is the head");
-        timers.refresh_until(&store, i64::MAX).unwrap();
-        assert_eq!(timers.next(), Some(7));
-    }
-
-    #[test]
-    fn a_read_holds_no_timer_and_reads_only_key_groups_whose_head_it_reached() {
-        let (_dir, mut store) = store();
-        let mut timers = Timers::new("t", 0..=MAX_KEY_GROUPS - 1);
-        for group in 0..2000 {
-            for key in 0..20u8 {
-                timers.put(&mut store, group, &[key], 1000 + group as i64);
+        assert_eq!(timers.buffered(), 100);
+        let mut taken = Vec::new();
+        let mut reads = 0;
+        for watermark in 0..1_000 {
+            let before = store.committed_reads();
+            timers.refresh_until(&store, watermark).unwrap();
+            let due = timers.reader(watermark).next(&timers, &store, 10).unwrap();
+            reads += store.committed_reads() - before;
+            for t in due {
+                timers.remove(&mut store, t.group, &t.key, t.due);
+                taken.push(t.due);
             }
         }
-        // A far-off group's timers are never read for an earlier watermark.
-        timers.put(&mut store, 5000, b"late", 1_000_000);
-        let reader = timers.reader(1999);
-        assert_eq!(reader.frontier.len(), 1000, "one entry per key group whose head is due");
-        assert_eq!(all(&timers, &store, 1999, 7).len(), 1000 * 20);
+        assert_eq!(taken, (0..1_000).collect::<Vec<_>>());
+        // Nine refills of one read a block, not one at each of the thousand close points.
+        assert!(reads <= 10 * BLOCKS as u64, "{reads} reads");
+    }
+
+    #[test]
+    fn a_refill_reads_each_block_only_as_far_as_it_merges() {
+        let (_dir, mut store) = store();
+        let mut timers = small(0..=MAX_KEY_GROUPS - 1, 4);
+        for block in 0..BLOCKS {
+            for n in 0..10u8 {
+                timers.put(&mut store, block * BLOCK_GROUPS, &[n], (block * 100) as i64 + n as i64);
+            }
+        }
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        timers.seed(&store).unwrap();
+        assert_eq!(timers.buffered(), 4);
+        assert_eq!(timers.next(), Some(0));
+        let due: Vec<i64> = all(&mut timers, &store, i64::MAX, 7).iter().map(|t| t.due).collect();
+        let want: Vec<i64> = (0..BLOCKS as i64)
+            .flat_map(|b| (0..10).map(move |n| b * 100 + n))
+            .collect();
+        assert_eq!(due, want);
     }
 
     #[test]
     fn a_key_longer_than_a_store_key_is_timed_and_removed() {
         let (_dir, mut store) = store();
-        let mut timers = Timers::new("t", 0..=3);
+        let mut timers = small(0..=3, 2);
         let long = vec![7; 100_000];
         let mut longer = long.clone();
         longer.push(1);
@@ -480,64 +626,22 @@ mod tests {
         timers.put(&mut store, 1, &longer, 5);
         timers.put(&mut store, 1, &long[..10], 5);
         store.checkpoint(&Offsets::new(), &[]).unwrap();
-        let got = all(&timers, &store, 10, 1);
+        let got = all(&mut timers, &store, 10, 1);
         assert_eq!(got.len(), 3);
         assert_eq!(got[0].key, long[..10]);
         assert!(got[1..].iter().any(|t| t.key == long) && got[1..].iter().any(|t| t.key == longer));
         timers.remove(&mut store, 1, &long, 5);
-        timers.refresh_until(&store, i64::MAX).unwrap();
-        assert_eq!(all(&timers, &store, 10, 10).len(), 2);
-    }
-
-    #[test]
-    fn a_removed_head_is_a_lower_bound_until_a_watermark_reaches_it() {
-        let (_dir, mut store) = store();
-        let mut timers = Timers::new("t", 0..=3);
-        timers.put(&mut store, 1, b"a", 5);
-        timers.put(&mut store, 1, b"b", 20);
-        timers.remove(&mut store, 1, b"a", 5);
-        assert_eq!(timers.next(), Some(5), "nothing is read on a removal");
-        // A watermark short of the bound reads nothing and finds nothing due.
-        timers.refresh_until(&store, 4).unwrap();
-        assert_eq!(all(&timers, &store, 4, 10), vec![]);
-        assert_eq!(timers.next(), Some(5));
-        // One that reaches it reads the head before anything is said to be due.
-        timers.refresh_until(&store, 10).unwrap();
-        assert_eq!(timers.next(), Some(20));
-        assert_eq!(all(&timers, &store, 10, 10), vec![]);
-        // A timer set below a bound lowers it.
-        timers.remove(&mut store, 1, b"b", 20);
-        timers.put(&mut store, 1, b"c", 7);
-        assert_eq!(timers.next(), Some(7));
-        timers.refresh_until(&store, 100).unwrap();
-        assert_eq!(timers.next(), Some(7));
-    }
-
-    #[test]
-    fn a_head_read_after_many_removals_is_one_read_of_the_store() {
-        let (_dir, mut store) = store();
-        let mut timers = Timers::new("t", 0..=3);
-        for n in 0..1_000u32 {
-            timers.put(&mut store, 1, &n.to_be_bytes(), 5);
-        }
-        store.checkpoint(&Offsets::new(), &[]).unwrap();
-        for n in 0..900u32 {
-            timers.remove(&mut store, 1, &n.to_be_bytes(), 5);
-        }
-        let before = store.committed_reads();
-        timers.refresh_until(&store, i64::MAX).unwrap();
-        assert_eq!(store.committed_reads() - before, 1);
-        assert_eq!(all(&timers, &store, 10, 7).len(), 100);
+        assert_eq!(all(&mut timers, &store, 10, 10).len(), 2);
     }
 
     #[test]
     fn the_extreme_due_times_are_stored_in_order() {
         let (_dir, mut store) = store();
-        let mut timers = Timers::new("t", 0..=3);
-        for due in [i64::MAX - 1, i64::MIN, 0, -1] {
+        let mut timers = small(0..=3, 1);
+        for due in [i64::MAX, i64::MAX - 1, i64::MIN, 0, -1] {
             timers.put(&mut store, 2, b"k", due);
         }
-        let dues: Vec<i64> = all(&timers, &store, i64::MAX, 3).iter().map(|t| t.due).collect();
-        assert_eq!(dues, vec![i64::MIN, -1, 0, i64::MAX - 1]);
+        let dues: Vec<i64> = all(&mut timers, &store, i64::MAX, 3).iter().map(|t| t.due).collect();
+        assert_eq!(dues, vec![i64::MIN, -1, 0, i64::MAX - 1, i64::MAX]);
     }
 }

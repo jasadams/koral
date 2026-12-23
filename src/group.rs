@@ -79,7 +79,7 @@ use std::sync::Arc;
 /// The version of the stored group format, kept with the checkpoint: state in another
 /// format is refused, not misread. 2: Koral's own state for the common aggregates. 3: the
 /// native states, pane values and counts as fixed-width bytes (see [`encode_slot`]).
-pub const STATE_FORMAT: &str = "4";
+pub const STATE_FORMAT: &str = "5";
 
 /// Groups kept in memory, by default.
 pub const CACHE_GROUPS: usize = 1_000_000;
@@ -1789,7 +1789,7 @@ impl GroupAggregate {
     }
 
     /// Read where the scheduled changes are, for the key groups `groups` (those this
-    /// instance owns): one seek per key group, and no timer is loaded.
+    /// instance owns): only the earliest timers, into the bounded timer buffer.
     pub fn restore(&mut self, store: &StateStore, table: &str, groups: RangeInclusive<usize>) -> Result<()> {
         self.timers = Some(Timers::seeded(table, groups, store)?);
         Ok(())
@@ -1908,10 +1908,10 @@ impl GroupAggregate {
         self.cache.len()
     }
 
-    /// The key groups whose earliest due time is held in memory; exists only in tests.
+    /// The timers held in memory; exists only in tests.
     #[cfg(test)]
-    pub(crate) fn timer_heads(&self) -> usize {
-        self.timers.as_ref().map_or(0, Timers::groups_with_timers)
+    pub(crate) fn timers_buffered(&self) -> usize {
+        self.timers.as_ref().map_or(0, Timers::buffered)
     }
 }
 

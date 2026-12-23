@@ -640,7 +640,7 @@ pub struct Stage {
     /// Which instance of its stage this is, and how many there are: the key groups it owns
     /// are those of [`crate::keygroup::range`], and its stored operator state is its own.
     instance: (usize, usize),
-    /// Time spent reading its timers' heads when this stage was restored, in nanoseconds.
+    /// Time spent filling its timer buffers when this stage was restored, in nanoseconds.
     restore_scan_nanos: u64,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
@@ -3390,7 +3390,7 @@ impl Stage {
         }
     }
 
-    /// Nanoseconds this stage spent reading its timers' heads when restored.
+    /// Nanoseconds this stage spent filling its timer buffers when restored.
     pub(crate) fn restore_scan_nanos(&self) -> u64 {
         self.restore_scan_nanos
     }
@@ -5748,14 +5748,13 @@ mod tests {
         }
     }
 
-    /// Keys that wait for a later time cost no memory: what is held is one time per key
-    /// group and the cache, at any number of keys, and a restart reads one row per key
-    /// group and no timer beyond it.
+    /// Keys that wait for a later time cost no memory: what is held is the timer buffer and
+    /// the cache, at any number of keys, and a restart reads only to fill that buffer.
     #[tokio::test]
-    async fn idle_keys_cost_no_memory_and_a_restore_reads_only_the_key_group_heads() {
+    async fn idle_keys_cost_no_memory_and_a_restore_reads_only_the_timer_buffer() {
         const CACHE: usize = 1_000;
         let mut restore_reads = Vec::new();
-        for keys in [10_000, 1_000_000] {
+        for keys in [100_000, 1_000_000] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = StateStore::open(dir.path()).unwrap();
             let mut pipeline = build_in(CALENDAR, TODAY).await;
@@ -5781,27 +5780,17 @@ mod tests {
             let Op::Group(group) = again.op_mut(i) else {
                 unreachable!()
             };
-            let heads = group.timer_heads();
-            assert!(
-                heads <= keys.min(crate::keygroup::MAX_KEY_GROUPS),
-                "{keys} keys: {heads} heads"
-            );
-            assert!(
-                heads > keys.min(crate::keygroup::MAX_KEY_GROUPS) / 2,
-                "{keys} keys: {heads} heads"
-            );
+            assert_eq!(group.timers_buffered(), crate::timers::BUFFERED, "{keys} keys");
         }
-        let groups = crate::keygroup::MAX_KEY_GROUPS as u64;
         assert_eq!(
             restore_reads[0], restore_reads[1],
             "a restore's reads do not grow with the keys"
         );
-        assert!(
-            restore_reads[0] <= groups + 8,
-            "one read per key group: {}",
-            restore_reads[0]
-        );
+        assert!(restore_reads[0] <= RESTORE_READS, "{}", restore_reads[0]);
     }
+
+    /// One read per timer block, and the few that are not of timers.
+    const RESTORE_READS: u64 = crate::timers::BLOCKS as u64 + 8;
 
     /// Open windows are not loaded by a restore and are held only up to the cache.
     #[tokio::test]
@@ -5832,8 +5821,10 @@ mod tests {
         again.set_group_cache(CACHE);
         let before = store.committed_reads();
         again.restore(&store).unwrap();
-        let groups = crate::keygroup::MAX_KEY_GROUPS as u64;
-        assert!(store.committed_reads() - before <= groups + 8, "one read per key group");
+        assert!(
+            store.committed_reads() - before <= RESTORE_READS,
+            "one read per timer block"
+        );
         assert_eq!(again.groups_in_memory(), 0, "a restore loads no window");
 
         // Closing them all: a chunk loads its own keys, and a closed window leaves memory.

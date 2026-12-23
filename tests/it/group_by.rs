@@ -1267,8 +1267,8 @@ async fn state_stored_in_the_previous_format_is_refused() {
             .iter_mut()
             .find(|(k, _)| k.ends_with("/format"))
             .expect("a format is stored");
-        assert_eq!(format.1, b"4", "the current format");
-        format.1 = b"3".to_vec();
+        assert_eq!(format.1, b"5", "the current format");
+        format.1 = b"4".to_vec();
         store.checkpoint(&Default::default(), &meta).unwrap();
     }
     assert_refused(dir.path()).await;
