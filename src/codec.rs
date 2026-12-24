@@ -5,9 +5,17 @@
 //! A batch is an Arrow IPC stream of one batch, so every type, a column's nullability
 //! and its metadata round-trip. Every part is written with its length, and a reader
 //! takes parts off the front of a slice.
+//!
+//! A stored batch holds only what its own rows use. Arrow's IPC writer writes every data
+//! buffer a view column refers to, and every value of a dictionary, and a part or slice
+//! of a batch refers to those of the whole, so each batch is compacted as it is encoded.
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch};
+use arrow_select::dictionary::garbage_collect_any_dictionary;
+use datafusion::arrow::array::{
+    Array, ArrayData, ArrayRef, AsArray, BooleanArray, Int64Array, MutableArrayData, RecordBatch, RecordBatchOptions,
+    make_array,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use std::sync::Arc;
 
@@ -39,6 +47,13 @@ pub fn get_i64(input: &mut &[u8]) -> Result<i64> {
 }
 
 pub fn put_batch(out: &mut Vec<u8>, batch: &RecordBatch) -> Result<()> {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| compact(column))
+        .collect::<Result<Vec<_>>>()?;
+    let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    let batch = &RecordBatch::try_new_with_options(batch.schema(), columns, &rows)?;
     let mut bytes = Vec::new();
     let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut bytes, &batch.schema())?;
     writer.write(batch)?;
@@ -55,6 +70,38 @@ pub fn get_batch(input: &mut &[u8]) -> Result<RecordBatch> {
         .next()
         .context("stored input holds no batch")?
         .context("read a stored batch")
+}
+
+/// `array`'s rows in buffers holding nothing else.
+fn compact(array: &ArrayRef) -> Result<ArrayRef> {
+    // A deep copy takes of each child only what the rows refer to, at any depth. It
+    // leaves a view's data buffers and a dictionary's values whole.
+    let data = array.to_data();
+    let mut copy = MutableArrayData::new(vec![&data], false, data.len());
+    copy.try_extend(0, 0, data.len())?;
+    Ok(make_array(drop_unused(copy.freeze())?))
+}
+
+/// `data` without the view text and dictionary values no row of it refers to.
+fn drop_unused(data: ArrayData) -> Result<ArrayData> {
+    Ok(match data.data_type() {
+        DataType::Utf8View => make_array(data).as_string_view().gc().into_data(),
+        DataType::BinaryView => make_array(data).as_binary_view().gc().into_data(),
+        data_type => {
+            let data = match data_type {
+                DataType::Dictionary(_, _) => {
+                    garbage_collect_any_dictionary(make_array(data).as_any_dictionary())?.to_data()
+                }
+                _ => data,
+            };
+            let children = data
+                .child_data()
+                .iter()
+                .map(|child| drop_unused(child.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            data.into_builder().child_data(children).build()?
+        }
+    })
 }
 
 fn one_column(array: ArrayRef) -> Result<RecordBatch> {
@@ -110,6 +157,13 @@ pub fn get_bools(input: &mut &[u8]) -> Result<BooleanArray> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::{
+        BinaryViewArray, DictionaryArray, FixedSizeListArray, Int32Array, LargeListArray, ListArray, ListViewArray,
+        MapArray, RunArray, StringViewArray, StructArray, UInt32Array, UnionArray,
+    };
+    use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use datafusion::arrow::compute::take_record_batch;
+    use datafusion::arrow::datatypes::{Fields, Int32Type, UnionFields};
 
     #[test]
     fn batches_and_arrays_round_trip_with_nulls_and_no_columns() {
@@ -141,5 +195,104 @@ mod tests {
             get_i64(&mut input).is_err(),
             "a cut-short input is an error, not a panic"
         );
+    }
+
+    /// Text too long for a view to hold itself, so it lives in the array's data buffers.
+    fn long_text(n: usize) -> StringViewArray {
+        (0..n)
+            .map(|i| (i % 13 != 0).then(|| format!("a-page-path-longer-than-twelve-bytes/{i:060}")))
+            .collect()
+    }
+
+    /// One column of every shape that can hold such text, `n` rows each.
+    fn text_columns(n: usize) -> Vec<(&'static str, ArrayRef)> {
+        let text: ArrayRef = Arc::new(long_text(n));
+        let item = Arc::new(Field::new("item", DataType::Utf8View, true));
+        let each = || OffsetBuffer::from_lengths(vec![1; n]);
+        let list = ListArray::new(item.clone(), each(), text.clone(), None);
+        let large = LargeListArray::new(item.clone(), OffsetBuffer::from_lengths(vec![1; n]), text.clone(), None);
+        let fixed = FixedSizeListArray::new(item.clone(), 1, text.clone(), None);
+        let fields = Fields::from(vec![Field::new("s", DataType::Utf8View, true)]);
+        let structs = StructArray::new(fields, vec![text.clone()], None);
+        let entry_fields = Fields::from(vec![
+            Field::new("keys", DataType::Utf8View, false),
+            Field::new("values", DataType::Utf8View, true),
+        ]);
+        let keys: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..n).map(|i| format!("a-map-key-longer-than-twelve-bytes/{i:060}")),
+        ));
+        let entries = StructArray::new(entry_fields.clone(), vec![keys, text.clone()], None);
+        let entry = Arc::new(Field::new("entries", DataType::Struct(entry_fields), false));
+        let map = MapArray::new(entry, each(), entries, None, false);
+        let keys = Int32Array::from_iter_values(0..n as i32);
+        let dictionary = DictionaryArray::new(keys, text.clone());
+        let list_of_structs = ListArray::new(
+            Arc::new(Field::new("item", structs.data_type().clone(), true)),
+            each(),
+            Arc::new(structs.clone()),
+            None,
+        );
+        let binary: BinaryViewArray = long_text(n).iter().map(|s| s.map(str::as_bytes)).collect();
+        let views = ListViewArray::new(
+            item.clone(),
+            ScalarBuffer::from_iter(0..n as i32),
+            ScalarBuffer::from(vec![1i32; n]),
+            text.clone(),
+            None,
+        );
+        let member = Arc::new(Field::new("t", DataType::Utf8View, true));
+        let union_fields: UnionFields = [(0i8, member)].into_iter().collect();
+        let type_ids = ScalarBuffer::from(vec![0i8; n]);
+        let sparse = UnionArray::try_new(union_fields.clone(), type_ids.clone(), None, vec![text.clone()]).unwrap();
+        let offsets = ScalarBuffer::from_iter(0..n as i32);
+        let dense = UnionArray::try_new(union_fields, type_ids, Some(offsets), vec![text.clone()]).unwrap();
+        let ends = Int32Array::from_iter_values(1..=n as i32);
+        let runs = RunArray::<Int32Type>::try_new(&ends, &text).unwrap();
+        vec![
+            ("view", text),
+            ("binary view", Arc::new(binary)),
+            ("list", Arc::new(list)),
+            ("large list", Arc::new(large)),
+            ("fixed-size list", Arc::new(fixed)),
+            ("struct", Arc::new(structs)),
+            ("map", Arc::new(map)),
+            ("dictionary", Arc::new(dictionary)),
+            ("list of structs", Arc::new(list_of_structs)),
+            ("list view", Arc::new(views)),
+            ("sparse union", Arc::new(sparse)),
+            ("dense union", Arc::new(dense)),
+            ("run-end encoded", Arc::new(runs)),
+        ]
+    }
+
+    #[test]
+    fn a_part_of_a_batch_is_stored_with_only_its_own_text() {
+        let rows = 4_000;
+        for (name, array) in text_columns(rows) {
+            let batch = one_column(array).unwrap();
+            let stored = |b: &RecordBatch| {
+                let mut out = Vec::new();
+                put_batch(&mut out, b).unwrap();
+                assert_eq!(&get_batch(&mut out.as_slice()).unwrap(), b, "{name} round-trips");
+                out.len()
+            };
+            let whole = stored(&batch);
+            let parts: usize = (0..8u32)
+                .map(|p| {
+                    let at = UInt32Array::from_iter_values((0..rows as u32).filter(|i| i % 8 == p));
+                    stored(&take_record_batch(&batch, &at).unwrap())
+                })
+                .sum();
+            let slices: usize = (0..10).map(|i| stored(&batch.slice(i * rows / 10, rows / 10))).sum();
+            // Each piece repeats the schema and the message framing, and no text.
+            assert!(
+                parts < whole * 11 / 10,
+                "{name}: eight parts take {parts} bytes, the whole {whole}"
+            );
+            assert!(
+                slices < whole * 11 / 10,
+                "{name}: ten slices take {slices} bytes, the whole {whole}"
+            );
+        }
     }
 }

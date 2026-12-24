@@ -157,7 +157,7 @@ pub(crate) fn stored(store: &crate::state::StateStore, prefix: &str) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+    use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray, StringViewArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -224,5 +224,39 @@ mod tests {
             Msg::Step { watermark, before } => (STEP, *watermark, before.unwrap_or(i64::MIN + 1)),
             _ => unreachable!("the test uses watermark messages"),
         }
+    }
+
+    /// A checkpoint with queued input stores each instance's part, in the slices the edge
+    /// cut it into: together about what the rows take once.
+    #[test]
+    fn rows_split_between_instances_are_stored_once() {
+        let rows = 4_000;
+        let schema = Arc::new(Schema::new(vec![Field::new("page", DataType::Utf8View, false)]));
+        let page = StringViewArray::from_iter_values(
+            (0..rows).map(|i| format!("a-page-path-longer-than-twelve-bytes/{i:060}")),
+        );
+        let whole = Rows {
+            batch: RecordBatch::try_new(schema, vec![Arc::new(page)]).unwrap(),
+            times: None,
+            watermarks: None,
+            judged: None,
+        };
+        let stored = |rows: Rows| encode(&Msg::Rows(rows)).unwrap().len();
+        let groups: Vec<usize> = (0..rows)
+            .map(|row| row * crate::keygroup::MAX_KEY_GROUPS / rows)
+            .collect();
+        let mut parts = 0;
+        for part in whole.split(&groups, 8).unwrap().into_iter().flatten() {
+            let len = part.batch.num_rows();
+            let slice = len.div_ceil(4);
+            for offset in (0..len).step_by(slice) {
+                parts += stored(part.slice(offset, slice.min(len - offset)));
+            }
+        }
+        let whole = stored(whole);
+        assert!(
+            parts < whole * 12 / 10,
+            "the parts take {parts} bytes, the whole {whole}"
+        );
     }
 }
