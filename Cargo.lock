@@ -1941,6 +1941,7 @@ dependencies = [
  "anyhow",
  "arrow",
  "arrow-json",
+ "arrow-select",
  "bytes",
  "clap",
  "crc32c",
