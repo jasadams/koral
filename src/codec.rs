@@ -9,12 +9,13 @@
 //! A stored batch holds only what its own rows use. Arrow's IPC writer writes every data
 //! buffer a view column refers to, and every value of a dictionary, and a part or slice
 //! of a batch refers to those of the whole, so each batch is compacted as it is encoded.
+//! Rows that share a text of a view column, as UNNEST's repeated columns do, store it once.
 
 use anyhow::{Context, Result, bail};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::arrow::array::{
-    Array, ArrayData, ArrayRef, AsArray, BooleanArray, Int64Array, MutableArrayData, RecordBatch, RecordBatchOptions,
-    make_array,
+    Array, ArrayData, ArrayRef, AsArray, BinaryViewBuilder, BooleanArray, Int64Array, MutableArrayData, RecordBatch,
+    RecordBatchOptions, StringViewBuilder, make_array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use std::sync::Arc;
@@ -72,36 +73,62 @@ pub fn get_batch(input: &mut &[u8]) -> Result<RecordBatch> {
         .context("read a stored batch")
 }
 
-/// `array`'s rows in buffers holding nothing else.
+/// `array`'s rows in buffers holding nothing else, and each text of a view column once.
 fn compact(array: &ArrayRef) -> Result<ArrayRef> {
-    // A deep copy takes of each child only what the rows refer to, at any depth. It
-    // leaves a view's data buffers and a dictionary's values whole.
-    let data = array.to_data();
-    let mut copy = MutableArrayData::new(vec![&data], false, data.len());
+    // A dictionary's unused values go first: a copy refuses more values than its keys
+    // can name. A deep copy then takes of each child only what the rows refer to, at any
+    // depth, and leaves a view's data buffers and a dictionary's values whole.
+    let data = drop_unused_values(array.to_data())?;
+    let mut copy = MutableArrayData::try_new(vec![&data], false, data.len())?;
     copy.try_extend(0, 0, data.len())?;
-    Ok(make_array(drop_unused(copy.freeze())?))
+    Ok(make_array(drop_unused_text(copy.freeze())?))
 }
 
-/// `data` without the view text and dictionary values no row of it refers to.
-fn drop_unused(data: ArrayData) -> Result<ArrayData> {
-    Ok(match data.data_type() {
-        DataType::Utf8View => make_array(data).as_string_view().gc().into_data(),
-        DataType::BinaryView => make_array(data).as_binary_view().gc().into_data(),
-        data_type => {
-            let data = match data_type {
-                DataType::Dictionary(_, _) => {
-                    garbage_collect_any_dictionary(make_array(data).as_any_dictionary())?.to_data()
-                }
-                _ => data,
-            };
-            let children = data
-                .child_data()
+/// `data` without the dictionary values no key in it names.
+fn drop_unused_values(data: ArrayData) -> Result<ArrayData> {
+    let data = match data.data_type() {
+        DataType::Dictionary(_, _) => garbage_collect_any_dictionary(make_array(data).as_any_dictionary())?.to_data(),
+        _ => data,
+    };
+    map_children(data, drop_unused_values)
+}
+
+/// A copied array without the view text its rows do not use.
+fn drop_unused_text(data: ArrayData) -> Result<ArrayData> {
+    match data.data_type() {
+        DataType::Utf8View => {
+            let mut views = StringViewBuilder::with_capacity(data.len()).with_deduplicate_strings();
+            make_array(data)
+                .as_string_view()
                 .iter()
-                .map(|child| drop_unused(child.clone()))
-                .collect::<Result<Vec<_>>>()?;
-            data.into_builder().child_data(children).build()?
+                .for_each(|v| views.append_option(v));
+            Ok(views.finish().into_data())
         }
-    })
+        DataType::BinaryView => {
+            let mut views = BinaryViewBuilder::with_capacity(data.len()).with_deduplicate_strings();
+            make_array(data)
+                .as_binary_view()
+                .iter()
+                .for_each(|v| views.append_option(v));
+            Ok(views.finish().into_data())
+        }
+        // The copy took the values whole, slices and all.
+        DataType::Dictionary(_, _) => map_children(data, |values| Ok(compact(&make_array(values))?.to_data())),
+        _ => map_children(data, drop_unused_text),
+    }
+}
+
+/// `data` with each of its child arrays replaced by `map`'s, of the same length.
+fn map_children(data: ArrayData, map: impl Fn(ArrayData) -> Result<ArrayData>) -> Result<ArrayData> {
+    if data.child_data().is_empty() {
+        return Ok(data);
+    }
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| map(child.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(data.into_builder().child_data(children).build()?)
 }
 
 fn one_column(array: ArrayRef) -> Result<RecordBatch> {
@@ -158,11 +185,11 @@ pub fn get_bools(input: &mut &[u8]) -> Result<BooleanArray> {
 mod tests {
     use super::*;
     use datafusion::arrow::array::{
-        BinaryViewArray, DictionaryArray, FixedSizeListArray, Int32Array, LargeListArray, ListArray, ListViewArray,
-        MapArray, RunArray, StringViewArray, StructArray, UInt32Array, UnionArray,
+        BinaryViewArray, DictionaryArray, FixedSizeListArray, Int8Array, Int32Array, LargeListArray, ListArray,
+        ListViewArray, MapArray, RunArray, StringViewArray, StructArray, UInt32Array, UnionArray,
     };
     use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-    use datafusion::arrow::compute::take_record_batch;
+    use datafusion::arrow::compute::{take, take_record_batch};
     use datafusion::arrow::datatypes::{Fields, Int32Type, UnionFields};
 
     #[test]
@@ -294,5 +321,46 @@ mod tests {
                 "{name}: ten slices take {slices} bytes, the whole {whole}"
             );
         }
+    }
+
+    fn stored_len(array: ArrayRef) -> usize {
+        let batch = one_column(array).unwrap();
+        let mut out = Vec::new();
+        put_batch(&mut out, &batch).unwrap();
+        assert_eq!(get_batch(&mut out.as_slice()).unwrap(), batch);
+        out.len()
+    }
+
+    #[test]
+    fn a_dictionary_with_more_values_than_its_keys_can_name_is_stored() {
+        let keys = Int8Array::from(vec![0i8, 5, 127]);
+        stored_len(Arc::new(DictionaryArray::new(keys, Arc::new(long_text(200)))));
+    }
+
+    /// Rows that share one text, as UNNEST repeats its parent's columns.
+    #[test]
+    fn text_shared_between_rows_is_stored_once() {
+        let text = StringViewArray::from_iter_values(["x".repeat(10_000)]);
+        let repeated = take(&text, &UInt32Array::from(vec![0; 1_000]), None).unwrap();
+        let bytes: ArrayRef = Arc::new(BinaryViewArray::from_iter_values(["y".repeat(10_000).as_bytes()]));
+        let bytes = take(&bytes, &UInt32Array::from(vec![0; 1_000]), None).unwrap();
+        for array in [repeated, bytes] {
+            let len = stored_len(array);
+            assert!(len < 30_000, "one text of 10000 bytes and 1000 views take {len} bytes");
+        }
+    }
+
+    #[test]
+    fn a_dictionary_s_values_are_stored_without_what_was_sliced_away() {
+        let item = Arc::new(Field::new("item", DataType::Utf8View, true));
+        let lists = ListArray::new(
+            item,
+            OffsetBuffer::from_lengths(vec![1; 1_000]),
+            Arc::new(long_text(1_000)),
+            None,
+        );
+        let keys = Int32Array::from(vec![0]);
+        let len = stored_len(Arc::new(DictionaryArray::new(keys, Arc::new(lists.slice(1, 1)))));
+        assert!(len < 2_000, "one list of one text takes {len} bytes");
     }
 }
