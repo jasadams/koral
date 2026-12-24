@@ -86,11 +86,13 @@ fn compact(array: &ArrayRef) -> Result<ArrayRef> {
 
 /// `data` without the dictionary values no key in it names.
 fn drop_unused_values(data: ArrayData) -> Result<ArrayData> {
-    let data = match data.data_type() {
+    // Children first: collecting a dictionary copies the values it keeps, dictionaries
+    // among them.
+    let data = map_children(data, drop_unused_values)?;
+    Ok(match data.data_type() {
         DataType::Dictionary(_, _) => garbage_collect_any_dictionary(make_array(data).as_any_dictionary())?.to_data(),
         _ => data,
-    };
-    map_children(data, drop_unused_values)
+    })
 }
 
 /// A copied array without the view text its rows do not use.
@@ -112,8 +114,11 @@ fn drop_unused_text(data: ArrayData) -> Result<ArrayData> {
                 .for_each(|v| views.append_option(v));
             Ok(views.finish().into_data())
         }
-        // The copy took the values whole, slices and all.
-        DataType::Dictionary(_, _) => map_children(data, |values| Ok(compact(&make_array(values))?.to_data())),
+        // The copy took the values whole, slices and all, and under a parent it has cut,
+        // values that no key still names.
+        DataType::Dictionary(_, _) => map_children(drop_unused_values(data)?, |values| {
+            Ok(compact(&make_array(values))?.to_data())
+        }),
         _ => map_children(data, drop_unused_text),
     }
 }
@@ -186,7 +191,7 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{
         BinaryViewArray, DictionaryArray, FixedSizeListArray, Int8Array, Int32Array, LargeListArray, ListArray,
-        ListViewArray, MapArray, RunArray, StringViewArray, StructArray, UInt32Array, UnionArray,
+        ListViewArray, MapArray, RunArray, StringArray, StringViewArray, StructArray, UInt32Array, UnionArray,
     };
     use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use datafusion::arrow::compute::{take, take_record_batch};
@@ -362,5 +367,38 @@ mod tests {
         let keys = Int32Array::from(vec![0]);
         let len = stored_len(Arc::new(DictionaryArray::new(keys, Arc::new(lists.slice(1, 1)))));
         assert!(len < 2_000, "one list of one text takes {len} bytes");
+    }
+
+    /// A dictionary under a parent that slicing leaves whole: a list's child.
+    #[test]
+    fn a_dictionary_in_a_sliced_list_is_stored_with_only_the_values_it_names() {
+        for values in [
+            Arc::new(long_text(1_000)) as ArrayRef,
+            Arc::new(StringArray::from_iter_values((0..1_000).map(|i| format!("{i:060}")))),
+        ] {
+            let dictionary = DictionaryArray::new(Int32Array::from_iter_values(0..1_000), values);
+            let item = Arc::new(Field::new("item", dictionary.data_type().clone(), true));
+            let lists = ListArray::new(
+                item,
+                OffsetBuffer::from_lengths(vec![1; 1_000]),
+                Arc::new(dictionary),
+                None,
+            );
+            let len = stored_len(Arc::new(lists.slice(1, 1)));
+            assert!(len < 2_000, "one list of one text takes {len} bytes");
+        }
+    }
+
+    /// The values of the outer dictionary hold a dictionary that names fewer values
+    /// than it has, more than its keys could: that one is collected before the outer.
+    #[test]
+    fn an_over_full_dictionary_inside_a_dictionary_s_values_is_stored() {
+        let inner = DictionaryArray::new(Int8Array::from(vec![0i8, 5]), Arc::new(long_text(200)));
+        let item = Arc::new(Field::new("item", inner.data_type().clone(), true));
+        let lists = ListArray::new(item, OffsetBuffer::from_lengths(vec![1; 2]), Arc::new(inner), None);
+        stored_len(Arc::new(DictionaryArray::new(
+            Int32Array::from(vec![1]),
+            Arc::new(lists),
+        )));
     }
 }
