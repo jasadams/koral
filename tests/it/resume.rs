@@ -306,26 +306,20 @@ fn run(job: &Job, mode: Mode, chunk: usize) -> Ran {
 /// group tables, and any open window keys in the ranged window tables.
 fn stored_work(store: &StateStore, watermark: i64) -> usize {
     let mut due = 0;
-    let mut tables = Vec::new();
     for insert in ["0.0", "0.0.s0", "0.0.s1", "0.0.s2"] {
-        for i in 0..8 {
-            tables.push(format!("group/{insert}/{i}/due"));
-        }
-    }
-    for table in tables {
-        for (_, value) in store.scan(&table).unwrap() {
-            let time: [u8; 8] = value.as_slice().try_into().expect("an 8-byte due time");
-            if i64::from_be_bytes(time) <= watermark {
-                due += 1;
-            }
-        }
+        due += crate::timers(store, insert)
+            .iter()
+            .filter(|&&time| time <= watermark)
+            .count();
     }
     let mut windows = 0;
     for insert in ["0.0", "0.0.s0", "0.0.s1", "0.0.s2"] {
         for i in 0..8 {
             windows += store
-                .scan_ranged(&format!("window/{insert}/{i}"), 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
+                .cursor_ranged(&format!("window/{insert}/{i}"), &[], None)
                 .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
                 .len();
         }
     }

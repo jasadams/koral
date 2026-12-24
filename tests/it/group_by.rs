@@ -1267,14 +1267,14 @@ async fn state_stored_in_the_previous_format_is_refused() {
             .iter_mut()
             .find(|(k, _)| k.ends_with("/format"))
             .expect("a format is stored");
-        assert_eq!(format.1, b"3", "the current format");
-        format.1 = b"2".to_vec();
+        assert_eq!(format.1, b"5", "the current format");
+        format.1 = b"4".to_vec();
         store.checkpoint(&Default::default(), &meta).unwrap();
     }
     assert_refused(dir.path()).await;
 }
 
-/// A group's stored bytes: the time it was evaluated as of, the row last sent, then each
+/// A group's stored bytes: the time it was evaluated as of, when it is next due, the row last sent, then each
 /// aggregate's state, all fixed-width numbers, big-endian (a native state is two `u64`s:
 /// the value, then the count).
 #[tokio::test]
@@ -1298,14 +1298,16 @@ async fn a_group_is_stored_as_fixed_width_numbers() {
     let [(_, bytes)] = stored.as_slice() else {
         panic!("one group is stored, found {}", stored.len());
     };
-    // The last row's time, then a row was sent (a flag, its length and its bytes).
+    // The last row's time, no change due (a flag), then a row was sent (a flag, its length
+    // and its bytes).
     assert_eq!(bytes[..8], (2 * MIN).to_be_bytes());
-    assert_eq!(bytes[8], 1);
-    let row = u32::from_be_bytes(bytes[9..13].try_into().unwrap()) as usize;
+    assert_eq!(bytes[8], 0);
+    assert_eq!(bytes[9], 1);
+    let row = u32::from_be_bytes(bytes[10..14].try_into().unwrap()) as usize;
     let mut expected = Vec::new();
     for (value, count) in [(0u64, 2u64), (2, 2), (-3i64 as u64, 2)] {
         expected.extend_from_slice(&value.to_be_bytes());
         expected.extend_from_slice(&count.to_be_bytes());
     }
-    assert_eq!(bytes[13 + row..], expected);
+    assert_eq!(bytes[14 + row..], expected);
 }

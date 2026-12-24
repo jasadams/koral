@@ -399,17 +399,28 @@ fn lane_cuts(owner: &Stage, ops: &[Op], upto: usize) -> (Vec<Cut>, Option<Vec<us
         parallelism: Parallelism::Instances,
     }];
     let mut part: Option<Vec<usize>> = None;
+    // An UNNEST since the last keyed operator: a batch may now hold many more rows than
+    // entered the stage.
+    let mut multiplied = false;
     let mut i = 0;
     while i < upto {
         let Some(keyed) = keyed_at(owner, ops, i, upto) else {
+            multiplied |= matches!(ops[i], Op::Unnest(_));
             part = after(part, &ops[i]);
             i += 1;
             continue;
         };
-        let exchange = match &keyed.need {
+        let moved = match &keyed.need {
             Need::Columns(columns, _) => !same(&part, columns),
             Need::Computed(_) | Need::Single(_) => true,
         };
+        // A keyed operator is also fed through an edge when its rows were multiplied, even
+        // on the same key: an edge carries a bounded number of rows in a message, and the
+        // instance can stop for a checkpoint between messages.
+        let exchange = moved || multiplied;
+        // Where only that asks for the edge, the operator keeps running at as many
+        // instances as the stage it leaves.
+        let kept = (!moved).then(|| cuts.last().expect("a stage").parallelism.clone());
         if exchange {
             if let Some(table) = fused.get(&i) {
                 // The operators on both sides use one state table: they stay together,
@@ -438,7 +449,7 @@ fn lane_cuts(owner: &Stage, ops: &[Op], upto: usize) -> (Vec<Cut>, Option<Vec<us
                     start: i,
                     end: upto,
                     entry,
-                    parallelism,
+                    parallelism: kept.unwrap_or(parallelism),
                 });
             }
         }
@@ -447,6 +458,7 @@ fn lane_cuts(owner: &Stage, ops: &[Op], upto: usize) -> (Vec<Cut>, Option<Vec<us
             cuts.last_mut().expect("a stage").parallelism = Parallelism::One(reason.to_string());
         }
         part = keyed.out;
+        multiplied = false;
         i = keyed.end;
     }
     (cuts, part)

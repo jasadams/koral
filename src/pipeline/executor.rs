@@ -77,6 +77,15 @@ pub(crate) struct RuntimeJoin {
     pub join: Pipeline,
 }
 
+/// Whose work a step's sort holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sorting {
+    /// One operator of the stage at a depth.
+    Operator { depth: usize, op: usize },
+    /// Each side's last operator with timers, at a join.
+    Join,
+}
+
 /// The executor of one INSERT.
 pub struct Pipeline {
     pub source: String,
@@ -94,6 +103,8 @@ pub struct Pipeline {
     sends_on: bool,
     /// The step in progress (to which watermark, from which), kept across a park.
     step: Option<(i64, i64)>,
+    /// The sort the step in progress is reading, with the stage and operator it is of.
+    sort: Option<(Sorting, StepSort)>,
     /// The same for each join side's lane.
     lane_steps: Vec<Option<(i64, i64)>>,
     /// What the last step message reported back: the watermark the step began from.
@@ -165,6 +176,7 @@ impl Pipeline {
             exported: Vec::new(),
             sends_on: false,
             step: None,
+            sort: None,
             lane_steps: vec![None; sides],
             began: None,
         };
@@ -192,6 +204,7 @@ impl Pipeline {
             exported: Vec::new(),
             sends_on: false,
             step: None,
+            sort: None,
             lane_steps: vec![None; sides],
             began: None,
         })
@@ -290,7 +303,7 @@ impl Pipeline {
         self.stages.last().expect("a stage").logged_key_groups(keys)
     }
 
-    /// Nanoseconds this stage spent scanning calendar schedules when restored.
+    /// Nanoseconds this stage spent filling its timer buffers when restored.
     pub(crate) fn restore_scan_nanos(&self) -> u64 {
         self.every_stage().map(Stage::restore_scan_nanos).sum()
     }
@@ -418,6 +431,7 @@ impl Pipeline {
                     exported: Vec::new(),
                     sends_on: true,
                     step: None,
+                    sort: None,
                     lane_steps: Vec::new(),
                     began: None,
                 };
@@ -435,6 +449,7 @@ impl Pipeline {
             exported: Vec::new(),
             sends_on: false,
             step: None,
+            sort: None,
             lane_steps: vec![None; sides],
             began: None,
         };
@@ -475,8 +490,24 @@ impl Pipeline {
         self.every_stage().map(Stage::late_rows).sum()
     }
 
+    /// An operator holds half its cache or more in changes.
     pub fn over_capacity(&self) -> bool {
         self.every_stage().any(Stage::over_capacity)
+    }
+
+    /// Whether to ask for a checkpoint: changes fill half of an operator's cache, or the
+    /// `pending` rows waiting for one come to one and a half times a cache's capacity.
+    pub fn checkpoint_due(&self, pending: usize) -> bool {
+        let rows = self.head().group_cache().saturating_mul(3) / 2;
+        self.over_capacity() || (pending > 0 && pending >= rows)
+    }
+
+    /// Whether to take no more input until a checkpoint: changes fill an operator's cache,
+    /// or the `pending` rows waiting for one come to three times a cache's capacity. A
+    /// closed window or a moved timer leaves a row to write that no cache counts.
+    pub fn input_full(&self, pending: usize) -> bool {
+        let rows = self.head().group_cache().saturating_mul(3);
+        self.every_stage().any(Stage::full) || (pending > 0 && pending >= rows)
     }
 
     /// The groups the pipeline holds in memory.
@@ -673,6 +704,7 @@ impl Pipeline {
                 before
             }
             None => {
+                self.sort = None;
                 // The step begins in the first stage that reads the watermark, which gates on
                 // its own and reports the watermark it began from; none, if there is nothing to do.
                 match self.begin_step(watermark, None, store)? {
@@ -694,6 +726,92 @@ impl Pipeline {
         })
     }
 
+    /// Sort the due work of operator `op` of the stage at `depth` by result key, or go on
+    /// with the sort a parked step was reading. Says whether there is any.
+    pub(crate) fn sort(&mut self, depth: usize, op: usize, watermark: i64, store: &mut StateStore) -> Result<bool> {
+        let sorting = Sorting::Operator { depth, op };
+        if matches!(&self.sort, Some((held, _)) if *held == sorting) {
+            return Ok(true);
+        }
+        let stage = &self.stages[depth];
+        let name = format!("{}/sort/{}", stage.op_table(op), stage.instance.0);
+        let mut sort = None;
+        self.add_to_sort(None, depth, op, watermark, store, &name, &mut sort)?;
+        let Some(sort) = sort else {
+            return Ok(false);
+        };
+        self.sort = Some((sorting, sort));
+        Ok(true)
+    }
+
+    /// Add to `sort` (starting it, in the scratch table `name`, with the first) the due
+    /// timers of operator `op`: of the stage at `depth`, or of join side `side`, whose
+    /// result keys are then put in the join's key order.
+    #[allow(clippy::too_many_arguments)]
+    fn add_to_sort(
+        &mut self,
+        side: Option<usize>,
+        depth: usize,
+        op: usize,
+        watermark: i64,
+        store: &mut StateStore,
+        name: &str,
+        sort: &mut Option<StepSort>,
+    ) -> Result<()> {
+        let tag = side.map_or(0, |side| (side as u32) << 16 | op as u32);
+        let mut reader = self.stages[depth]
+            .lane_owner(side, op)
+            .due_reader(op, watermark, store)?;
+        loop {
+            let (timers, mut keys) = self.stages[depth]
+                .lane_owner(side, op)
+                .result_keys(op, &mut reader, store)?;
+            if timers.is_empty() {
+                return Ok(());
+            }
+            if let Some(side) = side {
+                let join = self.stages[depth].join.as_ref().expect("a join");
+                keys = join.join_keys(side, &keys)?.into_iter().map(Key::from).collect();
+            }
+            let sort = match sort {
+                Some(sort) => sort,
+                None => sort.insert(StepSort::begin(name.to_string())),
+            };
+            sort.add(store, tag, keys.iter().map(|key| &key[..]).zip(&timers))?;
+        }
+    }
+
+    /// The timers of the next `chunk_keys` result keys of the sort, which is dropped when
+    /// there are none left.
+    fn sorted(&mut self, chunk_keys: usize, store: &mut StateStore) -> Result<Vec<(u32, Timer)>> {
+        let Some((_, sort)) = &mut self.sort else {
+            bail!("a step's sort is gone");
+        };
+        let rows = sort.next(store, chunk_keys)?;
+        if rows.is_empty()
+            && let Some((_, sort)) = self.sort.take()
+        {
+            sort.finish(store)?;
+        }
+        Ok(rows)
+    }
+
+    /// The next chunk of the sort [`Self::sort`] made, or `None` when it is done.
+    pub(crate) fn sorted_chunk(&mut self, depth: usize, op: usize, store: &mut StateStore) -> Result<Option<Work>> {
+        ensure!(
+            matches!(&self.sort, Some((held, _)) if *held == Sorting::Operator { depth, op }),
+            "a step's sort is of another operator"
+        );
+        let timers = self.sorted(self.stages[depth].chunk_keys, store)?;
+        let timers = timers.into_iter().map(|(_, timer)| timer).collect();
+        self.stages[depth].work_of(op, timers, store)
+    }
+
+    /// Whether a step has begun and not ended.
+    pub(crate) fn step_begun(&self) -> bool {
+        self.step.is_some()
+    }
+
     /// Begin a step to `watermark`: the stages set their watermarks and tell the stages
     /// after them. `before` is what a stage before this pipeline's gated on, or `None`
     /// when none did. Returns the watermark the step began from, `None` if no stage here
@@ -709,12 +827,15 @@ impl Pipeline {
     }
 
     /// The step of a join of results: each side's lane begins it with a message down the
-    /// lane, then every side's work is taken at once, so each chunk is the same range of keys
-    /// on every side and the join writes a key once, as one batch would.
+    /// lane, and the chunks are then cut by the join's key, so each is the same keys on
+    /// every side and the join writes a key once, as one batch would.
     fn advance_join(&mut self, watermark: i64, store: &mut StateStore) -> Result<Kind> {
-        let sides = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
-        let mut taken: Vec<(usize, i64, Vec<TakenWork>)> = Vec::new();
-        for s in 0..sides {
+        let count = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
+        if self.lane_steps.iter().all(Option::is_none) {
+            self.sort = None;
+        }
+        let (mut sides, mut drain, mut last) = (Vec::new(), Vec::new(), Vec::new());
+        for s in 0..count {
             let before = match self.lane_steps[s] {
                 Some((at, before)) => {
                     ensure!(at == watermark, "a side's step to {at} was resumed at {watermark}");
@@ -739,58 +860,63 @@ impl Pipeline {
                     }
                 }
             };
-            // Every operator's work for the step, so the chunk loop can give a chunk's
-            // share back and run the side's operators in order for its keys.
-            let mut work = Vec::new();
+            sides.push((s, before));
             let join = self.stages[0].join.as_mut().expect("a join");
-            for i in 0..join.sides[s].ops.len() {
-                if let Some(taken) = join.lane_owner_mut(s, i).take_op(i, watermark)? {
-                    work.push(taken);
-                }
-            }
-            // Each side's items in its own result's key format.
-            for taken in &mut work {
-                taken.keys = join
-                    .lane_owner_mut(s, taken.op)
-                    .producer_keys(taken.op, &mut taken.taken, store)?;
-            }
-            taken.push((s, before, work));
-        }
-        // Order every key by the join's key, which orders the combined rows.
-        let chunk_keys = self.stages[0].chunk_keys;
-        let join = self.stages[0].join.as_ref().expect("a join");
-        let mut all: Vec<Key> = Vec::new();
-        for (side, _, work) in &mut taken {
-            for taken in work {
-                taken.order = join.join_keys(*side, &taken.keys)?.into_iter().map(Key::from).collect();
-                all.extend(taken.order.iter().cloned());
+            let mut timed: Vec<usize> = (0..join.sides[s].ops.len())
+                .filter(|&i| join.lane_owner_mut(s, i).has_timers(i))
+                .collect();
+            if let Some(i) = timed.pop() {
+                last.push((s, i));
+                drain.extend(timed.into_iter().map(|i| (s, i)));
             }
         }
-        all.sort_unstable();
-        all.dedup();
-        // Each chunk starts at a whole key, so a key is never split between chunks.
-        let bounds: Vec<Key> = all.iter().step_by(chunk_keys).cloned().collect();
-        let mut lanes = Vec::with_capacity(taken.len());
-        for (side, before, work) in taken {
-            let mut producers = Vec::with_capacity(work.len());
-            for work in work {
-                producers.push(Producer {
-                    op: work.op,
-                    chunks: work.taken.chunks(&work.order, &bounds)?,
-                });
-            }
-            lanes.push(Lane {
-                side,
-                before,
-                producers,
-            });
-        }
+        drain.reverse();
         Ok(Kind::Join {
             watermark,
-            lanes,
-            bounds,
-            at: 0,
+            sides,
+            drain,
+            last,
         })
+    }
+
+    /// The next chunk of a join's step after its earlier operators are drained: the work of
+    /// the next `chunk_keys` join keys, by operator. The first call sorts the due work of
+    /// each side's last operator with timers (`last`) by the join's key. `None` when done.
+    pub(crate) fn join_chunk(
+        &mut self,
+        last: &[(usize, usize)],
+        watermark: i64,
+        store: &mut StateStore,
+    ) -> Result<Option<Vec<(usize, usize, Work)>>> {
+        if self.sort.is_none() {
+            let name = format!("join/{}/sort/{}", self.insert, self.stages[0].instance.0);
+            let mut sort = None;
+            for &(side, op) in last {
+                self.add_to_sort(Some(side), 0, op, watermark, store, &name, &mut sort)?;
+            }
+            let Some(sort) = sort else {
+                return Ok(None);
+            };
+            self.sort = Some((Sorting::Join, sort));
+        }
+        let rows = self.sorted(self.stages[0].chunk_keys, store)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut by_operator: BTreeMap<u32, Vec<Timer>> = BTreeMap::new();
+        for (tag, timer) in rows {
+            by_operator.entry(tag).or_default().push(timer);
+        }
+        let mut out = Vec::with_capacity(by_operator.len());
+        for (tag, mut timers) in by_operator {
+            // Each operator takes its keys in the order of its timers.
+            timers.sort_by(|a, b| (a.due, a.group, &a.key).cmp(&(b.due, b.group, &b.key)));
+            let (s, i) = ((tag >> 16) as usize, (tag & 0xFFFF) as usize);
+            if let Some(work) = self.stages[0].lane_owner(Some(s), i).work_of(i, timers, store)? {
+                out.push((s, i, work));
+            }
+        }
+        Ok(Some(out))
     }
 
     /// The one-batch form of a step: reach the watermark in the first stage that reads it,
@@ -859,6 +985,7 @@ impl Pipeline {
                 exported: Vec::new(),
                 sends_on: k < last,
                 step: None,
+                sort: None,
                 lane_steps: Vec::new(),
                 began: None,
             })
@@ -867,9 +994,18 @@ impl Pipeline {
 
     /// Take in a message the stage before this pipeline sent. What reaches the sink comes back.
     pub fn receive(&mut self, message: Msg, store: &mut StateStore) -> Result<Vec<Changes>> {
+        // A batch of rows may stop at a large close, where a step can run in chunks; the
+        // instance then takes it with [`Self::take_stopped`].
+        self.stages[0].may_stop = matches!(message, Msg::Rows(_) | Msg::Resume { .. }) && !self.steps_unchunked();
         let changes = self.feed(None, message, store)?;
+        self.stages[0].may_stop = false;
         self.assert_watermarks();
         self.stages[0].merge(changes, store)
+    }
+
+    /// Where the last batch received stopped, if it did.
+    pub(crate) fn take_stopped(&mut self) -> Option<crate::pipeline::Stopped> {
+        self.stages[0].stopped.take()
     }
 
     /// What the last stage sent on since the last call, in order.
@@ -913,6 +1049,7 @@ impl Pipeline {
             self.exported.push(Msg::Advance { watermark, before });
         }
         self.step = None;
+        self.sort = None;
         self.lane_steps.iter_mut().for_each(|step| *step = None);
     }
 
@@ -927,11 +1064,6 @@ impl Pipeline {
 
     pub(crate) fn stage_count(&self) -> usize {
         self.stages.len()
-    }
-
-    /// Give work for a join's side back to its operator.
-    pub(crate) fn give_back_to(&mut self, side: usize, op: usize, work: Work) -> Result<()> {
-        self.stages[0].give_back_to(side, op, work)
     }
 
     pub(crate) fn lane_depth_of(&self, side: usize, op: usize) -> usize {

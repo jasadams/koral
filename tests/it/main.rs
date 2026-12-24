@@ -5,6 +5,7 @@
 mod allocator;
 mod arrival_order;
 mod audit;
+mod bounds;
 mod calendar;
 mod checkpoint_kill;
 mod distinct;
@@ -14,9 +15,11 @@ mod formats;
 mod group_by;
 mod group_by_batching;
 mod identity;
+mod instances;
 mod join;
 mod kafka;
 mod keyed;
+mod keyless;
 mod kill;
 mod merge;
 mod merge_changes;
@@ -39,4 +42,22 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+/// The due times of the GROUP BY timers a store holds for the INSERT `insert`.
+pub(crate) fn timers(store: &koral::state::StateStore, insert: &str) -> Vec<i64> {
+    (0..8)
+        .flat_map(|i| {
+            store
+                .cursor_ranged(&format!("group/{insert}/{i}/timers"), &[], None)
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
+        })
+        .map(|(key, _)| {
+            // A timer's key is its block, then its due time with the sign bit flipped.
+            let time: [u8; 8] = key[2..10].try_into().expect("an 8-byte due time");
+            (u64::from_be_bytes(time) ^ (1 << 63)) as i64
+        })
+        .collect()
 }

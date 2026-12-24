@@ -48,9 +48,10 @@ pub struct JobConfig {
     pub checkpoint_interval: Duration,
     /// The state store's tuning settings; see the type for what one not given means.
     pub state_store: crate::state::options::StateStoreOptions,
-    /// Groups of a continuously updated GROUP BY kept in memory, at most, beyond those
-    /// changed since the last checkpoint; the rest stay in the state store. Divided among
-    /// the instances of a stage that runs on every core (at least one each).
+    /// The keys of a continuously updated GROUP BY, or of a window, that are kept in
+    /// memory, and that may change between two checkpoints; the rest stay in the state
+    /// store. Divided among the instances of a stage that runs on every core (at least one
+    /// each).
     pub group_cache: usize,
     /// How many cores the job may use: the chunks of one fetch decoded at once, the source
     /// instances (and so the first stage's instances), the instances of keyed stages and
@@ -86,11 +87,11 @@ pub struct JobReport {
     /// The most rows one batch of a step held on its way to the sink, across every pipeline
     /// (see [`crate::pipeline::Pipeline::largest_step_batch`]).
     pub largest_step_batch: usize,
-    /// The most GROUPs held in memory after a chunk of a step, before its hand-off and
-    /// any checkpoint.
+    /// The most keys one instance held in memory after a message or a chunk of a step,
+    /// before any checkpoint.
     pub most_groups_in_memory: usize,
-    /// The most state writes pending after a chunk of a step, before its hand-off and
-    /// any checkpoint.
+    /// The most state writes one instance had pending after a message or a chunk of a
+    /// step, before any checkpoint.
     pub most_pending_writes: usize,
     /// Changes sent to two key-group owners as two halves.
     pub half_changes: u64,
@@ -98,12 +99,16 @@ pub struct JobReport {
     /// step: what it had read ahead of the barriers, and had not yet run (input stored by
     /// an earlier run counts when it is read back, not before).
     pub largest_stash: usize,
-    /// The most of those rows still held in memory (the rest are in the store, and are read
-    /// from it when they run).
-    pub largest_resident_stash: usize,
     /// Rows a parked step's instance read ahead before any checkpoint was triggered: none,
     /// as it waits for the trigger before it reads a channel.
     pub stashed_before_a_trigger: u64,
+    /// The most rows of input one instance still had to run that an earlier checkpoint
+    /// had stored.
+    pub most_carried_rows: usize,
+    /// The most of those still held in memory (they are read from the store as they run).
+    pub most_carried_rows_in_memory: usize,
+    /// The most rows one message held that a keyed instance ran.
+    pub largest_message: usize,
     /// Rows windows dropped because their window had already closed.
     pub late_rows: u64,
     /// The most bytes of window state (keys and values, nothing else) one instance wrote
@@ -122,7 +127,7 @@ pub struct JobReport {
     /// instances that re-emitted a key). Used by
     /// `keyed::a_reemitted_key_reaches_its_owner_at_four_after_a_restart_from_two`.
     pub keyed_reemitted: BTreeMap<String, u64>,
-    /// Nanoseconds spent restoring calendar schedules at start-up, summed over the
+    /// Nanoseconds spent filling the timer buffers of calendar GROUP BYs at start-up, summed over the
     /// instances (which restore one after another while the run is built).
     pub schedule_scan_nanos: u64,
 }
@@ -156,7 +161,7 @@ pub async fn run(job: Job, config: &JobConfig, stop: watch::Receiver<bool>) -> R
     let store = Arc::new(Store::open(&config.state_dir, &config.state_store)?);
     let restored = store.offsets()?;
     let format = check_store_format(&store, &restored)?;
-    // A checkpoint holding a parked step is recovered at its own parallelism first (so
+    // A checkpoint holding a parked step or unrun input is recovered at its own parallelism first (so
     // every instance gets back its own stash and step), checkpointed, and then the job is
     // rebuilt at the parallelism asked for.
     if format.unfinished
@@ -861,9 +866,14 @@ async fn run_once(
                     && store
                         .meta(&format!("parked/{}/{}/{}", info.insert, plan_stage, p))?
                         .is_some_and(|bytes| bytes.first() == Some(&1));
+                let stash_prefix = format!("channel/{}/{}/{}/", info.insert, plan_stage, p);
+                let stash = stored_stash(&part, &stash_prefix)?;
+                // Input stored without a parked step has not run, so the stage runs it
+                // before any step: a step now would close windows its rows belong to.
+                let unrun = !stash.is_empty() && !parked;
                 drain.insert(
                     id,
-                    if drains_on_restart(source_fed, stored_unfinished, parked) {
+                    if drains_on_restart(source_fed, stored_unfinished, parked) && !unrun {
                         stored.or(live)
                     } else {
                         None
@@ -875,8 +885,6 @@ async fn run_once(
                 if last && !reemit_keys[p].is_empty() {
                     reemit.insert(id, std::mem::take(&mut reemit_keys[p]));
                 }
-                let stash_prefix = format!("channel/{}/{}/{}/", info.insert, plan_stage, p);
-                let stash = stored_stash(&part, &stash_prefix)?;
                 keyed_instances.push(KeyedInstance {
                     id,
                     segment,

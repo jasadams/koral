@@ -8,6 +8,7 @@ use crate::state::StateStore;
 use anyhow::{Result, bail};
 use crossbeam_channel::Receiver;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// One `INSERT`'s part in a source instance.
 pub(crate) struct SourceInsert {
@@ -72,7 +73,9 @@ impl SourceInstance {
             if run.started && !run.ended && self.source.finished() {
                 self.end(&mut run)?;
             }
-            let reading = match (&inbox, run.started && !run.stopped) {
+            // While a keyed instance still has stored input to run, none is taken.
+            let held = self.wires.flags.backlog.load(Ordering::Acquire) > 0;
+            let reading = match (&inbox, run.started && !run.stopped && !held) {
                 (Some(inbox), true) => inbox.clone(),
                 _ => crossbeam_channel::never(),
             };
@@ -105,6 +108,8 @@ impl SourceInstance {
                         }
                     }
                     Control::Trigger(epoch) => self.cut(epoch, &mut run)?,
+                    // What it waits for is read at the top of the loop.
+                    Control::Resume => {}
                     Control::Complete(epoch) => self.store.complete(epoch)?,
                     Control::Stop => {
                         run.stopped = true;
@@ -136,7 +141,9 @@ impl SourceInstance {
 
     fn on_input(&mut self, incoming: Incoming, run: &mut Run) -> Result<()> {
         let partition = incoming.partition;
-        self.source.taken(partition);
+        if incoming.last {
+            self.source.taken(partition);
+        }
         let Some(batch) = incoming.batch else {
             // A reader ended its partition: every record of it was taken before, so the
             // instance's offset is at its end.
@@ -209,7 +216,7 @@ impl SourceInstance {
         send_on(&self.wires, out, messages)?;
         if let Some(local) = &self.inserts[p].local
             && local.over_capacity()
-            && !self.wires.flags.early.swap(true, std::sync::atomic::Ordering::AcqRel)
+            && !self.wires.flags.early.swap(true, Ordering::AcqRel)
         {
             self.wires.event(Event::Early);
         }
@@ -290,6 +297,7 @@ impl SourceInstance {
                 // A checkpoint may be triggered while the instance waits to start, and the
                 // start sent before it is cut.
                 Control::Start => run.started = true,
+                Control::Resume => {}
                 _ => bail!("a source instance was sent a control while it cut a checkpoint"),
             }
         }
@@ -323,6 +331,7 @@ impl SourceInstance {
             removed: Vec::new(),
             unfinished: false,
             stashed: false,
+            parked: None,
             positions: vec![Positions {
                 table: self.source.table.clone(),
                 offsets: self.source.offsets.clone(),

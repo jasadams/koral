@@ -24,7 +24,9 @@
 //! input by its own operators' close times from the messages it gets, and a stage that
 //! has time-driven stages after it sends every rise of the watermark. At one instance per
 //! stage the order of operator calls is that of one list. The operators are not renumbered,
-//! so state keeps its names. A step walks the stages in turn; a join of results has each
+//! so state keeps its names. A step walks the stages in turn, taking each operator's due
+//! work from its timers a chunk of at most [`STEP_CHUNK_KEYS`] keys at a time (sorted by
+//! result key through the store where the chunks are cut by another key than the one due); a join of results has each
 //! side cut the same way, and its step stays one unit across the sides' stages.
 
 use crate::event_time;
@@ -34,7 +36,9 @@ use crate::keygroup;
 use crate::merge::MergeDef;
 use crate::sql::{Job, TableDef};
 use crate::state::{self, StateStore};
-use crate::window::{self, WindowAggregate, WindowGroupBy};
+use crate::step_sort::StepSort;
+use crate::timers::{DueReader, Timed, Timer};
+use crate::window::{self, Closes, WindowAggregate, WindowGroupBy};
 use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
@@ -48,7 +52,7 @@ use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -150,6 +154,10 @@ pub enum Msg {
     Step { watermark: i64, before: Option<i64> },
     /// A GROUP BY's changes, for the GROUP BY over them that begins the next stage.
     Updates(group::Updates),
+    /// The rows of a batch that stopped at a large close (see [`Stage::buffer`]), from the
+    /// row that closes on, to run from operator `at` once the step to it has run. It is
+    /// never sent between stages.
+    Resume { at: usize, rows: Rows },
     /// Messages for a join stage from one upstream item, each tagged with its side, applied
     /// together: all sides of a source batch reach the join before its rows are combined.
     Sides(Vec<(usize, Msg)>),
@@ -171,7 +179,7 @@ impl Msg {
                 watermark: *watermark,
                 before: *before,
             }),
-            Msg::Rows(_) | Msg::Updates(_) | Msg::Sides(_) => {
+            Msg::Rows(_) | Msg::Updates(_) | Msg::Sides(_) | Msg::Resume { .. } => {
                 bail!("only watermark messages are copied between instances")
             }
         }
@@ -211,6 +219,15 @@ impl Op {
     fn buffers(&self) -> bool {
         matches!(self, Op::Window(_) | Op::GroupBy(_))
     }
+}
+
+/// A batch that stopped at a close of more windows than a chunk: the step to
+/// [`Stopped::watermark`] closes them, and then the rows not yet added run.
+pub(crate) struct Stopped {
+    pub watermark: i64,
+    /// The operator the rows are for.
+    pub at: usize,
+    pub rows: Rows,
 }
 
 /// Rows with each row's event time in milliseconds, when the source declares one.
@@ -260,7 +277,7 @@ impl Rows {
             .collect()
     }
 
-    fn slice(&self, offset: usize, len: usize) -> Rows {
+    pub(crate) fn slice(&self, offset: usize, len: usize) -> Rows {
         Rows {
             batch: self.batch.slice(offset, len),
             times: self.times.as_ref().map(|t| t.slice(offset, len)),
@@ -602,6 +619,9 @@ fn int64(array: ArrayRef) -> Int64Array {
     array.as_primitive::<Int64Type>().clone()
 }
 
+/// How many timers one read of a step's sort takes.
+const SORT_READ: usize = 10_000;
+
 /// The operators between one source table and one sink table.
 pub struct Stage {
     pub source: String,
@@ -633,12 +653,15 @@ pub struct Stage {
     /// Which instance of its stage this is, and how many there are: the key groups it owns
     /// are those of [`crate::keygroup::range`], and its stored operator state is its own.
     instance: (usize, usize),
-    /// For each GROUP BY of a join side, its key index of each join key in the join's key
-    /// order, which maps the group's key to the stage's routing key group when its
-    /// scheduled changes are restored.
-    key_group_orders: BTreeMap<usize, Vec<usize>>,
-    /// Time spent scanning calendar schedules when this stage was restored, in nanoseconds.
+    /// Time spent filling its timer buffers when this stage was restored, in nanoseconds.
     restore_scan_nanos: u64,
+    /// The capacity of each operator's cache.
+    group_cache: usize,
+    /// Whether a batch may stop at a large close for its instance to run it as a step:
+    /// set for the batch being received.
+    may_stop: bool,
+    /// Where the last batch received stopped, until its instance takes it.
+    stopped: Option<Stopped>,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
@@ -754,21 +777,24 @@ pub(crate) enum Kind {
         depth: usize,
         /// The next operator to ask for work.
         next: usize,
-        /// The operator whose chunks are pending, if any, and its chunks.
-        current: Option<(usize, VecDeque<Work>)>,
+        /// The operator whose chunks are being run, if any, and where they come from.
+        current: Option<(usize, Source)>,
     },
-    /// A join's step: every side's work, taken at once and cut into the same key ranges, so
-    /// a chunk holds a key's rows from all sides and the join writes the key once.
+    /// A join's step. The chunks are cut by the join's key, so each holds a key's rows from
+    /// all sides and the join writes the key once: the last operator with timers of each
+    /// side is sorted by that key through the store. An earlier one of a side feeds only the
+    /// operator after it, which holds its rows until the watermark closes them, so those are
+    /// drained first, a chunk at a time.
     Join {
         /// The watermark the step advances to.
         watermark: i64,
-        /// One lane per side of the join.
-        lanes: Vec<Lane>,
-        /// The first key of each chunk, ascending: chunk `i` holds the keys from
-        /// `bounds[i]` up to `bounds[i + 1]`. A bound is a key's own value, so equal keys
-        /// never straddle one and every key is in exactly one chunk.
-        bounds: Vec<Key>,
-        at: usize,
+        /// Each side that began the step, and the watermark from before the step, which the
+        /// rows a window emits are judged at.
+        sides: Vec<(usize, i64)>,
+        /// The earlier operators still to drain, as `(side, operator)`, the next one last.
+        drain: Vec<(usize, usize)>,
+        /// Each side's last operator with timers.
+        last: Vec<(usize, usize)>,
     },
     /// A re-emit's logged keys, in key order, in chunks of the same size.
     Reemit { keys: Vec<Vec<u8>>, at: usize },
@@ -777,21 +803,16 @@ pub(crate) enum Kind {
     One { watermark: i64, done: bool },
 }
 
-/// One side of a join at one step: its operators' work, taken at once.
-pub(crate) struct Lane {
-    /// The side's index among the join's sides.
-    side: usize,
-    /// The watermark from before the step, which the rows a window emits are judged at.
-    before: i64,
-    /// What each operator that has work took, in operator order.
-    producers: Vec<Producer>,
-}
-
-/// The keys one operator took for the step, cut into the step's chunks.
-pub(crate) struct Producer {
-    op: usize,
-    /// What each chunk runs, in chunk order.
-    chunks: Vec<Work>,
+/// Where the next chunk of an operator's work comes from in a pipeline's own step. Either
+/// way only one chunk's keys are in memory, and the rest stay in the timers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Source {
+    /// The operator's timers, read a chunk at a time: its due keys are the result's keys,
+    /// or its rows go to a stream sink.
+    Timers,
+    /// The operator's timers sorted by the key of the result their rows end in
+    /// ([`crate::step_sort`]), because the chunks are cut by that key.
+    Sorted,
 }
 
 /// What one operator made due at a watermark: the rows it will emit, for one chunk.
@@ -803,20 +824,6 @@ pub(crate) enum Work {
     Closes(Vec<window::Closed>),
 }
 
-impl Work {
-    /// A placeholder of no work: a producer's chunk slot after it is given back.
-    fn empty() -> Work {
-        Work::Due(Vec::new())
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Work::Closes(closed) => closed.is_empty(),
-            Work::Due(due) => due.is_empty(),
-        }
-    }
-}
-
 /// What one operator took for a step: its items in its own order, and the key of each (its
 /// GROUP BY key, or a closed window's row).
 pub(crate) enum Taken {
@@ -825,93 +832,13 @@ pub(crate) enum Taken {
 }
 
 impl Taken {
-    /// The key of each item in its own operator's key format, in item order: a stream
-    /// sink's chunk keys. A keyed result's key is read from the rows instead
+    /// The key of each item in its own operator's key format, in item order, where that is
+    /// the result's key. A keyed result's key that differs is read from the rows instead
     /// ([`Stage::producer_keys`]), so it is not encoded twice.
     fn keys(&self, key_types: &[DataType]) -> Result<Vec<Key>> {
         match self {
             Taken::Due(due) => Ok(due.iter().map(|due| due.key.clone()).collect()),
             Taken::Closes(closed) => window::key_rows(key_types, closed),
-        }
-    }
-
-    /// Its items cut into chunks of at most `chunk_keys` keys, in their own order, never
-    /// splitting a key: the rows come out in the order the operator made them, which is
-    /// what running the whole step at once gives.
-    fn in_order_chunks(self, key_types: &[DataType], chunk_keys: usize) -> Result<Vec<Work>> {
-        let mut chunks = Vec::new();
-        let limit = chunk_keys;
-        match self {
-            Taken::Due(due) => {
-                let mut chunk: Vec<Due> = Vec::new();
-                let mut last: Option<Key> = None;
-                for item in due {
-                    if chunk.len() >= limit && last.as_ref().is_some_and(|last| last != &item.key) {
-                        chunks.push(Work::Due(std::mem::take(&mut chunk)));
-                    }
-                    last = Some(item.key.clone());
-                    chunk.push(item);
-                }
-                if !chunk.is_empty() {
-                    chunks.push(Work::Due(chunk));
-                }
-            }
-            Taken::Closes(closed) => {
-                let keys = window::key_rows(key_types, &closed)?;
-                let mut chunk: Vec<window::Closed> = Vec::new();
-                let mut last: Option<Key> = None;
-                for (window, key) in closed.into_iter().zip(keys) {
-                    if chunk.len() >= limit && last.as_ref().is_some_and(|last| last != &key) {
-                        chunks.push(Work::Closes(std::mem::take(&mut chunk)));
-                    }
-                    last = Some(key);
-                    chunk.push(window);
-                }
-                if !chunk.is_empty() {
-                    chunks.push(Work::Closes(chunk));
-                }
-            }
-        }
-        Ok(chunks)
-    }
-
-    /// Its items as the step's chunks, each in the chunk its key in `order` falls in: every
-    /// side of a join takes the same key ranges. A key below the first chunk cannot be
-    /// placed: the side's operators are not all keyed by its result key (the plan marks
-    /// such a side `OneChunk`, so the chunked path should never see it), and that drift is
-    /// an error, never an underflow.
-    fn chunks(self, order: &[Key], bounds: &[Key]) -> Result<Vec<Work>> {
-        let chunk_of = |key: &[u8]| {
-            bounds
-                .partition_point(|bound| &bound[..] <= key)
-                .checked_sub(1)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "a join step's key is below every chunk: a side's operators are not all keyed by its result key"
-                    )
-                })
-        };
-        match self {
-            Taken::Due(due) => {
-                let mut chunks: Vec<Work> = (0..bounds.len()).map(|_| Work::Due(Vec::new())).collect();
-                for (due, key) in due.into_iter().zip(order) {
-                    let Work::Due(chunk) = &mut chunks[chunk_of(key)?] else {
-                        unreachable!("a due key's chunk is due")
-                    };
-                    chunk.push(due);
-                }
-                Ok(chunks)
-            }
-            Taken::Closes(closed) => {
-                let mut chunks: Vec<Work> = (0..bounds.len()).map(|_| Work::Closes(Vec::new())).collect();
-                for (closed, key) in closed.into_iter().zip(order) {
-                    let Work::Closes(chunk) = &mut chunks[chunk_of(key)?] else {
-                        unreachable!("a closed window's chunk is closed")
-                    };
-                    chunk.push(closed);
-                }
-                Ok(chunks)
-            }
         }
     }
 
@@ -971,31 +898,6 @@ impl Taken {
         }
     }
 
-    /// Its items as chunks of the result's keys: each key's rows in one chunk, in key
-    /// order, at most `chunk_keys` keys a chunk. A window's closes of one key stay
-    /// together and in their own order, so the rows the group they feed changes are the
-    /// rows one unbounded batch changes.
-    fn chunks_by_keys(self, keys: Vec<Key>, chunk_keys: usize) -> VecDeque<Work> {
-        let mut chunks = VecDeque::new();
-        match self {
-            Taken::Due(due) => {
-                let mut items: Vec<(Key, Due)> = keys.into_iter().zip(due).collect();
-                items.sort_by(|a, b| a.0.cmp(&b.0));
-                for chunk in split_by_keys(items, chunk_keys) {
-                    chunks.push_back(Work::Due(chunk));
-                }
-            }
-            Taken::Closes(closed) => {
-                let mut items: Vec<(Key, window::Closed)> = keys.into_iter().zip(closed).collect();
-                items.sort_by(|a, b| a.0.cmp(&b.0));
-                for chunk in split_by_keys(items, chunk_keys) {
-                    chunks.push_back(Work::Closes(chunk));
-                }
-            }
-        }
-        chunks
-    }
-
     /// Its items as one work, all of them: the whole step at once, for the closes an input
     /// batch makes and the advance they lead to, which are not cut into chunks.
     fn whole(self) -> Work {
@@ -1004,30 +906,6 @@ impl Taken {
             Taken::Closes(closed) => Work::Closes(closed),
         }
     }
-}
-
-/// The items of `items` (each with its key, sorted by it) in chunks of at most `chunk_keys`
-/// keys: a chunk ends only where the key changes, so a key's rows are in one chunk.
-fn split_by_keys<T>(items: Vec<(Key, T)>, chunk_keys: usize) -> Vec<Vec<T>> {
-    let mut chunks = Vec::new();
-    let mut chunk = Vec::new();
-    let mut keys = 0;
-    let mut last: Option<Key> = None;
-    for (key, item) in items {
-        if last.as_ref() != Some(&key) {
-            if keys >= chunk_keys {
-                chunks.push(std::mem::take(&mut chunk));
-                keys = 0;
-            }
-            keys += 1;
-        }
-        last = Some(key);
-        chunk.push(item);
-    }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
-    }
-    chunks
 }
 
 /// Pad a key-only batch to the full output schema of the operator that produced it: the
@@ -1064,17 +942,6 @@ enum KeySource {
     Evaluate(usize),
     /// The key cannot be read from the rows that make it due: the step runs as one batch.
     OneChunk(String),
-}
-
-/// What one operator took for a step, and the keys that order it, until a join's step is
-/// cut into chunks.
-pub(crate) struct TakenWork {
-    op: usize,
-    taken: Taken,
-    /// Each item's key in the result's own key format.
-    keys: Vec<Key>,
-    /// Each item's key in the join's key order.
-    order: Vec<Key>,
 }
 
 impl<'a> Step<'a> {
@@ -1142,12 +1009,15 @@ impl<'a> Step<'a> {
                 next,
                 current,
             } => loop {
-                if let Some((at, chunks)) = current {
-                    let Some(work) = chunks.pop_front() else {
+                if let Some((at, source)) = *current {
+                    let work = match source {
+                        Source::Timers => pipeline.stage_mut(*depth).next_chunk(at, *watermark, store)?,
+                        Source::Sorted => pipeline.sorted_chunk(*depth, at, store)?,
+                    };
+                    let Some(work) = work else {
                         *current = None;
                         continue;
                     };
-                    let at = *at;
                     pipeline.set_stepping(true);
                     // The chunk's rows run through the rest of this stage, and what leaves
                     // it runs through the stages after it (in order, each exit fully)
@@ -1177,10 +1047,10 @@ impl<'a> Step<'a> {
                     pipeline.log_written(store, written)?;
                     return Ok(Some(out));
                 }
-                // Ask the next operator for its work: those before it have run, so a
-                // window's rows have reached it and its own closes are taken too. A keyed
+                // The next operator with timers: those before it have run, so a window's
+                // rows have reached it and its own closes are in its timers too. A keyed
                 // result's rows are cut by its keys, so no key's rows are split; a stream
-                // sink's rows have no key, and are cut in the operator's own order.
+                // sink's rows have no key, and are cut in the order of the timers.
                 let mut mine = None;
                 loop {
                     // A step with nothing due asks no operator for work, in any stage.
@@ -1202,20 +1072,20 @@ impl<'a> Step<'a> {
                     }
                     let i = *next;
                     *next += 1;
-                    let Some(mut taken) = stage.take_op(i, *watermark)? else {
+                    if !stage.has_timers(i) {
                         continue;
-                    };
-                    let chunks = if stage.keyed {
-                        let keys = stage.producer_keys(i, &mut taken.taken, store)?;
-                        taken.taken.chunks_by_keys(keys, stage.chunk_keys)
-                    } else {
-                        VecDeque::from(taken.taken.in_order_chunks(stage.op_key_types(i), stage.chunk_keys)?)
-                    };
-                    mine = Some((i, chunks));
-                    break;
+                    }
+                    if stage.reads_timers_directly(i) {
+                        mine = Some((i, Source::Timers));
+                        break;
+                    }
+                    if pipeline.sort(*depth, i, *watermark, store)? {
+                        mine = Some((i, Source::Sorted));
+                        break;
+                    }
                 }
                 match mine {
-                    Some((at, chunks)) => *current = Some((at, chunks)),
+                    Some(mine) => *current = Some(mine),
                     None => {
                         pipeline.end_step();
                         return Ok(None);
@@ -1224,95 +1094,71 @@ impl<'a> Step<'a> {
             },
             Kind::Join {
                 watermark,
-                lanes,
-                bounds,
-                at,
-            } => {
-                if *at < bounds.len() {
-                    let which = *at;
-                    *at += 1;
-                    pipeline.set_stepping(true);
-                    let mut out = Vec::new();
-                    for lane in lanes.iter_mut() {
-                        let (side, before) = (lane.side, lane.before);
-                        // Give this chunk's pre-taken work back to its operators: each then
-                        // holds its work for this chunk's keys, and the operators run in
-                        // order for them, so a later window sees the rows before it.
-                        for producer in &mut lane.producers {
-                            let work = std::mem::replace(&mut producer.chunks[which], Work::empty());
-                            if !work.is_empty() {
-                                pipeline.give_back_to(side, producer.op, work)?;
-                            }
+                sides,
+                drain,
+                last,
+            } => loop {
+                let before_of = |side: usize| {
+                    sides
+                        .iter()
+                        .find(|(s, _)| *s == side)
+                        .map(|(_, before)| *before)
+                        .ok_or_else(|| anyhow!("a join's step has work of a side that did not begin it"))
+                };
+                // The chunk's work, by operator, each a side's in operator order.
+                let work = if let Some(&(side, i)) = drain.last() {
+                    match pipeline
+                        .stage_mut(0)
+                        .lane_owner(Some(side), i)
+                        .next_chunk(i, *watermark, store)?
+                    {
+                        Some(work) => vec![(side, i, work)],
+                        None => {
+                            drain.pop();
+                            continue;
                         }
-                        let ops = pipeline.stage_mut(0).join.as_ref().expect("a join").sides[side]
-                            .ops
-                            .len();
-                        for i in 0..ops {
-                            let Some(mut taken) =
-                                pipeline.stage_mut(0).lane_owner(Some(side), i).take_op(i, *watermark)?
-                            else {
-                                continue;
-                            };
-                            let keys = pipeline.stage_mut(0).lane_owner(Some(side), i).producer_keys(
-                                i,
-                                &mut taken.taken,
-                                store,
-                            )?;
-                            let order: Vec<Key> = pipeline
+                    }
+                } else {
+                    let Some(work) = pipeline.join_chunk(last, *watermark, store)? else {
+                        pipeline.end_step();
+                        return Ok(None);
+                    };
+                    work
+                };
+                pipeline.set_stepping(true);
+                let mut out = Vec::new();
+                let ran = (|| {
+                    for (side, i, work) in work {
+                        let before = before_of(side)?;
+                        out.extend(
+                            pipeline
                                 .stage_mut(0)
-                                .join
-                                .as_ref()
-                                .expect("a join")
-                                .join_keys(side, &keys)?
-                                .into_iter()
-                                .map(Key::from)
-                                .collect();
-                            let mut chunks = taken.taken.chunks(&order, bounds)?;
-                            // Every operator that hands rows on reaches the side's result
-                            // key through key_source; a side whose key does not trace is
-                            // OneChunk (plan_step_chunks) and never takes this path, so a
-                            // result key's work cannot fall outside its chunk.
-                            ensure!(
-                                chunks.iter().enumerate().all(|(j, work)| j == which || work.is_empty()),
-                                "a side of a join made a step's work due outside the chunk of the keys that made it due"
-                            );
-                            let work = std::mem::replace(&mut chunks[which], Work::empty());
-                            if !work.is_empty() {
-                                out.extend(
-                                    pipeline
-                                        .stage_mut(0)
-                                        .lane_owner(Some(side), i)
-                                        .run_work(i, before, *watermark, work, store)?,
-                                );
-                                // What the stage sent goes on through the rest of the lane.
-                                let depth = pipeline.lane_depth_of(side, i);
-                                out.extend(pipeline.deliver(Some(side), depth, store)?);
-                            }
-                        }
+                                .lane_owner(Some(side), i)
+                                .run_work(i, before, *watermark, work, store)?,
+                        );
+                        // What the stage sent goes on through the rest of the lane.
+                        let depth = pipeline.lane_depth_of(side, i);
+                        out.extend(pipeline.deliver(Some(side), depth, store)?);
                     }
-                    // The sides of the join changed these keys: their combined rows are
-                    // this chunk's.
-                    let out = pipeline.join_step(store).and_then(|joined| {
-                        out.extend(joined);
-                        pipeline.merge(out, store)
-                    });
-                    if let Ok(out) = &out {
-                        pipeline.saw_changes(out);
-                    }
-                    pipeline.set_stepping(false);
-                    let out = out?;
-                    pipeline.assert_watermarks();
-                    if out.is_empty() {
-                        pipeline.take_written();
-                        return Ok(Some(out));
-                    }
-                    let written = pipeline.take_written();
-                    pipeline.log_written(store, written)?;
+                    // The sides of the join changed these keys: their combined rows are this
+                    // chunk's.
+                    out.extend(pipeline.join_step(store)?);
+                    pipeline.merge(out, store)
+                })();
+                if let Ok(out) = &ran {
+                    pipeline.saw_changes(out);
+                }
+                pipeline.set_stepping(false);
+                let out = ran?;
+                pipeline.assert_watermarks();
+                if out.is_empty() {
+                    pipeline.take_written();
                     return Ok(Some(out));
                 }
-                pipeline.end_step();
-                Ok(None)
-            }
+                let written = pipeline.take_written();
+                pipeline.log_written(store, written)?;
+                return Ok(Some(out));
+            },
         }
     }
 }
@@ -1330,47 +1176,24 @@ impl<'a> Step<'a> {
         matches!(self.kind, Kind::Ops { .. } | Kind::Join { .. })
     }
 
-    /// Give the work the step has taken but not run back to its operators, leaving the
-    /// pipeline's step state kept (in memory only), so `advance` to the same
-    /// watermark resumes the step. Called only between chunks.
+    /// Leave the step between chunks, so `advance` to the same watermark resumes it. It
+    /// holds nothing to give back: what it has not run is still in the operators' timers,
+    /// and the pipeline keeps where its sort had got to. Called only between chunks.
     pub fn park(self) -> Result<()> {
         match self.kind {
-            Kind::Ops {
-                current: Some((at, chunks)),
-                depth,
-                ..
-            } => {
-                for work in chunks {
-                    if !work.is_empty() {
-                        self.pipeline.stage_mut(depth).give_back(at, work)?;
-                    }
-                }
-                Ok(())
-            }
-            Kind::Ops { current: None, .. } => Ok(()),
-            Kind::Join { lanes, at, .. } => {
-                for lane in lanes {
-                    for mut producer in lane.producers {
-                        for c in at..producer.chunks.len() {
-                            let work = std::mem::replace(&mut producer.chunks[c], Work::empty());
-                            if !work.is_empty() {
-                                self.pipeline.give_back_to(lane.side, producer.op, work)?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Kind::One { .. } | Kind::Reemit { .. } => {
-                bail!("a one-batch step or a re-emit cannot be parked")
-            }
+            Kind::Ops { .. } | Kind::Join { .. } => Ok(()),
+            Kind::One { .. } | Kind::Reemit { .. } => bail!("a one-batch step or a re-emit cannot be parked"),
         }
     }
 
-    /// Whether a GROUP BY in the step's pipelines is over its cache, so a checkpoint
-    /// should trim them.
-    pub fn over_capacity(&self) -> bool {
-        self.pipeline.over_capacity()
+    /// Whether a checkpoint is due (see [`Pipeline::checkpoint_due`]).
+    pub fn checkpoint_due(&self) -> bool {
+        self.pipeline.checkpoint_due(self.store.pending_writes())
+    }
+
+    /// Whether the step must stop for a checkpoint (see [`Pipeline::input_full`]).
+    pub fn full(&self) -> bool {
+        self.pipeline.input_full(self.store.pending_writes())
     }
 
     /// The groups the step's pipelines hold in memory, for the job's report.
@@ -1684,8 +1507,10 @@ impl Stage {
             late_rows: 0,
             window_bytes: 0,
             instance: (0, 1),
-            key_group_orders: BTreeMap::new(),
             restore_scan_nanos: 0,
+            group_cache: crate::group::CACHE_GROUPS,
+            may_stop: false,
+            stopped: None,
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
@@ -2327,6 +2152,7 @@ impl Stage {
             }
             Msg::Updates(updates) => applied.changes = self.enter_updates(updates, store)?.into_iter().collect(),
             Msg::Sides(_) => bail!("a join's grouped side messages are read by its instance"),
+            Msg::Resume { at, rows } => applied.changes = self.run_from(at, rows, store)?,
         }
         Ok(applied)
     }
@@ -2402,29 +2228,144 @@ impl Stage {
         }
     }
 
-    /// The work operator `i` makes due at `watermark`, taken but not evaluated.
-    fn take_op(&mut self, i: usize, watermark: i64) -> Result<Option<TakenWork>> {
+    /// Note that an operator is asked for the work a watermark made due; counted only in
+    /// tests.
+    fn count_asked(&mut self) {
         #[cfg(test)]
         {
             self.take_calls += 1;
         }
+    }
+
+    /// Operator `i` as one whose work comes due by timers.
+    fn timed(&mut self, i: usize) -> Result<&mut dyn Timed> {
+        match &mut self.ops[i] {
+            Op::Window(window) => Ok(&mut window.closing),
+            Op::GroupBy(group) => Ok(&mut group.closing),
+            Op::Group(group) => Ok(group.as_mut()),
+            _ => bail!("only an operator with timers is asked for them"),
+        }
+    }
+
+    /// Whether operator `i` makes work due at a watermark: a window, or a GROUP BY whose
+    /// result a watermark can change.
+    fn has_timers(&self, i: usize) -> bool {
+        match &self.ops[i] {
+            Op::Window(_) | Op::GroupBy(_) => true,
+            Op::Group(group) => group.can_be_due(),
+            _ => false,
+        }
+    }
+
+    /// Whether a step can take operator `i`'s work straight from its timers, a chunk at a
+    /// time: its rows go to a stream sink, or each due key is the result's own key, so no
+    /// result key's rows can be split between chunks. Otherwise the step sorts the due
+    /// keys by result key first.
+    fn reads_timers_directly(&self, i: usize) -> bool {
+        if !self.keyed {
+            return true;
+        }
+        match self.key_source(i) {
+            KeySource::Own => true,
+            KeySource::Columns(at, columns) => {
+                let width = self.op_key_types(i).len();
+                matches!(self.ops[i], Op::Group(_))
+                    && self.op_key_types(at).len() == width
+                    && columns.into_iter().eq(0..width)
+            }
+            KeySource::Evaluate(_) | KeySource::OneChunk(_) => false,
+        }
+    }
+
+    /// The name of the table operator `i` keeps its state under.
+    fn op_table(&self, i: usize) -> String {
+        match &self.ops[i] {
+            Op::Group(_) => self.group_table(i),
+            _ => format!("window/{}/{i}", self.insert),
+        }
+    }
+
+    /// The next chunk of operator `i`'s due work from its timers, at most `chunk_keys`
+    /// keys of it, or `None` when none is left. A window's closes are taken; a GROUP BY's
+    /// keys stay scheduled until the chunk evaluates them.
+    fn next_chunk(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<Work>> {
+        self.count_asked();
+        let (table, max) = (self.op_table(i), self.chunk_keys);
+        let timers = self.timed(i)?.next_timers(watermark, max, store, &table)?;
+        self.work_of(i, timers, store)
+    }
+
+    /// The work of operator `i`'s due `timers`, not evaluated.
+    fn work_of(&mut self, i: usize, timers: Vec<Timer>, store: &mut StateStore) -> Result<Option<Work>> {
+        if timers.is_empty() {
+            return Ok(None);
+        }
+        let table = self.op_table(i);
+        Ok(Some(match &mut self.ops[i] {
+            Op::Window(window) => Work::Closes(window.take_timers(&timers, store, &table)?),
+            Op::GroupBy(group) => Work::Closes(group.take_timers(&timers, store, &table)?),
+            Op::Group(group) => Work::Due(group.dues(timers)?),
+            _ => unreachable!("only an operator with timers has any"),
+        }))
+    }
+
+    /// A reader over operator `i`'s timers due at `watermark`, for a step that sorts them
+    /// before it takes any.
+    fn due_reader(&mut self, i: usize, watermark: i64, store: &StateStore) -> Result<DueReader> {
+        self.count_asked();
+        let table = self.op_table(i);
+        self.timed(i)?.due_reader(watermark, store, &table)
+    }
+
+    /// The next timers of a [`Self::due_reader`], with the key of the result each one's
+    /// rows end in, taking none. Empty when the rest have been read.
+    fn result_keys(
+        &mut self,
+        i: usize,
+        reader: &mut DueReader,
+        store: &mut StateStore,
+    ) -> Result<(Vec<Timer>, Vec<Key>)> {
+        let table = self.op_table(i);
+        let timers = self.timed(i)?.read_due(reader, SORT_READ, store, &table)?;
+        if timers.is_empty() {
+            return Ok((timers, Vec::new()));
+        }
+        let mut taken = match &mut self.ops[i] {
+            Op::Window(window) => Taken::Closes(window.peek_timers(&timers, store, &table)?),
+            Op::GroupBy(group) => Taken::Closes(group.peek_timers(&timers, store, &table)?),
+            Op::Group(group) => Taken::Due(group.dues(timers.clone())?),
+            _ => unreachable!("only an operator with timers has a reader"),
+        };
+        let keys = self.producer_keys(i, &mut taken, store)?;
+        ensure!(
+            keys.len() == timers.len(),
+            "a step's due keys and their result keys differ in number"
+        );
+        Ok((timers, keys))
+    }
+
+    /// The work operator `i` makes due at `watermark`, taken but not evaluated.
+    fn take_op(&mut self, i: usize, watermark: i64, store: &mut StateStore) -> Result<Option<Taken>> {
+        self.count_asked();
+        let table = self.op_table(i);
         let taken = match &mut self.ops[i] {
             Op::Window(window) => {
-                let closed = window.take_closed(watermark)?;
+                let closed = window.take_closed(watermark, store, &table)?;
                 if closed.is_empty() {
                     return Ok(None);
                 }
                 Taken::Closes(closed)
             }
             Op::GroupBy(group) => {
-                let closed = group.take_closed(watermark)?;
+                let closed = group.take_closed(watermark, store, &table)?;
                 if closed.is_empty() {
                     return Ok(None);
                 }
                 Taken::Closes(closed)
             }
             Op::Group(group) => {
-                let due = group.take_due(watermark);
+                let timers = group.next_timers(watermark, usize::MAX, store, &table)?;
+                let due = group.dues(timers)?;
                 if due.is_empty() {
                     return Ok(None);
                 }
@@ -2432,12 +2373,7 @@ impl Stage {
             }
             _ => return Ok(None),
         };
-        Ok(Some(TakenWork {
-            op: i,
-            taken,
-            keys: Vec::new(),
-            order: Vec::new(),
-        }))
+        Ok(Some(taken))
     }
 
     /// Run one operator's chunk: evaluate the keys it took for the step, and run the rows
@@ -2506,30 +2442,6 @@ impl Stage {
         }
     }
 
-    /// Give work a step took for `op` back to its operator. Empty work is skipped, so a
-    /// placeholder of any kind is harmless.
-    fn give_back(&mut self, op: usize, work: Work) -> Result<()> {
-        if work.is_empty() {
-            return Ok(());
-        }
-        match work {
-            Work::Due(due) => match &mut self.ops[op] {
-                Op::Group(group) => group.give_back(due),
-                _ => bail!("a due key does not come from this operator"),
-            },
-            Work::Closes(closed) => match &mut self.ops[op] {
-                Op::Window(window) => window.give_back(closed),
-                Op::GroupBy(group) => group.give_back(closed),
-                _ => bail!("a closed window does not come from this operator"),
-            },
-        }
-    }
-
-    /// Give work for a join's side back to its operator.
-    fn give_back_to(&mut self, side: usize, op: usize, work: Work) -> Result<()> {
-        self.lane_owner(Some(side), op).give_back(op, work)
-    }
-
     /// The groups the pipeline and its join's sides hold in memory.
     pub fn groups_in_memory(&self) -> usize {
         let sides: usize = self
@@ -2542,6 +2454,8 @@ impl Stage {
             .iter()
             .map(|op| match op {
                 Op::Group(group) => group.in_memory(),
+                Op::Window(window) => window.in_memory(),
+                Op::GroupBy(group) => group.in_memory(),
                 _ => 0,
             })
             .sum();
@@ -2901,10 +2815,10 @@ impl Stage {
         store: &mut StateStore,
         out: &mut Vec<Changes>,
     ) -> Result<()> {
-        let Some(taken) = self.take_op(i, watermark)? else {
+        let Some(taken) = self.take_op(i, watermark, store)? else {
             return Ok(());
         };
-        out.extend(self.run_work(i, before, watermark, taken.taken.whole(), store)?);
+        out.extend(self.run_work(i, before, watermark, taken.whole(), store)?);
         Ok(())
     }
 
@@ -3240,6 +3154,9 @@ impl Stage {
         // The row after a possible close point has been advanced for, so it starts the
         // next run whatever its watermark.
         let mut advanced = false;
+        // The windows closed so far in this batch: their deletes wait for a checkpoint,
+        // and the closes held for the end of the batch wait in memory.
+        let mut taken = 0;
         while lo < rows_in {
             let mut hi = rows_in;
             if let Some(watermarks) = &rows.watermarks {
@@ -3280,21 +3197,46 @@ impl Stage {
                     self.set_watermark(seen);
                 }
             }
-            late += self.add_run(i, &prepared, lo..hi, &judged)?;
+            late += self.add_run(i, &prepared, lo..hi, &judged, store)?;
             advanced = hi < rows_in;
             if advanced {
                 // This row may cross a close point: advance first, exactly as a row at
                 // a time. It is added with the next run.
                 let watermark = rows.watermarks.as_ref().expect("a run ends at a watermark").value(hi);
+                // The bound may be a removed timer's: read what this watermark reaches before
+                // deciding that anything closes.
+                if watermark >= self.next_close(i) {
+                    self.refresh_closes(i, watermark, store)?;
+                }
+                // How many this watermark closes: none are counted where the batch cannot
+                // stop, or where nothing can close.
+                let due = if self.may_stop && watermark >= self.next_close(i) {
+                    self.closes_due(i, watermark, self.chunk_keys - taken, store)?
+                } else {
+                    0
+                };
+                if due > self.chunk_keys - taken {
+                    // More than a chunk in this batch: everything earlier happens, and the
+                    // rows from this one wait for a step to close them.
+                    out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
+                    self.stopped = Some(Stopped {
+                        watermark,
+                        at: i,
+                        rows: rows.slice(hi, rows_in - hi),
+                    });
+                    break;
+                }
+                taken += due;
                 if watermark >= self.next_close(i) {
                     if watermark > self.wm() && self.merge_closes[i] && watermark >= self.own_close(i) {
                         // A window of operator `i` closes, and running this batch's closes
                         // together gives the same rows in the same order (see
                         // [`closes_merge`]): take it now, and emit and run it after the
                         // batch's rows, with the batch's other closes.
+                        let table = self.op_table(i);
                         let closed = match &mut self.ops[i] {
-                            Op::Window(w) => w.take_closed(watermark)?,
-                            Op::GroupBy(g) => g.take_closed(watermark)?,
+                            Op::Window(w) => w.take_closed(watermark, store, &table)?,
+                            Op::GroupBy(g) => g.take_closed(watermark, store, &table)?,
                             _ => unreachable!(),
                         };
                         if !closed.is_empty() {
@@ -3333,6 +3275,24 @@ impl Stage {
         Ok(out)
     }
 
+    /// How many windows `watermark` closes in the operators from `start` on, counting one
+    /// past `room` at most.
+    fn closes_due(&self, start: usize, watermark: i64, room: usize, store: &StateStore) -> Result<usize> {
+        let limit = room.saturating_add(1);
+        let mut due = 0;
+        for op in &self.ops[start..self.stage_end] {
+            due += match op {
+                Op::Window(w) => w.closing.due_count(watermark, limit - due, store)?,
+                Op::GroupBy(g) => g.closing.due_count(watermark, limit - due, store)?,
+                _ => 0,
+            };
+            if due == limit {
+                break;
+            }
+        }
+        Ok(due)
+    }
+
     /// Send the stages after this one a rise of the watermark to `watermark` (from `before`):
     /// the watermark and its advance. A stage that sends rises holds no closes to merge:
     /// [`Pipeline`] turns merging off there when it is built.
@@ -3345,18 +3305,26 @@ impl Stage {
     /// operators after it.
     fn own_close(&self, i: usize) -> i64 {
         match &self.ops[i] {
-            Op::Window(w) => w.next_close(),
-            Op::GroupBy(g) => g.next_close(),
+            Op::Window(w) => w.closing.next_close(),
+            Op::GroupBy(g) => g.closing.next_close(),
             _ => i64::MAX,
         }
     }
 
     /// Add rows `run` of a batch to buffering operator `i`, each judged against the
     /// watermark in `judged`. Returns how many were late.
-    fn add_run(&mut self, i: usize, prepared: &window::Prepared, run: Range<usize>, judged: &[i64]) -> Result<usize> {
+    fn add_run(
+        &mut self,
+        i: usize,
+        prepared: &window::Prepared,
+        run: Range<usize>,
+        judged: &[i64],
+        store: &mut StateStore,
+    ) -> Result<usize> {
+        let table = self.op_table(i);
         match &mut self.ops[i] {
-            Op::Window(w) => w.add_run(prepared, run, judged),
-            Op::GroupBy(g) => g.add_run(prepared, run).map(|()| 0),
+            Op::Window(w) => w.add_run(prepared, run, judged, store, &table),
+            Op::GroupBy(g) => g.add_run(prepared, run, store, &table).map(|()| 0),
             _ => unreachable!(),
         }
     }
@@ -3366,29 +3334,61 @@ impl Stage {
         self.late_rows
     }
 
-    /// The lowest watermark that closes a window in the operators from `start` on.
+    /// Make exact which windows `watermark` closes in the operators from `start` on.
+    fn refresh_closes(&mut self, start: usize, watermark: i64, store: &StateStore) -> Result<()> {
+        for i in start..self.stage_end {
+            let table = self.op_table(i);
+            match &mut self.ops[i] {
+                Op::Window(w) => w.closing.refresh_due(watermark, store, &table)?,
+                Op::GroupBy(g) => g.closing.refresh_due(watermark, store, &table)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The lowest watermark that may close a window in the operators from `start` on.
     fn next_close(&self, start: usize) -> i64 {
         self.ops[start.min(self.stage_end)..self.stage_end]
             .iter()
             .filter_map(|op| match op {
-                Op::Window(w) => Some(w.next_close()),
-                Op::GroupBy(g) => Some(g.next_close()),
+                Op::Window(w) => Some(w.closing.next_close()),
+                Op::GroupBy(g) => Some(g.closing.next_close()),
                 _ => None,
             })
             .min()
             .unwrap_or(i64::MAX)
     }
 
-    /// Window state to checkpoint: (key, bytes) per window operator.
-    /// A continuously updated GROUP BY holds more groups than its cache: checkpoint now.
+    /// An operator holds half its cache or more in changes: a checkpoint is due.
     pub fn over_capacity(&self) -> bool {
-        self.ops
-            .iter()
-            .any(|op| matches!(op, Op::Group(g) if g.over_capacity()))
-            || self
-                .join
-                .as_ref()
-                .is_some_and(|join| join.all_stages().any(Stage::over_capacity))
+        self.ops.iter().any(|op| match op {
+            Op::Group(g) => g.over_capacity(),
+            Op::Window(w) => w.over_capacity(),
+            Op::GroupBy(g) => g.over_capacity(),
+            _ => false,
+        }) || self
+            .join
+            .as_ref()
+            .is_some_and(|join| join.all_stages().any(Stage::over_capacity))
+    }
+
+    /// An operator's changes fill its cache: no more input until a checkpoint.
+    pub fn full(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            Op::Group(g) => g.full(),
+            Op::Window(w) => w.full(),
+            Op::GroupBy(g) => g.full(),
+            _ => false,
+        }) || self
+            .join
+            .as_ref()
+            .is_some_and(|join| join.all_stages().any(Stage::full))
+    }
+
+    /// The capacity of each operator's cache.
+    pub fn group_cache(&self) -> usize {
+        self.group_cache
     }
 
     /// The `meta` keys of the operator definitions this pipeline stores.
@@ -3412,6 +3412,15 @@ impl Stage {
             }
         }
         self.instance = (index, parallelism);
+        let groups = keygroup::range(index, parallelism);
+        for op in &mut self.ops {
+            match op {
+                Op::Window(w) => w.closing.set_key_groups(groups.clone()),
+                Op::GroupBy(g) => g.closing.set_key_groups(groups.clone()),
+                Op::Group(g) => g.set_key_groups(groups.clone()),
+                _ => {}
+            }
+        }
     }
 
     /// How rows entering this stage are routed to the instance that owns their key's
@@ -3448,8 +3457,8 @@ impl Stage {
     /// Say how this join side's JOIN KEY columns map to its routing key order (see
     /// [`crate::keygroup::key_group`]): for each GROUP BY in the side's stage, record its
     /// key index of each join key in the join's key order, so an interior GROUP BY whose
-    /// key contains the join key plus other columns restores its schedule by the stage's
-    /// coarsened routing key.
+    /// key contains the join key plus other columns stores its timers under the key group
+    /// of the stage's coarsened routing key.
     pub(crate) fn set_key_group_order(&mut self, join_key_order: Vec<usize>) {
         let terminal = self.terminal();
         let Op::Group(group) = &self.ops[terminal] else {
@@ -3457,9 +3466,8 @@ impl Stage {
         };
         let terminal_names: Vec<String> = group.keys().iter().map(physical::expr_name).collect();
         let join_names: Vec<String> = join_key_order.iter().map(|&i| terminal_names[i].clone()).collect();
-        self.key_group_orders.clear();
         for i in self.stage_start..self.stage_end {
-            let Op::Group(group) = &self.ops[i] else {
+            let Op::Group(group) = &mut self.ops[i] else {
                 continue;
             };
             let names: Vec<String> = group.keys().iter().map(physical::expr_name).collect();
@@ -3472,25 +3480,30 @@ impl Stage {
                         .expect("a join side GROUP BY's key contains the join key")
                 })
                 .collect();
-            self.key_group_orders.insert(i, order);
+            group.set_routing(order);
         }
     }
 
-    /// Nanoseconds this stage spent scanning calendar schedules when restored.
+    /// Nanoseconds this stage spent filling its timer buffers when restored.
     pub(crate) fn restore_scan_nanos(&self) -> u64 {
         self.restore_scan_nanos
     }
 
-    /// Keep at most `groups` groups of each continuously updated GROUP BY in memory.
+    /// Set the capacity of the cache of each GROUP BY and window: the keys kept in memory,
+    /// and changed between two checkpoints.
     pub fn set_group_cache(&mut self, groups: usize) {
+        self.group_cache = groups;
         if let Some(join) = &mut self.join {
             for side in join.all_stages_mut() {
                 side.set_group_cache(groups);
             }
         }
         for op in &mut self.ops {
-            if let Op::Group(g) = op {
-                g.set_capacity(groups);
+            match op {
+                Op::Group(g) => g.set_capacity(groups),
+                Op::Window(w) => w.set_capacity(groups),
+                Op::GroupBy(g) => g.set_capacity(groups),
+                _ => {}
             }
         }
     }
@@ -3616,22 +3629,19 @@ impl Stage {
             // A maintained GROUP BY loads its groups from the store as it meets them, and
             // its scheduled changes now.
             let table = self.group_table(i);
-            // A window stage is one instance until KOR-88, so it owns every key group.
-            let groups = keygroup::range(0, 1);
             match &mut self.ops[i] {
                 Op::Window(w) => {
-                    w.restore(store, &key, groups)?;
+                    w.closing.restore(store, &key)?;
                     w.resume_arrivals(next_arrival);
                 }
                 Op::GroupBy(g) => {
-                    g.restore(store, &key, groups)?;
+                    g.closing.restore(store, &key)?;
                     g.resume_arrivals(next_arrival);
                 }
                 Op::Group(g) => {
                     g.resume_arrivals(next_arrival);
                     let started = std::time::Instant::now();
-                    let order = self.key_group_orders.get(&i).cloned();
-                    g.restore(store, &table, self.instance, order.as_deref())?;
+                    g.restore(store, &table)?;
                     self.restore_scan_nanos += started.elapsed().as_nanos() as u64;
                 }
                 _ => unreachable!(),
@@ -4521,8 +4531,10 @@ impl Builder<'_> {
             late_rows: 0,
             window_bytes: 0,
             instance: (0, 1),
-            key_group_orders: BTreeMap::new(),
             restore_scan_nanos: 0,
+            group_cache: crate::group::CACHE_GROUPS,
+            may_stop: false,
+            stopped: None,
             join: None,
             side: true,
             changed: BTreeMap::new(),
@@ -4914,109 +4926,11 @@ mod tests {
         evaluated.times.value(row)
     }
 
-    /// Giving a step's due keys back leaves the schedule exactly as it was: a second take
-    /// returns the same keys and times, and so does a take after the checkpoint and a
-    /// restore (the keys out of memory keep the times the store holds).
+    /// A step parked between windows and restored closes the rest the same: a session key
+    /// whose later session is still open keeps it, and the restored pipeline emits the rows
+    /// an unparked one did.
     #[tokio::test]
-    async fn due_keys_given_back_are_taken_again_the_same_in_memory_and_after_a_restore() {
-        const HOUR: i64 = 3_600_000;
-        /// 2026-12-10 00:00 UTC.
-        const D0: i64 = 1_796_860_800_000;
-        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
-                 WATERMARK FOR ts AS ts)
-               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
-                     'properties.bootstrap.servers' = 'x');
-             CREATE TABLE out (k STRING, today BIGINT, PRIMARY KEY (k) NOT ENFORCED)
-               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
-                     'properties.bootstrap.servers' = 'x');";
-        let insert = "INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE())
-             FROM events GROUP BY k;";
-        let w = D0 + 24 * HOUR;
-        // A key in memory: take, give back, take gives the same items, untouched.
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = StateStore::open(dir.path()).unwrap();
-        let mut memory = build_in(tables, insert).await;
-        memory
-            .process(
-                event_rows(&[("a", 1, D0 + 10 * HOUR), ("b", 1, D0 + 10 * HOUR)]),
-                &mut store,
-            )
-            .unwrap();
-        let i = memory
-            .stage_ref()
-            .ops
-            .iter()
-            .position(|op| matches!(op, Op::Group(_)))
-            .unwrap();
-        let Op::Group(group) = memory.op_mut(i) else {
-            unreachable!()
-        };
-        let due = group.take_due(w);
-        assert_eq!(due.len(), 2, "both keys are due in memory");
-        assert!(due.iter().all(|due| !due.held), "both groups are in memory");
-        group.give_back(due.clone()).unwrap();
-        assert_eq!(group.take_due(w), due, "the in-memory take is unchanged");
-
-        // No group stays in memory: the take reads the stored schedule (held keys).
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = StateStore::open(dir.path()).unwrap();
-        let mut pipe = build_in(tables, insert).await;
-        pipe.set_group_cache(0);
-        pipe.process(
-            event_rows(&[("a", 1, D0 + 10 * HOUR), ("b", 1, D0 + 10 * HOUR)]),
-            &mut store,
-        )
-        .unwrap();
-        let meta = pipe.snapshot(&mut store).unwrap();
-        store.checkpoint(&Default::default(), &meta).unwrap();
-        let i = pipe
-            .stage_ref()
-            .ops
-            .iter()
-            .position(|op| matches!(op, Op::Group(_)))
-            .unwrap();
-        let Op::Group(group) = pipe.op_mut(i) else {
-            unreachable!()
-        };
-        let due = group.take_due(w);
-        assert_eq!(due.len(), 2, "both keys are due");
-        assert!(due.iter().all(|due| due.held), "both keys come from the store");
-        group.give_back(due.clone()).unwrap();
-        assert_eq!(group.take_due(w), due, "the in-memory schedule is unchanged");
-        group.give_back(due.clone()).unwrap();
-        let meta = pipe.snapshot(&mut store).unwrap();
-        store.checkpoint(&Default::default(), &meta).unwrap();
-
-        // A fresh pipeline sees the same keys and times from the store.
-        let mut fresh = build_in(tables, insert).await;
-        fresh.set_group_cache(0);
-        fresh.restore(&store).unwrap();
-        let j = fresh
-            .stage_ref()
-            .ops
-            .iter()
-            .position(|op| matches!(op, Op::Group(_)))
-            .unwrap();
-        let Op::Group(group) = fresh.op_mut(j) else {
-            unreachable!()
-        };
-        let mut again = group.take_due(w);
-        let mut want = due;
-        let order = |due: &group::Due| (due.key.to_vec(), due.time);
-        again.sort_by_key(order);
-        want.sort_by_key(order);
-        assert_eq!(again, want, "the restored schedule is the same");
-        // The in-memory `held` branch (a held key whose group was loaded after the take)
-        // has no reachable test path: between the take and the park no operator runs, so
-        // the group is either still out of memory or in memory and dirty from the input
-        // batch; give_back handles both.
-    }
-
-    /// Windows given back close again the same: a session key whose later session is still
-    /// open is re-inserted at its start, the snapshot keeps the order, and the restored
-    /// pipeline emits the rows an unparked one did.
-    #[tokio::test]
-    async fn closed_windows_given_back_close_again_the_same() {
+    async fn a_parked_and_restored_window_step_closes_the_rest_the_same() {
         const MIN: i64 = 60_000;
         /// 2026-12-10 00:00 UTC.
         const D0: i64 = 1_796_860_800_000;
@@ -5055,7 +4969,7 @@ mod tests {
         }
         assert!(!want.is_empty(), "the step closes a window");
 
-        // Run one chunk, give the rest back, checkpoint, restore, and finish.
+        // Run one chunk, park, checkpoint, restore, and finish.
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         let mut parked = build_in(tables, insert).await;
@@ -5081,51 +4995,6 @@ mod tests {
             concat_batches(&schema, &got).unwrap(),
             "the rows of the parked, restored step"
         );
-    }
-
-    /// A key above the last bound is in the last chunk, which has no upper bound: the
-    /// mapping stays in range for every key at or above the first chunk's key.
-    #[test]
-    fn a_join_step_s_key_above_the_last_bound_is_in_the_last_chunk() {
-        let key = |bytes: &[u8]| Key::from(bytes);
-        let taken = Taken::Due(vec![
-            group::Due {
-                key: key(b"b"),
-                time: 0,
-                held: false,
-            },
-            group::Due {
-                key: key(b"z"),
-                time: 0,
-                held: false,
-            },
-        ]);
-        let bounds = vec![key(b"b"), key(b"d")];
-        let order = vec![key(b"b"), key(b"z")];
-        let chunks = taken.chunks(&order, &bounds).unwrap();
-        assert_eq!(chunks.len(), 2);
-        assert!(!chunks[0].is_empty(), "the bound's own key is in the first chunk");
-        assert!(!chunks[1].is_empty(), "a key above the last bound is in the last chunk");
-    }
-
-    /// A key below a join step's first chunk cannot be placed. Before the fix the slice
-    /// subtraction in `Taken::chunks` underflowed (panic in debug) instead of reporting
-    /// the key drift the chunk loop's `ensure!` exists for.
-    #[test]
-    fn a_key_below_a_join_step_s_first_chunk_is_an_error() {
-        let key = |bytes: &[u8]| Key::from(bytes);
-        let taken = Taken::Due(vec![group::Due {
-            key: key(b"a"),
-            time: 0,
-            held: false,
-        }]);
-        let bounds = vec![key(b"b"), key(b"d")];
-        let order = vec![key(b"a")];
-        let error = match taken.chunks(&order, &bounds) {
-            Ok(_) => panic!("a key below every chunk must be an error"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains("chunk"), "{error}");
     }
 
     /// A restarted pipeline reads its first batch at the restored watermark, not at the
@@ -5209,13 +5078,14 @@ mod tests {
         let Op::Group(group) = whole.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w);
+        let timers = group.next_timers(w, usize::MAX, &whole_store, &table).unwrap();
+        let due = group.dues(timers).unwrap();
         assert_eq!(due.len(), 2, "both keys are due");
-        let evaluated = group.maintain(&due, w, &whole_store, &table).unwrap().unwrap();
+        let evaluated = group.maintain(&due, w, &mut whole_store, &table).unwrap().unwrap();
         let want = time_of(&evaluated, "b");
         assert_eq!(want, D0 + 24 * HOUR, "the day boundary made it due");
 
-        // Take both, run a's chunk, give b back, checkpoint, and resume b.
+        // Run one key's chunk, checkpoint with the other still in its timer, and run it.
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         let mut parked = build_in(tables, insert).await;
@@ -5224,30 +5094,28 @@ mod tests {
         let Op::Group(group) = parked.op_mut(i) else {
             unreachable!()
         };
-        let due = group.take_due(w);
-        let keys = due.iter().map(|due| due.key.clone()).collect::<Vec<_>>();
+        let timers = group.next_timers(w, 1, &store, &table).unwrap();
+        let first = group.dues(timers).unwrap();
+        assert_eq!(first.len(), 1);
+        group.maintain(&first, w, &mut store, &table).unwrap();
+        let meta = parked.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        let Op::Group(group) = parked.op_mut(i) else {
+            unreachable!()
+        };
+        let timers = group.next_timers(w, usize::MAX, &store, &table).unwrap();
+        let due = group.dues(timers).unwrap();
+        assert_eq!(due.len(), 1, "one key is still due after the checkpoint");
+        let keys = vec![due[0].key.clone()];
         let decoded = group.decode_keys(&keys).unwrap();
         let decoded = datafusion::arrow::compute::cast(&decoded[0], &DataType::Utf8).unwrap();
         let decoded = decoded
             .as_any()
             .downcast_ref::<datafusion::arrow::array::StringArray>()
             .unwrap();
-        let at = (0..decoded.len()).find(|&r| decoded.value(r) == "a").expect("a is due");
-        let (a, rest): (Vec<_>, Vec<_>) = due.into_iter().enumerate().partition(|(r, _)| *r == at);
-        let a: Vec<_> = a.into_iter().map(|(_, due)| due).collect();
-        let rest: Vec<_> = rest.into_iter().map(|(_, due)| due).collect();
-        assert_eq!((a.len(), rest.len()), (1, 1));
-        group.maintain(&a, w, &store, &table).unwrap();
-        group.give_back(rest).unwrap();
-        let meta = parked.snapshot(&mut store).unwrap();
-        store.checkpoint(&Default::default(), &meta).unwrap();
-        let Op::Group(group) = parked.op_mut(i) else {
-            unreachable!()
-        };
-        let due = group.take_due(w);
-        assert_eq!(due.len(), 1, "b is still due after the checkpoint");
-        let evaluated = group.maintain(&due, w, &store, &table).unwrap().unwrap();
-        assert_eq!(time_of(&evaluated, "b"), want, "b's trigger time after the park");
+        let second = decoded.value(0).to_string();
+        let evaluated = group.maintain(&due, w, &mut store, &table).unwrap().unwrap();
+        assert_eq!(time_of(&evaluated, &second), want, "its trigger time after the park");
 
         // The stored group holds the same `as_of` as one that was never parked.
         let meta = parked.snapshot(&mut store).unwrap();
@@ -5945,5 +5813,353 @@ mod tests {
         );
         // Both MERGEs and the lookup of the table the second writes.
         assert_eq!(pipeline.stage_ref().waves[&segments[0].0].keys.len(), 3);
+    }
+
+    /// A calendar GROUP BY per user, on tumbling-free keys: the query idle-key tests use.
+    const CALENDAR: &str = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                 'properties.bootstrap.servers' = 'x');
+         CREATE TABLE out (k STRING, today BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                 'properties.bootstrap.servers' = 'x');";
+    const TODAY: &str = "INSERT INTO out SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE())
+             FROM events GROUP BY k;";
+    /// 2026-12-10 00:00 UTC.
+    const DAY0: i64 = 1_796_860_800_000;
+    const ONE_DAY: i64 = 24 * 3_600_000;
+
+    fn checkpoint(pipeline: &mut Pipeline, store: &mut StateStore) {
+        let meta = pipeline.snapshot(store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+
+    /// Process `keys` keys of `events`-shaped rows, 10,000 to a batch and a checkpoint.
+    fn fill(pipeline: &mut Pipeline, store: &mut StateStore, keys: usize) {
+        for from in (0..keys).step_by(10_000) {
+            let names: Vec<String> = (from..keys.min(from + 10_000)).map(|k| format!("k{k}")).collect();
+            let rows: Vec<(&str, i64, i64)> = names.iter().map(|k| (k.as_str(), 1, DAY0 + 1)).collect();
+            pipeline.process(event_rows(&rows), store).unwrap();
+            checkpoint(pipeline, store);
+        }
+    }
+
+    /// Keys that wait for a later time cost no memory: what is held is the timer buffer and
+    /// the cache, at any number of keys, and a restart reads only to fill that buffer.
+    #[tokio::test]
+    async fn idle_keys_cost_no_memory_and_a_restore_reads_only_the_timer_buffer() {
+        const CACHE: usize = 1_000;
+        let mut restore_reads = Vec::new();
+        for keys in [100_000, 1_000_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let mut pipeline = build_in(CALENDAR, TODAY).await;
+            pipeline.set_group_cache(CACHE);
+            fill(&mut pipeline, &mut store, keys);
+            assert!(pipeline.groups_in_memory() <= CACHE, "{keys} keys");
+            drop(pipeline);
+            drop(store);
+
+            let store = StateStore::open(dir.path()).unwrap();
+            let mut again = build_in(CALENDAR, TODAY).await;
+            again.set_group_cache(CACHE);
+            let before = store.committed_reads();
+            again.restore(&store).unwrap();
+            restore_reads.push(store.committed_reads() - before);
+            assert_eq!(again.groups_in_memory(), 0, "{keys} keys: a restore loads no group");
+            let i = again
+                .stage_ref()
+                .ops
+                .iter()
+                .position(|op| matches!(op, Op::Group(_)))
+                .unwrap();
+            let Op::Group(group) = again.op_mut(i) else {
+                unreachable!()
+            };
+            assert_eq!(group.timers_buffered(), crate::timers::BUFFERED, "{keys} keys");
+        }
+        assert_eq!(
+            restore_reads[0], restore_reads[1],
+            "a restore's reads do not grow with the keys"
+        );
+        assert!(restore_reads[0] <= RESTORE_READS, "{}", restore_reads[0]);
+    }
+
+    /// One read per timer block, and the few that are not of timers.
+    const RESTORE_READS: u64 = crate::timers::BLOCKS as u64 + 8;
+
+    /// A key with many windows due is read once, not once for each of them, whether the
+    /// step takes its windows as they come or sorts them by another key first: a key's
+    /// windows are one row, and copying it for each would take memory by their square.
+    #[tokio::test]
+    async fn a_key_with_many_windows_due_is_read_once() {
+        const WINDOWS: usize = 3_000;
+        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts - INTERVAL '2' HOUR)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');";
+        let view = "CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, COUNT(*) AS n
+             FROM events GROUP BY k, w;";
+        let direct = "CREATE TABLE out (k STRING, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             INSERT INTO out SELECT k, n FROM w;";
+        let sorted = "CREATE TABLE out (n BIGINT, c BIGINT, PRIMARY KEY (n) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             INSERT INTO out SELECT n, COUNT(*) FROM w GROUP BY n;";
+        for (path, insert) in [("direct", direct), ("sorted", sorted)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let insert = format!("{view}{insert}");
+            let mut pipeline = build_in(tables, &insert).await;
+            let rows: Vec<(&str, i64, i64)> = (0..WINDOWS as i64).map(|i| ("a", 1, DAY0 + i * 1_000)).collect();
+            pipeline.process(event_rows(&rows), &mut store).unwrap();
+            checkpoint(&mut pipeline, &mut store);
+            drop(pipeline);
+            let mut again = build_in(tables, &insert).await;
+            again.restore(&store).unwrap();
+            let before = store.ranged_rows_asked();
+            let mut written = 0;
+            let mut step = again.advance(DAY0 + ONE_DAY, &mut store).unwrap();
+            while let Some(chunk) = step.chunk().unwrap() {
+                written += chunk.iter().map(|c| c.batch.num_rows()).sum::<usize>();
+            }
+            assert!(written > 0, "{path}");
+            let asked = store.ranged_rows_asked() - before;
+            assert!(asked <= 2, "{path}: the key's row was asked for {asked} times");
+        }
+    }
+
+    /// A session job reads its timers from the store only to fill its buffer again, not at
+    /// each point where windows close.
+    #[tokio::test]
+    async fn a_session_job_reads_timers_from_the_store_only_to_refill_the_buffer() {
+        const KEYS: usize = 4 * crate::timers::BUFFERED;
+        const CLOSE_POINTS: i64 = 200;
+        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (k STRING, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');";
+        let insert = "CREATE VIEW s AS SELECT k, SESSION(INTERVAL '1' MINUTE) AS w, COUNT(*) AS n
+             FROM events GROUP BY k, w;
+             INSERT INTO out SELECT k, n FROM s;";
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut pipeline = build_in(tables, insert).await;
+        // A key every millisecond, so the sessions end one after another.
+        for from in (0..KEYS).step_by(10_000) {
+            let names: Vec<String> = (from..from + 10_000).map(|k| format!("k{k}")).collect();
+            let rows: Vec<(&str, i64, i64)> = (from..)
+                .zip(&names)
+                .map(|(i, k)| (k.as_str(), 1, DAY0 + i as i64))
+                .collect();
+            pipeline.process(event_rows(&rows), &mut store).unwrap();
+            checkpoint(&mut pipeline, &mut store);
+        }
+        let mut closed = 0;
+        for point in 1..=CLOSE_POINTS {
+            let watermark = DAY0 + 60_000 + point * KEYS as i64 / CLOSE_POINTS;
+            let mut step = pipeline.advance(watermark, &mut store).unwrap();
+            while let Some(chunk) = step.chunk().unwrap() {
+                closed += chunk.iter().map(|c| c.batch.num_rows()).sum::<usize>();
+            }
+        }
+        assert_eq!(closed, KEYS);
+        let i = pipeline
+            .stage_ref()
+            .ops
+            .iter()
+            .position(|op| matches!(op, Op::Window(_)))
+            .unwrap();
+        let Op::Window(window) = pipeline.op_mut(i) else {
+            unreachable!()
+        };
+        // One refill for each buffer of timers, and a little over.
+        let reads = window.closing.store_reads();
+        assert!(
+            (1..=8).contains(&reads),
+            "{reads} reads of the stored timers at {CLOSE_POINTS} close points"
+        );
+    }
+
+    /// Open windows are not loaded by a restore and are held only up to the cache.
+    #[tokio::test]
+    async fn open_windows_are_not_loaded_at_restore_and_memory_stays_within_the_cache() {
+        const CACHE: usize = 100;
+        const KEYS: usize = 20_000;
+        let tables = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (k STRING, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json',
+                     'properties.bootstrap.servers' = 'x');";
+        let insert = "CREATE VIEW days AS SELECT k, TUMBLE(INTERVAL '1' DAY) AS w, COUNT(*) AS n
+             FROM events GROUP BY k, w;
+             INSERT INTO out SELECT k, n FROM days;";
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut pipeline = build_in(tables, insert).await;
+        pipeline.set_group_cache(CACHE);
+        fill(&mut pipeline, &mut store, KEYS);
+        assert!(pipeline.groups_in_memory() <= CACHE);
+        drop(pipeline);
+        drop(store);
+
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut again = build_in(tables, insert).await;
+        again.set_group_cache(CACHE);
+        let before = store.committed_reads();
+        again.restore(&store).unwrap();
+        assert!(
+            store.committed_reads() - before <= RESTORE_READS,
+            "one read per timer block"
+        );
+        assert_eq!(again.groups_in_memory(), 0, "a restore loads no window");
+
+        // Closing them all: a chunk loads its own keys, and a closed window leaves memory.
+        again.set_chunk_keys(1_000);
+        let (mut rows, mut most) = (0, 0);
+        let mut step = again.advance(DAY0 + 2 * ONE_DAY, &mut store).unwrap();
+        while let Some(chunk) = step.chunk().unwrap() {
+            rows += chunk.iter().map(|c| c.batch.num_rows()).sum::<usize>();
+            most = most.max(step.groups_in_memory());
+        }
+        assert_eq!(rows, KEYS);
+        assert!(most <= CACHE + 1_000, "{most} windows in memory");
+    }
+
+    /// Rows of each chunk of a step to `watermark`, as `user|total` text, and the step
+    /// parked after `park_after` chunks and resumed.
+    fn step_chunks(
+        pipeline: &mut Pipeline,
+        store: &mut StateStore,
+        watermark: i64,
+        park_after: Option<usize>,
+    ) -> Vec<Vec<String>> {
+        let mut chunks = Vec::new();
+        let mut parked = false;
+        loop {
+            let mut step = pipeline.advance(watermark, store).unwrap();
+            loop {
+                let Some(chunk) = step.chunk().unwrap() else {
+                    return chunks;
+                };
+                let rows = chunk_text(&chunk);
+                if !rows.is_empty() {
+                    chunks.push(rows);
+                }
+                if !parked && park_after == Some(chunks.len()) {
+                    parked = true;
+                    step.park().unwrap();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn chunk_text(chunk: &[Changes]) -> Vec<String> {
+        let options = datafusion::arrow::util::display::FormatOptions::default();
+        chunk
+            .iter()
+            .flat_map(|change| {
+                (0..change.batch.num_rows()).map(|row| {
+                    change
+                        .batch
+                        .columns()
+                        .iter()
+                        .map(|column| {
+                            datafusion::arrow::util::display::ArrayFormatter::try_new(column, &options)
+                                .unwrap()
+                                .value(row)
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+            })
+            .collect()
+    }
+
+    /// Each user's pages counted today, summed: the due keys are (user, page), and the
+    /// result's key is the user, so a step sorts the due keys by user.
+    const BY_USER: &str =
+        "CREATE VIEW pages AS SELECT k, v, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS n
+             FROM events GROUP BY k, v;
+         CREATE VIEW users AS SELECT k, SUM(n) AS today FROM pages GROUP BY k;
+         INSERT INTO out SELECT k, today FROM users;";
+
+    /// Seven users of twelve pages each, visited on the first day.
+    async fn by_user(dir: &std::path::Path) -> (Pipeline, StateStore) {
+        let mut store = StateStore::open(dir).unwrap();
+        let mut pipeline = build_in(CALENDAR, BY_USER).await;
+        let users: Vec<String> = (0..7).map(|u| format!("u{u}")).collect();
+        let rows: Vec<(&str, i64, i64)> = users
+            .iter()
+            .flat_map(|u| (0..12).map(move |page| (u.as_str(), page, DAY0 + 1)))
+            .collect();
+        pipeline.process(event_rows(&rows), &mut store).unwrap();
+        (pipeline, store)
+    }
+
+    fn all_zero() -> Vec<String> {
+        (0..7).map(|u| format!("u{u}|0")).collect()
+    }
+
+    /// A result key whose due keys fill several chunks' worth is in one chunk, and the
+    /// rows are those of the step run as one chunk.
+    #[tokio::test]
+    async fn a_result_key_s_due_keys_are_never_split_between_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut whole, mut store) = by_user(dir.path()).await;
+        let want: Vec<String> = step_chunks(&mut whole, &mut store, DAY0 + ONE_DAY, None).concat();
+        assert_eq!(want, all_zero());
+
+        for keys in [1, 2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut pipeline, mut store) = by_user(dir.path()).await;
+            pipeline.set_chunk_keys(keys);
+            let chunks = step_chunks(&mut pipeline, &mut store, DAY0 + ONE_DAY, None);
+            assert_eq!(chunks.len(), 7_usize.div_ceil(keys), "{keys} keys a chunk");
+            assert_eq!(chunks.concat(), want, "{keys} keys a chunk");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parked_sorted_step_resumes_where_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pipeline, mut store) = by_user(dir.path()).await;
+        pipeline.set_chunk_keys(2);
+        checkpoint(&mut pipeline, &mut store);
+        let chunks = step_chunks(&mut pipeline, &mut store, DAY0 + ONE_DAY, Some(2));
+        assert_eq!(chunks.concat(), all_zero(), "each user once");
+    }
+
+    /// The timer table alone says what is due: a crash between chunks, after a checkpoint,
+    /// finds the rest of it, and nothing of the first chunk.
+    #[tokio::test]
+    async fn a_crash_between_sorted_chunks_recovers_from_the_timers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pipeline, mut store) = by_user(dir.path()).await;
+        pipeline.set_chunk_keys(2);
+        let mut got = {
+            let mut step = pipeline.advance(DAY0 + ONE_DAY, &mut store).unwrap();
+            let first = chunk_text(&step.chunk().unwrap().expect("a chunk"));
+            step.park().unwrap();
+            first
+        };
+        checkpoint(&mut pipeline, &mut store);
+        drop(pipeline);
+        drop(store);
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut again = build_in(CALENDAR, BY_USER).await;
+        again.set_chunk_keys(2);
+        again.restore(&store).unwrap();
+        got.extend(step_chunks(&mut again, &mut store, DAY0 + ONE_DAY, None).concat());
+        assert_eq!(got, all_zero());
     }
 }

@@ -7,16 +7,19 @@
 //! `ranged/T`, holding each row under the key it is given, in key order, so a key-group
 //! range reads and writes only that range.
 //!
+//! A scratch table `T` is one keyspace, `scratch/T`, that a step sorts through: it holds
+//! nothing a restart needs, is written outside checkpoints without a sync, and every
+//! scratch table is dropped when the store is opened.
+//!
 //! A checkpoint writes each changed row and its saved real key in one atomic
 //! cross-keyspace batch, synced before it returns; the key is written unconditionally like
 //! the row, since a blind write is cheaper than probing whether it already exists.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable};
+use anyhow::{Context, Result, anyhow, bail};
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable, UserKey, UserValue};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs::File;
-use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Mutex;
 #[cfg(test)]
@@ -48,7 +51,7 @@ pub(super) struct Changes<'a> {
     /// The rows of every writer: one overlay per instance, which never share a key.
     pub rows: Vec<&'a super::Rows>,
     /// The rows of the ranged tables, one set per writer, which never share a key.
-    pub ranged: Vec<&'a super::Rows>,
+    pub ranged: Vec<&'a super::RangedRows>,
     pub offsets: &'a Offsets,
     pub layouts: &'a HashMap<String, String>,
     pub meta: &'a [(String, Vec<u8>)],
@@ -88,6 +91,10 @@ impl Db {
 
     fn batch(&self) -> OwnedWriteBatch {
         self.inner.batch()
+    }
+
+    fn delete_keyspace(&self, keyspace: Keyspace) -> fjall::Result<()> {
+        self.inner.delete_keyspace(keyspace)
     }
 
     fn persist(&self, mode: PersistMode) -> fjall::Result<()> {
@@ -180,6 +187,12 @@ fn ranged_name(table: &str) -> String {
     format!("{RANGED_PREFIX}{table}")
 }
 
+fn scratch_name(table: &str) -> String {
+    format!("{SCRATCH}{table}")
+}
+
+const SCRATCH: &str = "scratch/";
+
 /// Refuse a state table name the store cannot use: empty, or too long for a keyspace
 /// name (255 bytes, less `state/`).
 pub(super) fn check_table_name(table: &str) -> Result<()> {
@@ -268,6 +281,7 @@ impl Engine {
             commits: Mutex::new(Commits::default()),
         };
         engine.check_stored_options()?;
+        engine.drop_scratch()?;
         Ok(engine)
     }
 
@@ -284,6 +298,96 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Drop every scratch table: none means anything in a new process.
+    fn drop_scratch(&self) -> Result<()> {
+        for name in self.db.list_keyspace_names() {
+            let name: &str = &name;
+            if name.starts_with(SCRATCH)
+                && let Some(keyspace) = self.existing(name)?
+            {
+                self.db
+                    .delete_keyspace(keyspace)
+                    .with_context(|| format!("drop the scratch keyspace {name}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Empty the scratch table `table`, by dropping its keyspace (a later write makes it
+    /// again). A keyspace cleared in place instead would keep fjall from deleting the
+    /// journals sealed while it held rows, until it is written and flushed again.
+    pub fn clear_scratch(&self, table: &str) -> Result<()> {
+        let name = scratch_name(table);
+        if let Some(keyspace) = self.existing(&name)? {
+            self.db
+                .delete_keyspace(keyspace)
+                .with_context(|| format!("drop the scratch keyspace {name}"))?;
+            let mut commits = self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            commits.pending.remove(&name);
+        }
+        Ok(())
+    }
+
+    /// Write rows (key and value) to the scratch table `table`. Nothing is
+    /// synced: the table is rebuilt from the state after a restart.
+    pub fn put_scratch(&self, table: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let name = scratch_name(table);
+        check_len(&format_args!("the name of scratch table {table}"), name.len(), MAX_NAME)?;
+        let keyspace = self.create(&name)?;
+        let mut batch = self.db.batch();
+        let mut bytes = 0;
+        for (key, value) in rows {
+            check_len(&format_args!("a key of scratch table {table}"), key.len(), MAX_KEY)?;
+            check_len(
+                &format_args!("a value of scratch table {table}"),
+                value.len(),
+                MAX_VALUE - 1,
+            )?;
+            bytes += (key.len() + value.len()) as u64;
+            batch.insert(&keyspace, key.as_slice(), value.as_slice());
+        }
+        batch.commit().with_context(|| format!("write keyspace {name}"))?;
+        // Sealed memtables flush to disk, so a large sort is not held in memory.
+        let mut commits = self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.note_written(&mut commits, name, bytes)
+    }
+
+    /// Count `bytes` written to keyspace `name`, and rotate its memtable once those since
+    /// its last rotation reach [`ROTATE_BYTES`].
+    fn note_written(&self, commits: &mut Commits, name: String, bytes: u64) -> Result<()> {
+        let pending = commits.pending.get(&name).copied().unwrap_or(0) + bytes;
+        if pending < ROTATE_BYTES {
+            commits.pending.insert(name, pending);
+            return Ok(());
+        }
+        let keyspace = self
+            .existing(&name)
+            .with_context(|| format!("open keyspace {name} to rotate its memtable"))?
+            .ok_or_else(|| anyhow!("keyspace {name} is missing while rotating its memtable"))?;
+        keyspace
+            .rotate_memtable()
+            .with_context(|| format!("rotate the memtable of keyspace {name}"))?;
+        commits.pending.insert(name, 0);
+        Ok(())
+    }
+
+    /// At most `limit` rows of the scratch table `table` from `from` on, in key order.
+    pub fn scan_scratch(&self, table: &str, from: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let Some(keyspace) = self.existing(&scratch_name(table))? else {
+            return Ok(Vec::new());
+        };
+        let snapshot = self.db.snapshot();
+        let mut out = Vec::new();
+        for row in snapshot.range(&keyspace, from.to_vec()..).take(limit) {
+            let (key, value) = row.into_inner()?;
+            out.push((key.to_vec(), value.to_vec()));
+        }
+        Ok(out)
     }
 
     /// Count one read of a committed keyspace; exists only in tests.
@@ -426,31 +530,42 @@ impl Engine {
         Ok(out)
     }
 
-    /// The committed rows of ranged table `table` whose key starts with a key group of
-    /// `groups` (two bytes, big-endian), in key order.
-    pub fn scan_ranged(&self, table: &str, groups: RangeInclusive<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let (first, last) = (*groups.start(), *groups.end());
-        ensure!(
-            first <= last && last <= u16::MAX as usize,
-            "key groups {first}..={last} are not a range of two-byte groups"
-        );
+    /// The committed rows of ranged table `table` under these keys, in one read, in the
+    /// caller's order. Probing in key order walks the keyspace forwards.
+    pub fn get_ranged_many(&self, table: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
         let Some(ks) = self.existing(&ranged_name(table))? else {
-            return Ok(Vec::new());
+            return Ok(keys.iter().map(|_| None).collect());
         };
         let snapshot = self.db.snapshot();
-        let from = (first as u16).to_be_bytes();
-        let mut out = Vec::new();
-        // The range ends before the first key of the next group, or runs to the end of
-        // the keyspace after the last possible group.
-        let rows = match last.checked_add(1).filter(|next| *next <= u16::MAX as usize) {
-            Some(next) => snapshot.range(&ks, from.to_vec()..(next as u16).to_be_bytes().to_vec()),
-            None => snapshot.range(&ks, from.to_vec()..),
-        };
-        for row in rows {
-            let (key, value) = row.into_inner()?;
-            out.push((key.to_vec(), value.to_vec()));
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by_key(|&i| keys[i]);
+        let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        for i in order {
+            values[i] = snapshot.get(&ks, keys[i])?.map(|value| value.to_vec());
         }
-        Ok(out)
+        Ok(values)
+    }
+
+    /// The committed rows of ranged table `table` whose key is at least `from` and below
+    /// `to` (no upper bound for `None`), in key order, from one snapshot, read as they are
+    /// asked for: nothing outside the range or past the last row asked for.
+    pub fn ranged_rows(
+        &self,
+        table: &str,
+        from: &[u8],
+        to: Option<&[u8]>,
+    ) -> Result<impl Iterator<Item = Result<(UserKey, UserValue)>> + use<>> {
+        let rows = self.existing(&ranged_name(table))?.map(|ks| {
+            let snapshot = self.db.snapshot();
+            match to {
+                Some(to) => snapshot.range(&ks, from.to_vec()..to.to_vec()),
+                None => snapshot.range(&ks, from.to_vec()..),
+            }
+        });
+        Ok(rows
+            .into_iter()
+            .flatten()
+            .map(|row| row.into_inner().map_err(anyhow::Error::from)))
     }
 
     /// The batch a checkpoint of `changes` writes. Changes nothing in the engine (it may
@@ -497,7 +612,7 @@ impl Engine {
                     bail!("a key of ranged state table {table} is empty; the state store needs a key");
                 }
                 check_len(&format_args!("a key of ranged state table {table}"), key.len(), MAX_KEY)?;
-                match value {
+                match &value.value {
                     None => batch.remove(&ranged, key.as_slice()),
                     Some(value) => {
                         check_len(
@@ -560,32 +675,8 @@ impl Engine {
             .context("sync the checkpoint to disk")?;
         let mut commits = self.commits.lock().expect("the commit bookkeeping lock");
         for (name, bytes) in self.written_bytes(changes) {
-            let pending = *commits.pending.entry(name.clone()).or_default() + bytes;
-            if pending < ROTATE_BYTES {
-                commits.pending.insert(name, pending);
-                continue;
-            }
-            let keyspace = self
-                .existing(&name)
-                .with_context(|| {
-                    format!(
-                        "the checkpoint was committed and synced, but opening keyspace \
-                         {name} to rotate its memtable failed"
-                    )
-                })?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "the checkpoint was committed and synced, but keyspace {name} is \
-                         missing while rotating its memtable"
-                    )
-                })?;
-            keyspace.rotate_memtable().with_context(|| {
-                format!(
-                    "the checkpoint was committed and synced, but rotating the memtable \
-                     of keyspace {name} failed"
-                )
-            })?;
-            commits.pending.insert(name, 0);
+            self.note_written(&mut commits, name, bytes)
+                .context("the checkpoint was committed and synced, but rotating a memtable failed")?;
         }
         Ok(())
     }
@@ -611,7 +702,7 @@ impl Engine {
         for (table, rows) in changes.ranged.iter().copied().flatten() {
             let ranged: u64 = rows
                 .iter()
-                .map(|(key, value)| (key.len() + value.as_ref().map_or(0, |value| value.len())) as u64)
+                .map(|(key, value)| (key.len() + value.value.as_ref().map_or(0, |value| value.len())) as u64)
                 .sum();
             *bytes.entry(ranged_name(table)).or_default() += ranged;
         }
@@ -656,6 +747,7 @@ mod options_tests;
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::ops::RangeInclusive;
     use std::path::Path;
 
     use crate::state::Rows;
@@ -778,15 +870,15 @@ mod tests {
             key.push(rest);
             key
         };
-        let written: Rows = HashMap::from([(
+        let written: crate::state::RangedRows = HashMap::from([(
             "w".to_string(),
             [(0, 1), (0, 2), (5, 1), (6, 1), (32_767, 9)]
                 .into_iter()
-                .map(|(group, rest)| (key(group, rest), Some(vec![rest])))
+                .map(|(group, rest)| (key(group, rest), Some(vec![rest]).into()))
                 .collect(),
         )]);
         let (offsets, layouts, rows) = (Offsets::new(), HashMap::new(), Rows::new());
-        let commit = |engine: &Engine, ranged: &Rows| {
+        let commit = |engine: &Engine, ranged: &crate::state::RangedRows| {
             engine
                 .commit(&Changes {
                     rows: vec![&rows],
@@ -801,10 +893,18 @@ mod tests {
         commit(&engine, &written);
         drop(engine);
         let engine = reopen(dir.path());
-        let keys = |groups| {
+        let rows = |engine: &Engine, groups: RangeInclusive<usize>| {
+            let from = (*groups.start() as u16).to_be_bytes();
+            let to = u16::try_from(*groups.end() + 1).ok().map(u16::to_be_bytes);
             engine
-                .scan_ranged("w", groups)
+                .ranged_rows("w", &from, to.as_ref().map(|to| &to[..]))
                 .unwrap()
+                .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())))
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+        };
+        let keys = |groups| {
+            rows(&engine, groups)
                 .into_iter()
                 .map(|(key, _)| key)
                 .collect::<Vec<_>>()
@@ -818,19 +918,55 @@ mod tests {
         assert_eq!(keys(6..=32_767), vec![key(6, 1), key(32_767, 9)]);
         assert_eq!(keys(7..=32_766), Vec::<Vec<u8>>::new());
         assert_eq!(keys(65_535..=65_535), Vec::<Vec<u8>>::new());
-        assert!(engine.scan_ranged("never", 0..=10).unwrap().is_empty());
+        assert_eq!(engine.ranged_rows("never", &[], None).unwrap().count(), 0);
         assert!(!engine.db.keyspace_exists("ranged/never"));
-        assert!(engine.scan_ranged("w", RangeInclusive::new(3, 2)).is_err());
         // A delete removes the row and another write replaces one.
-        let changed: Rows = HashMap::from([(
+        let changed: crate::state::RangedRows = HashMap::from([(
             "w".to_string(),
-            HashMap::from([(key(5, 1), None), (key(0, 1), Some(vec![42]))]),
+            std::collections::BTreeMap::from([(key(5, 1), None.into()), (key(0, 1), Some(vec![42]).into())]),
         )]);
         commit(&engine, &changed);
-        assert_eq!(
-            engine.scan_ranged("w", 0..=5).unwrap(),
-            vec![(key(0, 1), vec![42]), (key(0, 2), vec![2])]
-        );
+        assert_eq!(rows(&engine, 0..=5), vec![(key(0, 1), vec![42]), (key(0, 2), vec![2])]);
+    }
+
+    #[test]
+    fn a_dropped_sort_does_not_keep_the_journals_it_was_written_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), &Default::default()).unwrap();
+        let other = engine.create("state/other").unwrap();
+        // fjall seals a journal at a flush once 64 MB have been written to it, and it
+        // compresses large values, so these must not compress.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut write = |n: u32| {
+            for i in 0..65 {
+                let value: Vec<u8> = (0..1 << 17)
+                    .flat_map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state.to_le_bytes()
+                    })
+                    .collect();
+                other.insert((n * 100 + i).to_be_bytes(), value).unwrap();
+            }
+            other.rotate_memtable_and_wait().unwrap();
+        };
+        engine.put_scratch("sort", &[(b"k".to_vec(), Vec::new())]).unwrap();
+        // The journal holding the sort's rows is sealed while they are in memory.
+        write(0);
+        engine.clear_scratch("sort").unwrap();
+        for n in 1..6 {
+            write(n);
+        }
+        // Journals are removed by fjall's own workers.
+        let journals = || engine.db.inner.journal_count();
+        for _ in 0..100 {
+            if journals() <= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(journals() <= 2, "{} journals are kept", journals());
     }
 
     #[test]

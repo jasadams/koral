@@ -1,5 +1,5 @@
 //! Window state stored by key under its key group: aggregate state round trips, the
-//! serial order keys closing together keeps, only changed keys are rewritten, and the
+//! order keys closing together come out in, only changed keys are rewritten, and the
 //! old whole-snapshot format is refused.
 
 use crate::windows::{MIN, SOURCE, advance, pipeline, rows};
@@ -255,7 +255,7 @@ async fn null_states_round_trip() {
 }
 
 #[tokio::test]
-async fn keys_closing_at_one_end_keep_their_serial_order_after_restore() {
+async fn keys_closing_at_one_end_close_in_key_group_order_after_restore() {
     let script = format!(
         "{SOURCE}{}
          CREATE VIEW w AS SELECT k, SESSION(INTERVAL '30 minutes') AS w, COUNT(*) AS n
@@ -264,20 +264,17 @@ async fn keys_closing_at_one_end_keep_their_serial_order_after_restore() {
         out("k STRING, n BIGINT, s TIMESTAMP(3), e TIMESTAMP(3)")
     );
     let mut keys: Vec<&str> = vec!["alpha", "beta", "gamma", "delta", "epsilon"];
-    // The arrival order is the reverse of the key-group scan order, so restoring by range
-    // reads the keys in the opposite order from the serials it must keep.
+    // The keys arrive in the reverse of their key-group order, the order windows that end
+    // together close in, whether or not a restart is in between.
     keys.sort_by_key(|key| {
         std::cmp::Reverse(koral::keygroup::key_group(&[ScalarValue::Utf8(Some((*key).to_string()))]).unwrap())
     });
     let before: Vec<(&str, i64, i64)> = keys.iter().enumerate().map(|(i, k)| (*k, i as i64, 0)).collect();
     let after: Vec<(&str, i64, i64)> = keys.iter().map(|k| (*k, 100, MIN)).collect();
-    let keys_owned = keys.clone();
-    let expected = assert_same_after_restore("serial order", &script, || rows(&before), || rows(&after)).await;
+    let keys_owned: Vec<&str> = keys.iter().rev().copied().collect();
+    let expected = assert_same_after_restore("key group order", &script, || rows(&before), || rows(&after)).await;
     let got_order: Vec<&str> = expected.iter().map(|line| line.split('|').next().unwrap()).collect();
-    assert_eq!(
-        got_order, keys_owned,
-        "keys close in the order they entered the open map"
-    );
+    assert_eq!(got_order, keys_owned, "keys close in key group order");
 }
 
 /// The window scalar `w` of a TUMBLE over `start..end`.
@@ -293,7 +290,7 @@ fn window_scalar(start: i64, end: i64) -> ScalarValue {
 }
 
 #[tokio::test]
-async fn window_group_by_keeps_its_serial_order_after_restore() {
+async fn window_group_by_closes_in_key_group_order_after_restore() {
     let script = format!(
         "{SOURCE}{}
          CREATE VIEW per_key AS SELECT k, TUMBLE(INTERVAL '10 minutes') AS w, COUNT(*) AS n
@@ -311,19 +308,16 @@ async fn window_group_by_keeps_its_serial_order_after_restore() {
     });
     let before: Vec<(&str, i64, i64)> = keys.iter().enumerate().map(|(i, k)| (*k, i as i64, 0)).collect();
     let after: Vec<(&str, i64, i64)> = keys.iter().map(|k| (*k, 1, MIN)).collect();
-    let keys_owned = keys.clone();
+    let keys_owned: Vec<&str> = keys.iter().rev().copied().collect();
     let expected = assert_same_after_restore(
-        "window group by serial order",
+        "window group by key group order",
         &script,
         || rows(&before),
         || rows(&after),
     )
     .await;
     let got_order: Vec<&str> = expected.iter().map(|line| line.split('|').next().unwrap()).collect();
-    assert_eq!(
-        got_order, keys_owned,
-        "groups close in the order they entered the open map"
-    );
+    assert_eq!(got_order, keys_owned, "groups close in key group order");
 }
 
 #[tokio::test]
@@ -349,8 +343,8 @@ async fn window_state_in_the_old_format_is_refused() {
                     .iter_mut()
                     .find(|(key, _)| key.ends_with("/format"))
                     .expect("a window format is stored");
-                assert_eq!(format.1, b"1");
-                format.1 = b"0".to_vec();
+                assert_eq!(format.1, b"3");
+                format.1 = b"2".to_vec();
             }
             store.checkpoint(&Default::default(), &meta).unwrap();
         }
@@ -388,8 +382,10 @@ async fn window_keys_are_stored_under_their_key_group_and_read_by_range() {
         .to_string();
     store.checkpoint(&Default::default(), &meta).unwrap();
     let stored = store
-        .scan_ranged(&table, 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
-        .unwrap();
+        .cursor_ranged(&table, &[], None)
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(stored.len(), keys.len());
     let mut names = std::collections::BTreeSet::new();
     for (key, value) in &stored {
@@ -406,7 +402,15 @@ async fn window_keys_are_stored_under_their_key_group_and_read_by_range() {
         );
         names.insert(name);
         let group = u16::from_be_bytes([key[0], key[1]]) as usize;
-        let one = store.scan_ranged(&table, group..=group).unwrap();
+        let one = store
+            .cursor_ranged(
+                &table,
+                &(group as u16).to_be_bytes(),
+                Some(&(group as u16 + 1).to_be_bytes()),
+            )
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect::<Vec<_>>();
         assert!(one.iter().any(|(k, _)| k == key), "a key is in its own group's range");
         assert!(
             one.iter()
@@ -444,8 +448,10 @@ async fn a_checkpoint_writes_only_the_windows_that_changed() {
     store.checkpoint(&Default::default(), &meta).unwrap();
     assert_eq!(
         store
-            .scan_ranged(&table, 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
+            .cursor_ranged(&table, &[], None)
             .unwrap()
+            .map(|row| row.unwrap())
+            .collect::<Vec<_>>()
             .len(),
         2
     );
@@ -471,8 +477,10 @@ async fn a_checkpoint_writes_only_the_windows_that_changed() {
         "a closed key is deleted by its stored key alone"
     );
     let left = store
-        .scan_ranged(&table, 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
-        .unwrap();
+        .cursor_ranged(&table, &[], None)
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(left.len(), 1, "only the open window remains");
     assert_eq!(left[0].0, stored_string_key("b"), "the key that stayed open is b's");
 }
@@ -556,8 +564,10 @@ mod broker_test {
         (0..8)
             .map(|i| {
                 store
-                    .scan_ranged(&format!("window/0.0/{i}"), 0..=koral::keygroup::MAX_KEY_GROUPS - 1)
+                    .cursor_ranged(&format!("window/0.0/{i}"), &[], None)
                     .unwrap()
+                    .map(|row| row.unwrap())
+                    .collect::<Vec<_>>()
                     .len()
             })
             .sum()

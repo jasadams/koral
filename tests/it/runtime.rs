@@ -862,26 +862,23 @@ async fn long_step_with_input_arriving(rounds: u64) -> koral::JobReport {
         .unwrap()
 }
 
-/// A step parked over its cache share reads no channel until a checkpoint is triggered, and a
-/// checkpoint's stored input leaves memory once it is committed: input that arrives through a
-/// long step, over many checkpoints, is held a checkpoint's worth at a time. The rows are exact.
+/// A step parked over its cache share reads no channel until a checkpoint is triggered, and
+/// while an instance holds input a checkpoint stored the sources take none: input that arrives
+/// through a long step, over many checkpoints, does not pile up. The rows are exact.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_parked_step_reads_nothing_before_a_trigger_and_holds_one_checkpoints_input_in_memory() {
+async fn a_parked_step_reads_nothing_before_a_trigger_and_its_stored_input_does_not_pile_up() {
     let report = long_step_with_input_arriving(600).await;
     eprintln!(
-        "long step: {} checkpoints, {} rows stored at most, {} of them in memory at most, {} read before a trigger",
-        report.checkpoints, report.largest_stash, report.largest_resident_stash, report.stashed_before_a_trigger
+        "long step: {} checkpoints, {} rows stored at most, {} read before a trigger",
+        report.checkpoints, report.largest_stash, report.stashed_before_a_trigger
     );
     assert_eq!(report.stashed_before_a_trigger, 0, "rows read before any trigger");
+    // Some 240,000 rows arrive while the step runs. An instance holds what was on its way
+    // to it when a checkpoint was cut, about 2,000 rows here; without the sources waiting it
+    // came to 36,000.
     assert!(
-        report.largest_stash > 1000,
-        "the step stored no input: {}",
-        report.largest_stash
-    );
-    assert!(
-        report.largest_resident_stash * 3 <= report.largest_stash,
-        "{} of {} stored rows were in memory at once",
-        report.largest_resident_stash,
+        report.largest_stash > 1000 && report.largest_stash < 10_000,
+        "the step stored {} rows of input at most",
         report.largest_stash
     );
 }

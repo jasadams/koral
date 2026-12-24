@@ -18,10 +18,11 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::common::ScalarValue;
 use engine::{Changes, Engine};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::ops::RangeInclusive;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -35,13 +36,69 @@ type Written = (String, Vec<u8>, Option<Option<Vec<u8>>>);
 /// Rows written since the last checkpoint, per table: `None` is a delete.
 pub type Rows = HashMap<String, HashMap<Vec<u8>, Option<Vec<u8>>>>;
 
+/// Rows of the ranged tables written since the last checkpoint, per table, in key order
+/// so a range of them is read without visiting the rest.
+pub type RangedRows = HashMap<String, BTreeMap<Vec<u8>, Pending>>;
+
+/// One row's write waiting for a checkpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+    /// The row's value; `None` deletes it.
+    pub value: Option<Vec<u8>>,
+    /// The row is new: neither the frozen epoch nor the committed store has it, so
+    /// deleting it leaves nothing to write (see [`StateStore::insert_ranged`]).
+    inserted: bool,
+}
+
+impl From<Option<Vec<u8>>> for Pending {
+    fn from(value: Option<Vec<u8>>) -> Self {
+        Pending { value, inserted: false }
+    }
+}
+
+/// The pending rows of the ranged table `table`, made with its first: the name is copied
+/// only then, not for every row.
+fn ranged_of<'a>(ranged: &'a mut RangedRows, table: &str) -> &'a mut BTreeMap<Vec<u8>, Pending> {
+    if !ranged.contains_key(table) {
+        ranged.insert(table.to_string(), BTreeMap::new());
+    }
+    ranged.get_mut(table).expect("made above")
+}
+
+/// The values of `keys` as the next checkpoint would leave them, in the caller's order:
+/// what `pending` says of a key (`Some(None)` for a delete), and `committed` for the keys
+/// it says nothing of, read at once.
+fn layered(
+    keys: &[Vec<u8>],
+    pending: impl Fn(&Vec<u8>) -> Option<Option<Vec<u8>>>,
+    committed: impl FnOnce(&[&[u8]]) -> Result<Vec<Option<Vec<u8>>>>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut missing: Vec<&[u8]> = Vec::new();
+    let mut missing_at = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        match pending(key) {
+            Some(value) => out.push(value),
+            None => {
+                out.push(None);
+                missing.push(key);
+                missing_at.push(i);
+            }
+        }
+    }
+    for (i, value) in missing_at.into_iter().zip(committed(&missing)?) {
+        out[i] = value;
+    }
+    Ok(out)
+}
+
 /// What an instance has written since its last checkpoint: ordinary state-table rows
 /// and the rows of its ranged tables (whose leading bytes are a key group, so a range of
-/// them is read back without reading the rest; see [`StateStore::scan_ranged`]).
+/// them is read back without reading the rest; see [`StateStore::cursor_ranged`]).
 #[derive(Default)]
 pub struct Overlay {
     rows: Rows,
-    ranged: Rows,
+    ranged: RangedRows,
 }
 
 /// The 16-byte XXH3-128 hash under which a state table's row is stored, and a ranged
@@ -136,13 +193,21 @@ impl Store {
         {
             let mut seen = std::collections::HashSet::new();
             for overlay in frozen {
-                for (table, rows) in overlay.rows.iter().chain(overlay.ranged.iter()) {
-                    for key in rows.keys() {
-                        assert!(
-                            seen.insert((table.clone(), key.clone())),
-                            "two instances wrote the same key of state table {table}"
-                        );
-                    }
+                let tables = overlay
+                    .rows
+                    .iter()
+                    .flat_map(|(table, rows)| rows.keys().map(move |key| (table, key)))
+                    .chain(
+                        overlay
+                            .ranged
+                            .iter()
+                            .flat_map(|(table, rows)| rows.keys().map(move |key| (table, key))),
+                    );
+                for (table, key) in tables {
+                    assert!(
+                        seen.insert((table.clone(), key.clone())),
+                        "two instances wrote the same key of state table {table}"
+                    );
                 }
             }
         }
@@ -180,6 +245,10 @@ impl Store {
 /// ([`StateStore::checkpoint`]); a job gets its parts from [`Store::part`] and the
 /// coordinator commits for all of them.
 pub struct StateStore {
+    /// How many ranged rows [`Self::get_ranged_many`] has been asked for, each of which
+    /// comes back as a copy; counted only in tests.
+    #[cfg(test)]
+    rows_asked: std::sync::atomic::AtomicU64,
     /// The storage engine: the only part that knows about fjall and hashed keys.
     engine: Arc<Engine>,
     /// Rows written since the last checkpoint: `None` is a delete.
@@ -216,6 +285,8 @@ impl StateStore {
 
     fn attach(engine: Arc<Engine>, dir: &Path, owner: &str) -> Self {
         StateStore {
+            #[cfg(test)]
+            rows_asked: Default::default(),
             engine,
             overlay: Overlay::default(),
             frozen: None,
@@ -274,26 +345,16 @@ impl StateStore {
     pub fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
         let written = self.overlay.rows.get(table);
         let frozen = self.frozen.as_ref().and_then(|f| f.rows.get(table));
-        let mut out = Vec::with_capacity(keys.len());
-        let mut missing: Vec<&[u8]> = Vec::new();
-        let mut missing_at = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            match written
-                .and_then(|t| t.get(key))
-                .or_else(|| frozen.and_then(|t| t.get(key)))
-            {
-                Some(value) => out.push(value.clone()),
-                None => {
-                    out.push(None);
-                    missing.push(key);
-                    missing_at.push(i);
-                }
-            }
-        }
-        for (i, value) in missing_at.into_iter().zip(self.engine.get_many(table, &missing)?) {
-            out[i] = value;
-        }
-        Ok(out)
+        layered(
+            keys,
+            |key| {
+                written
+                    .and_then(|t| t.get(key))
+                    .or_else(|| frozen.and_then(|t| t.get(key)))
+                    .cloned()
+            },
+            |missing| self.engine.get_many(table, missing),
+        )
     }
 
     /// Start recording `put` writes, so that [`Self::undo_journal`] can take them back,
@@ -344,19 +405,160 @@ impl StateStore {
 
     /// Write one row of a ranged table at the next checkpoint (`None` deletes it). The key
     /// is stored as it is, so its leading bytes decide where it sorts: a ranged table's
-    /// keys start with a key group (see [`Self::scan_ranged`]).
+    /// keys start with a key group (see [`Self::cursor_ranged`]).
     pub fn put_ranged(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
-        self.overlay
-            .ranged
-            .entry(table.to_string())
-            .or_default()
-            .insert(key, value);
+        let rows = ranged_of(&mut self.overlay.ranged, table);
+        match rows.get_mut(&key) {
+            // A row no checkpoint has seen is deleted by forgetting it: a delete marker
+            // for it would be written, and every later read of its range would pass it.
+            Some(pending) if pending.inserted && value.is_none() => {
+                rows.remove(&key);
+            }
+            Some(pending) => pending.value = value,
+            None => {
+                rows.insert(key, value.into());
+            }
+        }
     }
 
-    /// The committed rows of a ranged table whose keys start with a key group of `groups`
-    /// (two bytes, big-endian), in key order. It reads nothing outside the range.
-    pub fn scan_ranged(&self, table: &str, groups: RangeInclusive<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.engine.scan_ranged(table, groups)
+    /// Write a row the committed store does not have, unless a write of it is waiting for
+    /// a checkpoint: the caller never writes a row that is already there, as a timer is
+    /// only set when a key's due time changes. A row with nothing waiting, in this epoch
+    /// or the frozen one, is then known to be new, and deleting it before the next
+    /// checkpoint leaves nothing behind. A row written over a waiting delete is not: the
+    /// delete still has a committed row to remove.
+    pub fn insert_ranged(&mut self, table: &str, key: Vec<u8>, value: Vec<u8>) {
+        let frozen = self
+            .frozen
+            .as_ref()
+            .and_then(|f| f.ranged.get(table))
+            .is_some_and(|rows| rows.contains_key(&key));
+        let rows = ranged_of(&mut self.overlay.ranged, table);
+        match rows.get_mut(&key) {
+            Some(pending) => pending.value = Some(value),
+            None => {
+                debug_assert!(
+                    frozen
+                        || self
+                            .engine
+                            .get_ranged_many(table, &[&key])
+                            .is_ok_and(|rows| rows[0].is_none()),
+                    "a row inserted into {table} is already committed"
+                );
+                rows.insert(
+                    key,
+                    Pending {
+                        value: Some(value),
+                        inserted: !frozen,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Empty the scratch table `table` (see [`Self::put_scratch`]).
+    pub fn clear_scratch(&self, table: &str) -> Result<()> {
+        self.engine.clear_scratch(table)
+    }
+
+    /// Write rows to the scratch table `table`, which a step sorts through. It is not part
+    /// of a checkpoint, and opening the store drops it.
+    pub fn put_scratch(&self, table: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        self.engine.put_scratch(table, rows)
+    }
+
+    /// At most `limit` rows of the scratch table `table` from `from` on, in key order.
+    pub fn scan_scratch(&self, table: &str, from: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.engine.scan_scratch(table, from, limit)
+    }
+
+    /// The rows of a ranged table under these keys as the next checkpoint would leave
+    /// them, in one read, in the caller's order.
+    pub fn get_ranged_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        #[cfg(test)]
+        self.rows_asked
+            .fetch_add(keys.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let written = self.overlay.ranged.get(table);
+        let frozen = self.frozen.as_ref().and_then(|f| f.ranged.get(table));
+        layered(
+            keys,
+            |key| {
+                written
+                    .and_then(|t| t.get(key))
+                    .or_else(|| frozen.and_then(|t| t.get(key)))
+                    .map(|pending| pending.value.clone())
+            },
+            |missing| self.engine.get_ranged_many(table, missing),
+        )
+    }
+
+    /// The rows of a ranged table whose key is at least `from` and below `to` (no upper
+    /// bound for `None`), in key order, as the next checkpoint would leave them: the
+    /// committed rows with the frozen epoch's and this epoch's writes applied (a delete
+    /// hides a row). It is one read of the committed rows, made as the rows are asked for:
+    /// nothing outside the range or past the last row taken is read, so several ranges can
+    /// be merged while each is read only as far as the merge goes.
+    pub fn cursor_ranged<'a>(
+        &'a self,
+        table: &str,
+        from: &[u8],
+        to: Option<&[u8]>,
+    ) -> Result<impl Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + use<'a>> {
+        let to = to.map(|to| to.max(from));
+        let range = (
+            Bound::Included(from.to_vec()),
+            to.map_or(Bound::Unbounded, |to| Bound::Excluded(to.to_vec())),
+        );
+        let written = self.overlay.ranged.get(table);
+        let frozen = self.frozen.as_ref().and_then(|f| f.ranged.get(table));
+        let mut written = written
+            .map(|rows| rows.range::<Vec<u8>, _>(range.clone()))
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut frozen = frozen
+            .map(|rows| rows.range::<Vec<u8>, _>(range))
+            .into_iter()
+            .flatten()
+            .peekable();
+        // The writes of both epochs in key order, this epoch's over the frozen one's.
+        let mut pending = std::iter::from_fn(move || match (frozen.peek(), written.peek()) {
+            (Some((old, _)), Some((new, _))) => match old.cmp(new) {
+                Ordering::Less => frozen.next(),
+                Ordering::Greater => written.next(),
+                Ordering::Equal => {
+                    frozen.next();
+                    written.next()
+                }
+            },
+            (Some(_), None) => frozen.next(),
+            (None, _) => written.next(),
+        })
+        .peekable();
+        let mut committed = self.engine.ranged_rows(table, from, to)?.peekable();
+        Ok(std::iter::from_fn(move || {
+            loop {
+                // Where the next write sits against the next committed row.
+                let order = match (committed.peek(), pending.peek()) {
+                    (None, None) => return None,
+                    (Some(Err(_)), _) | (Some(_), None) => Ordering::Greater,
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(Ok((key, _))), Some((new, _))) => new.as_slice().cmp(key),
+                };
+                if order == Ordering::Greater {
+                    return committed
+                        .next()
+                        .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())));
+                }
+                if order == Ordering::Equal {
+                    committed.next();
+                }
+                let (key, written) = pending.next()?;
+                if let Some(value) = &written.value {
+                    return Some(Ok((key.clone(), value.clone())));
+                }
+            }
+        }))
     }
 
     /// The log of `insert`'s keys for this instance and epoch: `written/<insert>/<owner>.<epoch>.log`.
@@ -443,10 +645,22 @@ impl StateStore {
         clear_log_dir(&self.dir)
     }
 
+    /// How many reads of the committed store have been made; exists only in tests.
+    #[cfg(test)]
+    pub(crate) fn committed_reads(&self) -> u64 {
+        self.engine.reads()
+    }
+
+    /// How many ranged rows have been asked for by key; exists only in tests.
+    #[cfg(test)]
+    pub(crate) fn ranged_rows_asked(&self) -> u64 {
+        self.rows_asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The number of writes waiting for the next checkpoint.
     pub fn pending_writes(&self) -> usize {
         let rows: usize = self.overlay.rows.values().map(HashMap::len).sum();
-        let ranged: usize = self.overlay.ranged.values().map(HashMap::len).sum();
+        let ranged: usize = self.overlay.ranged.values().map(BTreeMap::len).sum();
         rows + ranged
     }
 
@@ -1465,13 +1679,173 @@ mod tests {
         store.put_ranged("w", key(3), Some(b"a".to_vec()));
         store.put_ranged("w", key(9), Some(b"b".to_vec()));
         assert_eq!(store.pending_writes(), 2, "ranged writes wait for the checkpoint");
-        assert!(store.scan_ranged("w", 0..=100).unwrap().is_empty());
+        drop(store);
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let read = |store: &StateStore, from: u16, to: u16| {
+            store
+                .cursor_ranged("w", &key(from), Some(&key(to)))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(read(&store, 0, 101).is_empty(), "nothing was committed");
+        store.put_ranged("w", key(3), Some(b"a".to_vec()));
+        store.put_ranged("w", key(9), Some(b"b".to_vec()));
         store.checkpoint(&Offsets::new(), &[]).unwrap();
         store.put_ranged("w", key(3), None);
         drop(store);
         let store = StateStore::open(dir.path()).unwrap();
-        assert_eq!(store.scan_ranged("w", 0..=5).unwrap(), vec![(key(3), b"a".to_vec())]);
-        assert_eq!(store.scan_ranged("w", 6..=9).unwrap(), vec![(key(9), b"b".to_vec())]);
+        assert_eq!(read(&store, 0, 6), vec![(key(3), b"a".to_vec())]);
+        assert_eq!(read(&store, 6, 10), vec![(key(9), b"b".to_vec())]);
+    }
+
+    /// The rows the next checkpoint would leave in table `t`.
+    fn ranged(store: &StateStore) -> Vec<(Vec<u8>, Vec<u8>)> {
+        store
+            .cursor_ranged("t", &[], None)
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn a_row_inserted_and_deleted_before_a_checkpoint_leaves_nothing_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        store.insert_ranged("t", vec![1], vec![1]);
+        store.put_ranged("t", vec![1], None);
+        assert_eq!(store.pending_writes(), 0);
+        // Over a waiting delete of a committed row, the delete stays.
+        store.insert_ranged("t", vec![2], vec![2]);
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        store.put_ranged("t", vec![2], None);
+        store.insert_ranged("t", vec![2], vec![3]);
+        store.put_ranged("t", vec![2], None);
+        assert_eq!(
+            store.pending_writes(),
+            1,
+            "the committed row still has a delete to make"
+        );
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        assert_eq!(ranged(&store), vec![]);
+    }
+
+    #[test]
+    fn a_row_the_frozen_epoch_holds_is_deleted_by_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), &Default::default()).unwrap();
+        let mut part = store.part("s@0");
+        // Inserted before the cut, deleted after it: the commit writes the row, so the
+        // delete must reach the store too.
+        part.insert_ranged("t", vec![1], vec![1]);
+        let frozen = [part.freeze(1)];
+        part.put_ranged("t", vec![1], None);
+        assert_eq!(part.pending_writes(), 1);
+        assert_eq!(ranged(&part), vec![]);
+        store.commit(&frozen, &Offsets::new(), &[], &[]).unwrap();
+        part.complete(1).unwrap();
+        assert_eq!(ranged(&part), vec![], "the marker hides the committed row");
+        let frozen = [part.freeze(2)];
+        // A row the frozen epoch deletes, inserted again and deleted again.
+        part.insert_ranged("t", vec![1], vec![2]);
+        part.put_ranged("t", vec![1], None);
+        store.commit(&frozen, &Offsets::new(), &[], &[]).unwrap();
+        part.complete(2).unwrap();
+        assert_eq!(ranged(&part), vec![]);
+    }
+
+    /// A frozen epoch still to commit: its number, its writes and the rows it leaves.
+    type Cut = (u64, [Arc<Overlay>; 1], BTreeMap<Vec<u8>, Vec<u8>>);
+
+    #[test]
+    fn inserts_and_deletes_across_checkpoints_and_crashes_leave_exactly_the_live_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut committed = BTreeMap::new();
+        let mut random = 7u64;
+        let mut next = |m: u64| {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (random >> 33) % m
+        };
+        for round in 0..40 {
+            let store = Store::open(dir.path(), &Default::default()).unwrap();
+            let mut part = store.part("s@0");
+            let mut live: BTreeMap<Vec<u8>, Vec<u8>> = committed.clone();
+            let mut frozen: Option<Cut> = None;
+            let mut epoch = 1;
+            for step in 0..next(200) {
+                let key = vec![next(12) as u8];
+                if live.remove(&key).is_some() {
+                    part.put_ranged("t", key, None);
+                } else {
+                    let value = vec![round as u8, step as u8];
+                    live.insert(key.clone(), value.clone());
+                    part.insert_ranged("t", key, value);
+                }
+                if next(9) == 0 {
+                    match frozen.take() {
+                        None => frozen = Some((epoch, [part.freeze(epoch)], live.clone())),
+                        Some((at, overlays, rows)) => {
+                            store.commit(&overlays, &Offsets::new(), &[], &[]).unwrap();
+                            part.complete(at).unwrap();
+                            committed = rows;
+                            epoch = at + 1;
+                        }
+                    }
+                }
+                let want: Vec<_> = live.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                assert_eq!(ranged(&part), want, "round {round} step {step}");
+            }
+            // Dropped without a checkpoint: a crash keeps what was committed.
+            drop((part, store));
+            let store = StateStore::open(dir.path()).unwrap();
+            let want: Vec<_> = committed.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert_eq!(ranged(&store), want, "after the crash of round {round}");
+        }
+    }
+
+    #[test]
+    fn a_range_read_returns_the_next_rows_with_the_frozen_and_pending_writes_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let key = |n: u8| vec![0, 1, n];
+        for n in [1, 2, 3, 4, 5, 6] {
+            store.put_ranged("t", key(n), Some(vec![n]));
+        }
+        store.put_ranged("t", vec![0, 2, 1], Some(vec![99]));
+        store.checkpoint(&Offsets::new(), &[]).unwrap();
+        let read = |store: &StateStore, from: &[u8], to: Option<&[u8]>, limit| {
+            store
+                .cursor_ranged("t", from, to)
+                .unwrap()
+                .take(limit)
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(&store, &[0, 1], Some(&[0, 2]), 3), vec![key(1), key(2), key(3)]);
+        assert_eq!(read(&store, &key(4), Some(&[0, 2]), 10), vec![key(4), key(5), key(6)]);
+        assert!(read(&store, &key(4), Some(&[0, 2]), 0).is_empty());
+        // A delete hides a committed row, even where it fills a whole page, and a new row
+        // sorts in among the committed ones.
+        store.put_ranged("t", key(1), None);
+        store.put_ranged("t", key(2), None);
+        store.put_ranged("t", vec![0, 1, 3, 5], Some(vec![7]));
+        assert_eq!(
+            read(&store, &[0, 1], Some(&[0, 2]), 3),
+            vec![key(3), vec![0, 1, 3, 5], key(4)]
+        );
+        // The frozen epoch's writes are seen too, and a pending write overrides them.
+        let _frozen = store.freeze(1);
+        store.put_ranged("t", key(4), None);
+        assert_eq!(
+            read(&store, &[0, 1], None, 10),
+            vec![key(3), vec![0, 1, 3, 5], key(5), key(6), vec![0, 2, 1]]
+        );
+        assert_eq!(read(&store, &[0, 2], None, 10), vec![vec![0, 2, 1]]);
     }
 
     #[test]

@@ -391,9 +391,11 @@ async fn a_step_with_nothing_due_asks_no_stage_for_work() {
     let mut seen = i64::MIN;
     let rows = vec![("a".to_string(), 1, D0), ("b".to_string(), 2, D0 + MIN)];
     staged.process(source_rows(&rows, &mut seen), &mut store).unwrap();
+    let unasked = staged.take_calls_total();
     let mut step = staged.advance(D0 + 5 * MIN, &mut store).unwrap();
     while step.chunk().unwrap().is_some() {}
     let before = staged.take_calls_total();
+    assert!(before > unasked, "a step with work due asks operators for it");
     let mut step = staged.advance(D0 + 5 * MIN, &mut store).unwrap();
     assert!(step.chunk().unwrap().is_none());
     let mut step = staged.advance(D0, &mut store).unwrap();

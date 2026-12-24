@@ -33,6 +33,10 @@ const PRODUCE_BATCH_BYTES: usize = 512 * 1024;
 const READER_FETCH_WAIT: Duration = Duration::from_millis(500);
 /// Decoded batches a source partition's reader may hold ahead of its instance.
 const READER_AHEAD: usize = 2;
+/// The most rows of a fetch its instance takes at once, and the most a keyed instance is
+/// sent in one message: its caches are bounded between messages, so this bounds what one
+/// adds to them, however many rows `UNNEST` makes of one.
+pub(crate) const SLICE_ROWS: usize = 10_000;
 /// Batches an instance may hand a sink before its writer catches up.
 const SINK_CHANNEL: usize = 4;
 
@@ -162,6 +166,30 @@ pub(crate) struct ReadBatch {
     next: i64,
 }
 
+impl ReadBatch {
+    /// The batch as slices of at most `rows` rows, in order; `starts` holds the offset of
+    /// the record each slice after the first begins at, which is where reading goes on
+    /// once the slices before it are taken.
+    fn slices(self, rows: usize, starts: &[i64]) -> Vec<ReadBatch> {
+        if starts.is_empty() {
+            return vec![self];
+        }
+        let total = self.batch.num_rows();
+        (0..=starts.len())
+            .map(|i| {
+                let at = i * rows;
+                let len = rows.min(total - at);
+                ReadBatch {
+                    batch: self.batch.slice(at, len),
+                    times: self.times.as_ref().map(|times| times.slice(at, len)),
+                    marks: self.marks.as_ref().map(|marks| marks.slice(at, len)),
+                    next: starts.get(i).copied().unwrap_or(self.next),
+                }
+            })
+            .collect()
+    }
+}
+
 /// What a source's readers share: its declaration and the expressions a fetch's rows
 /// need. A reader decodes with nothing from its instance.
 struct SourceReader {
@@ -196,6 +224,8 @@ pub struct Decoding {
 pub(crate) struct Incoming {
     pub partition: i32,
     pub batch: Option<Result<ReadBatch>>,
+    /// The last slice of its fetch (see [`SLICE_ROWS`]): taking it lets the reader go on.
+    pub last: bool,
 }
 
 /// Reads the partitions of one Kafka topic that one source instance owns (partition `p`
@@ -585,22 +615,26 @@ async fn read_partition(
     feed: Feed,
 ) {
     let Feed { inbox, ahead } = feed;
-    // A batch is put in the inbox only while the instance has taken the ones before it
+    // A fetch is put in the inbox only while the instance has taken the ones before it
     // (up to `READER_AHEAD` outstanding): the inbox is unbounded, this bounds it.
-    let deliver = |item: Option<Result<ReadBatch>>| {
+    let deliver = |items: Vec<Option<Result<ReadBatch>>>| {
         let (inbox, ahead) = (inbox.clone(), ahead.clone());
         async move {
             match ahead.acquire().await {
                 Ok(permit) => permit.forget(),
                 Err(_) => return false,
             }
-            inbox.send(Incoming { partition, batch: item }).is_ok()
+            let count = items.len();
+            items.into_iter().enumerate().all(|(i, batch)| {
+                let last = i + 1 == count;
+                inbox.send(Incoming { partition, batch, last }).is_ok()
+            })
         }
     };
     let mut offset = start;
     loop {
         if end.is_some_and(|end| offset >= end) {
-            deliver(None).await;
+            deliver(vec![None]).await;
             return;
         }
         let fetched = match client
@@ -609,7 +643,7 @@ async fn read_partition(
         {
             Ok(fetched) => fetched,
             Err(e) => {
-                deliver(Some(Err(e))).await;
+                deliver(vec![Some(Err(e))]).await;
                 return;
             }
         };
@@ -621,14 +655,21 @@ async fn read_partition(
             records.retain(|r| r.offset < end);
             next = next.min(end);
         }
+        let starts: Vec<i64> = records
+            .iter()
+            .skip(SLICE_ROWS)
+            .step_by(SLICE_ROWS)
+            .map(|r| r.offset)
+            .collect();
         match reader.read(records, partition, offset, next, &decoding).await {
             Ok(batch) => {
-                if !deliver(Some(Ok(batch))).await {
+                let slices = batch.slices(SLICE_ROWS, &starts);
+                if !deliver(slices.into_iter().map(|slice| Some(Ok(slice))).collect()).await {
                     return;
                 }
             }
             Err(e) => {
-                deliver(Some(Err(e))).await;
+                deliver(vec![Some(Err(e))]).await;
                 return;
             }
         }

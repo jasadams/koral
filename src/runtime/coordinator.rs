@@ -272,7 +272,7 @@ impl Coordinator {
             let event = self.next().await?;
             if phase(&event) {
                 seen += 1;
-            } else if !matches!(event, Event::Dirty | Event::Early) {
+            } else if !matches!(event, Event::Dirty | Event::Early | Event::CaughtUp) {
                 bail!("an instance reported before it was asked to");
             }
         }
@@ -345,8 +345,12 @@ impl Coordinator {
         // Source instances that have said they take no more input.
         let mut stopped = 0usize;
         let mut asked_to_stop = false;
-        // The last checkpoint was cut inside a step: there is work it does not include.
+        // The last checkpoint was cut inside a step, or before input it holds has run:
+        // there is work it does not include.
         let mut unfinished = false;
+        // The instances whose parked step the checkpoint being committed was cut in, and
+        // whether it holds input each had read ahead.
+        let mut committing_parked: Vec<(String, bool)> = Vec::new();
         loop {
             // Phase 3: read. A recovery-only run that has drained asks for its closing
             // checkpoint instead of reading input.
@@ -439,6 +443,11 @@ impl Coordinator {
                             let done = inflight.take().expect("checked above");
                             unfinished = done.acks.iter().any(|ack| ack.unfinished);
                             committing_stashed = done.acks.iter().any(|ack| ack.stashed);
+                            committing_parked = done
+                                .acks
+                                .iter()
+                                .filter_map(|ack| ack.parked.clone().map(|name| (name, ack.stashed)))
+                                .collect();
                             tracing::info!(checkpoint = done.epoch, "every instance has cut the checkpoint");
                             if let Some(hook) = hook {
                                 hook("acks")?;
@@ -452,6 +461,11 @@ impl Coordinator {
                     Event::Ended => ended += 1,
                     Event::Stopped => stopped += 1,
                     Event::Early | Event::Dirty => {}
+                    Event::CaughtUp => {
+                        for id in self.source_ids.clone() {
+                            self.send(id, Control::Resume)?;
+                        }
+                    }
                     Event::Reemitted => bail!("an instance re-emitted twice"),
                     Event::Exited(..) => unreachable!("next() handles exits"),
                 },
@@ -469,10 +483,14 @@ impl Coordinator {
                         if stashed {
                             hook("stashed")?;
                         }
-                        if unfinished {
-                            // A checkpoint cut inside a parked step: tests that kill at
-                            // this point need the two cases kept apart.
+                        // A checkpoint cut inside a parked step: tests that kill at
+                        // this point need it kept apart, and by instance.
+                        for (name, stashed) in &committing_parked {
                             hook("parked-committed")?;
+                            hook(&format!("parked-committed:{name}"))?;
+                            if *stashed {
+                                hook(&format!("parked-stashed:{name}"))?;
+                            }
                         }
                     }
                     for id in 0..self.controls.len() {
@@ -532,8 +550,12 @@ impl Coordinator {
             report.half_changes += instance.half_changes;
             report.schedule_scan_nanos += instance.schedule_scan_nanos;
             report.largest_stash = report.largest_stash.max(instance.largest_stash);
-            report.largest_resident_stash = report.largest_resident_stash.max(instance.largest_resident_stash);
             report.late_rows += instance.late_rows;
+            report.largest_message = report.largest_message.max(instance.largest_message);
+            report.most_carried_rows = report.most_carried_rows.max(instance.most_carried_rows);
+            report.most_carried_rows_in_memory = report
+                .most_carried_rows_in_memory
+                .max(instance.most_carried_rows_in_memory);
             report.largest_window_checkpoint_bytes = report
                 .largest_window_checkpoint_bytes
                 .max(instance.largest_window_checkpoint_bytes);
