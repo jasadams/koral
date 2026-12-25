@@ -19,6 +19,7 @@ pub mod keygroup;
 pub mod merge;
 pub mod native;
 pub mod pipeline;
+mod retract;
 mod runtime;
 pub mod sql;
 pub mod state;

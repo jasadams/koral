@@ -46,6 +46,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::prelude::SessionContext;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
@@ -214,6 +215,16 @@ pub struct Aggregates {
     empty_merge_inert: bool,
     /// The arrival sequence of the next row, kept with the window state.
     next_arrival: i64,
+}
+
+/// What one aggregate is and reads.
+pub(crate) struct Shape<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) distinct: bool,
+    /// The types of its arguments and ORDER BY values.
+    pub(crate) inputs: Vec<DataType>,
+    /// Whether an argument or its FILTER can give one row two values.
+    pub(crate) volatile: bool,
 }
 
 /// One aggregate's evaluated inputs for a batch.
@@ -520,8 +531,21 @@ impl Aggregates {
         ))
     }
 
+    /// What aggregate `a` is and reads.
+    pub(crate) fn shape(&self, a: usize) -> Result<Shape<'_>> {
+        let func = &self.funcs[a];
+        Ok(Shape {
+            name: func.fun().name(),
+            distinct: func.is_distinct(),
+            inputs: self.inputs[a]
+                .iter()
+                .map(|input| input.data_type(&self.schema))
+                .collect::<datafusion::common::Result<_>>()?,
+            volatile: self.inputs[a].iter().chain(&self.filters[a]).any(is_volatile),
+        })
+    }
+
     /// Aggregate `a`'s result type.
-    #[cfg(test)]
     pub(crate) fn output_type(&self, a: usize) -> DataType {
         self.funcs[a].field().data_type().clone()
     }

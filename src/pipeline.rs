@@ -57,6 +57,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod executor;
+#[cfg(test)]
+mod over_tests;
 pub mod physical;
 #[cfg(test)]
 mod stages_tests;
@@ -284,6 +286,15 @@ impl Rows {
             watermarks: self.watermarks.as_ref().map(|t| t.slice(offset, len)),
             judged: self.judged.as_ref().map(|j| j.slice(offset, len)),
         }
+    }
+}
+
+/// The version of a GROUP BY's stored groups: one over changes keeps them another way.
+fn group_format(group: &GroupAggregate) -> &'static str {
+    if group.reads_changes() {
+        group::OVER_CHANGES_STATE_FORMAT
+    } else {
+        group::STATE_FORMAT
     }
 }
 
@@ -3548,7 +3559,7 @@ impl Stage {
                 }
                 Op::Group(g) => {
                     g.checkpoint(store, &table)?;
-                    (group::STATE_FORMAT, g.next_arrival())
+                    (group_format(g), g.next_arrival())
                 }
                 _ => unreachable!(),
             };
@@ -3605,8 +3616,8 @@ impl Stage {
                     self.sink
                 );
             }
-            let (format, what) = match self.ops[i] {
-                Op::Group(_) => (group::STATE_FORMAT, "GROUP BY"),
+            let (format, what) = match &self.ops[i] {
+                Op::Group(g) => (group_format(g), "GROUP BY"),
                 _ => (window::STATE_FORMAT, "window"),
             };
             if store.meta(&format!("{key}/format"))?.as_deref() != Some(format.as_bytes()) {
