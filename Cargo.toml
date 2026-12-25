@@ -30,7 +30,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
-bitrep = { version = "0.5.1", default-features = false, features = ["std"] }
+bitrep = { version = "=0.5.1", default-features = false, features = ["std"] }
 
 # This crate is its own workspace root.
 [workspace]
@@ -41,6 +41,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "fra
 serde_json = "1.0.157"
 tempfile = "3.27.0"
 uuid = { version = "1.29.3", features = ["v4"] }
+xsum = "0.1.6"
 
 # Line numbers only: panics and backtraces keep their locations, and the test build
 # (DataFusion is large) stays small enough for CI runners' disks.

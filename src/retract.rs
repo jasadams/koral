@@ -453,62 +453,163 @@ fn read<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xsum::{Xsum, XsumSmall};
 
-    /// The exact sum of values of very different sizes, kept as they are added and taken
-    /// away and stored and read back in between, is what adding the values left gives.
-    #[test]
-    fn an_exact_sum_is_stored_and_takes_values_away() {
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let mut random = move |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % n
-        };
+    /// Values that are hard to sum: subnormals, values near the largest (whose sum passes
+    /// it and comes back), halves of the last place (exact ties) and very different sizes.
+    fn hard_values() -> Vec<f64> {
+        let half_place = 2f64.powi(-53);
         let values = [
-            1e300,
-            -1e300,
-            1.0,
-            -1.0,
-            1e-300,
             5e-324,
-            -5e-324,
-            0.1,
-            -0.1,
-            3.5e15,
+            f64::MIN_POSITIVE / 2.0,
+            f64::MIN_POSITIVE,
             f64::MAX,
-            -f64::MAX,
+            f64::MAX / 2.0,
+            2f64.powi(970),
+            2f64.powi(971),
+            1e300,
+            1.0,
+            1.0 + 2.0 * half_place,
+            half_place,
+            half_place / 2f64.powi(52),
+            0.1,
+            3.5e15,
+            1e-300,
             0.0,
-            -0.0,
         ];
-        let mut sum = Box::<SumF64>::default();
-        let mut held: Vec<f64> = Vec::new();
-        for _ in 0..20_000 {
-            if !held.is_empty() && random(2) == 0 {
-                let x = held.swap_remove(random(held.len() as u64) as usize);
-                sum.add(-x);
-            } else {
-                let x = values[random(values.len() as u64) as usize] * (1 + random(3)) as f64 / 2.0;
-                if x.is_finite() {
-                    held.push(x);
-                    sum.add(x);
-                }
-            }
-            if random(8) == 0 {
-                let mut stored = Vec::new();
-                write_sum(&sum, &mut stored);
-                let mut rest = stored.as_slice();
-                sum = read_sum(&mut rest).unwrap();
-                assert!(rest.is_empty());
-            }
-            let mut fresh = SumF64::new();
-            held.iter().for_each(|&x| fresh.add(x));
-            assert_eq!(sum.value().to_bits(), fresh.value().to_bits());
+        values.iter().flat_map(|&v| [v, -v]).collect()
+    }
+
+    /// What xsum, another exact summation, makes of `values`. It may give a zero either
+    /// sign, and an exact sum's zero is +0.0. Version 0.1.6 rounds some negative results
+    /// the wrong way (away from zero whenever the bits it drops below its last chunk are
+    /// all zero), so a negative sum is taken as the negation of the positive one, which
+    /// rounding to nearest, ties to even, makes the same number.
+    fn reference(values: &[f64]) -> u64 {
+        let sum_of = |sign: f64| {
+            let mut sum = XsumSmall::new();
+            values.iter().for_each(|&x| sum.add(sign * x));
+            sum.sum()
+        };
+        let mut sum = sum_of(1.0);
+        if sum < 0.0 {
+            sum = -sum_of(-1.0);
         }
-        held.drain(..).for_each(|x| sum.add(-x));
-        let mut stored = Vec::new();
-        write_sum(&sum, &mut stored);
-        assert_eq!(stored, [0, 0, 0], "nothing is left of an emptied sum");
-        assert_eq!(sum.value().to_bits(), 0.0f64.to_bits());
+        if sum == 0.0 { 0.0f64.to_bits() } else { sum.to_bits() }
+    }
+
+    fn stored(sum: &SumF64) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_sum(sum, &mut out);
+        out
+    }
+
+    fn read_back(bytes: &[u8]) -> Box<SumF64> {
+        let mut rest = bytes;
+        let sum = read_sum(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        sum
+    }
+
+    /// Values added and taken away at random, the sum stored and read back in between,
+    /// give what summing the values left gives.
+    #[test]
+    fn an_exact_sum_agrees_with_another_over_adds_and_removals() {
+        let values = hard_values();
+        for seed in 1..40u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut random = move |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % n
+            };
+            // A few of the values at a time, so that they meet again and cancel.
+            let pool: Vec<f64> = (0..2 + random(8))
+                .map(|_| values[random(values.len() as u64) as usize])
+                .collect();
+            let mut sum = Box::<SumF64>::default();
+            let mut held: Vec<f64> = Vec::new();
+            for _ in 0..2_000 {
+                if !held.is_empty() && random(2) == 0 {
+                    let x = held.swap_remove(random(held.len() as u64) as usize);
+                    sum.add(-x);
+                } else {
+                    let x = match random(8) {
+                        0 => -held.last().copied().unwrap_or(1.0),
+                        1 => f64::from_bits(random(u64::MAX)),
+                        _ => pool[random(pool.len() as u64) as usize],
+                    };
+                    if x.is_finite() {
+                        held.push(x);
+                        sum.add(x);
+                    }
+                }
+                if random(8) == 0 {
+                    sum = read_back(&stored(&sum));
+                }
+                assert_eq!(sum.value().to_bits(), reference(&held), "seed {seed}: {held:?}");
+            }
+            held.drain(..).for_each(|x| sum.add(-x));
+            assert_eq!(stored(&sum), [0, 0, 0], "nothing is left of an emptied sum");
+            assert_eq!(sum.value().to_bits(), 0.0f64.to_bits());
+        }
+    }
+
+    #[test]
+    fn an_exact_sum_rounds_ties_to_even_and_comes_back_from_above_the_largest() {
+        let sum = |values: &[f64]| {
+            let mut sum = SumF64::new();
+            values.iter().for_each(|&x| sum.add(x));
+            assert_eq!(sum.value().to_bits(), reference(values), "{values:?}");
+            sum.value()
+        };
+        let half_place = 2f64.powi(-53);
+        assert_eq!(sum(&[1.0, half_place]), 1.0);
+        // -1e300 + 2^971 is between two numbers, nearer the one further from zero.
+        assert_eq!(
+            sum(&[-1e300, 2f64.powi(971)]).to_bits(),
+            (-1e300 + 2f64.powi(971)).to_bits()
+        );
+        assert_eq!(sum(&[1.0 + 2.0 * half_place, half_place]), 1.0 + 4.0 * half_place);
+        assert_eq!(sum(&[1.0, half_place, 5e-324]), 1.0 + 2.0 * half_place);
+        assert_eq!(sum(&[f64::MAX, f64::MAX]), f64::INFINITY);
+        assert_eq!(sum(&[f64::MAX, f64::MAX, -f64::MAX]), f64::MAX);
+        assert_eq!(sum(&[-f64::MAX, -f64::MAX, f64::MAX, f64::MAX, 5e-324]), 5e-324);
+    }
+
+    /// The bytes a sum is stored as: a change to them would misread stored state.
+    #[test]
+    fn a_sum_is_stored_as_these_bytes() {
+        let cases: [(&[f64], &[u8]); 7] = [
+            (&[], &[0, 0, 0]),
+            (&[1.0], &[16, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0]),
+            (&[-1.0], &[16, 1, 1, 0, 0, 0, 0, 0, 0, 0xfc, 0xff]),
+            (&[5e-324], &[0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+            (&[-5e-324], &[0, 0, 1]),
+            (
+                &[1.0, 5e-324],
+                &[
+                    0, 17, 0, 1, 0, 0, 0, 0, 0, 0, 0, // the lowest word
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // fifteen words of zeros
+                    0, 0, 0, 0, 0, 0, 4, 0, // the word holding 1.0
+                ],
+            ),
+            (
+                &[f64::MAX],
+                &[
+                    31, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 3, 0,
+                ],
+            ),
+        ];
+        for (values, bytes) in cases {
+            let mut sum = SumF64::new();
+            values.iter().for_each(|&x| sum.add(x));
+            assert_eq!(stored(&sum), bytes, "{values:?}");
+            assert_eq!(read_back(&stored(&sum)).value().to_bits(), sum.value().to_bits());
+        }
     }
 }

@@ -324,6 +324,44 @@ async fn a_float_sum_holds_no_trace_of_what_left() {
     assert_eq!(set(&mut run, "a", 0), None);
 }
 
+/// MIN and MAX of floats order NaN of either sign, the infinities and the two zeros as
+/// evaluating a group from its members does, which is what every group did before.
+#[tokio::test]
+async fn float_extremes_are_those_of_the_members() {
+    let value = "CASE v WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('-NaN' AS DOUBLE)
+                        WHEN 3 THEN CAST('-0.0' AS DOUBLE) WHEN 4 THEN CAST('0.0' AS DOUBLE)
+                        WHEN 5 THEN CAST('Infinity' AS DOUBLE) WHEN 6 THEN CAST('-Infinity' AS DOUBLE)
+                        WHEN 8 THEN -1.5 WHEN 9 THEN 1.5 END";
+    let over = |extra: &str| {
+        format!("SELECT v % 2 AS g, MIN({value}) AS lo, MAX({value}) AS hi{extra} FROM per GROUP BY v % 2")
+    };
+    let indexed = job("g BIGINT, lo DOUBLE, hi DOUBLE", &over(""));
+    // COUNT(DISTINCT ...) has its groups evaluated from their members.
+    let members = job(
+        "g BIGINT, lo DOUBLE, hi DOUBLE, d BIGINT",
+        &over(", COUNT(DISTINCT k) AS d"),
+    );
+    for seed in 1..30u64 {
+        let mut random = Random(seed);
+        let mut with_index = Run::new(&indexed, 1_000_000).await;
+        let mut with_members = Run::new(&members, 1_000_000).await;
+        for now in 0..300 {
+            let event = [(format!("key{}", random.below(6)), Some(random.below(10) as i64), now)];
+            with_index.process(&event);
+            with_members.process(&event);
+            if random.below(10) == 0 {
+                with_index.checkpoint();
+            }
+            let expected: BTreeMap<String, String> = with_members
+                .result
+                .iter()
+                .map(|(g, row)| (g.clone(), row.rsplit_once(" | ").unwrap().0.to_string()))
+                .collect();
+            assert_eq!(with_index.result, expected, "seed {seed}, row {now}");
+        }
+    }
+}
+
 /// Only a job with a GROUP BY over changes is refused the state of the version before.
 #[tokio::test]
 async fn only_state_over_changes_is_refused_in_the_earlier_format() {
