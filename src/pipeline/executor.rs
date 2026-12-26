@@ -977,7 +977,8 @@ impl Pipeline {
         self.stages[0].stopped.take()
     }
 
-    /// Give back what a parked step had left, which its next chunk runs first.
+    /// Give the stage what a step is to run first: what a parked one had left, or what an
+    /// UNNEST had left within a batch's close.
     pub(crate) fn restore_step_rest(&mut self, parts: Vec<crate::pipeline::Part>) {
         self.stages[0].stopped = Some(crate::pipeline::Stopped {
             watermark: None,

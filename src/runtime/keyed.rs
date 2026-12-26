@@ -475,8 +475,10 @@ impl KeyedInstance {
 
     /// A batch that stopped part way (message `seq`): what is left of it goes back to the
     /// front of the queue, so a checkpoint taken now stores it ahead of everything read
-    /// since. Where it stopped at a close (a large one, or one an UNNEST follows), the close
-    /// runs first as a step, in chunks.
+    /// since. A stop at a close (one of more windows than a chunk, or one met after the
+    /// batch's UNNESTs have made a piece's worth of rows) runs the close first as a step,
+    /// in chunks. Where an UNNEST stopped within a close, what it had left
+    /// ([`Stopped::first`](crate::pipeline::Stopped)) runs before the step that finishes it.
     fn finish_stopped(&mut self, seq: u64, run: &mut Run) -> Result<()> {
         let Some(stopped) = self.segment.take_stopped() else {
             return Ok(());

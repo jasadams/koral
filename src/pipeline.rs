@@ -642,20 +642,20 @@ impl Touched<'_> {
 
 /// The plan of each row-wise segment of `ops` that runs in waves, by its first operator.
 fn plan_waves(ops: &[Op]) -> BTreeMap<usize, Waves> {
-    let mut plans = BTreeMap::new();
-    let mut i = 0;
-    while i < ops.len() {
-        if ops[i].row_wise() {
-            let end = segment_end(ops, i);
-            if let Some(plan) = Waves::plan(ops, i, end) {
-                plans.insert(i, plan);
-            }
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    plans
+    segments(ops, 0)
+        .filter_map(|(i, end)| Some((i, Waves::plan(ops, i, end)?)))
+        .collect()
+}
+
+/// The row-wise segments, as `(first, end)`, that a batch run from operator `from` goes
+/// through.
+fn segments(ops: &[Op], from: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut i = from;
+    std::iter::from_fn(move || {
+        let first = (i..ops.len()).find(|&j| ops[j].row_wise())?;
+        i = segment_end(ops, first);
+        Some((first, i))
+    })
 }
 
 fn int64(array: ArrayRef) -> Int64Array {
@@ -3114,21 +3114,11 @@ impl Stage {
     }
 
     /// The end of the row-wise segment that holds operator `at` past its first operator,
-    /// if one does: the segments a batch run from the stage's start goes through.
+    /// if one does.
     fn segment_holding(&self, at: usize) -> Option<usize> {
-        let mut i = self.stage_start;
-        while i < at {
-            if self.ops[i].row_wise() {
-                let end = segment_end(&self.ops, i);
-                if at < end {
-                    return Some(end);
-                }
-                i = end;
-            } else {
-                i += 1;
-            }
-        }
-        None
+        segments(&self.ops, self.stage_start)
+            .take_while(|&(first, _)| first < at)
+            .find_map(|(_, end)| (at < end).then_some(end))
     }
 
     /// Hand the rows `UNNEST` operator `at` makes of `rows` to `onward`, a piece of at most
@@ -6377,6 +6367,233 @@ mod tests {
                 Some(want) => assert_eq!(got.unwrap(), [want]),
                 None => assert!(got.unwrap_err().to_string().contains("Divide by zero")),
             }
+        }
+    }
+
+    /// A batch stops at a close once its `UNNEST`s have made a piece's worth of rows, and
+    /// not before: closes whose lists are small run within the batch.
+    #[tokio::test]
+    async fn a_batch_stops_at_a_close_once_its_unnests_have_made_a_piece() {
+        const EVENTS: &str = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (id STRING)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');";
+        const QUERY: &str = "CREATE STATE TABLE seen (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
+             CREATE VIEW first AS MERGE INTO seen AS t USING events AS s ON t.k = s.k
+               WHEN MATCHED THEN UPDATE SET v = s.v
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+               RETURNING source AS source;
+             CREATE VIEW w AS SELECT f.source.k AS k, TUMBLE(INTERVAL '1' SECOND) AS w, MAX(f.source.v) AS n
+               FROM first f GROUP BY f.source.k, w;
+             CREATE VIEW u AS SELECT k, UNNEST(range(0, n)) AS x FROM w;
+             INSERT INTO out SELECT CONCAT(u.k, '-', CAST(u.x AS STRING)) FROM u LEFT JOIN seen t ON t.k = u.k;";
+        // Each row closes the window of the one before it, in the middle of the batch.
+        for (lists, want) in [(3, 0), (13, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let mut segments = build_in(EVENTS, QUERY).await.into_segments();
+            let mut after = segments.pop().expect("two segments");
+            let mut source = segments.pop().expect("two segments");
+            let names: Vec<String> = (0..lists).map(|i| format!("k{i:02}")).collect();
+            let input: Vec<(&str, i64, i64)> = names
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.as_str(), 4_000, DAY0 + i as i64 * 1_000))
+                .collect();
+            let mut rows = event_rows(&input);
+            rows.watermarks = rows.times.clone();
+            source.receive(Msg::Rows(rows), &mut store).unwrap();
+            let mut message = source.take_exported().pop().expect("one message");
+            let mut stops = 0;
+            loop {
+                after.receive(message, &mut store).unwrap();
+                let Some(stopped) = after.take_stopped() else { break };
+                stops += 1;
+                assert!(stopped.first.is_empty(), "no list is cut");
+                let mut step = after.advance(stopped.watermark.expect("a close"), &mut store).unwrap();
+                while step.chunk().unwrap().is_some() {}
+                message = Msg::Resume(stopped.parts);
+            }
+            assert_eq!(stops, want, "{lists} lists");
+        }
+    }
+
+    /// With no lookup or MERGE after the window, a batch's closes are merged and run
+    /// together, and their `UNNEST` can stop inside them: at the batch's end, or before a
+    /// close of more windows than a chunk. The rows, their order and the late rows are those
+    /// of a run that never stops, with a restart at every stop.
+    #[tokio::test]
+    async fn a_stop_inside_merged_closes_resumes_with_the_unstopped_run_s_rows() {
+        const EVENTS: &str = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (id STRING, n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');";
+        const SINK: &str = "CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, MAX(v) AS n
+                 FROM events GROUP BY k, w;
+             CREATE VIEW u AS SELECT k, UNNEST(range(0, n)) AS x FROM w;
+             INSERT INTO out SELECT CONCAT(k, '-', CAST(x AS STRING)), x FROM u;";
+        const GROUPED: &str = "CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, MAX(v) AS n
+                 FROM events GROUP BY k, w;
+             CREATE VIEW u AS SELECT k, w, UNNEST(range(0, n)) AS x FROM w;
+             CREATE VIEW g AS SELECT k, w, COUNT(*) AS n FROM u GROUP BY k, w;
+             INSERT INTO out SELECT k, n FROM g;";
+        // One long list a second, two that one row closes together, a late row, and one
+        // whose window the batch leaves open.
+        let input: [(&str, i64, i64); 7] = [
+            ("a", 15_000, DAY0),
+            ("b", 12_000, DAY0 + 1_000),
+            ("c", 3, DAY0 + 1_000),
+            ("d", 25_000, DAY0 + 2_000),
+            ("late", 9, DAY0),
+            ("e", 11_000, DAY0 + 4_000),
+            ("f", 2, DAY0 + 5_000),
+        ];
+        let rows = || {
+            let mut rows = event_rows(&input);
+            let mut seen = i64::MIN;
+            let watermarks: Vec<i64> = input
+                .iter()
+                .map(|row| {
+                    seen = seen.max(row.2);
+                    seen
+                })
+                .collect();
+            rows.watermarks = Some(Int64Array::from(watermarks));
+            rows
+        };
+
+        for query in [SINK, GROUPED] {
+            // The reference: the whole pipeline, which nothing stops.
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let mut whole = build_in(EVENTS, query).await;
+            let mut want = chunk_text(&whole.process(rows(), &mut store).unwrap());
+            let mut step = whole.advance(i64::MAX, &mut store).unwrap();
+            while let Some(chunk) = step.chunk().unwrap() {
+                want.extend(chunk_text(&chunk));
+            }
+            let late = whole.late_rows();
+            assert_eq!(late, 1);
+
+            for (chunk, restart) in [(1, false), (1, true), (STEP_CHUNK_KEYS, false), (STEP_CHUNK_KEYS, true)] {
+                let what = format!("chunks of {chunk}, restart: {restart}, {query}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut store = StateStore::open(dir.path()).unwrap();
+                let mut segments = build_in(EVENTS, query).await.into_segments();
+                let mut source = segments.remove(0);
+                source.receive(Msg::Rows(rows()), &mut store).unwrap();
+                let mut next = source.take_exported().pop();
+                segments.iter_mut().for_each(|s| s.set_chunk_keys(chunk));
+                let mut got = Vec::new();
+                let (mut within, mut stopped_late) = (0, 0);
+                // What the first stage sends goes through those after it.
+                fn onward(segments: &mut [Pipeline], sent: Vec<Msg>, store: &mut StateStore, got: &mut Vec<String>) {
+                    let Some((then, rest)) = segments.split_first_mut() else {
+                        return;
+                    };
+                    for message in sent {
+                        got.extend(chunk_text(&then.receive(message, store).unwrap()));
+                        onward(rest, then.take_exported(), store, got);
+                    }
+                }
+                while let Some(message) = next.take() {
+                    let (first, rest) = segments.split_first_mut().expect("a stage");
+                    got.extend(chunk_text(&first.receive(message, &mut store).unwrap()));
+                    onward(rest, first.take_exported(), &mut store, &mut got);
+                    let Some(stopped) = first.take_stopped() else { break };
+                    within += usize::from(!stopped.first.is_empty());
+                    let watermark = stopped.watermark;
+                    stopped_late += usize::from(watermark.is_some());
+                    if !stopped.first.is_empty() {
+                        first.restore_step_rest(stopped.first);
+                    }
+                    let mut message = (!stopped.parts.is_empty()).then_some(Msg::Resume(stopped.parts));
+                    if let Some(watermark) = watermark {
+                        let mut step = first.advance(watermark, &mut store).unwrap();
+                        while let Some(chunk) = step.chunk().unwrap() {
+                            got.extend(chunk_text(&chunk));
+                        }
+                        drop(step);
+                        onward(rest, first.take_exported(), &mut store, &mut got);
+                    }
+                    if restart {
+                        let stored = message.as_ref().map(|m| crate::runtime::stash::encode(m).unwrap());
+                        let mut meta = Vec::new();
+                        for segment in &mut segments {
+                            meta.extend(segment.snapshot(&mut store).unwrap());
+                        }
+                        store.checkpoint(&Default::default(), &meta).unwrap();
+                        drop(segments);
+                        drop(store);
+                        store = StateStore::open(dir.path()).unwrap();
+                        segments = build_in(EVENTS, query).await.into_segments();
+                        segments.remove(0);
+                        for segment in &mut segments {
+                            segment.set_chunk_keys(chunk);
+                            segment.restore(&store).unwrap();
+                        }
+                        message = stored.map(|bytes| crate::runtime::stash::decode(&bytes).unwrap());
+                    }
+                    next = message;
+                }
+                let (first, rest) = segments.split_first_mut().expect("a stage");
+                let mut step = first.advance(i64::MAX, &mut store).unwrap();
+                while let Some(chunk) = step.chunk().unwrap() {
+                    got.extend(chunk_text(&chunk));
+                }
+                drop(step);
+                onward(rest, first.take_exported(), &mut store, &mut got);
+                assert!(within > 0 && stopped_late > 0, "{what}: {within} stops inside a close");
+                assert_eq!(got.len(), want.len(), "{what}");
+                assert_eq!(got, want, "{what}");
+            }
+        }
+    }
+
+    /// A MERGE removes nothing, so where a `HAVING` turns false as a total grows, the row
+    /// of a partial total stays: after a step cut into pieces as after two steps, though one
+    /// step of the whole writes no row.
+    #[tokio::test]
+    async fn a_merge_keeps_the_row_of_a_partial_total_that_a_having_later_drops() {
+        const TABLES: &str = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (k STRING, v BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');";
+        const QUERY: &str = "CREATE STATE TABLE totals (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
+             CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(v) AS n FROM events GROUP BY k, w;
+             CREATE VIEW r AS SELECT k, SUM(n) AS s FROM w GROUP BY k HAVING SUM(n) < 3;
+             CREATE VIEW m AS MERGE INTO totals AS t USING r AS s ON t.k = s.k
+               WHEN MATCHED THEN UPDATE SET v = s.s
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.s)
+               RETURNING source AS source;
+             INSERT INTO out SELECT m.source.k, m.source.s FROM m;";
+        // Five windows of one: a total of 2 satisfies the HAVING, the final 5 does not.
+        let input: Vec<(&str, i64, i64)> = (0..5).map(|i| ("g", 1, DAY0 + i * 1_000)).collect();
+        for (chunk, steps, kept) in [
+            (STEP_CHUNK_KEYS, vec![i64::MAX], None),
+            (2, vec![i64::MAX], Some("g|2")),
+            (STEP_CHUNK_KEYS, vec![DAY0 + 2_000, i64::MAX], Some("g|2")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let mut pipeline = build_in(TABLES, QUERY).await;
+            pipeline.set_chunk_keys(chunk);
+            pipeline.process(event_rows(&input), &mut store).unwrap();
+            let mut written = Vec::new();
+            for watermark in &steps {
+                let mut step = pipeline.advance(*watermark, &mut store).unwrap();
+                while let Some(changes) = step.chunk().unwrap() {
+                    written.extend(chunk_text(&changes));
+                }
+            }
+            let what = format!("chunks of {chunk}, {} steps", steps.len());
+            assert_eq!(written.last().map(String::as_str), kept, "{what}");
+            checkpoint(&mut pipeline, &mut store);
+            let rows = store.scan("totals").unwrap();
+            assert_eq!(rows.len(), usize::from(kept.is_some()), "{what}");
         }
     }
 
