@@ -13,6 +13,7 @@
 //! - `MIN` and `MAX` keep the current extreme here; which values a group holds, and how
 //!   many of each, is in the state store (see [`crate::group`]).
 
+use crate::group::{read_bytes, read_fixed, write_bytes};
 use crate::native::{self, Native};
 use crate::window::{Aggregates, Inputs};
 use anyhow::{Result, anyhow};
@@ -350,8 +351,7 @@ impl Retract {
             Total::Extreme(None) => out.push(0),
             Total::Extreme(Some(value)) => {
                 out.push(1);
-                out.extend_from_slice(&(value.len() as u32).to_be_bytes());
-                out.extend_from_slice(value);
+                write_bytes(out, value);
             }
         }
     }
@@ -363,24 +363,19 @@ impl Retract {
                 Total::Native(native::State::read(bytes).ok_or_else(cut)?)
             }
             Retract::SumF | Retract::AvgF => Total::Float {
-                n: u64::from_be_bytes(read(bytes)?),
-                nan: u64::from_be_bytes(read(bytes)?),
-                positive_infinity: u64::from_be_bytes(read(bytes)?),
-                negative_infinity: u64::from_be_bytes(read(bytes)?),
+                n: u64::from_be_bytes(read_fixed(bytes)?),
+                nan: u64::from_be_bytes(read_fixed(bytes)?),
+                positive_infinity: u64::from_be_bytes(read_fixed(bytes)?),
+                negative_infinity: u64::from_be_bytes(read_fixed(bytes)?),
                 sum: read_sum(bytes)?,
             },
             Retract::SumDecimal | Retract::AvgDecimal => Total::Decimal {
-                sum: i256::from_be_bytes(read(bytes)?),
-                n: u64::from_be_bytes(read(bytes)?),
+                sum: i256::from_be_bytes(read_fixed(bytes)?),
+                n: u64::from_be_bytes(read_fixed(bytes)?),
             },
-            Retract::Extreme(_) => match read::<1>(bytes)?[0] {
+            Retract::Extreme(_) => match read_fixed::<1>(bytes)?[0] {
                 0 => Total::Extreme(None),
-                1 => {
-                    let len = u32::from_be_bytes(read(bytes)?) as usize;
-                    let (value, rest) = bytes.split_at_checked(len).ok_or_else(cut)?;
-                    *bytes = rest;
-                    Total::Extreme(Some(value.into()))
-                }
+                1 => Total::Extreme(Some(read_bytes(bytes)?.into())),
                 _ => return Err(cut()),
             },
         })
@@ -423,7 +418,7 @@ fn write_sum(sum: &SumF64, out: &mut Vec<u8>) {
 }
 
 fn read_sum(bytes: &mut &[u8]) -> Result<Box<SumF64>> {
-    let [first, words, negative] = read::<3>(bytes)?;
+    let [first, words, negative] = read_fixed::<3>(bytes)?;
     let (first, last) = (first as usize, first as usize + words as usize);
     if last > WORDS || negative > 1 {
         return Err(cut());
@@ -442,12 +437,6 @@ fn read_sum(bytes: &mut &[u8]) -> Result<Box<SumF64>> {
 
 fn cut() -> anyhow::Error {
     anyhow!("damaged group")
-}
-
-fn read<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
-    let (head, rest) = bytes.split_at_checked(N).ok_or_else(cut)?;
-    *bytes = rest;
-    Ok(head.try_into().expect("N bytes"))
 }
 
 #[cfg(test)]

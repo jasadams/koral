@@ -4197,8 +4197,7 @@ impl Builder<'_> {
     }
 
     /// A `GROUP BY` over a continuously updated GROUP BY's result, which changes as its
-    /// keys do. It keeps each group's members and evaluates the groups a change touched
-    /// again ([`GroupAggregate::over_changes`]). Its rows are not events, so it cannot
+    /// keys do ([`GroupAggregate::over_changes`]). Its rows are not events, so it cannot
     /// read the event time, and an aggregate that orders by arrival or event time has
     /// nothing to order by.
     fn group_over_changes(&mut self, aggregate: &datafusion::logical_expr::Aggregate, ops: &mut Vec<Op>) -> Result<()> {

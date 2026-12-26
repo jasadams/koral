@@ -212,7 +212,7 @@ async fn matches_fresh(columns: &str, over: &str) {
         (3, 200, 0, 8),
         (4, 12, 0, 1),
         (5, 60, 600, 2),
-        (6, 40, 1500, 1_000_000),
+        (6, 12, 33_000, 1_000_000),
     ] {
         let mut random = Random(seed);
         let mut run = Run::new(&job(columns, over), cache).await;
@@ -290,7 +290,7 @@ async fn extremes_match_a_fresh_computation() {
     matches_fresh(
         "g BIGINT, lo BIGINT, hi BIGINT, lk STRING, hk STRING, lf DOUBLE, hf DOUBLE, long_lo STRING, long_hi STRING,
          c BIGINT, some BIGINT",
-        // The long strings share their first 1,200 bytes, past where a key is cut.
+        // The long strings share their first 1,200 bytes.
         "SELECT v % 3 AS g, MIN(v), MAX(v), MIN(k), MAX(k), MIN(CAST(v AS DOUBLE) / 4), MAX(CAST(v AS DOUBLE) / 4),
                 MIN(REPEAT('x', 1200) || CAST(v AS VARCHAR)), MAX(REPEAT('x', 1200) || CAST(v AS VARCHAR)), COUNT(*),
                 MIN(v) FILTER (WHERE v > 3)
@@ -434,6 +434,56 @@ async fn a_large_group_keeps_its_members_as_rows_until_it_empties() {
     set(&mut run, &[7, 2], 1);
     assert_eq!(run.stored_in("members"), 0, "it starts small again");
     assert_eq!(run.result.get("0").cloned(), expected(&[7, 2]));
+}
+
+/// Keys too long for a store key, alike as far as one holds them, keep their own order:
+/// held by the group, and as rows.
+#[tokio::test]
+async fn long_keys_that_start_alike_keep_their_order() {
+    let query = job(
+        "g BIGINT, list STRING, first STRING, c BIGINT",
+        "SELECT v * 0 AS g, STRING_AGG(SUBSTR(k, 33001), ',') AS list, FIRST_VALUE(SUBSTR(k, 33001) ORDER BY v) AS first,
+                COUNT(DISTINCT k) AS c FROM per GROUP BY v * 0",
+    );
+    let mut run = Run::new(&query, 1_000_000).await;
+    let long = "a".repeat(33_000);
+    for (now, n) in [5, 2, 7, 0, 6, 1, 4, 3].into_iter().enumerate() {
+        run.process(&[(format!("{long}{n}"), Some(1), now as i64)]);
+        run.checkpoint();
+        assert_eq!(
+            run.stored_in("members"),
+            now + 1,
+            "each long member is past what a group holds"
+        );
+    }
+    // A short key sorting among them, and one of them changing.
+    run.process(&[("b".to_string(), Some(1), 8), (format!("{long}3"), Some(2), 9)]);
+    assert_eq!(run.result["0"], "0,1,2,3,4,5,6,7, | 0 | 9");
+}
+
+/// The extremes of values too long for a store key, alike as far as one holds them, as
+/// each in turn stops being the extreme.
+#[tokio::test]
+async fn long_values_that_start_alike_give_their_extremes() {
+    let long = "a".repeat(33_000);
+    let query = job(
+        "g BIGINT, lo STRING, hi STRING",
+        "SELECT v * 0 AS g, SUBSTR(MIN(k), 33001) AS lo, SUBSTR(MAX(k), 33001) AS hi FROM per WHERE v > 0 GROUP BY v * 0",
+    );
+    let mut run = Run::new(&query, 1_000_000).await;
+    let numbers = [5, 2, 7, 0, 6, 1, 4, 3];
+    for (now, n) in numbers.into_iter().enumerate() {
+        run.process(&[(format!("{long}{n}"), Some(1), now as i64)]);
+        run.checkpoint();
+    }
+    let mut held: std::collections::BTreeSet<u64> = numbers.into_iter().collect();
+    for (now, n) in [0, 7, 3, 1, 6, 2, 5].into_iter().enumerate() {
+        run.process(&[(format!("{long}{n}"), Some(0), 8 + now as i64)]);
+        run.checkpoint();
+        held.remove(&n);
+        let expected = format!("{} | {}", held.first().unwrap(), held.last().unwrap());
+        assert_eq!(run.result["0"], expected, "after {n} left");
+    }
 }
 
 /// Only a job with a GROUP BY over changes is refused the state of the version before.

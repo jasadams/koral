@@ -1046,7 +1046,7 @@ fn over_script(input: &str, out: &str, bounded: bool) -> String {
            WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
                  'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
          {}{}{}
-         CREATE VIEW per AS SELECT u, SUM(v) AS total FROM events WHERE u <> 'tick' GROUP BY u;
+         CREATE VIEW per AS SELECT u, SUM(v) AS total FROM events GROUP BY u;
          INSERT INTO totals SELECT CAST(total % 7 AS STRING) AS g, COUNT(*) AS n, SUM(total) AS s,
            CAST(AVG(total) * 1000 AS BIGINT) AS a FROM per GROUP BY CAST(total % 7 AS STRING);
          INSERT INTO extremes SELECT CAST(total % 5 AS STRING) AS g, MIN(total) AS lo, MAX(total) AS hi
@@ -1113,9 +1113,12 @@ async fn group_bys_over_changes_killed_between_and_inside_batches_give_a_fresh_c
         );
     }
 
+    // The last run is at another parallelism than the killed ones.
+    let mut settings = config(dir.path());
+    settings.cores = 3;
     let job = koral::plan(&over_script(&input, &out, true)).await.unwrap();
     let (_stop, stopped) = tokio::sync::watch::channel(false);
-    tokio::time::timeout(KILL_TEST_HANG_GUARD, koral::run(job, &config(dir.path()), stopped))
+    tokio::time::timeout(KILL_TEST_HANG_GUARD, koral::run(job, &settings, stopped))
         .await
         .expect("hang guard: the finishing run ends")
         .unwrap();

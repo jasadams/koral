@@ -10,14 +10,16 @@
 //! - **members**, for any other aggregate: the current row of each upstream key, from
 //!   which every group a batch touched is evaluated again with fresh accumulators. A
 //!   small group holds its members itself. One whose members pass [`SMALL_GROUP_BYTES`]
-//!   keeps each in a row of its own in a ranged table of the store until it empties, and
-//!   is read from there [`READ_ROWS`] rows at a time, so it is never held whole (though an
+//!   moves every member to a row of its own in a ranged table of the store, keeps them so
+//!   until it empties, and is read from there [`READ_ROWS`] rows at a time, so it is never held whole (though an
 //!   aggregate such as `ARRAY_AGG` still gathers what it gathers).
 //!
 //! Either way a group counts its members, and one left with none leaves the result and
 //! the store.
 
-use super::{Acc, Aggs, Column, Evaluated, GroupAggregate, Updates, nullable, read_bytes, read_fixed, write_bytes};
+use super::{
+    Acc, Aggs, Column, Evaluated, GroupAggregate, Key, Updates, nullable, read_bytes, read_fixed, write_bytes,
+};
 use crate::retract::{self, Retract, Total};
 use crate::state::{self, StateStore};
 use crate::window::Aggregates;
@@ -29,9 +31,10 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
-/// The longest value or member key held whole in a store key (which is at most 64 KiB): a
-/// longer one sorts by its first bytes and a hash of it ([`ordered`]).
-const LONG_VALUE: usize = 1024;
+/// The longest value or member key held whole in a store key (which is at most 64 KiB). A
+/// longer one is keyed by its first bytes and a hash of it ([`ordered`]) and kept whole in
+/// the row, and those sharing those bytes are put in their own order as they are read.
+const LONG_VALUE: usize = 32 * 1024;
 
 /// The most a group's members may take, as they are stored, while the group holds them.
 const SMALL_GROUP_BYTES: usize = 8 * 1024;
@@ -65,9 +68,9 @@ enum Kept {
 /// The members of one group: the current row (in Arrow's row format) of each upstream key.
 #[derive(Default)]
 struct Members {
-    /// Those the group holds, by [`ordered`] upstream key: all of them, or none once they
-    /// are rows of their own, which sort by the same bytes.
-    held: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Those the group holds, by upstream key: all of them, or none once they are rows of
+    /// their own.
+    held: BTreeMap<Key, Vec<u8>>,
     /// What `held` takes as stored.
     bytes: usize,
     /// Each is a row of the members table.
@@ -155,7 +158,7 @@ impl Over {
                         let key = read_bytes(bytes)?;
                         let row = read_bytes(bytes)?;
                         members.bytes += stored_size(&key, &row);
-                        members.held.insert(key, row);
+                        members.held.insert(Key::from(key), row);
                     }
                     if members.held.len() as u64 != count {
                         bail!("damaged group");
@@ -401,12 +404,11 @@ impl GroupAggregate {
                 if members.in_rows {
                     store.put_ranged(&table, value_key(&prefixes[g], key), None);
                 } else {
-                    let key = ordered(key);
                     let row = members
                         .held
-                        .remove(&key)
+                        .remove(key)
                         .ok_or_else(|| anyhow!("damaged group: a key is not among the members of its old group"))?;
-                    members.bytes -= stored_size(&key, &row);
+                    members.bytes -= stored_size(key, &row);
                 }
                 group.count = group.count.checked_sub(1).ok_or_else(retract::damaged)?;
                 if group.count == 0 {
@@ -425,6 +427,7 @@ impl GroupAggregate {
             let row = rows.row(r).as_ref().to_vec();
             if members.in_rows {
                 let at = value_key(&prefixes[g], key);
+                let row = member_row(key, row);
                 if joins {
                     store.insert_ranged(&table, at, row);
                     group.count += 1;
@@ -433,16 +436,14 @@ impl GroupAggregate {
                 }
                 continue;
             }
-            let key = ordered(key);
-            let (size, key_len) = (stored_size(&key, &row), key.len());
-            members.bytes += size;
-            match members.held.insert(key, row) {
-                Some(before) => members.bytes -= 8 + key_len + before.len(),
+            members.bytes += stored_size(key, &row);
+            match members.held.insert(key.clone(), row) {
+                Some(before) => members.bytes -= stored_size(key, &before),
                 None => group.count += 1,
             }
             if members.bytes > SMALL_GROUP_BYTES {
                 for (key, row) in std::mem::take(&mut members.held) {
-                    store.insert_ranged(&table, [&prefixes[g][..], &key].concat(), row);
+                    store.insert_ranged(&table, value_key(&prefixes[g], &key), member_row(&key, row));
                 }
                 members.bytes = 0;
                 members.in_rows = true;
@@ -483,10 +484,7 @@ impl GroupAggregate {
             };
             let mut read = 0;
             if members.in_rows {
-                for row in store.cursor_ranged(table, &prefixes[g], Some(&after(&prefixes[g])))? {
-                    reading.push(g, Cow::Owned(row?.1))?;
-                    read += 1;
-                }
+                read = read_rows(store, table, &prefixes[g], |row| reading.push(g, Cow::Owned(row)))?;
             } else {
                 for row in members.held.values() {
                     reading.push(g, Cow::Borrowed(row))?;
@@ -502,6 +500,56 @@ impl GroupAggregate {
         let values = reading.values;
         self.finish(values)
     }
+}
+
+/// The row of the members table holding `row` for upstream key `key`: the row, after the
+/// whole key (its length as `u32` and its bytes) when the store key holds only part of it.
+fn member_row(key: &[u8], row: Vec<u8>) -> Vec<u8> {
+    if key.len() <= LONG_VALUE {
+        return row;
+    }
+    let mut out = Vec::with_capacity(4 + key.len() + row.len());
+    write_bytes(&mut out, key);
+    out.extend_from_slice(&row);
+    out
+}
+
+/// Give `add` each row of the group whose members' rows start with `prefix`, in upstream
+/// key order, and return how many there are. Long keys sharing the bytes a store key holds
+/// are in the order of their hashes there, so those are gathered and sorted.
+fn read_rows(
+    store: &StateStore,
+    table: &str,
+    prefix: &[u8],
+    mut add: impl FnMut(Vec<u8>) -> Result<()>,
+) -> Result<u64> {
+    let mut read = 0;
+    // The long keys sharing their first bytes, gathered until those bytes change.
+    let mut shared: Vec<u8> = Vec::new();
+    let mut long: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let sorted = |long: &mut Vec<(Vec<u8>, Vec<u8>)>, add: &mut dyn FnMut(Vec<u8>) -> Result<()>| {
+        long.sort_unstable();
+        long.drain(..).try_for_each(|(_, row)| add(row))
+    };
+    for row in store.cursor_ranged(table, prefix, Some(&after(prefix)))? {
+        let (key, row) = row?;
+        read += 1;
+        let suffix = &key[prefix.len()..];
+        if suffix.len() <= LONG_VALUE {
+            sorted(&mut long, &mut add)?;
+            add(row)?;
+            continue;
+        }
+        if suffix[..LONG_VALUE] != shared[..] {
+            sorted(&mut long, &mut add)?;
+            shared = suffix[..LONG_VALUE].to_vec();
+        }
+        let mut rest = row.as_slice();
+        let key = read_bytes(&mut rest)?;
+        long.push((key, rest.to_vec()));
+    }
+    sorted(&mut long, &mut add)?;
+    Ok(read)
 }
 
 /// Groups being evaluated from their members. Rows of one group after another gather until
@@ -580,9 +628,9 @@ impl<'a> Reading<'a> {
     }
 }
 
-/// The bytes a value, or a member's upstream key, sorts by among a group's: itself, or,
-/// when it is long, its first [`LONG_VALUE`] bytes and a hash of it, which keeps the order
-/// of those that differ within those bytes.
+/// The bytes a value, or a member's upstream key, has in a store key: itself, or, when it
+/// is long, its first [`LONG_VALUE`] bytes and a hash of it, which keeps the order of
+/// those that differ within those bytes.
 fn ordered(value: &[u8]) -> Vec<u8> {
     if value.len() <= LONG_VALUE {
         value.to_vec()

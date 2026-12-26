@@ -1838,8 +1838,8 @@ fn evaluate(
 /// flag byte, then, if it is, the time as `i64`), the row last sent
 /// (a flag byte, then, if there is a row, its length as `u32` and its bytes), each
 /// aggregate's state (rolling aggregates keep theirs in their family's panes), then per
-/// family its pane count (`u64`) and each pane's clock values (`i64`s) and state, and for
-/// a group over changes what [`over::Over::write`] writes. Numbers are big-endian. A native aggregate's state is two
+/// family its pane count (`u64`) and each pane's clock values (`i64`s) and state, and for a
+/// group over changes what [`over::Over::write`] writes. Numbers are big-endian. A native aggregate's state is two
 /// `u64`s; another aggregate's is DataFusion's state values, each as [`state::encode_one`]
 /// writes it.
 fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot, over: Option<&over::Over>) -> Result<Vec<u8>> {
@@ -1880,18 +1880,18 @@ fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot, over: Op
     Ok(out)
 }
 
-fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn read_fixed<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
+pub(crate) fn read_fixed<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
     let (head, rest) = bytes.split_at_checked(N).ok_or_else(|| anyhow!("damaged group"))?;
     *bytes = rest;
     Ok(head.try_into().expect("N bytes"))
 }
 
-fn read_bytes(bytes: &mut &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn read_bytes(bytes: &mut &[u8]) -> Result<Vec<u8>> {
     let len = u32::from_be_bytes(read_fixed(bytes)?) as usize;
     let (head, rest) = bytes.split_at_checked(len).ok_or_else(|| anyhow!("damaged group"))?;
     *bytes = rest;
