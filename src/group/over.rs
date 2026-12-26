@@ -31,8 +31,8 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
-/// The longest value held whole in a key of the values table (a store key is at most
-/// 64 KiB): a longer one is keyed by its first bytes and a hash of it.
+/// The longest value or member key held whole in a store key (which is at most 64 KiB): a
+/// longer one sorts by its first bytes and a hash of it ([`ordered`]).
 const LONG_VALUE: usize = 1024;
 
 /// The most a group's members may take, as they are stored, while the group holds them.
@@ -67,8 +67,9 @@ enum Kept {
 /// The members of one group: the current row (in Arrow's row format) of each upstream key.
 #[derive(Default)]
 struct Members {
-    /// Those the group holds: all of them, or none once they are rows of their own.
-    held: BTreeMap<Key, Vec<u8>>,
+    /// Those the group holds, by [`ordered`] upstream key: all of them, or none once they
+    /// are rows of their own, which sort by the same bytes.
+    held: BTreeMap<Vec<u8>, Vec<u8>>,
     /// What `held` takes as stored.
     bytes: usize,
     /// Each is a row of the members table.
@@ -156,7 +157,7 @@ impl Over {
                         let key = read_bytes(bytes)?;
                         let row = read_bytes(bytes)?;
                         members.bytes += stored_size(&key, &row);
-                        members.held.insert(Key::from(key), row);
+                        members.held.insert(key, row);
                     }
                     if members.held.len() as u64 != count {
                         bail!("damaged group");
@@ -402,11 +403,12 @@ impl GroupAggregate {
                 if members.in_rows {
                     store.put_ranged(&table, value_key(&prefixes[g], key), None);
                 } else {
+                    let key = ordered(key);
                     let row = members
                         .held
-                        .remove(key)
+                        .remove(&key)
                         .ok_or_else(|| anyhow!("damaged group: a key is not among the members of its old group"))?;
-                    members.bytes -= stored_size(key, &row);
+                    members.bytes -= stored_size(&key, &row);
                 }
                 group.count = group.count.checked_sub(1).ok_or_else(retract::damaged)?;
                 if group.count == 0 {
@@ -433,14 +435,16 @@ impl GroupAggregate {
                 }
                 continue;
             }
-            members.bytes += stored_size(key, &row);
-            match members.held.insert(key.clone(), row) {
-                Some(before) => members.bytes -= stored_size(key, &before),
+            let key = ordered(key);
+            let (size, key_len) = (stored_size(&key, &row), key.len());
+            members.bytes += size;
+            match members.held.insert(key, row) {
+                Some(before) => members.bytes -= 8 + key_len + before.len(),
                 None => group.count += 1,
             }
             if members.bytes > SMALL_GROUP_BYTES {
                 for (key, row) in std::mem::take(&mut members.held) {
-                    store.insert_ranged(&table, value_key(&prefixes[g], &key), row);
+                    store.insert_ranged(&table, [&prefixes[g][..], &key].concat(), row);
                 }
                 members.bytes = 0;
                 members.in_rows = true;
@@ -578,18 +582,20 @@ impl<'a> Reading<'a> {
     }
 }
 
-/// The key of `value` among a group's values: the value, or, when it is long, its first
-/// [`LONG_VALUE`] bytes and a hash of it, which keeps the order of values that differ
-/// within those bytes.
-fn value_key(prefix: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut key = prefix.to_vec();
+/// The bytes a value, or a member's upstream key, sorts by among a group's: itself, or,
+/// when it is long, its first [`LONG_VALUE`] bytes and a hash of it, which keeps the order
+/// of those that differ within those bytes.
+fn ordered(value: &[u8]) -> Vec<u8> {
     if value.len() <= LONG_VALUE {
-        key.extend_from_slice(value);
+        value.to_vec()
     } else {
-        key.extend_from_slice(&value[..LONG_VALUE]);
-        key.extend_from_slice(&state::key_hash(value));
+        [&value[..LONG_VALUE], &state::key_hash(value)].concat()
     }
-    key
+}
+
+/// The store key of `value` in the group whose rows start with `prefix`.
+fn value_key(prefix: &[u8], value: &[u8]) -> Vec<u8> {
+    [prefix, &ordered(value)].concat()
 }
 
 /// The first key past every key starting with `prefix`.
