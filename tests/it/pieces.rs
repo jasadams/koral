@@ -274,12 +274,27 @@ static RESTORED: AtomicBool = AtomicBool::new(false);
 /// Where a run says it restored such a rest.
 const RESTORE: &str = "restored-step-rest";
 
-/// Hold the job at the second checkpoint of a run that holds work, between two pieces.
+/// Set while a run is to be cut at a checkpoint holding the rest of a batch, and no other.
+static WANT_STASHED: AtomicBool = AtomicBool::new(false);
+const CHILD_WANTS_STASHED: &str = "KORAL_PIECES_WANT_STASHED";
+
+/// Whether to cut a run at `point`, which `seen` counts the chances of: the second
+/// checkpoint that holds work, or, where a cut must leave input behind and none has yet,
+/// the first that does.
+fn cuts_here(point: &str, wants_stashed: bool, seen: &AtomicUsize) -> bool {
+    if wants_stashed {
+        point == "stashed"
+    } else {
+        holds_work(point) && seen.fetch_add(1, Ordering::SeqCst) == 1
+    }
+}
+
+/// Hold the job between two pieces, at a checkpoint that holds work.
 fn hold(point: &str) -> anyhow::Result<()> {
     if point == RESTORE {
         RESTORED.store(true, Ordering::SeqCst);
     }
-    if holds_work(point) && SEEN.fetch_add(1, Ordering::SeqCst) == 1 {
+    if cuts_here(point, WANT_STASHED.load(Ordering::SeqCst), &SEEN) {
         if point == "stashed" {
             STASHED.store(true, Ordering::SeqCst);
         }
@@ -299,7 +314,7 @@ struct Cuts {
 }
 
 /// Run the job, ending it between pieces over and over until it finishes.
-async fn run_ended(script: &str, dir: &Path) -> Cuts {
+async fn run_ended(script: &str, dir: &Path, leaving_input: bool) -> Cuts {
     STASHED.store(false, Ordering::SeqCst);
     RESTORED.store(false, Ordering::SeqCst);
     let mut settings = settings(dir);
@@ -308,6 +323,7 @@ async fn run_ended(script: &str, dir: &Path) -> Cuts {
     loop {
         SEEN.store(0, Ordering::SeqCst);
         HELD.store(false, Ordering::SeqCst);
+        WANT_STASHED.store(leaving_input && !STASHED.load(Ordering::SeqCst), Ordering::SeqCst);
         let job = koral::plan(script).await.unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         let held = settings.clone();
@@ -338,7 +354,7 @@ fn mark_and_wait(point: &str) -> anyhow::Result<()> {
     if point == RESTORE {
         std::fs::write(restored_marker(), point)?;
     }
-    if holds_work(point) && SEEN.fetch_add(1, Ordering::SeqCst) == 1 {
+    if cuts_here(point, std::env::var_os(CHILD_WANTS_STASHED).is_some(), &SEEN) {
         std::fs::write(std::env::var_os(MARKER).expect("a marker"), point)?;
         std::thread::sleep(Duration::from_secs(600));
     }
@@ -373,7 +389,7 @@ impl Drop for Child {
 
 /// Run the job in a process of its own, killing it between pieces over and over until it
 /// finishes.
-async fn run_killed(script: &str, dir: &Path) -> Cuts {
+async fn run_killed(script: &str, dir: &Path, leaving_input: bool) -> Cuts {
     let marker = dir.join("held.marker");
     let mut cuts = Cuts {
         times: 0,
@@ -382,17 +398,18 @@ async fn run_killed(script: &str, dir: &Path) -> Cuts {
     };
     loop {
         let _ = std::fs::remove_file(&marker);
-        let mut child = Child(
-            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
-                .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
-                .env(CHILD, dir.join("state"))
-                .env(CHILD_SCRIPT, script)
-                .env(MARKER, &marker)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::inherit())
-                .spawn()
-                .expect("spawn the child"),
-        );
+        let mut command = std::process::Command::new(std::env::current_exe().expect("the test binary's path"));
+        command
+            .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, dir.join("state"))
+            .env(CHILD_SCRIPT, script)
+            .env(MARKER, &marker)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit());
+        if leaving_input && !cuts.stashed {
+            command.env(CHILD_WANTS_STASHED, "1");
+        }
+        let mut child = Child(command.spawn().expect("spawn the child"));
         let started = std::time::Instant::now();
         let status = loop {
             if marker.exists() {
@@ -448,15 +465,16 @@ async fn check(kill: bool) {
             create_topic(&output, 1).await;
             let dir = tempfile::tempdir().unwrap();
             let script = script(input, query, &events, &output);
+            // An `UNNEST`'s pieces are resumed from what the checkpoint holds of the batch.
+            let leaving_input = input == Input::Unnest;
             let cuts = if kill {
-                run_killed(&script, dir.path()).await
+                run_killed(&script, dir.path(), leaving_input).await
             } else {
-                run_ended(&script, dir.path()).await
+                run_ended(&script, dir.path(), leaving_input).await
             };
             assert!(cuts.times > 1, "{what}: cut short {} times", cuts.times);
-            // An `UNNEST`'s pieces are resumed from what the checkpoint holds of the batch.
             assert!(
-                input != Input::Unnest || cuts.stashed,
+                !leaving_input || cuts.stashed,
                 "{what}: never ended between two pieces of a batch"
             );
             assert!(
