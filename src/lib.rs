@@ -4,6 +4,7 @@
 //! statements. DataFusion parses and plans the SQL; Koral runs the plans
 //! continuously over Kafka, keeping its source positions in checkpoints.
 
+mod absence;
 mod cache;
 pub mod clock;
 mod codec;

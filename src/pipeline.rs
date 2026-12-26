@@ -30,6 +30,7 @@
 //! due); a join of results has each side cut the same way, and its step stays one unit
 //! across the sides' stages.
 
+use crate::absence::Sides;
 use crate::connector::SLICE_ROWS;
 use crate::event_time;
 use crate::group::{self, CACHE_GROUPS, Due, Evaluated, GroupAggregate, Key, KeyChange, RangeTerm, Rolling, Watch};
@@ -1403,6 +1404,22 @@ fn key_lineage(plan: &LogicalPlan) -> Vec<Option<usize>> {
     }
 }
 
+/// The name a side of a join of changing results goes by in its query: the view it reads,
+/// with its alias if it has one.
+fn side_name(plan: &LogicalPlan) -> String {
+    let mut names = Vec::new();
+    let mut plan = plan;
+    while let LogicalPlan::SubqueryAlias(alias) = plan {
+        names.push(alias.alias.table().to_string());
+        plan = &alias.input;
+    }
+    match names.as_slice() {
+        [] => "a side".to_string(),
+        [name] => name.clone(),
+        [alias, .., view] => format!("{view} (as {alias})"),
+    }
+}
+
 /// A chain of joins of changing results `((a JOIN b) JOIN c) ...`, as flattened.
 struct Chain<'a> {
     /// The joins, innermost first: the nth joins the nth side after the first.
@@ -1532,6 +1549,9 @@ impl Stage {
             .collect();
         if let Some(keys) = builder.updated {
             check_upsert_key(plan, sink, keys)?;
+        }
+        if builder.joined() {
+            builder.check_missing_sides(plan, sink)?;
         }
         let definitions = builder.definitions;
         mark_written(&mut ops);
@@ -4570,6 +4590,123 @@ impl Builder<'_> {
                 Some(chain)
             }
             _ => None,
+        }
+    }
+
+    /// Refuse a sink column declared NOT NULL that would be NULL while a LEFT joined side
+    /// of the join of changing results has no row for a key ([`crate::absence`]).
+    fn check_missing_sides(&self, plan: &LogicalPlan, sink: &TableDef) -> Result<()> {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        let (columns, join) = self.over_join(plan)?;
+        let chain = self.chain_of(join);
+        let plans: Vec<&LogicalPlan> = std::iter::once(chain.first)
+            .chain(chain.nodes.iter().map(|n| n.right.as_ref()))
+            .collect();
+        let ends: Vec<usize> = plans
+            .iter()
+            .scan(0, |end, plan| {
+                *end += plan.schema().fields().len();
+                Some(*end)
+            })
+            .collect();
+        let sides = Sides {
+            schema: join.schema.clone(),
+            side_of: chain
+                .map
+                .iter()
+                .map(|&column| ends.partition_point(|&end| end <= column))
+                .collect(),
+            nullable: {
+                let own: Vec<bool> = plans
+                    .iter()
+                    .flat_map(|plan| plan.schema().fields().iter().map(|f| f.is_nullable()))
+                    .collect();
+                chain.map.iter().map(|&column| own[column]).collect()
+            },
+            optional: std::iter::once(false)
+                .chain(chain.nodes.iter().map(|n| n.join_type == JoinType::Left))
+                .collect(),
+        };
+        for (column, target) in columns.iter().zip(sink.schema.fields()) {
+            if target.is_nullable() {
+                continue;
+            }
+            let Some(missing) = sides.null_without(column)? else {
+                continue;
+            };
+            let names: Vec<String> = missing.iter().map(|&s| side_name(plans[s])).collect();
+            // A column read from a missing side, to show a default with, and the first
+            // side's column of the same key, if it is one.
+            let mut read = None;
+            column.apply(|e| {
+                if let Expr::Column(c) = e
+                    && missing.contains(&sides.side_of[join.schema.index_of_column(c)?])
+                {
+                    read = Some(c.clone());
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            let read = read.expect("the expression reads a missing side");
+            let at = join.schema.index_of_column(&read)?;
+            let side = sides.side_of[at];
+            let own = chain.map[at] - ends[side - 1];
+            let key = match key_lineage(plans[side])[own] {
+                Some(key) => key_lineage(plans[0])
+                    .iter()
+                    .position(|&from| from == Some(key))
+                    .map(|i| plans[0].schema().columns()[i].flat_name()),
+                None => None,
+            };
+            let key = key.map_or(String::new(), |key| {
+                format!(" {} is the join key: select {key} instead.", read.flat_name())
+            });
+            bail!(
+                "INSERT INTO {}: column {} is NOT NULL, but it would be NULL while {} {} no row for a key, which can happen to a LEFT JOINed side of changing results at any time (it may arrive after the others).{key} Use INNER JOIN (a key is then left out until every side has it), give a default, for example COALESCE({}, <value>), or drop NOT NULL from {}",
+                sink.name,
+                target.name(),
+                names.join(" and "),
+                if names.len() == 1 { "has" } else { "have" },
+                read.flat_name(),
+                target.name(),
+            );
+        }
+        Ok(())
+    }
+
+    /// `plan`'s output columns, each as an expression over the combined rows of the join
+    /// of changing results under it, and that join.
+    fn over_join<'a>(&self, plan: &'a LogicalPlan) -> Result<(Vec<Expr>, &'a datafusion::logical_expr::Join)> {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        match plan {
+            LogicalPlan::Join(join) if self.joins_results(join) => {
+                Ok((join.schema.columns().into_iter().map(Expr::Column).collect(), join))
+            }
+            LogicalPlan::SubqueryAlias(alias) => self.over_join(&alias.input),
+            LogicalPlan::Projection(projection) => {
+                let (below, join) = self.over_join(&projection.input)?;
+                let columns = projection
+                    .expr
+                    .iter()
+                    .map(|e| {
+                        e.clone()
+                            .unalias()
+                            .transform(|e| match &e {
+                                Expr::Column(c) => {
+                                    let at = projection.input.schema().index_of_column(c)?;
+                                    Ok(Transformed::yes(below[at].clone()))
+                                }
+                                _ => Ok(Transformed::no(e)),
+                            })
+                            .map(|t| t.data)
+                    })
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                Ok((columns, join))
+            }
+            other => bail!(
+                "not supported yet after a join of changing results: {}",
+                other.display()
+            ),
         }
     }
 

@@ -1084,3 +1084,293 @@ async fn a_computed_key_through_a_filter_evaluates_only_the_rows_the_query_keeps
     assert_eq!(chunks, stepped(&script, &batch, 1_000_000).await);
     assert!(chunks.iter().any(|row| row == "B|1"), "the step wrote {chunks:?}");
 }
+
+/// Two windowed totals of one source, joined into `b BIGINT{not_null}` by `query`. The
+/// watermark trails by 30 days, so every window closes in the step at the end.
+fn windowed_totals(not_null: &str, query: &str) -> String {
+    format!(
+        "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts - INTERVAL '30' DAY)
+           WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json');
+         CREATE TABLE out (k STRING, a BIGINT, b BIGINT{not_null}, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW l AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(v) AS n FROM events GROUP BY k, w;
+         CREATE VIEW r AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+         CREATE VIEW ls AS SELECT k, SUM(n) AS a FROM l GROUP BY k;
+         CREATE VIEW rs AS SELECT k, SUM(n) AS b FROM r GROUP BY k;
+         INSERT INTO out {query};"
+    )
+}
+
+/// A key with more due timers than a chunk holds is split between chunks, the first side's
+/// first, so the join sees one side alone. A nullable column shows the NULL that reaches
+/// the sink; INNER JOIN and a default never give one to a NOT NULL column.
+#[tokio::test]
+async fn a_key_split_between_chunks_joins_one_side_first() {
+    let cases = [
+        (
+            "",
+            "SELECT ls.k, ls.a, rs.b FROM ls LEFT JOIN rs ON rs.k = ls.k",
+            vec!["a|1|NULL", "a|2|NULL", "a|3|NULL", "a|3|1", "a|3|2", "a|3|3"],
+        ),
+        (
+            " NOT NULL",
+            "SELECT ls.k, ls.a, rs.b FROM ls INNER JOIN rs ON rs.k = ls.k",
+            vec!["a|3|1", "a|3|2", "a|3|3"],
+        ),
+        (
+            " NOT NULL",
+            "SELECT ls.k, ls.a, COALESCE(rs.b, 0) FROM ls LEFT JOIN rs ON rs.k = ls.k",
+            vec!["a|1|0", "a|2|0", "a|3|0", "a|3|1", "a|3|2", "a|3|3"],
+        ),
+    ];
+    for (not_null, query, expected) in cases {
+        let mut pipeline = pipeline(&windowed_totals(not_null, query)).await.unwrap();
+        pipeline.set_chunk_keys(1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let batch = [("a", 1, D0), ("a", 1, D0 + 1000), ("a", 1, D0 + 2000)];
+        let mut out = text(&pipeline.process(rows(&batch), &mut store).unwrap());
+        out.extend(crate::windows::advance(&mut pipeline, i64::MAX, &mut store));
+        assert_eq!(out, expected, "{query}");
+    }
+}
+
+/// `l` is each key's count, `r` its sum of `v` (nullable) and count, and `t` its count of
+/// values above 1, which can leave a key out.
+fn three(query: &str) -> String {
+    format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, x BIGINT NOT NULL, y BIGINT, PRIMARY KEY (k) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW l AS SELECT k, COUNT(*) AS a FROM events GROUP BY k;
+         CREATE VIEW r AS SELECT k, SUM(v) AS b, COUNT(*) AS n FROM events GROUP BY k;
+         CREATE VIEW t AS SELECT k, COUNT(*) AS c FROM events WHERE v > 1 GROUP BY k;
+         CREATE VIEW joined AS SELECT l.k AS k, l.a AS a, r.b AS b, t.c AS c
+           FROM l LEFT JOIN r ON r.k = l.k LEFT JOIN t ON t.k = l.k;
+         INSERT INTO out {query};"
+    )
+}
+
+const ALL: &str = "FROM l LEFT JOIN r ON r.k = l.k LEFT JOIN t ON t.k = l.k";
+
+#[tokio::test]
+async fn a_not_null_column_a_missing_side_would_leave_null_is_refused() {
+    for (query, expected) in [
+        (
+            format!("SELECT l.k, r.b, t.c {ALL}"),
+            "column x is NOT NULL, but it would be NULL while r has no row",
+        ),
+        (
+            format!("SELECT l.k, t.c, r.b {ALL}"),
+            "column x is NOT NULL, but it would be NULL while t has no row",
+        ),
+        (
+            format!("SELECT l.k, COALESCE(r.n, t.c), r.b {ALL}"),
+            "while r and t have no row",
+        ),
+        (
+            "SELECT l.k, t.c, r.b FROM l LEFT JOIN r ON r.k = l.k INNER JOIN t ON t.k = l.k".into(),
+            "",
+        ),
+        (
+            "SELECT l.k, r.b, t.c FROM l LEFT JOIN r ON r.k = l.k INNER JOIN t ON t.k = l.k".into(),
+            "while r has no row",
+        ),
+        (
+            "SELECT k, b, c FROM joined".into(),
+            "column x is NOT NULL, but it would be NULL while r has no row",
+        ),
+        (
+            "SELECT k, c, b FROM joined".into(),
+            "give a default, for example COALESCE(t.c, <value>)",
+        ),
+        (
+            "SELECT l.k, CASE WHEN l.a > 0 THEN r.b ELSE 0 END, r.b FROM l LEFT JOIN r ON r.k = l.k".into(),
+            "while r has no row",
+        ),
+        (
+            "SELECT l.k, CHARACTER_LENGTH(r.k), r.b FROM l LEFT JOIN r ON r.k = l.k".into(),
+            "r.k is the join key: select l.k instead.",
+        ),
+        (
+            "SELECT l.k, x.b, x.b AS y FROM l LEFT JOIN (SELECT k, COUNT(*) AS b FROM events GROUP BY k) x ON x.k = l.k"
+                .into(),
+            "while x has no row",
+        ),
+        (
+            "SELECT l.k, q.b, q.b AS y FROM l LEFT JOIN r AS q ON q.k = l.k".into(),
+            "while r (as q) has no row",
+        ),
+    ] {
+        let refused = pipeline(&three(&query)).await.err().map(|e| format!("{e:#}"));
+        match refused {
+            // An INNER JOINed side is never missing.
+            None => assert_eq!(expected, "", "accepted: {query}"),
+            Some(message) => assert!(
+                !expected.is_empty() && message.contains(expected),
+                "{query}\n=> {message}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_not_null_column_no_missing_side_can_leave_null_is_accepted() {
+    for query in [
+        format!("SELECT l.k, l.a, r.b {ALL}"),
+        format!("SELECT l.k, COALESCE(r.b, 0), t.c {ALL}"),
+        format!("SELECT l.k, COALESCE(r.b, t.c, 0), t.c {ALL}"),
+        format!("SELECT l.k, CASE WHEN t.c IS NULL THEN 0 ELSE t.c END, r.b {ALL}"),
+        "SELECT k, a, b FROM joined".into(),
+        "SELECT k, COALESCE(c, a), b FROM joined".into(),
+        "SELECT l.k, t.c, r.b FROM l INNER JOIN r ON r.k = l.k INNER JOIN t ON t.k = l.k".into(),
+        // A condition that drops the missing rows makes the join INNER.
+        "SELECT l.k, r.b, r.b AS y FROM l LEFT JOIN r ON r.k = l.k WHERE r.b IS NOT NULL".into(),
+        "SELECT k, b, b AS y FROM joined WHERE b > 0".into(),
+    ] {
+        if let Err(e) = pipeline(&three(&query)).await {
+            panic!("refused: {query}\n=> {e:#}");
+        }
+    }
+}
+
+/// The job of the ticket, run against the broker.
+mod not_null {
+    use crate::kafka::{broker, config, create_topic, topic};
+    use bytes::Bytes;
+    use koral::kafka::{Client, Record, StartOffset};
+    use std::time::Duration;
+
+    const EVENTS: usize = 4_000;
+    const D0: i64 = 1_796_860_800_000;
+    /// Which side's rows reach the join first is a race of two threads, which a run in
+    /// ten lost when this was found.
+    const RUNS: usize = 20;
+
+    fn job(input: &str, output: &str, not_null: &str, select: &str) -> String {
+        let b = broker();
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts - INTERVAL '30' DAY)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                     'scan.bounded.mode' = 'latest-offset');
+             CREATE TABLE out (k STRING, a BIGINT, b BIGINT{not_null}, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE VIEW l AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(v) AS n FROM events GROUP BY k, w;
+             CREATE VIEW r AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+             CREATE VIEW ls AS SELECT k, SUM(n) AS a FROM l GROUP BY k;
+             CREATE VIEW rs AS SELECT k, SUM(n) AS b FROM r GROUP BY k;
+             INSERT INTO out SELECT {select};"
+        )
+    }
+
+    async fn run(script: &str) -> koral::Result<koral::JobReport> {
+        let dir = tempfile::tempdir().unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let job = koral::plan(script).await?;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            koral::run(job, &config(dir.path(), 100), stopped),
+        )
+        .await
+        .expect("bounded job should finish")
+    }
+
+    /// The sink's records, in order.
+    async fn output(client: &Client, topic: &str) -> Vec<serde_json::Value> {
+        let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
+        let mut out = Vec::new();
+        let mut offset = 0;
+        while offset < end {
+            let fetched = client
+                .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
+                .await
+                .unwrap();
+            if let Some(next) = fetched.next_offset {
+                offset = next;
+            }
+            for record in fetched.records {
+                out.push(serde_json::from_slice(&record.value.unwrap()).unwrap());
+            }
+        }
+        out
+    }
+
+    async fn input(client: &Client) -> String {
+        let input = topic("join-not-null-in");
+        create_topic(&input, 1).await;
+        let records: Vec<Record> = (0..EVENTS)
+            .map(|i| Record {
+                offset: 0,
+                timestamp: crate::now_ms(),
+                key: None,
+                value: Some(Bytes::from(format!(
+                    r#"{{"k":"only","v":1,"ts":{}}}"#,
+                    D0 + i as i64 * 1000
+                ))),
+            })
+            .collect();
+        client.produce(&input, 0, &records).await.unwrap();
+        input
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_left_join_is_refused_before_the_job_starts() {
+        let client = Client::new(&broker());
+        let input = input(&client).await;
+        let out = topic("join-not-null-refused");
+        create_topic(&out, 1).await;
+        let script = job(
+            &input,
+            &out,
+            " NOT NULL",
+            "ls.k, ls.a, rs.b FROM ls LEFT JOIN rs ON rs.k = ls.k",
+        );
+        let error = format!("{:#}", run(&script).await.expect_err("refused"));
+        for part in [
+            "column b is NOT NULL",
+            "while rs has no row",
+            "INNER JOIN",
+            "COALESCE(rs.b, <value>)",
+            "drop NOT NULL from b",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert!(output(&client, &out).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inner_join_a_default_and_a_nullable_column_run_whichever_side_arrives_first() {
+        let client = Client::new(&broker());
+        let input = input(&client).await;
+        for (name, not_null, select) in [
+            (
+                "inner",
+                " NOT NULL",
+                "ls.k, ls.a, rs.b FROM ls INNER JOIN rs ON rs.k = ls.k",
+            ),
+            (
+                "coalesce",
+                " NOT NULL",
+                "ls.k, ls.a, COALESCE(rs.b, 0) AS b FROM ls LEFT JOIN rs ON rs.k = ls.k",
+            ),
+            ("nullable", "", "ls.k, ls.a, rs.b FROM ls LEFT JOIN rs ON rs.k = ls.k"),
+        ] {
+            for i in 0..RUNS {
+                let out = topic(&format!("join-not-null-{name}"));
+                create_topic(&out, 1).await;
+                run(&job(&input, &out, not_null, select))
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}, run {i}: {e:#}"));
+                let last = output(&client, &out).await.pop().expect("a row");
+                assert_eq!(
+                    last,
+                    serde_json::json!({"k": "only", "a": EVENTS, "b": EVENTS}),
+                    "{name}, run {i}"
+                );
+            }
+        }
+    }
+}
