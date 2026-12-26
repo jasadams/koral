@@ -346,7 +346,7 @@ impl KeyedInstance {
 
     /// Judge `message` as it enters channel `c` at the valve's standing. On a stage with
     /// several input channels a channel's watermark rises when its upstream has finished
-    /// with it: a source's Step/Reach, or a keyed stage's Advance (after its step's rows).
+    /// with it: a source's Step, or a keyed stage's Advance (after its step's rows).
     /// A Step with `before: Some` or a Mark only announces an upstream field before that
     /// stage's step rows, so it is not a channel watermark yet; a step of this instance
     /// starts when the lowest active channel's watermark rises.
