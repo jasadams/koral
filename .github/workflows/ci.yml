@@ -17,6 +17,9 @@ jobs:
     name: Format, lint and test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Unoptimised, the suite outgrew the time limit. Set for the job so the cache key includes it.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     services:
       kafka:
         image: apache/kafka:4.1.0
