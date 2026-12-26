@@ -463,6 +463,11 @@ mod tests {
             "a IN (coalesce(b, 0), x)",
             "1 BETWEEN coalesce(b, 0) AND x",
             "coalesce(b, x + 1)",
+            "coalesce(c, nullif(a, 1))",
+            "CASE WHEN c IS NOT NULL THEN c ELSE nullif(a, 1) END",
+            "coalesce(b, TRY_CAST(k AS BIGINT))",
+            "a BETWEEN coalesce(b, -10) AND x",
+            "greatest(b, nullif(a, 5))",
             // NULL from values that are not, once a default stands in for the side.
             "nullif(coalesce(c + 100, a), a)",
             "nullif(a, coalesce(c + 100, a))",
