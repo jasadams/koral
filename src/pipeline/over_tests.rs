@@ -499,6 +499,52 @@ async fn long_values_that_start_alike_give_their_extremes() {
     }
 }
 
+/// A GROUP BY over changes on a constant whose aggregates read no column: nothing of the
+/// rows below is needed, so what passes between the two GROUP BYs has no columns. Each way
+/// a group is kept, emptied by a WHERE, filled again and restarted.
+#[tokio::test]
+async fn a_group_by_a_constant_reads_no_column_of_the_changes() {
+    for (columns, aggregates, two, three) in [
+        ("g STRING, n BIGINT", "COUNT(*) AS n", "2", "3"),
+        (
+            "g STRING, lo BIGINT, hi BIGINT",
+            "MIN(7) AS lo, MAX(7) AS hi",
+            "7 | 7",
+            "7 | 7",
+        ),
+        ("g STRING, x STRING", "STRING_AGG('x', ',') AS x", "x,x", "x,x,x"),
+    ] {
+        for filter in ["", "WHERE v > 0"] {
+            let over = format!("SELECT 'all' AS g, {aggregates} FROM per {filter} GROUP BY 1");
+            let mut run = Run::new(&job(columns, &over), 1_000_000).await;
+            let mut now = 0;
+            let mut set = |run: &mut Run, rows: &[(&str, i64)]| {
+                let events: Vec<Event> = rows
+                    .iter()
+                    .map(|&(k, v)| {
+                        now += 1;
+                        (k.to_string(), Some(v), now)
+                    })
+                    .collect();
+                run.process(&events);
+                run.checkpoint();
+                run.result.get("all").cloned()
+            };
+            assert_eq!(set(&mut run, &[("a", 1), ("b", 2)]).as_deref(), Some(two), "{over}");
+            // A key that changes and stays, and one more.
+            assert_eq!(set(&mut run, &[("a", 3), ("c", 4)]).as_deref(), Some(three), "{over}");
+            run.start().await;
+            assert_eq!(set(&mut run, &[("b", 5)]).as_deref(), Some(three), "{over}");
+            if !filter.is_empty() {
+                assert_eq!(set(&mut run, &[("a", 0), ("b", 0), ("c", 0)]), None, "{over}");
+                assert_eq!(run.stored_rows(), 0, "{over}");
+                run.start().await;
+                assert_eq!(set(&mut run, &[("b", 1), ("c", 1)]).as_deref(), Some(two), "{over}");
+            }
+        }
+    }
+}
+
 /// Only a job with a GROUP BY over changes is refused the state of the version before.
 #[tokio::test]
 async fn only_state_over_changes_is_refused_in_the_earlier_format() {

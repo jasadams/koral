@@ -69,7 +69,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{cast, take, take_record_batch};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Int64Type, Schema, SchemaRef, TimeUnit};
-use datafusion::arrow::row::{RowConverter, SortField};
+use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
@@ -1578,6 +1578,7 @@ impl GroupAggregate {
         };
         let feeds = self.feeds;
         let encoded = converter.convert_columns(sent.columns())?;
+        let columns = sent.num_columns();
         let mut indexes = Vec::new();
         let mut deletes = Vec::new();
         let mut keys = Vec::new();
@@ -1586,24 +1587,24 @@ impl GroupAggregate {
         let mut written = Vec::new();
         for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             let slot = self.cache.get_mut(id);
-            let row = encoded.row(i);
+            let row = row_bytes(&encoded, columns, i);
             let now_present = present.is_none_or(|p| p.is_valid(i) && p.value(i));
             match (&slot.emitted, now_present) {
-                (Some(before), true) if before.as_slice() == row.as_ref() => continue,
+                (Some(before), true) if before.as_slice() == row => continue,
                 (None, false) => continue,
                 (_, true) => {
                     written.push(slot.key.clone());
                     if feeds {
                         keys.push(slot.key.clone());
                         old.push(slot.emitted.clone());
-                        new.push(Some(row.as_ref().to_vec()));
+                        new.push(Some(row.to_vec()));
                     }
                     match &mut slot.emitted {
                         Some(before) => {
                             before.clear();
-                            before.extend_from_slice(row.as_ref());
+                            before.extend_from_slice(row);
                         }
-                        None => slot.emitted = Some(row.as_ref().to_vec()),
+                        None => slot.emitted = Some(row.to_vec()),
                     }
                     indexes.push(i as u32);
                     deletes.push(false);
@@ -1796,6 +1797,13 @@ impl GroupAggregate {
     pub(crate) fn timers_buffered(&self) -> usize {
         self.timers.made().map_or(0, Timers::buffered)
     }
+}
+
+/// Row `r` of `rows`, converted from a batch of `columns` columns. A batch may have none:
+/// a GROUP BY over changes on a constant, counting, reads nothing of the rows below it. The
+/// row format then holds no rows, and each is empty.
+fn row_bytes(rows: &Rows, columns: usize, r: usize) -> &[u8] {
+    if columns == 0 { &[] } else { rows.row(r).data() }
 }
 
 /// `schema` with every field nullable.

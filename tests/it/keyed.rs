@@ -2739,3 +2739,81 @@ async fn an_interior_key_not_containing_the_join_key_follows_the_documented_save
         assert_eq!(snap.len(), keys, "cores {cores}: one saved row per key");
     }
 }
+
+/// A GROUP BY over changes on a constant that reads no column of the rows below it sends
+/// nothing but its own row: at one instance and at four, alone, as two sides of a join and
+/// into a MERGE, for each way a group is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_by_a_constant_over_changes_runs_at_one_core_and_at_four() {
+    let client = Client::new(&broker());
+    let input = topic("events");
+    create_topic(&input, 4).await;
+    let rows: Vec<Value> = (0..600i64)
+        .map(|i| serde_json::json!({"k": format!("k{}", i % 100), "v": i}))
+        .collect();
+    for chunk in rows.chunks(150) {
+        produce_json(&client, &input, chunk).await;
+    }
+    let many = vec!["x"; 100].join(",");
+    let shapes = [
+        (
+            "INSERT INTO out SELECT 'all' AS g, COUNT(*) AS n FROM per GROUP BY 1;",
+            "n BIGINT",
+            serde_json::json!({"g": "all", "n": 100}),
+        ),
+        (
+            "INSERT INTO out SELECT 'all' AS g, MIN(7) AS n FROM per GROUP BY 1;",
+            "n BIGINT",
+            serde_json::json!({"g": "all", "n": 7}),
+        ),
+        (
+            "INSERT INTO out SELECT 'all' AS g, STRING_AGG('x', ',') AS n FROM per GROUP BY 1;",
+            "n STRING",
+            serde_json::json!({"g": "all", "n": many}),
+        ),
+        (
+            "CREATE VIEW counted AS SELECT 'all' AS g, COUNT(*) AS n FROM per GROUP BY 1;
+             CREATE VIEW least AS SELECT 'all' AS g, MIN(7) AS m FROM per GROUP BY 1;
+             INSERT INTO out SELECT c.g, c.n + l.m AS n FROM counted c LEFT JOIN least l ON l.g = c.g;",
+            "n BIGINT",
+            serde_json::json!({"g": "all", "n": 107}),
+        ),
+        (
+            "CREATE VIEW counted AS SELECT 'all' AS g, COUNT(*) AS n FROM per GROUP BY 1;
+             CREATE STATE TABLE snapshot (g STRING, n BIGINT, PRIMARY KEY (g)) PARTITION BY g;
+             CREATE VIEW applied AS MERGE INTO snapshot AS target USING counted AS source ON target.g = source.g
+               WHEN MATCHED THEN UPDATE SET n = source.n
+               WHEN NOT MATCHED THEN INSERT (g, n) VALUES (source.g, source.n)
+               RETURNING new AS new;
+             INSERT INTO out SELECT r.new.g AS g, r.new.n AS n FROM applied r;",
+            "n BIGINT",
+            serde_json::json!({"g": "all", "n": 100}),
+        ),
+    ];
+    for (shape, column, expected) in shapes {
+        for cores in [1, 4] {
+            let output = topic("out");
+            create_topic(&output, 1).await;
+            let script = format!(
+                "CREATE TABLE events (k STRING NOT NULL, v BIGINT NOT NULL)
+                   WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                         'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                         'scan.bounded.mode' = 'latest-offset');
+                 CREATE TABLE out (g STRING, {column}, PRIMARY KEY (g) NOT ENFORCED)
+                   WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                         'properties.bootstrap.servers' = '{b}');
+                 CREATE VIEW per AS SELECT k, SUM(v) AS total FROM events GROUP BY k;
+                 {shape}",
+                b = broker()
+            );
+            let dir = tempfile::tempdir().unwrap();
+            run_at(&script, dir.path(), cores, 20).await.unwrap();
+            let got = keyed_sink(&client, &output).await;
+            assert_eq!(
+                got.into_values().collect::<Vec<_>>(),
+                std::slice::from_ref(&expected),
+                "{shape} at {cores}"
+            );
+        }
+    }
+}

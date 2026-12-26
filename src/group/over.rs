@@ -18,7 +18,8 @@
 //! the store.
 
 use super::{
-    Acc, Aggs, Column, Evaluated, GroupAggregate, Key, Updates, nullable, read_bytes, read_fixed, write_bytes,
+    Acc, Aggs, Column, Evaluated, GroupAggregate, Key, Updates, nullable, read_bytes, read_fixed, row_bytes,
+    write_bytes,
 };
 use crate::retract::{self, Retract, Total};
 use crate::state::{self, StateStore};
@@ -390,6 +391,7 @@ impl GroupAggregate {
             *input = Some(RowConverter::new(fields.collect())?);
         }
         let rows = input.as_ref().expect("made above").convert_columns(new.columns())?;
+        let columns = new.num_columns();
         let table = format!("{table}/members");
         let prefixes = ids
             .iter()
@@ -427,7 +429,7 @@ impl GroupAggregate {
             let Kept::Members(members) = &mut group.kept else {
                 unreachable!("kept as members")
             };
-            let row = rows.row(r).as_ref().to_vec();
+            let row = row_bytes(&rows, columns, r).to_vec();
             if members.in_rows {
                 let at = value_key(&prefixes[g], key);
                 let row = member_row(key, row);
