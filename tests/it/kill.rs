@@ -25,6 +25,7 @@ const CHILD_DAILY: &str = "KORAL_KILL_DAILY";
 const CHILD_SUMS: &str = "KORAL_KILL_SUMS";
 const KILL_AT: &str = "KORAL_KILL_AT";
 const CHILD_WINDOWS: &str = "KORAL_KILL_WINDOWS";
+const CHILD_OVER: &str = "KORAL_KILL_OVER";
 const CHILD_FEED: &str = "KORAL_KILL_FEED";
 const KILL_STAGE: &str = "KORAL_KILL_STAGE";
 
@@ -181,7 +182,9 @@ async fn run_child(dir: &Path) {
     );
     let mut config = config(dir);
     config.hook = Some(wait_for_the_kill);
-    let script = if std::env::var_os(CHILD_WINDOWS).is_some() {
+    let script = if std::env::var_os(CHILD_OVER).is_some() {
+        over_script(&input, &daily, false)
+    } else if std::env::var_os(CHILD_WINDOWS).is_some() {
         windows_script(&input, &daily, false)
     } else {
         script(&input, &daily, &sums, false)
@@ -224,6 +227,9 @@ fn kill_round(
     }
     if test == WINDOWS_TEST {
         command.env(CHILD_WINDOWS, "1");
+    }
+    if test == OVER_TEST {
+        command.env(CHILD_OVER, "1");
     }
     if test == TEST || test == PARKED_RESTART_TEST {
         command.env(CHILD_FEED, "1");
@@ -1013,4 +1019,144 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
         keyed_values(&client, &sums_one, "u", "total").await,
         "the session sums"
     );
+}
+
+const OVER_TEST: &str = "kill::group_bys_over_changes_killed_between_and_inside_batches_give_a_fresh_computations_rows";
+
+/// Each user's total, and on it a GROUP BY over changes of every kind, on keys that are not
+/// the user's: the totals move users between groups, so their changes cross instances in
+/// halves. `out` names the sinks.
+fn over_script(input: &str, out: &str, bounded: bool) -> String {
+    let b = broker();
+    let bounded = if bounded {
+        ", 'scan.bounded.mode' = 'latest-offset'"
+    } else {
+        ""
+    };
+    let sink = |name: &str, columns: &str| {
+        format!(
+            "CREATE TABLE {name} (g STRING, {columns}, PRIMARY KEY (g) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{out}-{name}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}');"
+        )
+    };
+    format!(
+        "CREATE TABLE events (u STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset'{bounded});
+         {}{}{}
+         CREATE VIEW per AS SELECT u, SUM(v) AS total FROM events GROUP BY u;
+         INSERT INTO totals SELECT CAST(total % 7 AS STRING) AS g, COUNT(*) AS n, SUM(total) AS s,
+           CAST(AVG(total) * 1000 AS BIGINT) AS a FROM per GROUP BY CAST(total % 7 AS STRING);
+         INSERT INTO extremes SELECT CAST(total % 5 AS STRING) AS g, MIN(total) AS lo, MAX(total) AS hi
+           FROM per GROUP BY CAST(total % 5 AS STRING);
+         INSERT INTO members SELECT CAST(total % 2 AS STRING) AS g, COUNT(DISTINCT total) AS d,
+           CAST(CHARACTER_LENGTH(STRING_AGG(CONCAT(u, '=', CAST(total AS STRING)), ',' ORDER BY u)) AS BIGINT) AS l,
+           COUNT(*) AS n FROM per GROUP BY CAST(total % 2 AS STRING);",
+        sink("totals", "n BIGINT, s BIGINT, a BIGINT"),
+        sink("extremes", "lo BIGINT, hi BIGINT"),
+        sink("members", "d BIGINT, l BIGINT, n BIGINT"),
+    )
+}
+
+/// The job is killed after a checkpoint commits, after every instance has cut one, and at
+/// random times, while changes keep arriving, and the last run finishes it: each sink holds
+/// what a computation from the input gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn group_bys_over_changes_killed_between_and_inside_batches_give_a_fresh_computations_rows() {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        run_child(Path::new(&dir)).await;
+        return;
+    }
+    let client = Client::new(&broker());
+    let (input, out) = (topic("events"), topic("over"));
+    create_topic(&input, 4).await;
+    let mut random = XorShift(0x9e37_79b9_7f4a_7c15);
+    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
+    let dir = tempfile::tempdir().unwrap();
+    let plan = [
+        Some("committed"),
+        Some("acks"),
+        None,
+        Some("committed"),
+        None,
+        Some("acks"),
+        None,
+    ];
+    for (n, at) in plan.into_iter().enumerate() {
+        // Every user first, then changes to some of them, each to its user's partition.
+        let users: Vec<usize> = match n {
+            0 => (0..USERS).collect(),
+            _ => (0..2_000).map(|_| random.below(USERS as u64) as usize).collect(),
+        };
+        let mut rows = vec![Vec::new(); 4];
+        for u in users {
+            let v = 1 + random.below(5) as i64;
+            *totals.entry(format!("u{u}")).or_default() += v;
+            rows[u % 4].push((format!("u{u}"), v, D0 + HOUR));
+        }
+        for (partition, rows) in rows.into_iter().enumerate() {
+            for chunk in rows.chunks(500) {
+                produce(&client, &input, partition as i32, chunk.to_vec()).await;
+            }
+        }
+        let after = Duration::from_millis(300 + random.below(700));
+        let (test_dir, i, o) = (dir.path().to_path_buf(), input.clone(), out.clone());
+        let round = tokio::task::spawn_blocking(move || kill_round(OVER_TEST, &test_dir, &i, &o, "", at, after))
+            .await
+            .unwrap();
+        assert!(
+            at.is_none() || round.marker.as_deref() == at,
+            "round {n}: {:?}",
+            round.marker
+        );
+    }
+
+    // The last run is at another parallelism than the killed ones.
+    let mut settings = config(dir.path());
+    settings.cores = 3;
+    let job = koral::plan(&over_script(&input, &out, true)).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::time::timeout(KILL_TEST_HANG_GUARD, koral::run(job, &settings, stopped))
+        .await
+        .expect("hang guard: the finishing run ends")
+        .unwrap();
+
+    type Model = BTreeMap<String, Vec<(String, i64)>>;
+    type Of<'a> = dyn Fn(&[(String, i64)]) -> i64 + 'a;
+    let grouped = |by: i64| {
+        let mut groups: Model = BTreeMap::new();
+        for (u, &total) in &totals {
+            groups
+                .entry((total % by).to_string())
+                .or_default()
+                .push((u.clone(), total));
+        }
+        groups
+    };
+    let check = async |sink: &str, by: i64, column: &str, of: &Of<'_>| {
+        let expected: BTreeMap<String, i64> = grouped(by).iter().map(|(g, m)| (g.clone(), of(m))).collect();
+        let got = keyed_values(&client, &format!("{out}-{sink}"), "g", column).await;
+        assert_eq!(got, expected, "{sink}.{column}");
+    };
+    let sum = |m: &[(String, i64)]| m.iter().map(|(_, t)| t).sum::<i64>();
+    check("totals", 7, "n", &|m| m.len() as i64).await;
+    check("totals", 7, "s", &sum).await;
+    check("totals", 7, "a", &|m| (sum(m) as f64 / m.len() as f64 * 1000.0) as i64).await;
+    check("extremes", 5, "lo", &|m| m.iter().map(|(_, t)| *t).min().unwrap()).await;
+    check("extremes", 5, "hi", &|m| m.iter().map(|(_, t)| *t).max().unwrap()).await;
+    check("members", 2, "d", &|m| {
+        m.iter()
+            .map(|(_, t)| t)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as i64
+    })
+    .await;
+    check("members", 2, "l", &|m| {
+        let listed: usize = m.iter().map(|(u, t)| u.len() + 1 + t.to_string().len()).sum();
+        (listed + m.len() - 1) as i64
+    })
+    .await;
+    check("members", 2, "n", &|m| m.len() as i64).await;
 }
