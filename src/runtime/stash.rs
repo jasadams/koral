@@ -7,21 +7,27 @@
 //! rows are judged against (the valve's, as it stood when the message was read) and
 //! watermark advances are entries of their own, so replaying the stash after the step
 //! resumes gives what the uninterrupted run would have done.
+//!
+//! A step parked between two pieces of an `UNNEST` stores what is left of them in the same
+//! form, apart from the queue: the resumed step runs it before anything else.
 
 use crate::codec::{get_batch, get_i64, get_i64s, put_batch, put_i64, put_i64s, take};
 use crate::group::Updates;
-use crate::pipeline::{Msg, Rows};
+use crate::pipeline::{Msg, Part, Rows};
 use anyhow::{Result, bail};
 
 const ROWS: u8 = 1;
 const MARK: u8 = 2;
 const REWIND: u8 = 3;
+/// Written by earlier builds for a step that ran as one batch: read back as the step.
 const REACH: u8 = 4;
 const ADVANCE: u8 = 5;
 const STEP: u8 = 6;
 const UPDATES: u8 = 7;
 const SIDES: u8 = 8;
 const RESUME: u8 = 9;
+/// A stopped batch with more than one part left to run; with one, it is stored as `RESUME`.
+const RESUME_PARTS: u8 = 10;
 
 fn put_rows(out: &mut Vec<u8>, rows: &Rows) -> Result<()> {
     put_batch(out, &rows.batch)?;
@@ -40,6 +46,13 @@ fn get_rows(input: &mut &[u8]) -> Result<Rows> {
     })
 }
 
+fn get_part(input: &mut &[u8]) -> Result<Part> {
+    Ok(Part {
+        at: u32::from_le_bytes(take(input, 4)?.try_into()?) as usize,
+        rows: get_rows(input)?,
+    })
+}
+
 pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match message {
@@ -53,10 +66,6 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
         }
         Msg::Rewind(watermark) => {
             out.push(REWIND);
-            put_i64(&mut out, *watermark);
-        }
-        Msg::Reach { watermark } => {
-            out.push(REACH);
             put_i64(&mut out, *watermark);
         }
         Msg::Advance { watermark, before } => {
@@ -75,10 +84,17 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
                 None => out.push(0),
             }
         }
-        Msg::Resume { at, rows } => {
-            out.push(RESUME);
-            out.extend_from_slice(&(*at as u32).to_le_bytes());
-            put_rows(&mut out, rows)?;
+        Msg::Resume(parts) => {
+            if parts.len() == 1 {
+                out.push(RESUME);
+            } else {
+                out.push(RESUME_PARTS);
+                out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+            }
+            for part in parts {
+                out.extend_from_slice(&(part.at as u32).to_le_bytes());
+                put_rows(&mut out, &part.rows)?;
+            }
         }
         Msg::Updates(updates) => {
             out.push(UPDATES);
@@ -104,8 +120,9 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
         ROWS => Msg::Rows(get_rows(input)?),
         MARK => Msg::Mark(get_i64(input)?),
         REWIND => Msg::Rewind(get_i64(input)?),
-        REACH => Msg::Reach {
+        REACH => Msg::Step {
             watermark: get_i64(input)?,
+            before: None,
         },
         ADVANCE => Msg::Advance {
             watermark: get_i64(input)?,
@@ -119,10 +136,11 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
             };
             Msg::Step { watermark, before }
         }
-        RESUME => Msg::Resume {
-            at: u32::from_le_bytes(take(input, 4)?.try_into()?) as usize,
-            rows: get_rows(input)?,
-        },
+        RESUME => Msg::Resume(vec![get_part(input)?]),
+        RESUME_PARTS => {
+            let count = u32::from_le_bytes(take(input, 4)?.try_into()?) as usize;
+            Msg::Resume((0..count).map(|_| get_part(input)).collect::<Result<_>>()?)
+        }
         UPDATES => Msg::Updates(Updates::decode(input)?),
         SIDES => {
             let count = u32::from_le_bytes(take(input, 4)?.try_into()?) as usize;
@@ -191,7 +209,6 @@ mod tests {
         for message in [
             Msg::Mark(-3),
             Msg::Rewind(7),
-            Msg::Reach { watermark: i64::MAX },
             Msg::Advance {
                 watermark: 9,
                 before: i64::MIN,
@@ -211,6 +228,34 @@ mod tests {
                 format!("{:?}", description(&message))
             );
         }
+        // What is left of a stopped batch, one part or several.
+        for count in [1, 3] {
+            let parts: Vec<Part> = (0..count)
+                .map(|at| Part {
+                    at,
+                    rows: Rows {
+                        batch: batch.clone(),
+                        times: Some(Int64Array::from(vec![5, 6])),
+                        watermarks: None,
+                        judged: Some(Int64Array::from(vec![at as i64, 2])),
+                    },
+                })
+                .collect();
+            let Msg::Resume(back) = decode(&encode(&Msg::Resume(parts)).unwrap()).unwrap() else {
+                panic!("a stopped batch comes back as one");
+            };
+            assert_eq!(back.len(), count);
+            for (at, part) in back.iter().enumerate() {
+                assert_eq!(part.at, at);
+                assert_eq!(part.rows.batch, batch);
+                assert_eq!(part.rows.judged, Some(Int64Array::from(vec![at as i64, 2])));
+            }
+        }
+        // A checkpoint of an earlier build may hold the message it sent a step that ran
+        // as one batch.
+        // The bytes that build stored for the end of time.
+        let reach = [4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+        assert_eq!(description(&decode(&reach).unwrap()), (STEP, i64::MAX, i64::MIN + 1));
         assert!(decode(&[99]).is_err());
         assert!(decode(&[]).is_err());
     }
@@ -219,7 +264,6 @@ mod tests {
         match message {
             Msg::Mark(w) => (MARK, *w, 0),
             Msg::Rewind(w) => (REWIND, *w, 0),
-            Msg::Reach { watermark } => (REACH, *watermark, 0),
             Msg::Advance { watermark, before } => (ADVANCE, *watermark, *before),
             Msg::Step { watermark, before } => (STEP, *watermark, before.unwrap_or(i64::MIN + 1)),
             _ => unreachable!("the test uses watermark messages"),

@@ -202,8 +202,9 @@ struct Round {
     stored_input: bool,
 }
 
-/// Start the child, kill it at `at` (or after `random` if it names no point, or if the point
-/// is not reached in time), and look at what it left.
+/// Start the child, kill it at `at` (or after `after` if it names no point), and look at what
+/// it left. A child that does not reach `at` within the hang guard is killed and the test
+/// fails.
 fn kill_round(
     test: &str,
     dir: &Path,
@@ -269,6 +270,8 @@ fn kill_round(
         }
         if at.is_some() {
             if started.elapsed() >= KILL_TEST_HANG_GUARD {
+                child.kill().expect("kill the child");
+                child.wait().expect("wait for the child");
                 panic!("hang guard: the child never reached its marker {at:?}");
             }
         } else if started.elapsed() >= after {
@@ -422,14 +425,11 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
         Some("committed"),
         Some("acks"),
         Some("parked"),
-        None,
         Some("committed"),
         Some("reemit"),
-        None,
         Some("parked"),
         Some("acks"),
         Some("reemit"),
-        None,
         Some("committed"),
         // More tries at the points that need a step in flight when the job restarts.
         Some("parked"),
@@ -437,6 +437,12 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
         // Input stopped at a full cache, before and after its checkpoint is asked for.
         Some("stopped"),
         Some("stopped"),
+        // The random times come last. A child killed at a random time runs for as long as
+        // that takes and may finish the job's one large step, after which no step parks: a
+        // later "parked" round would wait for a point that cannot happen.
+        None,
+        None,
+        None,
     ];
     let mut reached: BTreeMap<String, usize> = BTreeMap::new();
     let mut with_stored_input = 0;

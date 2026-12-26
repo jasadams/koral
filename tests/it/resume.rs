@@ -357,16 +357,45 @@ fn assert_same(shape: &Shape, mode: &str, got: &[String], want: &[String]) {
     }
 }
 
+/// The last row written for each key; a stream's rows are all of them.
+fn assert_same_at_the_end(shape: &Shape, mode: &str, got: &[String], want: &[String]) {
+    if shape.keyed {
+        let last = |rows: &[String]| -> Vec<String> {
+            per_key(rows)
+                .into_values()
+                .map(|rows| rows.last().expect("a row").clone())
+                .collect()
+        };
+        assert_eq!(last(got), last(want), "{}: {mode}: every key's last row", shape.name);
+    } else {
+        assert_same(shape, mode, got, want);
+    }
+}
+
+/// More due timers than any key of these shapes has in a step: no key is split.
+const WHOLE_KEYS: usize = 1_000;
+
 #[tokio::test]
-async fn a_step_parked_after_every_chunk_writes_one_batch_s_rows() {
+async fn a_step_parked_after_every_chunk_writes_the_unparked_step_s_rows() {
     for shape in shapes() {
         let job = koral::plan(&shape.script).await.unwrap();
         let one = run(&job, Mode::One, ONE_BATCH);
         assert!(!one.rows.is_empty(), "{}: the shape wrote no rows", shape.name);
         for chunk in [1, 3, 7] {
+            // A key with more due timers than the chunk is written once for each chunk of
+            // them, ending at the one batch's row.
+            let chunked = run(&job, Mode::Chunked, chunk);
+            assert_same_at_the_end(&shape, &format!("{chunk} a chunk"), &chunked.rows, &one.rows);
             let parked = run(&job, Mode::Parked, chunk);
-            assert_same(&shape, &format!("parked every {chunk} keys"), &parked.rows, &one.rows);
+            assert_same(
+                &shape,
+                &format!("parked every {chunk} keys"),
+                &parked.rows,
+                &chunked.rows,
+            );
         }
+        let whole = run(&job, Mode::Parked, WHOLE_KEYS);
+        assert_same(&shape, "parked with whole keys", &whole.rows, &one.rows);
     }
 }
 
@@ -378,6 +407,7 @@ async fn a_step_resumed_from_a_mid_step_checkpoint_after_a_restart_finishes_with
         for chunk in [1, 3] {
             // The run whose step has the most chunks: every cut of it leaves work behind.
             let chunked = run(&job, Mode::Chunked, chunk);
+            assert_same_at_the_end(&shape, &format!("{chunk} a chunk"), &chunked.rows, &one.rows);
             let step = (0..chunked.chunks.len()).max_by_key(|&a| chunked.chunks[a]).unwrap();
             assert!(
                 chunked.chunks[step] > 1,
@@ -395,7 +425,7 @@ async fn a_step_resumed_from_a_mid_step_checkpoint_after_a_restart_finishes_with
                     &shape,
                     &format!("restarted after chunk {k} of {chunk} keys"),
                     &restarted.rows,
-                    &one.rows,
+                    &chunked.rows,
                 );
             }
         }

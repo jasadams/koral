@@ -15,12 +15,9 @@ is and what runs today, and [SQL.md](SQL.md) for the language contract.
 - Never lose data: a checkpoint must not record input whose output was not acknowledged.
 - All state lives in fjall; process memory holds fjall's caches, capacity-bounded operator
   caches, changes since the last checkpoint and the current step/chunk. A structure sized by
-  total keys, windows or members is a defect. Not yet met: a step takes all the due work of one
-  result key at once, however many windows or due keys feed it; a stage held together by a state
-  table used on both sides of a keyed operator takes all the rows an UNNEST makes in one
-  message; an aggregate over changes that gathers its values (ARRAY_AGG, STRING_AGG, DISTINCT,
-  exact percentiles) holds as much as its group; and a one-batch step takes all its due work at
-  once.
+  total keys, windows or members is a defect. Not yet met: an aggregate
+  over changes that gathers its values (ARRAY_AGG, STRING_AGG, DISTINCT, exact percentiles)
+  holds as much as its group.
 - Prove features end to end: every feature has a test that runs a real job against a real
   broker. Behaviour comes from SQL.md, not from any one application: Arcstream is a demo
   workload, useful as an example, never the definition of what is correct.

@@ -44,16 +44,12 @@ impl JoinSource {
     }
 
     /// The side-tagged watermark message each side's leading stage sends on at `watermark`.
-    pub(crate) fn step_messages(&self, watermark: i64, unchunked: bool) -> Vec<(usize, Vec<Msg>)> {
+    pub(crate) fn step_messages(&self, watermark: i64) -> Vec<(usize, Vec<Msg>)> {
         (0..self.sides.len())
             .map(|side| {
-                let message = if unchunked {
-                    Msg::Reach { watermark }
-                } else {
-                    Msg::Step {
-                        watermark,
-                        before: None,
-                    }
+                let message = Msg::Step {
+                    watermark,
+                    before: None,
                 };
                 (side, vec![message])
             })
@@ -473,10 +469,6 @@ impl Pipeline {
         self.head().query()
     }
 
-    pub fn unchunked_reason(&self) -> Option<&str> {
-        self.head().unchunked_reason()
-    }
-
     pub fn definition_keys(&self) -> Vec<String> {
         self.head().definition_keys()
     }
@@ -675,21 +667,9 @@ impl Pipeline {
     /// Advance the watermark: window operators emit what it closes, their output continues
     /// through the operators after them, and a continuously updated GROUP BY re-evaluates
     /// the keys whose result the watermark changes. Returns the step's rows for the sink as
-    /// a [`Step`], one chunk of at most `chunk_keys` keys at a time, so a watermark that
-    /// makes many keys due never builds one batch for all of them.
+    /// a [`Step`], one chunk of at most `chunk_keys` due timers at a time, so a watermark
+    /// that makes much work due never builds one batch for all of it.
     pub fn advance<'a>(&'a mut self, watermark: i64, store: &'a mut StateStore) -> Result<Step<'a>> {
-        let one_chunk = self.stages[0].one_chunk.is_some()
-            || self.stages[0]
-                .join
-                .as_ref()
-                .is_some_and(|join| join.sides.iter().any(|side| side.one_chunk.is_some()));
-        if one_chunk {
-            return Ok(Step {
-                pipeline: self,
-                store,
-                kind: Kind::One { watermark, done: false },
-            });
-        }
         if self.stages[0].join.is_some() {
             let kind = self.advance_join(watermark, store)?;
             return Ok(Step {
@@ -781,7 +761,7 @@ impl Pipeline {
         }
     }
 
-    /// The timers of the next `chunk_keys` result keys of the sort, which is dropped when
+    /// At most `chunk_keys` timers of the sort, in result key order, which is dropped when
     /// there are none left.
     fn sorted(&mut self, chunk_keys: usize, store: &mut StateStore) -> Result<Vec<(u32, Timer)>> {
         let Some((_, sort)) = &mut self.sort else {
@@ -827,8 +807,8 @@ impl Pipeline {
     }
 
     /// The step of a join of results: each side's lane begins it with a message down the
-    /// lane, and the chunks are then cut by the join's key, so each is the same keys on
-    /// every side and the join writes a key once, as one batch would.
+    /// lane, and the chunks are then cut by the join's key where it is known from a side's
+    /// due work, so a chunk holds the same keys on every side.
     fn advance_join(&mut self, watermark: i64, store: &mut StateStore) -> Result<Kind> {
         let count = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
         if self.lane_steps.iter().all(Option::is_none) {
@@ -866,7 +846,11 @@ impl Pipeline {
                 .filter(|&i| join.lane_owner_mut(s, i).has_timers(i))
                 .collect();
             if let Some(i) = timed.pop() {
-                last.push((s, i));
+                if join.lane_owner_mut(s, i).reads_key(i) {
+                    last.push((s, i));
+                } else {
+                    timed.push(i);
+                }
                 drain.extend(timed.into_iter().map(|i| (s, i)));
             }
         }
@@ -879,9 +863,9 @@ impl Pipeline {
         })
     }
 
-    /// The next chunk of a join's step after its earlier operators are drained: the work of
-    /// the next `chunk_keys` join keys, by operator. The first call sorts the due work of
-    /// each side's last operator with timers (`last`) by the join's key. `None` when done.
+    /// The next chunk of a join's step after the work in `drain` is done: at most
+    /// `chunk_keys` due timers, by operator. The first call sorts the due work of each
+    /// side's last operator with timers (`last`) by the join's key. `None` when done.
     pub(crate) fn join_chunk(
         &mut self,
         last: &[(usize, usize)],
@@ -917,23 +901,6 @@ impl Pipeline {
             }
         }
         Ok(Some(out))
-    }
-
-    /// The one-batch form of a step: reach the watermark in the first stage that reads it,
-    /// which sends the advance on to the stages after it, each of which advances its own as it
-    /// gets it.
-    pub(crate) fn advance_one(&mut self, watermark: i64, store: &mut StateStore) -> Result<Vec<Changes>> {
-        if self.stages[0].join.is_some() {
-            let sides = self.stages[0].join.as_ref().map_or(0, |join| join.sides.len());
-            for s in 0..sides {
-                self.feed(Some(s), Msg::Reach { watermark }, store)?;
-            }
-            self.assert_watermarks();
-            return self.stages[0].join_step(store);
-        }
-        let out = self.feed(None, Msg::Reach { watermark }, store)?;
-        self.assert_watermarks();
-        Ok(out)
     }
 
     /// The rows of `keys` as the last checkpoint holds them, for the sink, in chunks of the
@@ -994,32 +961,43 @@ impl Pipeline {
 
     /// Take in a message the stage before this pipeline sent. What reaches the sink comes back.
     pub fn receive(&mut self, message: Msg, store: &mut StateStore) -> Result<Vec<Changes>> {
-        // A batch of rows may stop at a large close, where a step can run in chunks; the
-        // instance then takes it with [`Self::take_stopped`].
-        self.stages[0].may_stop = matches!(message, Msg::Rows(_) | Msg::Resume { .. }) && !self.steps_unchunked();
+        // A batch of rows may stop part way (at a close that a step is to make in chunks,
+        // or between two pieces of an `UNNEST`); the instance then takes it with
+        // [`Self::take_stopped`].
+        self.stages[0].may_stop = matches!(message, Msg::Rows(_) | Msg::Resume { .. });
+        self.stages[0].unnested = 0;
         let changes = self.feed(None, message, store)?;
         self.stages[0].may_stop = false;
         self.assert_watermarks();
         self.stages[0].merge(changes, store)
     }
 
-    /// Where the last batch received stopped, if it did.
+    /// Where the last batch received, or a parked step's last chunk, stopped, if it did.
     pub(crate) fn take_stopped(&mut self) -> Option<crate::pipeline::Stopped> {
         self.stages[0].stopped.take()
+    }
+
+    /// Give the stage what a step is to run first: what a parked one had left, or what an
+    /// UNNEST had left within a batch's close.
+    pub(crate) fn restore_step_rest(&mut self, parts: Vec<crate::pipeline::Part>) {
+        self.stages[0].stopped = Some(crate::pipeline::Stopped {
+            watermark: None,
+            first: Vec::new(),
+            parts,
+        });
+    }
+
+    /// What the first stage that stopped has left, and which stage that is.
+    pub(crate) fn take_stopped_parts(&mut self) -> Option<(usize, Vec<crate::pipeline::Part>)> {
+        self.stages
+            .iter_mut()
+            .enumerate()
+            .find_map(|(depth, stage)| stage.stopped.take().map(|stopped| (depth, stopped.parts)))
     }
 
     /// What the last stage sent on since the last call, in order.
     pub fn take_exported(&mut self) -> Vec<Msg> {
         std::mem::take(&mut self.exported)
-    }
-
-    /// Whether its steps run as one batch each instead of in chunks.
-    pub fn steps_unchunked(&self) -> bool {
-        self.stages[0].one_chunk.is_some()
-            || self.stages[0]
-                .join
-                .as_ref()
-                .is_some_and(|join| join.sides.iter().any(|side| side.one_chunk.is_some()))
     }
 
     /// Whether the pipeline is a join of results, whose sides are split into stages by the

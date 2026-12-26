@@ -57,9 +57,9 @@ pub struct JobConfig {
     /// instances (and so the first stage's instances), the instances of keyed stages and
     /// the writers of each sink. 0 is refused.
     pub cores: usize,
-    /// The keys one chunk of a step carries, at most: [`crate::pipeline::STEP_CHUNK_KEYS`]
-    /// in production. A test sets it above a job's key count to run the same job as one
-    /// unbounded batch, and compares the rows.
+    /// The due timers one chunk of a step takes, at most: [`crate::pipeline::STEP_CHUNK_KEYS`]
+    /// in production. A test sets it above the work a step of its job has due to run each
+    /// step as one unbounded batch, and compares the rows.
     pub chunk_keys: usize,
     /// The messages a channel between two instances holds, at most: 2 in production. A
     /// test sets 1 to stress the deadlock freedom of the instances' waits.
@@ -250,9 +250,6 @@ async fn run_once(
                 tracing::info!("{line}");
             }
             let join = base.is_join();
-            if let Some(reason) = base.unchunked_reason() {
-                tracing::warn!("INSERT INTO {}: a step runs as one batch: {reason}", base.sink);
-            }
             let info = BranchInfo {
                 insert: base.insert.clone(),
                 sink: base.sink.clone(),
@@ -261,7 +258,6 @@ async fn run_once(
                 definitions: base.definition_keys(),
             };
             let local = !join && matches!(plan.stages[0].parallelism, Parallelism::Instances);
-            let unchunked = base.steps_unchunked();
             let mut first = Vec::new();
             let mut join_sources = Vec::new();
             let mut keyed_stages = Vec::new();
@@ -383,7 +379,6 @@ async fn run_once(
                     .into_iter()
                     .map(|(plan_stage, instances)| KeyedStage { plan_stage, instances })
                     .collect(),
-                unchunked,
             });
         }
     }
@@ -490,7 +485,6 @@ async fn run_once(
             first,
             join_sources,
             keyed,
-            unchunked,
         } = branch;
         let first_source = at[&info.source];
         let source_range = first_source..first_source + cores;
@@ -612,7 +606,6 @@ async fn run_once(
                     out: None,
                     join_out: Some(out),
                     sink: None,
-                    unchunked,
                 });
             }
             ensure!(
@@ -670,7 +663,6 @@ async fn run_once(
                     out,
                     join_out: None,
                     sink: sink_slot,
-                    unchunked,
                 });
             }
             ensure!(
@@ -1018,8 +1010,6 @@ struct Branch {
     join_sources: Vec<JoinSource>,
     /// The stages after the source stage, each with its instances.
     keyed: Vec<KeyedStage>,
-    /// Its steps run as one batch each.
-    unchunked: bool,
 }
 
 struct KeyedStage {

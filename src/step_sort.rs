@@ -165,16 +165,20 @@ impl StepSort {
         Ok(self.held[at..].iter().take(PAGE).cloned().collect())
     }
 
-    /// The timers of the next `results` result keys (all the timers of each), in the order
-    /// of their result keys. Empty when all have been handed out.
-    pub(crate) fn next(&mut self, store: &StateStore, results: usize) -> Result<Vec<(u32, Timer)>> {
+    /// The next at most `limit` timers, in the order of their result keys and ending where
+    /// a result key ends. Only a result key with more than `limit` of them is split, and it
+    /// comes out `limit` at a time. Empty when all have been handed out.
+    pub(crate) fn next(&mut self, store: &StateStore, limit: usize) -> Result<Vec<(u32, Timer)>> {
         if !self.spilled && !self.sorted {
             self.held.sort_unstable();
             self.sorted = true;
         }
         let mut out = Vec::new();
+        // The result key the last row taken belongs to, where its rows start in `out` and
+        // the first of them.
         let mut current: Vec<u8> = Vec::new();
-        let mut taken = 0;
+        let mut start = 0;
+        let mut first: Vec<u8> = Vec::new();
         loop {
             let page = self.page(store)?;
             if page.is_empty() {
@@ -182,14 +186,24 @@ impl StepSort {
             }
             for (row, value) in &page {
                 let result = &row[..result_len(row)?];
-                if result != current.as_slice() {
-                    if taken == results {
+                let new_key = result != current.as_slice();
+                if out.len() >= limit {
+                    // A result key that did not fit goes to the next chunk whole, unless it
+                    // alone fills this one.
+                    if new_key || start == 0 {
                         self.from = row.clone();
-                        return Ok(out);
+                    } else {
+                        self.from = first;
+                        out.truncate(start);
                     }
-                    taken += 1;
+                    return Ok(out);
+                }
+                if new_key {
                     current.clear();
                     current.extend_from_slice(result);
+                    start = out.len();
+                    first.clear();
+                    first.extend_from_slice(row);
                 }
                 out.push(timer_of(row, value)?);
             }
@@ -224,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn timers_come_out_by_result_key_whole_and_in_timer_order_within_one() {
+    fn timers_come_out_by_result_key_and_in_timer_order_within_one() {
         // Through the store, and held in memory.
         for limit in [0, HELD] {
             let dir = tempfile::tempdir().unwrap();
@@ -241,27 +255,76 @@ mod tests {
             ];
             sort.add(&store, 0, rows.iter().map(|(result, timer)| (*result, timer)))
                 .unwrap();
+            // "a" has more than a chunk, so it is split; the rest keep their keys whole.
             assert_eq!(
                 untagged(sort.next(&store, 2)),
-                vec![
-                    timer(-5, 9, b"w"),
-                    timer(5, 2, b"v"),
-                    timer(5, 7, b"y"),
-                    timer(2, 3, b"x")
-                ]
+                vec![timer(-5, 9, b"w"), timer(5, 2, b"v")]
+            );
+            assert_eq!(
+                untagged(sort.next(&store, 2)),
+                vec![timer(5, 7, b"y"), timer(2, 3, b"x")]
             );
             assert_eq!(
                 untagged(sort.next(&store, 2)),
                 vec![timer(9, 1, b"c"), timer(1, 0, b"z")]
             );
             assert_eq!(untagged(sort.next(&store, 2)), vec![]);
-            // A result key with more rows than a page is still one chunk.
+            // A result key with more rows than a page is whole where it fits a chunk, and
+            // comes out a chunk at a time where it does not.
             let many: Vec<Timer> = (0..PAGE as i64 * 2 + 3).map(|due| timer(due, 0, b"k")).collect();
+            for (chunk, sizes) in [(many.len(), vec![many.len()]), (PAGE, vec![PAGE, PAGE, 3])] {
+                let mut sort = StepSort::holding("t".to_string(), limit);
+                sort.add(&store, 0, many.iter().map(|t| (&b"r"[..], t))).unwrap();
+                let mut got = Vec::new();
+                for size in sizes {
+                    let next = untagged(sort.next(&store, chunk));
+                    assert_eq!(next.len(), size);
+                    got.extend(next);
+                }
+                assert_eq!(got, many);
+                assert_eq!(untagged(sort.next(&store, chunk)), vec![]);
+                sort.finish(&store).unwrap();
+                assert!(store.scan_scratch("t", &[], 10).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_chunk_takes_at_most_its_limit_and_splits_only_a_key_that_does_not_fit_one() {
+        const CHUNK: usize = 10;
+        // Keys of uneven size, in key order, with one that does not fit a chunk.
+        let sizes = [3, 4, 5, 10, 1, 25, 2, 9, 10, 11, 1];
+        for limit in [0, HELD] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = StateStore::open(dir.path()).unwrap();
             let mut sort = StepSort::holding("t".to_string(), limit);
-            sort.add(&store, 0, many.iter().map(|t| (&b"r"[..], t))).unwrap();
-            assert_eq!(untagged(sort.next(&store, 1)), many);
-            sort.finish(&store).unwrap();
-            assert!(store.scan_scratch("t", &[], 10).unwrap().is_empty());
+            let rows: Vec<([u8; 1], Timer)> = sizes
+                .iter()
+                .enumerate()
+                .flat_map(|(key, &n)| (0..n).map(move |due| ([key as u8], timer(due, 0, &[key as u8]))))
+                .collect();
+            sort.add(&store, 0, rows.iter().map(|(result, timer)| (&result[..], timer)))
+                .unwrap();
+            let mut chunks = Vec::new();
+            loop {
+                let next = untagged(sort.next(&store, CHUNK));
+                if next.is_empty() {
+                    break;
+                }
+                assert!(next.len() <= CHUNK, "a chunk of {}", next.len());
+                chunks.push(next);
+            }
+            for (key, &n) in sizes.iter().enumerate() {
+                let holding = chunks
+                    .iter()
+                    .filter(|chunk| chunk.iter().any(|t| t.key == [key as u8]))
+                    .count();
+                if n as usize <= CHUNK {
+                    assert_eq!(holding, 1, "key {key} of {n} timers is split");
+                }
+            }
+            let got: Vec<Timer> = chunks.into_iter().flatten().collect();
+            assert_eq!(got, rows.into_iter().map(|(_, t)| t).collect::<Vec<_>>());
         }
     }
 
@@ -273,7 +336,7 @@ mod tests {
             let mut sort = StepSort::holding("t".to_string(), limit);
             let rows = [timer(5, 7, b""), timer(3, 7, b"")];
             sort.add(&store, 0, rows.iter().map(|t| (&b"r"[..], t))).unwrap();
-            assert_eq!(untagged(sort.next(&store, 1)), vec![timer(3, 7, b""), timer(5, 7, b"")]);
+            assert_eq!(untagged(sort.next(&store, 2)), vec![timer(3, 7, b""), timer(5, 7, b"")]);
             sort.finish(&store).unwrap();
         }
     }
@@ -299,16 +362,23 @@ mod tests {
                 .unwrap();
             let mut got = Vec::new();
             loop {
-                let next = untagged(sort.next(&store, 1));
+                let next = untagged(sort.next(&store, 2));
                 if next.is_empty() {
                     break;
                 }
                 got.push(next);
             }
-            assert_eq!(got.len(), 3, "three result keys");
-            assert!(got.contains(&vec![timer(1, 0, &long), timer(2, 0, b"b")]));
-            assert!(got.contains(&vec![timer(1, 0, b"a")]));
-            assert_eq!(got[2], vec![timer(1, 0, b"c")]);
+            // The longer result key sorts first (its hash stands for what a store key cannot
+            // hold); the key of two timers does not fit beside it and keeps to a chunk of
+            // its own.
+            assert_eq!(
+                got,
+                vec![
+                    vec![timer(1, 0, b"a")],
+                    vec![timer(1, 0, &long), timer(2, 0, b"b")],
+                    vec![timer(1, 0, b"c")],
+                ]
+            );
         }
     }
 
