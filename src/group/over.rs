@@ -17,9 +17,7 @@
 //! Either way a group counts its members, and one left with none leaves the result and
 //! the store.
 
-use super::{
-    Acc, Aggs, Column, Evaluated, GroupAggregate, Key, Updates, nullable, read_bytes, read_fixed, write_bytes,
-};
+use super::{Acc, Aggs, Column, Evaluated, GroupAggregate, Updates, nullable, read_bytes, read_fixed, write_bytes};
 use crate::retract::{self, Retract, Total};
 use crate::state::{self, StateStore};
 use crate::window::Aggregates;

@@ -1121,6 +1121,7 @@ async fn group_bys_over_changes_killed_between_and_inside_batches_give_a_fresh_c
         .unwrap();
 
     type Model = BTreeMap<String, Vec<(String, i64)>>;
+    type Of = dyn Fn(&[(String, i64)]) -> i64;
     let grouped = |by: i64| {
         let mut groups: Model = BTreeMap::new();
         for (u, &total) in &totals {
@@ -1131,7 +1132,7 @@ async fn group_bys_over_changes_killed_between_and_inside_batches_give_a_fresh_c
         }
         groups
     };
-    let check = async |sink: &str, by: i64, column: &str, of: &dyn Fn(&[(String, i64)]) -> i64| {
+    let check = async |sink: &str, by: i64, column: &str, of: &Of| {
         let expected: BTreeMap<String, i64> = grouped(by).iter().map(|(g, m)| (g.clone(), of(m))).collect();
         let got = keyed_values(&client, &format!("{out}-{sink}"), "g", column).await;
         assert_eq!(got, expected, "{sink}.{column}");
