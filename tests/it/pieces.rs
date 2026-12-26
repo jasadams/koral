@@ -455,3 +455,61 @@ async fn work_far_larger_than_the_cache_stays_within_the_bound() {
         }
     }
 }
+
+/// The writes of a row-wise stage's `UNNEST` count against the bound though a condition of
+/// the stage drops every row afterwards: many lists, each shorter than a piece.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_of_rows_a_condition_drops_stay_within_the_bound() {
+    const LISTS: usize = 20;
+    const ELEMENTS: usize = 3_000;
+    let client = Client::new(&broker());
+    let events = topic("events");
+    create_topic(&events, 1).await;
+    let records: Vec<Record> = (0..LISTS)
+        .map(|i| Record {
+            offset: 0,
+            timestamp: crate::now_ms(),
+            key: None,
+            value: Some(Bytes::from(format!(r#"{{"k":"k{i}","n":{ELEMENTS},"ts":{DAY0}}}"#))),
+        })
+        .collect();
+    client.produce(&events, 0, &records).await.unwrap();
+    let output = topic("out");
+    create_topic(&output, 1).await;
+    let script = format!(
+        "CREATE TABLE events (k STRING NOT NULL, n BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = '{events}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TABLE out (id STRING, v BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE STATE TABLE seen (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
+         CREATE STATE TABLE items (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
+         CREATE VIEW first AS MERGE INTO seen AS t USING events AS s ON t.k = s.k
+           WHEN MATCHED THEN UPDATE SET v = s.n
+           WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.n)
+           RETURNING source AS source;
+         CREATE VIEW u AS SELECT f.source.k AS k, UNNEST(range(0, f.source.n)) AS x FROM first f;
+         CREATE VIEW r AS SELECT CONCAT(u.k, '-', CAST(u.x AS STRING)) AS id FROM u;
+         CREATE VIEW m AS MERGE INTO items AS t USING r AS s ON t.k = s.id
+           WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.id, 1)
+           RETURNING source AS source, new AS new;
+         CREATE VIEW none AS SELECT m.source.id AS id, m.new.v AS v FROM m WHERE m.new.v < 0;
+         INSERT INTO out SELECT n.id, n.v FROM none n LEFT JOIN seen t ON t.k = n.id;",
+        b = broker()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let job = koral::plan(&script).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let report = koral::run(job, &settings(dir.path()), stopped).await.unwrap();
+    assert_eq!(report.rows_written, 0);
+    assert!(
+        report.most_pending_writes <= 3 * CACHE + 2 * SLICE,
+        "{} rows pending",
+        report.most_pending_writes
+    );
+    let store = koral::state::StateStore::open(dir.path()).unwrap();
+    assert_eq!(store.scan("items").unwrap().len(), LISTS * ELEMENTS);
+}

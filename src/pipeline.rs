@@ -697,8 +697,8 @@ pub struct Stage {
     restore_scan_nanos: u64,
     /// The capacity of each operator's cache.
     group_cache: usize,
-    /// Whether a batch may stop at a large close for its instance to run it as a step:
-    /// set for the batch being received.
+    /// Whether a batch may stop part way, at a large close or between two pieces of an
+    /// `UNNEST`: set for the batch being received.
     may_stop: bool,
     /// Where the last batch received stopped, until its instance takes it.
     stopped: Option<Stopped>,
@@ -3030,7 +3030,7 @@ impl Stage {
                 continue;
             }
             if matches!(self.ops[i], Op::Unnest(_)) {
-                return self.run_unnest(i, rows, store);
+                return self.run_unnest(i, rows, store, |this, piece, store| this.run_from(i + 1, piece, store));
             }
             rows = self.run(i, rows, store, i == last)?;
             i += 1;
@@ -3046,22 +3046,27 @@ impl Stage {
         }])
     }
 
-    /// Hand `UNNEST` operator `i`'s rows on a piece of at most [`SLICE_ROWS`] at a time,
-    /// each through the operators after it before the next is made. Where the batch may
-    /// stop, it stops between two pieces.
-    fn run_unnest(&mut self, i: usize, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
+    /// Hand the rows `UNNEST` operator `at` makes of `rows` to `onward`, a piece of at most
+    /// [`SLICE_ROWS`] at a time, each before the next is made. Where the batch may stop, it
+    /// stops between two pieces, leaving the rest after whatever `onward` left to run.
+    fn run_unnest<T>(
+        &mut self,
+        at: usize,
+        rows: Rows,
+        store: &mut StateStore,
+        mut onward: impl FnMut(&mut Self, Rows, &mut StateStore) -> Result<Vec<T>>,
+    ) -> Result<Vec<T>> {
         let mut out = Vec::new();
         let mut input = rows;
         loop {
-            let Op::Unnest(unnest) = &self.ops[i] else {
+            let Op::Unnest(unnest) = &self.ops[at] else {
                 unreachable!()
             };
             let (piece, rest) = unnest.run(&input, SLICE_ROWS)?;
-            out.extend(self.run_from(i + 1, piece, store)?);
+            out.extend(onward(self, piece, store)?);
             let Some(rest) = rest else { break };
             if self.may_stop {
-                // After what the operators after it left to run, if they stopped.
-                self.stop_with(Part { at: i, rows: rest });
+                self.stop_with(Part { at, rows: rest });
                 break;
             }
             input = rest;
@@ -3081,7 +3086,9 @@ impl Stage {
 
     /// Run a row-wise segment that holds an `UNNEST` an input row at a time (so each row
     /// sees the writes of the rows before it), returning what comes out of it. Where the
-    /// batch may stop, it does so once [`SLICE_ROWS`] rows are out, leaving the rest.
+    /// batch may stop, it does so once `UNNEST` has made [`SLICE_ROWS`] rows, leaving the
+    /// input rows not yet run. (What comes out can be far fewer: a condition of the segment
+    /// may drop rows whose writes are already made.)
     fn run_unnesting_segment(
         &mut self,
         i: usize,
@@ -3093,9 +3100,7 @@ impl Stage {
         let mut out: Vec<Rows> = Vec::new();
         let mut made = 0;
         for row in 0..n {
-            let of_row = self.run_segment_row(i, end, rows.slice(row, 1), store)?;
-            made += of_row.iter().map(|r| r.batch.num_rows()).sum::<usize>();
-            out.extend(of_row);
+            out.extend(self.run_segment_row(i, end, rows.slice(row, 1), store, &mut made)?);
             let more = row + 1 < n;
             if self.stopped.is_some() || (self.may_stop && made >= SLICE_ROWS && more) {
                 if more {
@@ -3111,30 +3116,25 @@ impl Stage {
     }
 
     /// The operators `j..end` of such a segment on one input row, or on a piece of what an
-    /// `UNNEST` made of it.
-    fn run_segment_row(&mut self, j: usize, end: usize, mut rows: Rows, store: &mut StateStore) -> Result<Vec<Rows>> {
+    /// `UNNEST` made of it, adding to `made` the rows each `UNNEST` makes.
+    fn run_segment_row(
+        &mut self,
+        j: usize,
+        end: usize,
+        mut rows: Rows,
+        store: &mut StateStore,
+        made: &mut usize,
+    ) -> Result<Vec<Rows>> {
         let last = self.ops.len() - 1;
         for k in j..end {
             if rows.batch.num_rows() == 0 {
                 break;
             }
             if matches!(self.ops[k], Op::Unnest(_)) {
-                let mut out = Vec::new();
-                let mut input = rows;
-                loop {
-                    let Op::Unnest(unnest) = &self.ops[k] else {
-                        unreachable!()
-                    };
-                    let (piece, rest) = unnest.run(&input, SLICE_ROWS)?;
-                    out.extend(self.run_segment_row(k + 1, end, piece, store)?);
-                    let Some(rest) = rest else { break };
-                    if self.may_stop {
-                        self.stop_with(Part { at: k, rows: rest });
-                        break;
-                    }
-                    input = rest;
-                }
-                return Ok(out);
+                return self.run_unnest(k, rows, store, |this, piece, store| {
+                    *made += piece.batch.num_rows();
+                    this.run_segment_row(k + 1, end, piece, store, made)
+                });
             }
             rows = self.run(k, rows, store, k == last)?;
         }
@@ -3803,7 +3803,7 @@ impl Stage {
                 }
             }
             Op::Merge(merge) => rows.map(merge.apply(batch, rows.times.as_ref(), store)?, |t| Ok(t.clone()))?,
-            Op::Unnest(unnest) => unnest.run(&rows, usize::MAX)?.0,
+            Op::Unnest(_) => unreachable!("run in pieces, by run_unnest"),
             Op::Group(_) | Op::Having(_) => unreachable!("run through finish_group"),
             Op::Window(_) | Op::GroupBy(_) => unreachable!("windows buffer rows"),
         })

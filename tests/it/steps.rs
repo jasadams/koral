@@ -22,7 +22,7 @@ const D0: i64 = 1_796_860_800_000;
 const KEYS: usize = 100_000;
 /// The keys the crash test's job has: more than one chunk's, so its re-emit uses several.
 const CRASH_KEYS: usize = 30_000;
-/// The chunk size a test may set above a job's key count: the same job, as one batch.
+/// The chunk size a test may set above the work a step has due: the same job, as one batch.
 const ONE_BATCH: usize = 1_000_000;
 
 /// One event: a user's value, and when it happened.

@@ -88,7 +88,7 @@ struct Run {
     /// The sequence numbers the last checkpoint stored.
     stored: BTreeSet<u64>,
     /// Those of them whose message has changed since: what is left of a batch that
-    /// stopped at a large close.
+    /// stopped part way.
     changed: BTreeSet<u64>,
     /// The entries the checkpoint last cut wrote: once it completes they are in the store
     /// and leave memory.
