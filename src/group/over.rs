@@ -566,6 +566,8 @@ fn read_long_rows(
         // The smallest keys after it, and their rows.
         let mut next = BTreeMap::new();
         let mut bytes = 0;
+        // The smallest key this pass has had no room for: it takes none from there on.
+        let mut left: Option<Vec<u8>> = None;
         for row in store.cursor_ranged(table, shared, Some(&end))? {
             let (at, row) = row?;
             // A short key that is those bytes and no more comes before them all.
@@ -574,7 +576,7 @@ fn read_long_rows(
             }
             let mut rest = row.as_slice();
             let key = read_bytes(&mut rest)?;
-            if given.as_ref().is_some_and(|given| key <= *given) {
+            if given.as_ref().is_some_and(|given| key <= *given) || left.as_ref().is_some_and(|left| key >= *left) {
                 continue;
             }
             bytes += stored_size(&key, rest);
@@ -582,6 +584,7 @@ fn read_long_rows(
             while bytes > LONG_SORTED_BYTES && next.len() > 1 {
                 let (key, row) = next.pop_last().expect("more than one");
                 bytes -= stored_size(&key, &row);
+                left = Some(key);
             }
         }
         let Some((last, _)) = next.last_key_value() else {

@@ -442,31 +442,36 @@ async fn a_large_group_keeps_its_members_as_rows_until_it_empties() {
 async fn long_keys_that_start_alike_keep_their_order() {
     let query = job(
         "g BIGINT, list STRING, first STRING, c BIGINT",
-        "SELECT v * 0 AS g, STRING_AGG(SUBSTR(k, 33001), ',') AS list, FIRST_VALUE(SUBSTR(k, 33001) ORDER BY v) AS first,
+        "SELECT v * 0 AS g, STRING_AGG(SUBSTR(k, 33001, 2), ',') AS list, FIRST_VALUE(SUBSTR(k, 33001, 2) ORDER BY v) AS first,
                 COUNT(DISTINCT k) AS c FROM per GROUP BY v * 0",
     );
     let mut run = Run::new(&query, 1_000_000).await;
     let long = "a".repeat(33_000);
-    // More than are sorted at a time, in no order, among short keys on both sides.
-    let numbers: Vec<String> = (0..24).map(|i| format!("{:02}", (i * 17) % 24)).collect();
+    // Several times what is sorted at a time, of very different sizes, added in no order:
+    // a key too large for a pass is followed, in the store's order, by smaller ones.
+    let numbers: Vec<String> = (0..48).map(|i| format!("{:02}", (i * 29) % 48)).collect();
+    let key = |n: &str| {
+        let size = if n.parse::<u32>().unwrap() % 3 == 0 { 30_000 } else { 10 };
+        format!("{long}{n}{}", "b".repeat(size))
+    };
     for (now, n) in numbers.iter().enumerate() {
-        run.process(&[(format!("{long}{n}"), Some(1), now as i64)]);
-        run.checkpoint();
+        run.process(&[(key(n), Some(1), now as i64)]);
         assert_eq!(
             run.stored_in("members"),
             now + 1,
             "each long member is past what a group holds"
         );
     }
-    run.process(&[("Z".to_string(), Some(1), 24), ("b".to_string(), Some(1), 25)]);
+    run.checkpoint();
+    run.process(&[("Z".to_string(), Some(1), 48), ("b".to_string(), Some(1), 49)]);
     let mut sorted = numbers.clone();
     sorted.sort();
     // The short keys, each shorter than the part cut off, list nothing of themselves.
-    let row = |first: &str, names: &[String]| format!(",{}, | {first} | {}", names.join(","), names.len() + 2);
-    assert_eq!(run.result["0"], row("", &sorted));
+    let row = |first: &str| format!(",{}, | {first} | {}", sorted.join(","), sorted.len() + 2);
+    assert_eq!(run.result["0"], row(""));
     // A changing member stays where it was.
-    run.process(&[(format!("{long}00"), Some(2), 26)]);
-    assert_eq!(run.result["0"], row("", &sorted));
+    run.process(&[(key("00"), Some(2), 50)]);
+    assert_eq!(run.result["0"], row(""));
 }
 
 /// The extremes of values too long for a store key, alike as far as one holds them, as
