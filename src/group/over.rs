@@ -36,6 +36,9 @@ use std::collections::{BTreeMap, HashMap};
 /// the row, and those sharing those bytes are put in their own order as they are read.
 const LONG_VALUE: usize = 32 * 1024;
 
+/// How many bytes of long members sharing their first [`LONG_VALUE`] are sorted at a time.
+const LONG_SORTED_BYTES: usize = 1024 * 1024;
+
 /// The most a group's members may take, as they are stored, while the group holds them.
 const SMALL_GROUP_BYTES: usize = 8 * 1024;
 
@@ -515,41 +518,79 @@ fn member_row(key: &[u8], row: Vec<u8>) -> Vec<u8> {
 }
 
 /// Give `add` each row of the group whose members' rows start with `prefix`, in upstream
-/// key order, and return how many there are. Long keys sharing the bytes a store key holds
-/// are in the order of their hashes there, so those are gathered and sorted.
+/// key order, and return how many there are.
 fn read_rows(
     store: &StateStore,
     table: &str,
     prefix: &[u8],
     mut add: impl FnMut(Vec<u8>) -> Result<()>,
 ) -> Result<u64> {
+    let end = after(prefix);
+    let mut from = prefix.to_vec();
     let mut read = 0;
-    // The long keys sharing their first bytes, gathered until those bytes change.
-    let mut shared: Vec<u8> = Vec::new();
-    let mut long: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let sorted = |long: &mut Vec<(Vec<u8>, Vec<u8>)>, add: &mut dyn FnMut(Vec<u8>) -> Result<()>| {
-        long.sort_unstable();
-        long.drain(..).try_for_each(|(_, row)| add(row))
-    };
-    for row in store.cursor_ranged(table, prefix, Some(&after(prefix)))? {
-        let (key, row) = row?;
-        read += 1;
-        let suffix = &key[prefix.len()..];
-        if suffix.len() <= LONG_VALUE {
-            sorted(&mut long, &mut add)?;
+    loop {
+        // Up to the next long key, the store's order is the keys' own.
+        let mut long = None;
+        for row in store.cursor_ranged(table, &from, Some(&end))? {
+            let (key, row) = row?;
+            if key.len() - prefix.len() > LONG_VALUE {
+                long = Some(key[..prefix.len() + LONG_VALUE].to_vec());
+                break;
+            }
             add(row)?;
-            continue;
+            read += 1;
         }
-        if suffix[..LONG_VALUE] != shared[..] {
-            sorted(&mut long, &mut add)?;
-            shared = suffix[..LONG_VALUE].to_vec();
-        }
-        let mut rest = row.as_slice();
-        let key = read_bytes(&mut rest)?;
-        long.push((key, rest.to_vec()));
+        let Some(shared) = long else {
+            return Ok(read);
+        };
+        read += read_long_rows(store, table, &shared, &mut add)?;
+        from = after(&shared);
     }
-    sorted(&mut long, &mut add)?;
-    Ok(read)
+}
+
+/// [`read_rows`] for the long keys under `shared`, the bytes of a store key they have in
+/// common: there they are in the order of their hashes. Each pass over them takes the next
+/// [`LONG_SORTED_BYTES`] in their own order, so however many there are, that much of them
+/// is held.
+fn read_long_rows(
+    store: &StateStore,
+    table: &str,
+    shared: &[u8],
+    add: &mut impl FnMut(Vec<u8>) -> Result<()>,
+) -> Result<u64> {
+    let end = after(shared);
+    let mut read = 0;
+    // The last key given.
+    let mut given: Option<Vec<u8>> = None;
+    loop {
+        // The smallest keys after it, and their rows.
+        let mut next = BTreeMap::new();
+        let mut bytes = 0;
+        for row in store.cursor_ranged(table, shared, Some(&end))? {
+            let (at, row) = row?;
+            // A short key that is those bytes and no more comes before them all.
+            if at.len() == shared.len() {
+                continue;
+            }
+            let mut rest = row.as_slice();
+            let key = read_bytes(&mut rest)?;
+            if given.as_ref().is_some_and(|given| key <= *given) {
+                continue;
+            }
+            bytes += stored_size(&key, rest);
+            next.insert(key, rest.to_vec());
+            while bytes > LONG_SORTED_BYTES && next.len() > 1 {
+                let (key, row) = next.pop_last().expect("more than one");
+                bytes -= stored_size(&key, &row);
+            }
+        }
+        let Some((last, _)) = next.last_key_value() else {
+            return Ok(read);
+        };
+        given = Some(last.clone());
+        read += next.len() as u64;
+        next.into_values().try_for_each(&mut *add)?;
+    }
 }
 
 /// Groups being evaluated from their members. Rows of one group after another gather until

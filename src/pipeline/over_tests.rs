@@ -447,7 +447,9 @@ async fn long_keys_that_start_alike_keep_their_order() {
     );
     let mut run = Run::new(&query, 1_000_000).await;
     let long = "a".repeat(33_000);
-    for (now, n) in [5, 2, 7, 0, 6, 1, 4, 3].into_iter().enumerate() {
+    // More than are sorted at a time, in no order, among short keys on both sides.
+    let numbers: Vec<String> = (0..24).map(|i| format!("{:02}", (i * 17) % 24)).collect();
+    for (now, n) in numbers.iter().enumerate() {
         run.process(&[(format!("{long}{n}"), Some(1), now as i64)]);
         run.checkpoint();
         assert_eq!(
@@ -456,9 +458,15 @@ async fn long_keys_that_start_alike_keep_their_order() {
             "each long member is past what a group holds"
         );
     }
-    // A short key sorting among them, and one of them changing.
-    run.process(&[("b".to_string(), Some(1), 8), (format!("{long}3"), Some(2), 9)]);
-    assert_eq!(run.result["0"], "0,1,2,3,4,5,6,7, | 0 | 9");
+    run.process(&[("Z".to_string(), Some(1), 24), ("b".to_string(), Some(1), 25)]);
+    let mut sorted = numbers.clone();
+    sorted.sort();
+    // The short keys, each shorter than the part cut off, list nothing of themselves.
+    let row = |first: &str, names: &[String]| format!(",{}, | {first} | {}", names.join(","), names.len() + 2);
+    assert_eq!(run.result["0"], row("", &sorted));
+    // A changing member stays where it was.
+    run.process(&[(format!("{long}00"), Some(2), 26)]);
+    assert_eq!(run.result["0"], row("", &sorted));
 }
 
 /// The extremes of values too long for a store key, alike as far as one holds them, as
