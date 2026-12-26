@@ -962,3 +962,472 @@ mod profiles {
         }
     }
 }
+
+/// A job that merges a join of changing results into `snap`, whose `b` is NOT NULL.
+/// `INSERT` and `UPDATE` write what `insert` and `update` say. `windowed` joins two
+/// windowed totals of one source, so that one key has several due timers on each side.
+fn not_null_job(windowed: bool, insert: &str, update: &str) -> String {
+    let views = if windowed {
+        "CREATE VIEW l AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(v) AS n FROM events GROUP BY k, w;
+         CREATE VIEW r AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+         CREATE VIEW ls AS SELECT k, SUM(n) AS a FROM l GROUP BY k;
+         CREATE VIEW rs AS SELECT k, SUM(n) AS b FROM r GROUP BY k;"
+    } else {
+        "CREATE VIEW ls AS SELECT k, COUNT(*) AS a FROM events GROUP BY k;
+         CREATE VIEW rs AS SELECT k, SUM(v) AS b FROM events WHERE v > 1 GROUP BY k;"
+    };
+    format!(
+        "{SOURCE}
+         CREATE TABLE out (action STRING) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE STATE TABLE snap (k STRING, a BIGINT, b BIGINT NOT NULL, PRIMARY KEY (k));
+         {views}
+         CREATE VIEW cur AS SELECT ls.k, ls.a, rs.b FROM ls LEFT JOIN rs ON rs.k = ls.k;
+         CREATE VIEW applied AS MERGE INTO snap AS t USING cur AS s ON t.k = s.k
+           WHEN MATCHED THEN UPDATE SET a = s.a, b = {update}
+           WHEN NOT MATCHED THEN INSERT (k, a, b) VALUES (s.k, s.a, {insert})
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         INSERT INTO out SELECT r.action FROM applied r;"
+    )
+}
+
+/// The job must be refused before it runs. Were it accepted, `batches` (in chunks of one
+/// timer where `split`) show what the missing side then does to it.
+async fn assert_missing_side_refused(script: &str, split: bool, batches: &[&[(&str, i64, i64)]]) {
+    match pipeline(script).await {
+        Err(e) => {
+            let message = format!("{e:#}");
+            assert!(message.contains("column b of snap is NOT NULL"), "{message}");
+        }
+        Ok(mut pipeline) => {
+            if split {
+                pipeline.set_chunk_keys(1);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            for batch in batches {
+                if let Err(e) = pipeline.process(rows(batch), &mut store) {
+                    panic!("accepted, and then: {e:#}");
+                }
+                if split && let Err(e) = crate::windows::try_advance(&mut pipeline, i64::MAX, &mut store) {
+                    panic!("accepted, and then: {e:#}");
+                }
+            }
+            panic!("accepted, and ran without the NULL");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_merge_that_inserts_a_missing_side_s_null_is_refused() {
+    let script = not_null_job(false, "s.b", "0");
+    assert_missing_side_refused(&script, false, &[&[("a", 1, MIN)]]).await;
+}
+
+#[tokio::test]
+async fn a_merge_that_updates_to_a_missing_side_s_null_is_refused() {
+    let script = not_null_job(false, "0", "s.b");
+    assert_missing_side_refused(&script, false, &[&[("a", 1, MIN)], &[("a", 1, 2 * MIN)]]).await;
+}
+
+/// Every key is on both sides, but its timers are split between chunks.
+#[tokio::test]
+async fn a_merge_that_inserts_a_split_key_s_missing_side_is_refused() {
+    let script = not_null_job(true, "s.b", "0");
+    assert_missing_side_refused(&script, true, &[&[("a", 1, 1000), ("a", 1, 2000), ("a", 1, 3000)]]).await;
+}
+
+#[tokio::test]
+async fn a_merge_that_updates_to_a_split_key_s_missing_side_is_refused() {
+    let script = not_null_job(true, "0", "s.b");
+    assert_missing_side_refused(&script, true, &[&[("a", 1, 1000), ("a", 1, 2000), ("a", 1, 3000)]]).await;
+}
+
+/// Three sides of one key, merged into `snap`, whose `b` is NOT NULL and `a` is not:
+/// `ls` is each key's count, `rs` its sum of values above 1 as `b`, `ts` its count of
+/// values above 2 as `c`. `join` joins the others to `ls`; `clauses` are the MERGE's.
+fn guarded_job(join: &str, clauses: &str) -> String {
+    format!(
+        "{SOURCE}
+         CREATE TABLE out (action STRING) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE STATE TABLE snap (k STRING, a BIGINT, b BIGINT NOT NULL, PRIMARY KEY (k));
+         CREATE VIEW ls AS SELECT k, COUNT(*) AS a FROM events GROUP BY k;
+         CREATE VIEW rs AS SELECT k, SUM(v) AS b FROM events WHERE v > 1 GROUP BY k;
+         CREATE VIEW ts AS SELECT k, COUNT(*) AS c FROM events WHERE v > 2 GROUP BY k;
+         CREATE VIEW cur AS SELECT ls.k, ls.a, rs.b, ts.c FROM ls {join} rs ON rs.k = ls.k {join} ts ON ts.k = ls.k;
+         CREATE VIEW applied AS MERGE INTO snap AS t USING cur AS s ON t.k = s.k
+           {clauses}
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         INSERT INTO out SELECT r.action FROM applied r;"
+    )
+}
+
+const INSERT_ZERO: &str = "WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, 0)";
+
+/// Events whose rows reach each side's absence, its arrival, and an update of each.
+const ARRIVALS: &[&[(&str, i64, i64)]] = &[
+    &[("a", 1, MIN), ("b", 5, MIN)],
+    &[("a", 1, 2 * MIN), ("b", 1, 2 * MIN)],
+    &[("a", 2, 3 * MIN)],
+    &[("a", 4, 4 * MIN), ("c", 3, 4 * MIN)],
+];
+
+#[tokio::test]
+async fn a_merge_clause_that_cannot_write_a_missing_side_s_null_is_accepted_and_runs() {
+    let cases = [
+        // A clause that writes nothing while the side is missing.
+        "WHEN NOT MATCHED AND s.b IS NOT NULL THEN INSERT (k, b) VALUES (s.k, s.b)".to_string(),
+        format!("WHEN MATCHED AND s.b IS NOT NULL THEN UPDATE SET b = s.b {INSERT_ZERO}"),
+        format!("WHEN MATCHED AND s.b > 0 THEN UPDATE SET b = s.b {INSERT_ZERO}"),
+        format!("WHEN MATCHED AND s.b IS NULL THEN DO NOTHING WHEN MATCHED THEN UPDATE SET b = s.b {INSERT_ZERO}"),
+        format!("WHEN MATCHED AND s.b IS NULL THEN DELETE WHEN MATCHED THEN UPDATE SET b = s.b {INSERT_ZERO}"),
+        "WHEN NOT MATCHED AND s.b IS NULL THEN DO NOTHING WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, s.b)"
+            .to_string(),
+        // Values that hold one.
+        format!("WHEN MATCHED THEN UPDATE SET b = COALESCE(s.b, t.b) {INSERT_ZERO}"),
+        "WHEN MATCHED THEN UPDATE SET b = COALESCE(s.b, 0)
+         WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, COALESCE(s.b, s.c, s.a))"
+            .to_string(),
+        // A column that allows NULL, the first side's, and one an UPDATE leaves alone.
+        format!("WHEN MATCHED THEN UPDATE SET a = s.b, b = s.a {INSERT_ZERO}"),
+        format!("WHEN MATCHED THEN UPDATE SET a = s.c {INSERT_ZERO}"),
+        // The last assignment of a column is the one written.
+        format!("WHEN MATCHED THEN UPDATE SET b = s.b, b = 0 {INSERT_ZERO}"),
+        "WHEN NOT MATCHED THEN INSERT (k, b, b) VALUES (s.k, s.b, 0)".to_string(),
+        // One part of a condition is enough to rule the NULL out.
+        format!("WHEN MATCHED AND s.b > 0 AND t.a > 0 THEN UPDATE SET b = s.b {INSERT_ZERO}"),
+        "WHEN NOT MATCHED AND s.a > 0 AND s.b > 0 AND s.c > 0 THEN INSERT (k, b) VALUES (s.k, s.b + s.c)".to_string(),
+        // The default a refusal offers where only a condition leads to the NULL.
+        format!(
+            "WHEN MATCHED AND s.b IS NOT NULL THEN DO NOTHING
+             WHEN MATCHED THEN UPDATE SET b = COALESCE(t.a, 0) {INSERT_ZERO}"
+        ),
+    ];
+    for clauses in cases {
+        let script = guarded_job("LEFT JOIN", &clauses);
+        let mut pipeline = pipeline(&script)
+            .await
+            .unwrap_or_else(|e| panic!("refused: {clauses}\n=> {e:#}"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        for batch in ARRIVALS {
+            pipeline
+                .process(rows(batch), &mut store)
+                .unwrap_or_else(|e| panic!("{clauses}\n=> {e:#}"));
+        }
+    }
+}
+
+/// Accepted MERGEs over a key whose due timers are split between chunks, so that the join
+/// sees one side alone.
+#[tokio::test]
+async fn an_accepted_merge_runs_over_a_key_split_between_chunks() {
+    for (insert, update) in [("0", "COALESCE(s.b, t.b)"), ("COALESCE(s.b, 0)", "COALESCE(s.b, 0)")] {
+        let mut pipeline = pipeline(&not_null_job(true, insert, update)).await.unwrap();
+        pipeline.set_chunk_keys(1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let batch = [("a", 1, 1000), ("a", 1, 2000), ("a", 1, 3000)];
+        let mut out = text(&pipeline.process(rows(&batch), &mut store).unwrap());
+        out.extend(crate::windows::advance(&mut pipeline, i64::MAX, &mut store));
+        // One insert, and an update for each later row of the join that differs.
+        assert_eq!(
+            out,
+            ["insert", "update", "update", "update", "update", "update"],
+            "{update}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_inner_join_merges_each_side_s_value() {
+    let clauses = "WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, s.c)";
+    let mut pipeline = pipeline(&guarded_job("INNER JOIN", clauses)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    for batch in ARRIVALS {
+        pipeline.process(rows(batch), &mut store).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_merge_clause_that_would_write_a_missing_side_s_null_is_refused() {
+    for (clauses, expected) in [
+        // The clauses the other way round: the first takes every matched row.
+        (
+            format!("WHEN MATCHED THEN UPDATE SET b = s.b WHEN MATCHED AND s.b IS NULL THEN DO NOTHING {INSERT_ZERO}"),
+            "WHEN clause 1 (WHEN MATCHED ... THEN UPDATE) would write NULL to it while rs has no row",
+        ),
+        // The last assignment of a column is the one written.
+        (
+            format!("WHEN MATCHED THEN UPDATE SET b = 0, b = s.b {INSERT_ZERO}"),
+            "while rs has no row",
+        ),
+        (
+            "WHEN NOT MATCHED THEN INSERT (k, b, b) VALUES (s.k, 0, s.b)".to_string(),
+            "while rs has no row",
+        ),
+        // No part of the condition rules out the missing side.
+        (
+            "WHEN NOT MATCHED AND s.a > 0 AND s.c > 0 THEN INSERT (k, b) VALUES (s.k, s.b)".to_string(),
+            "while rs has no row",
+        ),
+        // A guard on one side does not cover another's value.
+        (
+            format!("WHEN MATCHED AND s.c IS NOT NULL THEN UPDATE SET b = s.b {INSERT_ZERO}"),
+            "while rs has no row",
+        ),
+        (
+            "WHEN NOT MATCHED AND s.b IS NOT NULL THEN INSERT (k, b) VALUES (s.k, s.c)".to_string(),
+            "while ts has no row",
+        ),
+        // Nothing is stored for an INSERT to keep.
+        (
+            "WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, COALESCE(s.b, t.b))".to_string(),
+            "WHEN clause 1 (WHEN NOT MATCHED ... THEN INSERT)",
+        ),
+        // A stored column that allows NULL may hold one.
+        (
+            format!("WHEN MATCHED THEN UPDATE SET b = COALESCE(s.b, t.a) {INSERT_ZERO}"),
+            "while rs has no row",
+        ),
+        // The condition leads to a NULL that the value does not read.
+        (
+            format!("WHEN MATCHED AND s.b IS NULL THEN UPDATE SET b = NULL {INSERT_ZERO}"),
+            "give the value a constant default, for example COALESCE(<the new value>, <constant>)",
+        ),
+        (
+            format!(
+                "WHEN MATCHED AND s.b IS NOT NULL THEN DO NOTHING WHEN MATCHED THEN UPDATE SET b = t.a {INSERT_ZERO}"
+            ),
+            "give the value a constant default",
+        ),
+        // A later clause is at fault, past one that is safe.
+        (
+            format!(
+                "WHEN MATCHED AND s.a > 1 THEN UPDATE SET b = COALESCE(s.b, 0)
+                 WHEN MATCHED THEN UPDATE SET b = s.b + 1 {INSERT_ZERO}"
+            ),
+            "WHEN clause 2 (WHEN MATCHED ... THEN UPDATE)",
+        ),
+        (
+            "WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, COALESCE(s.b, s.c))".to_string(),
+            // A SUM may be NULL where the absence leads to it, so `ts` alone does it.
+            "while ts has no row",
+        ),
+    ] {
+        let script = guarded_job("LEFT JOIN", &clauses);
+        let message = refusal(&script).await;
+        assert!(
+            message.contains("MERGE view applied: column b of snap is NOT NULL"),
+            "{message}"
+        );
+        assert!(message.contains(expected), "{clauses}\n=> {message}");
+    }
+}
+
+/// The column a source with event time carries for `EVENT_TIMESTAMP()` can be typed by
+/// name: the refusal of a clause that reads it is still a message.
+#[tokio::test]
+async fn a_refused_merge_that_names_the_event_time_column_is_an_error() {
+    let message = refusal(&guarded_job(
+        "LEFT JOIN",
+        "WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, COALESCE(__koral_event_time, s.b))",
+    ))
+    .await;
+    assert!(message.contains("column b of snap is NOT NULL"), "{message}");
+}
+
+/// The ways out are those that fit the clause at fault.
+#[tokio::test]
+async fn a_refused_merge_names_the_ways_out() {
+    let update = refusal(&guarded_job(
+        "LEFT JOIN",
+        &format!("WHEN MATCHED THEN UPDATE SET b = s.b {INSERT_ZERO}"),
+    ))
+    .await;
+    for part in [
+        "Use INNER JOIN",
+        "COALESCE(s.b, <value>)",
+        "keep the stored value with COALESCE(<the new value>, t.b)",
+        "add AND s.b IS NOT NULL to that clause's condition",
+        "drop NOT NULL from b of snap",
+        "needs a new --state-dir",
+    ] {
+        assert!(update.contains(part), "{part}: {update}");
+    }
+    let insert = refusal(&guarded_job(
+        "LEFT JOIN",
+        "WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, s.b)",
+    ))
+    .await;
+    assert!(insert.contains("COALESCE(s.b, <value>)"), "{insert}");
+    assert!(!insert.contains("stored value"), "{insert}");
+    // Where only a condition leads to the NULL, the value reads no missing column to name.
+    let led = refusal(&guarded_job(
+        "LEFT JOIN",
+        &format!("WHEN MATCHED AND s.b IS NULL THEN UPDATE SET b = NULL {INSERT_ZERO}"),
+    ))
+    .await;
+    assert!(led.contains("Use INNER JOIN"), "{led}");
+    assert!(!led.contains("IS NOT NULL to that"), "{led}");
+    // A function Koral knows nothing about needs its default around the whole of it.
+    let function = refusal(&guarded_job(
+        "LEFT JOIN",
+        "WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, array_element(make_array(s.a), COALESCE(s.b, 9)))",
+    ))
+    .await;
+    assert!(function.contains("COALESCE(array_element(...), <value>)"), "{function}");
+    // A side's key column has the first side's to stand for it.
+    let key = refusal(
+        &guarded_job(
+            "LEFT JOIN",
+            "WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, CHARACTER_LENGTH(s.rk))",
+        )
+        .replace("ls.a, rs.b,", "ls.a, rs.k AS rk, rs.b,"),
+    )
+    .await;
+    assert!(key.contains("rs.k is the join key: select ls.k instead."), "{key}");
+}
+
+/// An INSERT that leaves a NOT NULL column out writes NULL to it whatever the sides hold:
+/// that is the running job's check to find, as before.
+#[tokio::test]
+async fn a_column_an_insert_leaves_out_is_not_a_missing_side_s() {
+    for condition in ["s.b IS NULL", "s.b IS NOT NULL"] {
+        let clauses = format!("WHEN NOT MATCHED AND {condition} THEN INSERT (k, a) VALUES (s.k, s.a)");
+        let mut pipeline = pipeline(&guarded_job("LEFT JOIN", &clauses)).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let error = pipeline
+            .process(rows(&[("a", 1, MIN), ("b", 5, MIN)]), &mut store)
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert_eq!(
+            error.as_deref(),
+            Some("MERGE view applied: column b of snap is NOT NULL"),
+            "{condition}"
+        );
+    }
+}
+
+/// The job of the ticket, run against the broker.
+mod not_null {
+    use crate::join::not_null::{EVENTS, RUNS, input, run};
+    use crate::kafka::{broker, config, create_topic, read_all, topic};
+    use koral::kafka::Client;
+
+    /// Merge the join of two windowed totals into `snap` and write what the MERGE returns.
+    fn job(input: &str, output: &str, join: &str, not_null: &str, clauses: &str) -> String {
+        let b = broker();
+        format!(
+            "CREATE TABLE events (k STRING NOT NULL, v BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts - INTERVAL '30' DAY)
+               WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                     'scan.bounded.mode' = 'latest-offset');
+             CREATE TABLE out (k STRING, a BIGINT, b BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+             CREATE STATE TABLE snap (k STRING, a BIGINT, b BIGINT{not_null}, PRIMARY KEY (k));
+             CREATE VIEW l AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(v) AS n FROM events GROUP BY k, w;
+             CREATE VIEW r AS SELECT k, TUMBLE(INTERVAL '1' SECOND) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+             CREATE VIEW ls AS SELECT k, SUM(n) AS a FROM l GROUP BY k;
+             CREATE VIEW rs AS SELECT k, SUM(n) AS b FROM r GROUP BY k;
+             CREATE VIEW cur AS SELECT ls.k, ls.a, rs.b FROM ls {join} rs ON rs.k = ls.k;
+             CREATE VIEW applied AS MERGE INTO snap AS t USING cur AS s ON t.k = s.k
+               {clauses}
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.new.k, r.new.a, r.new.b FROM applied r WHERE r.action <> 'none';"
+        )
+    }
+
+    const PLAIN: &str = "WHEN MATCHED THEN UPDATE SET a = s.a, b = s.b
+        WHEN NOT MATCHED THEN INSERT (k, a, b) VALUES (s.k, s.a, s.b)";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_merge_of_a_left_join_is_refused_before_the_job_starts() {
+        let client = Client::new(&broker());
+        let input = input(&client, "merge-not-null-in").await;
+        let out = topic("merge-not-null-refused");
+        create_topic(&out, 1).await;
+        for (clauses, clause) in [
+            (PLAIN, "WHEN clause 1 (WHEN MATCHED ... THEN UPDATE)"),
+            (
+                "WHEN NOT MATCHED THEN INSERT (k, a, b) VALUES (s.k, s.a, s.b)",
+                "WHEN clause 1 (WHEN NOT MATCHED ... THEN INSERT)",
+            ),
+        ] {
+            let script = job(&input, &out, "LEFT JOIN", " NOT NULL", clauses);
+            let error = format!("{:#}", run(&script).await.expect_err("refused"));
+            for part in [
+                "column b of snap is NOT NULL",
+                clause,
+                "while rs has no row",
+                "INNER JOIN",
+            ] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+        }
+        assert!(read_all(&client, &out).await.is_empty());
+    }
+
+    /// Dropping NOT NULL from a state table's column, which the message offers, changes
+    /// what was stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_not_null_from_a_stored_state_table_needs_a_new_state_directory() {
+        let client = Client::new(&broker());
+        let input = input(&client, "merge-not-null-in").await;
+        let out = topic("merge-not-null-dropped");
+        create_topic(&out, 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let inner = |not_null| job(&input, &out, "INNER JOIN", not_null, PLAIN);
+        let first = koral::plan(&inner(" NOT NULL")).await.unwrap();
+        koral::run(first, &config(dir.path(), 100), stopped.clone())
+            .await
+            .unwrap();
+        let changed = koral::plan(&inner("")).await.unwrap();
+        let error = koral::run(changed, &config(dir.path(), 100), stopped)
+            .await
+            .expect_err("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("needs a new state directory"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_accepted_merges_run_whichever_side_arrives_first() {
+        let client = Client::new(&broker());
+        let input = input(&client, "merge-not-null-in").await;
+        for (name, join, not_null, clauses) in [
+            ("inner", "INNER JOIN", " NOT NULL", PLAIN),
+            (
+                "coalesce",
+                "LEFT JOIN",
+                " NOT NULL",
+                "WHEN MATCHED THEN UPDATE SET a = s.a, b = COALESCE(s.b, t.b)
+                 WHEN NOT MATCHED THEN INSERT (k, a, b) VALUES (s.k, s.a, COALESCE(s.b, 0))",
+            ),
+            (
+                "condition",
+                "LEFT JOIN",
+                " NOT NULL",
+                "WHEN MATCHED AND s.b IS NOT NULL THEN UPDATE SET a = s.a, b = s.b
+                 WHEN NOT MATCHED AND s.b IS NOT NULL THEN INSERT (k, a, b) VALUES (s.k, s.a, s.b)",
+            ),
+            ("nullable", "LEFT JOIN", "", PLAIN),
+        ] {
+            for i in 0..RUNS {
+                let out = topic(&format!("merge-not-null-{name}"));
+                create_topic(&out, 1).await;
+                run(&job(&input, &out, join, not_null, clauses))
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}, run {i}: {e:#}"));
+                let last = read_all(&client, &out).await.pop().expect("a row");
+                assert_eq!(
+                    last,
+                    serde_json::json!({"k": "only", "a": EVENTS, "b": EVENTS}),
+                    "{name}, run {i}"
+                );
+            }
+        }
+    }
+}
