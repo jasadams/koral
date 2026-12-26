@@ -8,7 +8,8 @@
 //! no channel, so a checkpoint's barriers could not reach it: when one is pending, the
 //! instance parks the step between chunks, reads every channel up to its barrier into the
 //! same queue, and cuts the checkpoint with the queue stored. After the commit it resumes
-//! the step and then runs the queue (see [`super::stash`]).
+//! the step and then runs the queue (see [`super::stash`]). What the step's last chunk left
+//! of an `UNNEST` is stored too, and the resumed step runs it first.
 
 use super::valve::Valve;
 use super::{Ack, Control, Event, Exchange, Item, Report, Wires, emit, flush, hand, send_on, stash};
@@ -95,8 +96,6 @@ struct Run {
     /// Those of them whose message has changed since: what is left of a batch that
     /// stopped part way.
     changed: BTreeSet<u64>,
-    /// The last checkpoint stored a parked step's rest ([`STEP_REST`]).
-    step_rest: bool,
     /// The entries the checkpoint last cut wrote: once it completes they are in the store
     /// and leave memory.
     written: Vec<u64>,
@@ -113,26 +112,29 @@ struct Run {
 
 impl KeyedInstance {
     pub(crate) fn run(&mut self) -> Result<Report> {
-        let mut stored = std::mem::take(&mut self.stash);
-        let step_rest = stored.contains(&STEP_REST);
-        if step_rest {
-            stored.retain(|seq| *seq != STEP_REST);
+        let stored: BTreeSet<u64> = std::mem::take(&mut self.stash).into_iter().collect();
+        if stored.contains(&STEP_REST) {
             let Msg::Resume(parts) = self.load(STEP_REST)? else {
                 bail!("a checkpoint's rest of a step is not rows to resume");
             };
             self.segment.restore_step_rest(parts);
+            self.wires.point("restored-step-rest")?;
         }
-        let stash: VecDeque<(u64, Entry)> = stored.into_iter().map(|seq| (seq, Entry::Stored { rows: 0 })).collect();
+        let stash: VecDeque<(u64, Entry)> = stored
+            .iter()
+            .copied()
+            .filter(|seq| *seq != STEP_REST)
+            .map(|seq| (seq, Entry::Stored { rows: 0 }))
+            .collect();
         let mut run = Run {
             valve: Valve::new(self.inputs.len(), self.start),
             seen: self.start,
             blocked: vec![false; self.inputs.len()],
             closed: vec![false; self.inputs.len()],
             barrier: None,
-            stored: stash.iter().map(|(seq, _)| *seq).collect(),
+            stored,
             written: Vec::new(),
             changed: BTreeSet::new(),
-            step_rest,
             next_seq: stash.back().map_or(0, |(seq, _)| seq + 1),
             stash,
             cut_epoch: 0,
@@ -479,13 +481,20 @@ impl KeyedInstance {
         let Some(stopped) = self.segment.take_stopped() else {
             return Ok(());
         };
-        // The store may hold the whole message under this number: it is written again.
-        run.changed.insert(seq);
-        run.written.retain(|written| *written != seq);
-        let rest = Msg::Resume(stopped.parts);
-        run.stash.push_front((seq, Entry::Live(Box::new(rest))));
+        if !stopped.parts.is_empty() {
+            // The store may hold the whole message under this number: it is written again.
+            run.changed.insert(seq);
+            run.written.retain(|written| *written != seq);
+            let rest = Msg::Resume(stopped.parts);
+            run.stash.push_front((seq, Entry::Live(Box::new(rest))));
+        }
+        // What runs before the step is the step's to run, as what one of its chunks leaves.
+        let first = !stopped.first.is_empty();
+        if first {
+            self.segment.restore_step_rest(stopped.first);
+        }
         if let Some(watermark) = stopped.watermark
-            && self.segment.begin_step(watermark, None, &mut self.store)?.is_some()
+            && (self.segment.begin_step(watermark, None, &mut self.store)?.is_some() || first)
         {
             self.run_step(watermark, run)?;
         }
@@ -872,7 +881,18 @@ impl KeyedInstance {
         meta.push((parked_key, vec![u8::from(parked.is_some())]));
         // What is queued is stored: new entries are written, and those that were run since
         // the last checkpoint are removed.
-        let queued: BTreeSet<u64> = run.stash.iter().map(|(seq, _)| *seq).collect();
+        let mut queued: BTreeSet<u64> = run.stash.iter().map(|(seq, _)| *seq).collect();
+        // So is what a parked step had left of an UNNEST, under its own number.
+        if let Some(stopped) = self.segment.take_stopped() {
+            let message = Msg::Resume(stopped.parts);
+            meta.push((
+                format!("{}{STEP_REST:020}", self.stash_prefix),
+                stash::encode(&message)?,
+            ));
+            let Msg::Resume(parts) = message else { unreachable!() };
+            self.segment.restore_step_rest(parts);
+            queued.insert(STEP_REST);
+        }
         run.report.largest_stash = run
             .report
             .largest_stash
@@ -901,21 +921,11 @@ impl KeyedInstance {
                 run.written.push(*seq);
             }
         }
-        let mut removed: Vec<String> = run
+        let removed: Vec<String> = run
             .stored
             .difference(&queued)
             .map(|seq| format!("{}{seq:020}", self.stash_prefix))
             .collect();
-        let rest_key = format!("{}{STEP_REST:020}", self.stash_prefix);
-        if let Some(stopped) = self.segment.take_stopped() {
-            let message = Msg::Resume(stopped.parts);
-            meta.push((rest_key, stash::encode(&message)?));
-            let Msg::Resume(parts) = message else { unreachable!() };
-            self.segment.restore_step_rest(parts);
-            run.step_rest = true;
-        } else if std::mem::take(&mut run.step_rest) {
-            removed.push(rest_key);
-        }
         run.stored = queued;
         run.changed.clear();
         self.segment.forget_logged();
@@ -1041,7 +1051,6 @@ mod tests {
             stored: BTreeSet::new(),
             written: Vec::new(),
             changed: BTreeSet::new(),
-            step_rest: false,
             next_seq: 0,
             stash: VecDeque::new(),
             cut_epoch: 0,

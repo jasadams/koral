@@ -7,6 +7,9 @@
 //! rows are judged against (the valve's, as it stood when the message was read) and
 //! watermark advances are entries of their own, so replaying the stash after the step
 //! resumes gives what the uninterrupted run would have done.
+//!
+//! A step parked between two pieces of an `UNNEST` stores what is left of them in the same
+//! form, apart from the queue: the resumed step runs it before anything else.
 
 use crate::codec::{get_batch, get_i64, get_i64s, put_batch, put_i64, put_i64s, take};
 use crate::group::Updates;

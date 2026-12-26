@@ -1,5 +1,5 @@
-//! A step, a one-batch step and an `UNNEST` (in an input batch or in a step) are each cut
-//! into pieces. A job ended or killed between two of them ends with an uninterrupted run's rows, for a GROUP BY, a join side,
+//! A step, a one-batch step and an `UNNEST` (in an input batch, in a step, or in a close a
+//! batch makes) are each cut into pieces. A job ended or killed between two of them ends with an uninterrupted run's rows, for a GROUP BY, a join side,
 //! a HAVING and a MERGE.
 //!
 //! The kill is a SIGKILL of this test binary, re-run as the job's process.
@@ -58,6 +58,20 @@ enum Input {
     /// The same stage with a window before the `UNNEST`: the lists are what a step's one
     /// chunk closes, and it stops between pieces more than once.
     StepUnnest,
+    /// The same, with a list a second and no allowed lateness, so each list's row closes the
+    /// window before it in the middle of a batch.
+    CloseUnnest,
+}
+
+impl Input {
+    fn unnests(self) -> bool {
+        matches!(self, Input::Unnest | Input::StepUnnest | Input::CloseUnnest)
+    }
+
+    /// Whether its pieces are what a stopped step's chunk leaves.
+    fn steps_unnest(self) -> bool {
+        matches!(self, Input::StepUnnest | Input::CloseUnnest)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +82,13 @@ enum Query {
     Merge,
 }
 
+const INPUTS: [Input; 5] = [
+    Input::OneKey,
+    Input::OneBatch,
+    Input::Unnest,
+    Input::StepUnnest,
+    Input::CloseUnnest,
+];
 const QUERIES: [Query; 4] = [Query::GroupBy, Query::JoinSide, Query::Having, Query::Merge];
 
 async fn produce(input: Input, size: Size) -> String {
@@ -81,11 +102,14 @@ async fn produce(input: Input, size: Size) -> String {
         Input::OneBatch => (0..size.windows)
             .map(|i| format!(r#"{{"k":"x{}-{i}","ts":{}}}"#, i % 3, DAY0 + i as i64 * 1_000))
             .collect(),
-        Input::Unnest | Input::StepUnnest => size
+        Input::Unnest | Input::StepUnnest | Input::CloseUnnest => size
             .lists
             .iter()
             .enumerate()
-            .map(|(i, n)| format!(r#"{{"k":"k{i}","n":{n},"ts":{DAY0}}}"#))
+            .map(|(i, n)| {
+                let apart = if input == Input::CloseUnnest { 1_000 } else { 0 };
+                format!(r#"{{"k":"k{i}","n":{n},"ts":{}}}"#, DAY0 + i as i64 * apart)
+            })
             .collect(),
     };
     let records: Vec<Record> = values
@@ -106,11 +130,13 @@ async fn produce(input: Input, size: Size) -> String {
 /// The job's script, writing `(id, v)` to `output`.
 fn script(input: Input, query: Query, events: &str, output: &str) -> String {
     let columns = match input {
-        Input::Unnest | Input::StepUnnest => "k STRING NOT NULL, n BIGINT NOT NULL",
+        Input::Unnest | Input::StepUnnest | Input::CloseUnnest => "k STRING NOT NULL, n BIGINT NOT NULL",
         _ => "k STRING NOT NULL",
     };
+    // How far behind the watermark stays: with no lateness, windows close as rows arrive.
+    let late = if input == Input::CloseUnnest { 0 } else { 365 };
     let tables = format!(
-        "CREATE TABLE events ({columns}, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '365' DAY)
+        "CREATE TABLE events ({columns}, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '{late}' DAY)
            WITH ('connector' = 'kafka', 'topic' = '{events}', 'format' = 'json',
                  'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
                  'scan.bounded.mode' = 'latest-offset');
@@ -131,7 +157,7 @@ fn script(input: Input, query: Query, events: &str, output: &str) -> String {
              CREATE VIEW r AS SELECT SUBSTR(k, 1, 2) AS id, n FROM f;"
             .to_string(),
         // The MERGE before the `UNNEST` and the lookup after it hold them in one stage.
-        Input::Unnest | Input::StepUnnest => {
+        Input::Unnest | Input::StepUnnest | Input::CloseUnnest => {
             let lists = if input == Input::Unnest {
                 "CREATE VIEW l AS SELECT f.source.k AS k, f.source.n AS n FROM first f;"
             } else {
@@ -154,17 +180,17 @@ fn script(input: Input, query: Query, events: &str, output: &str) -> String {
     // A continuously updated GROUP BY cannot be followed by the lookup that holds the stage
     // together, so behind an `UNNEST` the GROUP BY and the HAVING are over windows.
     let result = match (input, query) {
-        (Input::Unnest | Input::StepUnnest, Query::GroupBy) => {
+        (Input::Unnest | Input::StepUnnest | Input::CloseUnnest, Query::GroupBy) => {
             "CREATE VIEW w AS SELECT id, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(n) AS v FROM r GROUP BY id, w;
              CREATE VIEW res AS SELECT id, v FROM w;"
         }
-        (Input::Unnest | Input::StepUnnest, Query::Having) => {
+        (Input::Unnest | Input::StepUnnest | Input::CloseUnnest, Query::Having) => {
             "CREATE VIEW w AS SELECT id, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(n) AS v FROM r
                GROUP BY id, w HAVING SUM(n) > 0;
              CREATE VIEW res AS SELECT id, v FROM w;"
         }
         // Each element merged by itself, in the UNNEST's stage.
-        (Input::Unnest | Input::StepUnnest, _) => "CREATE VIEW res AS SELECT id, n AS v FROM r;",
+        (Input::Unnest | Input::StepUnnest | Input::CloseUnnest, _) => "CREATE VIEW res AS SELECT id, n AS v FROM r;",
         (_, Query::GroupBy | Query::Merge) => "CREATE VIEW res AS SELECT id, SUM(n) AS v FROM r GROUP BY id;",
         (_, Query::JoinSide) => {
             "CREATE VIEW a AS SELECT id, SUM(n) AS s FROM r GROUP BY id;
@@ -194,7 +220,7 @@ fn expected(input: Input, query: Query, size: Size) -> BTreeMap<String, Option<i
         Input::OneBatch => (0..3)
             .map(|i| (format!("x{i}"), (size.windows as i64 + 2 - i) / 3))
             .collect(),
-        Input::Unnest | Input::StepUnnest => size
+        Input::Unnest | Input::StepUnnest | Input::CloseUnnest => size
             .lists
             .iter()
             .enumerate()
@@ -242,8 +268,17 @@ static SEEN: AtomicUsize = AtomicUsize::new(0);
 /// Set when a run was ended on a checkpoint holding input not yet run.
 static STASHED: AtomicBool = AtomicBool::new(false);
 
+/// Set when a run restored what a parked step had left of an `UNNEST`.
+static RESTORED: AtomicBool = AtomicBool::new(false);
+
+/// Where a run says it restored such a rest.
+const RESTORE: &str = "restored-step-rest";
+
 /// Hold the job at the second checkpoint of a run that holds work, between two pieces.
 fn hold(point: &str) -> anyhow::Result<()> {
+    if point == RESTORE {
+        RESTORED.store(true, Ordering::SeqCst);
+    }
     if holds_work(point) && SEEN.fetch_add(1, Ordering::SeqCst) == 1 {
         if point == "stashed" {
             STASHED.store(true, Ordering::SeqCst);
@@ -259,11 +294,14 @@ struct Cuts {
     times: usize,
     /// A cut left input in the checkpoint: the rest of a batch that stopped.
     stashed: bool,
+    /// A later run restored what a parked step had left of an `UNNEST`.
+    restored: bool,
 }
 
 /// Run the job, ending it between pieces over and over until it finishes.
 async fn run_ended(script: &str, dir: &Path) -> Cuts {
     STASHED.store(false, Ordering::SeqCst);
+    RESTORED.store(false, Ordering::SeqCst);
     let mut settings = settings(dir);
     settings.hook = Some(hold);
     let mut ended = 0;
@@ -284,6 +322,7 @@ async fn run_ended(script: &str, dir: &Path) -> Cuts {
             return Cuts {
                 times: ended,
                 stashed: STASHED.load(Ordering::SeqCst),
+                restored: RESTORED.load(Ordering::SeqCst),
             };
         }
         running.abort();
@@ -296,11 +335,19 @@ async fn run_ended(script: &str, dir: &Path) -> Cuts {
 /// In the child: say a checkpoint holds work, and wait to be killed.
 fn mark_and_wait(point: &str) -> anyhow::Result<()> {
     static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if point == RESTORE {
+        std::fs::write(restored_marker(), point)?;
+    }
     if holds_work(point) && SEEN.fetch_add(1, Ordering::SeqCst) == 1 {
         std::fs::write(std::env::var_os(MARKER).expect("a marker"), point)?;
         std::thread::sleep(Duration::from_secs(600));
     }
     Ok(())
+}
+
+/// The file a child leaves when it restored a step's rest.
+fn restored_marker() -> std::path::PathBuf {
+    Path::new(&std::env::var_os(MARKER).expect("a marker")).with_extension("restored")
 }
 
 async fn run_child(dir: &Path) {
@@ -331,6 +378,7 @@ async fn run_killed(script: &str, dir: &Path) -> Cuts {
     let mut cuts = Cuts {
         times: 0,
         stashed: false,
+        restored: false,
     };
     loop {
         let _ = std::fs::remove_file(&marker);
@@ -359,6 +407,7 @@ async fn run_killed(script: &str, dir: &Path) -> Cuts {
         match status {
             Some(status) => {
                 assert!(status.success(), "the child failed: {status:?}");
+                cuts.restored = marker.with_extension("restored").exists();
                 return cuts;
             }
             None => {
@@ -375,12 +424,12 @@ async fn run_killed(script: &str, dir: &Path) -> Cuts {
 /// between pieces.
 async fn check(kill: bool) {
     let client = Client::new(&broker());
-    for input in [Input::OneKey, Input::OneBatch, Input::Unnest, Input::StepUnnest] {
+    for input in INPUTS {
         let events = produce(input, SMALL).await;
         for query in QUERIES {
             // A join of results cannot read a state table, so no join side has an `UNNEST`
             // in a stage that stops.
-            if matches!(input, Input::Unnest | Input::StepUnnest) && matches!(query, Query::JoinSide) {
+            if input.unnests() && matches!(query, Query::JoinSide) {
                 continue;
             }
             let what = format!("{input:?} {query:?}, killed: {kill}");
@@ -410,6 +459,10 @@ async fn check(kill: bool) {
                 input != Input::Unnest || cuts.stashed,
                 "{what}: never ended between two pieces of a batch"
             );
+            assert!(
+                !input.steps_unnest() || cuts.restored,
+                "{what}: no restart found a step's rest in the checkpoint"
+            );
             assert_eq!(last_values(&client, &output).await, want, "{what}");
         }
     }
@@ -436,7 +489,7 @@ async fn a_job_killed_between_pieces_ends_with_an_uninterrupted_run_s_rows() {
 async fn work_far_larger_than_the_cache_stays_within_the_bound() {
     const BOUNDED: usize = 10_000;
     let client = Client::new(&broker());
-    for input in [Input::OneKey, Input::OneBatch, Input::Unnest, Input::StepUnnest] {
+    for input in INPUTS {
         let events = produce(input, LARGE).await;
         let want = expected(input, Query::GroupBy, LARGE);
         for cache in [BOUNDED, 10_000_000] {

@@ -830,6 +830,9 @@ async fn rows_unnest_makes_of_windows_are_cut_ahead_of_a_group_by_on_their_key()
             running.abort();
             let _ = running.await;
             settings.hook = None;
+            // The windows' stage, with rows of its UNNEST stored, is rebuilt at another number
+            // of instances.
+            settings.cores = 2;
         }
         let job = koral::plan(&script).await.unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);

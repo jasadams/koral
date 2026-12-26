@@ -961,10 +961,11 @@ impl Pipeline {
 
     /// Take in a message the stage before this pipeline sent. What reaches the sink comes back.
     pub fn receive(&mut self, message: Msg, store: &mut StateStore) -> Result<Vec<Changes>> {
-        // A batch of rows may stop part way (at a large close, where a step can run in
-        // chunks, or between two pieces of an `UNNEST`); the instance then takes it with
+        // A batch of rows may stop part way (at a close that a step is to make in chunks,
+        // or between two pieces of an `UNNEST`); the instance then takes it with
         // [`Self::take_stopped`].
         self.stages[0].may_stop = matches!(message, Msg::Rows(_) | Msg::Resume { .. });
+        self.stages[0].unnested = 0;
         let changes = self.feed(None, message, store)?;
         self.stages[0].may_stop = false;
         self.assert_watermarks();
@@ -978,7 +979,11 @@ impl Pipeline {
 
     /// Give back what a parked step had left, which its next chunk runs first.
     pub(crate) fn restore_step_rest(&mut self, parts: Vec<crate::pipeline::Part>) {
-        self.stages[0].stopped = Some(crate::pipeline::Stopped { watermark: None, parts });
+        self.stages[0].stopped = Some(crate::pipeline::Stopped {
+            watermark: None,
+            first: Vec::new(),
+            parts,
+        });
     }
 
     /// What the first stage that stopped has left, and which stage that is.

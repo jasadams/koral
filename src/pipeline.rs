@@ -222,12 +222,14 @@ impl Op {
     }
 }
 
-/// A batch or a step's chunk that stopped part way: a batch at a close of more windows than
-/// a chunk (or of any, where an `UNNEST` follows the window), which the step to
-/// [`Stopped::watermark`] closes in chunks; either between two pieces of the rows an
-/// `UNNEST` makes. The parts not yet run then run in order.
+/// A batch or a step's chunk that stopped part way, at one of two places: a batch at a
+/// close that a step to [`Stopped::watermark`] is to make in chunks, or either of them
+/// between two pieces of the rows an `UNNEST` makes. [`Stopped::first`] runs before that
+/// step, [`Stopped::parts`] after it (or, with no step, next), each in order.
 pub(crate) struct Stopped {
     pub watermark: Option<i64>,
+    /// What an `UNNEST` in a batch's own close had left.
+    pub first: Vec<Part>,
     pub parts: Vec<Part>,
 }
 
@@ -698,11 +700,14 @@ pub struct Stage {
     restore_scan_nanos: u64,
     /// The capacity of each operator's cache.
     group_cache: usize,
-    /// Whether a batch may stop part way, at a large close or between two pieces of an
-    /// `UNNEST`: set for the batch being received.
+    /// Whether what is being run may stop part way, at a large close or between two pieces
+    /// of an `UNNEST`: set for a batch being received and for a step's chunk.
     may_stop: bool,
-    /// Where the last batch received stopped, until its instance takes it.
+    /// Where that stopped: a batch's until its instance takes it, a step's until its next
+    /// chunk runs it (or its instance stores it).
     stopped: Option<Stopped>,
+    /// The rows the `UNNEST`s have made since the last batch was received.
+    unnested: usize,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
@@ -1557,6 +1562,7 @@ impl Stage {
             group_cache: crate::group::CACHE_GROUPS,
             may_stop: false,
             stopped: None,
+            unnested: 0,
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
@@ -2805,11 +2811,25 @@ impl Stage {
         let mut out = Vec::new();
         for i in start..self.stage_end {
             self.advance_op(i, watermark, before, store, &mut out)?;
+            if self.stopped.is_some() {
+                self.finish_by_step(watermark, before);
+                return Ok(out);
+            }
         }
         if self.is_cut() {
             self.outbox.push(Msg::Advance { watermark, before });
         }
         Ok(out)
+    }
+
+    /// An UNNEST stopped within the advance from `before` to `watermark` that a batch made:
+    /// what it had left runs first, and a step to `watermark` does the rest of the advance
+    /// (the later operators' work, and telling the stages after this one).
+    fn finish_by_step(&mut self, watermark: i64, before: i64) {
+        self.rewind_watermark(before);
+        let stopped = self.stopped.as_mut().expect("an UNNEST stopped");
+        stopped.first = std::mem::take(&mut stopped.parts);
+        stopped.watermark = Some(watermark);
     }
 
     /// Advance one operator at `watermark`: emit what it makes due, run those rows through
@@ -2870,7 +2890,15 @@ impl Stage {
         };
         let mut out = self.continue_at(i + 1, rows, store)?;
         for j in i + 1..self.stage_end {
+            if self.stopped.is_some() {
+                break;
+            }
             self.advance_op(j, last, replay_before, store, &mut out)?;
+        }
+        if self.stopped.is_some() {
+            // The batch's watermark may be past the last close, and nothing closes between.
+            self.finish_by_step(saved, replay_before);
+            return Ok(out);
         }
         if self.is_cut() {
             self.outbox.push(Msg::Advance {
@@ -3087,6 +3115,7 @@ impl Stage {
                 unreachable!()
             };
             let (piece, rest) = unnest.run(&input, SLICE_ROWS)?;
+            self.unnested += piece.batch.num_rows();
             out.extend(onward(self, piece, store)?);
             let Some(rest) = rest else { break };
             if self.may_stop {
@@ -3102,6 +3131,7 @@ impl Stage {
         self.stopped
             .get_or_insert_with(|| Stopped {
                 watermark: None,
+                first: Vec::new(),
                 parts: Vec::new(),
             })
             .parts
@@ -3239,15 +3269,6 @@ impl Stage {
     /// before the advance that closed the window ([`Rows::judged`]). Between those rows
     /// the batch is added in runs, with the result of adding its rows one at a time.
     fn buffer(&mut self, i: usize, rows: Rows, store: &mut StateStore) -> Result<Vec<Changes>> {
-        // What a close runs through the operators after it is not the batch's input, so
-        // there is nothing to stop in it.
-        let may_stop = std::mem::replace(&mut self.may_stop, false);
-        let out = self.add_to_buffer(i, rows, may_stop, store);
-        self.may_stop = may_stop;
-        out
-    }
-
-    fn add_to_buffer(&mut self, i: usize, rows: Rows, may_stop: bool, store: &mut StateStore) -> Result<Vec<Changes>> {
         let times = rows
             .times
             .as_ref()
@@ -3330,19 +3351,20 @@ impl Stage {
                 if watermark >= self.next_close(i) {
                     self.refresh_closes(i, watermark, store)?;
                 }
-                // How many this watermark closes: none are counted where the batch cannot
-                // stop, or where nothing can close.
-                // An UNNEST after this window can stop only in a step, so there a batch
-                // runs no close of its own.
-                let room = if self.ops[i + 1..self.stage_end]
-                    .iter()
-                    .any(|op| matches!(op, Op::Unnest(_)))
+                // Once the batch's UNNESTs have made a piece's worth of rows, what the
+                // closes after them make waits for a step, however few windows close.
+                let room = if self.unnested >= SLICE_ROWS
+                    && self.ops[i + 1..self.stage_end]
+                        .iter()
+                        .any(|op| matches!(op, Op::Unnest(_)))
                 {
                     0
                 } else {
                     self.chunk_keys - taken
                 };
-                let due = if may_stop && watermark >= self.next_close(i) {
+                // How many this watermark closes: none are counted where the batch cannot
+                // stop, or where nothing can close.
+                let due = if self.may_stop && watermark >= self.next_close(i) {
                     self.closes_due(i, watermark, room, store)?
                 } else {
                     0
@@ -3351,12 +3373,18 @@ impl Stage {
                     // More than a chunk in this batch: everything earlier happens, and the
                     // rows from this one wait for a step to close them.
                     out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
-                    self.stopped = Some(Stopped {
-                        watermark: Some(watermark),
-                        parts: vec![Part {
-                            at: i,
-                            rows: rows.slice(hi, rows_in - hi),
-                        }],
+                    // (Unless those stopped in their UNNEST: this close is then met
+                    // again when the batch resumes.)
+                    if self.stopped.is_none() {
+                        self.stopped = Some(Stopped {
+                            watermark: Some(watermark),
+                            first: Vec::new(),
+                            parts: Vec::new(),
+                        });
+                    }
+                    self.stop_with(Part {
+                        at: i,
+                        rows: rows.slice(hi, rows_in - hi),
                     });
                     break;
                 }
@@ -3383,7 +3411,17 @@ impl Stage {
                         // advance: run it as it runs when the watermark passes a row,
                         // after the closes recorded so far.
                         out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);
-                        out.extend(self.advance_from(i, watermark, store)?);
+                        if self.stopped.is_none() {
+                            out.extend(self.advance_from(i, watermark, store)?);
+                        }
+                        if self.stopped.is_some() {
+                            // A close's UNNEST stopped: the rows from this one wait.
+                            self.stop_with(Part {
+                                at: i,
+                                rows: rows.slice(hi, rows_in - hi),
+                            });
+                            break;
+                        }
                     }
                 } else if self.time_driven && self.is_cut() {
                     let sent = self.wm();
@@ -4708,6 +4746,7 @@ impl Builder<'_> {
             group_cache: crate::group::CACHE_GROUPS,
             may_stop: false,
             stopped: None,
+            unnested: 0,
             join: None,
             side: true,
             changed: BTreeMap::new(),
