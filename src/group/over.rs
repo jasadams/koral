@@ -8,12 +8,18 @@
 //!   extreme is the first: the group holds the current one, and reads the table again
 //!   only when the last member having it leaves.
 //! - **members**, for any other aggregate: the current row of each upstream key, from
-//!   which every group a batch touched is evaluated again with fresh accumulators.
+//!   which every group a batch touched is evaluated again with fresh accumulators. A
+//!   small group holds its members itself. One whose members pass [`SMALL_GROUP_BYTES`]
+//!   keeps each in a row of its own in a ranged table of the store until it empties, and
+//!   is read from there [`READ_ROWS`] rows at a time, so it is never held whole (though an
+//!   aggregate such as `ARRAY_AGG` still gathers what it gathers).
 //!
 //! Either way a group counts its members, and one left with none leaves the result and
 //! the store.
 
-use super::{Column, Evaluated, GroupAggregate, Key, Updates, nullable, read_bytes, read_fixed, write_bytes};
+use super::{
+    Acc, Aggs, Column, Evaluated, GroupAggregate, Key, Updates, nullable, read_bytes, read_fixed, write_bytes,
+};
 use crate::retract::{self, Retract, Total};
 use crate::state::{self, StateStore};
 use crate::window::Aggregates;
@@ -22,11 +28,18 @@ use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, RecordBatchOpt
 use datafusion::arrow::compute::{concat, take, take_record_batch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::row::{RowConverter, SortField};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 /// The longest value held whole in a key of the values table (a store key is at most
 /// 64 KiB): a longer one is keyed by its first bytes and a hash of it.
 const LONG_VALUE: usize = 1024;
+
+/// The most a group's members may take, as they are stored, while the group holds them.
+const SMALL_GROUP_BYTES: usize = 8 * 1024;
+
+/// How many members' rows are converted and added to accumulators at a time.
+const READ_ROWS: usize = 10_000;
 
 /// How the groups of a GROUP BY over changes are kept.
 pub(super) enum Over {
@@ -48,8 +61,23 @@ pub(super) struct Grouping {
 
 enum Kept {
     Totals(Vec<Total>),
-    /// The current row (in Arrow's row format) of each upstream key.
-    Members(BTreeMap<Key, Vec<u8>>),
+    Members(Members),
+}
+
+/// The members of one group: the current row (in Arrow's row format) of each upstream key.
+#[derive(Default)]
+struct Members {
+    /// Those the group holds: all of them, or none once they are rows of their own.
+    held: BTreeMap<Key, Vec<u8>>,
+    /// What `held` takes as stored.
+    bytes: usize,
+    /// Each is a row of the members table.
+    in_rows: bool,
+}
+
+/// What one member takes as a group stores it.
+fn stored_size(key: &[u8], row: &[u8]) -> usize {
+    8 + key.len() + row.len()
 }
 
 /// A change's rows, old and new: each change's group, and its place in the batch of
@@ -77,14 +105,15 @@ impl Over {
             count: 0,
             kept: match self {
                 Over::Totals(retracting) => Kept::Totals(retracting.iter().map(Retract::empty).collect()),
-                Over::Members { .. } => Kept::Members(BTreeMap::new()),
+                Over::Members { .. } => Kept::Members(Members::default()),
             },
         }
     }
 
     /// Append a group to its stored bytes: its member count (`u64`), then each
-    /// aggregate's total ([`Retract::write`]), or each member's key and row (each a
-    /// `u32` length and bytes).
+    /// aggregate's total ([`Retract::write`]), or whether its members are rows of their
+    /// own (a flag byte) and, if not, each member's key and row (each a `u32` length and
+    /// bytes).
     pub(super) fn write(&self, group: &Grouping, out: &mut Vec<u8>) {
         out.extend_from_slice(&group.count.to_be_bytes());
         match (self, &group.kept) {
@@ -94,7 +123,8 @@ impl Over {
                 }
             }
             (Over::Members { .. }, Kept::Members(members)) => {
-                for (key, row) in members {
+                out.push(u8::from(members.in_rows));
+                for (key, row) in &members.held {
                     write_bytes(out, key);
                     write_bytes(out, row);
                 }
@@ -113,13 +143,24 @@ impl Over {
                     .collect::<Result<_>>()?,
             ),
             Over::Members { .. } => {
-                let mut members = BTreeMap::new();
-                for _ in 0..count {
-                    let member = read_bytes(bytes)?;
-                    members.insert(Key::from(member), read_bytes(bytes)?);
-                }
-                if members.len() as u64 != count {
-                    bail!("damaged group");
+                let mut members = Members {
+                    in_rows: match read_fixed::<1>(bytes)?[0] {
+                        0 => false,
+                        1 => true,
+                        _ => bail!("damaged group"),
+                    },
+                    ..Members::default()
+                };
+                if !members.in_rows {
+                    for _ in 0..count {
+                        let key = read_bytes(bytes)?;
+                        let row = read_bytes(bytes)?;
+                        members.bytes += stored_size(&key, &row);
+                        members.held.insert(Key::from(key), row);
+                    }
+                    if members.held.len() as u64 != count {
+                        bail!("damaged group");
+                    }
                 }
                 Kept::Members(members)
             }
@@ -206,7 +247,7 @@ impl GroupAggregate {
         }
         let values = match self.over.as_ref().expect("over changes") {
             Over::Totals(_) => self.move_totals(&moves, (&old, &new), &ids, store, table)?,
-            Over::Members { .. } => self.move_members(updates, &moves, &new, schema, &ids)?,
+            Over::Members { .. } => self.move_members(updates, &moves, &new, schema, &ids, store, table)?,
         };
         let present = ids.iter().map(|&id| Some(self.grouping(id).count > 0)).collect();
         let out = self.assemble(key_columns, values)?;
@@ -279,9 +320,7 @@ impl GroupAggregate {
             let prefixes = ids
                 .iter()
                 .map(|&id| {
-                    let stored = &self.cache.get(id).stored_key;
-                    let mut prefix = (self.routing_group(stored)? as u16).to_be_bytes().to_vec();
-                    prefix.extend_from_slice(&state::key_hash(stored));
+                    let mut prefix = self.group_prefix(id)?;
                     prefix.extend_from_slice(&(a as u16).to_be_bytes());
                     Ok(prefix)
                 })
@@ -316,9 +355,18 @@ impl GroupAggregate {
             .collect()
     }
 
+    /// What the rows a group keeps in the store's ranged tables start with: the key group
+    /// its stage reads it by, then a hash of its key.
+    fn group_prefix(&self, id: u32) -> Result<Vec<u8>> {
+        let stored = &self.cache.get(id).stored_key;
+        let mut prefix = (self.routing_group(stored)? as u16).to_be_bytes().to_vec();
+        prefix.extend_from_slice(&state::key_hash(stored));
+        Ok(prefix)
+    }
+
     /// Move each change's key between the members of its old and new groups, then
-    /// evaluate the groups `ids`: their members in one batch, each group's rows
-    /// contiguous, into fresh accumulators.
+    /// evaluate the groups `ids` from their members, into fresh accumulators.
+    #[allow(clippy::too_many_arguments)]
     fn move_members(
         &mut self,
         updates: &Updates,
@@ -326,6 +374,8 @@ impl GroupAggregate {
         new: &RecordBatch,
         schema: SchemaRef,
         ids: &[u32],
+        store: &mut StateStore,
+        table: &str,
     ) -> Result<Vec<ArrayRef>> {
         let Some(Over::Members { input }) = &mut self.over else {
             unreachable!("kept as members")
@@ -334,8 +384,12 @@ impl GroupAggregate {
             let fields = schema.fields().iter().map(|f| SortField::new(f.data_type().clone()));
             *input = Some(RowConverter::new(fields.collect())?);
         }
-        let input = input.as_ref().expect("made above");
-        let rows = input.convert_columns(new.columns())?;
+        let rows = input.as_ref().expect("made above").convert_columns(new.columns())?;
+        let table = format!("{table}/members");
+        let prefixes = ids
+            .iter()
+            .map(|&id| self.group_prefix(id))
+            .collect::<Result<Vec<_>>>()?;
         for (c, (old, new)) in moves.old.iter().zip(&moves.new).enumerate() {
             let key = &updates.keys[c];
             if let &Some((g, _)) = old
@@ -345,51 +399,182 @@ impl GroupAggregate {
                 let Kept::Members(members) = &mut group.kept else {
                     unreachable!("kept as members")
                 };
-                members
-                    .remove(key)
-                    .ok_or_else(|| anyhow!("damaged group: a key is not among the members of its old group"))?;
-                group.count -= 1;
-            }
-            if let &Some((g, r)) = new {
-                let group = self.cache.get_mut(ids[g]).over.as_mut().expect("over changes");
-                let Kept::Members(members) = &mut group.kept else {
-                    unreachable!("kept as members")
-                };
-                if members.insert(key.clone(), rows.row(r).as_ref().to_vec()).is_none() {
-                    group.count += 1;
+                if members.in_rows {
+                    store.put_ranged(&table, value_key(&prefixes[g], key), None);
+                } else {
+                    let row = members
+                        .held
+                        .remove(key)
+                        .ok_or_else(|| anyhow!("damaged group: a key is not among the members of its old group"))?;
+                    members.bytes -= stored_size(key, &row);
+                }
+                group.count = group.count.checked_sub(1).ok_or_else(retract::damaged)?;
+                if group.count == 0 {
+                    // It starts again as a small group.
+                    members.in_rows = false;
                 }
             }
-        }
-
-        let parser = input.parser();
-        let mut offsets = vec![0usize];
-        let mut all = Vec::new();
-        for &id in ids {
-            let Kept::Members(members) = &self.cache.get(id).over.as_ref().expect("over changes").kept else {
+            let &Some((g, r)) = new else {
+                continue;
+            };
+            let joins = old.is_none_or(|(o, _)| o != g);
+            let group = self.cache.get_mut(ids[g]).over.as_mut().expect("over changes");
+            let Kept::Members(members) = &mut group.kept else {
                 unreachable!("kept as members")
             };
-            all.extend(members.values().map(|row| parser.parse(row)));
-            offsets.push(all.len());
-        }
-        let total = all.len();
-        let columns = input.convert_rows(all)?;
-        let options = RecordBatchOptions::new().with_row_count(Some(total));
-        let batch = RecordBatch::try_new_with_options(schema, columns, &options)?;
-        let inputs = self.aggregates.inputs(&batch, None)?;
-        let mut values: Vec<Column> = (0..self.aggregates.len())
-            .map(|a| self.aggregates.column(a, ids.len()))
-            .collect();
-        for (a, input) in inputs.iter().enumerate() {
-            for g in 0..ids.len() {
-                let mut acc = self.aggregates.create(a)?;
-                let len = offsets[g + 1] - offsets[g];
-                if len > 0 {
-                    self.aggregates.update(a, &mut acc, input, offsets[g], len)?;
+            let row = rows.row(r).as_ref().to_vec();
+            if members.in_rows {
+                let at = value_key(&prefixes[g], key);
+                if joins {
+                    store.insert_ranged(&table, at, row);
+                    group.count += 1;
+                } else {
+                    store.put_ranged(&table, at, Some(row));
                 }
-                self.aggregates.append(a, &mut acc, &mut values[a])?;
+                continue;
+            }
+            members.bytes += stored_size(key, &row);
+            match members.held.insert(key.clone(), row) {
+                Some(before) => members.bytes -= stored_size(key, &before),
+                None => group.count += 1,
+            }
+            if members.bytes > SMALL_GROUP_BYTES {
+                for (key, row) in std::mem::take(&mut members.held) {
+                    store.insert_ranged(&table, value_key(&prefixes[g], &key), row);
+                }
+                members.bytes = 0;
+                members.in_rows = true;
             }
         }
+        self.read_members(schema, ids, &prefixes, store, &table)
+    }
+
+    /// The aggregates' results for the groups `ids`, each over its members in their keys'
+    /// order.
+    fn read_members(
+        &mut self,
+        schema: SchemaRef,
+        ids: &[u32],
+        prefixes: &[Vec<u8>],
+        store: &StateStore,
+        table: &str,
+    ) -> Result<Vec<ArrayRef>> {
+        let Some(Over::Members { input: Some(input) }) = &self.over else {
+            unreachable!("kept as members, and their converter made")
+        };
+        let values = (0..self.aggregates.len())
+            .map(|a| self.aggregates.column(a, ids.len()))
+            .collect();
+        let mut reading = Reading {
+            aggregates: &mut self.aggregates,
+            converter: input,
+            schema,
+            values,
+            rows: Vec::new(),
+            runs: Vec::new(),
+            accumulators: Vec::new(),
+        };
+        for (g, &id) in ids.iter().enumerate() {
+            let group = self.cache.get(id).over.as_ref().expect("over changes");
+            let Kept::Members(members) = &group.kept else {
+                unreachable!("kept as members")
+            };
+            let mut read = 0;
+            if members.in_rows {
+                for row in store.cursor_ranged(table, &prefixes[g], Some(&after(&prefixes[g])))? {
+                    reading.push(g, Cow::Owned(row?.1))?;
+                    read += 1;
+                }
+            } else {
+                for row in members.held.values() {
+                    reading.push(g, Cow::Borrowed(row))?;
+                    read += 1;
+                }
+            }
+            if read != group.count {
+                bail!("damaged group: it has {read} members where it counts {}", group.count);
+            }
+            reading.end(g);
+        }
+        reading.add()?;
+        let values = reading.values;
         self.finish(values)
+    }
+}
+
+/// Groups being evaluated from their members. Rows of one group after another gather until
+/// there are [`READ_ROWS`] of them, so many small groups are converted together and a large
+/// one a part at a time.
+struct Reading<'a> {
+    aggregates: &'a mut Aggs,
+    converter: &'a RowConverter,
+    schema: SchemaRef,
+    values: Vec<Column>,
+    rows: Vec<Cow<'a, [u8]>>,
+    /// Per run of one group's rows: the group, where the run ends, and whether the group's
+    /// rows do.
+    runs: Vec<(usize, usize, bool)>,
+    /// The accumulators of the group whose rows are being added.
+    accumulators: Vec<Acc>,
+}
+
+impl<'a> Reading<'a> {
+    /// The next row of group `g`.
+    fn push(&mut self, g: usize, row: Cow<'a, [u8]>) -> Result<()> {
+        self.rows.push(row);
+        match self.runs.last_mut() {
+            Some(run) if run.0 == g => run.1 = self.rows.len(),
+            _ => self.runs.push((g, self.rows.len(), false)),
+        }
+        if self.rows.len() == READ_ROWS {
+            self.add()?;
+        }
+        Ok(())
+    }
+
+    /// Group `g` has no more rows.
+    fn end(&mut self, g: usize) {
+        match self.runs.last_mut() {
+            Some(run) if run.0 == g => run.2 = true,
+            // Its last rows are added already, or it has none.
+            _ => self.runs.push((g, self.rows.len(), true)),
+        }
+    }
+
+    /// Add the rows gathered to their groups' accumulators, and append the results of the
+    /// groups that have had all theirs (in the groups' order).
+    fn add(&mut self) -> Result<()> {
+        let parser = self.converter.parser();
+        let columns = self
+            .converter
+            .convert_rows(self.rows.iter().map(|row| parser.parse(row)))?;
+        let options = RecordBatchOptions::new().with_row_count(Some(self.rows.len()));
+        let batch = RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)?;
+        let inputs = self.aggregates.inputs(&batch, None)?;
+        let mut start = 0;
+        for &(_, end, last) in &self.runs {
+            if self.accumulators.is_empty() {
+                self.accumulators = (0..self.aggregates.len())
+                    .map(|a| self.aggregates.create(a))
+                    .collect::<Result<_>>()?;
+            }
+            if end > start {
+                for (a, input) in inputs.iter().enumerate() {
+                    self.aggregates
+                        .update(a, &mut self.accumulators[a], input, start, end - start)?;
+                }
+            }
+            if last {
+                for (a, acc) in self.accumulators.iter_mut().enumerate() {
+                    self.aggregates.append(a, acc, &mut self.values[a])?;
+                }
+                self.accumulators.clear();
+            }
+            start = end;
+        }
+        self.rows.clear();
+        self.runs.clear();
+        Ok(())
     }
 }
 

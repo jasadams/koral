@@ -126,22 +126,31 @@ impl Run {
 
     /// The tables of the GROUP BY over changes: its groups, and what it keeps beside them.
     fn stored_rows(&self) -> usize {
-        let (pipeline, store) = self.running.as_ref().unwrap();
+        self.stored_groups() + self.stored_in("values") + self.stored_in("members")
+    }
+
+    fn over_table(&self) -> String {
+        let (pipeline, _) = self.running.as_ref().unwrap();
         let over = pipeline
             .stage_ref()
             .ops
             .iter()
             .position(|op| matches!(op, Op::Group(g) if g.reads_changes()))
             .expect("a GROUP BY over changes");
-        let table = pipeline.group_table(over);
-        store.scan(&table).unwrap().len()
-            + ["values", "members"]
-                .iter()
-                .map(|kind| {
-                    let rows = store.cursor_ranged(&format!("{table}/{kind}"), &[], None).unwrap();
-                    rows.map(Result::unwrap).count()
-                })
-                .sum::<usize>()
+        pipeline.group_table(over)
+    }
+
+    fn stored_groups(&self) -> usize {
+        let (_, store) = self.running.as_ref().unwrap();
+        store.scan(&self.over_table()).unwrap().len()
+    }
+
+    /// The rows of the ranged table `kind`.
+    fn stored_in(&self, kind: &str) -> usize {
+        let (_, store) = self.running.as_ref().unwrap();
+        let table = format!("{}/{kind}", self.over_table());
+        let rows = store.cursor_ranged(&table, &[], None).unwrap();
+        rows.map(Result::unwrap).count()
     }
 }
 
@@ -170,9 +179,14 @@ fn job(columns: &str, over: &str) -> String {
     )
 }
 
+/// A key, `pad` bytes longer than its number.
+fn key(number: u64, pad: usize) -> String {
+    format!("key{}{number}", "-".repeat(pad))
+}
+
 /// Batches of events over `keys` keys: values that put a key in another group, leave it
 /// out (a multiple of seven), or are NULL.
-fn events(random: &mut Random, keys: u64, now: &mut i64) -> Vec<Event> {
+fn events(random: &mut Random, keys: u64, pad: usize, now: &mut i64) -> Vec<Event> {
     (0..1 + random.below(40))
         .map(|_| {
             *now += 1;
@@ -181,7 +195,7 @@ fn events(random: &mut Random, keys: u64, now: &mut i64) -> Vec<Event> {
                 1 => Some(7 * random.below(5) as i64),
                 _ => Some(random.below(60) as i64 - 20),
             };
-            (format!("key{}", random.below(keys)), value, *now)
+            (key(random.below(keys), pad), value, *now)
         })
         .collect()
 }
@@ -190,7 +204,16 @@ fn events(random: &mut Random, keys: u64, now: &mut i64) -> Vec<Event> {
 /// result with a fresh computation as it goes; then take every key out of the result and
 /// see that nothing is left stored, and bring them back.
 async fn matches_fresh(columns: &str, over: &str) {
-    for (seed, keys, cache) in [(1u64, 5u64, 1_000_000), (2, 30, 3), (3, 200, 8), (4, 12, 1)] {
+    // The long keys make a group's members pass what it holds itself, and the longest
+    // are cut where they are keys of the store.
+    for (seed, keys, pad, cache) in [
+        (1u64, 5u64, 0, 1_000_000),
+        (2, 30, 0, 3),
+        (3, 200, 0, 8),
+        (4, 12, 0, 1),
+        (5, 60, 600, 2),
+        (6, 40, 1500, 1_000_000),
+    ] {
         let mut random = Random(seed);
         let mut run = Run::new(&job(columns, over), cache).await;
         let mut now = 0;
@@ -198,7 +221,7 @@ async fn matches_fresh(columns: &str, over: &str) {
         // What was fed since the last checkpoint, which a crash replays.
         let mut since = 0;
         for step in 0..120 {
-            let more = events(&mut random, keys, &mut now);
+            let more = events(&mut random, keys, pad, &mut now);
             run.process(&more);
             input.extend(more);
             match random.below(8) {
@@ -226,7 +249,7 @@ async fn matches_fresh(columns: &str, over: &str) {
         let gone: Vec<Event> = (0..keys)
             .map(|k| {
                 now += 1;
-                (format!("key{k}"), Some(0), now)
+                (key(k, pad), Some(0), now)
             })
             .collect();
         run.process(&gone);
@@ -240,7 +263,7 @@ async fn matches_fresh(columns: &str, over: &str) {
         );
         run.start().await;
         for _ in 0..10 {
-            let more = events(&mut random, keys, &mut now);
+            let more = events(&mut random, keys, pad, &mut now);
             run.process(&more);
             input.extend(more);
         }
@@ -360,6 +383,57 @@ async fn float_extremes_are_those_of_the_members() {
             assert_eq!(with_index.result, expected, "seed {seed}, row {now}");
         }
     }
+}
+
+/// A group that outgrows what it holds keeps a row per member until it empties, its
+/// members still in their keys' order, and then starts small again.
+#[tokio::test]
+async fn a_large_group_keeps_its_members_as_rows_until_it_empties() {
+    let query = job(
+        "g BIGINT, names STRING, c BIGINT",
+        "SELECT v * 0 AS g, STRING_AGG(k, ',') AS names, COUNT(DISTINCT k) AS c FROM per WHERE v > 0 GROUP BY v * 0",
+    );
+    let mut run = Run::new(&query, 1_000_000).await;
+    let mut now = 0;
+    let mut set = |run: &mut Run, numbers: &[u64], v: i64| {
+        let events: Vec<Event> = numbers
+            .iter()
+            .map(|&n| {
+                now += 1;
+                (format!("{n:03}{}", "-".repeat(400)), Some(v), now)
+            })
+            .collect();
+        run.process(&events);
+        run.checkpoint();
+    };
+    let expected = |numbers: &[u64]| {
+        let mut numbers = numbers.to_vec();
+        numbers.sort_unstable();
+        let names: Vec<String> = numbers.iter().map(|n| format!("{n:03}{}", "-".repeat(400))).collect();
+        Some(format!("{} | {}", names.join(","), numbers.len()))
+    };
+    set(&mut run, &[5, 3, 1], 1);
+    assert_eq!(run.stored_in("members"), 0, "a small group holds its members");
+    assert_eq!(run.result.get("0").cloned(), expected(&[5, 3, 1]));
+
+    let many: Vec<u64> = (0..100).map(|i| (i * 37) % 100).collect();
+    set(&mut run, &many, 1);
+    assert_eq!(run.stored_in("members"), 100, "a large group's members are rows");
+    assert_eq!(run.result.get("0").cloned(), expected(&many));
+
+    run.start().await;
+    let gone: Vec<u64> = (2..100).collect();
+    set(&mut run, &gone, 0);
+    assert_eq!(run.stored_in("members"), 2, "it stays as rows");
+    assert_eq!(run.result.get("0").cloned(), expected(&[0, 1]));
+
+    set(&mut run, &[0, 1], 0);
+    assert_eq!(run.result, BTreeMap::new());
+    assert_eq!(run.stored_rows(), 0);
+
+    set(&mut run, &[7, 2], 1);
+    assert_eq!(run.stored_in("members"), 0, "it starts small again");
+    assert_eq!(run.result.get("0").cloned(), expected(&[7, 2]));
 }
 
 /// Only a job with a GROUP BY over changes is refused the state of the version before.
