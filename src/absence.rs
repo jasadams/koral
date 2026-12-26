@@ -16,14 +16,81 @@
 //! `IN`, `BETWEEN`, `CASE` and so `COALESCE`, `greatest`, `least`) reads a missing side,
 //! what the side held may have hidden that NULL, so there a present column that can hold
 //! NULL does, and a function that can give NULL for values is taken to give it.
+//!
+//! The functions in [`NULL_ONLY_FOR_NULL`] give NULL only for a NULL argument. Any other
+//! function but the ones with a rule of their own, and `TRY_CAST`, may give it for any
+//! values.
 
 use anyhow::Result;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{BinaryExpr, Case, Expr, Operator};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use std::cell::RefCell;
 use std::sync::Arc;
+
+/// Common functions that give NULL only when an argument is NULL, by DataFusion's names.
+const NULL_ONLY_FOR_NULL: &[&str] = &[
+    "abs",
+    "btrim",
+    "ceil",
+    "character_length",
+    "ends_with",
+    "floor",
+    "left",
+    "lower",
+    "ltrim",
+    "octet_length",
+    "power",
+    "replace",
+    "reverse",
+    "right",
+    "round",
+    "rtrim",
+    "sqrt",
+    "starts_with",
+    "strpos",
+    "substr",
+    "trunc",
+    "upper",
+];
+
+/// The functions judged by a rule of their own.
+const WITH_OWN_RULE: &[&str] = &["concat", "concat_ws", "greatest", "least", "nullif"];
+
+/// The name of `expr` if it is a function, or `TRY_CAST`, taken to be able to give NULL
+/// for any values.
+fn unknown_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::ScalarFunction(function) => {
+            let name = function.func.name();
+            (!NULL_ONLY_FOR_NULL.contains(&name) && !WITH_OWN_RULE.contains(&name)).then_some(name)
+        }
+        Expr::TryCast(_) => Some("TRY_CAST"),
+        _ => None,
+    }
+}
+
+/// `expr` and everything in it, the outermost first.
+fn subexpressions(expr: &Expr) -> Result<Vec<&Expr>> {
+    let mut all = Vec::new();
+    expr.apply(|e| {
+        all.push(e);
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(all)
+}
+
+/// Why an expression can be NULL.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Refusal {
+    /// The sides whose absence does it.
+    pub missing: Vec<usize>,
+    /// A function, or `TRY_CAST`, in it that is taken to be able to give NULL for any
+    /// values, if one has a part in it: a default then goes around the whole of it.
+    pub function: Option<String>,
+}
 
 /// The sides of a join of changing results, as an expression over its combined rows
 /// reads them.
@@ -46,8 +113,9 @@ impl Sides {
         }
     }
 
-    /// The fewest sides whose absence can make `expr` NULL, or `None` if no absence can.
-    pub(crate) fn null_without(&self, expr: &Expr) -> Result<Option<Vec<usize>>> {
+    /// How `expr` can be NULL with the fewest sides absent, or `None` if no absence can
+    /// make it NULL.
+    pub(crate) fn null_without(&self, expr: &Expr) -> Result<Option<Refusal>> {
         let mut read = Vec::new();
         for column in expr.column_refs() {
             let side = self.side_of[self.schema.index_of_column(column)?];
@@ -87,9 +155,22 @@ impl Sides {
                 sides: self,
                 missing: &missing,
                 simplifier: &simplifier,
+                unknown: RefCell::new(None),
             };
             if absence.can_be_null(expr, false)? {
-                return Ok(Some(missing));
+                // The outermost one over a missing side's column, though the simplifier
+                // may have worked it out; else one met where the absence led.
+                let mut function = None;
+                for e in subexpressions(expr)? {
+                    if let Some(name) = unknown_name(e)
+                        && absence.reads_missing(e)?
+                    {
+                        function = Some(name.to_string());
+                        break;
+                    }
+                }
+                let function = function.or_else(|| absence.unknown.into_inner());
+                return Ok(Some(Refusal { missing, function }));
             }
         }
         Ok(None)
@@ -101,6 +182,8 @@ struct Absence<'a> {
     sides: &'a Sides,
     missing: &'a [usize],
     simplifier: &'a ExprSimplifier,
+    /// The first function met that was taken to give NULL only because it is not known.
+    unknown: RefCell<Option<String>>,
 }
 
 impl Absence<'_> {
@@ -130,6 +213,21 @@ impl Absence<'_> {
             Ok(Expr::Literal(value, _)) => Some(value),
             _ => None,
         })
+    }
+
+    /// Whether a function `name`, about which nothing is known, can be NULL: it can where
+    /// it reads a missing side or the absence leads to it, and else where an argument can.
+    fn unknown_can_be_null(&self, name: &str, expr: &Expr, args: &[&Expr], fallback: bool) -> Result<bool> {
+        if fallback || self.reads_missing(expr)? {
+            self.unknown.borrow_mut().get_or_insert_with(|| name.to_string());
+            return Ok(true);
+        }
+        for arg in args {
+            if self.can_be_null(arg, fallback)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `expr` can be NULL while the missing sides are. With `fallback`, what the
@@ -199,16 +297,13 @@ impl Absence<'_> {
                     "nullif" if self.value(args[1])?.is_some_and(|v| v.is_null()) => {
                         self.can_be_null(args[0], fallback)
                     }
-                    // Any other function may give NULL for some values, so one that reads
-                    // a missing side and cannot be worked out, or stands where the absence
-                    // led, may be NULL.
-                    _ => Ok(fallback || self.reads_missing(expr)? || any(&args, fallback)?),
+                    name if NULL_ONLY_FOR_NULL.contains(&name) => any(&args, fallback),
+                    // Any other function may give NULL for some values.
+                    name => self.unknown_can_be_null(name, expr, &args, fallback),
                 }
             }
-            // As a function: a failed `TRY_CAST` is NULL.
-            Expr::TryCast(cast) => {
-                Ok(fallback || self.reads_missing(expr)? || self.can_be_null(&cast.expr, fallback)?)
-            }
+            // As an unknown function: a failed `TRY_CAST` is NULL.
+            Expr::TryCast(cast) => self.unknown_can_be_null("TRY_CAST", expr, &[&cast.expr], fallback),
             _ => Ok(true),
         }
     }
@@ -257,7 +352,9 @@ impl Absence<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+    use datafusion::arrow::array::{
+        Array, ArrayRef, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray, StringViewArray,
+    };
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::DFSchema;
     use datafusion::prelude::SessionContext;
@@ -352,6 +449,10 @@ mod tests {
     }
 
     fn verdict(sql: &str) -> Option<Vec<usize>> {
+        refusal(sql).map(|refusal| refusal.missing)
+    }
+
+    fn refusal(sql: &str) -> Option<Refusal> {
         let schema = Arc::new(DFSchema::try_from(schema().as_ref().clone()).unwrap());
         let expr = SessionContext::new().parse_sql_expr(sql, &schema).unwrap();
         let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).build());
@@ -406,6 +507,23 @@ mod tests {
             "upper(coalesce(s, 'x'))",
             "abs(coalesce(b, 1))",
             "CASE WHEN a > 0 THEN x ELSE coalesce(b, 0) END",
+            // A function that is NULL only for a NULL passes a default's value on.
+            "abs(coalesce(b, a))",
+            "upper(coalesce(s, k))",
+            "coalesce(c, abs(a))",
+            "coalesce(c, round(a))",
+            "character_length(coalesce(s, k)) + a",
+            "coalesce(array_element(make_array(a), b), 0)",
+            "coalesce(b, abs(a))",
+            "coalesce(s, upper(k))",
+            "CASE WHEN b IS NULL THEN abs(a) ELSE b END",
+            "coalesce(b, 0) > 0 OR abs(a) > 0",
+            "coalesce(c, character_length(k))",
+            "CASE WHEN c > 0 THEN c ELSE round(a) END",
+            "greatest(c, abs(a))",
+            "upper(k) = 'A' OR coalesce(c, 0) > 0",
+            "abs(a) > 0 AND c IS NULL",
+            "character_length(concat(s, k))",
         ];
         const REFUSED: &[&str] = &[
             "b",
@@ -440,6 +558,7 @@ mod tests {
             "upper(s)",
             "abs(b)",
             "character_length(s) + 1",
+            "upper(coalesce(s, nullif(k, 'ab')))",
             "greatest(x, b)",
             "b > 0 AND x IS NULL",
             "x IS NULL AND b > 0",
@@ -481,7 +600,6 @@ mod tests {
             // A function outside the list that takes a side's column, or a default for
             // it, and returns a value.
             "make_array(b, a)",
-            "character_length(concat(s, k))",
             // The data never takes the branch, which planning cannot know.
             "CASE WHEN a > 100 THEN b ELSE 0 END",
         ];
@@ -506,6 +624,152 @@ mod tests {
             let missing = verdict(sql).unwrap_or_else(|| panic!("{sql} is accepted: not an exception"));
             assert!(!absence_gives_null(sql, &missing).await, "{sql}: not an exception");
         }
+    }
+
+    /// The listed functions, each over values that are not NULL, the types' extremes
+    /// among them: none gives NULL. A call that fails fails the job; it writes no NULL.
+    #[tokio::test]
+    async fn the_listed_functions_give_no_null_for_values() {
+        let integers = [0, 1, -1, 2, 63, i64::MIN, i64::MAX];
+        let floats = [
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::MIN,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let decimals = [0, 1, -1, 5, 10_i128.pow(38) - 1, 1 - 10_i128.pow(38)];
+        let texts = ["", " ", "a", "ab ", "é€𝄞", "%_\\"];
+        fn pair<T: Clone>(values: &[T]) -> (Vec<T>, Vec<T>) {
+            values
+                .iter()
+                .flat_map(|a| values.iter().map(move |b| (a.clone(), b.clone())))
+                .unzip()
+        }
+        let one = |name: &str, column: ArrayRef| (name.to_string(), column);
+        let (i, j) = pair(&integers);
+        let (f, g) = pair(&floats);
+        let (d, e) = pair(&decimals);
+        let (s, t) = pair(&texts);
+        let decimal =
+            |v: Vec<i128>| -> ArrayRef { Arc::new(Decimal128Array::from(v).with_precision_and_scale(38, 2).unwrap()) };
+        let batches = [
+            (
+                "integer",
+                vec![
+                    one("x", Arc::new(Int64Array::from(i))),
+                    one("y", Arc::new(Int64Array::from(j))),
+                ],
+            ),
+            (
+                "float",
+                vec![
+                    one("x", Arc::new(Float64Array::from(f))),
+                    one("y", Arc::new(Float64Array::from(g))),
+                ],
+            ),
+            ("decimal", vec![one("x", decimal(d)), one("y", decimal(e))]),
+            (
+                "text",
+                vec![
+                    one("x", Arc::new(StringArray::from(s.clone()))),
+                    one("y", Arc::new(StringArray::from(t.clone()))),
+                ],
+            ),
+            (
+                "view",
+                vec![
+                    one("x", Arc::new(StringViewArray::from(s))),
+                    one("y", Arc::new(StringViewArray::from(t))),
+                ],
+            ),
+        ];
+        let numeric = &["integer", "float", "decimal"][..];
+        let text = &["text", "view"][..];
+        for &name in NULL_ONLY_FOR_NULL {
+            let (calls, kinds): (&[&str], &[&str]) = match name {
+                "abs" | "sqrt" => (&["(x)"], numeric),
+                "ceil" | "floor" => (&["(x)"], numeric),
+                "round" | "trunc" => (&["(x)", "(x, 2)", "(x, -2)", "(x, 400)"], numeric),
+                "power" => (&["(x, y)", "(x, 0)", "(x, -1)", "(x, 0.5)"], numeric),
+                "btrim" | "ltrim" | "rtrim" => (&["(x)", "(x, y)"], text),
+                "upper" | "lower" | "reverse" | "character_length" | "octet_length" => (&["(x)"], text),
+                "starts_with" | "ends_with" | "strpos" => (&["(x, y)"], text),
+                "replace" => (&["(x, y, x)", "(x, y, '')"], text),
+                "left" | "right" => (
+                    &[
+                        "(x, 0)",
+                        "(x, 1)",
+                        "(x, -1)",
+                        "(x, 9223372036854775807)",
+                        "(x, -9223372036854775808)",
+                    ],
+                    text,
+                ),
+                "substr" => (
+                    &[
+                        "(x, 0)",
+                        "(x, -5)",
+                        "(x, 9223372036854775807)",
+                        "(x, -9223372036854775808)",
+                        "(x, 1, 0)",
+                        "(x, -5, 1)",
+                        "(x, 2, 9223372036854775807)",
+                    ],
+                    text,
+                ),
+                other => panic!("no calls listed for {other}"),
+            };
+            let mut evaluated = 0;
+            for (kind, columns) in &batches {
+                if !kinds.contains(kind) {
+                    continue;
+                }
+                let batch = RecordBatch::try_from_iter(columns.clone()).unwrap();
+                // A row at a time, so that one that fails hides no other.
+                for row in 0..batch.num_rows() {
+                    for call in calls {
+                        let context = SessionContext::new();
+                        context.register_batch("t", batch.slice(row, 1)).unwrap();
+                        let sql = format!("SELECT {name}{call} AS v FROM t");
+                        let Ok(frame) = context.sql(&sql).await else {
+                            continue;
+                        };
+                        let Ok(out) = frame.collect().await else {
+                            continue;
+                        };
+                        for batch in out {
+                            let nulls = batch.column(0).logical_null_count();
+                            assert_eq!(nulls, 0, "{sql}: NULL over {kind} row {row}");
+                            evaluated += batch.num_rows();
+                        }
+                    }
+                }
+            }
+            assert!(evaluated > 20, "{name}: only {evaluated} calls ran");
+        }
+    }
+
+    /// A function not listed is named, for the default to go around it, and one there is
+    /// accepted.
+    #[test]
+    fn an_unlisted_function_is_named_and_a_default_around_it_is_accepted() {
+        for (sql, function) in [
+            ("array_element(make_array(a), b)", "array_element"),
+            ("coalesce(b, array_element(make_array(a), 99))", "array_element"),
+            ("TRY_CAST(coalesce(CAST(c AS VARCHAR), k) AS BIGINT)", "TRY_CAST"),
+            ("md5(s)", "md5"),
+        ] {
+            let refusal = refusal(sql).unwrap_or_else(|| panic!("{sql} is accepted"));
+            assert_eq!(refusal.function.as_deref(), Some(function), "{sql}");
+            assert_eq!(verdict(&format!("coalesce({sql}, '0')")), None, "{sql}");
+        }
+        assert_eq!(refusal("abs(b)").unwrap().function, None);
     }
 
     /// A default no present row reaches may not even cast: the check does not fail on it.
@@ -542,7 +806,7 @@ mod tests {
         let judge = |sql: String| {
             let expr = context.parse_sql_expr(&sql, &schema).unwrap();
             let expr = simplifier.simplify(simplifier.coerce(expr, &schema).unwrap()).unwrap();
-            sides.null_without(&expr).unwrap()
+            sides.null_without(&expr).unwrap().map(|refusal| refusal.missing)
         };
         assert_eq!(judge(format!("coalesce(b, {}, 0)", names.join(", "))), None);
         assert_eq!(judge(format!("coalesce(b, {})", names.join(", "))), Some(vec![1]));

@@ -1235,6 +1235,43 @@ async fn a_not_null_column_no_missing_side_can_leave_null_is_accepted() {
     }
 }
 
+/// A function Koral knows nothing about needs its default around the whole of it: the
+/// message says so, and doing that gets the query accepted.
+#[tokio::test]
+async fn a_default_goes_around_the_whole_of_an_unlisted_function() {
+    for (call, function) in [
+        ("array_element(make_array(l.a), r.b)", "array_element"),
+        ("array_element(make_array(l.a), COALESCE(r.b, l.a))", "array_element"),
+        ("TRY_CAST(COALESCE(CAST(r.b AS VARCHAR), l.k) AS BIGINT)", "TRY_CAST"),
+        ("COALESCE(r.b, array_element(make_array(l.a), 99))", "array_element"),
+    ] {
+        let query = format!("SELECT l.k, {call}, t.c {ALL}");
+        let message = pipeline(&three(&query))
+            .await
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| panic!("accepted: {query}"));
+        let advice =
+            format!("and around the whole of {function}, not only around a column: COALESCE({function}(...), <value>)");
+        assert!(message.contains(&advice), "{query}\n=> {message}");
+        let around = match call.strip_prefix("COALESCE(r.b, ") {
+            Some(rest) => format!("COALESCE(r.b, COALESCE({}, 0))", rest.strip_suffix(')').unwrap()),
+            None => format!("COALESCE({call}, 0)"),
+        };
+        let query = format!("SELECT l.k, {around}, COALESCE(t.c, 0) {ALL}");
+        if let Err(e) = pipeline(&three(&query)).await {
+            panic!("refused: {query}\n=> {e:#}");
+        }
+    }
+    // A listed one passes a default's value on.
+    for call in ["ABS(COALESCE(r.b, l.a))", "CHARACTER_LENGTH(UPPER(COALESCE(r.k, l.k)))"] {
+        let query = format!("SELECT l.k, {call}, COALESCE(t.c, 0) {ALL}");
+        if let Err(e) = pipeline(&three(&query)).await {
+            panic!("refused: {query}\n=> {e:#}");
+        }
+    }
+}
+
 /// The message suggests the first side's column of the same key, whatever order each side
 /// lists its keys in.
 #[tokio::test]

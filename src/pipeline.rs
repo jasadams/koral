@@ -30,7 +30,7 @@
 //! due); a join of results has each side cut the same way, and its step stays one unit
 //! across the sides' stages.
 
-use crate::absence::Sides;
+use crate::absence::{Refusal, Sides};
 use crate::connector::SLICE_ROWS;
 use crate::event_time;
 use crate::group::{self, CACHE_GROUPS, Due, Evaluated, GroupAggregate, Key, KeyChange, RangeTerm, Rolling, Watch};
@@ -4648,7 +4648,7 @@ impl Builder<'_> {
             if target.is_nullable() {
                 continue;
             }
-            let Some(missing) = sides.null_without(column)? else {
+            let Some(Refusal { missing, function }) = sides.null_without(column)? else {
                 continue;
             };
             let names: Vec<String> = missing.iter().map(|&s| side_name(plans[s])).collect();
@@ -4677,8 +4677,13 @@ impl Builder<'_> {
             let key = key.map_or(String::new(), |key| {
                 format!(" {} is the join key: select {key} instead.", read.flat_name())
             });
+            let around = function.map_or(String::new(), |function| {
+                format!(
+                    " (and around the whole of {function}, not only around a column: COALESCE({function}(...), <value>), since Koral cannot tell whether {function} gives NULL)"
+                )
+            });
             bail!(
-                "INSERT INTO {}: column {} is NOT NULL, but it would be NULL while {} {} no row for a key, which can happen to a LEFT JOINed side of changing results at any time (it may arrive after the others).{key} Use INNER JOIN (a key is then left out until every side has it), give a default, for example COALESCE({}, <value>), or drop NOT NULL from {}",
+                "INSERT INTO {}: column {} is NOT NULL, but it would be NULL while {} {} no row for a key, which can happen to a LEFT JOINed side of changing results at any time (it may arrive after the others).{key} Use INNER JOIN (a key is then left out until every side has it), give a default, for example COALESCE({}, <value>){around}, or drop NOT NULL from {}",
                 sink.name,
                 target.name(),
                 names.join(" and "),
