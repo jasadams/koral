@@ -4752,7 +4752,6 @@ impl Builder<'_> {
     /// outcome that writes no value of this clause's stands as the target's own column,
     /// which is NOT NULL: it is never NULL here.
     fn check_merge_missing_sides(&self, merge: &MergeDef) -> Result<()> {
-        use datafusion::common::tree_node::{Transformed, TreeNode};
         use datafusion::logical_expr::simplify::SimplifyContext;
         use datafusion::logical_expr::{Case, lit};
         use datafusion::optimizer::simplify_expressions::ExprSimplifier;
@@ -4763,8 +4762,8 @@ impl Builder<'_> {
         }
         let (columns, join) = self.over_join(&merge.source_plan)?;
         let mut of = self.join_sides(join);
-        // The target's columns are added as a side that is never missing, under a
-        // qualifier of their own, apart from the sides' names.
+        // The target's columns are added as columns of the first side, which is never
+        // missing, under a qualifier of their own, apart from the sides' names.
         let qualifier = TableReference::bare("koral$target");
         let joined = of.sides.schema.clone();
         let of_target = target
@@ -4795,29 +4794,26 @@ impl Builder<'_> {
             .collect();
         let loose: DFSchemaRef = Arc::new(DFSchema::new_with_metadata(loose, joined.metadata().clone())?);
         let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(loose).build());
-        // A clause's expression over the combined rows, as `to` (a type it is converted to)
-        // and simplified as a query's are.
+        // What a clause's columns stand for over the combined rows: the source's are the
+        // view's, then the target's as stored where a row matches and NULL where none does.
         let target_start = merge.combined.fields().len() - target.schema.fields().len();
+        let mut matched_defs = columns.clone();
+        // A source's event time has a column too, which no such MERGE can read.
+        matched_defs.resize(target_start, lit(ScalarValue::Null));
+        let mut unmatched_defs = matched_defs.clone();
+        for (i, field) in target.schema.fields().iter().enumerate() {
+            matched_defs.push(Expr::Column(schema.columns()[joined.fields().len() + i].clone()));
+            unmatched_defs.push(lit(ScalarValue::try_from(field.data_type())?));
+        }
+        // A clause's expression over the combined rows, converted to `to` and simplified
+        // as a query's are.
         let over_sides = |expr: &Expr, matched: bool, to: Option<&DataType>| -> Result<Expr> {
-            let expr = expr
-                .clone()
-                .transform(|e| {
-                    let Expr::Column(c) = &e else {
-                        return Ok(Transformed::no(e));
-                    };
-                    let at = merge.combined.index_of_column(c)?;
-                    Ok(Transformed::yes(match at.checked_sub(target_start) {
-                        None => columns[at].clone(),
-                        Some(i) if matched => Expr::Column(schema.columns()[joined.fields().len() + i].clone()),
-                        Some(i) => Expr::Literal(ScalarValue::try_from(target.schema.field(i).data_type())?, None),
-                    }))
-                })?
-                .data;
-            let mut expr = simplifier.coerce(expr, &schema)?;
+            let defs = if matched { &matched_defs } else { &unmatched_defs };
+            let mut expr = simplifier.coerce(substitute(expr, &merge.combined, defs)?, &schema)?;
             if let Some(to) = to {
                 expr = expr.cast_to(to, schema.as_ref())?;
             }
-            // A part that cannot be worked out is left to fail while the job runs.
+            // One the simplifier fails on is judged as it is written.
             Ok(simplifier.simplify(expr.clone()).unwrap_or(expr))
         };
 
@@ -4828,7 +4824,8 @@ impl Builder<'_> {
             }
             let kept = Expr::Column(schema.columns()[joined.fields().len() + i].clone());
             for (at, clause) in clauses.iter().enumerate() {
-                let Some((_, written)) = clause.writes.iter().find(|(column, _)| *column == i) else {
+                // A column assigned twice is written by its last assignment.
+                let Some((_, written)) = clause.writes.iter().rfind(|(column, _)| *column == i) else {
                     continue;
                 };
                 let value = over_sides(written, clause.matched, Some(field.data_type()))?;
@@ -4848,53 +4845,62 @@ impl Builder<'_> {
                 let Some(Refusal { missing, .. }) = of.sides.null_without(&case)? else {
                     continue;
                 };
-                // A function is to be given a default only where the value holds it: one in
-                // a condition writes nothing.
-                let function = of.sides.null_without(&value)?.and_then(|r| r.function);
-                // A column of the source as the MERGE names it, read from a missing side:
-                // by the value, else by a condition that leads to it.
-                let conditions = clauses[..=at].iter().filter_map(|c| c.condition.as_ref());
+                // The ways out depend on the value: one that reads a column of a missing
+                // side can be given a default there or guarded against it. One that does
+                // not is NULL only through what leads to it, and takes a constant default.
                 let mut read = None;
-                for expr in std::iter::once(written).chain(conditions) {
-                    for column in expr.column_refs() {
-                        let source = merge.combined.index_of_column(column)?;
-                        if source < target_start
-                            && let Some(joined) = of.read_from(&columns[source], &missing)?
-                        {
-                            // The first in the source's order, whatever order a set gives.
-                            if read.as_ref().is_none_or(|&(first, _, _)| source < first) {
-                                read = Some((source, column.flat_name(), joined));
-                            }
-                        }
-                    }
-                    if read.is_some() {
-                        break;
+                for column in written.column_refs() {
+                    let source = merge.combined.index_of_column(column)?;
+                    if source < target_start
+                        && let Some(joined) = of.read_from(&columns[source], &missing)?
+                        // The first in the source's order, whatever order a set gives.
+                        && read.as_ref().is_none_or(|&(first, _, _)| source < first)
+                    {
+                        read = Some((source, column.flat_name(), joined));
                     }
                 }
-                let (_, read, joined_column) = read.expect("the clause reads a missing side");
+                let (key_hint, default, guard) = match read {
+                    Some((_, read, joined_column)) => {
+                        // A function is to be given a default only where the value holds
+                        // it: one in a condition writes nothing.
+                        let function = of.sides.null_without(&value)?.and_then(|r| r.function);
+                        let stored = if clause.update {
+                            format!(
+                                ", or keep the stored value with COALESCE(<the new value>, {}.{})",
+                                merge.target_alias,
+                                field.name()
+                            )
+                        } else {
+                            String::new()
+                        };
+                        (
+                            self.key_hint(&of, &joined_column)?,
+                            format!(
+                                "give a default, for example COALESCE({read}, <value>){}{stored}",
+                                around(function)
+                            ),
+                            format!(", add AND {read} IS NOT NULL to that clause's condition"),
+                        )
+                    }
+                    None => (
+                        String::new(),
+                        "give the value a constant default, for example COALESCE(<the new value>, <constant>)"
+                            .to_string(),
+                        String::new(),
+                    ),
+                };
                 let kind = if clause.update {
                     "WHEN MATCHED ... THEN UPDATE"
                 } else {
                     "WHEN NOT MATCHED ... THEN INSERT"
                 };
-                let stored = if clause.update {
-                    format!(
-                        ", or keep the stored value with COALESCE(<the new value>, {}.{})",
-                        merge.target_alias,
-                        field.name()
-                    )
-                } else {
-                    String::new()
-                };
                 bail!(
-                    "MERGE view {}: column {} of {} is NOT NULL, but WHEN clause {} ({kind}) would write NULL to it while {} no row for a key, which can happen to a LEFT JOINed side of changing results at any time (it may arrive after the others).{} Use INNER JOIN (a key is then left out until every side has it), give a default, for example COALESCE({read}, <value>){}{stored}, add AND {read} IS NOT NULL to that clause's condition, or drop NOT NULL from {} of {}. A job that has already run needs a new --state-dir after any of these",
+                    "MERGE view {}: column {} of {} is NOT NULL, but WHEN clause {} ({kind}) would write NULL to it while {} no row for a key, which can happen to a LEFT JOINed side of changing results at any time (it may arrive after the others).{key_hint} Use INNER JOIN (a key is then left out until every side has it), {default}{guard}, or drop NOT NULL from {} of {}. A job that has already run needs a new --state-dir after any of these",
                     merge.name,
                     field.name(),
                     target.name,
                     at + 1,
                     of.have(&missing),
-                    self.key_hint(&of, &joined_column)?,
-                    around(function),
                     field.name(),
                     target.name,
                 );

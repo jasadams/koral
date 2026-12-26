@@ -25,6 +25,7 @@ use anyhow::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{BinaryExpr, Case, Expr, Operator};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use std::cell::RefCell;
@@ -339,15 +340,19 @@ impl Absence<'_> {
             None => false,
         };
         if !unmatched {
-            for (when, then) in &case.when_then_expr {
+            'branches: for (when, then) in &case.when_then_expr {
                 let condition = self.value(when)?;
                 if case.expr.is_none() {
-                    match condition {
-                        // Never taken.
-                        Some(ScalarValue::Boolean(Some(false) | None)) => continue,
-                        // Always taken when reached: nothing after it is.
-                        Some(ScalarValue::Boolean(Some(true))) => return self.can_be_null(then, fallback),
-                        _ => {}
+                    // An `AND` is never true once a part of it is not, whatever the
+                    // other parts read.
+                    for part in split_conjunction(when) {
+                        if matches!(self.value(part)?, Some(ScalarValue::Boolean(Some(false) | None))) {
+                            continue 'branches;
+                        }
+                    }
+                    // Always taken when reached: nothing after it is.
+                    if let Some(ScalarValue::Boolean(Some(true))) = condition {
+                        return self.can_be_null(then, fallback);
                     }
                 } else if condition.is_some_and(|v| v.is_null()) {
                     continue;
@@ -507,6 +512,8 @@ mod tests {
             "b IS DISTINCT FROM 1",
             "b IS NOT DISTINCT FROM 1",
             "CASE WHEN b > 0 THEN b ELSE 0 END",
+            "CASE WHEN b > 0 AND a > 0 THEN b ELSE 0 END",
+            "CASE WHEN a > 0 AND x > 0 AND b > 0 THEN b + 1 ELSE 0 END",
             "CASE WHEN b IS NULL THEN 0 ELSE b END",
             "CASE b WHEN 1 THEN b ELSE 2 END",
             "CASE WHEN true THEN 0 ELSE b END",

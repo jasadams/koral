@@ -38,7 +38,6 @@ enum Action {
 }
 
 struct Clause {
-    matched: bool,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     action: Action,
     logical: LogicalClause,
@@ -294,7 +293,6 @@ impl MergeDef {
                 writes,
             };
             clauses.push(Clause {
-                matched,
                 predicate,
                 action,
                 logical,
@@ -471,7 +469,7 @@ impl MergeDef {
         let mut chosen: Vec<Option<usize>> = vec![None; n];
         for (c, clause) in self.clauses.iter().enumerate() {
             let candidates: Vec<usize> = (0..n)
-                .filter(|&row| chosen[row].is_none() && clause.matched == stored[row].is_some())
+                .filter(|&row| chosen[row].is_none() && clause.logical.matched == stored[row].is_some())
                 .collect();
             if candidates.is_empty() {
                 continue;

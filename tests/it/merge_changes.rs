@@ -990,8 +990,8 @@ fn not_null_job(windowed: bool, insert: &str, update: &str) -> String {
     )
 }
 
-/// The job must be refused before it runs. Where it is accepted, it is run, to show what
-/// the missing side does to it.
+/// The job must be refused before it runs. Were it accepted, `batches` (in chunks of one
+/// timer where `split`) show what the missing side then does to it.
 async fn assert_missing_side_refused(script: &str, split: bool, batches: &[&[(&str, i64, i64)]]) {
     match pipeline(script).await {
         Err(e) => {
@@ -1090,6 +1090,17 @@ async fn a_merge_clause_that_cannot_write_a_missing_side_s_null_is_accepted_and_
         // A column that allows NULL, the first side's, and one an UPDATE leaves alone.
         format!("WHEN MATCHED THEN UPDATE SET a = s.b, b = s.a {INSERT_ZERO}"),
         format!("WHEN MATCHED THEN UPDATE SET a = s.c {INSERT_ZERO}"),
+        // The last assignment of a column is the one written.
+        format!("WHEN MATCHED THEN UPDATE SET b = s.b, b = 0 {INSERT_ZERO}"),
+        "WHEN NOT MATCHED THEN INSERT (k, b, b) VALUES (s.k, s.b, 0)".to_string(),
+        // One part of a condition is enough to rule the NULL out.
+        format!("WHEN MATCHED AND s.b > 0 AND t.a > 0 THEN UPDATE SET b = s.b {INSERT_ZERO}"),
+        "WHEN NOT MATCHED AND s.a > 0 AND s.b > 0 AND s.c > 0 THEN INSERT (k, b) VALUES (s.k, s.b + s.c)".to_string(),
+        // The default a refusal offers where only a condition leads to the NULL.
+        format!(
+            "WHEN MATCHED AND s.b IS NOT NULL THEN DO NOTHING
+             WHEN MATCHED THEN UPDATE SET b = COALESCE(t.a, 0) {INSERT_ZERO}"
+        ),
     ];
     for clauses in cases {
         let script = guarded_job("LEFT JOIN", &clauses);
@@ -1103,6 +1114,27 @@ async fn a_merge_clause_that_cannot_write_a_missing_side_s_null_is_accepted_and_
                 .process(rows(batch), &mut store)
                 .unwrap_or_else(|e| panic!("{clauses}\n=> {e:#}"));
         }
+    }
+}
+
+/// Accepted MERGEs over a key whose due timers are split between chunks, so that the join
+/// sees one side alone.
+#[tokio::test]
+async fn an_accepted_merge_runs_over_a_key_split_between_chunks() {
+    for (insert, update) in [("0", "COALESCE(s.b, t.b)"), ("COALESCE(s.b, 0)", "COALESCE(s.b, 0)")] {
+        let mut pipeline = pipeline(&not_null_job(true, insert, update)).await.unwrap();
+        pipeline.set_chunk_keys(1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let batch = [("a", 1, 1000), ("a", 1, 2000), ("a", 1, 3000)];
+        let mut out = text(&pipeline.process(rows(&batch), &mut store).unwrap());
+        out.extend(crate::windows::advance(&mut pipeline, i64::MAX, &mut store));
+        // One insert, and an update for each later row of the join that differs.
+        assert_eq!(
+            out,
+            ["insert", "update", "update", "update", "update", "update"],
+            "{update}"
+        );
     }
 }
 
@@ -1124,6 +1156,20 @@ async fn a_merge_clause_that_would_write_a_missing_side_s_null_is_refused() {
         (
             format!("WHEN MATCHED THEN UPDATE SET b = s.b WHEN MATCHED AND s.b IS NULL THEN DO NOTHING {INSERT_ZERO}"),
             "WHEN clause 1 (WHEN MATCHED ... THEN UPDATE) would write NULL to it while rs has no row",
+        ),
+        // The last assignment of a column is the one written.
+        (
+            format!("WHEN MATCHED THEN UPDATE SET b = 0, b = s.b {INSERT_ZERO}"),
+            "while rs has no row",
+        ),
+        (
+            "WHEN NOT MATCHED THEN INSERT (k, b, b) VALUES (s.k, 0, s.b)".to_string(),
+            "while rs has no row",
+        ),
+        // No part of the condition rules out the missing side.
+        (
+            "WHEN NOT MATCHED AND s.a > 0 AND s.c > 0 THEN INSERT (k, b) VALUES (s.k, s.b)".to_string(),
+            "while rs has no row",
         ),
         // A guard on one side does not cover another's value.
         (
@@ -1147,7 +1193,13 @@ async fn a_merge_clause_that_would_write_a_missing_side_s_null_is_refused() {
         // The condition leads to a NULL that the value does not read.
         (
             format!("WHEN MATCHED AND s.b IS NULL THEN UPDATE SET b = NULL {INSERT_ZERO}"),
-            "add AND s.b IS NOT NULL to that clause's condition",
+            "give the value a constant default, for example COALESCE(<the new value>, <constant>)",
+        ),
+        (
+            format!(
+                "WHEN MATCHED AND s.b IS NOT NULL THEN DO NOTHING WHEN MATCHED THEN UPDATE SET b = t.a {INSERT_ZERO}"
+            ),
+            "give the value a constant default",
         ),
         // A later clause is at fault, past one that is safe.
         (
@@ -1198,6 +1250,14 @@ async fn a_refused_merge_names_the_ways_out() {
     .await;
     assert!(insert.contains("COALESCE(s.b, <value>)"), "{insert}");
     assert!(!insert.contains("stored value"), "{insert}");
+    // Where only a condition leads to the NULL, the value reads no missing column to name.
+    let led = refusal(&guarded_job(
+        "LEFT JOIN",
+        &format!("WHEN MATCHED AND s.b IS NULL THEN UPDATE SET b = NULL {INSERT_ZERO}"),
+    ))
+    .await;
+    assert!(led.contains("Use INNER JOIN"), "{led}");
+    assert!(!led.contains("IS NOT NULL to that"), "{led}");
     // A function Koral knows nothing about needs its default around the whole of it.
     let function = refusal(&guarded_job(
         "LEFT JOIN",
@@ -1240,16 +1300,9 @@ async fn a_column_an_insert_leaves_out_is_not_a_missing_side_s() {
 
 /// The job of the ticket, run against the broker.
 mod not_null {
+    use crate::join::not_null::{EVENTS, RUNS, input, run};
     use crate::kafka::{broker, config, create_topic, read_all, topic};
-    use bytes::Bytes;
-    use koral::kafka::{Client, Record};
-    use std::time::Duration;
-
-    const EVENTS: usize = 4_000;
-    const D0: i64 = 1_796_860_800_000;
-    /// Which side's rows reach the join first is a race of two threads, which a run in
-    /// ten lost when this was found (KOR-100).
-    const RUNS: usize = 20;
+    use koral::kafka::Client;
 
     /// Merge the join of two windowed totals into `snap` and write what the MERGE returns.
     fn job(input: &str, output: &str, join: &str, not_null: &str, clauses: &str) -> String {
@@ -1278,40 +1331,10 @@ mod not_null {
     const PLAIN: &str = "WHEN MATCHED THEN UPDATE SET a = s.a, b = s.b
         WHEN NOT MATCHED THEN INSERT (k, a, b) VALUES (s.k, s.a, s.b)";
 
-    async fn run(script: &str) -> koral::Result<koral::JobReport> {
-        let dir = tempfile::tempdir().unwrap();
-        let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let job = koral::plan(script).await?;
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            koral::run(job, &config(dir.path(), 100), stopped),
-        )
-        .await
-        .expect("bounded job should finish")
-    }
-
-    async fn input(client: &Client) -> String {
-        let input = topic("merge-not-null-in");
-        create_topic(&input, 1).await;
-        let records: Vec<Record> = (0..EVENTS)
-            .map(|i| Record {
-                offset: 0,
-                timestamp: crate::now_ms(),
-                key: None,
-                value: Some(Bytes::from(format!(
-                    r#"{{"k":"only","v":1,"ts":{}}}"#,
-                    D0 + i as i64 * 1000
-                ))),
-            })
-            .collect();
-        client.produce(&input, 0, &records).await.unwrap();
-        input
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_merge_of_a_left_join_is_refused_before_the_job_starts() {
         let client = Client::new(&broker());
-        let input = input(&client).await;
+        let input = input(&client, "merge-not-null-in").await;
         let out = topic("merge-not-null-refused");
         create_topic(&out, 1).await;
         for (clauses, clause) in [
@@ -1340,7 +1363,7 @@ mod not_null {
     #[tokio::test(flavor = "multi_thread")]
     async fn dropping_not_null_from_a_stored_state_table_needs_a_new_state_directory() {
         let client = Client::new(&broker());
-        let input = input(&client).await;
+        let input = input(&client, "merge-not-null-in").await;
         let out = topic("merge-not-null-dropped");
         create_topic(&out, 1).await;
         let dir = tempfile::tempdir().unwrap();
@@ -1361,7 +1384,7 @@ mod not_null {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_accepted_merges_run_whichever_side_arrives_first() {
         let client = Client::new(&broker());
-        let input = input(&client).await;
+        let input = input(&client, "merge-not-null-in").await;
         for (name, join, not_null, clauses) in [
             ("inner", "INNER JOIN", " NOT NULL", PLAIN),
             (
