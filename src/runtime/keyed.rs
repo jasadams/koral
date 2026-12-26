@@ -44,6 +44,11 @@ pub(crate) struct KeyedInstance {
     pub wires: Wires,
 }
 
+/// The number under which a checkpoint stores what a parked step had left of an UNNEST,
+/// among the stored input but outside the queue's numbers: it runs within the step, before
+/// anything queued.
+const STEP_REST: u64 = u64::MAX;
+
 /// A message waiting to run: in memory, or (once a checkpoint holds it) only in the store,
 /// from which it is read when its turn comes.
 enum Entry {
@@ -90,6 +95,8 @@ struct Run {
     /// Those of them whose message has changed since: what is left of a batch that
     /// stopped part way.
     changed: BTreeSet<u64>,
+    /// The last checkpoint stored a parked step's rest ([`STEP_REST`]).
+    step_rest: bool,
     /// The entries the checkpoint last cut wrote: once it completes they are in the store
     /// and leave memory.
     written: Vec<u64>,
@@ -106,10 +113,16 @@ struct Run {
 
 impl KeyedInstance {
     pub(crate) fn run(&mut self) -> Result<Report> {
-        let stash: VecDeque<(u64, Entry)> = std::mem::take(&mut self.stash)
-            .into_iter()
-            .map(|seq| (seq, Entry::Stored { rows: 0 }))
-            .collect();
+        let mut stored = std::mem::take(&mut self.stash);
+        let step_rest = stored.contains(&STEP_REST);
+        if step_rest {
+            stored.retain(|seq| *seq != STEP_REST);
+            let Msg::Resume(parts) = self.load(STEP_REST)? else {
+                bail!("a checkpoint's rest of a step is not rows to resume");
+            };
+            self.segment.restore_step_rest(parts);
+        }
+        let stash: VecDeque<(u64, Entry)> = stored.into_iter().map(|seq| (seq, Entry::Stored { rows: 0 })).collect();
         let mut run = Run {
             valve: Valve::new(self.inputs.len(), self.start),
             seen: self.start,
@@ -119,6 +132,7 @@ impl KeyedInstance {
             stored: stash.iter().map(|(seq, _)| *seq).collect(),
             written: Vec::new(),
             changed: BTreeSet::new(),
+            step_rest,
             next_seq: stash.back().map_or(0, |(seq, _)| seq + 1),
             stash,
             cut_epoch: 0,
@@ -459,7 +473,8 @@ impl KeyedInstance {
 
     /// A batch that stopped part way (message `seq`): what is left of it goes back to the
     /// front of the queue, so a checkpoint taken now stores it ahead of everything read
-    /// since. Where it stopped at a large close, the close runs first as a step, in chunks.
+    /// since. Where it stopped at a close (a large one, or one an UNNEST follows), the close
+    /// runs first as a step, in chunks.
     fn finish_stopped(&mut self, seq: u64, run: &mut Run) -> Result<()> {
         let Some(stopped) = self.segment.take_stopped() else {
             return Ok(());
@@ -886,11 +901,21 @@ impl KeyedInstance {
                 run.written.push(*seq);
             }
         }
-        let removed: Vec<String> = run
+        let mut removed: Vec<String> = run
             .stored
             .difference(&queued)
             .map(|seq| format!("{}{seq:020}", self.stash_prefix))
             .collect();
+        let rest_key = format!("{}{STEP_REST:020}", self.stash_prefix);
+        if let Some(stopped) = self.segment.take_stopped() {
+            let message = Msg::Resume(stopped.parts);
+            meta.push((rest_key, stash::encode(&message)?));
+            let Msg::Resume(parts) = message else { unreachable!() };
+            self.segment.restore_step_rest(parts);
+            run.step_rest = true;
+        } else if std::mem::take(&mut run.step_rest) {
+            removed.push(rest_key);
+        }
         run.stored = queued;
         run.changed.clear();
         self.segment.forget_logged();
@@ -1016,6 +1041,7 @@ mod tests {
             stored: BTreeSet::new(),
             written: Vec::new(),
             changed: BTreeSet::new(),
+            step_rest: false,
             next_seq: 0,
             stash: VecDeque::new(),
             cut_epoch: 0,

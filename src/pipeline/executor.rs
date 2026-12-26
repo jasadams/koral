@@ -971,9 +971,22 @@ impl Pipeline {
         self.stages[0].merge(changes, store)
     }
 
-    /// Where the last batch received stopped, if it did.
+    /// Where the last batch received, or a parked step's last chunk, stopped, if it did.
     pub(crate) fn take_stopped(&mut self) -> Option<crate::pipeline::Stopped> {
         self.stages[0].stopped.take()
+    }
+
+    /// Give back what a parked step had left, which its next chunk runs first.
+    pub(crate) fn restore_step_rest(&mut self, parts: Vec<crate::pipeline::Part>) {
+        self.stages[0].stopped = Some(crate::pipeline::Stopped { watermark: None, parts });
+    }
+
+    /// What the first stage that stopped has left, and which stage that is.
+    pub(crate) fn take_stopped_parts(&mut self) -> Option<(usize, Vec<crate::pipeline::Part>)> {
+        self.stages
+            .iter_mut()
+            .enumerate()
+            .find_map(|(depth, stage)| stage.stopped.take().map(|stopped| (depth, stopped.parts)))
     }
 
     /// What the last stage sent on since the last call, in order.

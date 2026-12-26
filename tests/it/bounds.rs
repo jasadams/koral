@@ -746,13 +746,22 @@ async fn a_join_side_cut_into_slices_counts_as_uncut_across_midnight() {
 }
 
 static STOPPED_AFTER_UNNEST: AtomicBool = AtomicBool::new(false);
+static STOPS_AFTER_UNNEST: AtomicUsize = AtomicUsize::new(0);
+/// The `UNNEST`'s rows are a window stage's, not the source's.
+static UNNEST_OF_WINDOWS: AtomicBool = AtomicBool::new(false);
 
-/// Hold the second stage of the windows' job at its third stop, between two pieces.
+/// Hold the first keyed stage the third time it is between two pieces: the windows' stage
+/// parked with rows of its `UNNEST` still to hand on, or the `GROUP BY`'s, fed by the
+/// source's, stopped with input still to run.
 fn hold_after_the_unnest(point: &str) -> anyhow::Result<()> {
-    static STOPS: AtomicUsize = AtomicUsize::new(0);
-    if point == "stopped"
-        && std::thread::current().name() == Some("INSERT 0.0 stage 2 @0")
-        && STOPS.fetch_add(1, Ordering::SeqCst) == 2
+    let between = if UNNEST_OF_WINDOWS.load(Ordering::SeqCst) {
+        "parked"
+    } else {
+        "stopped"
+    };
+    if point == between
+        && std::thread::current().name() == Some("INSERT 0.0 stage 1 @0")
+        && STOPS_AFTER_UNNEST.fetch_add(1, Ordering::SeqCst) == 2
     {
         STOPPED_AFTER_UNNEST.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_secs(2));
@@ -760,9 +769,11 @@ fn hold_after_the_unnest(point: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Windows whose rows `UNNEST` multiplies ahead of a `GROUP BY` on the windows' own key: the
-/// `GROUP BY` is a stage of its own, fed at most a slice at a time, so it stops for a
-/// checkpoint between pieces, and a job ended there counts every row once.
+/// Windows' rows, or the source's, that `UNNEST` multiplies ahead of a `GROUP BY` on their own
+/// key: the `GROUP BY` is a stage of its own, fed at most a slice at a time, so it stops for
+/// a checkpoint between pieces, and a job ended between two pieces counts every row once.
+/// The windows' step parks between two pieces for the checkpoint the `GROUP BY` asks for, so
+/// only the source's rows pile up ahead of one and stop the `GROUP BY`.
 #[tokio::test(flavor = "multi_thread")]
 async fn rows_unnest_makes_of_windows_are_cut_ahead_of_a_group_by_on_their_key() {
     const KEYS: usize = 3_000;
@@ -772,17 +783,27 @@ async fn rows_unnest_makes_of_windows_are_cut_ahead_of_a_group_by_on_their_key()
     let input = topic("events");
     create_topic(&input, 1).await;
     produce(&client, &input, KEYS, |i| i, |_| DAY0).await;
-    for ended in [false, true] {
+    for (windows, ended) in [(true, false), (true, true), (false, false), (false, true)] {
         let output = topic("counts");
         create_topic(&output, 1).await;
+        let lists = if windows {
+            format!(
+                "CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
+                 CREATE VIEW u AS SELECT k, UNNEST(range(0, {ELEMENTS})) AS x FROM w;"
+            )
+        } else {
+            format!("CREATE VIEW u AS SELECT k, UNNEST(range(0, {ELEMENTS})) AS x FROM events;")
+        };
         let script = format!(
             "{}{}
-             CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
-             CREATE VIEW u AS SELECT k, UNNEST(range(0, {ELEMENTS})) AS x FROM w;
+             {lists}
              INSERT INTO out SELECT k, COUNT(*) FROM u GROUP BY k;",
             source(&input),
             sink("out", &output, "k STRING, n BIGINT, PRIMARY KEY (k) NOT ENFORCED"),
         );
+        UNNEST_OF_WINDOWS.store(windows, Ordering::SeqCst);
+        STOPS_AFTER_UNNEST.store(0, Ordering::SeqCst);
+        STOPPED_AFTER_UNNEST.store(false, Ordering::SeqCst);
         let dir = tempfile::tempdir().unwrap();
         let mut settings = config(dir.path(), 3_600_000);
         settings.cores = 1;
@@ -797,9 +818,13 @@ async fn rows_unnest_makes_of_windows_are_cut_ahead_of_a_group_by_on_their_key()
             while !STOPPED_AFTER_UNNEST.load(Ordering::SeqCst) {
                 assert!(
                     started.elapsed() < Duration::from_secs(60),
-                    "the GROUP BY never stopped"
+                    "never held between two pieces"
                 );
-                assert!(!running.is_finished(), "the first run ended early");
+                assert!(
+                    !running.is_finished(),
+                    "the first run ended early: windows {windows}, {} stops",
+                    STOPS_AFTER_UNNEST.load(Ordering::SeqCst)
+                );
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             running.abort();
@@ -811,9 +836,16 @@ async fn rows_unnest_makes_of_windows_are_cut_ahead_of_a_group_by_on_their_key()
         let report = koral::run(job, &settings, stopped).await.unwrap();
         if !ended {
             // Input stored by one stop is still to run at the next, and has left memory.
-            assert!(report.most_carried_rows > 0, "no input was carried: {report:?}");
+            assert!(
+                windows || report.most_carried_rows > 0,
+                "no input was carried: {report:?}"
+            );
             assert_eq!(report.most_carried_rows_in_memory, 0, "{report:?}");
-            assert_eq!(report.keyed_rows.values().sum::<u64>(), (KEYS + KEYS * ELEMENTS) as u64);
+            let windowed = if windows { KEYS } else { 0 };
+            assert_eq!(
+                report.keyed_rows.values().sum::<u64>(),
+                (windowed + KEYS * ELEMENTS) as u64
+            );
             assert!(
                 report.largest_message <= SLICE,
                 "a message of {} rows",
@@ -833,10 +865,10 @@ async fn rows_unnest_makes_of_windows_are_cut_ahead_of_a_group_by_on_their_key()
         // A restart deletes the keys the ended run had written and no checkpoint held,
         // before it counts them again.
         let counts = crate::kafka::keyed_values(&client, &output, "k", "n").await;
-        assert_eq!(counts.len(), KEYS, "ended: {ended}");
+        assert_eq!(counts.len(), KEYS, "windows: {windows}, ended: {ended}");
         assert!(
             counts.values().all(|n| *n == ELEMENTS as i64),
-            "ended: {ended}: {:?}",
+            "windows: {windows}, ended: {ended}: {:?}",
             counts.values().find(|n| **n != ELEMENTS as i64)
         );
     }

@@ -222,9 +222,10 @@ impl Op {
     }
 }
 
-/// A batch that stopped part way: at a close of more windows than a chunk, which the step
-/// to [`Stopped::watermark`] closes in chunks, or between two pieces of the rows an `UNNEST`
-/// makes. The parts not yet run then run in order.
+/// A batch or a step's chunk that stopped part way: a batch at a close of more windows than
+/// a chunk (or of any, where an `UNNEST` follows the window), which the step to
+/// [`Stopped::watermark`] closes in chunks; either between two pieces of the rows an
+/// `UNNEST` makes. The parts not yet run then run in order.
 pub(crate) struct Stopped {
     pub watermark: Option<i64>,
     pub parts: Vec<Part>,
@@ -856,6 +857,14 @@ pub(crate) enum Source {
     Sorted,
 }
 
+/// What a chunk of a pipeline's own step runs.
+enum ChunkRun {
+    /// What operator `.0` took from its timers.
+    Work(usize, Work),
+    /// What an UNNEST had left when the chunk before stopped.
+    Parts(Vec<Part>),
+}
+
 /// What one operator made due at a watermark: the rows it will emit, for one chunk.
 pub(crate) enum Work {
     /// A continuously updated GROUP BY's due keys, with their times and whether the store
@@ -1031,7 +1040,10 @@ impl<'a> Step<'a> {
                 next,
                 current,
             } => loop {
-                if let Some((at, source)) = *current {
+                // What the last chunk left of an UNNEST runs before anything more is taken.
+                let (stage, run) = if let Some((stage, parts)) = pipeline.take_stopped_parts() {
+                    (stage, ChunkRun::Parts(parts))
+                } else if let Some((at, source)) = *current {
                     let work = match source {
                         Source::Timers => pipeline.stage_mut(*depth).next_chunk(at, *watermark, store)?,
                         Source::Sorted => pipeline.sorted_chunk(*depth, at, store)?,
@@ -1040,80 +1052,90 @@ impl<'a> Step<'a> {
                         *current = None;
                         continue;
                     };
-                    pipeline.set_stepping(true);
-                    // The chunk's rows run through the rest of this stage, and what leaves
-                    // it runs through the stages after it (in order, each exit fully)
-                    // before the chunk is done.
-                    let out = pipeline
-                        .stage_mut(*depth)
-                        .run_work(at, *before, *watermark, work, store)
-                        .and_then(|mut out| {
-                            out.extend(pipeline.deliver(None, *depth, store)?);
-                            Ok(out)
-                        })
-                        .and_then(|out| pipeline.merge(out, store));
-                    if let Ok(out) = &out {
-                        pipeline.saw_changes(out);
-                    }
-                    pipeline.set_stepping(false);
-                    let out = out?;
-                    pipeline.assert_watermarks();
-                    if out.is_empty() {
-                        // Keys of rows nothing was sent for are not kept. The chunk still
-                        // returns, so the job can checkpoint between chunks.
-                        pipeline.take_written();
-                        return Ok(Some(out));
-                    }
-                    // The rows about to be sent are recorded durably before they leave.
-                    let written = pipeline.take_written();
-                    pipeline.log_written(store, written)?;
-                    return Ok(Some(out));
-                }
-                // The next operator with timers: those before it have run, so a window's
-                // rows have reached it and its own closes are in its timers too. A keyed
-                // result's due work is taken by its keys where they are known, else in the
-                // order of the timers; a stream sink's rows have no key, and are cut in the
-                // order of the timers.
-                let mut mine = None;
-                loop {
-                    // A step with nothing due asks no operator for work, in any stage.
-                    if *next == usize::MAX {
-                        break;
-                    }
-                    let stage = pipeline.stage_mut(*depth);
-                    if *next < stage.stage_start {
-                        *next = stage.stage_start;
-                    }
-                    if *next >= stage.stage_end {
-                        // This stage's work is done: the next stage's begins.
-                        if *depth + 1 < pipeline.stage_count() {
-                            *depth += 1;
-                            *next = 0;
+                    (*depth, ChunkRun::Work(at, work))
+                } else {
+                    // The next operator with timers: those before it have run, so a window's
+                    // rows have reached it and its own closes are in its timers too. A keyed
+                    // result's due work is taken by its keys where they are known, else in the
+                    // order of the timers; a stream sink's rows have no key, and are cut in the
+                    // order of the timers.
+                    let mut mine = None;
+                    loop {
+                        // A step with nothing due asks no operator for work, in any stage.
+                        if *next == usize::MAX {
+                            break;
+                        }
+                        let stage = pipeline.stage_mut(*depth);
+                        if *next < stage.stage_start {
+                            *next = stage.stage_start;
+                        }
+                        if *next >= stage.stage_end {
+                            // This stage's work is done: the next stage's begins.
+                            if *depth + 1 < pipeline.stage_count() {
+                                *depth += 1;
+                                *next = 0;
+                                continue;
+                            }
+                            break;
+                        }
+                        let i = *next;
+                        *next += 1;
+                        if !stage.has_timers(i) {
                             continue;
                         }
-                        break;
+                        if stage.reads_timers_directly(i) {
+                            mine = Some((i, Source::Timers));
+                            break;
+                        }
+                        if pipeline.sort(*depth, i, *watermark, store)? {
+                            mine = Some((i, Source::Sorted));
+                            break;
+                        }
                     }
-                    let i = *next;
-                    *next += 1;
-                    if !stage.has_timers(i) {
-                        continue;
+                    match mine {
+                        Some(mine) => {
+                            *current = Some(mine);
+                            continue;
+                        }
+                        None => {
+                            pipeline.end_step();
+                            return Ok(None);
+                        }
                     }
-                    if stage.reads_timers_directly(i) {
-                        mine = Some((i, Source::Timers));
-                        break;
-                    }
-                    if pipeline.sort(*depth, i, *watermark, store)? {
-                        mine = Some((i, Source::Sorted));
-                        break;
-                    }
+                };
+                pipeline.set_stepping(true);
+                // The chunk's rows run through the rest of this stage, which may stop between
+                // two pieces of an UNNEST's rows, and what leaves it runs through the stages
+                // after it (in order, each exit fully) before the chunk is done.
+                let here = pipeline.stage_mut(stage);
+                here.may_stop = true;
+                let ran = match run {
+                    ChunkRun::Work(at, work) => here.run_work(at, *before, *watermark, work, store),
+                    ChunkRun::Parts(parts) => here.apply(Msg::Resume(parts), store).map(|applied| applied.changes),
+                };
+                here.may_stop = false;
+                let out = ran
+                    .and_then(|mut out| {
+                        out.extend(pipeline.deliver(None, stage, store)?);
+                        Ok(out)
+                    })
+                    .and_then(|out| pipeline.merge(out, store));
+                if let Ok(out) = &out {
+                    pipeline.saw_changes(out);
                 }
-                match mine {
-                    Some(mine) => *current = Some(mine),
-                    None => {
-                        pipeline.end_step();
-                        return Ok(None);
-                    }
+                pipeline.set_stepping(false);
+                let out = out?;
+                pipeline.assert_watermarks();
+                if out.is_empty() {
+                    // Keys of rows nothing was sent for are not kept. The chunk still
+                    // returns, so the job can checkpoint between chunks.
+                    pipeline.take_written();
+                    return Ok(Some(out));
                 }
+                // The rows about to be sent are recorded durably before they leave.
+                let written = pipeline.take_written();
+                pipeline.log_written(store, written)?;
+                return Ok(Some(out));
             },
             Kind::Join {
                 watermark,
@@ -1200,7 +1222,9 @@ impl<'a> Step<'a> {
 
     /// Leave the step between chunks, so `advance` to the same watermark resumes it. It
     /// holds nothing to give back: what it has not run is still in the operators' timers,
-    /// and the pipeline keeps where its sort had got to. Called only between chunks.
+    /// the pipeline keeps where its sort had got to, and it keeps what an UNNEST had left
+    /// (which a checkpoint must store: see [`Pipeline::take_stopped`]). Called only
+    /// between chunks.
     pub fn park(self) -> Result<()> {
         match self.kind {
             Kind::Ops { .. } | Kind::Join { .. } => Ok(()),
@@ -3308,12 +3332,22 @@ impl Stage {
                 }
                 // How many this watermark closes: none are counted where the batch cannot
                 // stop, or where nothing can close.
+                // An UNNEST after this window can stop only in a step, so there a batch
+                // runs no close of its own.
+                let room = if self.ops[i + 1..self.stage_end]
+                    .iter()
+                    .any(|op| matches!(op, Op::Unnest(_)))
+                {
+                    0
+                } else {
+                    self.chunk_keys - taken
+                };
                 let due = if may_stop && watermark >= self.next_close(i) {
-                    self.closes_due(i, watermark, self.chunk_keys - taken, store)?
+                    self.closes_due(i, watermark, room, store)?
                 } else {
                     0
                 };
-                if due > self.chunk_keys - taken {
+                if due > room {
                     // More than a chunk in this batch: everything earlier happens, and the
                     // rows from this one wait for a step to close them.
                     out.extend(self.replay_closes(i, std::mem::take(&mut closes), store)?);

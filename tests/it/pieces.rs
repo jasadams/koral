@@ -1,5 +1,5 @@
-//! A step, a one-batch step and an `UNNEST` are each cut into pieces. A job ended or killed
-//! between two of them ends with an uninterrupted run's rows, for a GROUP BY, a join side,
+//! A step, a one-batch step and an `UNNEST` (in an input batch or in a step) are each cut
+//! into pieces. A job ended or killed between two of them ends with an uninterrupted run's rows, for a GROUP BY, a join side,
 //! a HAVING and a MERGE.
 //!
 //! The kill is a SIGKILL of this test binary, re-run as the job's process.
@@ -55,6 +55,9 @@ enum Input {
     OneBatch,
     /// Lists that `UNNEST` in a stage held together by a state table used on both sides.
     Unnest,
+    /// The same stage with a window before the `UNNEST`: the lists are what a step's one
+    /// chunk closes, and it stops between pieces more than once.
+    StepUnnest,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +81,7 @@ async fn produce(input: Input, size: Size) -> String {
         Input::OneBatch => (0..size.windows)
             .map(|i| format!(r#"{{"k":"x{}-{i}","ts":{}}}"#, i % 3, DAY0 + i as i64 * 1_000))
             .collect(),
-        Input::Unnest => size
+        Input::Unnest | Input::StepUnnest => size
             .lists
             .iter()
             .enumerate()
@@ -103,7 +106,7 @@ async fn produce(input: Input, size: Size) -> String {
 /// The job's script, writing `(id, v)` to `output`.
 fn script(input: Input, query: Query, events: &str, output: &str) -> String {
     let columns = match input {
-        Input::Unnest => "k STRING NOT NULL, n BIGINT NOT NULL",
+        Input::Unnest | Input::StepUnnest => "k STRING NOT NULL, n BIGINT NOT NULL",
         _ => "k STRING NOT NULL",
     };
     let tables = format!(
@@ -128,30 +131,40 @@ fn script(input: Input, query: Query, events: &str, output: &str) -> String {
              CREATE VIEW r AS SELECT SUBSTR(k, 1, 2) AS id, n FROM f;"
             .to_string(),
         // The MERGE before the `UNNEST` and the lookup after it hold them in one stage.
-        Input::Unnest => "CREATE STATE TABLE seen (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
-             CREATE VIEW first AS MERGE INTO seen AS t USING events AS s ON t.k = s.k
-               WHEN MATCHED THEN UPDATE SET v = s.n
-               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.n)
-               RETURNING source AS source;
-             CREATE VIEW u AS SELECT f.source.k AS k, UNNEST(range(0, f.source.n)) AS x FROM first f;
-             CREATE VIEW r AS SELECT CONCAT(u.k, '-', CAST(u.x AS STRING)) AS id, 1 AS n
-               FROM u LEFT JOIN seen t ON t.k = u.k;"
-            .to_string(),
+        Input::Unnest | Input::StepUnnest => {
+            let lists = if input == Input::Unnest {
+                "CREATE VIEW l AS SELECT f.source.k AS k, f.source.n AS n FROM first f;"
+            } else {
+                "CREATE VIEW l AS SELECT f.source.k AS k, TUMBLE(INTERVAL '1' SECOND) AS w, MAX(f.source.n) AS n
+                   FROM first f GROUP BY f.source.k, w;"
+            };
+            format!(
+                "CREATE STATE TABLE seen (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
+                 CREATE VIEW first AS MERGE INTO seen AS t USING events AS s ON t.k = s.k
+                   WHEN MATCHED THEN UPDATE SET v = s.n
+                   WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.n)
+                   RETURNING source AS source;
+                 {lists}
+                 CREATE VIEW u AS SELECT k, UNNEST(range(0, n)) AS x FROM l;
+                 CREATE VIEW r AS SELECT CONCAT(u.k, '-', CAST(u.x AS STRING)) AS id, 1 AS n
+                   FROM u LEFT JOIN seen t ON t.k = u.k;"
+            )
+        }
     };
     // A continuously updated GROUP BY cannot be followed by the lookup that holds the stage
     // together, so behind an `UNNEST` the GROUP BY and the HAVING are over windows.
     let result = match (input, query) {
-        (Input::Unnest, Query::GroupBy) => {
+        (Input::Unnest | Input::StepUnnest, Query::GroupBy) => {
             "CREATE VIEW w AS SELECT id, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(n) AS v FROM r GROUP BY id, w;
              CREATE VIEW res AS SELECT id, v FROM w;"
         }
-        (Input::Unnest, Query::Having) => {
+        (Input::Unnest | Input::StepUnnest, Query::Having) => {
             "CREATE VIEW w AS SELECT id, TUMBLE(INTERVAL '1' SECOND) AS w, SUM(n) AS v FROM r
                GROUP BY id, w HAVING SUM(n) > 0;
              CREATE VIEW res AS SELECT id, v FROM w;"
         }
         // Each element merged by itself, in the UNNEST's stage.
-        (Input::Unnest, _) => "CREATE VIEW res AS SELECT id, n AS v FROM r;",
+        (Input::Unnest | Input::StepUnnest, _) => "CREATE VIEW res AS SELECT id, n AS v FROM r;",
         (_, Query::GroupBy | Query::Merge) => "CREATE VIEW res AS SELECT id, SUM(n) AS v FROM r GROUP BY id;",
         (_, Query::JoinSide) => {
             "CREATE VIEW a AS SELECT id, SUM(n) AS s FROM r GROUP BY id;
@@ -181,7 +194,7 @@ fn expected(input: Input, query: Query, size: Size) -> BTreeMap<String, Option<i
         Input::OneBatch => (0..3)
             .map(|i| (format!("x{i}"), (size.windows as i64 + 2 - i) / 3))
             .collect(),
-        Input::Unnest => size
+        Input::Unnest | Input::StepUnnest => size
             .lists
             .iter()
             .enumerate()
@@ -362,12 +375,12 @@ async fn run_killed(script: &str, dir: &Path) -> Cuts {
 /// between pieces.
 async fn check(kill: bool) {
     let client = Client::new(&broker());
-    for input in [Input::OneKey, Input::OneBatch, Input::Unnest] {
+    for input in [Input::OneKey, Input::OneBatch, Input::Unnest, Input::StepUnnest] {
         let events = produce(input, SMALL).await;
         for query in QUERIES {
             // A join of results cannot read a state table, so no join side has an `UNNEST`
             // in a stage that stops.
-            if input == Input::Unnest && matches!(query, Query::JoinSide) {
+            if matches!(input, Input::Unnest | Input::StepUnnest) && matches!(query, Query::JoinSide) {
                 continue;
             }
             let what = format!("{input:?} {query:?}, killed: {kill}");
@@ -423,7 +436,7 @@ async fn a_job_killed_between_pieces_ends_with_an_uninterrupted_run_s_rows() {
 async fn work_far_larger_than_the_cache_stays_within_the_bound() {
     const BOUNDED: usize = 10_000;
     let client = Client::new(&broker());
-    for input in [Input::OneKey, Input::OneBatch, Input::Unnest] {
+    for input in [Input::OneKey, Input::OneBatch, Input::Unnest, Input::StepUnnest] {
         let events = produce(input, LARGE).await;
         let want = expected(input, Query::GroupBy, LARGE);
         for cache in [BOUNDED, 10_000_000] {
@@ -505,6 +518,79 @@ async fn writes_of_rows_a_condition_drops_stay_within_the_bound() {
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let report = koral::run(job, &settings(dir.path()), stopped).await.unwrap();
     assert_eq!(report.rows_written, 0);
+    assert!(
+        report.most_pending_writes <= 3 * CACHE + 2 * SLICE,
+        "{} rows pending",
+        report.most_pending_writes
+    );
+    let store = koral::state::StateStore::open(dir.path()).unwrap();
+    assert_eq!(store.scan("items").unwrap().len(), LISTS * ELEMENTS);
+}
+
+/// An `UNNEST` after a window of a stage held together by a state table: the windows close
+/// in one step at the end of the input, or (a window a second) in the middle of an input
+/// batch. Either way their rows' `UNNEST` stops between pieces.
+#[tokio::test(flavor = "multi_thread")]
+async fn unnest_of_rows_a_step_makes_stays_within_the_bound() {
+    unnest_after_a_window(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unnest_of_windows_a_batch_closes_stays_within_the_bound() {
+    unnest_after_a_window(1_000).await;
+}
+
+/// `apart` is the event time between one list and the next, in milliseconds.
+async fn unnest_after_a_window(apart: i64) {
+    const LISTS: usize = 20;
+    const ELEMENTS: usize = 3_000;
+    let client = Client::new(&broker());
+    let events = topic("events");
+    create_topic(&events, 1).await;
+    let records: Vec<Record> = (0..LISTS)
+        .map(|i| Record {
+            offset: 0,
+            timestamp: crate::now_ms(),
+            key: None,
+            value: Some(Bytes::from(format!(
+                r#"{{"k":"k{i}","n":{ELEMENTS},"ts":{}}}"#,
+                DAY0 + i as i64 * apart
+            ))),
+        })
+        .collect();
+    client.produce(&events, 0, &records).await.unwrap();
+    let output = topic("out");
+    create_topic(&output, 1).await;
+    let script = format!(
+        "CREATE TABLE events (k STRING NOT NULL, n BIGINT NOT NULL, ts TIMESTAMP(3) NOT NULL,
+             WATERMARK FOR ts AS ts)
+           WITH ('connector' = 'kafka', 'topic' = '{events}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'scan.startup.mode' = 'earliest-offset',
+                 'scan.bounded.mode' = 'latest-offset');
+         CREATE TABLE out (id STRING, v BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}');
+         CREATE STATE TABLE seen (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
+         CREATE STATE TABLE items (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
+         CREATE VIEW first AS MERGE INTO seen AS t USING events AS s ON t.k = s.k
+           WHEN MATCHED THEN UPDATE SET v = s.n
+           WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.n)
+           RETURNING source AS source;
+         CREATE VIEW w AS SELECT f.source.k AS k, TUMBLE(INTERVAL '1' SECOND) AS w, MAX(f.source.n) AS n
+           FROM first f GROUP BY f.source.k, w;
+         CREATE VIEW u AS SELECT k, UNNEST(range(0, n)) AS x FROM w;
+         CREATE VIEW r AS SELECT CONCAT(u.k, '-', CAST(u.x AS STRING)) AS id FROM u;
+         CREATE VIEW m AS MERGE INTO items AS t USING r AS s ON t.k = s.id
+           WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.id, 1)
+           RETURNING source AS source, new AS new;
+         INSERT INTO out SELECT x.source.id, x.new.v FROM m x LEFT JOIN seen t ON t.k = x.source.id;",
+        b = broker()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let job = koral::plan(&script).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let report = koral::run(job, &settings(dir.path()), stopped).await.unwrap();
+    assert_eq!(report.rows_written, (LISTS * ELEMENTS) as u64);
     assert!(
         report.most_pending_writes <= 3 * CACHE + 2 * SLICE,
         "{} rows pending",
