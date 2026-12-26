@@ -1225,6 +1225,18 @@ async fn a_merge_clause_that_would_write_a_missing_side_s_null_is_refused() {
     }
 }
 
+/// The column a source with event time carries for `EVENT_TIMESTAMP()` can be typed by
+/// name: the refusal of a clause that reads it is still a message.
+#[tokio::test]
+async fn a_refused_merge_that_names_the_event_time_column_is_an_error() {
+    let message = refusal(&guarded_job(
+        "LEFT JOIN",
+        "WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, COALESCE(__koral_event_time, s.b))",
+    ))
+    .await;
+    assert!(message.contains("column b of snap is NOT NULL"), "{message}");
+}
+
 /// The ways out are those that fit the clause at fault.
 #[tokio::test]
 async fn a_refused_merge_names_the_ways_out() {

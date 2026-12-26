@@ -4851,8 +4851,9 @@ impl Builder<'_> {
                 let mut read = None;
                 for column in written.column_refs() {
                     let source = merge.combined.index_of_column(column)?;
-                    if source < target_start
-                        && let Some(joined) = of.read_from(&columns[source], &missing)?
+                    // Neither a target column nor the source's event time, which no side holds.
+                    if let Some(of_source) = columns.get(source)
+                        && let Some(joined) = of.read_from(of_source, &missing)?
                         // The first in the source's order, whatever order a set gives.
                         && read.as_ref().is_none_or(|&(first, _, _)| source < first)
                     {
