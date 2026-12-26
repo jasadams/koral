@@ -1235,11 +1235,30 @@ async fn a_not_null_column_no_missing_side_can_leave_null_is_accepted() {
     }
 }
 
+/// The message suggests the first side's column of the same key, whatever order each side
+/// lists its keys in.
+#[tokio::test]
+async fn the_first_side_s_key_column_is_suggested_for_a_side_s() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, v BIGINT, n BIGINT NOT NULL, PRIMARY KEY (k, v) NOT ENFORCED)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE VIEW core AS SELECT k, v, COUNT(*) AS n FROM events GROUP BY k, v;
+         CREATE VIEW flipped AS SELECT v, k, COUNT(*) AS n FROM events GROUP BY v, k;
+         INSERT INTO out SELECT c.k, c.v, f.v FROM core c LEFT JOIN flipped f ON f.k = c.k AND f.v = c.v;"
+    );
+    let message = refusal(&script).await;
+    assert!(
+        message.contains("f.v is the join key: select c.v instead."),
+        "{message}"
+    );
+}
+
 /// The job of the ticket, run against the broker.
 mod not_null {
-    use crate::kafka::{broker, config, create_topic, topic};
+    use crate::kafka::{broker, config, create_topic, read_all, topic};
     use bytes::Bytes;
-    use koral::kafka::{Client, Record, StartOffset};
+    use koral::kafka::{Client, Record};
     use std::time::Duration;
 
     const EVENTS: usize = 4_000;
@@ -1276,26 +1295,6 @@ mod not_null {
         )
         .await
         .expect("bounded job should finish")
-    }
-
-    /// The sink's records, in order.
-    async fn output(client: &Client, topic: &str) -> Vec<serde_json::Value> {
-        let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
-        let mut out = Vec::new();
-        let mut offset = 0;
-        while offset < end {
-            let fetched = client
-                .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
-                .await
-                .unwrap();
-            if let Some(next) = fetched.next_offset {
-                offset = next;
-            }
-            for record in fetched.records {
-                out.push(serde_json::from_slice(&record.value.unwrap()).unwrap());
-            }
-        }
-        out
     }
 
     async fn input(client: &Client) -> String {
@@ -1338,7 +1337,7 @@ mod not_null {
         ] {
             assert!(error.contains(part), "{part}: {error}");
         }
-        assert!(output(&client, &out).await.is_empty());
+        assert!(read_all(&client, &out).await.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1364,7 +1363,7 @@ mod not_null {
                 run(&job(&input, &out, not_null, select))
                     .await
                     .unwrap_or_else(|e| panic!("{name}, run {i}: {e:#}"));
-                let last = output(&client, &out).await.pop().expect("a row");
+                let last = read_all(&client, &out).await.pop().expect("a row");
                 assert_eq!(
                     last,
                     serde_json::json!({"k": "only", "a": EVENTS, "b": EVENTS}),

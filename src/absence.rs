@@ -7,20 +7,19 @@
 //! an expression reads is judged: `COALESCE(b.x, c.x)` is safe while either is there and
 //! NULL when neither is.
 //!
-//! Only a NULL the absence causes counts: there must be values of the columns that are
-//! there (NULL only where the column can hold one) for which the expression can be NULL
-//! without the sides and is not certainly NULL with them. A NULL it has either way is the
-//! job's runtime NOT NULL check's to find. So, for each combination of missing sides and
-//! each choice of which present columns are NULL, the columns that are NULL become NULL
-//! literals, DataFusion's simplifier evaluates what it can, taking the other columns to
-//! be not NULL, and [`can_be_null`] judges what is left.
+//! The expression is walked once for each combination. Where DataFusion's simplifier can
+//! work a part out from the missing columns being NULL, its answer is used. Where it
+//! cannot, the part is judged by its kind, and whatever cannot be told is taken to be
+//! able to be NULL. A column that is there is taken to hold a value, since a NULL of its
+//! own is the job's runtime NOT NULL check's to find, except where the absence is what
+//! leads to it: a `CASE` (so a `COALESCE`), `greatest` or `least` that reads a missing
+//! side may fall back to it, and there it counts as NULL if it can be.
 
 use anyhow::Result;
-use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
+use datafusion::logical_expr::{BinaryExpr, Case, Expr, Operator};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use std::sync::Arc;
 
@@ -47,173 +46,200 @@ impl Sides {
 
     /// The fewest sides whose absence can make `expr` NULL, or `None` if no absence can.
     pub(crate) fn null_without(&self, expr: &Expr) -> Result<Option<Vec<usize>>> {
-        let mut columns = Vec::new();
-        expr.apply(|e| {
-            if let Some(i) = self.index(e)
-                && !columns.contains(&i)
-            {
-                columns.push(i);
+        let mut read = Vec::new();
+        for column in expr.column_refs() {
+            let side = self.side_of[self.schema.index_of_column(column)?];
+            if self.optional[side] {
+                read.push(side);
             }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        columns.sort_unstable();
-        let mut read: Vec<usize> = columns
-            .iter()
-            .map(|&i| self.side_of[i])
-            .filter(|&s| self.optional[s])
-            .collect();
+        }
+        read.sort_unstable();
         read.dedup();
-        // Which present columns are NULL only matters where the expression chooses between
-        // values: elsewhere a NULL argument makes the result NULL with or without the sides.
-        // Trying each choice doubles the work for each such column, so only these are tried.
-        let mut chooses = Vec::new();
-        expr.apply(|e| {
-            let choice = match e {
-                Expr::Case(_) => true,
-                Expr::ScalarFunction(f) => {
-                    matches!(f.func.name(), "coalesce" | "nvl" | "nvl2" | "greatest" | "least")
-                }
-                _ => false,
-            };
-            if choice {
-                e.apply(|under| {
-                    chooses.extend(self.index(under));
-                    Ok(TreeNodeRecursion::Continue)
-                })?;
-                return Ok(TreeNodeRecursion::Jump);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
         // Every non-empty combination of them, the smallest first.
-        let mut combinations = subsets(&read);
+        let mut combinations: Vec<Vec<usize>> = vec![Vec::new()];
+        for &side in &read {
+            for mut with in combinations.clone() {
+                with.push(side);
+                combinations.push(with);
+            }
+        }
         combinations.sort_by_key(Vec::len);
-        // The simplifier takes what is not replaced by a NULL literal to be not NULL.
-        let not_null: DFSchemaRef = Arc::new(DFSchema::new_with_metadata(
+        // Each column as nullable as it is where its side has a row, so that the
+        // simplifier works out no more than that allows.
+        let schema: DFSchemaRef = Arc::new(DFSchema::new_with_metadata(
             self.schema
                 .iter()
-                .map(|(qualifier, field)| {
+                .zip(&self.nullable)
+                .map(|((qualifier, field), &nullable)| {
                     (
                         qualifier.cloned(),
-                        Arc::new(field.as_ref().clone().with_nullable(false)),
+                        Arc::new(field.as_ref().clone().with_nullable(nullable)),
                     )
                 })
                 .collect(),
             self.schema.metadata().clone(),
         )?);
-        let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(not_null).build());
-        let simplified = |nulls: &[usize]| -> Result<Expr> {
-            let replaced = expr
-                .clone()
-                .transform(|e| match self.index(&e) {
-                    Some(i) if nulls.contains(&i) => Ok(Transformed::yes(Expr::Literal(
-                        ScalarValue::try_from(self.schema.field(i).data_type())?,
-                        None,
-                    ))),
-                    _ => Ok(Transformed::no(e)),
-                })?
-                .data;
-            Ok(simplifier.simplify(replaced)?)
-        };
+        let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema).build());
         for missing in combinations.into_iter().skip(1) {
-            let (absent, present): (Vec<usize>, Vec<usize>) =
-                columns.iter().partition(|&&i| missing.contains(&self.side_of[i]));
-            let may_be_null: Vec<usize> = present
-                .into_iter()
-                .filter(|&i| self.nullable[i] && chooses.contains(&i))
-                .collect();
-            for nulls in subsets(&may_be_null) {
-                let mut without = absent.clone();
-                without.extend(&nulls);
-                if can_be_null(&simplified(&without)?) && !is_null_literal(&simplified(&nulls)?) {
-                    return Ok(Some(missing));
-                }
+            let absence = Absence {
+                sides: self,
+                missing: &missing,
+                simplifier: &simplifier,
+            };
+            if absence.can_be_null(expr, false)? {
+                return Ok(Some(missing));
             }
         }
         Ok(None)
     }
 }
 
-/// Every subset of `items`, the empty one first.
-fn subsets(items: &[usize]) -> Vec<Vec<usize>> {
-    let mut subsets = vec![Vec::new()];
-    for &item in items {
-        for mut with in subsets.clone() {
-            with.push(item);
-            subsets.push(with);
-        }
-    }
-    subsets
+/// Some sides missing from a combined row.
+struct Absence<'a> {
+    sides: &'a Sides,
+    missing: &'a [usize],
+    simplifier: &'a ExprSimplifier,
 }
 
-/// Whether a simplified expression, in which every NULL column is a NULL literal, can be
-/// NULL. A column still in it counts as not NULL.
-///
-/// DataFusion's `ExprSchemable::nullable` answers the same for the operators but not for
-/// functions: it takes each function's declared nullability, which for many is "nullable"
-/// whatever their arguments (`abs(COALESCE(rs.b, 0))` would be refused), and a function
-/// anywhere in the tree cannot be judged from outside it.
-fn can_be_null(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(value, _) => value.is_null(),
-        Expr::Column(_) => false,
-        Expr::IsNull(_)
-        | Expr::IsNotNull(_)
-        | Expr::IsTrue(_)
-        | Expr::IsFalse(_)
-        | Expr::IsUnknown(_)
-        | Expr::IsNotTrue(_)
-        | Expr::IsNotFalse(_)
-        | Expr::IsNotUnknown(_) => false,
-        Expr::Alias(alias) => can_be_null(&alias.expr),
-        Expr::Not(e) | Expr::Negative(e) => can_be_null(e),
-        Expr::Cast(cast) => can_be_null(&cast.expr),
-        Expr::TryCast(cast) => can_be_null(&cast.expr),
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-            !matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
-                && (can_be_null(left) || can_be_null(right))
+impl Absence<'_> {
+    fn is_missing(&self, column: usize) -> bool {
+        self.missing.contains(&self.sides.side_of[column])
+    }
+
+    /// Whether `expr` reads a column of a missing side.
+    fn reads_missing(&self, expr: &Expr) -> Result<bool> {
+        Ok(expr.exists(|e| Ok(self.sides.index(e).is_some_and(|i| self.is_missing(i))))?)
+    }
+
+    /// The value `expr` has whatever the present columns hold, if the simplifier can tell.
+    /// One it fails to work out (a cast of a default that no row may reach) is not told.
+    fn value(&self, expr: &Expr) -> Result<Option<ScalarValue>> {
+        let absent = expr
+            .clone()
+            .transform(|e| match self.sides.index(&e) {
+                Some(i) if self.is_missing(i) => Ok(Transformed::yes(Expr::Literal(
+                    ScalarValue::try_from(self.sides.schema.field(i).data_type())?,
+                    None,
+                ))),
+                _ => Ok(Transformed::no(e)),
+            })?
+            .data;
+        Ok(match self.simplifier.simplify(absent) {
+            Ok(Expr::Literal(value, _)) => Some(value),
+            _ => None,
+        })
+    }
+
+    /// Whether `expr` can be NULL while the missing sides are. With `fallback`, a present
+    /// column that can hold NULL does so.
+    fn can_be_null(&self, expr: &Expr, fallback: bool) -> Result<bool> {
+        if let Some(value) = self.value(expr)? {
+            return Ok(value.is_null());
         }
-        Expr::Like(like) | Expr::SimilarTo(like) => can_be_null(&like.expr) || can_be_null(&like.pattern),
-        Expr::Between(between) => can_be_null(&between.expr) || can_be_null(&between.low) || can_be_null(&between.high),
-        Expr::InList(list) => can_be_null(&list.expr) || list.list.iter().any(can_be_null),
-        Expr::Case(case) => {
-            // `CASE x WHEN ...` with a NULL `x` matches no branch.
-            let unmatched = case.expr.as_deref().is_some_and(is_null_literal);
-            if !unmatched {
-                for (when, then) in &case.when_then_expr {
-                    match when.as_ref() {
-                        // Never taken.
-                        Expr::Literal(ScalarValue::Boolean(Some(false) | None), _) if case.expr.is_none() => {}
-                        value if case.expr.is_some() && is_null_literal(value) => {}
-                        // Always taken when reached: nothing after it is.
-                        Expr::Literal(ScalarValue::Boolean(Some(true)), _) if case.expr.is_none() => {
-                            return can_be_null(then);
-                        }
-                        _ if can_be_null(then) => return true,
-                        _ => {}
-                    }
+        let any = |exprs: &[&Expr], fallback: bool| -> Result<bool> {
+            for e in exprs {
+                if self.can_be_null(e, fallback)? {
+                    return Ok(true);
                 }
             }
-            // Without an ELSE, a row no branch takes is NULL.
-            case.else_expr.as_deref().is_none_or(can_be_null)
+            Ok(false)
+        };
+        match expr {
+            Expr::Literal(value, _) => Ok(value.is_null()),
+            Expr::Column(_) => Ok(self
+                .sides
+                .index(expr)
+                .is_none_or(|i| self.is_missing(i) || (fallback && self.sides.nullable[i]))),
+            Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsNotUnknown(_) => Ok(false),
+            Expr::Alias(alias) => self.can_be_null(&alias.expr, fallback),
+            Expr::Not(e) | Expr::Negative(e) => self.can_be_null(e, fallback),
+            Expr::Cast(cast) => self.can_be_null(&cast.expr, fallback),
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                Ok(!matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
+                    && any(&[left, right], fallback)?)
+            }
+            Expr::Like(like) | Expr::SimilarTo(like) => any(&[&like.expr, &like.pattern], fallback),
+            Expr::Between(between) => any(&[&between.expr, &between.low, &between.high], fallback),
+            Expr::InList(list) => {
+                let exprs: Vec<&Expr> = std::iter::once(list.expr.as_ref()).chain(&list.list).collect();
+                any(&exprs, fallback)
+            }
+            Expr::Case(case) => self.case_can_be_null(case, fallback),
+            Expr::ScalarFunction(function) => {
+                let args: Vec<&Expr> = function.args.iter().collect();
+                match function.func.name() {
+                    "concat" => Ok(false),
+                    "concat_ws" => any(&args[..1], fallback),
+                    "greatest" | "least" => {
+                        let fallback = fallback || self.reads_missing(expr)?;
+                        for arg in args {
+                            if !self.can_be_null(arg, fallback)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    // `nullif(x, NULL)` is `x`.
+                    "nullif" if self.value(args[1])?.is_some_and(|v| v.is_null()) => {
+                        self.can_be_null(args[0], fallback)
+                    }
+                    // Any other function may give NULL for some values, so one that reads
+                    // a missing side and cannot be worked out may be NULL.
+                    _ => Ok(self.reads_missing(expr)? || any(&args, fallback)?),
+                }
+            }
+            // As a function: a failed `TRY_CAST` is NULL.
+            Expr::TryCast(cast) => Ok(self.reads_missing(expr)? || self.can_be_null(&cast.expr, fallback)?),
+            _ => Ok(true),
         }
-        Expr::ScalarFunction(function) => {
-            let args = &function.args;
-            match function.func.name() {
-                "concat" => false,
-                "concat_ws" => args.first().is_some_and(can_be_null),
-                "greatest" | "least" => args.iter().all(can_be_null),
-                "nullif" => args.first().is_some_and(can_be_null),
-                // Any other function may be NULL for a NULL argument.
-                _ => args.iter().any(can_be_null),
+    }
+
+    fn case_can_be_null(&self, case: &Case, fallback: bool) -> Result<bool> {
+        // Which branch is taken depends on the absence.
+        let mut chosen_by_absence = false;
+        for e in case.expr.iter().chain(case.when_then_expr.iter().map(|(when, _)| when)) {
+            chosen_by_absence |= self.reads_missing(e)?;
+        }
+        let fallback = fallback || chosen_by_absence;
+        // `CASE x WHEN ...` with a NULL `x` matches no branch.
+        let unmatched = match &case.expr {
+            Some(base) => self.value(base)?.is_some_and(|v| v.is_null()),
+            None => false,
+        };
+        if !unmatched {
+            for (when, then) in &case.when_then_expr {
+                let condition = self.value(when)?;
+                if case.expr.is_none() {
+                    match condition {
+                        // Never taken.
+                        Some(ScalarValue::Boolean(Some(false) | None)) => continue,
+                        // Always taken when reached: nothing after it is.
+                        Some(ScalarValue::Boolean(Some(true))) => return self.can_be_null(then, fallback),
+                        _ => {}
+                    }
+                } else if condition.is_some_and(|v| v.is_null()) {
+                    continue;
+                }
+                // `WHEN x IS NOT NULL THEN x`, as `COALESCE` is written, never gives NULL.
+                let guarded = matches!(when.as_ref(), Expr::IsNotNull(x) if x == then);
+                if !guarded && self.can_be_null(then, fallback)? {
+                    return Ok(true);
+                }
             }
         }
-        // Anything else is taken to be able to.
-        _ => true,
+        // Without an ELSE, a row no branch takes is NULL.
+        match &case.else_expr {
+            Some(e) => self.can_be_null(e, fallback),
+            None => Ok(true),
+        }
     }
-}
-
-fn is_null_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Literal(value, _) if value.is_null())
 }
 
 #[cfg(test)]
@@ -317,7 +343,10 @@ mod tests {
         let schema = Arc::new(DFSchema::try_from(schema().as_ref().clone()).unwrap());
         let expr = SessionContext::new().parse_sql_expr(sql, &schema).unwrap();
         let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).build());
+        // As the optimizer leaves it: a `COALESCE` is a `CASE`, for one. A part it cannot
+        // evaluate it leaves to fail at run time, so it is left as written here too.
         let expr = simplifier.coerce(expr, &schema).unwrap();
+        let expr = simplifier.simplify(expr.clone()).unwrap_or(expr);
         let sides = Sides {
             schema,
             side_of: COLUMNS.iter().map(|c| c.1).collect(),
@@ -364,7 +393,7 @@ mod tests {
             "nullif(a, b)",
             "upper(coalesce(s, 'x'))",
             "abs(coalesce(b, 1))",
-            "character_length(concat(s, k))",
+            "CASE WHEN a > 0 THEN x ELSE coalesce(b, 0) END",
         ];
         const REFUSED: &[&str] = &[
             "b",
@@ -399,11 +428,25 @@ mod tests {
             "upper(s)",
             "abs(b)",
             "character_length(s) + 1",
+            "greatest(x, b)",
+            "b > 0 AND x IS NULL",
+            "x IS NULL AND b > 0",
+            "b > 0 OR x IS NOT NULL",
+            "coalesce(b, x + 1)",
+            // NULL from values that are not, once a default stands in for the side.
+            "nullif(coalesce(c + 100, a), a)",
+            "nullif(a, coalesce(c + 100, a))",
+            "nullif(coalesce(c + 100, 0), a - 5)",
+            "TRY_CAST(coalesce(CAST(c AS VARCHAR), k) AS BIGINT)",
+            "array_element(make_array(a), coalesce(c, 99))",
+            "CASE WHEN s IS NULL THEN b ELSE 0 END",
         ];
         // Refused though their sides' absence gives no NULL here.
         const REFUSED_BUT_NEVER_NULL: &[&str] = &[
-            // A function outside the list that takes a NULL and returns a value.
+            // A function outside the list that takes a side's column, or a default for
+            // it, and returns a value.
             "make_array(b, a)",
+            "character_length(concat(s, k))",
             // The data never takes the branch, which planning cannot know.
             "CASE WHEN a > 100 THEN b ELSE 0 END",
         ];
@@ -430,9 +473,18 @@ mod tests {
         }
     }
 
-    /// Columns outside a choice cost nothing to judge, however many there are.
+    /// A default no present row reaches may not even cast: the check does not fail on it.
     #[test]
-    fn a_wide_expression_is_judged_without_trying_each_column_s_null() {
+    fn a_part_that_cannot_be_evaluated_does_not_fail_the_check() {
+        assert_eq!(
+            verdict("CASE WHEN b IS NOT NULL THEN CAST(coalesce(s, 'none') AS BIGINT) ELSE 0 END"),
+            None
+        );
+    }
+
+    /// The work grows with the expression, not with the ways its columns can be NULL.
+    #[test]
+    fn a_wide_expression_is_judged_at_once() {
         let names: Vec<String> = (0..48).map(|i| format!("c{i}")).collect();
         let schema = Arc::new(
             DFSchema::try_from(Schema::new(
@@ -451,12 +503,14 @@ mod tests {
             optional: vec![false, true],
         };
         let context = SessionContext::new();
+        let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).build());
         let judge = |sql: String| {
-            let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).build());
             let expr = context.parse_sql_expr(&sql, &schema).unwrap();
-            sides.null_without(&simplifier.coerce(expr, &schema).unwrap()).unwrap()
+            let expr = simplifier.simplify(simplifier.coerce(expr, &schema).unwrap()).unwrap();
+            sides.null_without(&expr).unwrap()
         };
-        assert_eq!(judge(format!("concat({}, b)", names.join(", "))), None);
+        assert_eq!(judge(format!("coalesce(b, {}, 0)", names.join(", "))), None);
+        assert_eq!(judge(format!("coalesce(b, {})", names.join(", "))), Some(vec![1]));
         assert_eq!(judge(format!("{} + b", names.join(" + "))), Some(vec![1]));
     }
 

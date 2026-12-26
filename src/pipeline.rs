@@ -1404,6 +1404,25 @@ fn key_lineage(plan: &LogicalPlan) -> Vec<Option<usize>> {
     }
 }
 
+/// Each side's plan of a chain of joins of changing results, the first side's first.
+fn side_plans<'a>(first: &'a LogicalPlan, nodes: &[&'a datafusion::logical_expr::Join]) -> Vec<&'a LogicalPlan> {
+    std::iter::once(first)
+        .chain(nodes.iter().map(|n| n.right.as_ref()))
+        .collect()
+}
+
+/// `expr` over `input`'s columns, each replaced by its definition in `defs`.
+fn substitute(expr: &Expr, input: &DFSchema, defs: &[Expr]) -> datafusion::common::Result<Expr> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    Ok(expr
+        .clone()
+        .transform(|e| match &e {
+            Expr::Column(c) => Ok(Transformed::yes(defs[input.index_of_column(c)?].clone())),
+            _ => Ok(Transformed::no(e)),
+        })?
+        .data)
+}
+
 /// The name a side of a join of changing results goes by in its query: the view it reads,
 /// with its alias if it has one.
 fn side_name(plan: &LogicalPlan) -> String {
@@ -4599,9 +4618,7 @@ impl Builder<'_> {
         use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
         let (columns, join) = self.over_join(plan)?;
         let chain = self.chain_of(join);
-        let plans: Vec<&LogicalPlan> = std::iter::once(chain.first)
-            .chain(chain.nodes.iter().map(|n| n.right.as_ref()))
-            .collect();
+        let plans = side_plans(chain.first, &chain.nodes);
         let ends: Vec<usize> = plans
             .iter()
             .scan(0, |end, plan| {
@@ -4651,13 +4668,12 @@ impl Builder<'_> {
             let at = join.schema.index_of_column(&read)?;
             let side = sides.side_of[at];
             let own = chain.map[at] - ends[side - 1];
-            let key = match key_lineage(plans[side])[own] {
-                Some(key) => key_lineage(plans[0])
-                    .iter()
-                    .position(|&from| from == Some(key))
-                    .map(|i| plans[0].schema().columns()[i].flat_name()),
-                None => None,
-            };
+            // The side may list the key's columns in another order than the first side.
+            let order = self.join.as_ref().expect("built above").side_key_order(side);
+            let key = key_lineage(plans[side])[own]
+                .and_then(|own| order.iter().position(|&of_side| of_side == own))
+                .and_then(|key| key_lineage(plans[0]).iter().position(|&from| from == Some(key)))
+                .map(|i| plans[0].schema().columns()[i].flat_name());
             let key = key.map_or(String::new(), |key| {
                 format!(" {} is the join key: select {key} instead.", read.flat_name())
             });
@@ -4677,7 +4693,6 @@ impl Builder<'_> {
     /// `plan`'s output columns, each as an expression over the combined rows of the join
     /// of changing results under it, and that join.
     fn over_join<'a>(&self, plan: &'a LogicalPlan) -> Result<(Vec<Expr>, &'a datafusion::logical_expr::Join)> {
-        use datafusion::common::tree_node::{Transformed, TreeNode};
         match plan {
             LogicalPlan::Join(join) if self.joins_results(join) => {
                 Ok((join.schema.columns().into_iter().map(Expr::Column).collect(), join))
@@ -4688,18 +4703,7 @@ impl Builder<'_> {
                 let columns = projection
                     .expr
                     .iter()
-                    .map(|e| {
-                        e.clone()
-                            .unalias()
-                            .transform(|e| match &e {
-                                Expr::Column(c) => {
-                                    let at = projection.input.schema().index_of_column(c)?;
-                                    Ok(Transformed::yes(below[at].clone()))
-                                }
-                                _ => Ok(Transformed::no(e)),
-                            })
-                            .map(|t| t.data)
-                    })
+                    .map(|e| substitute(&e.clone().unalias(), projection.input.schema(), &below))
                     .collect::<datafusion::common::Result<Vec<_>>>()?;
                 Ok((columns, join))
             }
@@ -4728,8 +4732,7 @@ impl Builder<'_> {
             map: output,
             ..
         } = self.chain_of(join);
-        let mut plans = vec![first];
-        plans.extend(nodes.iter().map(|n| n.right.as_ref()));
+        let plans = side_plans(first, &nodes);
         for node in &nodes {
             if !matches!(node.join_type, JoinType::Left | JoinType::Inner) {
                 bail!(
@@ -5055,18 +5058,8 @@ impl Builder<'_> {
     /// `expr`, over `input` (what is built after a continuously updated GROUP BY), as an
     /// expression over the GROUP BY's output.
     fn inline(&self, expr: &Expr, input: &DFSchema) -> Result<Expr> {
-        use datafusion::common::tree_node::{Transformed, TreeNode};
         let (_, _, defs) = self.post_group.as_ref().expect("after a GROUP BY");
-        Ok(expr
-            .clone()
-            .transform(|e| match &e {
-                Expr::Column(c) => {
-                    let i = input.index_of_column(c)?;
-                    Ok(Transformed::yes(defs[i].clone()))
-                }
-                _ => Ok(Transformed::no(e)),
-            })?
-            .data)
+        Ok(substitute(expr, input, defs)?)
     }
 
     /// Record, for the continuously updated GROUP BY below, each comparison with the

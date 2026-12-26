@@ -614,64 +614,66 @@ async fn one_side_s_message_alone_is_joined_without_the_other() {
              INSERT INTO totals SELECT {select};"
         )
     };
-    for (not_null, select, first, second) in [
-        (
-            "",
-            "l.k, l.n, r.s FROM l LEFT JOIN r ON r.k = l.k",
-            Some("a|1|NULL"),
-            "a|1|5",
-        ),
-        (
-            " NOT NULL",
-            "l.k, l.n, r.s FROM l INNER JOIN r ON r.k = l.k",
-            None,
-            "a|1|5",
-        ),
+    // The query, and what the join writes after the first of the two messages when that is
+    // the left side's. The right side's alone writes nothing: there is no row without the
+    // left's.
+    for (not_null, select, left_alone) in [
+        ("", "l.k, l.n, r.s FROM l LEFT JOIN r ON r.k = l.k", Some("a|1|NULL")),
+        (" NOT NULL", "l.k, l.n, r.s FROM l INNER JOIN r ON r.k = l.k", None),
         (
             " NOT NULL",
             "l.k, l.n, COALESCE(r.s, 0) FROM l LEFT JOIN r ON r.k = l.k",
             Some("a|1|0"),
-            "a|1|5",
         ),
     ] {
-        let script = script(not_null, select);
-        let job = crate::plan(&script).await.unwrap();
-        let insert = &job.inserts[0];
-        let mut pipeline =
-            Pipeline::build_single(&job.context.state(), &job, &insert.plan, &job.tables["totals"]).unwrap();
-        pipeline.set_insert("0.0".to_string());
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = StateStore::open(dir.path()).unwrap();
-        let rows = vec![("a".to_string(), 5, MIN)];
-        let mut alone = |side: usize, store: &mut StateStore| {
-            pipeline
-                .receive_side(side, Msg::Rows(source_rows(&rows, &mut i64::MIN.clone())), store)
-                .unwrap();
-            let mut out = Vec::new();
-            collect(&mut out, pipeline.join_after_sides(store).unwrap());
-            out.iter()
-                .flat_map(|(batch, _)| {
-                    let columns: Vec<_> = batch
-                        .columns()
-                        .iter()
-                        .map(|c| datafusion::arrow::compute::cast(c, &DataType::Utf8).unwrap())
-                        .collect();
-                    (0..batch.num_rows())
-                        .map(|r| {
-                            columns
-                                .iter()
-                                .map(|c| {
-                                    let c = c.as_any().downcast_ref::<StringArray>().unwrap();
-                                    if c.is_null(r) { "NULL" } else { c.value(r) }.to_string()
-                                })
-                                .collect::<Vec<_>>()
-                                .join("|")
-                        })
-                        .collect::<Vec<_>>()
+        for order in [[0, 1], [1, 0]] {
+            let script = script(not_null, select);
+            let job = crate::plan(&script).await.unwrap();
+            let insert = &job.inserts[0];
+            let mut pipeline =
+                Pipeline::build_single(&job.context.state(), &job, &insert.plan, &job.tables["totals"]).unwrap();
+            pipeline.set_insert("0.0".to_string());
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let rows = vec![("a".to_string(), 5, MIN)];
+            let out: Vec<Vec<String>> = order
+                .iter()
+                .map(|&side| {
+                    pipeline
+                        .receive_side(side, Msg::Rows(source_rows(&rows, &mut i64::MIN.clone())), &mut store)
+                        .unwrap();
+                    text(pipeline.join_after_sides(&mut store).unwrap())
                 })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(alone(0, &mut store), first.into_iter().collect::<Vec<_>>(), "{select}");
-        assert_eq!(alone(1, &mut store), [second], "{select}");
+                .collect();
+            let first = match order {
+                [0, 1] => left_alone,
+                _ => None,
+            };
+            assert_eq!(out[0], first.into_iter().collect::<Vec<_>>(), "{select}, {order:?}");
+            assert_eq!(out[1], ["a|1|5"], "{select}, {order:?}");
+        }
     }
+}
+
+/// Each row as text, its columns joined by '|'.
+fn text(changes: Vec<Changes>) -> Vec<String> {
+    let mut out = Vec::new();
+    for Changes { batch, .. } in changes {
+        let columns: Vec<_> = batch
+            .columns()
+            .iter()
+            .map(|c| datafusion::arrow::compute::cast(c, &DataType::Utf8).unwrap())
+            .collect();
+        for row in 0..batch.num_rows() {
+            let values: Vec<&str> = columns
+                .iter()
+                .map(|c| {
+                    let c = c.as_any().downcast_ref::<StringArray>().unwrap();
+                    if c.is_null(row) { "NULL" } else { c.value(row) }
+                })
+                .collect();
+            out.push(values.join("|"));
+        }
+    }
+    out
 }
