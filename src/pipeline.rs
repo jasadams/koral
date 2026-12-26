@@ -708,6 +708,9 @@ pub struct Stage {
     stopped: Option<Stopped>,
     /// The rows the `UNNEST`s have made since the last batch was received.
     unnested: usize,
+    /// How often a lookup ran, on however many rows.
+    #[cfg(test)]
+    lookup_runs: std::cell::Cell<usize>,
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
@@ -1563,6 +1566,8 @@ impl Stage {
             may_stop: false,
             stopped: None,
             unnested: 0,
+            #[cfg(test)]
+            lookup_runs: Default::default(),
             join: builder.join.take(),
             side: false,
             changed: BTreeMap::new(),
@@ -3041,14 +3046,24 @@ impl Stage {
                 )?;
                 return Ok(self.finish_group(i, evaluated, store)?.into_iter().collect());
             }
-            if self.ops[i].row_wise() {
+            // Rows resumed at an UNNEST that a row-wise segment holds go on inside it, as
+            // they would have had the batch not stopped there.
+            let resumed = match self.ops[i] {
+                Op::Unnest(_) => self.segment_holding(i),
+                _ => None,
+            };
+            if resumed.is_some() || self.ops[i].row_wise() {
                 // The rows go through the stateful run in input order, in waves of rows
                 // that touch no state key in common (a wave is one row where that cannot
                 // be known), so each row sees the writes of the rows before it. The
                 // operators after the segment take the rows as a batch again.
-                let end = segment_end(&self.ops, i);
+                let end = resumed.unwrap_or_else(|| segment_end(&self.ops, i));
                 if self.ops[i..end].iter().any(|op| matches!(op, Op::Unnest(_))) {
-                    let out = self.run_unnesting_segment(i, end, &rows, store)?;
+                    let out = match resumed {
+                        // What an UNNEST had left runs a piece at a time, as before.
+                        Some(_) => self.run_segment_row(i, end, rows, store, &mut 0)?,
+                        None => self.run_unnesting_segment(i, end, &rows, store)?,
+                    };
                     let concatenated = concat_rows(out)?;
                     if let Some(stopped) = self.stopped.take() {
                         // What the segment made goes on now; the rest of it runs after
@@ -3096,6 +3111,24 @@ impl Stage {
             batch: rows.batch,
             deleted: None,
         }])
+    }
+
+    /// The end of the row-wise segment that holds operator `at` past its first operator,
+    /// if one does: the segments a batch run from the stage's start goes through.
+    fn segment_holding(&self, at: usize) -> Option<usize> {
+        let mut i = self.stage_start;
+        while i < at {
+            if self.ops[i].row_wise() {
+                let end = segment_end(&self.ops, i);
+                if at < end {
+                    return Some(end);
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        None
     }
 
     /// Hand the rows `UNNEST` operator `at` makes of `rows` to `onward`, a piece of at most
@@ -3867,6 +3900,8 @@ impl Stage {
                 rows.map(projected, |t| Ok(t.clone()))?
             }
             Op::Lookup(lookup) => {
+                #[cfg(test)]
+                self.lookup_runs.set(self.lookup_runs.get() + 1);
                 // An INNER JOIN leaves out the rows without a match.
                 let (looked_up, kept) = lookup.run(batch, &eval, store, false)?;
                 match kept {
@@ -4747,6 +4782,8 @@ impl Builder<'_> {
             may_stop: false,
             stopped: None,
             unnested: 0,
+            #[cfg(test)]
+            lookup_runs: Default::default(),
             join: None,
             side: true,
             changed: BTreeMap::new(),
@@ -6117,6 +6154,42 @@ mod tests {
     fn checkpoint(pipeline: &mut Pipeline, store: &mut StateStore) {
         let meta = pipeline.snapshot(store).unwrap();
         store.checkpoint(&Default::default(), &meta).unwrap();
+    }
+
+    /// What is left of a list cut inside a row-wise segment resumes inside it, so the
+    /// operators after the `UNNEST` take it a piece at a time.
+    #[tokio::test]
+    async fn the_rest_of_a_list_runs_through_its_segment_a_piece_at_a_time() {
+        const EVENTS: &str = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
+                 WATERMARK FOR ts AS ts)
+               WITH ('connector' = 'kafka', 'topic' = 'in', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             CREATE TABLE out (id STRING)
+               WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', 'properties.bootstrap.servers' = 'x');";
+        const QUERY: &str = "CREATE STATE TABLE seen (k STRING, v BIGINT, PRIMARY KEY (k)) PARTITION BY k;
+             CREATE VIEW first AS MERGE INTO seen AS t USING events AS s ON t.k = s.k
+               WHEN MATCHED THEN UPDATE SET v = s.v
+               WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+               RETURNING source AS source;
+             CREATE VIEW u AS SELECT f.source.k AS k, UNNEST(range(0, f.source.v)) AS x FROM first f;
+             INSERT INTO out SELECT CONCAT(u.k, '-', CAST(u.x AS STRING)) FROM u LEFT JOIN seen t ON t.k = u.k;";
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut segments = build_in(EVENTS, QUERY).await.into_segments();
+        let mut after = segments.pop().expect("two segments");
+        let mut source = segments.pop().expect("two segments");
+        let elements = 2 * SLICE_ROWS + 5_000;
+        let rows = event_rows(&[("a", elements as i64, DAY0), ("b", elements as i64, DAY0)]);
+        source.receive(Msg::Rows(rows), &mut store).unwrap();
+        let mut message = source.take_exported().pop().expect("one message");
+        let mut written = 0;
+        loop {
+            written += chunk_text(&after.receive(message, &mut store).unwrap()).len();
+            let Some(stopped) = after.take_stopped() else { break };
+            message = Msg::Resume(stopped.parts);
+        }
+        assert_eq!(written, 2 * elements);
+        // Three pieces of each of the two lists.
+        assert_eq!(after.stage_ref().lookup_runs.get(), 6);
     }
 
     /// A window after an `UNNEST` in one stage stops the batch several times inside one
