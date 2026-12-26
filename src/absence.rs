@@ -12,8 +12,10 @@
 //! cannot, the part is judged by its kind, and whatever cannot be told is taken to be
 //! able to be NULL. A column that is there is taken to hold a value, since a NULL of its
 //! own is the job's runtime NOT NULL check's to find, except where the absence is what
-//! leads to it: a `CASE` (so a `COALESCE`), `greatest` or `least` that reads a missing
-//! side may fall back to it, and there it counts as NULL if it can be.
+//! leads to it: where an expression that does not simply pass NULL on (`AND`, `OR`,
+//! `IN`, `BETWEEN`, `CASE` and so `COALESCE`, `greatest`, `least`) reads a missing side,
+//! what the side held may have hidden that NULL, so there a present column that can hold
+//! NULL does, and a function that can give NULL for values is taken to give it.
 
 use anyhow::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -130,8 +132,8 @@ impl Absence<'_> {
         })
     }
 
-    /// Whether `expr` can be NULL while the missing sides are. With `fallback`, a present
-    /// column that can hold NULL does so.
+    /// Whether `expr` can be NULL while the missing sides are. With `fallback`, what the
+    /// sides held may have hidden a NULL here: a present column that can hold NULL does so.
     fn can_be_null(&self, expr: &Expr, fallback: bool) -> Result<bool> {
         if let Some(value) = self.value(expr)? {
             return Ok(value.is_null());
@@ -162,12 +164,19 @@ impl Absence<'_> {
             Expr::Not(e) | Expr::Negative(e) => self.can_be_null(e, fallback),
             Expr::Cast(cast) => self.can_be_null(&cast.expr, fallback),
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                // `true OR NULL` is true and `false AND NULL` is false.
+                let fallback = fallback || (matches!(op, Operator::And | Operator::Or) && self.reads_missing(expr)?);
                 Ok(!matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
                     && any(&[left, right], fallback)?)
             }
             Expr::Like(like) | Expr::SimilarTo(like) => any(&[&like.expr, &like.pattern], fallback),
-            Expr::Between(between) => any(&[&between.expr, &between.low, &between.high], fallback),
+            // Both are `AND`s or `OR`s of comparisons.
+            Expr::Between(between) => {
+                let fallback = fallback || self.reads_missing(expr)?;
+                any(&[&between.expr, &between.low, &between.high], fallback)
+            }
             Expr::InList(list) => {
+                let fallback = fallback || self.reads_missing(expr)?;
                 let exprs: Vec<&Expr> = std::iter::once(list.expr.as_ref()).chain(&list.list).collect();
                 any(&exprs, fallback)
             }
@@ -191,12 +200,15 @@ impl Absence<'_> {
                         self.can_be_null(args[0], fallback)
                     }
                     // Any other function may give NULL for some values, so one that reads
-                    // a missing side and cannot be worked out may be NULL.
-                    _ => Ok(self.reads_missing(expr)? || any(&args, fallback)?),
+                    // a missing side and cannot be worked out, or stands where the absence
+                    // led, may be NULL.
+                    _ => Ok(fallback || self.reads_missing(expr)? || any(&args, fallback)?),
                 }
             }
             // As a function: a failed `TRY_CAST` is NULL.
-            Expr::TryCast(cast) => Ok(self.reads_missing(expr)? || self.can_be_null(&cast.expr, fallback)?),
+            Expr::TryCast(cast) => {
+                Ok(fallback || self.reads_missing(expr)? || self.can_be_null(&cast.expr, fallback)?)
+            }
             _ => Ok(true),
         }
     }
@@ -432,6 +444,24 @@ mod tests {
             "b > 0 AND x IS NULL",
             "x IS NULL AND b > 0",
             "b > 0 OR x IS NOT NULL",
+            // A present NULL that only the side kept out of the result.
+            "x > 0 OR c IS NOT NULL",
+            "x > 0 AND c IS NULL",
+            "x > 0 AND coalesce(c, 0) = 0",
+            "x > 0 OR coalesce(c, 1) = 0",
+            "a IN (x, coalesce(c, 0))",
+            // NULL made where the absence leads.
+            "coalesce(c, nullif(a, 5))",
+            "coalesce(TRY_CAST(CAST(c AS VARCHAR) AS BIGINT), TRY_CAST(k AS BIGINT))",
+            "CASE WHEN c IS NULL THEN TRY_CAST(k AS BIGINT) ELSE 1 END",
+            "coalesce(c, array_element(make_array(a), 99))",
+            "greatest(c, nullif(a, 5))",
+            "b IS NOT NULL OR x > 0",
+            "b IS NULL AND x > 0",
+            "coalesce(b, 0) > 0 OR x > 0",
+            "coalesce(b > 0, false) OR x > 0",
+            "a IN (coalesce(b, 0), x)",
+            "1 BETWEEN coalesce(b, 0) AND x",
             "coalesce(b, x + 1)",
             // NULL from values that are not, once a default stands in for the side.
             "nullif(coalesce(c + 100, a), a)",
