@@ -72,10 +72,27 @@ fn unknown_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// `expr` and everything in it, the outermost first.
-fn subexpressions(expr: &Expr) -> Result<Vec<&Expr>> {
+/// `expr` and everything in it, the outermost first, but what a `COALESCE` already gives
+/// a default around.
+fn without_a_default(expr: &Expr) -> Result<Vec<&Expr>> {
     let mut all = Vec::new();
+    // `COALESCE` as the optimizer writes it: `WHEN x IS NOT NULL THEN x`.
+    let mut wrapped: Vec<&Expr> = Vec::new();
     expr.apply(|e| {
+        if wrapped.iter().any(|&w| std::ptr::eq(w, e)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let Expr::Case(case) = e
+            && case.expr.is_none()
+        {
+            for (when, then) in &case.when_then_expr {
+                if let Expr::IsNotNull(x) = when.as_ref()
+                    && x == then
+                {
+                    wrapped.extend([x.as_ref(), then.as_ref()]);
+                }
+            }
+        }
         all.push(e);
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -87,8 +104,9 @@ fn subexpressions(expr: &Expr) -> Result<Vec<&Expr>> {
 pub(crate) struct Refusal {
     /// The sides whose absence does it.
     pub missing: Vec<usize>,
-    /// A function, or `TRY_CAST`, in it that is taken to be able to give NULL for any
-    /// values, if one has a part in it: a default then goes around the whole of it.
+    /// The first function, or `TRY_CAST`, in it that is taken to be able to give NULL
+    /// for any values and has no default around it yet, if there is one: a default for
+    /// it goes around the whole of it.
     pub function: Option<String>,
 }
 
@@ -161,7 +179,7 @@ impl Sides {
                 // The outermost one over a missing side's column, though the simplifier
                 // may have worked it out; else one met where the absence led.
                 let mut function = None;
-                for e in subexpressions(expr)? {
+                for e in without_a_default(expr)? {
                     if let Some(name) = unknown_name(e)
                         && absence.reads_missing(e)?
                     {
@@ -770,6 +788,14 @@ mod tests {
             assert_eq!(verdict(&format!("coalesce({sql}, '0')")), None, "{sql}");
         }
         assert_eq!(refusal("abs(b)").unwrap().function, None);
+        // One that has its default already is not what is left to fix.
+        for sql in [
+            "coalesce(array_element(make_array(a), b), 0) + b",
+            "concat_ws(s, coalesce(md5(s), k))",
+            "coalesce(md5(s), 'x') = k AND b > 0",
+        ] {
+            assert_eq!(refusal(sql).unwrap().function, None, "{sql}");
+        }
     }
 
     /// A default no present row reaches may not even cast: the check does not fail on it.
