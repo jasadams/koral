@@ -63,7 +63,8 @@ impl Entry {
 /// The rows a message carries (for the stash's size report).
 fn rows_in(message: &Msg) -> usize {
     match message {
-        Msg::Rows(rows) | Msg::Resume { rows, .. } => rows.batch.num_rows(),
+        Msg::Rows(rows) => rows.batch.num_rows(),
+        Msg::Resume(parts) => parts.iter().map(|part| part.rows.batch.num_rows()).sum(),
         Msg::Sides(entries) => entries.iter().map(|(_, message)| rows_in(message)).sum(),
         _ => 0,
     }
@@ -346,8 +347,7 @@ impl KeyedInstance {
             Msg::Step {
                 watermark,
                 before: None,
-            }
-            | Msg::Reach { watermark } => {
+            } => {
                 let old_gate = run.valve.instance();
                 run.valve.reach(c, watermark);
                 let gate = run.valve.instance();
@@ -426,12 +426,6 @@ impl KeyedInstance {
                     before: None,
                 }
             }
-            Msg::Reach { watermark } => {
-                run.valve.reach(c, watermark);
-                let target = run.valve.instance();
-                run.seen = run.seen.max(target);
-                Msg::Reach { watermark: target }
-            }
             other => other,
         }
     }
@@ -463,10 +457,9 @@ impl KeyedInstance {
         Ok(())
     }
 
-    /// A batch that stopped at a large close (message `seq`): its rows from there on go
-    /// back to the front of the queue, so a checkpoint taken inside the step stores them
-    /// ahead of everything read since, and the close runs as a step, in chunks. They run
-    /// when it ends.
+    /// A batch that stopped part way (message `seq`): what is left of it goes back to the
+    /// front of the queue, so a checkpoint taken now stores it ahead of everything read
+    /// since. Where it stopped at a large close, the close runs first as a step, in chunks.
     fn finish_stopped(&mut self, seq: u64, run: &mut Run) -> Result<()> {
         let Some(stopped) = self.segment.take_stopped() else {
             return Ok(());
@@ -474,17 +467,12 @@ impl KeyedInstance {
         // The store may hold the whole message under this number: it is written again.
         run.changed.insert(seq);
         run.written.retain(|written| *written != seq);
-        let rest = Msg::Resume {
-            at: stopped.at,
-            rows: stopped.rows,
-        };
+        let rest = Msg::Resume(stopped.parts);
         run.stash.push_front((seq, Entry::Live(Box::new(rest))));
-        if self
-            .segment
-            .begin_step(stopped.watermark, None, &mut self.store)?
-            .is_some()
+        if let Some(watermark) = stopped.watermark
+            && self.segment.begin_step(watermark, None, &mut self.store)?.is_some()
         {
-            self.run_step(stopped.watermark, run)?;
+            self.run_step(watermark, run)?;
         }
         Ok(())
     }
@@ -591,7 +579,7 @@ impl KeyedInstance {
     }
 
     fn apply_plain(&mut self, message: Msg, run: &mut Run) -> Result<()> {
-        if let Msg::Step { watermark, .. } | Msg::Reach { watermark } | Msg::Advance { watermark, .. } = &message {
+        if let Msg::Step { watermark, .. } | Msg::Advance { watermark, .. } = &message {
             run.seen = run.seen.max(*watermark);
         }
         // A step announced ahead of its rows has not been run yet.
@@ -600,7 +588,6 @@ impl KeyedInstance {
                 watermark,
                 before: None,
             }
-            | Msg::Reach { watermark }
             | Msg::Advance { watermark, .. } => Some(*watermark),
             _ => None,
         };
@@ -630,23 +617,15 @@ impl KeyedInstance {
                 self.segment.begin_step(watermark, Some(before), &mut self.store)?;
             }
             Msg::Advance { watermark, before } => {
-                if self.segment.steps_unchunked() && !self.segment.is_join() {
-                    let out = self
-                        .segment
-                        .receive(Msg::Advance { watermark, before }, &mut self.store)?;
-                    self.emit(&out, run)?;
-                } else {
-                    // The advance is run whether or not a mark ahead of its rows has
-                    // already set the stage's watermark there: a step begun from the
-                    // stage's own watermark would find nothing to do, and what `watermark`
-                    // closes would wait for a later one.
-                    if !self.segment.is_join() && !self.segment.step_begun() {
-                        self.segment.begin_step(watermark, Some(before), &mut self.store)?;
-                    }
-                    self.run_step(watermark, run)?;
+                // The advance is run whether or not a mark ahead of its rows has already
+                // set the stage's watermark there: a step begun from the stage's own
+                // watermark would find nothing to do, and what `watermark` closes would
+                // wait for a later one.
+                if !self.segment.is_join() && !self.segment.step_begun() {
+                    self.segment.begin_step(watermark, Some(before), &mut self.store)?;
                 }
+                self.run_step(watermark, run)?;
             }
-            Msg::Reach { watermark } if self.segment.is_join() => self.run_step(watermark, run)?,
             Msg::Sides(_) => unreachable!("nested side messages"),
             Msg::Updates(updates) => {
                 run.report.rows_in += updates.len() as u64;

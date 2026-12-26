@@ -3,7 +3,6 @@
 //! The expected rows are main's, not another chunk size's.
 
 use crate::windows::{MIN, SOURCE, pipeline, rows, text, try_advance};
-use koral::pipeline::Pipeline;
 use koral::state::StateStore;
 use std::collections::BTreeMap;
 
@@ -35,21 +34,31 @@ fn latest(rows: &[String]) -> BTreeMap<String, String> {
 
 const INPUT: &[(&str, i64, i64)] = &[("a", 1, D0), ("b", 2, D0 + MIN), ("a", 3, D0 + 2 * MIN)];
 
-async fn shape(script: &str) -> (Pipeline, BTreeMap<String, String>) {
-    let mut pipeline = pipeline(script).await.expect("main runs it");
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = StateStore::open(dir.path()).unwrap();
-    let mut out = text(&pipeline.process(rows(INPUT), &mut store).unwrap());
-    out.extend(try_advance(&mut pipeline, D0 + DAY + MIN, &mut store).expect("main's first step"));
-    out.extend(try_advance(&mut pipeline, i64::MAX, &mut store).expect("main's last step"));
-    (pipeline, latest(&out))
+/// The final rows of `script`, the same with a chunk of the usual size and with one due
+/// timer to a chunk, which splits every result key's work.
+async fn shape(script: &str) -> BTreeMap<String, String> {
+    let run = async |chunk: Option<usize>| {
+        let mut pipeline = pipeline(script).await.expect("main runs it");
+        if let Some(chunk) = chunk {
+            pipeline.set_chunk_keys(chunk);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut out = text(&pipeline.process(rows(INPUT), &mut store).unwrap());
+        out.extend(try_advance(&mut pipeline, D0 + DAY + MIN, &mut store).expect("main's first step"));
+        out.extend(try_advance(&mut pipeline, i64::MAX, &mut store).expect("main's last step"));
+        latest(&out)
+    };
+    let usual = run(None).await;
+    assert_eq!(run(Some(1)).await, usual, "one timer to a chunk");
+    usual
 }
 
-/// P1: a calendar GROUP BY followed by a GROUP BY on its aggregate. Main runs it; the
-/// step is not chunked (the outer key is not on the due key row) and the job says so.
+/// P1: a calendar GROUP BY followed by a GROUP BY on its aggregate: the outer key is not
+/// on the due key row, so the step takes its due work in the order of its timers.
 #[tokio::test]
 async fn p1_calendar_group_by_an_aggregate_gives_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+    let rows = shape(&format!(
         "{SOURCE} {OUTN}
         CREATE VIEW counts AS SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS uses FROM events GROUP BY k;
         CREATE VIEW top AS SELECT uses, COUNT(*) AS n FROM counts GROUP BY uses;
@@ -64,17 +73,13 @@ async fn p1_calendar_group_by_an_aggregate_gives_main_s_rows() {
         ("-1".to_string(), "-1|0".to_string()),
     ]);
     assert_eq!(rows, expected);
-    assert!(
-        pipeline.unchunked_reason().is_some(),
-        "a key computed from an aggregate must run as one batch, logged at start"
-    );
 }
 
 /// P3: a calendar GROUP BY followed by a GROUP BY on `UPPER(key)`: the key is computed
-/// from the due keys, so the step is chunked, and the rows are main's.
+/// from the due keys, and the rows are main's.
 #[tokio::test]
 async fn p3_calendar_group_by_a_computed_key_gives_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+    let rows = shape(&format!(
         "{SOURCE} {OUT}
         CREATE VIEW counts AS SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS uses FROM events GROUP BY k;
         CREATE VIEW top AS SELECT UPPER(k) AS uk, SUM(uses) AS n FROM counts GROUP BY UPPER(k);
@@ -88,14 +93,13 @@ async fn p3_calendar_group_by_a_computed_key_gives_main_s_rows() {
             ("B".to_string(), "B|0".to_string())
         ])
     );
-    assert!(pipeline.unchunked_reason().is_none(), "P3 is chunked");
 }
 
 /// P2: a window enriched by a state-table lookup, grouped by the looked-up column: the
-/// lookup is run on the closes to read the key, so the step is chunked.
+/// lookup is run on the closes to read the key.
 #[tokio::test]
 async fn p2_a_looked_up_group_key_gives_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+    let rows = shape(&format!(
         "{SOURCE} {OUT}
         CREATE STATE TABLE dim (k STRING, region STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, w;
@@ -105,14 +109,13 @@ async fn p2_a_looked_up_group_key_gives_main_s_rows() {
     ))
     .await;
     assert_eq!(rows, BTreeMap::from([("NULL".to_string(), "NULL|2".to_string())]));
-    assert!(pipeline.unchunked_reason().is_none(), "P2 is chunked");
 }
 
 /// P7: a window over a window, grouped by a computed key carried through both: the key is
-/// read from the closes of the later window, so the step is chunked.
+/// read from the closes of the later window.
 #[tokio::test]
 async fn p7_a_window_over_a_window_computed_key_gives_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+    let rows = shape(&format!(
         "{SOURCE} {OUT}
         CREATE VIEW first AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, w;
         CREATE VIEW second AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w2, SUM(c) AS m FROM first GROUP BY k, w2;
@@ -127,14 +130,13 @@ async fn p7_a_window_over_a_window_computed_key_gives_main_s_rows() {
             ("A".to_string(), "A|2".to_string())
         ])
     );
-    assert!(pipeline.unchunked_reason().is_none(), "P7 is chunked");
 }
 
 /// P9: a window enriched by a lookup, grouped by a computed key carried through it: the
-/// key is read from the closes, so the step is chunked.
+/// key is read from the closes.
 #[tokio::test]
 async fn p9_a_lookup_and_computed_key_gives_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+    let rows = shape(&format!(
         "{SOURCE} {OUT}
         CREATE STATE TABLE dim (k STRING, region STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
         CREATE VIEW sessions AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, w;
@@ -150,7 +152,6 @@ async fn p9_a_lookup_and_computed_key_gives_main_s_rows() {
             ("A".to_string(), "A|1".to_string())
         ])
     );
-    assert!(pipeline.unchunked_reason().is_none(), "P9 is chunked");
 }
 
 /// A join side that is a window over a window: main writes `a|1|2` after the three
@@ -229,7 +230,8 @@ async fn a_join_of_a_window_over_a_window_across_chunks_writes_main_s_rows() {
 
 /// A join side with a window over a window whose two windows close at one watermark,
 /// joined with a calendar GROUP BY whose day rollover falls at the same watermark: the
-/// step's chunks write main's rows, a key at a time.
+/// step's chunks write main's rows where a chunk holds a key's due work, and end at main's
+/// rows where it does not.
 #[tokio::test]
 async fn a_join_side_with_window_and_calendar_work_at_one_watermark_runs_in_chunks_with_main_s_rows() {
     let script = format!(
@@ -349,8 +351,8 @@ async fn a_join_side_with_window_and_calendar_work_at_one_watermark_runs_in_chun
         one.largest_step_batch()
     );
 
-    // A key per chunk, a few keys per chunk, and seven, parking after every chunk: each
-    // key's rows and their order are main's.
+    // A timer per chunk, a few, and more than any key has due, unparked and parking after
+    // every chunk. The parked run writes the unparked run's rows.
     fn per_key(rows: &[String]) -> std::collections::BTreeMap<String, Vec<String>> {
         let mut map: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
         for row in rows {
@@ -360,50 +362,73 @@ async fn a_join_side_with_window_and_calendar_work_at_one_watermark_runs_in_chun
         }
         map
     }
+    fn last(rows: &[String]) -> Vec<String> {
+        per_key(rows)
+            .into_values()
+            .map(|rows| rows.last().expect("a row").clone())
+            .collect()
+    }
     for chunk in [1, 3, 7] {
-        let mut pipe = pipeline(&script).await.unwrap();
-        pipe.set_chunk_keys(chunk);
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = StateStore::open(dir.path()).unwrap();
-        let a = batch(&|i| 10 + (i as i64 % 5), D0 + 5 * MIN);
-        let first = pipe.process(rows(&input(&a)), &mut store).unwrap();
-        let mut got = text(&first);
-        let b = batch(&|i| 1 + (i as i64 * 3 % 7), D0 + 50 * MIN);
-        let second = pipe.process(rows(&input(&b)), &mut store).unwrap();
-        got.extend(text(&second));
-        let watermark = D0 + DAY + 2 * 60 * MIN;
-        loop {
-            let step = pipe.advance(watermark, &mut store).unwrap();
-            let mut step = step;
-            match step.chunk().unwrap() {
-                Some(chunk_rows) => got.extend(text(&chunk_rows)),
-                None => break,
+        let mut runs = Vec::new();
+        for park in [false, true] {
+            let mut pipe = pipeline(&script).await.unwrap();
+            pipe.set_chunk_keys(chunk);
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(dir.path()).unwrap();
+            let a = batch(&|i| 10 + (i as i64 % 5), D0 + 5 * MIN);
+            let first = pipe.process(rows(&input(&a)), &mut store).unwrap();
+            let mut got = text(&first);
+            let b = batch(&|i| 1 + (i as i64 * 3 % 7), D0 + 50 * MIN);
+            let second = pipe.process(rows(&input(&b)), &mut store).unwrap();
+            got.extend(text(&second));
+            let watermark = D0 + DAY + 2 * 60 * MIN;
+            if park {
+                loop {
+                    let mut step = pipe.advance(watermark, &mut store).unwrap();
+                    match step.chunk().unwrap() {
+                        Some(chunk_rows) => got.extend(text(&chunk_rows)),
+                        None => break,
+                    }
+                    step.park().unwrap();
+                    let meta = pipe.snapshot(&mut store).unwrap();
+                    store.checkpoint(&Default::default(), &meta).unwrap();
+                }
+            } else {
+                got.extend(try_advance(&mut pipe, watermark, &mut store).unwrap());
             }
-            step.park().unwrap();
-            let meta = pipe.snapshot(&mut store).unwrap();
-            store.checkpoint(&Default::default(), &meta).unwrap();
+            if chunk == 1 {
+                assert!(
+                    pipe.largest_step_batch() <= 8,
+                    "a chunk of one key held {} rows",
+                    pipe.largest_step_batch()
+                );
+            }
+            runs.push(got);
         }
+        let (unparked, parked) = (&runs[0], &runs[1]);
         assert_eq!(
-            per_key(&got),
-            per_key(&want),
+            per_key(parked),
+            per_key(unparked),
             "chunk {chunk}: every key's rows, in order"
         );
-        if chunk == 1 {
-            assert!(
-                pipe.largest_step_batch() <= 8,
-                "a chunk of one key held {} rows",
-                pipe.largest_step_batch()
+        assert_eq!(last(unparked), last(&want), "chunk {chunk}: every key's last row");
+        // Seven due keys are more than any key of this job has: main's rows.
+        if chunk == 7 {
+            assert_eq!(
+                per_key(unparked),
+                per_key(&want),
+                "chunk {chunk}: every key's rows, in order"
             );
         }
     }
 }
 
 /// A filter after a window reads its aggregate, which a key-only batch does not carry:
-/// main runs it, and the step runs as one batch (logged), with main's rows (not the empty
-/// result a filter on the key batch's missing column gave).
+/// main runs it, and the step takes its closes in timer order, with main's rows (not the
+/// empty result a filter on the key batch's missing column gave).
 #[tokio::test]
-async fn a_filter_after_a_window_runs_as_one_batch_with_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+async fn a_filter_after_a_window_gives_main_s_rows() {
+    let rows = shape(&format!(
         "{SOURCE} {OUT3}
         CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
         CREATE VIEW hrs AS SELECT k, SESSION(INTERVAL '30' MINUTE) AS w2, SUM(n) AS m FROM tens GROUP BY k, w2;
@@ -420,18 +445,14 @@ async fn a_filter_after_a_window_runs_as_one_batch_with_main_s_rows() {
         ]),
         "main's rows"
     );
-    let reason = pipeline
-        .unchunked_reason()
-        .expect("the filter makes the step one batch");
-    assert!(reason.contains("filter"), "{reason}");
 }
 
 /// A projection after a later window reads its aggregates; the key is only a key column, so
-/// the key batch is padded with typed nulls for the rest and the step stays chunked. Main's
+/// the key batch is padded with typed nulls for the rest. Main's
 /// rows (the old key-only batch made the projection read past its 3-column schema and fail).
 #[tokio::test]
 async fn a_key_through_a_later_window_s_projection_keeps_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+    let rows = shape(&format!(
         "{SOURCE} {OUT4}
         CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n,
             STRING_AGG(CAST(v AS STRING), ',' ORDER BY v) AS str FROM events GROUP BY k, w;
@@ -450,18 +471,13 @@ async fn a_key_through_a_later_window_s_projection_keeps_main_s_rows() {
         ]),
         "main's rows"
     );
-    assert!(
-        pipeline.unchunked_reason().is_none(),
-        "the projection's key is a key column, so it chunks"
-    );
 }
 
 /// The join version of the filter-after-a-window shape: the side's key is a column of
-/// the producer's rows, so the side stays chunked (the filter runs on the real rows) and
-/// the join writes main's rows.
+/// the producer's rows (the filter runs on the real rows), and the join writes main's rows.
 #[tokio::test]
-async fn a_join_with_a_filter_after_a_window_stays_chunked_with_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+async fn a_join_with_a_filter_after_a_window_gives_main_s_rows() {
+    let rows = shape(&format!(
         "{SOURCE} {OUT5}
         CREATE VIEW core AS SELECT k AS uk, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS today
           FROM events GROUP BY k;
@@ -484,21 +500,14 @@ async fn a_join_with_a_filter_after_a_window_stays_chunked_with_main_s_rows() {
         ]),
         "main's rows"
     );
-    // The side's key is a column of the producer's rows, read from its own key columns:
-    // the filter is applied to the real rows when the chunk runs, so the step stays
-    // chunked (narrowing the one-batch rule to evaluated keys).
-    assert!(
-        pipeline.unchunked_reason().is_none(),
-        "a column key with a filter still chunks"
-    );
 }
 
 /// The filter on a key evaluated from a GROUP BY's rows: `uses` is an aggregate, so the
-/// key-only batch cannot evaluate the filter; the step runs as one batch (logged) and
+/// key-only batch cannot evaluate the filter; the step takes its due keys in timer order and
 /// writes main's rows, including the deletes when the day's `uses` falls to zero.
 #[tokio::test]
-async fn a_filter_after_a_group_by_before_an_evaluated_key_runs_as_one_batch_with_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+async fn a_filter_after_a_group_by_before_an_evaluated_key_gives_main_s_rows() {
+    let rows = shape(&format!(
         "{SOURCE} {OUT}
         CREATE VIEW counts AS SELECT k, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS uses
           FROM events GROUP BY k;
@@ -517,20 +526,14 @@ async fn a_filter_after_a_group_by_before_an_evaluated_key_runs_as_one_batch_wit
         ]),
         "main's rows"
     );
-    // The planner turns `WHERE uses > 0` on a GROUP BY's output into a HAVING; either
-    // way the step cannot read the selected keys from the due rows, so it is one batch.
-    let reason = pipeline
-        .unchunked_reason()
-        .expect("the filter before an evaluated key is one batch");
-    assert!(reason.contains("filter") || reason.contains("HAVING"), "{reason}");
 }
 
 /// A lookup after a later window, whose COUNT column is padded with a null on the key
-/// walk: the walk's lookup builds its output fields nullable (as the projection does), so
-/// the step stays chunked and writes main's rows (an empty dim leaves one NULL-key group).
+/// walk: the walk's lookup builds its output fields nullable (as the projection does), and
+/// the step writes main's rows (an empty dim leaves one NULL-key group).
 #[tokio::test]
 async fn a_lookup_after_a_later_window_keeps_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+    let rows = shape(&format!(
         "{SOURCE} {OUT}
         CREATE STATE TABLE dim (k STRING, region STRING NOT NULL, PRIMARY KEY (k)) PARTITION BY k;
         CREATE VIEW tens AS SELECT k, TUMBLE(INTERVAL '10' MINUTE) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
@@ -545,17 +548,13 @@ async fn a_lookup_after_a_later_window_keeps_main_s_rows() {
         BTreeMap::from([("NULL".to_string(), "NULL|2".to_string())]),
         "main's rows"
     );
-    assert!(
-        pipeline.unchunked_reason().is_none(),
-        "a looked-up key evaluated through a later window is chunked"
-    );
 }
 
 /// The join version of the projection shape: the side's key is read through a later
-/// window's projection, the step stays chunked, and the join writes main's rows.
+/// window's projection, and the join writes main's rows.
 #[tokio::test]
 async fn a_join_side_keyed_through_a_later_window_s_projection_keeps_main_s_rows() {
-    let (pipeline, rows) = shape(&format!(
+    let rows = shape(&format!(
         "{SOURCE} {OUT5}
         CREATE VIEW core AS SELECT SUBSTR(k, 1, 2) AS uk, COUNT(*) FILTER (WHERE CAST(ts AS DATE) = EVENT_DATE()) AS today
           FROM events GROUP BY SUBSTR(k, 1, 2);
@@ -576,9 +575,5 @@ async fn a_join_side_keyed_through_a_later_window_s_projection_keeps_main_s_rows
             ("b".to_string(), "b|0|1|1|2".to_string())
         ]),
         "main's rows"
-    );
-    assert!(
-        pipeline.unchunked_reason().is_none(),
-        "the join side's key is a key column, so it chunks"
     );
 }

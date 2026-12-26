@@ -250,9 +250,6 @@ async fn run_once(
                 tracing::info!("{line}");
             }
             let join = base.is_join();
-            if let Some(reason) = base.unchunked_reason() {
-                tracing::warn!("INSERT INTO {}: a step runs as one batch: {reason}", base.sink);
-            }
             let info = BranchInfo {
                 insert: base.insert.clone(),
                 sink: base.sink.clone(),
@@ -261,7 +258,6 @@ async fn run_once(
                 definitions: base.definition_keys(),
             };
             let local = !join && matches!(plan.stages[0].parallelism, Parallelism::Instances);
-            let unchunked = base.steps_unchunked();
             let mut first = Vec::new();
             let mut join_sources = Vec::new();
             let mut keyed_stages = Vec::new();
@@ -383,7 +379,6 @@ async fn run_once(
                     .into_iter()
                     .map(|(plan_stage, instances)| KeyedStage { plan_stage, instances })
                     .collect(),
-                unchunked,
             });
         }
     }
@@ -490,7 +485,6 @@ async fn run_once(
             first,
             join_sources,
             keyed,
-            unchunked,
         } = branch;
         let first_source = at[&info.source];
         let source_range = first_source..first_source + cores;
@@ -612,7 +606,6 @@ async fn run_once(
                     out: None,
                     join_out: Some(out),
                     sink: None,
-                    unchunked,
                 });
             }
             ensure!(
@@ -670,7 +663,6 @@ async fn run_once(
                     out,
                     join_out: None,
                     sink: sink_slot,
-                    unchunked,
                 });
             }
             ensure!(
@@ -1018,8 +1010,6 @@ struct Branch {
     join_sources: Vec<JoinSource>,
     /// The stages after the source stage, each with its instances.
     keyed: Vec<KeyedStage>,
-    /// Its steps run as one batch each.
-    unchunked: bool,
 }
 
 struct KeyedStage {

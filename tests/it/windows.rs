@@ -899,8 +899,9 @@ async fn a_cut_with_nothing_to_close_judges_each_row_against_its_own_watermark()
 }
 
 /// A GROUP BY over closed sessions, keyed by the session's user: two sessions of one user
-/// closing at the same step are one chunk, so the group writes one row for the user, as
-/// one unbounded batch does.
+/// closing at the same step are one chunk where a chunk takes both, so the group writes one
+/// row for the user, as one unbounded batch does; where it takes one, the group writes the
+/// total so far and then the total.
 #[tokio::test]
 async fn a_group_by_over_closed_sessions_chunks_by_the_sink_key() {
     let script = "
@@ -914,18 +915,17 @@ async fn a_group_by_over_closed_sessions_chunks_by_the_sink_key() {
         INSERT INTO out SELECT k, COUNT(*) FROM sessions GROUP BY k;";
     // Each user has two sessions (a 40-minute gap), both still open at the end of time.
     let batch = [("a", 1, 0), ("b", 2, 0), ("a", 2, 40 * MIN), ("b", 3, 40 * MIN)];
-    let mut chunked = pipeline(script).await.unwrap();
-    chunked.set_chunk_keys(1);
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = StateStore::open(dir.path()).unwrap();
-    let mut step = text(&chunked.process(rows(&batch), &mut store).unwrap());
-    step.extend(advance(&mut chunked, i64::MAX, &mut store));
-    let mut one = pipeline(script).await.unwrap();
-    one.set_chunk_keys(1_000_000);
-    let dir2 = tempfile::tempdir().unwrap();
-    let mut store2 = StateStore::open(dir2.path()).unwrap();
-    let mut whole = text(&one.process(rows(&batch), &mut store2).unwrap());
-    whole.extend(advance(&mut one, i64::MAX, &mut store2));
-    assert_eq!(step, whole, "the chunked step's rows");
-    assert_eq!(step, ["a|2", "b|2"], "one row per user, not one per session");
+    for (chunk, want) in [
+        (1_000_000, vec!["a|2", "b|2"]),
+        (2, vec!["a|2", "b|2"]),
+        (1, vec!["a|1", "a|2", "b|1", "b|2"]),
+    ] {
+        let mut pipeline = pipeline(script).await.unwrap();
+        pipeline.set_chunk_keys(chunk);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut got = text(&pipeline.process(rows(&batch), &mut store).unwrap());
+        got.extend(advance(&mut pipeline, i64::MAX, &mut store));
+        assert_eq!(got, want, "{chunk} due keys a chunk");
+    }
 }

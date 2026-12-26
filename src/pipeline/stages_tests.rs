@@ -271,16 +271,9 @@ async fn a_group_by_over_changes_on_another_key_runs_in_two_stages_as_in_one_lis
 }
 
 #[tokio::test]
-async fn a_step_that_runs_as_one_batch_runs_stage_by_stage_as_in_one_list() {
-    // The key is a window's aggregate, behind a filter: the step is one batch.
-    let (whole, _) = pair(
-        "CREATE VIEW sessions AS SELECT k, v, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, v, w;
-         INSERT INTO outc SELECT c, COUNT(*) FROM sessions WHERE c > 1 GROUP BY c;",
-        "outc",
-        2,
-    )
-    .await;
-    assert!(whole.unchunked_reason().is_some(), "the step is one batch");
+async fn a_step_whose_key_the_due_rows_do_not_give_runs_stage_by_stage_as_in_one_list() {
+    // The key is a window's aggregate, behind a filter: the step takes its closes in timer
+    // order.
     staged_equals_whole(
         "CREATE VIEW sessions AS SELECT k, v, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, v, w;
          INSERT INTO outc SELECT c, COUNT(*) FROM sessions WHERE c > 1 GROUP BY c;",
@@ -529,9 +522,9 @@ async fn a_calendar_group_by_after_a_window_is_refused() {
 }
 
 #[tokio::test]
-async fn a_join_step_run_as_one_batch_below_the_watermark_a_window_lane_holds_changes_nothing() {
-    // The key of the first side is a window's aggregate behind a filter, so its step runs as
-    // one batch; the lane's first stage holds no window, yet its watermark must be the one the
+async fn a_join_step_below_the_watermark_a_window_lane_holds_changes_nothing() {
+    // The key of the first side is a window's aggregate behind a filter, so its step takes its
+    // closes in timer order; the lane's first stage holds no window, yet its watermark must be the one the
     // window stage has (rows raise it), or the step lowers the window's.
     let query = "CREATE VIEW sessions AS SELECT k, v, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY k, v, w;
          CREATE VIEW by_count AS SELECT c, COUNT(*) AS n FROM sessions WHERE c > 0 GROUP BY c;
@@ -541,8 +534,6 @@ async fn a_join_step_run_as_one_batch_below_the_watermark_a_window_lane_holds_ch
          INSERT INTO outj SELECT a.c, a.n, o.m FROM by_count a LEFT JOIN other o ON o.c = a.c;";
     for chunk_keys in [1, 1000] {
         let (mut whole, mut staged) = pair(query, "outj", chunk_keys).await;
-        assert!(whole.unchunked_reason().is_some(), "the step is one batch");
-        assert!(staged.unchunked_reason().is_some(), "the staged step is one batch too");
         let at = |minutes: i64| D0 + minutes * MIN;
         let acts = vec![
             Act::Rows(vec![

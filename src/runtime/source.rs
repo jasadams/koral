@@ -24,8 +24,6 @@ pub(crate) struct SourceInsert {
     pub join_out: Option<JoinSourceOut>,
     /// The writer this instance hands the INSERT's rows to, when the first stage is the last.
     pub sink: Option<Arc<KafkaSink>>,
-    /// Its steps run as one batch each: `Reach` is sent, not `Step`.
-    pub unchunked: bool,
 }
 
 pub(crate) struct SourceInstance {
@@ -232,10 +230,9 @@ impl SourceInstance {
             out,
             join_out,
             sink,
-            unchunked,
         } = &mut self.inserts[p];
         if let Some(join) = join {
-            let messages = join.step_messages(watermark, *unchunked);
+            let messages = join.step_messages(watermark);
             join_out
                 .as_mut()
                 .expect("a join source instance has its edges")
@@ -255,13 +252,9 @@ impl SourceInstance {
                 send_on(&self.wires, out, local.take_exported())
             }
             None => {
-                let message = if *unchunked {
-                    Msg::Reach { watermark }
-                } else {
-                    Msg::Step {
-                        watermark,
-                        before: None,
-                    }
+                let message = Msg::Step {
+                    watermark,
+                    before: None,
                 };
                 send_on(&self.wires, out, vec![message])
             }

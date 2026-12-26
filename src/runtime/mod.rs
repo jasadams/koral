@@ -25,7 +25,7 @@ mod coordinator;
 mod exchange;
 mod keyed;
 mod source;
-mod stash;
+pub(crate) mod stash;
 pub(crate) mod valve;
 
 pub(crate) use coordinator::{Dataflow, run_dataflow};
