@@ -436,8 +436,8 @@ async fn a_large_group_keeps_its_members_as_rows_until_it_empties() {
     assert_eq!(run.result.get("0").cloned(), expected(&[7, 2]));
 }
 
-/// Keys too long for a store key, alike as far as one holds them, keep their own order:
-/// held by the group, and as rows.
+/// Keys too long for a store key, alike as far as one holds them, keep their own order as
+/// rows (a group holds no member that long).
 #[tokio::test]
 async fn long_keys_that_start_alike_keep_their_order() {
     let query = job(
