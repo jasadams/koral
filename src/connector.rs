@@ -392,6 +392,31 @@ impl KafkaSource {
         Ok(sources)
     }
 
+    /// An instance whose readers deliver nothing, for a test that drives the runtime's
+    /// source instance by hand: its partition 0 stands at `offset` with `watermark`, and
+    /// ends at `end` when bounded. The inbox stays open while the returned sender is held.
+    #[cfg(test)]
+    pub(crate) fn without_readers(
+        offset: i64,
+        watermark: i64,
+        end: Option<i64>,
+    ) -> (Self, crossbeam_channel::Sender<Incoming>) {
+        let (sender, inbox) = crossbeam_channel::unbounded();
+        let source = KafkaSource {
+            table: "events".to_string(),
+            instance: 0,
+            offsets: BTreeMap::from([(0, offset)]),
+            watermarks: BTreeMap::from([(0, watermark)]),
+            event_time: true,
+            end: end.map(|end| BTreeMap::from([(0, end)])),
+            inbox,
+            permits: BTreeMap::new(),
+            tasks: Vec::new(),
+            closed: BTreeSet::new(),
+        };
+        (source, sender)
+    }
+
     /// The inbox the readers of the owned partitions put batches in.
     pub(crate) fn inbox(&self) -> &crossbeam_channel::Receiver<Incoming> {
         &self.inbox

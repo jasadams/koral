@@ -279,21 +279,10 @@ impl SourceInstance {
     /// Checkpoint `epoch`: cut the input here, pass the barrier on, flush, snapshot,
     /// freeze, ack.
     fn cut(&mut self, epoch: u64, run: &mut Run) -> Result<()> {
-        // The coordinator completes an epoch before it triggers the next.
-        while let Ok(control) = self.control.try_recv() {
-            match control {
-                Control::Complete(done) => self.store.complete(done)?,
-                Control::Stop => {
-                    run.stopped = true;
-                    self.wires.event(Event::Stopped);
-                }
-                // A checkpoint may be triggered while the instance waits to start, and the
-                // start sent before it is cut.
-                Control::Start => run.started = true,
-                Control::Resume => {}
-                _ => bail!("a source instance was sent a control while it cut a checkpoint"),
-            }
-        }
+        // No control is read here. The coordinator's completion of the epoch before came
+        // ahead of this trigger; what is queued behind it (a start, a stop) is the main
+        // loop's, after the barrier: so a start always tells the watermark it resumes at,
+        // and a source says it has stopped only when nothing but barriers is left to send.
         for insert in &self.inserts {
             if let Some(out) = &insert.out {
                 out.barrier(&self.wires, epoch)?;
@@ -338,4 +327,99 @@ impl SourceInstance {
 enum Wake {
     Input(std::result::Result<Box<Incoming>, crossbeam_channel::RecvError>),
     Control(std::result::Result<Control, crossbeam_channel::RecvError>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{Flags, Item, Route, cancellation};
+
+    /// What a source instance did with `controls`, all queued before it ran: what it sent
+    /// downstream and what it told the coordinator, each in order.
+    fn drive(source: KafkaSource, controls: Vec<Control>) -> (Vec<String>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (control, control_receiver) = crossbeam_channel::unbounded();
+        let (out, downstream) = crossbeam_channel::unbounded();
+        let (events, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_switch, cancel) = cancellation();
+        for message in controls {
+            control.send(message).unwrap();
+        }
+        let mut instance = SourceInstance {
+            id: 0,
+            source,
+            store: StateStore::open(dir.path()).unwrap(),
+            inserts: vec![SourceInsert {
+                local: None,
+                out: Some(Exchange::new(vec![out], Route::Single)),
+                join: None,
+                join_out: None,
+                sink: None,
+            }],
+            control: control_receiver,
+            wires: Wires {
+                cancel,
+                events,
+                flags: Arc::new(Flags::default()),
+                hook: None,
+            },
+        };
+        let thread = std::thread::spawn(move || instance.run().map(|_| ()));
+        // As the coordinator does: nothing more is sent until the checkpoint is acked.
+        let mut told = Vec::new();
+        while let Some(event) = heard.blocking_recv() {
+            match event {
+                Event::Ack(ack) => {
+                    told.push(format!("ack {}", ack.epoch));
+                    break;
+                }
+                Event::Ended => told.push("ended".to_string()),
+                Event::Stopped => told.push("stopped".to_string()),
+                _ => {}
+            }
+        }
+        control.send(Control::Shutdown).unwrap();
+        thread.join().unwrap().unwrap();
+        let sent = downstream
+            .try_iter()
+            .flat_map(|item| match item {
+                Item::Barrier(epoch) => vec![format!("barrier {epoch}")],
+                Item::Msgs(messages) => messages
+                    .iter()
+                    .map(|message| match message {
+                        Msg::Step { watermark, .. } => format!("step {watermark}"),
+                        _ => "another message".to_string(),
+                    })
+                    .collect(),
+                _ => vec!["another item".to_string()],
+            })
+            .collect();
+        told.extend(
+            std::iter::from_fn(|| heard.try_recv().ok()).filter_map(|event| match event {
+                Event::Ended => Some("ended".to_string()),
+                Event::Stopped => Some("stopped".to_string()),
+                _ => None,
+            }),
+        );
+        (sent, told)
+    }
+
+    /// The start that follows a checkpoint's trigger in the control channel is still the
+    /// start: the stages after the source are told the watermark it resumes at.
+    #[test]
+    fn a_start_queued_behind_a_trigger_still_sends_the_watermark_it_resumes_at() {
+        let (source, _inbox) = KafkaSource::without_readers(10, 5_000, None);
+        let (sent, _) = drive(source, vec![Control::Trigger(1), Control::Start]);
+        assert_eq!(sent, ["barrier 1", "step 5000"]);
+    }
+
+    /// A source says it has stopped only when it will send nothing more but barriers: one
+    /// that was finished when it started has run its end first.
+    #[test]
+    fn a_finished_source_stopped_behind_a_trigger_ends_before_it_says_stopped() {
+        let (source, _inbox) = KafkaSource::without_readers(10, 5_000, Some(10));
+        let (sent, told) = drive(source, vec![Control::Trigger(1), Control::Start, Control::Stop]);
+        assert_eq!(told, ["ack 1", "ended", "stopped"]);
+        assert_eq!(sent, ["barrier 1", &format!("step {}", i64::MAX)]);
+    }
 }
