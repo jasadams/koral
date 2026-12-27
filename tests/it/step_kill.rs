@@ -407,6 +407,7 @@ macro_rules! reading {
 reading!(CALENDAR_READING, CALENDAR_ROWS, note_calendar_read);
 reading!(WINDOW_READING, WINDOW_ROWS, note_window_read);
 reading!(TWO_INSERT_READING, TWO_INSERT_ROWS, note_two_insert_read);
+reading!(RESTART_STOP_READING, RESTART_STOP_ROWS, note_restart_stop_read);
 
 /// Run the job in this process until it has read all of `input` its checkpoint does not
 /// cover, then stop it: a clean stop finishes every step those rows made due, and
@@ -659,6 +660,34 @@ async fn a_job_stopped_as_it_restarts_runs_the_step_a_later_stage_was_behind_on(
     assert!(
         !after.is_empty() && after.iter().all(|&watermark| watermark == new_day),
         "the clean stop did not checkpoint the join's step to {new_day}: {after:?}"
+    );
+
+    // And its rows are an uninterrupted run's. The snapshot holds only what a checkpoint
+    // committed, so it has the new day's counts only if the step ran and was kept.
+    let (again_input, again_output) = (topic("events"), topic("updates"));
+    create_topic(&again_input, 1).await;
+    create_topic(&again_output, 1).await;
+    let mut all = events(0, KEYS, D0 + HOUR);
+    all.push(("tick".to_string(), 0, D0 + DAY + 2 * HOUR));
+    produce(&client, &again_input, &all).await;
+    let again = tempfile::tempdir().unwrap();
+    run_to_rest(
+        &window_script(&again_input, &again_output),
+        again.path(),
+        &client,
+        &again_input,
+        RESTART_STOP_READING,
+    )
+    .await;
+    assert_keyed(
+        &keyed_table(&client, &output).await,
+        &keyed_table(&client, &again_output).await,
+        "the stopped job's rows",
+    );
+    assert_keyed(
+        &snapshot(dir.path()),
+        &snapshot(again.path()),
+        "the stopped job's snapshot",
     );
 }
 
