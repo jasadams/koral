@@ -94,7 +94,7 @@ fn config(dir: &Path) -> koral::JobConfig {
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Set in the test process when the child says it took its first batch.
+/// Set in the test process when the parked-restart child asks for day 2.
 static CHILD_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set in the test process when an `a_job_killed_at_every_point...` child says it took its first batch.
 static JOB_CHILD_PARKED: AtomicBool = AtomicBool::new(false);
@@ -184,7 +184,8 @@ fn wait_for_the_kill(point: &str) -> anyhow::Result<()> {
         COMMITTED_BATCHES.store(ready, Ordering::SeqCst);
     }
     let at = std::env::var(KILL_AT).unwrap_or_default();
-    // A restart test feeds input once the job has taken its first batch: say so.
+    // A restart test feeds input once the job has taken its first batch, or at
+    // "parked-stashed" once both partition sources have sent their first barriers: say so.
     let feed_now = if at == "parked-stashed" {
         hold_for_day_two(point)
     } else {
