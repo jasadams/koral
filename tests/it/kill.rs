@@ -94,10 +94,14 @@ fn config(dir: &Path) -> koral::JobConfig {
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Set in the test process when the child says it took its first batch.
+/// Set in the test process when the parked-restart child asks for day 2.
 static CHILD_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set in the test process when an `a_job_killed_at_every_point...` child says it took its first batch.
 static JOB_CHILD_PARKED: AtomicBool = AtomicBool::new(false);
+/// Batches taken by the source instances of a two-partition input, by instance index.
+static BATCHES_TAKEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Which of those instances have cut a checkpoint, a bit each.
+static PARTITIONS_CUT: AtomicU64 = AtomicU64::new(0);
 /// Source instances that took a batch not yet cut into a checkpoint, by instance index.
 static PENDING_BATCHES: AtomicU64 = AtomicU64::new(0);
 /// Source instances whose batch has been included in a checkpoint that committed, by
@@ -111,6 +115,45 @@ static COMMITTED_BATCHES: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 fn source_instance_of(name: &str) -> Option<u32> {
     let (_, index) = name.rsplit_once('@')?;
     index.parse().ok()
+}
+
+/// What the child killed at "parked-stashed" does for day 2 of both partitions to be read
+/// ahead beside day 1's step. A checkpoint that queues input pauses the sources until it has
+/// run, so both partitions' sources must send day 2 before any stage can cut:
+///
+/// - they wait for each other with day 1's batch, so no checkpoint is triggered before both
+///   have it;
+/// - instance 2, which owns no partition, holds its barrier back, so no stage can cut, until
+///   both have taken day 2;
+/// - the test produces day 2 once both have sent their barriers, so it comes behind them.
+///
+/// Returns true when the test is to produce it.
+fn hold_for_day_two(point: &str) -> bool {
+    let Some(instance) = std::thread::current().name().and_then(source_instance_of) else {
+        return false;
+    };
+    let wait_until = |reached: fn(u64, u64) -> bool| {
+        while !reached(
+            BATCHES_TAKEN[0].load(Ordering::SeqCst),
+            BATCHES_TAKEN[1].load(Ordering::SeqCst),
+        ) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    match (point, instance) {
+        ("batch", 0 | 1) => {
+            if BATCHES_TAKEN[instance as usize].fetch_add(1, Ordering::SeqCst) == 0 {
+                wait_until(|a, b| a >= 1 && b >= 1);
+            }
+        }
+        ("source-barrier", 2) => wait_until(|a, b| a >= 2 && b >= 2),
+        ("source-cut", 0 | 1) => {
+            let bit = 1_u64 << instance;
+            return PARTITIONS_CUT.fetch_or(bit, Ordering::SeqCst) | bit == 0b11;
+        }
+        _ => {}
+    }
+    false
 }
 
 /// The child's hook: at the point `KORAL_KILL_AT` names, say so and wait for the kill.
@@ -140,11 +183,17 @@ fn wait_for_the_kill(point: &str) -> anyhow::Result<()> {
         let ready = INCLUDED_BATCHES.load(Ordering::SeqCst) & 0b11 == 0b11;
         COMMITTED_BATCHES.store(ready, Ordering::SeqCst);
     }
-    // A restart test feeds input once the job has taken its first batch: say so.
-    if point == "batch" && std::env::var_os(CHILD_FEED).is_some() && !FED.swap(true, Ordering::SeqCst) {
+    let at = std::env::var(KILL_AT).unwrap_or_default();
+    // A restart test feeds input once the job has taken its first batch, or at
+    // "parked-stashed" once both partition sources have sent their first barriers: say so.
+    let feed_now = if at == "parked-stashed" {
+        hold_for_day_two(point)
+    } else {
+        point == "batch"
+    };
+    if feed_now && std::env::var_os(CHILD_FEED).is_some() && !FED.swap(true, Ordering::SeqCst) {
         println!("\nSEEN batch");
     }
-    let at = std::env::var(KILL_AT).unwrap_or_default();
     // A test that names a stage waits for that stage's parked step only.
     let stage = std::env::var(KILL_STAGE).ok();
     let parked = |what: &str| {
@@ -911,12 +960,13 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
     let feeder = {
         let (client, input, fed) = (Client::new(&broker()), input.clone(), fed.clone());
         tokio::spawn(async move {
-            // Wait until the child has taken its first batch (day 1), so that day 2 arrives
-            // while the step that day 1's tick makes due runs.
+            // Wait until the child's partition sources have sent their first barriers behind
+            // day 1, so that day 2 comes behind them and is read ahead (see
+            // `hold_for_day_two`).
             let started = Instant::now();
             while !CHILD_PARKED.load(Ordering::SeqCst) {
                 if started.elapsed() >= KILL_TEST_HANG_GUARD {
-                    panic!("hang guard: the child took no first batch");
+                    panic!("hang guard: the child asked for no day 2");
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

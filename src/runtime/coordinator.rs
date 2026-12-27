@@ -340,7 +340,8 @@ impl Coordinator {
         let mut last = Instant::now();
         let mut ended = 0usize;
         let mut finishing = false;
-        let mut forced_checkpoint = false;
+        // A checkpoint was triggered after every source had stopped.
+        let mut closing = false;
         let mut stop_seen = *stop.borrow();
         // Source instances that have said they take no more input.
         let mut stopped = 0usize;
@@ -389,17 +390,20 @@ impl Coordinator {
             if inflight.is_none() && committing.is_none() {
                 let early = flags.early.load(Ordering::Acquire);
                 let due = last.elapsed() >= interval || early;
-                // A recovery-only run always ends with a checkpoint at the stored
-                // parallelism, even when nothing new is dirty.
-                let force = self.recover_only && !forced_checkpoint && quiet;
                 // Once the job is finishing only an instance that asks (a step over its cache
                 // share, waiting for a checkpoint with input blocked behind it) gets one
-                // before the last, which waits for every source to stop.
-                if (quiet && (force || dirty || unfinished)) || ((!finishing || early) && dirty && due) {
+                // before those that close the job, which wait for every source to stop.
+                //
+                // The job ends only when a checkpoint triggered after that has committed
+                // with nothing left dirty or unfinished, whether or not anything was marked:
+                // a message may still be unread or its step running with no mark yet. A
+                // checkpoint's barrier travels behind everything sent before it, so every
+                // instance runs all of that before it cuts, and one with a step still to
+                // finish then says so and gets another. A recovery-only run so also ends
+                // with a checkpoint at the stored parallelism.
+                if (quiet && (!closing || dirty || unfinished)) || ((!finishing || early) && dirty && due) {
                     epoch += 1;
-                    if force {
-                        forced_checkpoint = true;
-                    }
+                    closing |= quiet;
                     flags.dirty.store(false, Ordering::Release);
                     flags.early.store(false, Ordering::Release);
                     flags.pending.store(epoch, Ordering::Release);
@@ -670,6 +674,7 @@ fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Ack;
 
     /// Whatever ends an instance's thread, the coordinator hears of it as its exit.
     #[tokio::test]
@@ -712,6 +717,127 @@ mod tests {
             vec![
                 ("window/0.0/1/format".to_string(), b"4".to_vec()),
                 ("window/0.0/1/arrivals".to_string(), 7i64.to_le_bytes().to_vec()),
+            ]
+        );
+    }
+
+    /// Run a job that is told to stop as it starts, with the test playing its one source and
+    /// one keyed instance, and return the controls each was sent. `marked` says the job
+    /// has work marked and asks for its checkpoint early before anything has started.
+    async fn controls_of_a_job_stopped_as_it_starts(marked: bool) -> [Vec<String>; 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), &Default::default()).unwrap());
+        let (events, heard) = tokio::sync::mpsc::unbounded_channel();
+        let (source, source_controls) = crossbeam_channel::unbounded();
+        let (keyed, keyed_controls) = crossbeam_channel::unbounded();
+        let mut parts = [store.part("source"), store.part("keyed")];
+        let instances = std::thread::spawn(move || {
+            let mut told = [Vec::new(), Vec::new()];
+            let receivers = [source_controls, keyed_controls];
+            let mut left = 0;
+            while left < 2 {
+                let mut select = crossbeam_channel::Select::new();
+                for receiver in &receivers {
+                    select.recv(receiver);
+                }
+                let operation = select.select();
+                let id = operation.index();
+                let control = operation.recv(&receivers[id]).expect("the coordinator is there");
+                let (name, event) = match control {
+                    Control::Reemit(_) => ("reemit".to_string(), Some(Event::Reemitted)),
+                    Control::Drain(_) => ("drain".to_string(), Some(Event::Drained)),
+                    Control::Start => ("start".to_string(), None),
+                    Control::Stop => ("stop".to_string(), Some(Event::Stopped)),
+                    Control::Trigger(epoch) => {
+                        let ack = Ack {
+                            epoch,
+                            frozen: parts[id].freeze(epoch),
+                            meta: Vec::new(),
+                            removed: Vec::new(),
+                            unfinished: false,
+                            stashed: false,
+                            parked: None,
+                            positions: Vec::new(),
+                        };
+                        (format!("trigger {epoch}"), Some(Event::Ack(Box::new(ack))))
+                    }
+                    Control::Complete(epoch) => {
+                        parts[id].complete(epoch).expect("the epoch completes");
+                        (format!("complete {epoch}"), None)
+                    }
+                    Control::Resume => ("resume".to_string(), None),
+                    Control::Shutdown => {
+                        left += 1;
+                        ("shutdown".to_string(), Some(Event::Exited(id, Ok(Report::default()))))
+                    }
+                };
+                told[id].push(name);
+                if let Some(event) = event {
+                    events.send(event).expect("the coordinator listens");
+                }
+            }
+            told
+        });
+        let mut coordinator = Coordinator {
+            controls: vec![source, keyed],
+            names: vec!["source".to_string(), "keyed".to_string()],
+            events: heard,
+            exited: vec![false; 2],
+            reports: Vec::new(),
+            source_ids: vec![0],
+            keyed_ids: vec![1],
+            parallelism: 1,
+            recover_only: false,
+        };
+        let flags = Arc::new(Flags::default());
+        flags.dirty.store(marked, Ordering::Release);
+        flags.early.store(marked, Ordering::Release);
+        let (_stop, mut stopped) = watch::channel(true);
+        let mut running = Running {
+            cancel: None,
+            sinks: Vec::new(),
+            threads: Vec::new(),
+            commits: Vec::new(),
+        };
+        let job = Drive {
+            store: &store,
+            flags: &flags,
+            interval: Duration::from_secs(3600),
+            hook: None,
+        };
+        coordinator
+            .drive(&job, &mut stopped, &mut running, BTreeMap::new(), BTreeMap::new())
+            .await
+            .unwrap();
+        running.join();
+        instances.join().unwrap()
+    }
+
+    /// A source's message sent before it stopped may still be unread when nothing is
+    /// marked for a checkpoint, so the job takes one triggered after the sources stopped
+    /// before it lets any instance leave.
+    #[tokio::test]
+    async fn a_stopped_job_commits_a_checkpoint_before_it_shuts_down_though_nothing_is_marked() {
+        let [source, keyed] = controls_of_a_job_stopped_as_it_starts(false).await;
+        assert_eq!(source, ["start", "stop", "trigger 1", "complete 1", "shutdown"]);
+        assert_eq!(keyed, ["reemit", "drain", "trigger 1", "complete 1", "shutdown"]);
+    }
+
+    /// A checkpoint triggered before the sources stopped is not the one that closes the
+    /// job: what a source sent afterwards is behind no barrier of it.
+    #[tokio::test]
+    async fn a_checkpoint_triggered_before_the_sources_stopped_does_not_close_the_job() {
+        let [_, keyed] = controls_of_a_job_stopped_as_it_starts(true).await;
+        assert_eq!(
+            keyed,
+            [
+                "reemit",
+                "drain",
+                "trigger 1",
+                "complete 1",
+                "trigger 2",
+                "complete 2",
+                "shutdown"
             ]
         );
     }

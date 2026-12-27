@@ -334,13 +334,12 @@ fn snapshot(dir: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The checkpoint's own watermark of the job's stages
-/// (`watermarks/<insert>/<stage>/<instance>`): the highest, which the start-up drain
-/// advances to and a parked key's due time is at or below.
-fn checkpoint_watermark(dir: &Path) -> Option<i64> {
+/// The watermarks a checkpoint stored for the stages of the keys under `prefix`
+/// (`watermarks/<insert>/<stage>/<instance>`).
+fn stored_watermarks(dir: &Path, prefix: &str) -> Vec<i64> {
     let store = StateStore::open(dir).unwrap();
     store
-        .meta_keys("watermarks/0.0/")
+        .meta_keys(prefix)
         .unwrap()
         .iter()
         // The stage's watermark, not the one its channels stood at (which input read ahead
@@ -350,7 +349,13 @@ fn checkpoint_watermark(dir: &Path) -> Option<i64> {
             let bytes = store.meta(key).unwrap()?;
             serde_json::from_slice::<Option<i64>>(&bytes).unwrap()
         })
-        .max()
+        .collect()
+}
+
+/// The checkpoint's own watermark of the job's stages: the highest, which the start-up
+/// drain advances to and a parked key's due time is at or below.
+fn checkpoint_watermark(dir: &Path) -> Option<i64> {
+    stored_watermarks(dir, "watermarks/0.0/").into_iter().max()
 }
 
 /// The unfinished work a killed run's store holds at a step to `watermark`: due keys at
@@ -402,6 +407,7 @@ macro_rules! reading {
 reading!(CALENDAR_READING, CALENDAR_ROWS, note_calendar_read);
 reading!(WINDOW_READING, WINDOW_ROWS, note_window_read);
 reading!(TWO_INSERT_READING, TWO_INSERT_ROWS, note_two_insert_read);
+reading!(RESTART_STOP_READING, RESTART_STOP_ROWS, note_restart_stop_read);
 
 /// Run the job in this process until it has read all of `input` its checkpoint does not
 /// cover, then stop it: a clean stop finishes every step those rows made due, and
@@ -590,6 +596,99 @@ async fn a_step_killed_mid_way_or_during_its_restart_ends_with_an_uninterrupted_
         return;
     }
     step_kill_rounds("one", calendar_script, "the calendar job's rows", CALENDAR_READING).await;
+}
+
+/// Fails the job once the window stage's checkpoint inside its step has committed, which
+/// leaves the store a kill at that moment would.
+fn fail_at_the_window_stage_s_parked_commit(point: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        point != "parked-committed:INSERT 0.0 stage 1 @0",
+        "the test's failure after the window stage's parked commit"
+    );
+    Ok(())
+}
+
+/// A restart can leave a later stage behind the sources with nothing marked for a
+/// checkpoint: the window stage was cut after its step's last chunk, so it resumes with no
+/// work, and only the sources' first watermark moves the join on, by a day for every key.
+/// Stopped at once, the job still runs that step and checkpoints it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_stopped_as_it_restarts_runs_the_step_a_later_stage_was_behind_on() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("updates"));
+    create_topic(&input, 1).await;
+    create_topic(&output, 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = window_script(&input, &output);
+    produce(&client, &input, &events(0, KEYS, D0 + HOUR)).await;
+    run_until(&script, dir.path(), &client, &output, KEYS as i64).await;
+    produce(&client, &input, &[("tick".to_string(), 0, D0 + DAY + 2 * HOUR)]).await;
+
+    // One chunk holds every due window, so the window stage parks with nothing left to do.
+    let config = |hook| koral::JobConfig {
+        state_dir: dir.path().to_path_buf(),
+        checkpoint_interval: INTERVAL,
+        state_store: Default::default(),
+        group_cache: CACHE,
+        cores: crate::kafka::test_cores(),
+        chunk_keys: KEYS,
+        channel_capacity: 2,
+        hook,
+    };
+    let job = koral::plan(&script).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let failed = koral::run(job, &config(Some(fail_at_the_window_stage_s_parked_commit)), stopped)
+        .await
+        .expect_err("the hook fails the job");
+    assert!(format!("{failed:#}").contains("the test's failure"), "{failed:#}");
+    // The join may have logged and sent rows before the failure reached it. A restart
+    // re-sends them and removes the logs before anything else; a kill just then leaves
+    // this store.
+    StateStore::open(dir.path()).unwrap().clear_written().unwrap();
+    let new_day = checkpoint_watermark(dir.path()).expect("the window stage's watermark");
+    let behind = stored_watermarks(dir.path(), "watermarks/0.0/2/");
+    assert!(
+        !behind.is_empty() && behind.iter().all(|&watermark| watermark < new_day),
+        "the join is not behind {new_day}: {behind:?}"
+    );
+
+    let job = koral::plan(&script).await.unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(true);
+    koral::run(job, &config(None), stopped).await.unwrap();
+
+    let after = stored_watermarks(dir.path(), "watermarks/0.0/2/");
+    assert!(
+        !after.is_empty() && after.iter().all(|&watermark| watermark == new_day),
+        "the clean stop did not checkpoint the join's step to {new_day}: {after:?}"
+    );
+
+    // And its rows are an uninterrupted run's. The snapshot holds only what a checkpoint
+    // committed, so it has the new day's counts only if the step ran and was kept.
+    let (again_input, again_output) = (topic("events"), topic("updates"));
+    create_topic(&again_input, 1).await;
+    create_topic(&again_output, 1).await;
+    let mut all = events(0, KEYS, D0 + HOUR);
+    all.push(("tick".to_string(), 0, D0 + DAY + 2 * HOUR));
+    produce(&client, &again_input, &all).await;
+    let again = tempfile::tempdir().unwrap();
+    run_to_rest(
+        &window_script(&again_input, &again_output),
+        again.path(),
+        &client,
+        &again_input,
+        RESTART_STOP_READING,
+    )
+    .await;
+    assert_keyed(
+        &keyed_table(&client, &output).await,
+        &keyed_table(&client, &again_output).await,
+        "the stopped job's rows",
+    );
+    assert_keyed(
+        &snapshot(dir.path()),
+        &snapshot(again.path()),
+        "the stopped job's snapshot",
+    );
 }
 
 /// The same kills with a session window side: the closed sessions are window work of an

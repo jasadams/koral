@@ -89,7 +89,8 @@ pub(crate) enum Event {
     Ack(Box<Ack>),
     /// A source instance has read everything it will read.
     Ended,
-    /// A source instance was told to stop: it takes no more input.
+    /// A source instance was told to stop: it takes no more input, and will send the
+    /// stages after it nothing but barriers, which the job's closing checkpoint relies on.
     Stopped,
     /// An operator is over its cache share: checkpoint soon.
     Early,
