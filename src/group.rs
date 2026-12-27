@@ -803,8 +803,7 @@ pub struct GroupAggregate {
     routing: Option<Vec<usize>>,
     /// Its stage runs at several instances, which rows are sent to by key.
     shared: bool,
-    /// For a GROUP BY over changes: the expressions of its keys and aggregates that call
-    /// `random()` or `uuid()`, which the GROUP BY below works out and keeps in its row
+    /// For a GROUP BY over changes: its keys that call `random()` or `uuid()`, which the GROUP BY below works out and keeps in its row
     /// ([`Self::drawn`]).
     drawn: Vec<Arc<dyn PhysicalExpr>>,
     /// The groups of the last rows returned, in order, until they are settled.
@@ -989,8 +988,8 @@ impl GroupAggregate {
 
     /// Say which expressions over the rows of the GROUP BY below that one works out for
     /// this one: it appends their values to each row it sends, and keeps them in its
-    /// last-sent row, so the row a change replaces is counted out of the group and
-    /// totals it was counted into. A value is drawn again when the GROUP BY below
+    /// last-sent row, so the row a change replaces is counted out of the group it was
+    /// counted into. A value is drawn again when the GROUP BY below
     /// evaluates the row again, as for the same call in a view between the two.
     pub(crate) fn set_drawn(&mut self, drawn: Vec<Arc<dyn PhysicalExpr>>) {
         self.drawn = drawn;

@@ -82,8 +82,8 @@ const ARRIVAL_ORDERED: &str = "\naggregates ordered by arrival last";
 /// version (whose collections and unordered `NTH_VALUE` were not ordered by arrival).
 const NTH_VALUE_ORDERED: &str = "\nNTH_VALUE ordered: arrival last";
 
-/// The line in the definition of a GROUP BY over changes whose keys or aggregates call
-/// `random()` or `uuid()`: the GROUP BY below keeps their values in its last-sent rows
+/// The line in the definition of a GROUP BY over changes whose keys call `random()` or
+/// `uuid()`: the GROUP BY below keeps their values in its last-sent rows
 /// ([`GroupAggregate::set_drawn`]). State stored without it counted rows out of groups
 /// they were never counted into.
 const DRAWN: &str = "\nrandom values kept with the rows below";
@@ -268,8 +268,8 @@ fn with_drawn(rows: &Rows, drawn: &[Arc<dyn PhysicalExpr>]) -> Result<RecordBatc
     )?)
 }
 
-/// The expressions of a GROUP BY over changes that call `random()` or `uuid()`, and its
-/// input with a column for each, which its keys and aggregates then read.
+/// The keys of a GROUP BY over changes that call `random()` or `uuid()`, and its input
+/// with a column for each, which the keys then are.
 struct Drawn {
     schema: DFSchema,
     exprs: Vec<Expr>,
@@ -293,31 +293,6 @@ impl Drawn {
         self.schema = self.schema.join(&DFSchema::try_from(Schema::new(vec![field]))?)?;
         self.exprs.push(expr.clone());
         Ok(Expr::Column(datafusion::common::Column::from_name(name)))
-    }
-
-    /// The aggregate `expr` reading the columns for what it computes from each row.
-    fn aggregate(&mut self, expr: &Expr) -> Result<Expr> {
-        Ok(match expr {
-            Expr::Alias(alias) => {
-                let mut alias = alias.clone();
-                *alias.expr = self.aggregate(&alias.expr)?;
-                Expr::Alias(alias)
-            }
-            Expr::AggregateFunction(function) => {
-                let mut function = function.clone();
-                for arg in &mut function.params.args {
-                    *arg = self.key(arg)?;
-                }
-                if let Some(filter) = &mut function.params.filter {
-                    **filter = self.key(filter)?;
-                }
-                for sort in &mut function.params.order_by {
-                    sort.expr = self.key(&sort.expr)?;
-                }
-                Expr::AggregateFunction(function)
-            }
-            other => other.clone(),
-        })
     }
 }
 
@@ -4670,19 +4645,15 @@ impl Builder<'_> {
         let mut key_types = Vec::new();
         // The rows have no event time, so nothing is compiled against one.
         let event_time = std::mem::replace(&mut self.event_time, false);
-        // A row that changes is counted out of the group and totals it was counted into,
-        // so what calls random() or uuid() is worked out once, by the GROUP BY below, and
-        // read here as a column of its rows.
+        // A row that changes is counted out of the group it was counted into, so a key
+        // that calls random() or uuid() is worked out once, by the GROUP BY below, and
+        // read here as a column of its rows. (An aggregate that calls them evaluates its
+        // groups again from their members, so it takes nothing away: `Retract::of`.)
         let mut drawn = Drawn::new(input);
         let group_exprs = aggregate
             .group_expr
             .iter()
             .map(|expr| drawn.key(expr))
-            .collect::<Result<Vec<_>>>()?;
-        let aggr_exprs = aggregate
-            .aggr_expr
-            .iter()
-            .map(|expr| drawn.aggregate(expr))
             .collect::<Result<Vec<_>>>()?;
         let drawn_exprs = drawn
             .exprs
@@ -4704,10 +4675,10 @@ impl Builder<'_> {
         if keys.is_empty() {
             bail!("a continuously updated GROUP BY needs at least one key, which keys its output");
         }
-        for expr in &aggr_exprs {
+        for expr in &aggregate.aggr_expr {
             crate::json::check(expr)?;
         }
-        let aggregates = window::Aggregates::compile(self.state, &aggr_exprs, input, false)?;
+        let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input, false)?;
         self.event_time = event_time;
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
         let mut group = GroupAggregate::over_changes(keys, key_types, aggregates, schema, CACHE_GROUPS)?;
