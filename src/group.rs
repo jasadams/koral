@@ -822,8 +822,8 @@ pub struct GroupAggregate {
     routing: Option<Vec<usize>>,
     /// Its stage runs at several instances, which rows are sent to by key.
     shared: bool,
-    /// For a GROUP BY over changes: its keys that call `random()` or `uuid()`, which the GROUP BY below works out and keeps in its row
-    /// ([`Self::drawn`]).
+    /// For a GROUP BY over changes: its keys that call `random()` or `uuid()`, which the GROUP BY below
+    /// works out and keeps in its row ([`Self::drawn`]).
     drawn: Vec<Arc<dyn PhysicalExpr>>,
     /// The groups of the last rows returned, in order, until they are settled.
     pending: Vec<u32>,
@@ -2031,12 +2031,10 @@ fn clock_values(value: &Arc<dyn PhysicalExpr>, in_days: bool, batch: &RecordBatc
 mod tests {
     //! Koral's own aggregates against DataFusion's accumulators, on random inputs.
     use super::*;
-
     use datafusion::arrow::array::{
         BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, TimestampMillisecondArray,
         UInt32Array, UInt64Array,
     };
-
     use datafusion::datasource::MemTable;
     use datafusion::logical_expr::LogicalPlan;
     use datafusion::prelude::SessionContext;
