@@ -708,6 +708,18 @@ impl Router {
         Ok((columns, rows))
     }
 
+    /// [`Self::columns_of`] worked out only for the rows `of` selects; NULL for the rest.
+    fn columns_where(&self, batch: &RecordBatch, of: &BooleanArray) -> Result<Vec<ArrayRef>> {
+        self.keys
+            .iter()
+            .zip(&self.key_types)
+            .map(|(key, ty)| {
+                let value = key.evaluate_selection(batch, of)?;
+                Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
+            })
+            .collect()
+    }
+
     /// The key columns of `batch`'s rows, in key order and the keys' types.
     pub fn columns_of(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
         self.keys
@@ -732,8 +744,11 @@ impl Router {
     /// group's owner. Any other change goes whole to the owner of its group. Returns each
     /// owner's changes and how many changes were halved.
     pub fn split_updates(&self, updates: Updates, owners: usize) -> Result<(Vec<Updates>, usize)> {
-        let new_columns = self.columns_of(&updates.new)?;
-        let old_columns = self.columns_of(&updates.old)?;
+        // Only the rows a change has: the new row of one that removes its key is the one a
+        // condition refused, and the old row of a new key is nothing.
+        let present = datafusion::arrow::compute::not(&updates.deleted)?;
+        let new_columns = self.columns_where(&updates.new, &present)?;
+        let old_columns = self.columns_where(&updates.old, &updates.had_old)?;
         let new_groups = self.groups_of_keys(&new_columns)?;
         let old_groups = self.groups_of_keys(&old_columns)?;
         let new_owner: Vec<usize> = new_groups
@@ -2012,6 +2027,48 @@ fn clock_values(value: &Arc<dyn PhysicalExpr>, in_days: bool, batch: &RecordBatc
 mod tests {
     //! Koral's own aggregates against DataFusion's accumulators, on random inputs.
     use super::*;
+
+    /// A change's key is worked out only on the rows the change has: not on the row a
+    /// condition removed, nor on the missing old row of a new key.
+    #[test]
+    fn a_split_change_works_out_no_key_for_a_row_it_does_not_have() {
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        let schema = Schema::new(vec![Field::new("n", DataType::Int64, true)]);
+        // 100 / (n - 2), where the removed row and the missing old one have n = 2.
+        let divisor = binary(
+            col("n", &schema).unwrap(),
+            datafusion::logical_expr::Operator::Minus,
+            lit(2_i64),
+            &schema,
+        )
+        .unwrap();
+        let key = binary(
+            lit(100_i64),
+            datafusion::logical_expr::Operator::Divide,
+            divisor,
+            &schema,
+        )
+        .unwrap();
+        let router = Router::new(vec![key], vec![DataType::Int64], vec![0]);
+        let rows = |values: Vec<Option<i64>>| {
+            RecordBatch::try_new(
+                std::sync::Arc::new(schema.clone()),
+                vec![std::sync::Arc::new(Int64Array::from(values)) as ArrayRef],
+            )
+            .unwrap()
+        };
+        // One key removed (its new row is the one the condition refused), one new.
+        let updates = Updates {
+            keys: vec![Key::from(b"a".as_slice()), Key::from(b"b".as_slice())],
+            new: rows(vec![Some(2), Some(7)]),
+            deleted: BooleanArray::from(vec![true, false]),
+            old: rows(vec![Some(3), Some(2)]),
+            had_old: BooleanArray::from(vec![true, false]),
+            times: Int64Array::from(vec![0, 0]),
+        };
+        let (split, _) = router.split_updates(updates, 4).unwrap();
+        assert_eq!(split.iter().map(Updates::len).sum::<usize>(), 2);
+    }
     use datafusion::arrow::array::{
         BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, TimestampMillisecondArray,
         UInt32Array, UInt64Array,
