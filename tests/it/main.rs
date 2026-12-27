@@ -34,6 +34,7 @@ mod step_kill;
 mod steps;
 mod volatile_keys;
 mod window_batching;
+mod window_cores;
 mod window_state;
 mod windows;
 
