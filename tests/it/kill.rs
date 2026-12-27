@@ -98,6 +98,8 @@ static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 static CHILD_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set in the test process when an `a_job_killed_at_every_point...` child says it took its first batch.
 static JOB_CHILD_PARKED: AtomicBool = AtomicBool::new(false);
+/// Batches taken by the source instances of a two-partition input, by instance index.
+static BATCHES_TAKEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Source instances that took a batch not yet cut into a checkpoint, by instance index.
 static PENDING_BATCHES: AtomicU64 = AtomicU64::new(0);
 /// Source instances whose batch has been included in a checkpoint that committed, by
@@ -145,6 +147,21 @@ fn wait_for_the_kill(point: &str) -> anyhow::Result<()> {
         println!("\nSEEN batch");
     }
     let at = std::env::var(KILL_AT).unwrap_or_default();
+    // The kill at "parked-stashed" needs day 2 behind day 1's step, so the sources must take
+    // it before anything pauses them: an instance that queued input at a checkpoint does, until
+    // it has run that input, any step in it included. No instance cuts a checkpoint before
+    // partition 1's source sends its barrier, so that source is held on day 1's batch until
+    // partition 0's has taken day 2, which the test produces once it hears of a first batch.
+    if at == "parked-stashed"
+        && point == "batch"
+        && let Some(instance) = std::thread::current().name().and_then(source_instance_of)
+        && BATCHES_TAKEN[instance as usize].fetch_add(1, Ordering::SeqCst) == 0
+        && instance == 1
+    {
+        while BATCHES_TAKEN[0].load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     // A test that names a stage waits for that stage's parked step only.
     let stage = std::env::var(KILL_STAGE).ok();
     let parked = |what: &str| {
@@ -911,8 +928,9 @@ async fn late_rows_behind_what_a_killed_step_read_ahead_are_late_after_the_resta
     let feeder = {
         let (client, input, fed) = (Client::new(&broker()), input.clone(), fed.clone());
         tokio::spawn(async move {
-            // Wait until the child has taken its first batch (day 1), so that day 2 arrives
-            // while the step that day 1's tick makes due runs.
+            // Wait until the child has taken its first batch (day 1), so that day 2 is input
+            // of its own, behind the step that day 1's tick makes due (the child's hook holds
+            // the checkpoints off until it has been taken).
             let started = Instant::now();
             while !CHILD_PARKED.load(Ordering::SeqCst) {
                 if started.elapsed() >= KILL_TEST_HANG_GUARD {
