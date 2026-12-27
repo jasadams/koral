@@ -1292,17 +1292,17 @@ async fn the_first_side_s_key_column_is_suggested_for_a_side_s() {
 }
 
 /// The job of the ticket, run against the broker.
-mod not_null {
+pub(crate) mod not_null {
     use crate::kafka::{broker, config, create_topic, read_all, topic};
     use bytes::Bytes;
     use koral::kafka::{Client, Record};
     use std::time::Duration;
 
-    const EVENTS: usize = 4_000;
+    pub(crate) const EVENTS: usize = 4_000;
     const D0: i64 = 1_796_860_800_000;
     /// Which side's rows reach the join first is a race of two threads, which a run in
     /// ten lost when this was found.
-    const RUNS: usize = 20;
+    pub(crate) const RUNS: usize = 20;
 
     fn job(input: &str, output: &str, not_null: &str, select: &str) -> String {
         let b = broker();
@@ -1322,7 +1322,7 @@ mod not_null {
         )
     }
 
-    async fn run(script: &str) -> koral::Result<koral::JobReport> {
+    pub(crate) async fn run(script: &str) -> koral::Result<koral::JobReport> {
         let dir = tempfile::tempdir().unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         let job = koral::plan(script).await?;
@@ -1334,8 +1334,9 @@ mod not_null {
         .expect("bounded job should finish")
     }
 
-    async fn input(client: &Client) -> String {
-        let input = topic("join-not-null-in");
+    /// A topic of [`EVENTS`] events of one key, a second apart.
+    pub(crate) async fn input(client: &Client, name: &str) -> String {
+        let input = topic(name);
         create_topic(&input, 1).await;
         let records: Vec<Record> = (0..EVENTS)
             .map(|i| Record {
@@ -1355,7 +1356,7 @@ mod not_null {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_left_join_is_refused_before_the_job_starts() {
         let client = Client::new(&broker());
-        let input = input(&client).await;
+        let input = input(&client, "join-not-null-in").await;
         let out = topic("join-not-null-refused");
         create_topic(&out, 1).await;
         let script = job(
@@ -1380,7 +1381,7 @@ mod not_null {
     #[tokio::test(flavor = "multi_thread")]
     async fn inner_join_a_default_and_a_nullable_column_run_whichever_side_arrives_first() {
         let client = Client::new(&broker());
-        let input = input(&client).await;
+        let input = input(&client, "join-not-null-in").await;
         for (name, not_null, select) in [
             (
                 "inner",

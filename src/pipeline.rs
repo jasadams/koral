@@ -51,7 +51,7 @@ use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, take};
 use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::row::{RowConverter, SortField};
-use datafusion::common::{DFSchema, NullHandling, ScalarValue};
+use datafusion::common::{DFSchema, DFSchemaRef, NullHandling, ScalarValue, TableReference};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
@@ -1421,6 +1421,54 @@ fn substitute(expr: &Expr, input: &DFSchema, defs: &[Expr]) -> datafusion::commo
             _ => Ok(Transformed::no(e)),
         })?
         .data)
+}
+
+/// The sides of a join of changing results, and where their columns come from.
+struct JoinSides<'a> {
+    sides: Sides,
+    join: &'a datafusion::logical_expr::Join,
+    plans: Vec<&'a LogicalPlan>,
+    /// For each side, where its columns end among all the sides' columns.
+    ends: Vec<usize>,
+    /// Each column of the join among all the sides' columns.
+    map: Vec<usize>,
+}
+
+impl JoinSides<'_> {
+    /// "r has", or "r and t have".
+    fn have(&self, missing: &[usize]) -> String {
+        let names: Vec<String> = missing.iter().map(|&s| side_name(self.plans[s])).collect();
+        format!(
+            "{} {}",
+            names.join(" and "),
+            if names.len() == 1 { "has" } else { "have" }
+        )
+    }
+
+    /// The first column of the join that `expr` reads from a missing side.
+    fn read_from(&self, expr: &Expr, missing: &[usize]) -> Result<Option<datafusion::common::Column>> {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        let mut read = None;
+        expr.apply(|e| {
+            if let Expr::Column(c) = e
+                && missing.contains(&self.sides.side_of[self.join.schema.index_of_column(c)?])
+            {
+                read = Some(c.clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(read)
+    }
+}
+
+/// What a default for a column read from a missing side also has to go around.
+fn around(function: Option<String>) -> String {
+    function.map_or(String::new(), |function| {
+        format!(
+            " (and around the whole of {function}, not only around a column: COALESCE({function}(...), <value>), since Koral cannot tell whether {function} gives NULL)"
+        )
+    })
 }
 
 /// The name a side of a join of changing results goes by in its query: the view it reads,
@@ -4612,11 +4660,8 @@ impl Builder<'_> {
         }
     }
 
-    /// Refuse a sink column declared NOT NULL that would be NULL while a LEFT joined side
-    /// of the join of changing results has no row for a key ([`crate::absence`]).
-    fn check_missing_sides(&self, plan: &LogicalPlan, sink: &TableDef) -> Result<()> {
-        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-        let (columns, join) = self.over_join(plan)?;
+    /// The sides of the join of changing results `join`, for [`crate::absence`].
+    fn join_sides<'a>(&self, join: &'a datafusion::logical_expr::Join) -> JoinSides<'a> {
         let chain = self.chain_of(join);
         let plans = side_plans(chain.first, &chain.nodes);
         let ends: Vec<usize> = plans
@@ -4644,53 +4689,223 @@ impl Builder<'_> {
                 .chain(chain.nodes.iter().map(|n| n.join_type == JoinType::Left))
                 .collect(),
         };
+        JoinSides {
+            sides,
+            join,
+            plans,
+            ends,
+            map: chain.map,
+        }
+    }
+
+    /// What to say about `column` of the join, read from a missing side, when it is the
+    /// join key: the first side's column of the same key.
+    fn key_hint(&self, of: &JoinSides<'_>, column: &datafusion::common::Column) -> Result<String> {
+        let at = of.join.schema.index_of_column(column)?;
+        let side = of.sides.side_of[at];
+        let own = of.map[at] - of.ends[side - 1];
+        // The side may list the key's columns in another order than the first side.
+        let order = self.join.as_ref().expect("built above").side_key_order(side);
+        let key = key_lineage(of.plans[side])[own]
+            .and_then(|own| order.iter().position(|&of_side| of_side == own))
+            .and_then(|key| key_lineage(of.plans[0]).iter().position(|&from| from == Some(key)))
+            .map(|i| of.plans[0].schema().columns()[i].flat_name());
+        Ok(key.map_or(String::new(), |key| {
+            format!(" {} is the join key: select {key} instead.", column.flat_name())
+        }))
+    }
+
+    /// Refuse a sink column declared NOT NULL that would be NULL while a LEFT joined side
+    /// of the join of changing results has no row for a key ([`crate::absence`]).
+    fn check_missing_sides(&self, plan: &LogicalPlan, sink: &TableDef) -> Result<()> {
+        let (columns, join) = self.over_join(plan)?;
+        let of = self.join_sides(join);
         for (column, target) in columns.iter().zip(sink.schema.fields()) {
             if target.is_nullable() {
                 continue;
             }
-            let Some(Refusal { missing, function }) = sides.null_without(column)? else {
+            let Some(Refusal { missing, function }) = of.sides.null_without(column)? else {
                 continue;
             };
-            let names: Vec<String> = missing.iter().map(|&s| side_name(plans[s])).collect();
-            // A column read from a missing side, to show a default with, and the first
-            // side's column of the same key, if it is one.
-            let mut read = None;
-            column.apply(|e| {
-                if let Expr::Column(c) = e
-                    && missing.contains(&sides.side_of[join.schema.index_of_column(c)?])
-                {
-                    read = Some(c.clone());
-                    return Ok(TreeNodeRecursion::Stop);
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            let read = read.expect("the expression reads a missing side");
-            let at = join.schema.index_of_column(&read)?;
-            let side = sides.side_of[at];
-            let own = chain.map[at] - ends[side - 1];
-            // The side may list the key's columns in another order than the first side.
-            let order = self.join.as_ref().expect("built above").side_key_order(side);
-            let key = key_lineage(plans[side])[own]
-                .and_then(|own| order.iter().position(|&of_side| of_side == own))
-                .and_then(|key| key_lineage(plans[0]).iter().position(|&from| from == Some(key)))
-                .map(|i| plans[0].schema().columns()[i].flat_name());
-            let key = key.map_or(String::new(), |key| {
-                format!(" {} is the join key: select {key} instead.", read.flat_name())
-            });
-            let around = function.map_or(String::new(), |function| {
-                format!(
-                    " (and around the whole of {function}, not only around a column: COALESCE({function}(...), <value>), since Koral cannot tell whether {function} gives NULL)"
-                )
-            });
+            let read = of
+                .read_from(column, &missing)?
+                .expect("the expression reads a missing side");
             bail!(
-                "INSERT INTO {}: column {} is NOT NULL, but it would be NULL while {} {} no row for a key, which can happen to a LEFT JOINed side of changing results at any time (it may arrive after the others).{key} Use INNER JOIN (a key is then left out until every side has it), give a default, for example COALESCE({}, <value>){around}, or drop NOT NULL from {}",
+                "INSERT INTO {}: column {} is NOT NULL, but it would be NULL while {} no row for a key, which can happen to a LEFT JOINed side of changing results at any time (it may arrive after the others).{} Use INNER JOIN (a key is then left out until every side has it), give a default, for example COALESCE({}, <value>){}, or drop NOT NULL from {}",
                 sink.name,
                 target.name(),
-                names.join(" and "),
-                if names.len() == 1 { "has" } else { "have" },
+                of.have(&missing),
+                self.key_hint(&of, &read)?,
                 read.flat_name(),
+                around(function),
                 target.name(),
             );
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_missing_sides`] for a MERGE of a join: refuse a WHEN clause that
+    /// would write NULL to a NOT NULL column of the target while a side has no row.
+    ///
+    /// What a clause writes is judged as a `CASE` over the conditions of the clauses that
+    /// are tried before it and its own, so a condition that rules the NULL out counts. Every
+    /// outcome that writes no value of this clause's stands as the target's own column,
+    /// which is NOT NULL: it is never NULL here.
+    fn check_merge_missing_sides(&self, merge: &MergeDef) -> Result<()> {
+        use datafusion::logical_expr::simplify::SimplifyContext;
+        use datafusion::logical_expr::{Case, lit};
+        use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+
+        let target = &merge.target;
+        if target.schema.fields().iter().all(|f| f.is_nullable()) {
+            return Ok(());
+        }
+        let (columns, join) = self.over_join(&merge.source_plan)?;
+        let mut of = self.join_sides(join);
+        // The target's columns are added as columns of the first side, which is never
+        // missing, under a qualifier of their own, apart from the sides' names.
+        let qualifier = TableReference::bare("koral$target");
+        let joined = of.sides.schema.clone();
+        let of_target = target
+            .schema
+            .fields()
+            .iter()
+            .map(|f| (Some(qualifier.clone()), f.clone()));
+        let fields: Vec<_> = joined
+            .iter()
+            .map(|(q, f)| (q.cloned(), f.clone()))
+            .chain(of_target)
+            .collect();
+        let schema: DFSchemaRef = Arc::new(DFSchema::new_with_metadata(fields, joined.metadata().clone())?);
+        of.sides.schema = schema.clone();
+        of.sides.side_of.extend(target.schema.fields().iter().map(|_| 0));
+        of.sides
+            .nullable
+            .extend(target.schema.fields().iter().map(|f| f.is_nullable()));
+
+        // To simplify over: every target column may be NULL, as where no row matches.
+        let loose: Vec<_> = schema
+            .iter()
+            .enumerate()
+            .map(|(i, (q, f))| {
+                let nullable = i >= joined.fields().len() || f.is_nullable();
+                (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(nullable)))
+            })
+            .collect();
+        let loose: DFSchemaRef = Arc::new(DFSchema::new_with_metadata(loose, joined.metadata().clone())?);
+        let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(loose).build());
+        // What a clause's columns stand for over the combined rows: the source's are the
+        // view's, then the target's as stored where a row matches and NULL where none does.
+        let target_start = merge.combined.fields().len() - target.schema.fields().len();
+        let mut matched_defs = columns.clone();
+        // A source's event time has a column too, which no such MERGE can read.
+        matched_defs.resize(target_start, lit(ScalarValue::Null));
+        let mut unmatched_defs = matched_defs.clone();
+        for (i, field) in target.schema.fields().iter().enumerate() {
+            matched_defs.push(Expr::Column(schema.columns()[joined.fields().len() + i].clone()));
+            unmatched_defs.push(lit(ScalarValue::try_from(field.data_type())?));
+        }
+        // A clause's expression over the combined rows, converted to `to` and simplified
+        // as a query's are.
+        let over_sides = |expr: &Expr, matched: bool, to: Option<&DataType>| -> Result<Expr> {
+            let defs = if matched { &matched_defs } else { &unmatched_defs };
+            let mut expr = simplifier.coerce(substitute(expr, &merge.combined, defs)?, &schema)?;
+            if let Some(to) = to {
+                expr = expr.cast_to(to, schema.as_ref())?;
+            }
+            // One the simplifier fails on is judged as it is written.
+            Ok(simplifier.simplify(expr.clone()).unwrap_or(expr))
+        };
+
+        let clauses: Vec<_> = merge.logical_clauses().collect();
+        for (i, field) in target.schema.fields().iter().enumerate() {
+            if field.is_nullable() {
+                continue;
+            }
+            let kept = Expr::Column(schema.columns()[joined.fields().len() + i].clone());
+            for (at, clause) in clauses.iter().enumerate() {
+                // A column assigned twice is written by its last assignment.
+                let Some((_, written)) = clause.writes.iter().rfind(|(column, _)| *column == i) else {
+                    continue;
+                };
+                let value = over_sides(written, clause.matched, Some(field.data_type()))?;
+                let mut when_then = Vec::new();
+                for (before, of_kind) in clauses[..=at].iter().enumerate() {
+                    if of_kind.matched != clause.matched {
+                        continue;
+                    }
+                    let condition = match &of_kind.condition {
+                        Some(condition) => over_sides(condition, clause.matched, None)?,
+                        None => lit(true),
+                    };
+                    let then = if before == at { value.clone() } else { kept.clone() };
+                    when_then.push((Box::new(condition), Box::new(then)));
+                }
+                let case = Expr::Case(Case::new(None, when_then, Some(Box::new(kept.clone()))));
+                let Some(Refusal { missing, .. }) = of.sides.null_without(&case)? else {
+                    continue;
+                };
+                // The ways out depend on the value: one that reads a column of a missing
+                // side can be given a default there or guarded against it. One that does
+                // not is NULL only through what leads to it, and takes a constant default.
+                let mut read = None;
+                for column in written.column_refs() {
+                    let source = merge.combined.index_of_column(column)?;
+                    // Neither a target column nor the source's event time, which no side holds.
+                    if let Some(of_source) = columns.get(source)
+                        && let Some(joined) = of.read_from(of_source, &missing)?
+                        // The first in the source's order, whatever order a set gives.
+                        && read.as_ref().is_none_or(|&(first, _, _)| source < first)
+                    {
+                        read = Some((source, column.flat_name(), joined));
+                    }
+                }
+                let (key_hint, default, guard) = match read {
+                    Some((_, read, joined_column)) => {
+                        // A function is to be given a default only where the value holds
+                        // it: one in a condition writes nothing.
+                        let function = of.sides.null_without(&value)?.and_then(|r| r.function);
+                        let stored = if clause.update {
+                            format!(
+                                ", or keep the stored value with COALESCE(<the new value>, {}.{})",
+                                merge.target_alias,
+                                field.name()
+                            )
+                        } else {
+                            String::new()
+                        };
+                        (
+                            self.key_hint(&of, &joined_column)?,
+                            format!(
+                                "give a default, for example COALESCE({read}, <value>){}{stored}",
+                                around(function)
+                            ),
+                            format!(", add AND {read} IS NOT NULL to that clause's condition"),
+                        )
+                    }
+                    None => (
+                        String::new(),
+                        "give the value a constant default, for example COALESCE(<the new value>, <constant>)"
+                            .to_string(),
+                        String::new(),
+                    ),
+                };
+                let kind = if clause.update {
+                    "WHEN MATCHED ... THEN UPDATE"
+                } else {
+                    "WHEN NOT MATCHED ... THEN INSERT"
+                };
+                bail!(
+                    "MERGE view {}: column {} of {} is NOT NULL, but WHEN clause {} ({kind}) would write NULL to it while {} no row for a key, which can happen to a LEFT JOINed side of changing results at any time (it may arrive after the others).{key_hint} Use INNER JOIN (a key is then left out until every side has it), {default}{guard}, or drop NOT NULL from {} of {}. A job that has already run needs a new --state-dir after any of these",
+                    merge.name,
+                    field.name(),
+                    target.name,
+                    at + 1,
+                    of.have(&missing),
+                    field.name(),
+                    target.name,
+                );
+            }
         }
         Ok(())
     }
@@ -5159,6 +5374,9 @@ impl Builder<'_> {
                 "MERGE view {name}: a MERGE of a continuously updated result must equate {}'s primary key with all {keys} of the result's GROUP BY keys: otherwise several keys could change one row",
                 merge.target.name
             );
+        }
+        if self.join.is_some() {
+            self.check_merge_missing_sides(merge)?;
         }
         self.merged = Some(at);
         // The columns holding the keys, in the order of the keys.

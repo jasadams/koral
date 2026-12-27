@@ -19,11 +19,11 @@ use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchema, ScalarValue, TableReference};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::sql::sqlparser::ast::{
-    AssignmentTarget, BinaryOperator, Expr, Merge, MergeAction, MergeClauseKind, MergeInsertKind, MergeUpdateKind,
-    OutputClause, SelectItem, TableFactor,
+    AssignmentTarget, BinaryOperator, Expr as SqlExpr, Merge, MergeAction, MergeClauseKind, MergeInsertKind,
+    MergeUpdateKind, OutputClause, SelectItem, TableFactor,
 };
 use std::sync::Arc;
 
@@ -38,9 +38,20 @@ enum Action {
 }
 
 struct Clause {
-    matched: bool,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     action: Action,
+    logical: LogicalClause,
+}
+
+/// A WHEN clause as planned, over [`MergeDef::combined`], for what is judged before the
+/// job runs.
+pub(crate) struct LogicalClause {
+    pub matched: bool,
+    /// An `UPDATE`, not an `INSERT`, `DELETE` or `DO NOTHING`.
+    pub update: bool,
+    pub condition: Option<Expr>,
+    /// The target columns it gives a value, with the value.
+    pub writes: Vec<(usize, Expr)>,
 }
 
 /// The columns a MERGE view returns.
@@ -63,6 +74,11 @@ pub struct MergeDef {
     /// For each primary-key column of the target, the source expression it equals.
     key: Vec<Arc<dyn PhysicalExpr>>,
     clauses: Vec<Clause>,
+    /// The (source, target) columns as the clauses name them: the source's (and its event
+    /// time, when it has one), then the target's.
+    pub(crate) combined: DFSchema,
+    /// The target's name in the MERGE: its alias, or the table's name.
+    pub(crate) target_alias: String,
     returning: Vec<Returned>,
     /// The view's output schema.
     pub schema: SchemaRef,
@@ -129,7 +145,7 @@ impl MergeDef {
         )?)?;
         let eval_schema = Arc::new(combined.as_arrow().clone());
         let uses_event_time = std::cell::Cell::new(false);
-        let compile = |expr: &Expr, schema: &DFSchema| -> Result<Arc<dyn PhysicalExpr>> {
+        let compile = |expr: &SqlExpr, schema: &DFSchema| -> Result<(Expr, Arc<dyn PhysicalExpr>)> {
             let logical = state.create_logical_expr(&expr.to_string(), schema)?;
             crate::json::check(&logical)?;
             if crate::event_time::uses(&logical) {
@@ -141,14 +157,15 @@ impl MergeDef {
                 }
                 uses_event_time.set(true);
             }
-            Ok(state.create_physical_expr(crate::event_time::bind(logical)?, schema)?)
+            let physical = state.create_physical_expr(crate::event_time::bind(logical.clone())?, schema)?;
+            Ok((logical, physical))
         };
 
         // ON must equate every primary-key column with a source expression, and nothing else.
         let pk = target.primary_key.clone().unwrap();
         let mut key: Vec<Option<Arc<dyn PhysicalExpr>>> = vec![None; pk.len()];
         for condition in conjuncts(&merge.on) {
-            let Expr::BinaryOp {
+            let SqlExpr::BinaryOp {
                 left,
                 op: BinaryOperator::Eq,
                 right,
@@ -176,7 +193,8 @@ impl MergeDef {
             if key[slot].is_some() {
                 bail!("{}", context(&format!("{column} appears twice in ON")));
             }
-            key[slot] = Some(compile(value, &source_df).context(context("ON value must use only the source"))?);
+            let (_, value) = compile(value, &source_df).context(context("ON value must use only the source"))?;
+            key[slot] = Some(value);
         }
         let key: Vec<_> = key
             .into_iter()
@@ -192,7 +210,13 @@ impl MergeDef {
                     bail!("{}", context("WHEN NOT MATCHED BY SOURCE is not supported"))
                 }
             };
-            let predicate = clause.predicate.as_ref().map(|p| compile(p, &combined)).transpose()?;
+            let (condition, predicate) = clause
+                .predicate
+                .as_ref()
+                .map(|p| compile(p, &combined))
+                .transpose()?
+                .unzip();
+            let mut writes = Vec::new();
             let action = match &clause.action {
                 MergeAction::Insert(insert) if !matched => {
                     if insert.insert_predicate.is_some() {
@@ -222,7 +246,9 @@ impl MergeDef {
                         let index = target_schema.index_of(column).map_err(|_| {
                             anyhow!("{}", context(&format!("{column} is not a column of {target_key}")))
                         })?;
-                        exprs[index] = Some(compile(value, &combined)?);
+                        let (logical, value) = compile(value, &combined)?;
+                        writes.push((index, logical));
+                        exprs[index] = Some(value);
                     }
                     Action::Insert(exprs)
                 }
@@ -250,7 +276,9 @@ impl MergeDef {
                                 context(&format!("UPDATE may not change primary-key column {column}"))
                             );
                         }
-                        sets.push((index, compile(&assignment.value, &combined)?));
+                        let (logical, value) = compile(&assignment.value, &combined)?;
+                        writes.push((index, logical));
+                        sets.push((index, value));
                     }
                     Action::Update(sets)
                 }
@@ -258,10 +286,16 @@ impl MergeDef {
                 MergeAction::DoNothing { .. } => Action::Nothing,
                 other => bail!("{}", context(&format!("'{other}' is not allowed in this WHEN clause"))),
             };
-            clauses.push(Clause {
+            let logical = LogicalClause {
                 matched,
+                update: matches!(action, Action::Update(_)),
+                condition,
+                writes,
+            };
+            clauses.push(Clause {
                 predicate,
                 action,
+                logical,
             });
         }
 
@@ -276,7 +310,7 @@ impl MergeDef {
                 SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
                 other => bail!("{}", context(&format!("RETURNING {other} is not supported"))),
             };
-            let Expr::Identifier(ident) = expr else {
+            let SqlExpr::Identifier(ident) = expr else {
                 bail!("{}", context("RETURNING may list only source, old, new and action"));
             };
             let (kind, field) = match ident.value.to_lowercase().as_str() {
@@ -301,12 +335,19 @@ impl MergeDef {
             eval_schema,
             key,
             clauses,
+            combined,
+            target_alias,
             returning,
             schema: Arc::new(Schema::new(fields)),
             uses_event_time: uses_event_time.get(),
             timed,
             definition,
         })
+    }
+
+    /// The WHEN clauses as planned, in order.
+    pub(crate) fn logical_clauses(&self) -> impl Iterator<Item = &LogicalClause> {
+        self.clauses.iter().map(|c| &c.logical)
     }
 
     /// For each primary-key column of the target, the column of the source relation that
@@ -428,7 +469,7 @@ impl MergeDef {
         let mut chosen: Vec<Option<usize>> = vec![None; n];
         for (c, clause) in self.clauses.iter().enumerate() {
             let candidates: Vec<usize> = (0..n)
-                .filter(|&row| chosen[row].is_none() && clause.matched == stored[row].is_some())
+                .filter(|&row| chosen[row].is_none() && clause.logical.matched == stored[row].is_some())
                 .collect();
             if candidates.is_empty() {
                 continue;
@@ -634,9 +675,9 @@ impl RowKey {
     }
 }
 
-fn conjuncts(expr: &Expr) -> Vec<&Expr> {
+fn conjuncts(expr: &SqlExpr) -> Vec<&SqlExpr> {
     match expr {
-        Expr::BinaryOp {
+        SqlExpr::BinaryOp {
             left,
             op: BinaryOperator::And,
             right,
@@ -645,7 +686,7 @@ fn conjuncts(expr: &Expr) -> Vec<&Expr> {
             out.extend(conjuncts(right));
             out
         }
-        Expr::Nested(inner) => conjuncts(inner),
+        SqlExpr::Nested(inner) => conjuncts(inner),
         other => vec![other],
     }
 }
@@ -665,9 +706,9 @@ fn column_name(name: &datafusion::sql::sqlparser::ast::ObjectName, alias: &str) 
     }
 }
 
-fn target_column(expr: &Expr, alias: &str) -> Option<String> {
+fn target_column(expr: &SqlExpr, alias: &str) -> Option<String> {
     match expr {
-        Expr::CompoundIdentifier(parts) if parts.len() == 2 && crate::sql::ident(&parts[0]) == alias => {
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 && crate::sql::ident(&parts[0]) == alias => {
             Some(crate::sql::ident(&parts[1]))
         }
         _ => None,
