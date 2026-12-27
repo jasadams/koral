@@ -714,7 +714,11 @@ impl Router {
             .iter()
             .zip(&self.key_types)
             .map(|(key, ty)| {
-                let value = key.evaluate_selection(batch, of)?;
+                // Reading a column cannot fail, and a selection would copy the batch.
+                let value = match crate::window::column_index(key) {
+                    Some(_) => key.evaluate(batch)?,
+                    None => key.evaluate_selection(batch, of)?,
+                };
                 Ok(cast(&value.into_array(batch.num_rows())?, ty)?)
             })
             .collect()
@@ -2028,6 +2032,15 @@ mod tests {
     //! Koral's own aggregates against DataFusion's accumulators, on random inputs.
     use super::*;
 
+    use datafusion::arrow::array::{
+        BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, TimestampMillisecondArray,
+        UInt32Array, UInt64Array,
+    };
+
+    use datafusion::datasource::MemTable;
+    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::prelude::SessionContext;
+
     /// A change's key is worked out only on the rows the change has: not on the row a
     /// condition removed, nor on the missing old row of a new key.
     #[test]
@@ -2069,14 +2082,6 @@ mod tests {
         let (split, _) = router.split_updates(updates, 4).unwrap();
         assert_eq!(split.iter().map(Updates::len).sum::<usize>(), 2);
     }
-    use datafusion::arrow::array::{
-        BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, TimestampMillisecondArray,
-        UInt32Array, UInt64Array,
-    };
-
-    use datafusion::datasource::MemTable;
-    use datafusion::logical_expr::LogicalPlan;
-    use datafusion::prelude::SessionContext;
 
     /// A small deterministic generator (xorshift).
     struct Random(u64);
