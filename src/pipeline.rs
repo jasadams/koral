@@ -340,9 +340,9 @@ pub struct Rows {
     /// judges.
     pub judged: Option<Int64Array>,
     /// The values of the computed keys the rows were sent to their instance by
-    /// ([`group::Router`]), one column each, named by the key's position in the GROUP
-    /// BY's keys. The GROUP BY that receives them uses these and does not work the key
-    /// out again. `None` for rows no exchange hashed, and where every key is a column.
+    /// ([`group::Router`]), one column each, named by the key's position in the keyed
+    /// operator's keys. The GROUP BY or window that receives them uses these and does
+    /// not work the key out again. `None` for rows no exchange hashed, and where every key is a column.
     pub keys: Option<RecordBatch>,
 }
 

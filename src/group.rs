@@ -656,7 +656,7 @@ impl Updates {
 /// A key that is computed, not a column of the rows, is worked out here once, with the
 /// event time, and goes with the rows ([`InputRows::keys`]): the receiving GROUP BY uses that
 /// value. `random()` and `uuid()` would give it another, and so a row to a group this
-/// instance does not own.
+/// instance does not own. A window stage's rows are routed the same way.
 #[derive(Clone)]
 pub struct Router {
     keys: Vec<std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
