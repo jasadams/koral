@@ -49,6 +49,7 @@ pub(crate) fn rows(rows: &[(&str, i64, i64)]) -> Rows {
         times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
         watermarks: None,
         judged: None,
+        keys: None,
     }
 }
 
@@ -81,6 +82,7 @@ pub(crate) fn rows_with_null_key(rows: &[(Option<&str>, i64, i64)]) -> Rows {
         times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
         watermarks: None,
         judged: None,
+        keys: None,
     }
 }
 

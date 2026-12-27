@@ -58,8 +58,10 @@ mod over;
 
 use crate::cache::KeyedCache;
 use crate::clock::{self, Term};
+use crate::event_time;
 use crate::keygroup::key_group_of_encoded;
 use crate::native::{self, Native};
+use crate::pipeline::Rows as InputRows;
 use crate::state::{self, StateStore};
 use crate::timers::{OwnedTimers, Timed, Timer, Timers};
 use crate::window::{Aggregates, Inputs};
@@ -68,11 +70,12 @@ use datafusion::arrow::array::{
     Array, ArrayBuilder, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use datafusion::arrow::compute::{cast, take, take_record_batch};
-use datafusion::arrow::datatypes::{DataType, Date32Type, Int64Type, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Int64Type, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -649,19 +652,60 @@ impl Updates {
 /// Where rows (and a GROUP BY's changes) go: to the instance that owns the key group of
 /// their key, the GROUP BY's own key evaluated on them and cast to its key types
 /// ([`crate::keygroup`]).
+///
+/// A key that is computed, not a column of the rows, is worked out here once, with the
+/// event time, and goes with the rows ([`InputRows::keys`]): the receiving GROUP BY uses that
+/// value. `random()` and `uuid()` would give it another, and so a row to a group this
+/// instance does not own.
 #[derive(Clone)]
 pub struct Router {
     keys: Vec<std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
     key_types: Vec<DataType>,
+    /// Which of the receiving GROUP BY's keys each of `keys` is.
+    positions: Vec<usize>,
 }
 
 impl Router {
-    /// A key router from the key expressions and the key's column types.
+    /// A key router from the key expressions, the key's column types and, for each, which
+    /// of the receiving GROUP BY's keys it is.
     pub(crate) fn new(
         keys: Vec<std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
         key_types: Vec<DataType>,
+        positions: Vec<usize>,
     ) -> Router {
-        Router { keys, key_types }
+        Router {
+            keys,
+            key_types,
+            positions,
+        }
+    }
+
+    /// The key columns of `rows`, in key order and the keys' types, and the rows with
+    /// those of computed keys.
+    pub(crate) fn route(&self, mut rows: InputRows) -> Result<(Vec<ArrayRef>, InputRows)> {
+        let eval = match &rows.times {
+            Some(times) => event_time::batch_with(&rows.batch, times)?,
+            None => rows.batch.clone(),
+        };
+        let columns = self.columns_of(&eval)?;
+        let computed: Vec<(Field, ArrayRef)> = self
+            .keys
+            .iter()
+            .zip(&self.positions)
+            .zip(&columns)
+            .filter(|((key, _), _)| crate::window::column_index(key).is_none())
+            .map(|((_, at), column)| {
+                let field = Field::new(at.to_string(), column.data_type().clone(), true);
+                (field, column.clone())
+            })
+            .collect();
+        rows.keys = if computed.is_empty() {
+            None
+        } else {
+            let (fields, values): (Vec<_>, Vec<_>) = computed.into_iter().unzip();
+            Some(RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), values)?)
+        };
+        Ok((columns, rows))
     }
 
     /// The key columns of `batch`'s rows, in key order and the keys' types.
@@ -757,6 +801,12 @@ pub struct GroupAggregate {
     timers: OwnedTimers,
     /// The key's columns its stage is routed by, when not all of them in order.
     routing: Option<Vec<usize>>,
+    /// Its stage runs at several instances, which rows are sent to by key.
+    shared: bool,
+    /// For a GROUP BY over changes: the expressions of its keys and aggregates that call
+    /// `random()` or `uuid()`, which the GROUP BY below works out and keeps in its row
+    /// ([`Self::drawn`]).
+    drawn: Vec<Arc<dyn PhysicalExpr>>,
     /// The groups of the last rows returned, in order, until they are settled.
     pending: Vec<u32>,
     /// Converts the rows sent to the sink, to compare them with what was sent before.
@@ -891,6 +941,8 @@ impl GroupAggregate {
             cache: KeyedCache::new(capacity),
             timers: OwnedTimers::default(),
             routing: None,
+            shared: false,
+            drawn: Vec::new(),
             pending: Vec::new(),
             sent: None,
             watermark: i64::MIN,
@@ -933,6 +985,20 @@ impl GroupAggregate {
     /// Its output schema: the keys, then the aggregates.
     pub fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
         &self.schema
+    }
+
+    /// Say which expressions over the rows of the GROUP BY below that one works out for
+    /// this one: it appends their values to each row it sends, and keeps them in its
+    /// last-sent row, so the row a change replaces is counted out of the group and
+    /// totals it was counted into. A value is drawn again when the GROUP BY below
+    /// evaluates the row again, as for the same call in a view between the two.
+    pub(crate) fn set_drawn(&mut self, drawn: Vec<Arc<dyn PhysicalExpr>>) {
+        self.drawn = drawn;
+    }
+
+    /// See [`Self::set_drawn`].
+    pub(crate) fn drawn(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.drawn
     }
 
     /// Its key expressions, in key order.
@@ -983,10 +1049,11 @@ impl GroupAggregate {
 
     /// How rows are routed to the instance that owns their key's group.
     pub fn router(&self) -> Router {
-        Router {
-            keys: self.keys.clone(),
-            key_types: self.key_types.clone(),
-        }
+        Router::new(
+            self.keys.clone(),
+            self.key_types.clone(),
+            (0..self.keys.len()).collect(),
+        )
     }
 
     fn encode_columns(&self, columns: &[ArrayRef]) -> Result<Vec<Key>> {
@@ -1123,6 +1190,27 @@ impl GroupAggregate {
         Ok(ids)
     }
 
+    /// The key columns of the rows entering: those the rows carry, being what this
+    /// instance was chosen by, and the others evaluated here.
+    fn row_keys(&self, eval: &RecordBatch, routed: Option<&RecordBatch>) -> Result<Vec<ArrayRef>> {
+        self.keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                if let Some(column) = routed.and_then(|r| r.column_by_name(&i.to_string())) {
+                    return Ok(column.clone());
+                }
+                let routes = self.routing.as_ref().is_none_or(|order| order.contains(&i));
+                if self.shared && routes && is_volatile(key) {
+                    bail!(
+                        "a row reached a GROUP BY without the random() or uuid() key value its instance was chosen by (input queued by an earlier version of Koral); it needs a new state directory"
+                    );
+                }
+                Ok(key.evaluate(eval)?.into_array(eval.num_rows())?)
+            })
+            .collect()
+    }
+
     /// Mark group `id` as changed since the last checkpoint.
     fn touch(&mut self, id: u32) {
         self.cache.touch(id);
@@ -1140,17 +1228,14 @@ impl GroupAggregate {
         times: Option<&Int64Array>,
         watermarks: Option<&Int64Array>,
         watermark: i64,
+        routed: Option<&RecordBatch>,
         store: &mut StateStore,
         table: &str,
     ) -> Result<Evaluated> {
         let n = batch.num_rows();
         self.cache.begin_batch();
         self.watermark = self.watermark.max(watermark);
-        let keys = self
-            .keys
-            .iter()
-            .map(|k| k.evaluate(eval)?.into_array(n))
-            .collect::<datafusion::common::Result<Vec<ArrayRef>>>()?;
+        let keys = self.row_keys(eval, routed)?;
         let rows = self.converter.convert_columns(&keys)?;
 
         // The batch's groups in order of first appearance, and its rows grouped by group,
@@ -1671,6 +1756,7 @@ impl GroupAggregate {
 
     /// See [`OwnedTimers::set_key_groups`].
     pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
+        self.shared = groups != (0..=crate::keygroup::MAX_KEY_GROUPS - 1);
         self.timers.set_key_groups(groups);
     }
 
@@ -1931,7 +2017,7 @@ mod tests {
         BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, TimestampMillisecondArray,
         UInt32Array, UInt64Array,
     };
-    use datafusion::arrow::datatypes::Field;
+
     use datafusion::datasource::MemTable;
     use datafusion::logical_expr::LogicalPlan;
     use datafusion::prelude::SessionContext;

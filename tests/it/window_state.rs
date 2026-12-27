@@ -39,6 +39,7 @@ fn nullable_rows(rows: &[(Option<&str>, Option<i64>, i64)]) -> Rows {
         times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
         watermarks: None,
         judged: None,
+        keys: None,
     }
 }
 

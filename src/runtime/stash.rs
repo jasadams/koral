@@ -14,7 +14,7 @@
 use crate::codec::{get_batch, get_i64, get_i64s, put_batch, put_i64, put_i64s, take};
 use crate::group::Updates;
 use crate::pipeline::{Msg, Part, Rows};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
 const ROWS: u8 = 1;
 const MARK: u8 = 2;
@@ -28,6 +28,8 @@ const SIDES: u8 = 8;
 const RESUME: u8 = 9;
 /// A stopped batch with more than one part left to run; with one, it is stored as `RESUME`.
 const RESUME_PARTS: u8 = 10;
+/// Rows with the key values they were routed by ([`Rows::keys`]), after the rows.
+const ROWS_KEYED: u8 = 11;
 
 fn put_rows(out: &mut Vec<u8>, rows: &Rows) -> Result<()> {
     put_batch(out, &rows.batch)?;
@@ -43,6 +45,7 @@ fn get_rows(input: &mut &[u8]) -> Result<Rows> {
         times: get_i64s(input)?,
         watermarks: get_i64s(input)?,
         judged: get_i64s(input)?,
+        keys: None,
     })
 }
 
@@ -56,10 +59,17 @@ fn get_part(input: &mut &[u8]) -> Result<Part> {
 pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match message {
-        Msg::Rows(rows) => {
-            out.push(ROWS);
-            put_rows(&mut out, rows)?;
-        }
+        Msg::Rows(rows) => match &rows.keys {
+            None => {
+                out.push(ROWS);
+                put_rows(&mut out, rows)?;
+            }
+            Some(keys) => {
+                out.push(ROWS_KEYED);
+                put_rows(&mut out, rows)?;
+                put_batch(&mut out, keys)?;
+            }
+        },
         Msg::Mark(watermark) => {
             out.push(MARK);
             put_i64(&mut out, *watermark);
@@ -92,6 +102,9 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
                 out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
             }
             for part in parts {
+                // What an UNNEST had left is taken after its stage's GROUP BY, if any,
+                // or before the rows are sent to another instance: no key is with it.
+                ensure!(part.rows.keys.is_none(), "rows left to run carry routed keys");
                 out.extend_from_slice(&(part.at as u32).to_le_bytes());
                 put_rows(&mut out, &part.rows)?;
             }
@@ -118,6 +131,11 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
     let input = &mut bytes;
     Ok(match take(input, 1)?[0] {
         ROWS => Msg::Rows(get_rows(input)?),
+        ROWS_KEYED => {
+            let mut rows = get_rows(input)?;
+            rows.keys = Some(get_batch(input)?);
+            Msg::Rows(rows)
+        }
         MARK => Msg::Mark(get_i64(input)?),
         REWIND => Msg::Rewind(get_i64(input)?),
         REACH => Msg::Step {
@@ -198,6 +216,7 @@ mod tests {
             times: Some(Int64Array::from(vec![5, 6])),
             watermarks: Some(Int64Array::from(vec![1, 2])),
             judged: None,
+            keys: None,
         };
         let Msg::Rows(back) = decode(&encode(&Msg::Rows(rows)).unwrap()).unwrap() else {
             panic!("rows come back as rows");
@@ -228,6 +247,30 @@ mod tests {
                 format!("{:?}", description(&message))
             );
         }
+        // Rows with the key values they were routed by keep them, split, sliced and stored.
+        let keyed = Rows {
+            keys: Some(
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)])),
+                    vec![Arc::new(Int64Array::from(vec![7, 8]))],
+                )
+                .unwrap(),
+            ),
+            ..Rows {
+                batch: batch.clone(),
+                times: None,
+                watermarks: None,
+                judged: None,
+                keys: None,
+            }
+        };
+        let part = keyed.split(&[0, 0], 1).unwrap().remove(0).unwrap().slice(1, 1);
+        let Msg::Rows(back) = decode(&encode(&Msg::Rows(part)).unwrap()).unwrap() else {
+            panic!("rows come back as rows");
+        };
+        assert_eq!(back.batch, batch.slice(1, 1));
+        let keys = back.keys.expect("the keys are stored with the rows");
+        assert_eq!(keys.column_by_name("0").unwrap().as_ref(), &Int64Array::from(vec![8]));
         // What is left of a stopped batch, one part or several.
         for count in [1, 3] {
             let parts: Vec<Part> = (0..count)
@@ -238,6 +281,7 @@ mod tests {
                         times: Some(Int64Array::from(vec![5, 6])),
                         watermarks: None,
                         judged: Some(Int64Array::from(vec![at as i64, 2])),
+                        keys: None,
                     },
                 })
                 .collect();
@@ -284,6 +328,7 @@ mod tests {
             times: None,
             watermarks: None,
             judged: None,
+            keys: None,
         };
         let stored = |rows: Rows| encode(&Msg::Rows(rows)).unwrap().len();
         let groups: Vec<usize> = (0..rows)

@@ -53,6 +53,7 @@ fn rows(ops: &[(&str, Option<&str>, &str)]) -> Rows {
         times: None,
         watermarks: None,
         judged: None,
+        keys: None,
     }
 }
 

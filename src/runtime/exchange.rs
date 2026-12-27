@@ -33,7 +33,7 @@ fn slices(rows: Rows) -> impl Iterator<Item = Rows> {
 
 /// Split `rows` between `owners` instances by their key groups.
 fn split_rows(router: &Router, rows: Rows, owners: usize) -> Result<Vec<Option<Rows>>> {
-    let columns = router.columns_of(&rows.batch)?;
+    let (columns, rows) = router.route(rows)?;
     let groups = router.groups_of_keys(&columns)?;
     rows.split(&groups, owners)
 }
