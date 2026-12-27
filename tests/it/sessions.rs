@@ -572,6 +572,41 @@ mod broker {
         (events, returns)
     }
 
+    /// The sessions job's three window stages at one core and at four write the model's
+    /// sessions, with no row late.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sessions_job_is_exact_at_four_cores_with_no_row_late() {
+        let client = Client::new(&broker());
+        let input = topic("unified");
+        let (events, _) = traffic(20_000, 5);
+        produce(&client, &input, &events).await;
+        for cores in [1, 4] {
+            let output = topic("sessions");
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = config(dir.path());
+            config.cores = cores;
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            let job = koral::plan(&job(&input, &output, true)).await.unwrap();
+            let report = tokio::time::timeout(Duration::from_secs(120), koral::run(job, &config, stopped))
+                .await
+                .expect("bounded job should finish")
+                .unwrap();
+            assert_eq!(report.late_rows, 0, "at {cores} cores");
+            assert_eq!(sessions(&client, &output).await, model(&events), "at {cores} cores");
+            if cores == 4 {
+                for stage in [1, 2, 3] {
+                    let prefix = format!("INSERT 0.0 stage {stage} @");
+                    let took = report
+                        .keyed_rows
+                        .iter()
+                        .filter(|(name, rows)| name.starts_with(&prefix) && **rows > 0)
+                        .count();
+                    assert_eq!(took, 4, "{prefix}: {:?}", report.keyed_rows);
+                }
+            }
+        }
+    }
+
     /// Throughput, for the PR: `cargo test --release --test it session_throughput -- --ignored --nocapture`.
     /// The sessions written must equal the model's for every event, so a broken run cannot
     /// report a fast number.

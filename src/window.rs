@@ -938,6 +938,8 @@ pub struct WindowAggregate {
     converter: Option<RowConverter>,
     /// The types of its keys, in key order, to encode a closed window's key from its values.
     key_types: Vec<DataType>,
+    /// Whether it owns only some key groups, so its rows were sent to it by their keys.
+    shared: bool,
 }
 
 /// An open window while a run of rows is added. Its rows not yet given to the
@@ -1025,9 +1027,17 @@ fn prepare(
     aggregates: &mut Aggregates,
     batch: &RecordBatch,
     times: &Int64Array,
+    routed: Option<&RecordBatch>,
+    shared: bool,
 ) -> Result<Prepared> {
     // Keys are compiled with the event times appended (see the pipeline's compile).
-    let keys = evaluate_keys(keys, &crate::event_time::batch_with(batch, times)?)?;
+    let keys = crate::group::carried_keys(
+        keys,
+        &crate::event_time::batch_with(batch, times)?,
+        routed,
+        |_| shared,
+        "a window without the random() or uuid() key value its instance was chosen by",
+    )?;
     // A window with no key has one group: its rows are grouped by a column of nulls, as
     // no columns would make no rows.
     let grouped_by: Vec<ArrayRef> = if keys.is_empty() {
@@ -1229,6 +1239,8 @@ pub struct WindowGroupBy {
     converter: Option<RowConverter>,
     /// The types of its keys, in key order, to encode a closed window's key from its values.
     key_types: Vec<DataType>,
+    /// Whether it owns only some key groups, so its rows were sent to it by their keys.
+    shared: bool,
 }
 
 /// Each closed window's key in Arrow's row format, in the key types of the operator that
@@ -1270,13 +1282,6 @@ fn key_of(arrays: &[ArrayRef], row: usize) -> Result<Vec<ScalarValue>> {
     Ok(arrays
         .iter()
         .map(|a| ScalarValue::try_from_array(a, row))
-        .collect::<datafusion::common::Result<_>>()?)
-}
-
-fn evaluate_keys(keys: &[Arc<dyn PhysicalExpr>], batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
-    Ok(keys
-        .iter()
-        .map(|k| k.evaluate(batch)?.into_array(batch.num_rows()))
         .collect::<datafusion::common::Result<_>>()?)
 }
 
@@ -1440,7 +1445,24 @@ impl WindowAggregate {
             deleted_bytes: 0,
             converter: None,
             key_types,
+            shared: false,
         }
+    }
+
+    /// See [`OwnedTimers::set_key_groups`].
+    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
+        self.shared = crate::keygroup::owns_part(&groups);
+        self.closing.set_key_groups(groups);
+    }
+
+    /// How rows are routed to the instance that owns their key's group: by its keys, which
+    /// do not include the window a row is added to.
+    pub(crate) fn router(&self) -> crate::group::Router {
+        crate::group::Router::new(
+            self.keys.clone(),
+            self.stored_key_types(),
+            (0..self.keys.len()).collect(),
+        )
     }
 
     /// The types of its keys, in key order.
@@ -1482,8 +1504,21 @@ impl WindowAggregate {
     }
 
     /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
-    pub fn prepare(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Prepared> {
-        let mut prepared = prepare(&self.keys, &mut self.converter, &mut self.aggregates, batch, times)?;
+    pub fn prepare(
+        &mut self,
+        batch: &RecordBatch,
+        times: &Int64Array,
+        routed: Option<&RecordBatch>,
+    ) -> Result<Prepared> {
+        let mut prepared = prepare(
+            &self.keys,
+            &mut self.converter,
+            &mut self.aggregates,
+            batch,
+            times,
+            routed,
+            self.shared,
+        )?;
         prepared.ends = (0..times.len()).map(|r| self.window_of(times.value(r)).1).collect();
         Ok(prepared)
     }
@@ -1960,12 +1995,29 @@ impl WindowGroupBy {
             deleted_bytes: 0,
             converter: None,
             key_types,
+            shared: false,
         }
     }
 
     /// The types of its keys, in key order.
     pub fn key_types(&self) -> &[DataType] {
         &self.key_types
+    }
+
+    /// See [`OwnedTimers::set_key_groups`].
+    pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
+        self.shared = crate::keygroup::owns_part(&groups);
+        self.closing.set_key_groups(groups);
+    }
+
+    /// How rows are routed to the instance that owns their key's group: by all its keys,
+    /// the window column among them.
+    pub(crate) fn router(&self) -> crate::group::Router {
+        crate::group::Router::new(
+            self.keys.clone(),
+            self.key_types.clone(),
+            (0..self.keys.len()).collect(),
+        )
     }
 
     /// Its output schema: the keys and the aggregates.
@@ -1999,8 +2051,21 @@ impl WindowGroupBy {
     }
 
     /// Evaluate a batch's keys and aggregate inputs, before its rows are added.
-    pub fn prepare(&mut self, batch: &RecordBatch, times: &Int64Array) -> Result<Prepared> {
-        let mut prepared = prepare(&self.keys, &mut self.converter, &mut self.aggregates, batch, times)?;
+    pub fn prepare(
+        &mut self,
+        batch: &RecordBatch,
+        times: &Int64Array,
+        routed: Option<&RecordBatch>,
+    ) -> Result<Prepared> {
+        let mut prepared = prepare(
+            &self.keys,
+            &mut self.converter,
+            &mut self.aggregates,
+            batch,
+            times,
+            routed,
+            self.shared,
+        )?;
         let ends = (0..batch.num_rows())
             .map(|r| {
                 let value = ScalarValue::try_from_array(&prepared.keys[self.window_key], r)?;

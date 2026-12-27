@@ -170,7 +170,6 @@ enum Entry {
     Single,
 }
 
-const WINDOWS_LATER: &str = "windows run on every core in a later milestone (KOR-91)";
 const SEGMENTS_LATER: &str = "state-table chains run on every core in a later milestone (KOR-87)";
 
 /// Plan one pipeline.
@@ -538,7 +537,7 @@ fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
                 need,
                 half_changes: false,
                 out: Some((0..width).map(|k| if k < at { k } else { k + 1 }).collect()),
-                one_instance: Some(WINDOWS_LATER),
+                one_instance: None,
             })
         }
         Op::GroupBy(group) => {
@@ -552,7 +551,7 @@ fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
                 need,
                 half_changes: false,
                 out: Some((0..group.key_types().len()).collect()),
-                one_instance: Some(WINDOWS_LATER),
+                one_instance: None,
             })
         }
         Op::Group(group) => {
@@ -855,8 +854,8 @@ mod tests {
             [
                 "INSERT 0.0 INTO out2 reads events",
                 "  stage 0: project; source events; runs at one instance per core",
-                "  stage 1: session window, project; hash(user_id) from stage 0; runs at 1 (windows run on every core in a later milestone (KOR-91))",
-                "  stage 2: group by window, project; hash(w) from stage 1; runs at 1 (windows run on every core in a later milestone (KOR-91))",
+                "  stage 1: session window, project; hash(user_id) from stage 0; runs at one instance per core",
+                "  stage 2: group by window, project; hash(w) from stage 1; runs at one instance per core",
             ]
         );
     }
@@ -887,7 +886,7 @@ mod tests {
                 // (tenant, user), so it runs in the join stage, routed by that coarser key.
                 // Its input rows and core's are hashed by (tenant, user) from the source.
                 // closed sessions are hashed by (tenant, user, session), which the window keys on.
-                "  stage 1: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; runs at 1 (windows run on every core in a later milestone (KOR-91))",
+                "  stage 1: side 2: session window, project; hash(tenant, user_id, session_id) from stage 0; runs at one instance per core",
                 // Each side's last GROUP BY runs in the join stage, hashed by (tenant, user):
                 // core directly from the source, page_counts and top_pages together from the
                 // source by the coarsened join key, the sessions' result rows from the window.
@@ -939,6 +938,45 @@ mod tests {
                 "  stage 1: lookup a, project, session window, project, merge a, project; all rows from stage 0; runs at 1 (state table a is used by operators on both sides of a keyed operator)",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_window_followed_by_a_merge_on_its_key_runs_at_one_instance_until_state_table_chains_do() {
+        let plan = plan_in(
+            "CREATE STATE TABLE a (user_id STRING, c BIGINT, PRIMARY KEY (user_id)) PARTITION BY user_id;
+             CREATE VIEW sess AS SELECT user_id, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY user_id, w;
+             CREATE VIEW ma AS MERGE INTO a AS target USING sess AS source ON target.user_id = source.user_id
+               WHEN NOT MATCHED THEN INSERT (user_id, c) VALUES (source.user_id, source.c)
+               RETURNING source AS source, old AS old, new AS new, action AS action;
+             INSERT INTO out SELECT r.source.user_id, r.source.c FROM ma r;",
+        )
+        .await;
+        assert_eq!(
+            lines(&plan),
+            [
+                "INSERT 0.0 INTO out reads events",
+                "  stage 0: project; source events; runs at one instance per core",
+                "  stage 1: session window, project, merge a, project; hash(user_id) from stage 0; runs at 1 (state-table chains run on every core in a later milestone (KOR-87))",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_window_with_no_key_runs_at_one_instance() {
+        let plan = plan_in(
+            "CREATE VIEW t AS SELECT TUMBLE(INTERVAL '1' MINUTE) AS w, COUNT(*) AS c FROM events GROUP BY w;
+             CREATE TABLE out2 (c BIGINT) WITH ('connector' = 'kafka', 'topic' = 'o2', 'format' = 'json', 'properties.bootstrap.servers' = 'x');
+             INSERT INTO out2 SELECT c FROM t;",
+        )
+        .await;
+        assert!(plan.contains("runs at 1 (a window with no key)"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn every_window_stage_of_the_sessions_job_runs_on_every_core() {
+        let plan = plan_of(include_str!("../../examples/arcstream/sessions.sql")).await;
+        assert!(plan.contains("session window"), "{plan}");
+        assert!(!plan.contains("runs at 1 ("), "{plan}");
     }
 
     #[tokio::test]

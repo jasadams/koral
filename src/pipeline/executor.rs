@@ -284,6 +284,11 @@ impl Pipeline {
         }
     }
 
+    /// Whether it runs a window or a GROUP BY of windows.
+    pub(crate) fn runs_windows(&self) -> bool {
+        self.stages.iter().any(Stage::runs_windows)
+    }
+
     /// How rows entering this stage are routed to the instance that owns their key's
     /// group: the key of the keyed operator that begins the stage.
     pub(crate) fn router_at_entry(&self) -> Result<crate::group::Router> {

@@ -766,7 +766,20 @@ async fn run_once(
                         }
                     }
                 }
-                if !present.iter().all(|present| *present) {
+                // Windows ran as one instance before they ran on every core, and so stored
+                // one watermark whatever the cores. Every checkpoint of this version
+                // holds one for each instance.
+                let one_window_instance =
+                    old_count > 1 && instances[0].runs_windows() && present[0] && !present[1..].contains(&true);
+                if one_window_instance {
+                    watermark_error.get_or_insert_with(|| {
+                        anyhow!(
+                            "INSERT INTO {}: an earlier version of Koral wrote this state directory with --cores {stored_parallelism} and ran stage {plan_stage}'s windows as one instance. To keep its state, run that version once on this directory with --cores 1 while at least one new record arrives, then start this version; otherwise start with a new --state-dir",
+                            info.sink
+                        )
+                    });
+                    per_instance = vec![None; count];
+                } else if !present.iter().all(|present| *present) {
                     watermark_error.get_or_insert_with(|| {
                         anyhow!(
                             "INSERT INTO {}: the stored watermarks of stage {plan_stage} are incomplete; it needs a new state directory",

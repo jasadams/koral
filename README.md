@@ -74,6 +74,12 @@ realistic example workloads along the way:
   - Sessions merge when a row falls within the gap of two of them.
   - A later `GROUP BY` that includes the window column (for example after `UNNEST`) aggregates each window's rows again, emitted when that window is.
   - Each row is judged against the watermark the rows before it set, whatever the fetch size, so a replay gives the same windows. A row behind the watermark still joins a window that is open; a row whose window has already been emitted is late, and is dropped and logged, as in Flink SQL.
+  - Windows run at one instance per core, by the window keys (the `GROUP BY` columns other than the window). A window with no key, a window followed by a `MERGE` on its own key, and a window sharing a stage with a state table used on both sides of a keyed operator run at one instance, and the start-up log says why.
+  - Each instance writes the results that close together in (window end, key group, key) order; results made by different instances may be written in any order. All windows of one window key are made by one instance, so a window's own results for one key still come in order of their end. A later `GROUP BY` that includes the window column is different: it is spread by all its keys, the window among them, so its results for the windows of one key may be written in any order. What can differ from run to run is therefore what depends on the order between instances:
+    - a sink `PRIMARY KEY`, or a later `MERGE`, coarser than the window key (for example one row per user from windows keyed by user and page), or one that leaves out the window of a later `GROUP BY` that includes it: the row written last need not be the latest window;
+    - a later `GROUP BY` coarser than the window key, or one that leaves out the window of an earlier `GROUP BY` that includes it: `ARRAY_AGG` and `STRING_AGG` without `ORDER BY`, and `FIRST_VALUE` or `LAST_VALUE` where event time and `ORDER BY` tie, see the rows in the order they arrive.
+
+    Where that matters, use an aggregate that does not depend on order (such as `MAX`), or an `ORDER BY` whose values are unique.
 - **`UNNEST`** of one list column.
 - **State tables:** `CREATE STATE TABLE name (columns, PRIMARY KEY (...)) [PARTITION BY column]`.
   - Columns may be strings, integers, booleans, floats, dates or timestamps.
@@ -246,9 +252,9 @@ writes a final checkpoint, and the next run with the same `--state-dir` resumes 
 instances, divided equally among them (at least one key each).
 `--cores` (env `KORAL_CORES`) says how many cores the job may use, defaulting to every
 core available; 0 is refused. A job runs its keyed operators as `--cores` parallel instances
-by key group (source partition `p` is read by source instance `p % --cores`; windows and
-row-wise state-table chains run at one instance for now, with the reason logged), and a job may
-restart with a different `--cores`. A restart from a checkpoint holding a parked step, or input read ahead and not yet run, first
+by key group (source partition `p` is read by source instance `p % --cores`; row-wise
+state-table chains and windows with no key run at one instance, with the reason logged), and a
+job may restart with a different `--cores`. A restart from a checkpoint holding a parked step, or input read ahead and not yet run, first
 recovers at the stored parallelism, checkpoints, then switches to the requested `--cores`. Each source partition is read and each sink writer runs as its own task, and a
 fetch's records are decoded in chunks on the blocking pool, at most `--cores` chunks at once in
 the job, so reading and writing do not compete with the operators for one core.
@@ -425,7 +431,7 @@ new. A failed commit, or an error or panic in any instance, ends the job: no lat
 is committed, the writers and instances are stopped and joined, and the first error is
 returned.
 
-Each `INSERT` is planned into **stages** (`src/pipeline/physical.rs`), as Flink plans a job, and the start-up log prints the plan: a source stage; stateless operators and lookups of tables nothing writes chained onto the stage before them; a hash exchange before every keyed operator by that operator's own key (and before one whose rows an `UNNEST` has multiplied, even on the key they are already hashed by, so it is fed a bounded number at a time) (a coarser key only for a chain of state-table reads and writes, a MERGE with the lookups of the tables it writes, whose keys must share a column); a GROUP BY over another GROUP BY's changes on the same key chained in the same stage, and on a different key fed through an exchange that may send a change as two halves, one for the group it leaves and one for the group it joins; a join stage with each side's last GROUP BY and any interior GROUP BY whose key contains the join key, fed by hash exchanges by the join key (the coarsened key for the fused interior GROUP BYs) from the source or each side's earlier stages; and the sink hand-off chained. A stage that has no usable key, whose operators share a state table across a keyed operator, or that runs a window or a row-wise state-table chain (until later milestones) runs at parallelism 1, and the log says why; every other stage runs on every core. Every stage is built as an instance (`Stage`) that runs its own range of the operator list, and an executor (`Pipeline`) per INSERT delivers what a stage sends the next (its rows, the watermark it holds, the advance of the watermark, a GROUP BY's changes) in order; no stage reads another's state, and a stage that has time-driven stages after it sends every rise of the watermark. The source stage runs at every source instance; each later stage runs on every core by key group, so a job at one core behaves as it did before it was planned into stages; stored state keeps the names of the whole operator list. Key groups (`src/keygroup.rs`) place keyed state: `xxh3_64` of the encoded key modulo 32,768, handed to instances by Flink's formulas, so a job can restart with another number of instances. Keyed state is kept in one store part per instance (`insert-<insert>-<stage>@<instance>`); each instance reads the earliest timers of its own key groups at start-up, into its timer buffer, the arrival counter is stored as the highest across instances, and logged keys are routed by key group when the stored key is the stage's routing key. A restart from a checkpoint holding a parked step, or input read ahead and not yet run, recovers at the stored parallelism, checkpoints, then rebuilds at the requested parallelism (`--cores`).
+Each `INSERT` is planned into **stages** (`src/pipeline/physical.rs`), as Flink plans a job, and the start-up log prints the plan: a source stage; stateless operators and lookups of tables nothing writes chained onto the stage before them; a hash exchange before every keyed operator by that operator's own key (and before one whose rows an `UNNEST` has multiplied, even on the key they are already hashed by, so it is fed a bounded number at a time) (a coarser key only for a chain of state-table reads and writes, a MERGE with the lookups of the tables it writes, whose keys must share a column); a GROUP BY over another GROUP BY's changes on the same key chained in the same stage, and on a different key fed through an exchange that may send a change as two halves, one for the group it leaves and one for the group it joins; a join stage with each side's last GROUP BY and any interior GROUP BY whose key contains the join key, fed by hash exchanges by the join key (the coarsened key for the fused interior GROUP BYs) from the source or each side's earlier stages; and the sink hand-off chained. A stage that has no usable key, whose operators share a state table across a keyed operator, that runs a window with no key, or that runs a row-wise state-table chain (until a later milestone) runs at parallelism 1, and the log says why; every other stage runs on every core. A window stage is fed by a hash exchange of its keys without the window, so all windows of one key are at one instance; a `GROUP BY` that includes a window column, by all of its keys. Every stage is built as an instance (`Stage`) that runs its own range of the operator list, and an executor (`Pipeline`) per INSERT delivers what a stage sends the next (its rows, the watermark it holds, the advance of the watermark, a GROUP BY's changes) in order; no stage reads another's state, and a stage that has time-driven stages after it sends every rise of the watermark. The source stage runs at every source instance; each later stage runs on every core by key group, so a job at one core behaves as it did before it was planned into stages; stored state keeps the names of the whole operator list. Key groups (`src/keygroup.rs`) place keyed state: `xxh3_64` of the encoded key modulo 32,768, handed to instances by Flink's formulas, so a job can restart with another number of instances. Keyed state is kept in one store part per instance (`insert-<insert>-<stage>@<instance>`); each instance reads the earliest timers of its own key groups at start-up, into its timer buffer, the arrival counter is stored as the highest across instances, and logged keys are routed by key group when the stored key is the stage's routing key. A restart from a checkpoint holding a parked step, or input read ahead and not yet run, recovers at the stored parallelism, checkpoints, then rebuilds at the requested parallelism (`--cores`).
 
 Koral keeps source positions itself, like Flink, so it needs no Kafka consumer groups.
 
@@ -438,6 +444,18 @@ system allocator, on macOS and on Linux arm64.
 
 ## Upgrading
 
+- **Windows run on every core.** Earlier versions ran every window at one instance, whatever
+  `--cores` said. A state directory of a job with keyed windows, or a `GROUP BY` of windows, that
+  was written with `--cores` above 1 is refused at start-up, with a message saying so, and nothing in it is changed. To
+  keep its state:
+  1. Stop the job and start the **old** version on the same state directory with `--cores 1`.
+  2. Leave it running until it has read at least one new record and checkpointed, then stop it.
+  3. Start the new version with any `--cores`.
+
+  Or start the new version with a new `--state-dir`. A directory written with `--cores 1`
+  opens at any number of cores, and nothing is converted. Jobs whose windows, and `GROUP BY`s of
+  windows, still run at one instance are not affected. The order in which window results are written has changed; see
+  **Windows** above.
 - **`GROUP BY` keys that call `random()`, `uuid()`, `EVENT_DATE()` or `EVENT_TIMESTAMP()`.** Each row's key is now worked out once, by the instance that sends the row, and the receiving instance uses that value.
   - **Wrong totals before, on more than one core:** a continuously updated `GROUP BY`, or a join of such results, keyed by `random()` or `uuid()`. Rows were counted by instances that did not own their group, which overwrote each other's results, so rows were silently lost. A state directory of such a job **is not refused** and keeps its wrong totals: it **needs a new `--state-dir`** to get right ones. The exception is one stopped with input read but not yet counted, which fails with a message saying it needs a new state directory.
   - **Wrong totals before, at any number of cores:** a `GROUP BY` over changes keyed by `random()` or `uuid()`. A row that changed was taken out of another group than the one it was counted into. The `GROUP BY` below now keeps the value with its row and draws a new one when it evaluates the row again, as for the same call in a view between the two. Its state directory **is refused** at start-up and needs a new `--state-dir`.
@@ -456,8 +474,8 @@ system allocator, on macOS and on Linux arm64.
   A sink fed by a keyed stage (a `GROUP BY`, a `MERGE`, a join) has one writer per instance
   that feeds it, so at more than one core `'fixed'` there also writes up to `min(--cores, P)`
   partitions (writer `i` writes partition `i % P`); the old single-partition output is kept at
-  `--cores 1`, or when the feeding stage runs at one instance (a window, a row-wise segment, or
-  a one-partition source). The gain is that no output partition is left empty, so a job
+  `--cores 1`, or when the feeding stage runs at one instance (a window with no key, a row-wise
+  segment, or a one-partition source). The gain is that no output partition is left empty, so a job
   reading the topic no longer stalls on a partition that never receives data. Offsets, state
   and keyed sinks are unaffected, and the change takes effect at the next start.
 - **State of a `GROUP BY` over changes.** It is now stored as totals, value counts or members (above). A state directory of a job that has a `GROUP BY` over changes, written before, is refused at start-up and needs a new `--state-dir`; nothing is converted. Other jobs' state directories are read as before.
@@ -474,7 +492,8 @@ system allocator, on macOS and on Linux arm64.
   start it with a new `--state-dir` (the old written-key logs are also refused in their old
   layout, so stop an old job cleanly with the earlier build if you need to drain it first).
   A marked state directory with a damaged marker or an incomplete per-instance watermark set
-  is refused with the same message.
+  is refused with the same message (a window stage an earlier version ran as one instance has
+  its own message, above).
 
 ## Development
 

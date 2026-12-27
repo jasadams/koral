@@ -382,3 +382,99 @@ mod broker {
         assert_matches_oracle(&events, &read_all(&client, &output).await);
     }
 }
+
+/// The identity job with a session window per `canonical_id` after it, in place of its
+/// capture sink: the state-table chain stays one instance and the windows run on every
+/// core. Generated IDs differ between runs, so the sessions are compared without them.
+#[tokio::test]
+async fn sessions_per_canonical_id_after_identity_are_the_same_at_one_core_and_at_four() {
+    let client = Client::new(&broker());
+    let input = topic("raw");
+    let mut state = 7u64;
+    let mut next = |m: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % m
+    };
+    client.partitions(&input, true).await.unwrap();
+    let records: Vec<Record> = (0..10_000i64)
+        .map(|i| {
+            let event = Event {
+                id: format!("r{i}"),
+                tenant: format!("t{}", next(2)),
+                anon: format!("a{}", next(600)),
+                user: (next(3) == 0).then(|| format!("u{}", next(200))),
+            };
+            let mut row = raw(&event);
+            row["ts"] = crate::kafka::iso(1_796_810_400_000 + i * 5_000).into();
+            Record {
+                offset: 0,
+                timestamp: crate::now_ms(),
+                key: None,
+                value: Some(Bytes::from(row.to_string())),
+            }
+        })
+        .collect();
+    for chunk in records.chunks(500) {
+        client.produce(&input, 0, chunk).await.unwrap();
+    }
+    let mut results = Vec::new();
+    for cores in [1, 4] {
+        let output = topic("per-canonical");
+        let whole = job(&input, "unused", true);
+        let whole = whole
+            .replace(
+                "properties STRING\n)",
+                "properties STRING, ts TIMESTAMP(3) NOT NULL, WATERMARK FOR ts AS ts\n)",
+            )
+            .replace("e.country, e.properties,", "e.country, e.properties, e.ts,")
+            .replace(
+                "r.source.properties AS properties,",
+                "r.source.properties AS properties, r.source.ts AS ts,",
+            );
+        let (chain, _) = whole
+            .split_once("INSERT INTO identity_capture")
+            .expect("the job ends in its capture sink");
+        let script = format!(
+            "{chain}
+             CREATE VIEW resolved AS SELECT r.source.tenant_id AS tenant_id, r.new.canonical_id AS canonical_id,
+               r.source.ts AS ts FROM anonymous_applied r;
+             CREATE TABLE per_canonical (tenant_id STRING, s TIMESTAMP(3), e TIMESTAMP(3), n BIGINT)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{}');
+             INSERT INTO per_canonical SELECT tenant_id, w.start, w.end, n FROM
+               (SELECT tenant_id, canonical_id, SESSION(INTERVAL '30' MINUTE) AS w, COUNT(*) AS n
+                  FROM resolved GROUP BY tenant_id, canonical_id, w);",
+            broker()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = config(dir.path());
+        settings.cores = cores;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let job = koral::plan(&script).await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(120), koral::run(job, &settings, stopped))
+            .await
+            .expect("bounded job should finish")
+            .unwrap();
+        assert_eq!(report.late_rows, 0, "at {cores} cores");
+        if cores == 4 {
+            let took = report
+                .keyed_rows
+                .iter()
+                .filter(|(name, rows)| name.starts_with("INSERT 0.0 stage 2 @") && **rows > 0)
+                .count();
+            assert_eq!(took, 4, "{:?}", report.keyed_rows);
+        }
+        let mut rows: Vec<String> = read_all(&client, &output)
+            .await
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect();
+        rows.sort();
+        assert!(!rows.is_empty());
+        results.push(rows);
+    }
+    assert_eq!(results[1].len(), results[0].len());
+    assert!(results[1] == results[0], "the sessions differ");
+}
