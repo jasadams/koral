@@ -1791,7 +1791,7 @@ impl GroupAggregate {
 
     /// See [`OwnedTimers::set_key_groups`].
     pub fn set_key_groups(&mut self, groups: RangeInclusive<usize>) {
-        self.shared = groups != (0..=crate::keygroup::MAX_KEY_GROUPS - 1);
+        self.shared = crate::keygroup::owns_part(&groups);
         self.timers.set_key_groups(groups);
     }
 

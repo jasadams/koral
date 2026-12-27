@@ -5,6 +5,7 @@
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
 
 use crate::kafka::{broker, config, create_topic, iso, produce_json, read_all, topic};
+use crate::pieces::Child;
 use koral::kafka::Client;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -202,6 +203,16 @@ async fn window_keyed_by(key: &str, compare: bool) {
             .map(|row| serde_json::from_str::<Value>(row).unwrap()["n"].as_i64().unwrap())
             .sum();
         assert_eq!(counted, rows.len() as i64, "rows counted at {cores} cores");
+        // A key that meant one thing to the sender and another to the instance that owns
+        // it would split a window in two, which the total does not show.
+        let windows: std::collections::HashSet<String> = written
+            .iter()
+            .map(|row| {
+                let row: Value = serde_json::from_str(row).unwrap();
+                format!("{} {}", row["b"], row["s"])
+            })
+            .collect();
+        assert_eq!(windows.len(), written.len(), "a window written twice at {cores} cores");
         results.push(written);
     }
     if compare {
@@ -338,6 +349,10 @@ async fn a_state_directory_from_one_window_instance_is_refused_with_the_way_to_u
     let store = koral::state::Store::open(dir.path(), &Default::default()).unwrap();
     assert_eq!(store.meta_keys("").unwrap(), kept);
     assert_eq!(store.offsets().unwrap(), offsets);
+
+    let dir = tempfile::tempdir().unwrap();
+    run(&script, dir.path(), 1).await.unwrap();
+    run(&script, dir.path(), 4).await.unwrap();
 }
 
 /// Set on the child: the job it runs, its state directory and the file it leaves when a
@@ -380,16 +395,6 @@ fn hold_at_a_parked_commit(point: &str) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_secs(600));
     }
     Ok(())
-}
-
-/// A child process, killed and waited for when dropped.
-struct Child(std::process::Child);
-
-impl Drop for Child {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// Run `script` in a process of its own and kill it at its first parked checkpoint.

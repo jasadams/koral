@@ -74,9 +74,9 @@ realistic example workloads along the way:
   - Sessions merge when a row falls within the gap of two of them.
   - A later `GROUP BY` that includes the window column (for example after `UNNEST`) aggregates each window's rows again, emitted when that window is.
   - Each row is judged against the watermark the rows before it set, whatever the fetch size, so a replay gives the same windows. A row behind the watermark still joins a window that is open; a row whose window has already been emitted is late, and is dropped and logged, as in Flink SQL.
-  - Windows run at one instance per core, by the window keys (the `GROUP BY` columns other than the window). A window with no key, or followed by a `MERGE` into, or a lookup of a state table it writes, on its own key, runs at one instance, and the start-up log says why.
-  - Each instance writes the results that close together in (window end, key group, key) order. Results of different keys made by different instances may be written in any order; the windows of one key still come in order of their end. What can differ from run to run is therefore only what depends on the order *between* keys:
-    - a sink `PRIMARY KEY`, or a later `MERGE`, coarser than the window key (for example one row per user from windows keyed by user and page): the row written last need not be the latest window;
+  - Windows run at one instance per core, by the window keys (the `GROUP BY` columns other than the window). A window with no key, a window followed by a `MERGE` on its own key, and a window sharing a stage with a state table used on both sides of a keyed operator run at one instance, and the start-up log says why.
+  - Each instance writes the results that close together in (window end, key group, key) order; results made by different instances may be written in any order. All windows of one window key are made by one instance, so a window's own results for one key still come in order of their end. A later `GROUP BY` that includes the window column is different: it is spread by all its keys, the window among them, so its results for the windows of one key may be written in any order. What can differ from run to run is therefore what depends on the order between instances:
+    - a sink `PRIMARY KEY`, or a later `MERGE`, coarser than the window key (for example one row per user from windows keyed by user and page), or one that leaves out the window of a later `GROUP BY` that includes it: the row written last need not be the latest window;
     - a later `GROUP BY` coarser than the window key: `ARRAY_AGG` and `STRING_AGG` without `ORDER BY`, and `FIRST_VALUE` or `LAST_VALUE` where event time and `ORDER BY` tie, see the rows in the order they arrive.
 
     Where that matters, use an aggregate that does not depend on order (such as `MAX`), or an `ORDER BY` whose values are unique.
@@ -445,16 +445,16 @@ system allocator, on macOS and on Linux arm64.
 ## Upgrading
 
 - **Windows run on every core.** Earlier versions ran every window at one instance, whatever
-  `--cores` said. A state directory of a job with keyed windows that was written with `--cores`
-  above 1 is refused at start-up, with a message saying so, and nothing in it is changed. To
+  `--cores` said. A state directory of a job with keyed windows, or a `GROUP BY` of windows, that
+  was written with `--cores` above 1 is refused at start-up, with a message saying so, and nothing in it is changed. To
   keep its state:
   1. Stop the job and start the **old** version on the same state directory with `--cores 1`.
   2. Leave it running until it has read at least one new record and checkpointed, then stop it.
   3. Start the new version with any `--cores`.
 
   Or start the new version with a new `--state-dir`. A directory written with `--cores 1`
-  opens at any number of cores, and nothing is converted. Jobs whose windows still run at one
-  instance are not affected. The order in which window results are written has changed; see
+  opens at any number of cores, and nothing is converted. Jobs whose windows, and `GROUP BY`s of
+  windows, still run at one instance are not affected. The order in which window results are written has changed; see
   **Windows** above.
 - **`GROUP BY` keys that call `random()`, `uuid()`, `EVENT_DATE()` or `EVENT_TIMESTAMP()`.** Each row's key is now worked out once, by the instance that sends the row, and the receiving instance uses that value.
   - **Wrong totals before, on more than one core:** a continuously updated `GROUP BY`, or a join of such results, keyed by `random()` or `uuid()`. Rows were counted by instances that did not own their group, which overwrote each other's results, so rows were silently lost. A state directory of such a job **is not refused** and keeps its wrong totals: it **needs a new `--state-dir`** to get right ones. The exception is one stopped with input read but not yet counted, which fails with a message saying it needs a new state directory.

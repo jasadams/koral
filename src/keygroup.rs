@@ -53,6 +53,12 @@ pub fn owner(group: usize, parallelism: usize) -> usize {
     group * parallelism / MAX_KEY_GROUPS
 }
 
+/// Whether an instance that owns `groups` owns only some of the key groups, so that its
+/// rows were sent to it by their keys.
+pub fn owns_part(groups: &RangeInclusive<usize>) -> bool {
+    *groups != (0..=MAX_KEY_GROUPS - 1)
+}
+
 /// The key groups instance `index` (of `parallelism`) owns, first to last.
 pub fn range(index: usize, parallelism: usize) -> RangeInclusive<usize> {
     assert!(

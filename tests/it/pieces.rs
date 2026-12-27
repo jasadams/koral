@@ -378,7 +378,7 @@ async fn run_child(dir: &Path) {
 }
 
 /// The job's process, killed and waited for when dropped.
-struct Child(std::process::Child);
+pub(crate) struct Child(pub(crate) std::process::Child);
 
 impl Drop for Child {
     fn drop(&mut self) {
