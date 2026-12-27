@@ -334,13 +334,12 @@ fn snapshot(dir: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The checkpoint's own watermark of the job's stages
-/// (`watermarks/<insert>/<stage>/<instance>`): the highest, which the start-up drain
-/// advances to and a parked key's due time is at or below.
-fn checkpoint_watermark(dir: &Path) -> Option<i64> {
+/// The watermarks a checkpoint stored for the stages of the keys under `prefix`
+/// (`watermarks/<insert>/<stage>/<instance>`).
+fn stored_watermarks(dir: &Path, prefix: &str) -> Vec<i64> {
     let store = StateStore::open(dir).unwrap();
     store
-        .meta_keys("watermarks/0.0/")
+        .meta_keys(prefix)
         .unwrap()
         .iter()
         // The stage's watermark, not the one its channels stood at (which input read ahead
@@ -350,7 +349,13 @@ fn checkpoint_watermark(dir: &Path) -> Option<i64> {
             let bytes = store.meta(key).unwrap()?;
             serde_json::from_slice::<Option<i64>>(&bytes).unwrap()
         })
-        .max()
+        .collect()
+}
+
+/// The checkpoint's own watermark of the job's stages: the highest, which the start-up
+/// drain advances to and a parked key's due time is at or below.
+fn checkpoint_watermark(dir: &Path) -> Option<i64> {
+    stored_watermarks(dir, "watermarks/0.0/").into_iter().max()
 }
 
 /// The unfinished work a killed run's store holds at a step to `watermark`: due keys at
@@ -640,9 +645,9 @@ async fn a_job_stopped_as_it_restarts_runs_the_step_a_later_stage_was_behind_on(
     // this store.
     StateStore::open(dir.path()).unwrap().clear_written().unwrap();
     let new_day = checkpoint_watermark(dir.path()).expect("the window stage's watermark");
-    let behind = join_watermarks(dir.path());
+    let behind = stored_watermarks(dir.path(), "watermarks/0.0/2/");
     assert!(
-        behind.iter().all(|&watermark| watermark < new_day),
+        !behind.is_empty() && behind.iter().all(|&watermark| watermark < new_day),
         "the join is not behind {new_day}: {behind:?}"
     );
 
@@ -650,27 +655,11 @@ async fn a_job_stopped_as_it_restarts_runs_the_step_a_later_stage_was_behind_on(
     let (_stop, stopped) = tokio::sync::watch::channel(true);
     koral::run(job, &config(None), stopped).await.unwrap();
 
-    let after = join_watermarks(dir.path());
+    let after = stored_watermarks(dir.path(), "watermarks/0.0/2/");
     assert!(
-        after.iter().all(|&watermark| watermark == new_day),
+        !after.is_empty() && after.iter().all(|&watermark| watermark == new_day),
         "the clean stop did not checkpoint the join's step to {new_day}: {after:?}"
     );
-}
-
-/// The watermarks the checkpoint stored for the join stage's instances of the window job.
-fn join_watermarks(dir: &Path) -> Vec<i64> {
-    let store = StateStore::open(dir).unwrap();
-    store
-        .meta_keys("watermarks/0.0/2/")
-        .unwrap()
-        .iter()
-        .map(|key| {
-            let bytes = store.meta(key).unwrap().expect("a listed key");
-            serde_json::from_slice::<Option<i64>>(&bytes)
-                .unwrap()
-                .expect("a watermark")
-        })
-        .collect()
 }
 
 /// The same kills with a session window side: the closed sessions are window work of an

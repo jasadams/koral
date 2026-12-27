@@ -1583,20 +1583,13 @@ mod tests {
     use super::*;
 
     fn source_of(partitions: &[i32], closed: &[i32]) -> KafkaSource {
-        let (sender, inbox) = crossbeam_channel::unbounded();
-        drop(sender);
-        KafkaSource {
-            table: "events".to_string(),
-            instance: 0,
-            offsets: partitions.iter().map(|p| (*p, 0)).collect(),
-            watermarks: BTreeMap::new(),
-            event_time: false,
-            end: None,
-            inbox,
-            permits: BTreeMap::new(),
-            tasks: Vec::new(),
-            closed: closed.iter().copied().collect(),
-        }
+        // The sender is dropped here, so the inbox is disconnected.
+        let (mut source, _) = KafkaSource::without_readers(0, 0, None);
+        source.offsets = partitions.iter().map(|p| (*p, 0)).collect();
+        source.watermarks = BTreeMap::new();
+        source.event_time = false;
+        source.closed = closed.iter().copied().collect();
+        source
     }
 
     /// A disconnected inbox is the end of the input only when every reader said it had ended.

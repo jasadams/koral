@@ -509,7 +509,7 @@ impl KeyedInstance {
     fn stop_for_checkpoint(&mut self, run: &mut Run) -> Result<()> {
         self.export()?;
         self.wires.point("stopped")?;
-        // A trigger comes only for work no checkpoint has recorded.
+        // The checkpoint asked for early is triggered only when work is marked.
         self.wires.dirty();
         if !self.wires.flags.early.swap(true, Ordering::AcqRel) {
             self.wires.event(Event::Early);

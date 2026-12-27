@@ -721,11 +721,10 @@ mod tests {
         );
     }
 
-    /// A source's message sent before it stopped may still be unread when nothing is
-    /// marked for a checkpoint, so the job takes one triggered after the sources stopped
-    /// before it lets any instance leave. The test plays the instances.
-    #[tokio::test]
-    async fn a_stopped_job_commits_a_checkpoint_before_it_shuts_down_though_nothing_is_marked() {
+    /// Run a job that is told to stop as it starts, with the test playing its one source and
+    /// one keyed instance, and return the controls each was sent. `marked` says the job
+    /// has work marked and asks for its checkpoint early before anything has started.
+    async fn controls_of_a_job_stopped_as_it_starts(marked: bool) -> [Vec<String>; 2] {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path(), &Default::default()).unwrap());
         let (events, heard) = tokio::sync::mpsc::unbounded_channel();
@@ -762,7 +761,10 @@ mod tests {
                         };
                         (format!("trigger {epoch}"), Some(Event::Ack(Box::new(ack))))
                     }
-                    Control::Complete(epoch) => (format!("complete {epoch}"), None),
+                    Control::Complete(epoch) => {
+                        parts[id].complete(epoch).expect("the epoch completes");
+                        (format!("complete {epoch}"), None)
+                    }
                     Control::Resume => ("resume".to_string(), None),
                     Control::Shutdown => {
                         left += 1;
@@ -788,6 +790,8 @@ mod tests {
             recover_only: false,
         };
         let flags = Arc::new(Flags::default());
+        flags.dirty.store(marked, Ordering::Release);
+        flags.early.store(marked, Ordering::Release);
         let (_stop, mut stopped) = watch::channel(true);
         let mut running = Running {
             cancel: None,
@@ -805,10 +809,37 @@ mod tests {
             .drive(&job, &mut stopped, &mut running, BTreeMap::new(), BTreeMap::new())
             .await
             .unwrap();
-        let [source, keyed] = instances.join().unwrap();
+        running.join();
+        instances.join().unwrap()
+    }
+
+    /// A source's message sent before it stopped may still be unread when nothing is
+    /// marked for a checkpoint, so the job takes one triggered after the sources stopped
+    /// before it lets any instance leave.
+    #[tokio::test]
+    async fn a_stopped_job_commits_a_checkpoint_before_it_shuts_down_though_nothing_is_marked() {
+        let [source, keyed] = controls_of_a_job_stopped_as_it_starts(false).await;
         assert_eq!(source, ["start", "stop", "trigger 1", "complete 1", "shutdown"]);
         assert_eq!(keyed, ["reemit", "drain", "trigger 1", "complete 1", "shutdown"]);
-        running.join();
+    }
+
+    /// A checkpoint triggered before the sources stopped is not the one that closes the
+    /// job: what a source sent afterwards is behind no barrier of it.
+    #[tokio::test]
+    async fn a_checkpoint_triggered_before_the_sources_stopped_does_not_close_the_job() {
+        let [_, keyed] = controls_of_a_job_stopped_as_it_starts(true).await;
+        assert_eq!(
+            keyed,
+            [
+                "reemit",
+                "drain",
+                "trigger 1",
+                "complete 1",
+                "trigger 2",
+                "complete 2",
+                "shutdown"
+            ]
+        );
     }
 
     /// Commit threads are reaped as they end: after any number of checkpoints the job
