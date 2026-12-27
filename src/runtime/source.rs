@@ -283,6 +283,7 @@ impl SourceInstance {
         // ahead of this trigger; what is queued behind it (a start, a stop) is the main
         // loop's, after the barrier: so a start always tells the watermark it resumes at,
         // and a source says it has stopped only when nothing but barriers is left to send.
+        self.wires.point("source-barrier")?;
         for insert in &self.inserts {
             if let Some(out) = &insert.out {
                 out.barrier(&self.wires, epoch)?;
