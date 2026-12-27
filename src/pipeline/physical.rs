@@ -170,7 +170,6 @@ enum Entry {
     Single,
 }
 
-const WINDOWS_LATER: &str = "windows run on every core in a later milestone (KOR-91)";
 const SEGMENTS_LATER: &str = "state-table chains run on every core in a later milestone (KOR-87)";
 
 /// Plan one pipeline.
@@ -538,7 +537,7 @@ fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
                 need,
                 half_changes: false,
                 out: Some((0..width).map(|k| if k < at { k } else { k + 1 }).collect()),
-                one_instance: Some(WINDOWS_LATER),
+                one_instance: None,
             })
         }
         Op::GroupBy(group) => {
@@ -552,7 +551,7 @@ fn keyed_at(owner: &Stage, ops: &[Op], i: usize, upto: usize) -> Option<Keyed> {
                 need,
                 half_changes: false,
                 out: Some((0..group.key_types().len()).collect()),
-                one_instance: Some(WINDOWS_LATER),
+                one_instance: None,
             })
         }
         Op::Group(group) => {

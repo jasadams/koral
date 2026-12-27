@@ -797,6 +797,31 @@ impl Router {
     }
 }
 
+/// The key columns of the rows entering a keyed operator: those the rows carry, being
+/// what its instance was chosen by ([`Router`]), and the others evaluated here. A volatile
+/// key `chosen_by` names, one the instance was chosen by, must come with the rows: worked
+/// out again it would be another value, and `without` is the error then.
+pub(crate) fn carried_keys(
+    keys: &[Arc<dyn PhysicalExpr>],
+    eval: &RecordBatch,
+    routed: Option<&RecordBatch>,
+    chosen_by: impl Fn(usize) -> bool,
+    without: &str,
+) -> Result<Vec<ArrayRef>> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, key)| {
+            if let Some(column) = routed.and_then(|r| r.column_by_name(&i.to_string())) {
+                return Ok(column.clone());
+            }
+            if chosen_by(i) && is_volatile(key) {
+                bail!("a row reached {without}; it needs a new state directory");
+            }
+            Ok(key.evaluate(eval)?.into_array(eval.num_rows())?)
+        })
+        .collect()
+}
+
 pub struct GroupAggregate {
     keys: Vec<Arc<dyn PhysicalExpr>>,
     key_types: Vec<DataType>,
@@ -1211,22 +1236,14 @@ impl GroupAggregate {
     /// The key columns of the rows entering: those the rows carry, being what this
     /// instance was chosen by, and the others evaluated here.
     fn row_keys(&self, eval: &RecordBatch, routed: Option<&RecordBatch>) -> Result<Vec<ArrayRef>> {
-        self.keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| {
-                if let Some(column) = routed.and_then(|r| r.column_by_name(&i.to_string())) {
-                    return Ok(column.clone());
-                }
-                let routes = self.routing.as_ref().is_none_or(|order| order.contains(&i));
-                if self.shared && routes && is_volatile(key) {
-                    bail!(
-                        "a row reached a GROUP BY without the random() or uuid() key value its instance was chosen by (input queued by an earlier version of Koral); it needs a new state directory"
-                    );
-                }
-                Ok(key.evaluate(eval)?.into_array(eval.num_rows())?)
-            })
-            .collect()
+        let routes = |i| self.shared && self.routing.as_ref().is_none_or(|order| order.contains(&i));
+        carried_keys(
+            &self.keys,
+            eval,
+            routed,
+            routes,
+            "a GROUP BY without the random() or uuid() key value its instance was chosen by (input queued by an earlier version of Koral)",
+        )
     }
 
     /// Mark group `id` as changed since the last checkpoint.

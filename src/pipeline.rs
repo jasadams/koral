@@ -2224,6 +2224,13 @@ impl Stage {
         }
     }
 
+    /// Whether this stage's operators hold a window or a GROUP BY of windows.
+    pub(crate) fn runs_windows(&self) -> bool {
+        self.ops[self.stage_start..self.stage_end]
+            .iter()
+            .any(|op| matches!(op, Op::Window(_) | Op::GroupBy(_)))
+    }
+
     /// Where this stage's operators end.
     pub(crate) fn stage_end(&self) -> usize {
         self.stage_end
@@ -3483,8 +3490,8 @@ impl Stage {
             .as_ref()
             .ok_or_else(|| anyhow!("a window needs event time"))?;
         let prepared = match &mut self.ops[i] {
-            Op::Window(w) => w.prepare(&rows.batch, times)?,
-            Op::GroupBy(g) => g.prepare(&rows.batch, times)?,
+            Op::Window(w) => w.prepare(&rows.batch, times, rows.keys.as_ref())?,
+            Op::GroupBy(g) => g.prepare(&rows.batch, times, rows.keys.as_ref())?,
             _ => unreachable!(),
         };
         let rows_in = rows.batch.num_rows();
@@ -3796,8 +3803,8 @@ impl Stage {
         let groups = keygroup::range(index, parallelism);
         for op in &mut self.ops {
             match op {
-                Op::Window(w) => w.closing.set_key_groups(groups.clone()),
-                Op::GroupBy(g) => g.closing.set_key_groups(groups.clone()),
+                Op::Window(w) => w.set_key_groups(groups.clone()),
+                Op::GroupBy(g) => g.set_key_groups(groups.clone()),
                 Op::Group(g) => g.set_key_groups(groups.clone()),
                 _ => {}
             }
@@ -3809,8 +3816,10 @@ impl Stage {
     pub(crate) fn router_at_start(&self) -> Result<crate::group::Router> {
         match &self.ops[self.stage_start] {
             Op::Group(group) => Ok(group.router()),
+            Op::Window(window) => Ok(window.router()),
+            Op::GroupBy(group) => Ok(group.router()),
             _ => bail!(
-                "INSERT INTO {}: stage at operator {} does not begin with a keyed GROUP BY",
+                "INSERT INTO {}: stage at operator {} does not begin with a keyed operator",
                 self.sink,
                 self.stage_start
             ),

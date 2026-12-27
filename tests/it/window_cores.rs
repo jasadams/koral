@@ -339,3 +339,177 @@ async fn a_state_directory_from_one_window_instance_is_refused_with_the_way_to_u
     assert_eq!(store.meta_keys("").unwrap(), kept);
     assert_eq!(store.offsets().unwrap(), offsets);
 }
+
+/// Set on the child: the job it runs, its state directory and the file it leaves when a
+/// checkpoint that cut a parked step has committed.
+const CHILD_DIR: &str = "KORAL_WINDOW_CORES_CHILD";
+const CHILD_JOB: &str = "KORAL_WINDOW_CORES_JOB";
+/// The kill test, as this binary addresses it, for the child to run.
+const KILL_TEST: &str = "window_cores::a_window_batch_stopped_part_way_and_killed_keeps_its_computed_keys";
+/// A parked step's rest, as [`koral`] stores it: the last number of an instance's queue.
+const STEP_REST: &str = "18446744073709551615";
+/// The first byte of the stored rest of a stopped batch whose rows have key values with
+/// them.
+const KEYED_REST: u8 = 12;
+
+fn kill_config(dir: &std::path::Path) -> koral::JobConfig {
+    koral::JobConfig {
+        state_dir: dir.to_path_buf(),
+        checkpoint_interval: Duration::from_millis(20),
+        state_store: Default::default(),
+        group_cache: 2_000,
+        cores: 4,
+        // Fewer than the sessions one instance closes at once, and each chunk of them
+        // more rows than an UNNEST hands on at a time.
+        chunk_keys: 2_000,
+        channel_capacity: 2,
+        hook: Some(hold_at_a_parked_commit),
+    }
+}
+
+fn marker(dir: &str) -> std::path::PathBuf {
+    std::path::Path::new(dir).join("parked.marker")
+}
+
+/// In the child, hold the job at its first parked checkpoint to be killed there.
+fn hold_at_a_parked_commit(point: &str) -> anyhow::Result<()> {
+    if point == "parked-committed"
+        && let Ok(dir) = std::env::var(CHILD_DIR)
+    {
+        std::fs::write(marker(&dir), point)?;
+        std::thread::sleep(Duration::from_secs(600));
+    }
+    Ok(())
+}
+
+/// A child process, killed and waited for when dropped.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Run `script` in a process of its own and kill it at its first parked checkpoint.
+/// `false` when the job finished without one.
+async fn kill_at_a_parked_commit(script: &str, dir: &std::path::Path) -> bool {
+    let marker = marker(dir.to_str().unwrap());
+    let _ = std::fs::remove_file(&marker);
+    let mut child = Child(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([KILL_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, dir)
+            .env(CHILD_JOB, script)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let started = std::time::Instant::now();
+    while !marker.exists() {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "the job failed: {status}");
+            return false;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120), "no parked checkpoint");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
+}
+
+/// Each input or rest of one the checkpoint in `dir` holds to run, and its first byte.
+fn stored_input(dir: &std::path::Path) -> Vec<(String, u8)> {
+    let store = koral::state::Store::open(dir, &Default::default()).unwrap();
+    store
+        .meta_keys("channel/")
+        .unwrap()
+        .into_iter()
+        .map(|key| {
+            let tag = store.meta(&key).unwrap().unwrap()[0];
+            (key, tag)
+        })
+        .collect()
+}
+
+/// A batch of rows that closes more sessions than one chunk stops part way, at four
+/// instances: the rows it has yet to add keep their keys through the checkpoint, the kill
+/// and the restart, with the rest of an `UNNEST` beside them, and every row of the input
+/// comes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_batch_stopped_part_way_and_killed_keeps_its_computed_keys() {
+    if let Ok(dir) = std::env::var(CHILD_DIR) {
+        let script = std::env::var(CHILD_JOB).unwrap();
+        let job = koral::plan(&script).await.expect("the child plans its job");
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        koral::run(job, &kill_config(std::path::Path::new(&dir)), stopped)
+            .await
+            .expect("the child runs its job");
+        return;
+    }
+    const KEYS: i64 = 12_000;
+    const EACH: i64 = 12;
+    let client = Client::new(&broker());
+    let input = topic("events");
+    create_topic(&input, 1).await;
+    let row = |k: String, v: i64, time: i64| (k, v, time);
+    let mut rows: Vec<_> = (0..KEYS * EACH)
+        .map(|v| row(format!("u{}", v % KEYS), v, DAY0 + v / KEYS * SECOND))
+        .collect();
+    // An hour on, every session so far closes, and the rows behind it in its batch wait.
+    let later = DAY0 + 3_600 * SECOND;
+    rows.push(row("tick".to_string(), KEYS * EACH, later));
+    rows.extend((1..3_000).map(|i| row(format!("u{i}"), KEYS * EACH + i, later + i)));
+    produce(&client, &input, &rows).await;
+    for key in ["CONCAT('x', k)", "CONCAT(k, CAST(floor(random() * 2) AS STRING))"] {
+        let output = topic("unnested");
+        create_topic(&output, 1).await;
+        let script = format!(
+            "{}{}
+             CREATE VIEW s AS SELECT {key} AS u, SESSION(INTERVAL '30' MINUTE) AS w, ARRAY_AGG(v) AS vs
+               FROM events GROUP BY 1, 2;
+             INSERT INTO out SELECT u, UNNEST(vs) FROM s;",
+            source(&input, true),
+            sink("out", &output, "u STRING, v BIGINT"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (mut keyed, mut plain) = (false, false);
+        for _ in 0..4 {
+            if !kill_at_a_parked_commit(&script, dir.path()).await {
+                break;
+            }
+            for (key, tag) in stored_input(dir.path()) {
+                keyed |= tag == KEYED_REST;
+                plain |= key.ends_with(STEP_REST) && tag != KEYED_REST;
+            }
+        }
+        assert!(keyed, "no checkpoint held rows with their keys: {key}");
+        assert!(plain, "no checkpoint held the rest of an UNNEST: {key}");
+        let job = koral::plan(&script).await.unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let report = tokio::time::timeout(
+            Duration::from_secs(120),
+            koral::run(job, &kill_config(dir.path()), stopped),
+        )
+        .await
+        .expect("the job finishes")
+        .unwrap();
+        assert_eq!(report.late_rows, 0);
+        let written = read_all(&client, &output).await;
+        let mut values: Vec<i64> = written.iter().map(|row| row["v"].as_i64().unwrap()).collect();
+        values.sort_unstable();
+        values.dedup();
+        assert_eq!(values, (0..KEYS * EACH + 3_000).collect::<Vec<_>>(), "{key}");
+        if key.starts_with("CONCAT('x'") {
+            for row in &written {
+                let v = row["v"].as_i64().unwrap();
+                let want = match v - KEYS * EACH {
+                    0 => "xtick".to_string(),
+                    i @ 1.. => format!("xu{i}"),
+                    _ => format!("xu{}", v % KEYS),
+                };
+                assert_eq!(row["u"], want.as_str(), "row {v}");
+            }
+        }
+    }
+}

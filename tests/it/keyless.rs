@@ -78,7 +78,9 @@ async fn a_session_window_with_no_key_restarts_open_and_closes_with_every_row() 
 async fn a_group_by_over_windows_by_time_alone_restarts_with_its_groups_open() {
     let query = "CREATE VIEW w AS SELECT k, TUMBLE(INTERVAL '1' HOUR) AS w, COUNT(*) AS n FROM events GROUP BY k, w;
                  INSERT INTO out SELECT w.start, SUM(n) FROM w GROUP BY w;";
-    let got = stopped_then_closed(query, &[0, 1, 2], &[3, 4, 120]).await;
+    let mut got = stopped_then_closed(query, &[0, 1, 2], &[3, 4, 120]).await;
+    // Each window is its own group, which may be on another instance: either may be first.
+    got.sort();
     assert_eq!(got, rows(&[("00:00", 5), ("02:00", 1)]));
 }
 

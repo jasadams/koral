@@ -14,7 +14,7 @@
 use crate::codec::{get_batch, get_i64, get_i64s, put_batch, put_i64, put_i64s, take};
 use crate::group::Updates;
 use crate::pipeline::{Msg, Part, Rows};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 
 const ROWS: u8 = 1;
 const MARK: u8 = 2;
@@ -30,6 +30,9 @@ const RESUME: u8 = 9;
 const RESUME_PARTS: u8 = 10;
 /// Rows with the key values they were routed by ([`Rows::keys`]), after the rows.
 const ROWS_KEYED: u8 = 11;
+/// A stopped batch in which a part's rows have key values with them: each part says
+/// whether it does.
+const RESUME_KEYED: u8 = 12;
 
 fn put_rows(out: &mut Vec<u8>, rows: &Rows) -> Result<()> {
     put_batch(out, &rows.batch)?;
@@ -94,6 +97,23 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
                 None => out.push(0),
             }
         }
+        // A window that stops a batch part way sets the rest of it aside with the key
+        // values it was routed by, which the resumed step must add it under.
+        Msg::Resume(parts) if parts.iter().any(|part| part.rows.keys.is_some()) => {
+            out.push(RESUME_KEYED);
+            out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+            for part in parts {
+                out.extend_from_slice(&(part.at as u32).to_le_bytes());
+                put_rows(&mut out, &part.rows)?;
+                match &part.rows.keys {
+                    Some(keys) => {
+                        out.push(1);
+                        put_batch(&mut out, keys)?;
+                    }
+                    None => out.push(0),
+                }
+            }
+        }
         Msg::Resume(parts) => {
             if parts.len() == 1 {
                 out.push(RESUME);
@@ -102,9 +122,6 @@ pub(crate) fn encode(message: &Msg) -> Result<Vec<u8>> {
                 out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
             }
             for part in parts {
-                // What an UNNEST had left is taken after its stage's GROUP BY, if any,
-                // or before the rows are sent to another instance: no key is with it.
-                ensure!(part.rows.keys.is_none(), "rows left to run carry routed keys");
                 out.extend_from_slice(&(part.at as u32).to_le_bytes());
                 put_rows(&mut out, &part.rows)?;
             }
@@ -158,6 +175,17 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Msg> {
         RESUME_PARTS => {
             let count = u32::from_le_bytes(take(input, 4)?.try_into()?) as usize;
             Msg::Resume((0..count).map(|_| get_part(input)).collect::<Result<_>>()?)
+        }
+        RESUME_KEYED => {
+            let count = u32::from_le_bytes(take(input, 4)?.try_into()?) as usize;
+            let part = |_| -> Result<Part> {
+                let mut part = get_part(input)?;
+                if take(input, 1)?[0] != 0 {
+                    part.rows.keys = Some(get_batch(input)?);
+                }
+                Ok(part)
+            };
+            Msg::Resume((0..count).map(part).collect::<Result<_>>()?)
         }
         UPDATES => Msg::Updates(Updates::decode(input)?),
         SIDES => {
@@ -295,6 +323,30 @@ mod tests {
                 assert_eq!(part.rows.judged, Some(Int64Array::from(vec![at as i64, 2])));
             }
         }
+        // A stopped batch's parts keep their key values, and a part without any has none.
+        let parts = vec![
+            Part {
+                at: 1,
+                rows: keyed.slice(1, 1),
+            },
+            Part {
+                at: 2,
+                rows: Rows {
+                    batch: batch.clone(),
+                    times: None,
+                    watermarks: None,
+                    judged: None,
+                    keys: None,
+                },
+            },
+        ];
+        let Msg::Resume(back) = decode(&encode(&Msg::Resume(parts)).unwrap()).unwrap() else {
+            panic!("a stopped batch comes back as one");
+        };
+        let keys = back[0].rows.keys.as_ref().expect("the keys are stored with the part");
+        assert_eq!(keys.column_by_name("0").unwrap().as_ref(), &Int64Array::from(vec![8]));
+        assert!(back[1].rows.keys.is_none());
+        assert_eq!((back[0].at, back[1].at), (1, 2));
         // A checkpoint of an earlier build may hold the message it sent a step that ran
         // as one batch.
         // The bytes that build stored for the end of time.
