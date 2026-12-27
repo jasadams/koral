@@ -328,17 +328,17 @@ impl Pipeline {
             )
         };
         let names: Vec<String> = entry_group.keys().iter().map(physical::expr_name).collect();
-        let keys = join_names
+        let positions = join_names
             .iter()
             .map(|name| {
-                let at = names
+                names
                     .iter()
                     .position(|own| own == name)
-                    .ok_or_else(|| anyhow!("INSERT INTO {}: join side {side} has no key column {name}", self.sink))?;
-                Ok(entry_group.keys()[at].clone())
+                    .ok_or_else(|| anyhow!("INSERT INTO {}: join side {side} has no key column {name}", self.sink))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(crate::group::Router::new(keys, join.key_types().to_vec()))
+        let keys = positions.iter().map(|&at| entry_group.keys()[at].clone()).collect();
+        Ok(crate::group::Router::new(keys, join.key_types().to_vec(), positions))
     }
 
     /// Tell each join side its key's order in the join's key, so restoring its scheduled

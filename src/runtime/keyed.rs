@@ -1017,6 +1017,7 @@ mod tests {
             times: Some(Int64Array::from(vec![0])),
             watermarks: None,
             judged: None,
+            keys: None,
         };
         source.receive(Msg::Rows(rows), &mut store).unwrap();
         let sent = source.take_exported();

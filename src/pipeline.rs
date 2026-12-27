@@ -49,7 +49,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, take};
-use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::{DFSchema, DFSchemaRef, NullHandling, ScalarValue, TableReference};
 use datafusion::execution::SessionState;
@@ -57,6 +57,7 @@ use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -80,6 +81,12 @@ const ARRIVAL_ORDERED: &str = "\naggregates ordered by arrival last";
 /// its ordering values. A definition carrying it is the same query stored by an earlier
 /// version (whose collections and unordered `NTH_VALUE` were not ordered by arrival).
 const NTH_VALUE_ORDERED: &str = "\nNTH_VALUE ordered: arrival last";
+
+/// The line in the definition of a GROUP BY over changes whose keys call `random()` or
+/// `uuid()`: the GROUP BY below keeps their values in its last-sent rows
+/// ([`GroupAggregate::set_drawn`]). State stored without it counted rows out of groups
+/// they were never counted into.
+const DRAWN: &str = "\nrandom values kept with the rows below";
 
 /// A stream joined with a state table on the table's whole primary key.
 pub(crate) struct Lookup {
@@ -242,6 +249,58 @@ pub struct Part {
     pub rows: Rows,
 }
 
+/// `rows`' batch with the values of `drawn` appended: worked out for the rows still in
+/// the result (`present`), and NULL for those a condition removed, whose keys are not read.
+fn with_drawn(rows: &Rows, present: Option<&BooleanArray>, drawn: &[Arc<dyn PhysicalExpr>]) -> Result<RecordBatch> {
+    let n = rows.batch.num_rows();
+    let mut fields = rows.batch.schema().fields().to_vec();
+    let mut columns = rows.batch.columns().to_vec();
+    for (k, expr) in drawn.iter().enumerate() {
+        let value = match present {
+            Some(present) => expr.evaluate_selection(&rows.batch, present)?,
+            None => expr.evaluate(&rows.batch)?,
+        };
+        let column = value.into_array(n)?;
+        let field = Field::new(format!("drawn {k}"), column.data_type().clone(), true);
+        fields.push(Arc::new(field));
+        columns.push(column);
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(n));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        columns,
+        &options,
+    )?)
+}
+
+/// The keys of a GROUP BY over changes that call `random()` or `uuid()`, and its input
+/// with a column for each, which the keys then are.
+struct Drawn {
+    schema: DFSchema,
+    exprs: Vec<Expr>,
+}
+
+impl Drawn {
+    fn new(input: &DFSchema) -> Drawn {
+        Drawn {
+            schema: input.clone(),
+            exprs: Vec::new(),
+        }
+    }
+
+    /// `expr`, or the column that holds its value where it calls a volatile function.
+    fn key(&mut self, expr: &Expr) -> Result<Expr> {
+        if !expr.is_volatile() {
+            return Ok(expr.clone());
+        }
+        let name = format!("drawn {}: {expr}", self.exprs.len());
+        let field = Field::new(&name, expr.get_type(&self.schema)?, true);
+        self.schema = self.schema.join(&DFSchema::try_from(Schema::new(vec![field]))?)?;
+        self.exprs.push(expr.clone());
+        Ok(Expr::Column(datafusion::common::Column::from_name(name)))
+    }
+}
+
 /// `rows` as one batch, in order, or none where there are none. Either all of them carry a
 /// column of the rows' times and watermarks or none does.
 fn concat_rows(rows: Vec<Rows>) -> Result<Option<Rows>> {
@@ -262,6 +321,8 @@ fn concat_rows(rows: Vec<Rows>) -> Result<Option<Rows>> {
         times: column(|r| &r.times),
         watermarks: column(|r| &r.watermarks),
         judged: column(|r| &r.judged),
+        // What is put together here are operators' outputs, which no exchange has routed.
+        keys: None,
     }))
 }
 
@@ -278,6 +339,11 @@ pub struct Rows {
     /// them at the earlier one (as in Flink). `None` for source rows, which `watermarks`
     /// judges.
     pub judged: Option<Int64Array>,
+    /// The values of the computed keys the rows were sent to their instance by
+    /// ([`group::Router`]), one column each, named by the key's position in the GROUP
+    /// BY's keys. The GROUP BY that receives them uses these and does not work the key
+    /// out again. `None` for rows no exchange hashed, and where every key is a column.
+    pub keys: Option<RecordBatch>,
 }
 
 impl Rows {
@@ -287,6 +353,7 @@ impl Rows {
             times: self.times.as_ref().map(&f).transpose()?,
             watermarks: self.watermarks.as_ref().map(&f).transpose()?,
             judged: self.judged.as_ref().map(&f).transpose()?,
+            keys: None,
         })
     }
 
@@ -305,9 +372,13 @@ impl Rows {
                 }
                 let at = UInt32Array::from(rows);
                 let batch = datafusion::arrow::compute::take_record_batch(&self.batch, &at)?;
-                Ok(Some(self.map(batch, |a| {
-                    Ok(take(a, &at, None)?.as_primitive::<Int64Type>().clone())
-                })?))
+                let mut part = self.map(batch, |a| Ok(take(a, &at, None)?.as_primitive::<Int64Type>().clone()))?;
+                part.keys = self
+                    .keys
+                    .as_ref()
+                    .map(|keys| datafusion::arrow::compute::take_record_batch(keys, &at))
+                    .transpose()?;
+                Ok(Some(part))
             })
             .collect()
     }
@@ -318,6 +389,7 @@ impl Rows {
             times: self.times.as_ref().map(|t| t.slice(offset, len)),
             watermarks: self.watermarks.as_ref().map(|t| t.slice(offset, len)),
             judged: self.judged.as_ref().map(|j| j.slice(offset, len)),
+            keys: self.keys.as_ref().map(|k| k.slice(offset, len)),
         }
     }
 }
@@ -1922,6 +1994,12 @@ impl Stage {
         let Some(at) = self.terminal_after(producer) else {
             return KeySource::Own;
         };
+        // A key made by random() or uuid() cannot be known before the rows are made.
+        if let Op::Group(group) = &self.ops[at]
+            && (!group.drawn().is_empty() || group.keys().iter().any(is_volatile))
+        {
+            return KeySource::Unknown;
+        }
         let width = self.op_key_types(producer).len();
         if let Some(columns) = self.trace_key_columns(producer, at)
             && columns.iter().all(|&c| c < width)
@@ -2003,6 +2081,7 @@ impl Stage {
                     times: rows.times.clone(),
                     watermarks: None,
                     judged: None,
+                    keys: None,
                 };
             }
             Op::Lookup(lookup) => {
@@ -2022,6 +2101,7 @@ impl Stage {
                     times: rows.times.clone(),
                     watermarks: None,
                     judged: None,
+                    keys: None,
                 };
             }
             Op::Filter(_) => {
@@ -2035,6 +2115,7 @@ impl Stage {
                     times: rows.times.clone(),
                     watermarks: None,
                     judged: None,
+                    keys: None,
                 };
             }
             Op::GroupBy(group) => {
@@ -2045,6 +2126,7 @@ impl Stage {
                     times: rows.times.clone(),
                     watermarks: None,
                     judged: None,
+                    keys: None,
                 };
             }
             Op::Group(group) => {
@@ -2055,6 +2137,7 @@ impl Stage {
                     times: rows.times.clone(),
                     watermarks: None,
                     judged: None,
+                    keys: None,
                 };
             }
             Op::Having(_) | Op::Unnest(_) | Op::Merge(_) => {
@@ -2095,6 +2178,7 @@ impl Stage {
                         times: Some(times),
                         watermarks: None,
                         judged: None,
+                        keys: None,
                     };
                     for i in producer + 1..at {
                         self.key_step(i, &mut rows, store)?;
@@ -2126,6 +2210,7 @@ impl Stage {
                     times: None,
                     watermarks: None,
                     judged: None,
+                    keys: None,
                 };
                 for i in producer + 1..at {
                     self.key_step(i, &mut rows, store)?;
@@ -2510,6 +2595,7 @@ impl Stage {
                     times: Some(times),
                     watermarks: None,
                     judged: Some(judged),
+                    keys: None,
                 };
                 self.continue_at(op + 1, rows, store)?
             }
@@ -2670,6 +2756,7 @@ impl Stage {
             times: Some(Int64Array::from(vec![0; keys.len()])),
             watermarks: None,
             judged: None,
+            keys: None,
         };
         for op in &self.ops[i + 1..] {
             match op {
@@ -2755,6 +2842,7 @@ impl Stage {
                 times: None,
                 watermarks: None,
                 judged: None,
+                keys: None,
             };
             for (j, op) in merged.tail.iter().enumerate() {
                 rows = self.run_op(op, rows, store, j + 1 == merged.tail.len())?;
@@ -2838,6 +2926,7 @@ impl Stage {
             batch,
             watermarks: None,
             judged: None,
+            keys: None,
         };
         for j in 0..self.ops.len() {
             // NOT NULL is checked afterwards, on the rows in the result: a delete
@@ -2979,6 +3068,7 @@ impl Stage {
             times: Some(times),
             watermarks: None,
             judged: Some(Int64Array::from(judged)),
+            keys: None,
         };
         let mut out = self.continue_at(i + 1, rows, store)?;
         for j in i + 1..self.stage_end {
@@ -3024,6 +3114,7 @@ impl Stage {
             times: Some(evaluated.times),
             watermarks: None,
             judged: None,
+            keys: None,
         };
         let mut present: Option<BooleanArray> = evaluated.present;
         for j in i + 1..end {
@@ -3051,6 +3142,13 @@ impl Stage {
         // NOT NULL is the sink's: rows between two GROUP BYs may hold NULL.
         if next.is_none() && self.merged.is_none() {
             self.check_not_null(&rows.batch, present.as_ref())?;
+        }
+        // What a GROUP BY over these changes draws for each row, kept with it.
+        if let Some(j) = next
+            && let Op::Group(over) = &self.ops[j]
+            && !over.drawn().is_empty()
+        {
+            rows.batch = with_drawn(&rows, present.as_ref(), over.drawn())?;
         }
         let Op::Group(group) = &mut self.ops[i] else {
             unreachable!()
@@ -3128,6 +3226,7 @@ impl Stage {
                     rows.times.as_ref(),
                     rows.watermarks.as_ref(),
                     watermark,
+                    rows.keys.as_ref(),
                     store,
                     &table,
                 )?;
@@ -3871,6 +3970,13 @@ impl Stage {
                 continue;
             };
             if stored != definition.as_bytes() {
+                // The same query, stored before the drawn values were kept.
+                if definition.contains(DRAWN) && String::from_utf8_lossy(&stored) == definition.replacen(DRAWN, "", 1) {
+                    bail!(
+                        "INSERT INTO {}: its GROUP BY over changes uses random() or uuid(), and its state was stored by an earlier version of Koral, which drew a new value for a row being replaced, so its totals may be wrong; it needs a new state directory",
+                        self.sink
+                    );
+                }
                 // The same query, stored before the arrival ordering, has the same
                 // definition without its marker line (KOR-71's NTH_VALUE marker, which is
                 // still written for a sorted NTH_VALUE whose state it already described,
@@ -4539,7 +4645,23 @@ impl Builder<'_> {
         let mut key_types = Vec::new();
         // The rows have no event time, so nothing is compiled against one.
         let event_time = std::mem::replace(&mut self.event_time, false);
-        for group in &aggregate.group_expr {
+        // A row that changes is counted out of the group it was counted into, so a key
+        // that calls random() or uuid() is worked out once, by the GROUP BY below, and
+        // read here as a column of its rows. (An aggregate that calls them evaluates its
+        // groups again from their members, so it takes nothing away: `Retract::of`.)
+        let mut drawn = Drawn::new(input);
+        let group_exprs = aggregate
+            .group_expr
+            .iter()
+            .map(|expr| drawn.key(expr))
+            .collect::<Result<Vec<_>>>()?;
+        let drawn_exprs = drawn
+            .exprs
+            .iter()
+            .map(|expr| self.compile(expr, input))
+            .collect::<Result<Vec<_>>>()?;
+        let input = &Arc::new(drawn.schema);
+        for group in &group_exprs {
             if let Expr::GroupingSet(_) = group {
                 bail!("GROUPING SETS, ROLLUP and CUBE are not supported");
             }
@@ -4559,17 +4681,22 @@ impl Builder<'_> {
         let aggregates = window::Aggregates::compile(self.state, &aggregate.aggr_expr, input, false)?;
         self.event_time = event_time;
         let schema = Arc::new(aggregate.schema.as_arrow().clone());
-        let group = GroupAggregate::over_changes(keys, key_types, aggregates, schema, CACHE_GROUPS)?;
+        let mut group = GroupAggregate::over_changes(keys, key_types, aggregates, schema, CACHE_GROUPS)?;
+        let keeps_drawn = !drawn_exprs.is_empty();
+        group.set_drawn(drawn_exprs);
         // The GROUP BY below hands its changes over.
         let (below, _, _) = self.post_group.as_ref().expect("after a GROUP BY");
         let Op::Group(upstream) = &mut ops[*below] else {
             unreachable!()
         };
         upstream.feed_changes();
-        let description = format!(
+        let mut description = format!(
             "{}\nover changes",
             LogicalPlan::Aggregate(aggregate.clone()).display_indent_schema()
         );
+        if keeps_drawn {
+            description.push_str(DRAWN);
+        }
         self.definitions.push((ops.len(), description));
         self.updated = Some(aggregate.group_expr.len());
         self.post_group = Some((
@@ -5457,6 +5584,7 @@ mod tests {
             times: Some(Int64Array::from_iter_values(100..100 + lists.len() as i64)),
             watermarks: Some(Int64Array::from_iter_values(200..200 + lists.len() as i64)),
             judged: None,
+            keys: None,
         };
         for null_handling in [
             NullHandling::Drop,
@@ -5577,6 +5705,7 @@ mod tests {
             times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
             watermarks: None,
             judged: None,
+            keys: None,
         }
     }
 
@@ -5914,6 +6043,7 @@ mod tests {
             times: None,
             watermarks: None,
             judged: None,
+            keys: None,
         }
     }
 
@@ -6099,6 +6229,7 @@ mod tests {
             times: Some(Int64Array::from(times)),
             watermarks: Some(Int64Array::from(watermarks)),
             judged: None,
+            keys: None,
         }
     }
 
@@ -6178,6 +6309,7 @@ mod tests {
             times: None,
             watermarks: None,
             judged: None,
+            keys: None,
         }
     }
 

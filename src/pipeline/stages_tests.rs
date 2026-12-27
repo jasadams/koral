@@ -62,6 +62,7 @@ fn source_rows(rows: &[(String, i64, i64)], seen: &mut i64) -> Rows {
         times: Some(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
         watermarks: Some(Int64Array::from(before)),
         judged: None,
+        keys: None,
     }
 }
 

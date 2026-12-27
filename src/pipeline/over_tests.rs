@@ -106,6 +106,7 @@ impl Run {
             times: Some(Int64Array::from(events.iter().map(|e| e.2).collect::<Vec<_>>())),
             watermarks: Some(Int64Array::from(before)),
             judged: None,
+            keys: None,
         };
         for changes in pipeline.process(rows, store).unwrap() {
             for (r, (key, row)) in text(&changes.batch).into_iter().enumerate() {

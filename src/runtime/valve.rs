@@ -102,6 +102,7 @@ mod tests {
             times: None,
             watermarks: Some(Int64Array::from(stamps.to_vec())),
             judged: None,
+            keys: None,
         }
     }
 

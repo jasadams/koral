@@ -41,6 +41,7 @@ fn events(rows: &[(&str, i64, i64, i64)]) -> Rows {
         times: Some(Int64Array::from(rows.iter().map(|r| r.3).collect::<Vec<_>>())),
         watermarks: None,
         judged: None,
+        keys: None,
     }
 }
 

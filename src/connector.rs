@@ -523,6 +523,7 @@ impl KafkaSource {
             times: batch.times,
             watermarks,
             judged: None,
+            keys: None,
         }
     }
 }
