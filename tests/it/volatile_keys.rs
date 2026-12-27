@@ -4,7 +4,8 @@
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
 
 use crate::kafka::{broker, config, create_topic, produce_json, topic};
-use koral::kafka::{Client, StartOffset};
+use crate::keyed::keyed_sink;
+use koral::kafka::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -16,30 +17,6 @@ const KEYS: usize = 3_000;
 
 const RANDOM: &str = "CAST(floor(random() * 3) AS BIGINT)";
 const UUID: &str = "SUBSTR(uuid(), 1, 1)";
-
-/// The last row of each key of a keyed sink's topic (a record with no value deletes it).
-async fn last_rows(client: &Client, topic: &str) -> BTreeMap<String, Value> {
-    client.partitions(topic, true).await.unwrap();
-    let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
-    let (mut out, mut offset) = (BTreeMap::new(), 0);
-    while offset < end {
-        let fetched = client
-            .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
-            .await
-            .unwrap();
-        if let Some(next) = fetched.next_offset {
-            offset = next;
-        }
-        for record in fetched.records {
-            let key = String::from_utf8(record.key.unwrap().to_vec()).unwrap();
-            match record.value {
-                Some(bytes) => out.insert(key, serde_json::from_slice(&bytes).unwrap()),
-                None => out.remove(&key),
-            };
-        }
-    }
-    out
-}
 
 /// `ROWS` events of `KEYS` keys (each key ten times), at ten times over three days, in
 /// order.
@@ -82,7 +59,7 @@ async fn run(client: &Client, input: &str, columns: &str, queries: &str, cores: 
         .await
         .expect("bounded job should finish")
         .unwrap_or_else(|e| panic!("at {cores} cores: {e:#}"));
-    last_rows(client, &output).await
+    keyed_sink(client, &output).await
 }
 
 fn total(rows: &BTreeMap<String, Value>, column: &str) -> i64 {
@@ -404,7 +381,7 @@ async fn a_restart_between_two_changes_keeps_each_group_right() {
         let running = tokio::spawn(async move { koral::run(job, &running_settings, stopped).await });
         // Every key counted, with its first three events, and a checkpoint of them.
         let started = std::time::Instant::now();
-        while total(&last_rows(&client, &output).await, "n") != 3 * KEYS as i64 {
+        while total(&keyed_sink(&client, &output).await, "n") != 3 * KEYS as i64 {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "the first rows never arrived"
@@ -433,7 +410,7 @@ async fn a_restart_between_two_changes_keeps_each_group_right() {
             .await
             .expect("bounded job should finish")
             .unwrap();
-        let rows = last_rows(&client, &output).await;
+        let rows = keyed_sink(&client, &output).await;
         assert_eq!(
             total(&rows, "keys"),
             KEYS as i64,
@@ -515,4 +492,27 @@ async fn old_state_of_a_random_key_over_changes_is_refused_with_the_reason() {
         error.contains("random() or uuid()") && error.contains("needs a new state directory"),
         "{error}"
     );
+}
+
+/// A condition that removes a row guards the key too: it is not worked out for that row.
+#[tokio::test]
+async fn a_random_key_is_not_worked_out_for_a_row_a_condition_removed() {
+    let queries = format!(
+        "CREATE VIEW y AS SELECT k, COUNT(*) AS n FROM events GROUP BY k HAVING COUNT(*) <> 2;
+         INSERT INTO out SELECT 100 / (n - 2) + 1000 * {RANDOM} AS b, COUNT(*), SUM(n) FROM y GROUP BY 1;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = koral::state::StateStore::open(dir.path()).unwrap();
+    let mut pipeline = built(
+        &queries,
+        "b BIGINT, keys BIGINT, n BIGINT, PRIMARY KEY (b) NOT ENFORCED",
+    )
+    .await;
+    // The key is in the result, leaves it at its second event, where the key's division
+    // would be by zero, and returns at its third.
+    for at in 0..3 {
+        pipeline
+            .process(crate::windows::rows(&[("a", 1, at)]), &mut store)
+            .unwrap();
+    }
 }

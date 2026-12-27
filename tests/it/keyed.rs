@@ -33,7 +33,7 @@ async fn run_at(
 }
 
 /// The last row per key of a keyed sink (a delete removes its key), reading partition 0.
-async fn keyed_sink(client: &Client, topic: &str) -> BTreeMap<String, Value> {
+pub(crate) async fn keyed_sink(client: &Client, topic: &str) -> BTreeMap<String, Value> {
     client.partitions(topic, true).await.unwrap();
     let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
     let mut out = BTreeMap::new();

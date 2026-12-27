@@ -249,13 +249,18 @@ pub struct Part {
     pub rows: Rows,
 }
 
-/// `rows`' batch with the values of `drawn` over it appended.
-fn with_drawn(rows: &Rows, drawn: &[Arc<dyn PhysicalExpr>]) -> Result<RecordBatch> {
+/// `rows`' batch with the values of `drawn` appended: worked out for the rows still in
+/// the result (`present`), and NULL for those a condition removed, whose keys are not read.
+fn with_drawn(rows: &Rows, present: Option<&BooleanArray>, drawn: &[Arc<dyn PhysicalExpr>]) -> Result<RecordBatch> {
     let n = rows.batch.num_rows();
     let mut fields = rows.batch.schema().fields().to_vec();
     let mut columns = rows.batch.columns().to_vec();
     for (k, expr) in drawn.iter().enumerate() {
-        let column = expr.evaluate(&rows.batch)?.into_array(n)?;
+        let value = match present {
+            Some(present) => expr.evaluate_selection(&rows.batch, present)?,
+            None => expr.evaluate(&rows.batch)?,
+        };
+        let column = value.into_array(n)?;
         let field = Field::new(format!("drawn {k}"), column.data_type().clone(), true);
         fields.push(Arc::new(field));
         columns.push(column);
@@ -316,13 +321,8 @@ fn concat_rows(rows: Vec<Rows>) -> Result<Option<Rows>> {
         times: column(|r| &r.times),
         watermarks: column(|r| &r.watermarks),
         judged: column(|r| &r.judged),
-        keys: match &first.keys {
-            Some(keys) => Some(concat_batches(
-                &keys.schema(),
-                rows.iter().filter_map(|r| r.keys.as_ref()),
-            )?),
-            None => None,
-        },
+        // What is put together here are operators' outputs, which no exchange has routed.
+        keys: None,
     }))
 }
 
@@ -3148,7 +3148,7 @@ impl Stage {
             && let Op::Group(over) = &self.ops[j]
             && !over.drawn().is_empty()
         {
-            rows.batch = with_drawn(&rows, over.drawn())?;
+            rows.batch = with_drawn(&rows, present.as_ref(), over.drawn())?;
         }
         let Op::Group(group) = &mut self.ops[i] else {
             unreachable!()
