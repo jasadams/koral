@@ -159,7 +159,7 @@ impl Client {
                 Err(e) if e.is::<Retriable>() && std::time::Instant::now() < deadline => {
                     tracing::debug!(topic, partition, "retrying: {e:#}");
                     self.leaders.lock().await.remove(&(topic.to_string(), partition));
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(RETRY_BACKOFF).await;
                 }
                 other => return other,
             }
@@ -272,13 +272,13 @@ impl Client {
         self.brokers.lock().await.get(&node).cloned()
     }
 
-    async fn forget_leader(&self, topic: &str, partition: i32) {
-        self.leaders.lock().await.remove(&(topic.to_string(), partition));
-    }
-
     /// Ask once for the topic's leaders, keeping those there are.
     async fn refresh_leaders(&self, topic: &str) -> Result<()> {
-        self.metadata(topic, false).await.map(drop)
+        let (code, _) = self.metadata(topic, false).await?;
+        if code != 0 {
+            bail!("metadata of topic {topic}: {}", error_name(code));
+        }
+        Ok(())
     }
 
     /// Resolve a start position to a concrete offset.
@@ -382,7 +382,8 @@ impl Client {
         decode_records(data.records.clone().unwrap_or_default(), offset, aborted)
     }
 
-    /// Write records to one partition as a single batch, waiting for all replicas.
+    /// Write records to one partition as a single batch, waiting for all replicas. Sinks
+    /// write through `producer::Producer`; this is a single write, such as seeds a topic.
     /// Returns the offset of the first record. A retried write may be written twice
     /// (at-least-once), as with any Kafka producer without idempotence.
     pub async fn produce(&self, topic: &str, partition: i32, records: &[Record]) -> Result<i64> {
@@ -436,6 +437,8 @@ fn produce_request(topic: &str, batches: impl IntoIterator<Item = (i32, Bytes)>)
 
 /// How long a partition request is retried while its leader is unavailable.
 const RETRY_FOR: Duration = Duration::from_secs(30);
+/// How long a partition request waits before it is tried again.
+const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
 /// An error worth retrying: the partition's leader is not ready or has moved, or the
 /// connection dropped.

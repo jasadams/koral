@@ -246,7 +246,7 @@ async fn batch_size_zero_sends_one_record_in_each_batch() {
 #[tokio::test]
 async fn keyless_rows_change_partition_after_batch_size_bytes() {
     let cluster = FakeCluster::start(1, 4).await;
-    let sink = sink(&cluster, false, &[("properties.batch.size", "1000")]).await;
+    let sink = sink(&cluster, false, &[("properties.batch.size", "1400")]).await;
     let (seen, _serving) = cluster.serve_all();
     let wide = "x".repeat(300);
     for i in 0..16 {
@@ -260,10 +260,33 @@ async fn keyless_rows_change_partition_after_batch_size_bytes() {
             by_row.insert(json["k"].as_str().unwrap().parse::<u32>().unwrap(), sent.partition);
         }
     }
-    // A record is about 320 bytes, so the fourth brings a partition past 1,000: four to
-    // each partition in turn.
+    // A record is about 325 bytes, so a batch of 1,400 holds four: four to each partition
+    // in turn.
     let partitions: Vec<i32> = by_row.into_values().collect();
     assert_eq!(partitions, vec![0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+}
+
+/// A full batch is left whole: nothing of it spills into a small batch of its own.
+#[tokio::test]
+async fn keyless_rows_fill_each_batch_before_moving_on() {
+    let cluster = FakeCluster::start(1, 4).await;
+    let sink = sink(
+        &cluster,
+        false,
+        &[("properties.batch.size", "2000"), ("properties.linger.ms", "600000")],
+    )
+    .await;
+    let (seen, _serving) = cluster.serve_all();
+    let wide = "x".repeat(100);
+    let keys: Vec<String> = (0..400).map(|i| format!("{i:04}")).collect();
+    let batch = rows(&keys.iter().map(|k| (k.as_str(), wide.as_str())).collect::<Vec<_>>());
+    write(&sink, &batch).await;
+    flushed(flushing(&sink)).await.unwrap();
+    let batches: Vec<usize> = seen.lock().unwrap().iter().flatten().map(|p| p.records.len()).collect();
+    let largest = *batches.iter().max().unwrap();
+    assert!(largest > 1, "{batches:?}");
+    let short = batches.iter().filter(|records| **records < largest).count();
+    assert!(short <= 1, "only the last batch is not full: {batches:?}");
 }
 
 #[tokio::test]
@@ -473,6 +496,35 @@ async fn an_error_that_is_not_retried_fails_the_flush_and_every_later_write() {
     let err = sink.write(&rows(&[("a", "2")]), None).await.unwrap_err();
     assert!(format!("{err:#}").contains("MessageTooLarge"), "{err:#}");
     cluster.quiet(Duration::from_millis(400)).await;
+}
+
+/// A write still waiting for room in the buffer is told of the failure that ends the wait.
+#[tokio::test]
+async fn a_write_waiting_for_room_is_told_when_the_send_fails() {
+    let mut cluster = FakeCluster::start(1, 1).await;
+    let sink = sink(
+        &cluster,
+        false,
+        &[("properties.batch.size", "500"), ("properties.buffer.memory", "1000")],
+    )
+    .await;
+    let wide = "x".repeat(1000 - 200);
+    write(&sink, &rows(&[("a", &wide)])).await;
+    let held = cluster.call().await;
+    write(&sink, &rows(&[("a", &wide)])).await;
+    let batch = rows(&[("a", "1")]);
+    let waiting = sink.write(&batch, None);
+    tokio::pin!(waiting);
+    tokio::select! {
+        result = &mut waiting => panic!("a write completed with the buffer full: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    held.fail(&[(0, MESSAGE_TOO_LARGE)]);
+    let err = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the write is answered")
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("MessageTooLarge"), "{err:#}");
 }
 
 /// A batch the writer takes but cannot encode fails at the next flush, and every later

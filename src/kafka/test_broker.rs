@@ -114,8 +114,11 @@ impl FakeCluster {
             .map(|(broker, listener)| {
                 let state = state.clone();
                 tokio::spawn(async move {
+                    // Dropped with this task, so stopping the cluster closes its
+                    // connections too.
+                    let mut serving = tokio::task::JoinSet::new();
                     while let Ok((stream, _)) = listener.accept().await {
-                        tokio::spawn(serve(state.clone(), broker, stream));
+                        serving.spawn(serve(state.clone(), broker, stream));
                     }
                 })
             })

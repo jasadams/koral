@@ -9,7 +9,7 @@
 //! `INSERT` on its table; each later stage runs as one instance per core (or one, with a
 //! reason), each reading a channel from every instance before it. Every instance that hands
 //! rows to a sink has a writer task of its own (`--cores` writers per sink), which encodes
-//! and sends, adding batches queued while a send is in flight to its next send.
+//! rows into a Kafka producer's batches and sends those that are ready.
 //!
 //! An instance counts a batch's input as taken when it takes it, and checkpoints are
 //! aligned barriers (see [`crate::runtime`]): an instance flushes its sinks before it

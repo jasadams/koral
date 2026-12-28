@@ -1038,7 +1038,8 @@ impl Drop for KafkaSink {
 
 /// Start a sink's writer task and return the handle an instance writes through.
 fn start_sink(writer: SinkWriter) -> KafkaSink {
-    // An instance waits for each command to be taken, so one place is all it uses.
+    // A command is answered before its sender goes on, and only the instances that share
+    // this writer send it any, so one waiting place is enough: the rest wait their turn.
     let (commands, receiver) = tokio::sync::mpsc::channel(1);
     let error = Arc::new(std::sync::Mutex::new(None));
     KafkaSink {
@@ -1057,7 +1058,7 @@ enum Spread {
     Fixed,
     /// Each to the next partition: `'round-robin'`.
     RoundRobin,
-    /// `batch.size` bytes of records to one partition, then as many to the next: the
+    /// A batch of `batch.size` bytes to one partition, then the next to the next: the
     /// default, which is Kafka's own rule (KIP-794) without its weighing by broker load.
     Sticky,
 }
@@ -1103,7 +1104,22 @@ impl SinkWriter {
             };
             let partition = match &key {
                 Some(key) => (murmur2(key) & 0x7fff_ffff) as i32 % partitions,
-                None => self.next_partition,
+                None => {
+                    // The next partition once this one's batch is full, so no part of a
+                    // batch is left behind; or once it has had a batch's bytes, when its
+                    // batches go before they fill.
+                    if self.spread == Spread::Sticky
+                        && self.spread_bytes > 0
+                        && (self.spread_bytes >= batch_size
+                            || !self
+                                .producer
+                                .fits(self.next_partition, timestamp, None, value.as_deref()))
+                    {
+                        self.next_partition = (self.next_partition + 1) % partitions;
+                        self.spread_bytes = 0;
+                    }
+                    self.next_partition
+                }
             };
             let bytes = self
                 .producer
@@ -1111,10 +1127,8 @@ impl SinkWriter {
                 .with_context(|| format!("table {}", self.table))?;
             if key.is_none() {
                 self.spread_bytes += bytes;
-                let full = self.spread == Spread::Sticky && self.spread_bytes >= batch_size;
-                if full || self.spread == Spread::RoundRobin {
+                if self.spread == Spread::RoundRobin {
                     self.next_partition = (self.next_partition + 1) % partitions;
-                    self.spread_bytes = 0;
                 }
             }
         }
@@ -1190,7 +1204,7 @@ async fn sink_task(
                 None => return,
             },
             event = writer.producer.next_event() => {
-                if let Err(e) = writer.producer.complete(event).await {
+                if let Err(e) = writer.producer.complete(event) {
                     writer.fail(e);
                 }
             }
