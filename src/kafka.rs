@@ -13,15 +13,20 @@ use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListO
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
-use kafka_protocol::records::{
-    Compression, Record as KafkaRecord, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
-};
+use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+
+mod batch;
+mod producer;
+#[cfg(test)]
+pub(crate) mod test_broker;
+
+pub(crate) use producer::{Producer, ProducerConfig};
 
 const METADATA_VERSION: i16 = 9;
 const LIST_OFFSETS_VERSION: i16 = 5;
@@ -216,12 +221,12 @@ impl Client {
                     if t.error_code != 0 {
                         return Ok((t.error_code, None));
                     }
+                    let mut leaders = self.leaders.lock().await;
+                    for p in t.partitions.iter().filter(|p| p.leader_id.0 >= 0) {
+                        leaders.insert((topic.to_string(), p.partition_index), p.leader_id.0);
+                    }
                     if t.partitions.is_empty() || t.partitions.iter().any(|p| p.leader_id.0 < 0) {
                         return Ok((0, None));
-                    }
-                    let mut leaders = self.leaders.lock().await;
-                    for p in &t.partitions {
-                        leaders.insert((topic.to_string(), p.partition_index), p.leader_id.0);
                     }
                     return Ok((0, Some(t.partitions.len() as i32)));
                 }
@@ -254,6 +259,26 @@ impl Client {
             .get(&node)
             .cloned()
             .ok_or_else(|| Retriable::wrap(anyhow!("unknown broker {node}")))
+    }
+
+    /// The address of a partition's leader, if the last metadata named one.
+    async fn cached_leader(&self, topic: &str, partition: i32) -> Option<String> {
+        let node = self
+            .leaders
+            .lock()
+            .await
+            .get(&(topic.to_string(), partition))
+            .copied()?;
+        self.brokers.lock().await.get(&node).cloned()
+    }
+
+    async fn forget_leader(&self, topic: &str, partition: i32) {
+        self.leaders.lock().await.remove(&(topic.to_string(), partition));
+    }
+
+    /// Ask once for the topic's leaders, keeping those there are.
+    async fn refresh_leaders(&self, topic: &str) -> Result<()> {
+        self.metadata(topic, false).await.map(drop)
     }
 
     /// Resolve a start position to a concrete offset.
@@ -369,41 +394,11 @@ impl Client {
         if records.is_empty() {
             return Ok(-1);
         }
-        let encoded: Vec<KafkaRecord> = records
-            .iter()
-            .enumerate()
-            .map(|(i, r)| KafkaRecord {
-                transactional: false,
-                control: false,
-                partition_leader_epoch: 0,
-                producer_id: -1,
-                producer_epoch: -1,
-                timestamp_type: TimestampType::Creation,
-                offset: i as i64,
-                sequence: i as i32,
-                timestamp: r.timestamp,
-                key: r.key.clone(),
-                value: r.value.clone(),
-                headers: Default::default(),
-                delete_horizon: false,
-            })
-            .collect();
-        let mut batch = BytesMut::new();
-        let options = RecordEncodeOptions {
-            version: 2,
-            compression: Compression::None,
-        };
-        RecordBatchEncoder::encode(&mut batch, encoded.iter(), &options)?;
-        let mut p = PartitionProduceData::default();
-        p.index = partition;
-        p.records = Some(batch.freeze());
-        let mut t = TopicProduceData::default();
-        t.name = TopicName(StrBytes::from_string(topic.to_string()));
-        t.partition_data.push(p);
-        let mut request = ProduceRequest::default();
-        request.acks = -1;
-        request.timeout_ms = 30_000;
-        request.topic_data.push(t);
+        let mut batch = batch::BatchBuilder::new(usize::MAX);
+        for r in records {
+            batch.append(r.timestamp, r.key.as_deref(), r.value.as_deref());
+        }
+        let request = produce_request(topic, [(partition, batch.close().bytes)]);
         let leader = self.leader(topic, partition).await?;
         let response = self.send_to(&leader, PRODUCE_VERSION, &request).await?;
         let p = response
@@ -416,6 +411,27 @@ impl Client {
         }
         Ok(p.base_offset)
     }
+}
+
+/// A request writing one record batch to each of `batches`' partitions, waiting for all
+/// replicas.
+fn produce_request(topic: &str, batches: impl IntoIterator<Item = (i32, Bytes)>) -> ProduceRequest {
+    let mut t = TopicProduceData::default();
+    t.name = TopicName(StrBytes::from_string(topic.to_string()));
+    t.partition_data = batches
+        .into_iter()
+        .map(|(partition, batch)| {
+            let mut p = PartitionProduceData::default();
+            p.index = partition;
+            p.records = Some(batch);
+            p
+        })
+        .collect();
+    let mut request = ProduceRequest::default();
+    request.acks = -1;
+    request.timeout_ms = 30_000;
+    request.topic_data.push(t);
+    request
 }
 
 /// How long a partition request is retried while its leader is unavailable.
@@ -543,6 +559,7 @@ fn decompress(compressed: &mut Bytes, compression: Compression) -> Result<Bytes>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kafka_protocol::records::{Record as KafkaRecord, RecordBatchEncoder, RecordEncodeOptions, TimestampType};
 
     /// Encode one batch of records with the given flags, starting at `offset`.
     fn batch(offset: i64, n: i64, producer_id: i64, transactional: bool, control: Option<u8>) -> Bytes {

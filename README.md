@@ -38,7 +38,8 @@ realistic example workloads along the way:
   - `properties.bootstrap.servers`;
   - `scan.startup.mode` (`earliest-offset` or `latest-offset`);
   - `scan.bounded.mode` (`latest-offset`, for jobs that finish);
-  - `sink.partitioner`: without it, a row with no key goes to every partition of the topic in turn, as Kafka's own partitioner spreads keyless records, and Flink's `default` does (Flink's `fixed` is not its default). Koral's writer is sticky per produce request: all the keyless rows of one send go to one partition and the next send goes to the next, with writer `i` starting at partition `i % P`. It is a simplification of Kafka's rule (KIP-794), which switches partitions after about 16 KiB and weighs them by broker load, as Koral's writer sees neither. `fixed` sends writer `i`'s rows to partition `i % P` (every row to partition 0 at one core), and `round-robin` spreads rows one at a time;
+  - `sink.partitioner`: without it, a row with no key goes to every partition of the topic in turn, as Kafka's own partitioner spreads keyless records, and Flink's `default` does (Flink's `fixed` is not its default). Koral's writer follows Kafka's rule (KIP-794): it stays on one partition until it has written `properties.batch.size` bytes of records there, then moves to the next, with writer `i` starting at partition `i % P`. So a job that writes less than that writes one partition. Kafka also weighs partitions by broker load, which Koral does not. `fixed` sends writer `i`'s rows to partition `i % P` (every row to partition 0 at one core), and `round-robin` spreads rows one at a time;
+  - `properties.batch.size`, `properties.linger.ms`, `properties.max.request.size` and `properties.buffer.memory`, on a table that is written to (see [Writing to Kafka](#writing-to-kafka)); on a table that is only read they are refused;
   - `PRIMARY KEY (columns) NOT ENFORCED`, as Flink's upsert sinks declare it: each record's key is those columns as JSON, and Kafka's default partitioner (murmur2 of the key) chooses its partition, so a key's updates stay in order.
 - **Source columns:** besides the columns its records hold, a table that is read may declare
   - computed columns: `name TYPE GENERATED ALWAYS AS (expression) STORED`, computed from the record's fields and metadata;
@@ -102,7 +103,7 @@ realistic example workloads along the way:
   - A state table's columns are recorded with its state. Declaring it differently later is refused, as the stored rows would be misread.
 - **Delivery and recovery:**
   - Koral reads every compression codec Kafka uses.
-  - When a partition's leader is not ready or moves, or a connection drops (for example during a broker restart), requests are retried for up to 30 seconds. A retried write may appear twice, which at-least-once allows.
+  - When a partition's leader is not ready or moves, or a connection drops (for example during a broker restart), requests are retried for up to 30 seconds. A sink resends only the batches that were not written, sends nothing newer for their partitions until they are, and carries on with the other partitions. A retried write may appear twice, which at-least-once allows.
   - **At-least-once delivery:** source offsets are checkpointed only after the rows they produced have been acknowledged by Kafka. A job restarted after a crash may write some rows again.
   - **A step's rows move in bounded chunks.** A watermark that makes many keys due at once — calendar maintenance over every key, the windows it closes, or a close made by a row in the middle of a batch that takes the windows the batch closes past a chunk's worth, or that comes after the batch's `UNNEST`s have made 10,000 rows where an `UNNEST` follows the window in its stage, or whose own `UNNEST` rows are cut into pieces, whose remaining rows run when the step ends — is worked through in chunks of at most 10,000 due timers (`pipeline::STEP_CHUNK_KEYS`), read from the timers a chunk at a time: each chunk is evaluated, run through the operators after it, the join and the `MERGE`, and written to the sink before the next chunk is computed, so no batch of a step holds more than one chunk's work. Where the result's key can be read from the rows that make a step due, a chunk takes whole result keys, each key's rows the ones one unbounded batch writes for it, in the same order, and ends at the end of a key; only a key with more than 10,000 due timers is split, 10,000 at a time. Where it cannot (a `GROUP BY` key computed from another `GROUP BY`'s aggregate, a `HAVING` between `GROUP BY`s, a lookup over aggregates, or, for a key evaluated from the operator's rows, a filter between them), a chunk is the next 10,000 timers in due order. A stream sink's rows keep the order one batch writes them in where no key is split. `UNNEST` hands on at most 10,000 rows at a time, a longer list being split between two of them, and in a keyed stage a batch or a step can stop and checkpoint between two such pieces (the rows and the part of the list not yet handed on are stored with the checkpoint; a step runs them before it takes more work). Where a `MERGE` or lookup of the same state table comes both before and after an `UNNEST` in one chain, the elements of one list run together up to 10,000 at a time, so a lookup for a later piece sees what a `MERGE` after it wrote for an earlier piece of the same list, while elements of one piece do not see each other's writes. **Rows due at the same time are written in (due time, key group, key) order**: windows close in end-time, key group, key order and a `GROUP BY`'s calendar changes in due-time, key group, key order, the same on every run and after any restart. When the chunks are cut by another key than the one that is due (a window or a `GROUP BY` feeding a result keyed differently), the step sorts more than 10,000 due keys through the store rather than in memory, so within a chunk a result key's rows stay in that order. **A result can be written before all the work behind it is in.** The last row written for each key is the right one, except through a `MERGE` whose source key has left the result (below), but a step or a long list cut into pieces can write a key several times: a key with more than 10,000 due timers in one step once for each 10,000; a key of a step whose result key is not known from the due rows once for each chunk that touches it; a `GROUP BY` after `UNNEST` once for each 10,000 rows. So a `GROUP BY`'s intermediate rows depend on batching, and **a query has to be valid for every intermediate total**: `100 / SUM(n)` fails the job if the sum of the work seen so far is zero, even if the final sum is not. A join can briefly combine one side from before the step with another from after it (a side whose first rows have not arrived gives NULLs), a `HAVING` can delete a key and bring it back, and a `MERGE` applies each partial row. **A `MERGE` never removes a target row when its key leaves the result**, so a `HAVING` before a `MERGE` that can turn false as a total grows (`SUM(n) < 20000`, say) can leave the row of a partial total in the state table, and as the last row the `MERGE` returned for that key, even where the final total never satisfied the `HAVING`. That happens where a key's work arrives in more than one batch or step, and also where one step or one `UNNEST`'s rows are cut into pieces. A batch is run through every `INSERT` on its source before any of their watermark steps, so when two `INSERT`s write the same sink a batch's rows from different `INSERT`s interleave differently, and if both write the same key of a keyed sink that key's final row can be the other `INSERT`'s; each `INSERT`'s own rows keep their order (a `UNION ALL` branch is its own pipeline, so the same holds between two branches). Between chunks the job checkpoints when one is due (the interval has passed, or a chunk took an operator past its share of the cache): the work not yet run is still in the operators' timers (and, for what an `UNNEST` had left, with the stored input), which the checkpoint stores, and a restart first finishes the step before it reads input. A join's step sorts all its sides' due keys by the join key the same way (through the store above 10,000), so it holds one chunk at a time too, splitting a join key only if it has more than 10,000. Open windows are stored under their key group and key hash in a ranged keyspace, with the full encoded key at the front of the value, so a checkpoint writes only the windows opened, changed or closed since the last checkpoint, not every open window; a step that closes windows and checkpoints mid-way rewrites only the keys it touched.
   - **A key leaving a joined result can keep a row that depends on arrival order.** When a key leaves a joined result at the same event time as another change for it arrives from a different stage, the saved row can depend on which arrives first, at any `--cores`, including 1. Rows of keys that stay in the result are exact. Two known cases are the session average at the day rollover, and a join of totals first grouped by a key that does not contain the join key, which can save a mix of values from just before and just after one batch. This is Flink's behaviour for ties between upstream instances.
@@ -238,6 +239,41 @@ they differ from Flink's (documented in `src/pipeline.rs`):
 - Integer overflow raises an error instead of wrapping as in Flink.
 - A select list may not repeat a column name; alias one of them.
 - **Float keys:** in state-table keys, `-0.0` and `0.0` are different keys, and `NaN` matches `NaN`.
+
+## Writing to Kafka
+
+Koral writes as Flink's Kafka sink does, through a producer in the shape of Kafka's. Each
+instance that writes a sink has one of its own, with its own connections:
+
+- each partition has a batch that rows are added to;
+- a batch is sent when it is full, when it is `linger.ms` old, when the buffer is full, or when a
+  checkpoint waits for it;
+- one request to a broker carries a batch for each of its partitions that has one, up to
+  `max.request.size`, the partitions taking turns;
+- each connection has one request in flight, so a partition's rows stay in order when a batch is
+  resent.
+
+The settings are Kafka's, given per table as `'properties.<name>'`:
+
+| Option | Koral's default | Kafka's default | What it is |
+|---|---|---|---|
+| `properties.batch.size` | 524288 | 16384 | Bytes a partition's batch is filled to. 0 sends one record in each batch. |
+| `properties.linger.ms` | 5 | 5 | Milliseconds a batch that is not full waits for more rows. 0 sends at once. |
+| `properties.max.request.size` | 8388608 | 1048576 | Bytes of batches one request takes. A larger batch goes in a request of its own. |
+| `properties.buffer.memory` | 33554432 | 33554432 | Bytes of batches queued and in flight at which a writer takes no more rows. |
+
+Koral's batches are larger than Kafka's by default, so that a request costs less per row where a
+round trip costs something. Each value is a whole number. A `batch.size` above `buffer.memory`,
+and any other `properties.*` option, is refused when the job starts.
+
+- A row whose record is larger than `max.request.size` or `buffer.memory` stops the job with an
+  error naming the option.
+- The broker has its own limit on a batch (`message.max.bytes`, about 1 MiB by default, which a
+  topic may change). A batch above it stops the job with the broker's error: Koral does not split
+  a batch and resend it, as Kafka's producer does, so keep `batch.size` below the topic's limit.
+- A writer's memory is bounded by `buffer.memory`, plus the one hand-over of rows (at most 10,000)
+  that crossed it, plus the requests being sent. The buffer fills only while the broker is slower
+  than the job. With N sinks on C cores the bound is N × C × `buffer.memory`.
 
 ## Running a job
 
@@ -417,6 +453,8 @@ src/
   runtime/         the instances: threads, channels, watermark valve, barriers, the coordinator
   connector.rs     Kafka sources and sinks, JSON and raw formats
   kafka.rs         a small pure-Rust Kafka client (metadata, offsets, fetch, produce)
+  kafka/batch.rs   the record batch format, written one record at a time
+  kafka/producer.rs  the sinks' producer: batches by partition, requests by broker
 ```
 
 A job runs as parallel **instances** on threads of their own (`src/runtime/`), started by
@@ -441,8 +479,8 @@ stateless operators run on the source sends rows straight to each join instance,
 channel from each source instance with the other directly fed sides so their messages for a
 source batch arrive together; a side with an earlier keyed stage feeds the join through that
 stage's own hash exchange, and the join combines the sides after each such message item. Each instance that hands rows to a sink has a writer task of its own
-(`--cores` writers per sink), which encodes and sends, adding batches queued while a send is in
-flight to its next send.
+(`--cores` writers per sink), which encodes rows into its producer's batches and sends those
+that are ready (see [Writing to Kafka](#writing-to-kafka)).
 
 **A checkpoint does not stop the job.** The coordinator (an async task) triggers one when the
 interval has passed and the job has taken input or written rows. Each source instance cuts its
@@ -478,6 +516,13 @@ system allocator, on macOS and on Linux arm64.
 
 ## Upgrading
 
+- **Sinks write as Kafka's producer does** (see [Writing to Kafka](#writing-to-kafka)); stored
+  state is not affected.
+  - A row whose record is larger than `properties.max.request.size` (8 MiB by default) now stops
+    the job. Earlier versions sent a record of any size and left the broker to decide.
+  - Rows with no key change partition after `properties.batch.size` bytes, not after each send, so
+    a job that writes little writes to fewer partitions.
+  - A row is sent up to `properties.linger.ms` (5 ms) later when little else is being written.
 - **Windows run on every core.** Earlier versions ran every window at one instance, whatever
   `--cores` said. A state directory of a job with keyed windows, or a `GROUP BY` of windows, that
   was written with `--cores` above 1 is refused at start-up, with a message saying so, and nothing in it is changed. To

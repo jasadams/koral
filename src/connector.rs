@@ -1,6 +1,6 @@
 //! Kafka sources and sinks with the JSON and raw formats, configured with Flink's option names.
 
-use crate::kafka::{Client, Record, StartOffset};
+use crate::kafka::{Client, Producer, ProducerConfig, Record, StartOffset};
 use crate::pipeline::Rows;
 use crate::sql::ColumnSource;
 use crate::sql::TableDef;
@@ -28,7 +28,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const FETCH_MAX_BYTES: i32 = 8 * 1024 * 1024;
-const PRODUCE_BATCH_BYTES: usize = 512 * 1024;
 /// How long a reader lets one fetch wait for data before fetching again.
 const READER_FETCH_WAIT: Duration = Duration::from_millis(500);
 /// Decoded batches a source partition's reader may hold ahead of its instance.
@@ -37,8 +36,6 @@ const READER_AHEAD: usize = 2;
 /// sent in one message: its caches are bounded between messages, so this bounds what one
 /// adds to them, however many rows `UNNEST` makes of one.
 pub(crate) const SLICE_ROWS: usize = 10_000;
-/// Batches an instance may hand a sink before its writer catches up.
-const SINK_CHANNEL: usize = 4;
 
 /// Options every Kafka table accepts. Others are refused, not ignored.
 const KAFKA_OPTIONS: &[&str] = &[
@@ -49,7 +46,61 @@ const KAFKA_OPTIONS: &[&str] = &[
     "scan.startup.mode",
     "scan.bounded.mode",
     "sink.partitioner",
+    "properties.batch.size",
+    "properties.linger.ms",
+    "properties.max.request.size",
+    "properties.buffer.memory",
 ];
+
+/// The options that set up a sink's producer, under Kafka's names.
+const PRODUCER_OPTIONS: &[&str] = &[
+    "properties.batch.size",
+    "properties.linger.ms",
+    "properties.max.request.size",
+    "properties.buffer.memory",
+];
+
+/// Refuse producer settings on a table that is only read.
+pub(crate) fn refuse_producer_options(table: &TableDef) -> Result<()> {
+    match PRODUCER_OPTIONS.iter().find(|key| table.options.contains_key(**key)) {
+        Some(key) => bail!(
+            "table {}: '{key}' applies to a table that is written to, but this one is only read",
+            table.name
+        ),
+        None => Ok(()),
+    }
+}
+
+/// A sink table's producer settings.
+fn producer_config(table: &TableDef) -> Result<ProducerConfig> {
+    let number = |key: &str, default: usize| -> Result<usize> {
+        let Some(value) = table.options.get(key) else {
+            return Ok(default);
+        };
+        value.parse::<usize>().map_err(|_| {
+            anyhow!(
+                "table {}: '{key}' must be a whole number of 0 or more, not '{value}'",
+                table.name
+            )
+        })
+    };
+    let default = ProducerConfig::default();
+    let config = ProducerConfig {
+        batch_size: number("properties.batch.size", default.batch_size)?,
+        linger: Duration::from_millis(number("properties.linger.ms", default.linger.as_millis() as usize)? as u64),
+        max_request_size: number("properties.max.request.size", default.max_request_size)?,
+        buffer_memory: number("properties.buffer.memory", default.buffer_memory)?,
+    };
+    if config.batch_size > config.buffer_memory {
+        bail!(
+            "table {}: 'properties.batch.size' ({}) is larger than 'properties.buffer.memory' ({})",
+            table.name,
+            config.batch_size,
+            config.buffer_memory
+        );
+    }
+    Ok(config)
+}
 
 /// How a record value holds a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -850,11 +901,6 @@ enum SinkCommand {
     Flush(tokio::sync::oneshot::Sender<Result<()>>),
 }
 
-/// A send round's produce step: the production one sends to Kafka. A test's may control
-/// when one request completes; the writer's queueing, flush ordering and failure handling
-/// are the same either way.
-type Produce = Arc<dyn Fn(BTreeMap<i32, Vec<Record>>) -> tokio::task::JoinHandle<Result<()>> + Send + Sync>;
-
 /// Writes rows to one Kafka topic as JSON or raw values: a handle to the sink's writer
 /// task, which encodes and sends them.
 pub struct KafkaSink {
@@ -892,6 +938,7 @@ impl KafkaSink {
                 table.name
             );
         }
+        let config = producer_config(table)?;
         let client = clients.get(table)?;
         let topic = table.option("topic")?.to_string();
         let partitions = client.partitions(&topic, true).await?;
@@ -910,34 +957,26 @@ impl KafkaSink {
                 table.name
             );
         }
-        // The production produce step: one send round produces all its records to Kafka.
-        let produce: Produce = {
-            let (client, topic) = (client.clone(), topic.clone());
-            Arc::new(move |by_partition| tokio::spawn(produce_round(client.clone(), topic.clone(), by_partition)))
-        };
         Ok((0..instances)
             .map(|instance| {
                 start_sink(SinkWriter {
                     table: table.name.clone(),
                     format,
-                    partitions,
                     spread,
                     // Writer `i` starts at partition `i % P`, so several writers do not all
                     // begin on the same one.
                     next_partition: (instance as i32) % partitions,
+                    spread_bytes: 0,
                     key: table.upsert_key.clone(),
-                    queued: BTreeMap::new(),
-                    queued_batches: 0,
-                    in_flight: None,
+                    producer: Producer::new(client.clone(), topic.clone(), partitions, config),
                     error: None,
-                    produce: produce.clone(),
                 })
             })
             .collect())
     }
 
-    /// Write a batch. Its writer task encodes it and sends it, along with whatever it
-    /// queued while a send was in flight. [`Self::flush`] waits until everything handed
+    /// Write a batch. Its writer task encodes it into its producer's batches, waiting
+    /// while the producer's buffer is full. [`Self::flush`] waits until everything handed
     /// over is acknowledged. `deleted` marks rows whose key is deleted: written as the key
     /// with no value, as Kafka marks a deleted key.
     pub async fn write(&self, batch: &RecordBatch, deleted: Option<&BooleanArray>) -> Result<()> {
@@ -999,7 +1038,8 @@ impl Drop for KafkaSink {
 
 /// Start a sink's writer task and return the handle an instance writes through.
 fn start_sink(writer: SinkWriter) -> KafkaSink {
-    let (commands, receiver) = tokio::sync::mpsc::channel(SINK_CHANNEL);
+    // An instance waits for each command to be taken, so one place is all it uses.
+    let (commands, receiver) = tokio::sync::mpsc::channel(1);
     let error = Arc::new(std::sync::Mutex::new(None));
     KafkaSink {
         table: writer.table.clone(),
@@ -1017,37 +1057,30 @@ enum Spread {
     Fixed,
     /// Each to the next partition: `'round-robin'`.
     RoundRobin,
-    /// All the records of one send to one partition, the next send's to the next: the
-    /// default, a simplification of Kafka's own rule (KIP-794), which switches partitions
-    /// after about 16 KiB and weighs them by broker load, as Koral's writer cannot.
+    /// `batch.size` bytes of records to one partition, then as many to the next: the
+    /// default, which is Kafka's own rule (KIP-794) without its weighing by broker load.
     Sticky,
 }
 
-/// The state a sink's writer task owns: encoding, partition choice and the send in flight.
+/// The state a sink's writer task owns: encoding, partition choice and the producer.
 struct SinkWriter {
     table: String,
     format: Format,
-    partitions: i32,
     spread: Spread,
     /// Where the next record with no key goes.
     next_partition: i32,
+    /// The bytes of keyless records `next_partition` has had since it became that.
+    spread_bytes: usize,
     /// `PRIMARY KEY (...) NOT ENFORCED`: these columns are each record's key, as JSON,
     /// and choose its partition as Kafka's default partitioner does.
     key: Option<Vec<usize>>,
-    /// Records encoded and waiting for the next send round, per partition, in order.
-    queued: BTreeMap<i32, Vec<Record>>,
-    /// Batches in `queued`: the writer stops receiving at [`SINK_CHANNEL`] while a send
-    /// is in flight, so the channel and this queue together bound the backlog.
-    queued_batches: usize,
-    /// The send round in flight.
-    in_flight: Option<tokio::task::JoinHandle<Result<()>>>,
+    producer: Producer,
     /// The first send error; every later write and flush fails with it.
     error: Option<anyhow::Error>,
-    produce: Produce,
 }
 
 impl SinkWriter {
-    /// Encode a batch, choose each record's partition, and keep it for the next send.
+    /// Encode a batch, choose each record's partition, and add it to that partition's.
     fn enqueue(&mut self, batch: &RecordBatch, deleted: Option<&BooleanArray>) -> Result<()> {
         let values = match self.format {
             Format::Json => encode_json(batch)?,
@@ -1060,6 +1093,8 @@ impl SinkWriter {
             Some(columns) => encode_json(&batch.project(columns)?)?,
             None => vec![None; batch.num_rows()],
         };
+        let partitions = self.producer.partitions();
+        let batch_size = self.producer.config().batch_size;
         for (i, (value, key)) in values.into_iter().zip(keys).enumerate() {
             let value = if deleted.is_some_and(|d| d.value(i)) {
                 None
@@ -1067,59 +1102,34 @@ impl SinkWriter {
                 value
             };
             let partition = match &key {
-                Some(key) => (murmur2(key) & 0x7fff_ffff) as i32 % self.partitions,
-                None => {
-                    let p = self.next_partition;
-                    if self.spread == Spread::RoundRobin {
-                        self.next_partition = (self.next_partition + 1) % self.partitions;
-                    }
-                    p
-                }
+                Some(key) => (murmur2(key) & 0x7fff_ffff) as i32 % partitions,
+                None => self.next_partition,
             };
-            self.queued.entry(partition).or_default().push(Record {
-                offset: 0,
-                timestamp,
-                key,
-                value,
-            });
+            let bytes = self
+                .producer
+                .append(partition, timestamp, key.as_deref(), value.as_deref())
+                .with_context(|| format!("table {}", self.table))?;
+            if key.is_none() {
+                self.spread_bytes += bytes;
+                let full = self.spread == Spread::Sticky && self.spread_bytes >= batch_size;
+                if full || self.spread == Spread::RoundRobin {
+                    self.next_partition = (self.next_partition + 1) % partitions;
+                    self.spread_bytes = 0;
+                }
+            }
         }
-        self.queued_batches += 1;
         Ok(())
     }
 
-    /// Start sending everything queued as one round.
-    fn start_send(&mut self) {
-        if self.queued.is_empty() {
-            return;
-        }
-        let by_partition = std::mem::take(&mut self.queued);
-        self.queued_batches = 0;
-        if self.spread == Spread::Sticky {
-            // All the keyless records of this send went to one partition: the next send's
-            // go to the next.
-            self.next_partition = (self.next_partition + 1) % self.partitions;
-        }
-        self.in_flight = Some((self.produce)(by_partition));
-    }
-
-    /// The send round finished: keep the first error, and drop what it never sent.
-    fn finish_send(&mut self, result: Result<Result<()>, tokio::task::JoinError>) {
-        self.in_flight = None;
-        let error = match result {
-            Ok(Ok(())) => return,
-            Ok(Err(e)) => e,
-            Err(e) => anyhow!("a send task failed: {e}"),
-        };
+    /// Keep the first error. What was handed over and not acknowledged is dropped: the
+    /// job stops and its input is read again.
+    fn fail(&mut self, error: anyhow::Error) {
         self.error.get_or_insert(error);
-        // The queued records were handed over but not sent; the job stops and its input
-        // is read again, as for any unacknowledged send.
-        self.queued.clear();
-        self.queued_batches = 0;
+        self.producer.abandon();
     }
 
-    /// Take a batch: reply before encoding it, so the instance runs meanwhile, then
-    /// encode it into the queue. An encoding error is recorded for the next write or
-    /// flush, which fails with it, and the batch is not sent.
+    /// Take a batch: reply before encoding it, so the instance runs meanwhile. An
+    /// encoding error is recorded for the next write or flush, which fails with it.
     fn accept(
         &mut self,
         batch: RecordBatch,
@@ -1128,24 +1138,13 @@ impl SinkWriter {
     ) {
         let _ = ack.send(Ok(()));
         if let Err(e) = self.enqueue(&batch, deleted.as_ref()) {
-            self.error.get_or_insert(e);
+            self.fail(e);
         }
     }
 }
 
-impl Drop for SinkWriter {
-    /// A send still running is abandoned: it was not acknowledged, so its input is read
-    /// again on restart.
-    fn drop(&mut self) {
-        if let Some(sending) = self.in_flight.take() {
-            sending.abort();
-        }
-    }
-}
-
-/// One sink's writer task: encode and send each batch an instance hands over, keeping
-/// one send round in flight and queuing later batches for the next round, so a slow
-/// broker makes the sends larger instead of stalling the loop per batch.
+/// One sink's writer task: put each batch an instance hands over into the producer's
+/// batches and send those that are ready. Dropping the task abandons its requests.
 async fn sink_task(
     mut writer: SinkWriter,
     mut commands: tokio::sync::mpsc::Receiver<SinkCommand>,
@@ -1173,65 +1172,30 @@ async fn sink_task(
             }
             continue;
         }
-        if writer.in_flight.is_none() && !writer.queued.is_empty() {
-            writer.start_send();
+        if let Err(e) = writer.producer.send_ready(!waiters.is_empty()).await {
+            writer.fail(e);
+            continue;
         }
-        // Nothing is queued or in flight: every batch handed over before now is
-        // acknowledged, so a waiting flush can return.
-        if writer.in_flight.is_none() && writer.queued.is_empty() {
+        // Everything handed over before now is acknowledged, so a waiting flush returns.
+        if writer.producer.is_empty() {
             for ack in waiters.drain(..) {
                 let _ = ack.send(Ok(()));
             }
-            match commands.recv().await {
-                Some(SinkCommand::Write(batch, deleted, ack)) => writer.accept(batch, deleted, ack),
-                Some(SinkCommand::Flush(ack)) => waiters.push(ack),
-                None => return,
-            }
-            continue;
         }
-        let Some(sending) = writer.in_flight.as_mut() else {
-            unreachable!("a started send round is in flight until it finishes")
-        };
         tokio::select! {
-            // Stop receiving while enough batches are queued for the next send round:
-            // the channel then backs up and bounds the writer's memory.
-            command = commands.recv(), if writer.queued_batches < SINK_CHANNEL => match command {
+            // While the producer's buffer is full the instance waits to hand over more.
+            command = commands.recv(), if writer.producer.has_room() => match command {
                 Some(SinkCommand::Write(batch, deleted, ack)) => writer.accept(batch, deleted, ack),
                 Some(SinkCommand::Flush(ack)) => waiters.push(ack),
                 None => return,
             },
-            result = sending => writer.finish_send(result),
+            event = writer.producer.next_event() => {
+                if let Err(e) = writer.producer.complete(event).await {
+                    writer.fail(e);
+                }
+            }
         }
     }
-}
-
-/// Send one round's records, one request per [`PRODUCE_BATCH_BYTES`] of a partition's
-/// records. Partitions are written concurrently; each partition's records stay in order.
-async fn produce_round(client: Arc<Client>, topic: String, by_partition: BTreeMap<i32, Vec<Record>>) -> Result<()> {
-    let writes: Vec<_> = by_partition
-        .into_iter()
-        .map(|(partition, records)| {
-            let (client, topic) = (client.clone(), topic.clone());
-            async move {
-                // Stay well under the broker's default 1 MB message size limit.
-                let mut start = 0;
-                let mut size = 0;
-                for (i, r) in records.iter().enumerate() {
-                    let len = r.value.as_ref().map_or(0, |v| v.len()) + r.key.as_ref().map_or(0, |k| k.len()) + 32;
-                    if size + len > PRODUCE_BATCH_BYTES && i > start {
-                        client.produce(&topic, partition, &records[start..i]).await?;
-                        start = i;
-                        size = 0;
-                    }
-                    size += len;
-                }
-                client.produce(&topic, partition, &records[start..]).await?;
-                Ok::<_, anyhow::Error>(())
-            }
-        })
-        .collect();
-    futures::future::try_join_all(writes).await?;
-    Ok(())
 }
 
 /// One JSON object per row, each a view of one shared buffer.
@@ -1578,6 +1542,9 @@ fn murmur2(data: &[u8]) -> u32 {
     h ^= h >> 15;
     h
 }
+
+#[cfg(test)]
+mod sink_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2050,220 +2017,6 @@ mod tests {
                 .unwrap();
             assert_eq!(chunked, whole, "raw in chunks of {chunk_bytes} bytes");
         }
-    }
-
-    /// A batch for the writer tests: one string column.
-    fn test_batch(rows: usize) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
-        let values: Vec<Option<&str>> = (0..rows).map(|_| Some("x")).collect();
-        RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(values))]).unwrap()
-    }
-
-    /// A writer over `partitions` partitions that records the partitions each send round
-    /// produced to.
-    fn spreading_writer(
-        spread: Spread,
-        partitions: i32,
-        instance: i32,
-    ) -> (SinkWriter, Arc<std::sync::Mutex<Vec<Vec<i32>>>>) {
-        let rounds: Arc<std::sync::Mutex<Vec<Vec<i32>>>> = Arc::default();
-        let seen = rounds.clone();
-        let produce: Produce = Arc::new(move |by_partition| {
-            seen.lock().unwrap().push(by_partition.keys().copied().collect());
-            tokio::spawn(async { Ok(()) })
-        });
-        let writer = SinkWriter {
-            table: "test".to_string(),
-            format: Format::Json,
-            partitions,
-            spread,
-            next_partition: instance % partitions,
-            key: None,
-            queued: BTreeMap::new(),
-            queued_batches: 0,
-            in_flight: None,
-            error: None,
-            produce,
-        };
-        (writer, rounds)
-    }
-
-    /// Hand a writer `batches` batches of 3 rows each, sending after each.
-    async fn spread_rounds(mut writer: SinkWriter, batches: usize) -> Vec<Vec<i32>> {
-        let mut by_round = Vec::new();
-        for _ in 0..batches {
-            writer.enqueue(&test_batch(3), None).unwrap();
-            by_round.push(writer.queued.keys().copied().collect());
-            writer.start_send();
-            if let Some(sending) = writer.in_flight.take() {
-                sending.await.unwrap().unwrap();
-            }
-        }
-        by_round
-    }
-
-    /// The default sends all the keyless rows of one send round to one partition, the next
-    /// round's to the next, and writer `i` starts at partition `i % P`.
-    #[tokio::test]
-    async fn keyless_rows_go_to_one_partition_per_send_and_the_next_partition_after_it() {
-        let (writer, rounds) = spreading_writer(Spread::Sticky, 4, 2);
-        let by_round = spread_rounds(writer, 6).await;
-        assert_eq!(by_round, vec![vec![2], vec![3], vec![0], vec![1], vec![2], vec![3]]);
-        assert_eq!(rounds.lock().unwrap().len(), 6);
-    }
-
-    /// `'fixed'` is `partitions[i % P]` for writer `i`, whatever the sends.
-    #[tokio::test]
-    async fn fixed_keeps_a_writer_on_its_own_partition() {
-        for (instance, partition) in [(0, 0), (1, 1), (5, 1), (4, 0)] {
-            let (writer, _) = spreading_writer(Spread::Fixed, 4, instance);
-            let by_round = spread_rounds(writer, 3).await;
-            assert_eq!(by_round, vec![vec![partition]; 3], "writer {instance}");
-        }
-    }
-
-    /// `'round-robin'` moves to the next partition after every row, so one batch of 3 rows
-    /// over 4 partitions reaches three of them.
-    #[tokio::test]
-    async fn round_robin_moves_on_after_every_row() {
-        let (writer, _) = spreading_writer(Spread::RoundRobin, 4, 0);
-        let by_round = spread_rounds(writer, 2).await;
-        assert_eq!(by_round, vec![vec![0, 1, 2], vec![0, 1, 3]]);
-    }
-
-    /// A sink writer with a test's produce step, so the test controls when a send
-    /// completes; the writer task, its queue and its flush handling are the real ones.
-    fn test_sink(produce: Produce) -> KafkaSink {
-        test_sink_with_key(produce, None)
-    }
-
-    fn test_sink_with_key(produce: Produce, key: Option<Vec<usize>>) -> KafkaSink {
-        start_sink(SinkWriter {
-            table: "test".to_string(),
-            format: Format::Json,
-            partitions: 1,
-            spread: Spread::Fixed,
-            next_partition: 0,
-            key,
-            queued: BTreeMap::new(),
-            queued_batches: 0,
-            in_flight: None,
-            error: None,
-            produce,
-        })
-    }
-
-    /// `flush` returns only once every batch handed over before it is acknowledged, even
-    /// when the send is slow.
-    #[tokio::test]
-    async fn a_flush_waits_for_every_batch_handed_over_before_it() {
-        let (started, mut sends) = tokio::sync::mpsc::unbounded_channel();
-        let release = Arc::new(tokio::sync::Notify::new());
-        let produce: Produce = {
-            let (started, release) = (started.clone(), release.clone());
-            Arc::new(move |by_partition| {
-                let (started, release) = (started.clone(), release.clone());
-                let rows: usize = by_partition.values().map(Vec::len).sum();
-                tokio::spawn(async move {
-                    let _ = started.send(rows);
-                    release.notified().await;
-                    Ok(())
-                })
-            })
-        };
-        let sink = test_sink(produce);
-        sink.write(&test_batch(2), None).await.unwrap();
-        assert_eq!(sends.recv().await, Some(2), "the writer starts its first send");
-        // While the first send is unacknowledged, hand it another batch: that one is
-        // queued and travels in the next send, not dropped.
-        sink.write(&test_batch(3), None).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), sink.flush())
-                .await
-                .is_err(),
-            "flush returned while a batch handed over before it was unacknowledged"
-        );
-        release.notify_one();
-        assert_eq!(sends.recv().await, Some(3), "the queued batch goes in the next send");
-        release.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), sink.flush())
-            .await
-            .expect("flush returns once its sends are acknowledged")
-            .unwrap();
-    }
-
-    /// A failed send fails that flush and every later write.
-    #[tokio::test]
-    async fn a_failed_send_fails_its_flush_and_every_later_write() {
-        let produce: Produce = Arc::new(|_| tokio::spawn(async { anyhow::bail!("produce failed") }));
-        let sink = test_sink(produce);
-        sink.write(&test_batch(2), None).await.unwrap();
-        let err = sink.flush().await.unwrap_err();
-        assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
-        let err = sink.write(&test_batch(2), None).await.unwrap_err();
-        assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
-    }
-
-    /// The writer stops receiving at its queue bound, and a write still waiting to be
-    /// taken is answered with the failure of the send round that held it.
-    #[tokio::test]
-    async fn a_queued_write_is_bounded_and_told_when_its_send_fails() {
-        let (started, mut sends) = tokio::sync::mpsc::unbounded_channel();
-        let release = Arc::new(tokio::sync::Notify::new());
-        let produce: Produce = {
-            let (started, release) = (started.clone(), release.clone());
-            Arc::new(move |by_partition| {
-                let (started, release) = (started.clone(), release.clone());
-                let rows: usize = by_partition.values().map(Vec::len).sum();
-                tokio::spawn(async move {
-                    let _ = started.send(rows);
-                    release.notified().await;
-                    anyhow::bail!("produce failed")
-                })
-            })
-        };
-        let sink = test_sink(produce);
-        sink.write(&test_batch(2), None).await.unwrap();
-        assert_eq!(sends.recv().await, Some(2), "the writer starts its send");
-        // Four more batches fill the writer's queue; the next one waits for the writer
-        // to take commands again, because it stops receiving at the queue bound.
-        for _ in 0..4 {
-            sink.write(&test_batch(1), None).await.unwrap();
-        }
-        let queued_batch = test_batch(1);
-        let queued = sink.write(&queued_batch, None);
-        tokio::pin!(queued);
-        tokio::select! {
-            result = &mut queued => panic!("a write completed while the writer was at its queue bound: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-        // The held send fails: the queued write is told so, as are the flush and the
-        // writes after it.
-        release.notify_one();
-        let err = queued.await.unwrap_err();
-        assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
-        let err = sink.flush().await.unwrap_err();
-        assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
-        let err = sink.write(&test_batch(1), None).await.unwrap_err();
-        assert!(format!("{err:#}").contains("produce failed"), "{err:#}");
-    }
-
-    /// A batch the writer takes but cannot encode fails at the next flush, and every
-    /// later write fails too: the acknowledgement only means the writer took the batch.
-    #[tokio::test]
-    async fn an_encoding_failure_fails_the_flush_and_every_later_write() {
-        let produce: Produce = Arc::new(|_| tokio::spawn(async { Ok(()) }));
-        // A key column this batch does not have: the writer cannot encode its keys.
-        let sink = test_sink_with_key(produce, Some(vec![7]));
-        sink.write(&test_batch(2), None).await.unwrap();
-        assert!(
-            sink.flush().await.is_err(),
-            "the encoding failure surfaces at the flush"
-        );
-        assert!(
-            sink.write(&test_batch(2), None).await.is_err(),
-            "and at every later write"
-        );
     }
 
     #[test]
