@@ -22,8 +22,8 @@
 //!
 //! Each `INSERT` is run as its stages (see [`crate::pipeline::physical`]); the log prints
 //! the plan at start. [`run`] opens the store and the topics, builds every instance, and
-//! hands them to the coordinator, which starts them in phases: re-emit what a crashed run
-//! may have written, finish a step the checkpoint left unfinished (the drain), and read.
+//! hands them to the coordinator, which starts them in phases: finish a step the
+//! checkpoint left unfinished (the drain), and read.
 
 use crate::connector::{Clients, Decoding, KafkaSink, KafkaSource, refuse_producer_options, wait_for_topic};
 use crate::pipeline::physical::{self, EdgeKind, Parallelism};
@@ -71,10 +71,10 @@ pub struct JobConfig {
     /// test sets 1 to stress the deadlock freedom of the instances' waits.
     pub channel_capacity: usize,
     /// A test setting, called at points of a checkpoint and a start-up with the point's
-    /// name: `"reemit"` (an instance is about to re-emit), `"acks"` (every instance has
-    /// cut checkpoint n, before it is committed), `"commit"` (in the commit, before the
-    /// store is written: an `Err` is a failed commit), `"committed"` (after the commit,
-    /// before the instances are told), `"stashed"` (after the commit of a checkpoint that
+    /// name: `"acks"` (every instance has cut checkpoint n, before it is committed),
+    /// `"commit"` (in the commit, before the store is written: an `Err` is a failed
+    /// commit), `"committed"` (after the commit, before the instances are told),
+    /// `"stashed"` (after the commit of a checkpoint that
     /// holds input a parked step read ahead), `"parked-committed"` (after a commit whose
     /// checkpoint cut a parked step), `"parked"` (an instance parked a step and reads
     /// ahead to the barriers), `"batch"` (a source instance took a batch of input),
@@ -133,10 +133,6 @@ pub struct JobReport {
     /// `keyed::merge_from_a_joined_result_is_exact_per_key_at_four_cores` and
     /// `keyed::a_stream_sink_fed_by_a_keyed_stage_receives_rows_from_several_sink_instances`.
     pub keyed_written: BTreeMap<String, u64>,
-    /// The logged keys each keyed instance re-emitted at start-up, by instance name (only
-    /// instances that re-emitted a key). Used by
-    /// `keyed::a_reemitted_key_reaches_its_owner_at_four_after_a_restart_from_two`.
-    pub keyed_reemitted: BTreeMap<String, u64>,
     /// Nanoseconds spent filling the timer buffers of calendar GROUP BYs at start-up, summed over the
     /// instances (which restore one after another while the run is built).
     pub schedule_scan_nanos: u64,
@@ -148,7 +144,6 @@ struct BranchInfo {
     insert: String,
     sink: String,
     source: String,
-    query: String,
     definitions: Vec<String>,
 }
 
@@ -205,7 +200,7 @@ pub async fn run(job: Job, config: &JobConfig, stop: watch::Receiver<bool>) -> R
 }
 
 /// One run of a job: at `config.cores`, against the open `store`. A recovery-only run
-/// only re-emits, drains and checkpoints with no input read, then stops.
+/// only drains and checkpoints with no input read, then stops.
 #[allow(clippy::too_many_arguments)]
 async fn run_once(
     job: &Job,
@@ -267,7 +262,6 @@ async fn run_once(
                 insert: base.insert.clone(),
                 sink: base.sink.clone(),
                 source: base.source.clone(),
-                query: base.query().to_string(),
                 definitions: base.definition_keys(),
             };
             let local = !join && matches!(plan.stages[0].parallelism, Parallelism::Instances);
@@ -403,9 +397,6 @@ async fn run_once(
         }
     }
     let infos: Vec<BranchInfo> = branches.iter().map(|b| b.info.clone()).collect();
-    // Check logged keys against the job's queries before any stage reads them: a changed
-    // query's logged keys may not even decode in the new query's key format.
-    check_logged_queries(&infos, &store)?;
     // Producer settings on a table no INSERT writes to would be ignored.
     for branch in &branches {
         let source = &branch.info.source;
@@ -490,7 +481,7 @@ async fn run_once(
         at.insert(name.clone(), source_instances.len());
         for source in instances {
             let (id, control) = new_control(format!("source {name} @{}", source.instance));
-            let part = store.part(&format!("source-{name}-{}", source.instance));
+            let part = store.part();
             source_instances.push(SourceInstance {
                 id,
                 source,
@@ -502,7 +493,6 @@ async fn run_once(
         }
     }
     let mut keyed_instances: Vec<KeyedInstance> = Vec::new();
-    let mut reemit: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
     let mut drain: BTreeMap<usize, Option<i64>> = BTreeMap::new();
     let capacity = config.channel_capacity;
     for branch in branches {
@@ -749,7 +739,7 @@ async fn run_once(
         let last_plan = plan.stages.len() - 1;
         for idx in 0..keyed.len() {
             let plan_stage = keyed[idx].plan_stage;
-            let mut instances = std::mem::take(&mut keyed[idx].instances);
+            let instances = std::mem::take(&mut keyed[idx].instances);
             let count = instances.len();
             let last = plan_stage == last_plan;
             ensure!(
@@ -840,32 +830,6 @@ async fn run_once(
                     per_instance = vec![first; count];
                 }
             }
-            // Restore the first instance before reading its logged keys, so a query
-            // changed since its state was stored is refused before the keys are read
-            // through the new query's key type.
-            let mut restored_first = Some(store.part(&format!("insert-{}-{}@0", info.insert, plan_stage)));
-            if last {
-                instances[0].restore(restored_first.as_ref().expect("created above"))?;
-            }
-            let mut reemit_keys: Vec<Vec<Vec<u8>>> = vec![Vec::new(); count];
-            if last {
-                let keys = store.written(&info.insert)?;
-                if !keys.is_empty() {
-                    if count == 1 {
-                        reemit_keys[0] = keys;
-                    } else {
-                        let groups = instances[0].logged_key_groups(&keys)?.ok_or_else(|| {
-                            anyhow!(
-                                "INSERT INTO {}: its last stage runs at {count} instances, but its logged keys are not its routing key and cannot be routed by key group",
-                                info.sink
-                            )
-                        })?;
-                        for (key, group) in keys.into_iter().zip(groups) {
-                            reemit_keys[crate::keygroup::owner(group, count)].push(key);
-                        }
-                    }
-                }
-            }
             let mut instances_iter = instances.into_iter();
             let mut out_iter = outs[idx].take().map(|exchanges| exchanges.into_iter());
             for p in 0..count {
@@ -874,14 +838,8 @@ async fn run_once(
                 let out = out_iter
                     .as_mut()
                     .map(|iter| iter.next().expect("one exchange per instance"));
-                let part_name = format!("insert-{}-{}@{}", info.insert, plan_stage, p);
-                let part = match restored_first.take() {
-                    Some(part) => part,
-                    None => store.part(&part_name),
-                };
-                if p > 0 || !last {
-                    segment.restore(&part)?;
-                }
+                let part = store.part();
+                segment.restore(&part)?;
                 let watermark_key = format!("watermarks/{}/{}/{}", info.insert, plan_stage, p);
                 let stored = per_instance[p]
                     // A stored end of time is a bounded source that was finished; if records
@@ -915,9 +873,6 @@ async fn run_once(
                 // Its channels start at the watermark it stored: rows after a restart are
                 // judged against what the uninterrupted run had, not the beginning of time.
                 let start = stored.unwrap_or(i64::MIN);
-                if last && !reemit_keys[p].is_empty() {
-                    reemit.insert(id, std::mem::take(&mut reemit_keys[p]));
-                }
                 keyed_instances.push(KeyedInstance {
                     id,
                     segment,
@@ -947,7 +902,6 @@ async fn run_once(
         cancel,
         events,
         sinks: sinks.into_values().flatten().collect(),
-        reemit,
         drain,
         store,
         flags,
@@ -1141,29 +1095,10 @@ fn check_store_format(store: &Store, offsets: &Offsets) -> Result<StoredFormat> 
     })
 }
 
-/// Refuse keys logged for an INSERT whose query has changed (or that is gone).
-fn check_logged_queries(branches: &[BranchInfo], store: &Store) -> Result<()> {
-    let logged = store.written_queries()?;
-    for (insert, query) in &logged {
-        match branches.iter().find(|b| &b.insert == insert) {
-            None => bail!(
-                "the job's INSERTs changed since its state was stored (INSERT number {insert} is no longer there); it needs a new state directory"
-            ),
-            Some(branch) if &branch.query != query => bail!(
-                "INSERT INTO {}: its query changed since its state was stored; it needs a new state directory",
-                branch.sink
-            ),
-            Some(_) => {}
-        }
-    }
-    Ok(())
-}
-
 /// Refuse to resume when the stored operator state does not belong to this job's
 /// queries: state no query claims means the INSERTs changed, and a stateful query with
 /// no stored state, in a job that has already run, would resume mid-stream without the
-/// events before. Either way the job needs a new state directory. Logged keys were
-/// already checked against the queries before the topics were opened.
+/// events before. Either way the job needs a new state directory.
 fn check_state_matches(branches: &[BranchInfo], store: &Store, offsets: &Offsets) -> Result<()> {
     let claimed: BTreeSet<String> = branches.iter().flat_map(|b| b.definitions.iter().cloned()).collect();
     for key in store.meta_keys("window/")? {

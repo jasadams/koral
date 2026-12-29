@@ -4,16 +4,16 @@
 //! Each side is a continuously updated GROUP BY (or a GROUP BY over changes), possibly
 //! followed by projections and HAVING, run by a [`Stage`] of its own from the shared
 //! source. After a step (a source batch, or a watermark advance) each side holds what it
-//! changed: per key, the row it sent before and the row it sends now.
+//! changed: per key, the row it had before and the row it has now (or that it is not in
+//! the result).
 //!
-//! The join keeps no state of its own. A combined row is a function of its key's current
-//! row on each side, and each side already records the row it last sent (its `emitted`
-//! row, kept in its GROUP BY's own state and checkpoints). So for each key any side
-//! changed, the join takes each side's rows before and after the step (from the change,
-//! or, for a side that did not change, the row it last sent, read through its own cache
-//! and store), builds the combined row before and after, and lets the pipeline write the
-//! combined row only where it differs. What the sink last received is the combined row of
-//! the step before, so it is never stored.
+//! The join stores nothing of its own beyond what this run sent (see the pipeline's
+//! `join_step`): a combined row is a function of its key's current row on each side, and
+//! each side keeps the row last in its result (in its GROUP BY's own state and
+//! checkpoints). For each key any side touched or changed, the join takes each side's
+//! rows before and after the step (from the change, or, for a side that did not change,
+//! the row last in its result, read through its own cache and store), and builds the
+//! combined row before and after.
 //!
 //! Combined rows are built in the order of their keys' bytes (Arrow's row format of the
 //! first side's keys), so what is written does not depend on batching, the cache or
@@ -28,6 +28,9 @@ use datafusion::arrow::compute::{cast, kernels::zip::zip, take};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::row::{RowConverter, SortField};
 use std::collections::BTreeMap;
+
+/// Each side's change for a key, where its side reported it.
+type ChangedRows<'a> = BTreeMap<Vec<u8>, Vec<Option<&'a KeyChange>>>;
 
 pub struct Join {
     /// The sides, the first being the left of every join.
@@ -53,7 +56,7 @@ pub struct Join {
     schema: SchemaRef,
 }
 
-/// The combined rows of the keys a step changed, before and after it.
+/// The combined rows of the keys a step touched, before and after it.
 pub struct Images {
     /// Each combined row's key, in the join's row format, in the order of the rows.
     pub keys: Vec<Vec<u8>>,
@@ -144,19 +147,6 @@ impl Join {
         &self.key_types
     }
 
-    /// The key groups of logged result keys, in the join's row format.
-    pub(crate) fn key_groups(&self, keys: &[Vec<u8>]) -> Result<Vec<usize>> {
-        let parser = self.converter.parser();
-        let columns = self
-            .converter
-            .convert_rows(keys.iter().map(|k| parser.parse(k)))?
-            .iter()
-            .zip(&self.key_types)
-            .map(|(c, t)| Ok(cast(c, t)?))
-            .collect::<Result<Vec<_>>>()?;
-        crate::keygroup::key_groups(&columns)
-    }
-
     /// Each key in `keys` (row format of side `s`'s own GROUP BY keys) as a join key, in
     /// the join's row format. A step takes all its sides' due keys
     /// in this order, so a key's rows from all sides are computed in one chunk where they
@@ -191,14 +181,7 @@ impl Join {
         Ok(Some(self.build(keyed, store)?))
     }
 
-    /// The combined row of each key in `keys` (the join's row format) as the sides last
-    /// sent them: before and after are the same.
-    pub fn current(&mut self, keys: &[Vec<u8>], store: &StateStore) -> Result<Images> {
-        let sides = self.sides.len();
-        self.build(keys.iter().map(|k| (k.clone(), vec![None; sides])).collect(), store)
-    }
-
-    fn build(&mut self, keyed: BTreeMap<Vec<u8>, Vec<Option<&KeyChange>>>, store: &StateStore) -> Result<Images> {
+    fn build(&mut self, keyed: ChangedRows, store: &StateStore) -> Result<Images> {
         let sides = self.sides.len();
         let rows = keyed.len();
         let parser = self.converter.parser();
@@ -220,7 +203,7 @@ impl Join {
         for s in 0..sides {
             let mut old: Vec<Option<Vec<u8>>> = vec![None; rows];
             let mut new: Vec<Option<Vec<u8>>> = vec![None; rows];
-            // The keys this side did not change: its row is the one it last sent.
+            // The keys this side did not change: its row is the one last in its result.
             let mut unchanged = Vec::new();
             for (r, changes) in keyed.values().enumerate() {
                 if s > 0 && null_key[r] {
@@ -241,7 +224,7 @@ impl Join {
                     own[p] = Some(take(&keys[k], &at, None)?);
                 }
                 let own: Vec<ArrayRef> = own.into_iter().map(|c| c.expect("every key has a position")).collect();
-                let current = self.sides[s].emitted(&own, store)?;
+                let current = self.sides[s].last_rows(&own, store)?;
                 for (&r, row) in unchanged.iter().zip(current) {
                     old[r as usize] = row.clone();
                     new[r as usize] = row;

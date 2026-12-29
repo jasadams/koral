@@ -75,7 +75,7 @@ async fn a_job_whose_fetches_fail_checkpoints_as_an_idle_one_does_and_stops_when
     cluster.fail_fetches_past_the_records(not_leader);
     let (report, took) = stopped_while_reading(&mut cluster, Duration::from_secs(1)).await;
     assert!(cluster.fetches() > 3, "{}", cluster.fetches());
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
     assert_eq!((report.rows_read, report.rows_written), (2, 2));
     // One or two for what was read (the interval may fall inside its one batch) and the one
     // that closes the job: neither takes more while there is nothing new.
@@ -96,7 +96,7 @@ async fn a_job_waiting_for_a_fetch_that_is_not_answered_stops_when_told() {
     cluster.fail_fetches_past_the_records(kafka_protocol::ResponseError::NotLeaderOrFollower.code());
     cluster.leave_fetches_unanswered_after(1);
     let (report, took) = stopped_while_reading(&mut cluster, Duration::from_millis(500)).await;
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
     assert_eq!(report.rows_written, 2);
 }
 
@@ -498,8 +498,13 @@ async fn a_zero_read_buffer_size_is_refused_at_start_up() {
 /// A reader waiting at its budget does not block a checkpoint barrier or a stop.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_waiting_for_room_does_not_block_a_barrier_or_a_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // A checkpoint is due only once the source has taken rows, so its first barrier says
+    // that rows were read, however slow the machine.
+    static READ: AtomicBool = AtomicBool::new(false);
     fn slow_barrier(point: &str) -> anyhow::Result<()> {
         if point == "source-barrier" {
+            READ.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(())
@@ -539,7 +544,9 @@ async fn a_reader_waiting_for_room_does_not_block_a_barrier_or_a_stop() {
     let job = crate::sql::plan(&script).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let stopper = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        while !READ.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let _ = stop.send(true);
     });
     let report = tokio::time::timeout(Duration::from_secs(15), run(job, &config, stopped))

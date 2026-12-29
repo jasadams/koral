@@ -468,9 +468,20 @@ struct Slot {
     stored_key: Key,
     /// The trigger time the key was last evaluated as of.
     as_of: i64,
-    /// The row last sent for it (in Arrow's row format), or `None` while it is not in
-    /// the result.
-    emitted: Option<Vec<u8>>,
+    /// The row last in its result (in Arrow's row format), or `None` while it is not in
+    /// the result. Stored in the state store for the job's own steps: a GROUP BY over
+    /// changes takes a key's old row away from its group, and a join builds each side's
+    /// current row from it.
+    last: Option<Vec<u8>>,
+    /// Whether this run has sent a result for it, or (for a MERGE source) compared one
+    /// with the stored result, known only in memory. False when the group is created or
+    /// read from the store; after [`Self::settle`] it is true and [`Self::last`] holds
+    /// the result settled.
+    sent: bool,
+    /// Whether this run has sent the combined row of a join this group is the first side
+    /// of for the key, known only in memory: false when the group is created or read from
+    /// the store.
+    joined: bool,
     /// What it holds, in a GROUP BY over changes (which has no `aggs` or `panes`).
     over: Option<over::Grouping>,
     /// Its next change point, if one is scheduled: the due time of its timer (stored with
@@ -540,28 +551,32 @@ pub struct Evaluated {
     pub present: Option<BooleanArray>,
 }
 
-/// The rows [`GroupAggregate::settle`] decided to write, and, when a GROUP BY over
-/// changes reads them ([`GroupAggregate::feed_changes`]), what each replaced.
+/// The rows [`GroupAggregate::settle`] decided to send to the sink, and, when another
+/// GROUP BY over changes or a join's side reads them ([`GroupAggregate::feed_changes`]),
+/// the result changes recorded.
 pub struct Settled {
-    /// The rows to write (indexes into the rows settled) and whether each is a delete.
+    /// The rows to write to the sink (indexes into the rows settled) and whether each is
+    /// a delete: the key's first result in this run, or a result other than the one this
+    /// run last sent for it.
     pub indexes: UInt32Array,
     pub deletes: BooleanArray,
-    /// For each written row, its key (in Arrow's row format) and the row it had in the
-    /// result before (`None` if it was not in it, in the row format of the rows sent).
-    /// Empty unless a GROUP BY over changes reads them.
+    /// For each recorded change, its index among the rows settled and whether it is a
+    /// delete.
+    change_indexes: UInt32Array,
+    change_deletes: BooleanArray,
+    /// For each recorded change, its key (in Arrow's row format) and the row it had in the
+    /// result before (`None` if it was not in it, in the output row format).
     keys: Vec<Key>,
     old: Vec<Option<Vec<u8>>>,
-    /// For each written row, the row now in the result (`None` for a delete), in the same
-    /// format as `old`. Empty unless something reads the changes.
+    /// For each recorded change, the row now in the result (`None` for a delete), in the
+    /// same format as `old`.
     new: Vec<Option<Vec<u8>>>,
-    /// The key (in Arrow's row format) of each written row, in the same order.
-    written: Vec<Key>,
 }
 
 /// What a GROUP BY's result did to a key over several [`Settled`] writes: the row it
 /// held before the first (`None` if it was not in the result) and the row it holds
-/// after the last. A join reads these; the rows are in the format of the rows sent
-/// ([`GroupAggregate::decode_output`]).
+/// after the last. A join reads these; the rows are in the format of the GROUP BY's
+/// output rows ([`GroupAggregate::decode_output`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyChange {
     pub old: Option<Vec<u8>>,
@@ -569,12 +584,12 @@ pub struct KeyChange {
 }
 
 impl Settled {
-    /// The keys of the rows to write (in Arrow's row format), as `indexes` has them.
-    pub fn written(&self) -> &[Key] {
-        &self.written
+    /// Whether any result change was recorded for a GROUP BY over changes or a join.
+    pub fn has_changes(&self) -> bool {
+        !self.keys.is_empty()
     }
 
-    /// Add these writes to `changed`, by key (row format). A key written more than once
+    /// Add these changes to `changed`, by key (row format). A key written more than once
     /// keeps its first old row and its last new one.
     pub fn record(self, changed: &mut BTreeMap<Key, KeyChange>) {
         for ((key, old), new) in self.keys.into_iter().zip(self.old).zip(self.new) {
@@ -852,14 +867,19 @@ pub struct GroupAggregate {
     drawn: Vec<Arc<dyn PhysicalExpr>>,
     /// The groups of the last rows returned, in order, until they are settled.
     pending: Vec<u32>,
-    /// Converts the rows sent to the sink, to compare them with what was sent before.
-    sent: Option<RowConverter>,
+    /// Converts the GROUP BY's output rows to and from their row format.
+    output: Option<RowConverter>,
     /// The watermark last seen: no later trigger falls before it.
     watermark: i64,
     /// How it keeps its groups when it reads another GROUP BY's changes.
     over: Option<over::Over>,
-    /// Another GROUP BY reads its changes: [`Self::settle`] keeps what each replaced.
+    /// Another GROUP BY (over its changes) or a join's side reads its result: [`Self::settle`]
+    /// keeps each key's old and new row for the first result worked out in a run and for
+    /// every real change.
     feeds: bool,
+    /// A MERGE of this result reads it: [`Self::settle`] writes only real changes
+    /// (`last != now`), not a key's first result in a run that equals its stored last.
+    real_changes_only: bool,
 }
 
 impl Timed for GroupAggregate {
@@ -987,17 +1007,25 @@ impl GroupAggregate {
             shared: false,
             drawn: Vec::new(),
             pending: Vec::new(),
-            sent: None,
+            output: None,
             watermark: i64::MIN,
             over,
             feeds: false,
+            real_changes_only: false,
         })
     }
 
-    /// Another GROUP BY reads this one's changes: [`Self::settle`] keeps each written
-    /// key's old row for it.
+    /// Another GROUP BY over changes or a join's side reads this one's result:
+    /// [`Self::settle`] records each key's first result in a run (with its old and new row
+    /// equal when it did not change, so a GROUP BY over changes counts it net zero) and
+    /// every real change, with its old and new row.
     pub fn feed_changes(&mut self) {
         self.feeds = true;
+    }
+
+    /// A MERGE of this result reads it: only real changes are rows the MERGE gets.
+    pub fn real_changes_only(&mut self) {
+        self.real_changes_only = true;
     }
 
     pub fn reads_changes(&self) -> bool {
@@ -1009,12 +1037,13 @@ impl GroupAggregate {
         &self.key_types
     }
 
-    /// Say what the rows this GROUP BY sends look like (its output after the operators
-    /// that follow it), before the first is settled. A join reads the rows it last sent
-    /// ([`Self::emitted`]), which after a restart exist before any new row is sent.
+    /// Say what the rows this GROUP BY produces look like (its output after the operators
+    /// that follow it), before the first is settled. A join reads the last rows in the
+    /// sides' results ([`Self::last_rows`]), which after a restart exist before any new
+    /// row is worked out.
     pub fn expect_output(&mut self, schema: &Schema) -> Result<()> {
         let fields = schema.fields().iter().map(|f| SortField::new(f.data_type().clone()));
-        self.sent = Some(RowConverter::new(fields.collect())?);
+        self.output = Some(RowConverter::new(fields.collect())?);
         Ok(())
     }
 
@@ -1031,8 +1060,8 @@ impl GroupAggregate {
     }
 
     /// Say which expressions over the rows of the GROUP BY below that one works out for
-    /// this one: it appends their values to each row it sends, and keeps them in its
-    /// last-sent row, so the row a change replaces is counted out of the group it was
+    /// this one: it appends their values to each row it produces, and keeps them in its
+    /// last result row, so the row a change replaces is counted out of the group it was
     /// counted into. A value is drawn again when the GROUP BY below
     /// evaluates the row again, as for the same call in a view between the two.
     pub(crate) fn set_drawn(&mut self, drawn: Vec<Arc<dyn PhysicalExpr>>) {
@@ -1117,9 +1146,10 @@ impl GroupAggregate {
             .collect()
     }
 
-    /// The row last sent for each key (`key_columns`, of the key types), or `None` where
-    /// the key is not in the result, reading a group that is not in memory from the store.
-    pub fn emitted(
+    /// The row last in each key's result (`key_columns`, of the key types), or `None`
+    /// where the key is not in the result, reading a group that is not in memory from the
+    /// store.
+    pub fn last_rows(
         &mut self,
         key_columns: &[ArrayRef],
         store: &StateStore,
@@ -1132,18 +1162,47 @@ impl GroupAggregate {
             .into_iter()
             .map(|id| {
                 self.cache.used(id);
-                self.cache.get(id).emitted.clone()
+                self.cache.get(id).last.clone()
             })
             .collect())
     }
 
-    /// Rows last sent (as [`Self::emitted`] and [`KeyChange`] hold them) as columns, with
-    /// NULLs where there is none.
+    /// For each key in `keys` (its key row format), whether this run has sent a combined
+    /// row for it through a join this group is the first side of.
+    pub fn join_sent(&mut self, keys: &[Vec<u8>], store: &StateStore, table: &str) -> Result<Vec<bool>> {
+        let rows: Vec<Key> = keys.iter().map(|k| Key::from(k.as_slice())).collect();
+        let key_columns = self.decode_keys(&rows)?;
+        let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let ids = self.resolve(&refs, &key_columns, store, table)?;
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                self.cache.used(id);
+                self.cache.get(id).joined
+            })
+            .collect())
+    }
+
+    /// Record that this run has sent a combined row for each key in `keys` (its key row
+    /// format) through a join this group is the first side of.
+    pub fn set_join_sent(&mut self, keys: &[Vec<u8>], store: &StateStore, table: &str) -> Result<()> {
+        let rows: Vec<Key> = keys.iter().map(|k| Key::from(k.as_slice())).collect();
+        let key_columns = self.decode_keys(&rows)?;
+        let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let ids = self.resolve(&refs, &key_columns, store, table)?;
+        for id in ids {
+            self.cache.used(id);
+            self.cache.get_mut(id).joined = true;
+        }
+        Ok(())
+    }
+
+    /// Rows last in the result as columns, with NULLs where there is none.
     pub fn decode_output(&self, rows: &[Option<Vec<u8>>]) -> Result<Vec<ArrayRef>> {
         let converter = self
-            .sent
+            .output
             .as_ref()
-            .ok_or_else(|| anyhow!("the rows sent are read before their format is known"))?;
+            .ok_or_else(|| anyhow!("the result rows are read before their format is known"))?;
         let parser = converter.parser();
         let decoded = converter.convert_rows(rows.iter().flatten().map(|row| parser.parse(row)))?;
         // One row per entry: the rows decoded, and NULLs where there was none.
@@ -1187,7 +1246,9 @@ impl GroupAggregate {
             key,
             stored_key,
             as_of: i64::MIN,
-            emitted: None,
+            last: None,
+            sent: false,
+            joined: false,
             over: self.over.as_ref().map(over::Over::group),
             due: None,
         })
@@ -1617,26 +1678,6 @@ impl GroupAggregate {
             .collect()
     }
 
-    /// The rows of keys (`key_columns`, of the key types) that have no aggregate values:
-    /// the keys, then NULLs, in the format of the rows the GROUP BY returns. Run through
-    /// the operators after it, they give a delete's row for the sink.
-    pub fn absent_rows(&self, key_columns: Vec<ArrayRef>) -> Result<RecordBatch> {
-        let rows = key_columns.first().map_or(0, |c| c.len());
-        let mut columns = key_columns;
-        for field in self.schema.fields().iter().skip(self.keys.len()) {
-            columns.push(datafusion::arrow::array::new_null_array(field.data_type(), rows));
-        }
-        let nullable = Arc::new(Schema::new(
-            self.schema
-                .fields()
-                .iter()
-                .map(|f| f.as_ref().clone().with_nullable(true))
-                .collect::<Vec<_>>(),
-        ));
-        let options = RecordBatchOptions::new().with_row_count(Some(rows));
-        Ok(RecordBatch::try_new_with_options(nullable, columns, &options)?)
-    }
-
     /// Build the output batch: keys, then aggregates.
     fn output(&self, key_columns: Vec<ArrayRef>, values: Vec<Column>) -> Result<RecordBatch> {
         self.assemble(key_columns, self.finish(values)?)
@@ -1679,77 +1720,71 @@ impl GroupAggregate {
     }
 
     /// Settle the rows last returned, once the operators after the GROUP BY have made
-    /// them `sent` (the rows leaving it), with `present` false where HAVING left the key
-    /// out. Returns the rows to write: (row indexes, whether each is a delete). A row the
-    /// sink already holds unchanged is not written again; a key leaving the result is a
-    /// delete; a key not in the result and still out is nothing.
-    pub fn settle(&mut self, sent: &RecordBatch, present: Option<&BooleanArray>) -> Result<Settled> {
-        let converter = match &self.sent {
+    /// them its output rows `out`, with `present` false where HAVING left the key out.
+    ///
+    /// Every run starts by assuming it has sent nothing: the first time a key's result is
+    /// worked out in a run, its row is sent, or a delete if it is not in the result. Later
+    /// in the same run a result equal to the one this run last sent for the key is
+    /// skipped. What was sent is kept only in memory (`sent`); nothing stored says so.
+    /// The row last in the result is kept in the state store for the job's own steps. A
+    /// MERGE of this result gets only real changes (`last != now`), not the first-in-run
+    /// rule: repeating an unchanged row would apply it twice to Koral's own table.
+    pub fn settle(&mut self, out: &RecordBatch, present: Option<&BooleanArray>) -> Result<Settled> {
+        let converter = match &self.output {
             Some(c) => c,
             None => {
-                let fields = sent
+                let fields = out
                     .schema()
                     .fields()
                     .iter()
                     .map(|f| SortField::new(f.data_type().clone()))
                     .collect();
-                self.sent.insert(RowConverter::new(fields)?)
+                self.output.insert(RowConverter::new(fields)?)
             }
         };
         let feeds = self.feeds;
-        let encoded = converter.convert_columns(sent.columns())?;
-        let columns = sent.num_columns();
+        let real_changes_only = self.real_changes_only;
+        let encoded = converter.convert_columns(out.columns())?;
+        let columns = out.num_columns();
         let mut indexes = Vec::new();
         let mut deletes = Vec::new();
+        let mut change_indexes = Vec::new();
+        let mut change_deletes = Vec::new();
         let mut keys = Vec::new();
         let mut old = Vec::new();
         let mut new = Vec::new();
-        let mut written = Vec::new();
         for (i, id) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             let slot = self.cache.get_mut(id);
             let row = row_bytes(&encoded, columns, i);
             let now_present = present.is_none_or(|p| p.is_valid(i) && p.value(i));
-            match (&slot.emitted, now_present) {
-                (Some(before), true) if before.as_slice() == row => continue,
-                (None, false) => continue,
-                (_, true) => {
-                    written.push(slot.key.clone());
-                    if feeds {
-                        keys.push(slot.key.clone());
-                        old.push(slot.emitted.clone());
-                        new.push(Some(row.to_vec()));
-                    }
-                    match &mut slot.emitted {
-                        Some(before) => {
-                            before.clear();
-                            before.extend_from_slice(row);
-                        }
-                        None => slot.emitted = Some(row.to_vec()),
-                    }
-                    indexes.push(i as u32);
-                    deletes.push(false);
-                }
-                (Some(_), false) => {
-                    written.push(slot.key.clone());
-                    if feeds {
-                        keys.push(slot.key.clone());
-                        old.push(slot.emitted.take());
-                        new.push(None);
-                    }
-                    slot.emitted = None;
-                    indexes.push(i as u32);
-                    deletes.push(true);
-                }
+            let now = now_present.then(|| row.to_vec());
+            let changed = slot.last != now;
+            let first = !slot.sent;
+            let send = if real_changes_only { changed } else { first || changed };
+            if send {
+                indexes.push(i as u32);
+                deletes.push(!now_present);
             }
+            let report = feeds && (first || changed);
+            if report {
+                keys.push(slot.key.clone());
+                old.push(slot.last.clone());
+                new.push(now.clone());
+                change_indexes.push(i as u32);
+                change_deletes.push(!now_present);
+            }
+            slot.sent = true;
+            slot.last = now;
             self.touch(id);
         }
         Ok(Settled {
             indexes: UInt32Array::from(indexes),
             deletes: BooleanArray::from(deletes),
+            change_indexes: UInt32Array::from(change_indexes),
+            change_deletes: BooleanArray::from(change_deletes),
             keys,
             old,
             new,
-            written,
         })
     }
 
@@ -1761,11 +1796,13 @@ impl GroupAggregate {
         let old = RecordBatch::try_new_with_options(nullable(&sent.schema()), columns, &options)?;
         Ok(Updates {
             keys: settled.keys,
-            new: take_record_batch(sent, &settled.indexes)?,
-            deleted: settled.deletes,
+            new: take_record_batch(sent, &settled.change_indexes)?,
+            deleted: settled.change_deletes,
             old,
             had_old: BooleanArray::from_iter(settled.old.iter().map(|row| Some(row.is_some()))),
-            times: take(times, &settled.indexes, None)?.as_primitive::<Int64Type>().clone(),
+            times: take(times, &settled.change_indexes, None)?
+                .as_primitive::<Int64Type>()
+                .clone(),
         })
     }
 
@@ -1816,7 +1853,7 @@ impl GroupAggregate {
         for id in self.cache.take_dirty() {
             let slot = self.cache.get_mut(id);
             slot.prune_all(prune_at);
-            if slot.empty() && slot.emitted.is_none() && slot.due.is_none() {
+            if slot.empty() && slot.last.is_none() && slot.due.is_none() {
                 // Nothing left to count: the key is forgotten. Should it come back, it
                 // starts again from nothing, as its result would be.
                 store.put(table, slot.stored_key.to_vec(), None);
@@ -1840,7 +1877,7 @@ impl GroupAggregate {
             1 => Some(i64::from_be_bytes(read_fixed(&mut rest)?)),
             _ => bail!("damaged group"),
         };
-        let emitted = match read_fixed::<1>(&mut rest)?[0] {
+        let last = match read_fixed::<1>(&mut rest)?[0] {
             0 => None,
             1 => Some(read_bytes(&mut rest)?),
             _ => bail!("damaged group"),
@@ -1888,7 +1925,9 @@ impl GroupAggregate {
             key,
             stored_key,
             as_of,
-            emitted,
+            last,
+            sent: false,
+            joined: false,
             over,
             due,
         })
@@ -1964,7 +2003,7 @@ fn evaluate(
 /// A group's stored bytes.
 ///
 /// A group is stored as: the time it was evaluated as of (`i64`), when it is next due (a
-/// flag byte, then, if it is, the time as `i64`), the row last sent
+/// flag byte, then, if it is, the time as `i64`), the row last in its result
 /// (a flag byte, then, if there is a row, its length as `u32` and its bytes), each
 /// aggregate's state (rolling aggregates keep theirs in their family's panes), then per
 /// family its pane count (`u64`) and each pane's clock values (`i64`s) and state, and for a
@@ -1981,7 +2020,7 @@ fn encode_slot(aggregates: &Aggs, families: &[Family], slot: &mut Slot, over: Op
             out.extend_from_slice(&due.to_be_bytes());
         }
     }
-    match &slot.emitted {
+    match &slot.last {
         None => out.push(0),
         Some(row) => {
             out.push(1);

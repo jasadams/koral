@@ -45,7 +45,11 @@ pub(crate) async fn read_all(client: &Client, topic: &str) -> Vec<serde_json::Va
             offset = next;
         }
         for r in fetched.records {
-            out.push(serde_json::from_slice(&r.value.unwrap()).unwrap());
+            // A deleted key is a record with no value: it has no row to return.
+            let Some(value) = r.value else {
+                continue;
+            };
+            out.push(serde_json::from_slice(&value).unwrap());
         }
     }
     out
@@ -1157,7 +1161,10 @@ pub(crate) async fn read_partition(client: &Client, topic: &str, partition: i32)
             offset = next;
         }
         for r in fetched.records {
-            out.push(serde_json::from_slice(&r.value.unwrap()).unwrap());
+            let Some(value) = r.value else {
+                continue;
+            };
+            out.push(serde_json::from_slice(&value).unwrap());
         }
     }
     out

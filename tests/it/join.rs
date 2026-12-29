@@ -53,7 +53,7 @@ async fn a_left_join_follows_each_side_and_an_inner_join_needs_both() {
         assert_eq!(
             out,
             if inner {
-                vec!["b|2|12"]
+                vec!["-a|1|NULL", "b|2|12"]
             } else {
                 vec!["a|1|NULL", "b|2|12"]
             }
@@ -74,9 +74,27 @@ async fn a_left_join_follows_each_side_and_an_inner_join_needs_both() {
             },
             "inner: {inner}"
         );
-        // b's sum is back under 100 only if it could fall, which it cannot: it stays out.
-        assert!(step(&[("c", 1, 6 * MIN)]).len() == usize::from(!inner));
+        // A new key that is on the left only: a row on a LEFT join, and the delete of a
+        // key whose first result in the run is not in an INNER join's result.
+        assert_eq!(
+            step(&[("c", 1, 6 * MIN)]),
+            if inner { vec!["-c|1|NULL"] } else { vec!["c|1|NULL"] },
+            "inner: {inner}"
+        );
     }
+}
+
+#[tokio::test]
+async fn a_side_that_changes_twice_in_one_run_writes_the_change_each_time() {
+    let mut pipeline = pipeline(&script("LEFT JOIN")).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(dir.path()).unwrap();
+    let mut step = |batch: &[(&str, i64, i64)]| text(&pipeline.process(rows(batch), &mut store).unwrap());
+    assert_eq!(step(&[("a", 1, MIN)]), ["a|1|NULL"]);
+    // The right side appears for a, changing its combined row once.
+    assert_eq!(step(&[("a", 4, 2 * MIN)]), ["a|2|4"]);
+    // The same side changes again in the same run: the second combined row is written.
+    assert_eq!(step(&[("a", 6, 3 * MIN)]), ["a|3|10"]);
 }
 
 #[tokio::test]
@@ -1116,7 +1134,7 @@ async fn a_key_split_between_chunks_joins_one_side_first() {
         (
             " NOT NULL",
             "SELECT ls.k, ls.a, rs.b FROM ls INNER JOIN rs ON rs.k = ls.k",
-            vec!["a|3|1", "a|3|2", "a|3|3"],
+            vec!["-a|1|NULL", "a|3|1", "a|3|2", "a|3|3"],
         ),
         (
             " NOT NULL",
