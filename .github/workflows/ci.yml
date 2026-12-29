@@ -45,7 +45,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Wait for Kafka
         run: |
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             (echo > /dev/tcp/localhost/9092) 2>/dev/null && exit 0
             sleep 1
           done
@@ -56,8 +56,23 @@ jobs:
         run: cargo test --locked
 
   image:
-    name: Container image builds
-    runs-on: ubuntu-24.04
+    name: Container image builds (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each platform builds on a native runner, never under emulation.
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            # The default scope, which the amd64 cache has always used, so the
+            # existing warm cache is reused.
+            cache_scope: buildkit
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            # A scope of its own, so the two platforms do not overwrite each
+            # other's cache.
+            cache_scope: buildkit-arm64
+    runs-on: ${{ matrix.runner }}
     # A cold run (the first one, and after a cache eviction or the 7-day expiry) compiles
     # every dependency once and takes 21 to 30+ minutes: two recent cold runs were
     # cancelled at the old 30-minute limit (runs 48801023483 and 48842680207) while others
@@ -74,15 +89,17 @@ jobs:
         with:
           context: .
           target: deps
+          platforms: ${{ matrix.platform }}
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
       - name: Build
         uses: docker/build-push-action@v7
         with:
           context: .
+          platforms: ${{ matrix.platform }}
           push: false
-          cache-from: type=gha
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
           # mode=max is required because the build stage's layers are not part of the
           # image the runtime stage exports.
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
