@@ -707,18 +707,37 @@ async fn bad_producer_settings_are_refused_when_the_sink_opens() {
         err.contains("properties.batch.size") && err.contains("properties.buffer.memory"),
         "{err}"
     );
+    // A delivery time that is set must cover linger and one request.
     for options in [
         &[("properties.delivery.timeout.ms", "30004")][..],
-        &[("properties.request.timeout.ms", "119996")],
-        &[("properties.linger.ms", "90001")],
+        &[
+            ("properties.delivery.timeout.ms", "120000"),
+            ("properties.request.timeout.ms", "119996"),
+        ],
+        &[
+            ("properties.delivery.timeout.ms", "120000"),
+            ("properties.linger.ms", "90001"),
+        ],
     ] {
         let err = refused(options).await;
         assert!(err.contains("table out: 'properties.delivery.timeout.ms'"), "{err}");
         assert!(err.contains("properties.request.timeout.ms"), "{err}");
     }
-    let accepted = [("properties.delivery.timeout.ms", "30005")];
-    let table = table(&cluster, false, &accepted);
-    assert!(KafkaSink::open(&table, &mut Clients::default()).await.is_ok());
+    // One that is not set is raised to cover them, and otherwise stays at its default.
+    for (options, delivery) in [
+        (&[("properties.delivery.timeout.ms", "30005")][..], 30_005),
+        (&[("properties.request.timeout.ms", "119995")], 120_000),
+        (&[("properties.request.timeout.ms", "119996")], 120_001),
+        (&[("properties.linger.ms", "90001")], 120_001),
+    ] {
+        let table = table(&cluster, false, options);
+        assert!(
+            KafkaSink::open(&table, &mut Clients::default()).await.is_ok(),
+            "{options:?}"
+        );
+        let config = super::producer_config(&table).unwrap();
+        assert_eq!(config.delivery_timeout, Duration::from_millis(delivery), "{options:?}");
+    }
     let err = refused(&[("properties.acks", "1")]).await;
     assert!(err.contains("'properties.acks' is not supported"), "{err}");
 }

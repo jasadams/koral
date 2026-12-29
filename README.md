@@ -261,13 +261,13 @@ The settings are Kafka's, given per table as `'properties.<name>'`:
 | `properties.linger.ms` | 5 | 5 | Milliseconds a batch that is not full waits for more rows. 0 sends at once. |
 | `properties.max.request.size` | 8388608 | 1048576 | Bytes of batches one request takes. A larger batch goes in a request of its own. |
 | `properties.buffer.memory` | 33554432 | 33554432 | Bytes of batches queued and in flight at which a writer takes no more rows. |
-| `properties.delivery.timeout.ms` | 120000 | 120000 | Milliseconds after a batch is started by which it must be acknowledged, or the job stops. |
+| `properties.delivery.timeout.ms` | 120000 | 120000 | Milliseconds after a batch is started by which it must be acknowledged, or the job stops. If not set, it is raised to `linger.ms` plus `request.timeout.ms` when that is larger. |
 | `properties.request.timeout.ms` | 30000 | 30000 | Milliseconds a write waits for the broker's answer before it is tried again. |
 
 Koral's batches are larger than Kafka's by default, so that a request costs less per row where a
 round trip costs something. Each value is a whole number. A `batch.size` above `buffer.memory`, a
-`delivery.timeout.ms` below `linger.ms` plus `request.timeout.ms` (Kafka raises it instead when it
-was not set), and any other `properties.*` option, is refused when the job starts.
+`delivery.timeout.ms` that is set below `linger.ms` plus `request.timeout.ms`, and any other
+`properties.*` option, is refused when the job starts.
 
 - A row whose record is larger than `max.request.size` or `buffer.memory` stops the job with an
   error naming the option.

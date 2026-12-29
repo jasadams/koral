@@ -140,7 +140,12 @@ impl FakeCluster {
     }
 
     pub fn bootstrap(&self) -> String {
-        format!("127.0.0.1:{}", self.state.ports[0])
+        self.address(0)
+    }
+
+    /// The address the cluster advertises for `broker`.
+    pub fn address(&self, broker: usize) -> String {
+        format!("127.0.0.1:{}", self.state.ports[broker])
     }
 
     /// How many connections with an unanswered fetch the client has closed.

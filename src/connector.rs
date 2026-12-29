@@ -92,13 +92,32 @@ fn producer_config(table: &TableDef) -> Result<ProducerConfig> {
     let millis = |key: &str, default: Duration| -> Result<Duration> {
         Ok(Duration::from_millis(number(key, default.as_millis() as usize)? as u64))
     };
+    let linger = millis("properties.linger.ms", default.linger)?;
+    let request_timeout = millis("properties.request.timeout.ms", default.request_timeout)?;
+    // As Kafka does: a delivery time that was not set is made long enough for the other
+    // two, and only one that was set is refused for being too short.
+    let delivery = "properties.delivery.timeout.ms";
+    let delivery_timeout = if table.options.contains_key(delivery) {
+        millis(delivery, default.delivery_timeout)?
+    } else {
+        let least = linger.saturating_add(request_timeout);
+        if least > default.delivery_timeout {
+            tracing::warn!(
+                table = table.name,
+                "'{delivery}' was not set and is raised to {} ms, 'properties.linger.ms' plus \
+                 'properties.request.timeout.ms'",
+                least.as_millis()
+            );
+        }
+        default.delivery_timeout.max(least)
+    };
     let config = ProducerConfig {
         batch_size: number("properties.batch.size", default.batch_size)?,
-        linger: millis("properties.linger.ms", default.linger)?,
+        linger,
         max_request_size: number("properties.max.request.size", default.max_request_size)?,
         buffer_memory: number("properties.buffer.memory", default.buffer_memory)?,
-        delivery_timeout: millis("properties.delivery.timeout.ms", default.delivery_timeout)?,
-        request_timeout: millis("properties.request.timeout.ms", default.request_timeout)?,
+        delivery_timeout,
+        request_timeout,
     };
     if config.delivery_timeout < config.linger.saturating_add(config.request_timeout) {
         bail!(

@@ -262,8 +262,14 @@ impl Client {
         let learnt = known
             .iter()
             .filter(|server| !avoid.is_empty() && !avoid.contains(*server));
+        let answered = answering.iter().filter(|server| known.contains(server));
         let mut servers: Vec<&String> = Vec::new();
-        for server in learnt.chain(&answering).chain(&self.bootstrap).chain(&known) {
+        for server in answered
+            .chain(learnt)
+            .chain(&answering)
+            .chain(&self.bootstrap)
+            .chain(&known)
+        {
             if !servers.contains(&server) {
                 servers.push(server);
             }
@@ -744,6 +750,23 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the connection of the unanswered fetch stayed open");
+    }
+
+    /// After a failure elsewhere, the broker that answered last is still asked first.
+    #[tokio::test]
+    async fn the_broker_that_answered_last_is_asked_first_after_a_failure() {
+        let cluster = test_broker::FakeCluster::start(6, 1).await;
+        let client = Client::new(&cluster.bootstrap());
+        client.partitions("out", true).await.unwrap();
+        for broker in 0..5 {
+            cluster.stall_metadata(broker);
+        }
+        *client.answering.lock().await = Some(cluster.address(5));
+        let avoid = BTreeSet::from([cluster.address(0)]);
+        tokio::time::timeout(Duration::from_secs(5), client.refresh_leaders("out", &avoid))
+            .await
+            .expect("no silent broker is asked")
+            .unwrap();
     }
 
     #[tokio::test]
