@@ -81,40 +81,54 @@ impl BatchBuilder {
     }
 
     /// Fill in the header and the checksum of an uncompressed batch.
-    pub fn close(self) -> Result<Batch> {
-        self.close_with(&mut BatchCompressor::new(Compression::None))
+    pub fn close(self) -> Batch {
+        let mut out = self.out;
+        let length = (out.len() - 12) as i32;
+        let mut header = [0u8; HEADER_BYTES];
+        write_header(
+            &mut header,
+            length,
+            self.records,
+            self.base_timestamp,
+            self.max_timestamp,
+            Compression::None,
+        );
+        out[..HEADER_BYTES].copy_from_slice(&header);
+        let checksum = crc32c::crc32c(&out[CHECKSUMMED_FROM..]);
+        out[17..CHECKSUMMED_FROM].copy_from_slice(&checksum.to_be_bytes());
+        Batch {
+            bytes: Bytes::from(out),
+            uncompressed: self.uncompressed,
+        }
     }
 
-    /// Fill in the header and the checksum, compressing the records with `compressor` if it
-    /// has a codec. Only the records after the header are compressed; the length and
-    /// checksum cover the compressed bytes.
+    /// Fill in the header and the checksum, compressing the records with `compressor`. Only
+    /// the records after the header are compressed; the length and checksum cover the
+    /// compressed bytes.
     pub fn close_with(self, compressor: &mut BatchCompressor) -> Result<Batch> {
-        let mut out = self.out;
+        let out = self.out;
         let records = self.records;
         let base_timestamp = self.base_timestamp;
         let max_timestamp = self.max_timestamp;
         let uncompressed = self.uncompressed;
-        let compression = compressor.compression;
-        if compression == Compression::None {
-            let length = (out.len() - 12) as i32;
-            let mut header = [0u8; HEADER_BYTES];
-            write_header(&mut header, length, records, base_timestamp, max_timestamp, compression);
-            out[..HEADER_BYTES].copy_from_slice(&header);
-            let checksum = crc32c::crc32c(&out[CHECKSUMMED_FROM..]);
-            out[17..CHECKSUMMED_FROM].copy_from_slice(&checksum.to_be_bytes());
-            return Ok(Batch {
-                bytes: Bytes::from(out),
-                uncompressed,
-            });
-        }
         let mut bytes = vec![0u8; HEADER_BYTES];
         compressor.compress_into(&out[HEADER_BYTES..], &mut bytes)?;
         let length = (bytes.len() - 12) as i32;
         let mut header = [0u8; HEADER_BYTES];
-        write_header(&mut header, length, records, base_timestamp, max_timestamp, compression);
+        write_header(
+            &mut header,
+            length,
+            records,
+            base_timestamp,
+            max_timestamp,
+            compressor.codec.compression(),
+        );
         bytes[..HEADER_BYTES].copy_from_slice(&header);
         let checksum = crc32c::crc32c(&bytes[CHECKSUMMED_FROM..]);
         bytes[17..CHECKSUMMED_FROM].copy_from_slice(&checksum.to_be_bytes());
+        // Hand over exactly the batch's bytes: Bytes would otherwise retain the Vec's spare
+        // capacity while buffer.memory counts the batch once.
+        let bytes = bytes.into_boxed_slice();
         Ok(Batch {
             bytes: Bytes::from(bytes),
             uncompressed,
@@ -122,34 +136,64 @@ impl BatchBuilder {
     }
 }
 
+/// A codec a sink writes, without `none`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Codec {
+    Gzip,
+    Snappy,
+    Lz4,
+    Zstd,
+}
+
+impl Codec {
+    fn of(compression: Compression) -> Option<Self> {
+        match compression {
+            Compression::None => None,
+            Compression::Gzip => Some(Codec::Gzip),
+            Compression::Snappy => Some(Codec::Snappy),
+            Compression::Lz4 => Some(Codec::Lz4),
+            Compression::Zstd => Some(Codec::Zstd),
+        }
+    }
+
+    fn compression(self) -> Compression {
+        match self {
+            Codec::Gzip => Compression::Gzip,
+            Codec::Snappy => Compression::Snappy,
+            Codec::Lz4 => Compression::Lz4,
+            Codec::Zstd => Compression::Zstd,
+        }
+    }
+}
+
 /// Compresses a writer's record batches, keeping the codec and zstd's reusable encoder
 /// state (hash tables and workspace) for the next batch. Only the writer uses it.
 pub(crate) struct BatchCompressor {
-    compression: Compression,
+    codec: Codec,
     /// zrip's encoder for level 3 (Kafka's default), created on the first zstd batch.
     zstd: Option<zrip::CompressContext>,
 }
 
 impl BatchCompressor {
-    pub fn new(compression: Compression) -> Self {
-        BatchCompressor {
-            compression,
+    /// A compressor for `compression`, or `None` when it is `none`.
+    pub fn new(compression: Compression) -> Option<Self> {
+        Some(BatchCompressor {
+            codec: Codec::of(compression)?,
             zstd: None,
-        }
+        })
     }
 
     /// Append a compressed frame of `records` to `out`, framed as Kafka's producer does.
     fn compress_into(&mut self, records: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        match self.compression {
-            Compression::None => out.extend_from_slice(records),
-            Compression::Gzip => {
+        match self.codec {
+            Codec::Gzip => {
                 Gzip::compress(out, |buf| {
                     buf.extend_from_slice(records);
                     Ok(())
                 })
                 .context("compress gzip batch")?;
             }
-            Compression::Snappy => {
+            Codec::Snappy => {
                 // The xerial block framing Kafka's SnappyOutputStream writes: the magic
                 // header, then blocks of at most 32 KiB, each with its compressed length
                 // before it.
@@ -159,7 +203,7 @@ impl BatchCompressor {
                 })
                 .context("compress snappy batch")?;
             }
-            Compression::Lz4 => {
+            Codec::Lz4 => {
                 // As Kafka's Lz4BlockOutputStream: the LZ4 frame format, independent 64 KiB
                 // blocks, no block or content checksums and the mandatory header checksum.
                 let info = FrameInfo::new()
@@ -169,7 +213,7 @@ impl BatchCompressor {
                 encoder.write_all(records)?;
                 encoder.finish().map_err(|e| anyhow!("compress lz4 batch: {e}"))?;
             }
-            Compression::Zstd => {
+            Codec::Zstd => {
                 let context = match &mut self.zstd {
                     Some(context) => context,
                     None => self.zstd.insert(
@@ -201,7 +245,8 @@ fn write_header(
     header[8..12].copy_from_slice(&length.to_be_bytes());
     header[12..16].copy_from_slice(&(-1i32).to_be_bytes()); // partition leader epoch
     header[16] = 2; // magic
-    // The codec is the low three bits of the first attributes byte (big endian i16).
+    // The codec is the low three bits of the attributes i16, which in big endian is the
+    // second attributes byte.
     let attributes = codec_id(compression) as i16;
     header[21..23].copy_from_slice(&attributes.to_be_bytes());
     header[23..27].copy_from_slice(&(records - 1).to_be_bytes()); // last offset delta
@@ -336,7 +381,7 @@ mod tests {
             assert_eq!(builder.size(), before + added);
         }
         let size = builder.size();
-        let batch = builder.close().unwrap();
+        let batch = builder.close();
         assert_eq!((batch.bytes.len(), batch.uncompressed), (size, size));
         assert_eq!(decoded(&batch), rows);
     }
@@ -371,7 +416,11 @@ mod tests {
                 builder.append(*timestamp, key.as_deref(), value.as_deref());
             }
             let size = builder.size();
-            let batch = builder.close_with(&mut compressor).unwrap();
+            let batch = match &mut compressor {
+                Some(compressor) => builder.close_with(compressor),
+                None => Ok(builder.close()),
+            }
+            .unwrap();
             let attributes = i16::from_be_bytes([batch.bytes[21], batch.bytes[22]]);
             assert_eq!(attributes & 7, codec_id(compression) as i16);
             let length = i32::from_be_bytes(batch.bytes[8..12].try_into().unwrap()) as usize;
@@ -407,7 +456,7 @@ mod tests {
     /// uncompressed bytes, and the closed batch holds only compressed bytes.
     #[test]
     fn a_compressed_batch_is_filled_to_its_uncompressed_limit() {
-        let mut compressor = BatchCompressor::new(Compression::Lz4);
+        let mut compressor = BatchCompressor::new(Compression::Lz4).unwrap();
         let mut builder = BatchBuilder::new(400);
         let value = vec![b'a'; 100];
         while builder.size() + builder.record_bytes(0, None, Some(&value)) <= 400 {
@@ -444,7 +493,7 @@ mod tests {
             Compression::Lz4,
             Compression::Zstd,
         ] {
-            let mut compressor = BatchCompressor::new(compression);
+            let mut compressor = BatchCompressor::new(compression).unwrap();
             let mut builder = BatchBuilder::new(1 << 20);
             for (timestamp, key, value) in &rows {
                 builder.append(*timestamp, key.as_deref(), value.as_deref());
@@ -487,9 +536,62 @@ mod tests {
                 }
                 let size = builder.size();
                 assert!(size >= minimum);
-                let batch = builder.close_with(&mut compressor).unwrap();
+                let batch = match &mut compressor {
+                    Some(compressor) => builder.close_with(compressor),
+                    None => Ok(builder.close()),
+                }
+                .unwrap();
                 assert_eq!(batch.uncompressed, size);
                 assert_eq!(decoded(&batch), *rows, "{compression:?} size {minimum}");
+            }
+        }
+    }
+
+    /// A closed compressed batch hands over exactly its bytes, with no spare capacity that
+    /// buffer.memory does not count, even for incompressible data.
+    #[test]
+    fn a_compressed_batch_holds_no_spare_capacity() {
+        let mut state = 0x6a09_e667_f3bc_c909u64;
+        let values: Vec<Vec<u8>> = (0..40)
+            .map(|_| {
+                (0..200)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        (state >> 24) as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        for compression in [
+            Compression::None,
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Lz4,
+            Compression::Zstd,
+        ] {
+            let mut compressor = BatchCompressor::new(compression);
+            let mut builder = BatchBuilder::new(10_000);
+            for value in &values {
+                if builder.size() + builder.record_bytes(0, None, Some(value)) > 10_000 {
+                    break;
+                }
+                builder.append(0, None, Some(value));
+            }
+            assert!(
+                builder.out.capacity() <= 10_000,
+                "{compression:?}: {}",
+                builder.out.capacity()
+            );
+            let batch = match &mut compressor {
+                Some(compressor) => builder.close_with(compressor),
+                None => Ok(builder.close()),
+            }
+            .unwrap();
+            if compression != Compression::None {
+                let bytes = bytes::BytesMut::from(batch.bytes);
+                assert_eq!(bytes.capacity(), bytes.len(), "{compression:?}");
             }
         }
     }

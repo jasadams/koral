@@ -530,7 +530,7 @@ impl Client {
         for r in records {
             batch.append(r.timestamp, r.key.as_deref(), r.value.as_deref());
         }
-        let request = produce_request(topic, [(partition, batch.close()?.bytes)], REQUEST_TIMEOUT);
+        let request = produce_request(topic, [(partition, batch.close().bytes)], REQUEST_TIMEOUT);
         let leader = self.leader(topic, partition).await?;
         let response = self.send_to(&leader, PRODUCE_VERSION, &request).await?;
         let p = response

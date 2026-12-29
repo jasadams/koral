@@ -93,13 +93,13 @@ impl Partition {
         }
     }
 
-    fn take_next(&mut self, compressor: &mut BatchCompressor) -> Result<Option<Queued>> {
+    fn take_next(&mut self, compressor: &mut Option<BatchCompressor>) -> Result<Option<Queued>> {
         if let Some(queued) = self.closed.pop_front() {
             return Ok(Some(queued));
         }
         match self.open.take() {
             Some((builder, started)) => Ok(Some(Queued {
-                batch: builder.close_with(compressor)?,
+                batch: close_batch(builder, compressor)?,
                 started,
             })),
             None => Ok(None),
@@ -149,8 +149,16 @@ pub(crate) struct Producer {
     buffered: usize,
     /// When a waiting batch next becomes ready by itself.
     wake: Option<Instant>,
-    /// Compresses this writer's batches, reusing an encoder between them.
-    compressor: BatchCompressor,
+    /// Compresses this writer's batches, reusing an encoder between them, if a codec is set.
+    compressor: Option<BatchCompressor>,
+}
+
+/// Close a batch, compressing it when the writer has a codec.
+fn close_batch(builder: BatchBuilder, compressor: &mut Option<BatchCompressor>) -> Result<Batch> {
+    match compressor {
+        Some(compressor) => builder.close_with(compressor),
+        None => Ok(builder.close()),
+    }
 }
 
 impl Producer {
@@ -216,7 +224,7 @@ impl Producer {
         let fits = self.fits(partition, timestamp, key, value);
         let partition = &mut self.partitions[partition as usize];
         if !fits && let Some((full, started)) = partition.open.take() {
-            let batch = full.close_with(&mut self.compressor)?;
+            let batch = close_batch(full, &mut self.compressor)?;
             partition.closed.push_back(Queued { batch, started });
         }
         let before = partition.open.as_ref().map_or(0, |(open, _)| open.size());

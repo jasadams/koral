@@ -288,9 +288,10 @@ option, is refused when the job starts.
   batch by its uncompressed size, as Kafka's buffer pool charges the batch buffer rather than
   its compressed output, so compression does not let a writer take more rows before its backlog
   is full. Once a batch is closed only its compressed bytes are kept. A request packs closed
-  batches by their compressed wire bytes up to `max.request.size`. A batch whose compressed
-  payload is larger than its records (as for random data) is still sent with that codec, as
-  Kafka's producer does; it is not sent uncompressed. The compression level options
+  batches by their compressed wire bytes up to `max.request.size`; a batch still being filled
+  counts at its uncompressed size until it is closed. A batch whose compressed payload is
+  larger than its records (as for random data) is still sent with that codec, as Kafka's
+  producer does; it is not sent uncompressed. The compression level options
   (`compression.gzip.level`, `compression.lz4.level`, `compression.zstd.level`) are not
   supported.
 - A row whose record is larger than `max.request.size` or `buffer.memory` stops the job with an
@@ -310,8 +311,12 @@ option, is refused when the job starts.
   that partition until the write is acknowledged, so a repeat that follows the first copy leaves
   a key's final value unchanged.
 - A writer's memory is bounded by `buffer.memory`, plus the one hand-over of rows (at most 10,000)
-  that crossed it, plus the requests being sent. The buffer fills only while the broker is slower
-  than the job. With N sinks on C cores the bound is N × C × `buffer.memory`.
+  that crossed it, plus the requests being sent. With compression it also holds up to two extra
+  batches of temporary space while a batch is compressed (its compressed bytes and, for gzip and
+  snappy, a copy of the records), and with zstd one reusable encoder of about 2 MiB of tables and
+  workspace per writer after 512 KiB batches. The buffer fills only while the broker is slower
+  than the job. With N sinks on C cores the bound is N × C × `buffer.memory` without compression,
+  or N × C × (`buffer.memory` + 2 × `batch.size` + 2 MiB) with zstd.
 
 ## Running a job
 

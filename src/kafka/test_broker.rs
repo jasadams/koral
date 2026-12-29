@@ -384,7 +384,7 @@ fn fetched(request: &FetchRequest) -> FetchResponse {
         let mut batch = BatchBuilder::new(usize::MAX);
         batch.append(0, None, Some(br#"{"k":"0"}"#));
         batch.append(0, None, Some(br#"{"k":"1"}"#));
-        data.records = Some(batch.close().unwrap().bytes);
+        data.records = Some(batch.close().bytes);
     }
     let mut topic = FetchableTopicResponse::default();
     topic.topic = asked.topic.clone();
