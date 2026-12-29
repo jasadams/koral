@@ -15,6 +15,7 @@ use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
 pub(crate) use kafka_protocol::records::Compression;
 use kafka_protocol::records::RecordBatchDecoder;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::time::Duration;
@@ -58,6 +59,164 @@ pub struct Fetched {
     /// The offset after the last batch returned, or `None` if nothing complete was returned.
     /// Control markers and aborted records advance it even though they are not data.
     pub next_offset: Option<i64>,
+}
+
+/// The most bytes one fetch may ask the broker to return for a request and for its one
+/// partition, in compressed bytes: Kafka's `fetch.max.bytes` and
+/// `max.partition.fetch.bytes`. The broker still returns a first batch larger than either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchLimits {
+    pub max_bytes: i32,
+    pub partition_max_bytes: i32,
+}
+
+/// A fetch response's record batches, still compressed: `records` is exactly what the
+/// broker sent, and [`FetchRecords`] unpacks it one record batch at a time.
+#[derive(Debug)]
+pub struct RawFetch {
+    pub records: Bytes,
+    /// The offset the fetch asked for; records before it are skipped.
+    pub from_offset: i64,
+    /// The aborted transactions the broker listed: `(producer_id, first_offset)`.
+    pub aborted: Vec<(i64, i64)>,
+}
+
+/// Counts the unpacked bytes of the record batches being decoded, as soon as a batch's
+/// payload is decompressed and until the caller releases them. A batch whose decoding
+/// fails is released here.
+pub trait Unpacked {
+    fn hold(&self, bytes: usize);
+    fn release(&self, bytes: usize);
+}
+
+/// One record batch decoded from a [`FetchRecords`], with the unpacked bytes it still holds.
+#[derive(Debug)]
+pub struct DecodedBatch {
+    pub records: Vec<Record>,
+    /// The offset after the last complete batch decoded so far.
+    pub next_offset: Option<i64>,
+    /// Decompressed payload bytes whose lifetime the caller must release.
+    pub held: usize,
+}
+
+/// Unpacks the compressed record batches of one fetch, one batch at a time, keeping the
+/// open aborted-transaction state across batches.
+pub struct FetchRecords {
+    data: Bytes,
+    from_offset: i64,
+    aborted: std::iter::Peekable<std::vec::IntoIter<(i64, i64)>>,
+    aborting: std::collections::HashSet<i64>,
+    next_offset: Option<i64>,
+}
+
+impl FetchRecords {
+    pub fn new(fetch: RawFetch) -> Self {
+        let mut aborted = fetch.aborted;
+        aborted.sort_by_key(|(_, first)| *first);
+        FetchRecords {
+            data: fetch.records,
+            from_offset: fetch.from_offset,
+            aborted: aborted.into_iter().peekable(),
+            aborting: std::collections::HashSet::new(),
+            next_offset: None,
+        }
+    }
+
+    /// The offset after the last complete batch decoded so far.
+    pub fn next_offset(&self) -> Option<i64> {
+        self.next_offset
+    }
+
+    /// Decode the next complete record batch, or `None` when only a trailing partial batch
+    /// (or nothing) remains. Control records and records before the fetch offset or of
+    /// aborted transactions are skipped, while control records still update the open
+    /// aborted-transaction state. The unpacked payload is reported to `unpacked` before
+    /// its records are decoded.
+    pub fn next_batch(&mut self, unpacked: &dyn Unpacked) -> Result<Option<DecodedBatch>> {
+        while self.data.remaining() >= 12 {
+            let batch_len = i32::from_be_bytes(self.data[8..12].try_into().unwrap()) as usize;
+            if self.data.remaining() < 12 + batch_len {
+                break;
+            }
+            let mut batch = self.data.split_to(12 + batch_len);
+            // The batch header's last offset covers compacted-away records too.
+            let base = i64::from_be_bytes(batch[0..8].try_into().unwrap());
+            let last_delta = i32::from_be_bytes(batch[23..27].try_into().unwrap());
+            let end = base + last_delta as i64 + 1;
+            let held = Cell::new(0usize);
+            let decoded = RecordBatchDecoder::decode_with_custom_compression(
+                &mut batch,
+                Some(|compressed: &mut Bytes, compression: Compression| {
+                    let out = decompress(compressed, compression)?;
+                    unpacked.hold(out.len());
+                    held.set(out.len());
+                    Ok(out)
+                }),
+            );
+            let held = held.get();
+            let set = match decoded {
+                Ok(set) => set,
+                Err(e) => {
+                    if held > 0 {
+                        unpacked.release(held);
+                    }
+                    return Err(e);
+                }
+            };
+            let mut records = Vec::new();
+            for r in set.records {
+                while self.aborted.peek().is_some_and(|(_, first)| *first <= r.offset) {
+                    let (pid, _) = self.aborted.next().expect("peeked");
+                    self.aborting.insert(pid);
+                }
+                if r.control {
+                    // Control record key: version (i16) then type (i16); type 0 is ABORT.
+                    let is_abort = r.key.as_ref().is_some_and(|k| k.len() >= 4 && k[2..4] == [0, 0]);
+                    if is_abort {
+                        self.aborting.remove(&r.producer_id);
+                    }
+                    continue;
+                }
+                if r.offset < self.from_offset || (r.transactional && self.aborting.contains(&r.producer_id)) {
+                    continue;
+                }
+                records.push(Record {
+                    offset: r.offset,
+                    timestamp: r.timestamp,
+                    key: r.key,
+                    value: r.value,
+                });
+            }
+            // Batches that end at or before the wanted offset advance nothing: the next
+            // fetch starts at the wanted offset at least.
+            let next = end.max(self.from_offset);
+            self.next_offset = Some(self.next_offset.map_or(next, |n| n.max(next)));
+            return Ok(Some(DecodedBatch {
+                records,
+                next_offset: self.next_offset,
+                held,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Decode every complete batch and collect its committed data records, as the
+    /// convenience API of [`Client::fetch`] returns them.
+    pub fn decode_all(mut self) -> Result<Fetched> {
+        struct NoHold;
+        impl Unpacked for NoHold {
+            fn hold(&self, _: usize) {}
+            fn release(&self, _: usize) {}
+        }
+        let mut records = Vec::new();
+        while let Some(batch) = self.next_batch(&NoHold)? {
+            records.extend(batch.records);
+        }
+        Ok(Fetched {
+            records,
+            next_offset: self.next_offset,
+        })
+    }
 }
 
 /// Where the next fetch of a partition starts.
@@ -419,11 +578,29 @@ impl Client {
         max_bytes: i32,
         max_wait: Duration,
     ) -> Result<Fetched> {
+        let limits = FetchLimits {
+            max_bytes,
+            partition_max_bytes: max_bytes,
+        };
+        FetchRecords::new(self.fetch_raw(topic, partition, offset, limits, max_wait).await?).decode_all()
+    }
+
+    /// Read a fetch response's compressed record batches at or after `offset`, waiting up to
+    /// `max_wait` for data. Like [`Self::fetch`], it keeps trying for as long as the
+    /// partition cannot be read.
+    pub async fn fetch_raw(
+        &self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        limits: FetchLimits,
+        max_wait: Duration,
+    ) -> Result<RawFetch> {
         // When the partition stopped being readable, and when that was last said.
         let mut failing: Option<(Instant, Instant)> = None;
         loop {
             let asked = Instant::now();
-            match self.fetch_once(topic, partition, offset, max_bytes, max_wait).await {
+            match self.fetch_once(topic, partition, offset, limits, max_wait).await {
                 Err(e) if e.is::<Retriable>() => {
                     let now = Instant::now();
                     // Failing since the first request that failed was sent.
@@ -464,15 +641,15 @@ impl Client {
         topic: &str,
         partition: i32,
         offset: i64,
-        max_bytes: i32,
+        limits: FetchLimits,
         max_wait: Duration,
-    ) -> Result<Fetched> {
+    ) -> Result<RawFetch> {
         let mut p = FetchPartition::default();
         p.partition = partition;
         p.fetch_offset = offset;
         p.current_leader_epoch = -1;
         p.log_start_offset = -1;
-        p.partition_max_bytes = max_bytes;
+        p.partition_max_bytes = limits.partition_max_bytes;
         let mut t = FetchTopic::default();
         t.topic = TopicName(StrBytes::from_string(topic.to_string()));
         t.partitions.push(p);
@@ -480,7 +657,7 @@ impl Client {
         request.replica_id = BrokerId(-1);
         request.max_wait_ms = max_wait.as_millis() as i32;
         request.min_bytes = 1;
-        request.max_bytes = max_bytes;
+        request.max_bytes = limits.max_bytes;
         request.isolation_level = 1;
         request.session_epoch = -1;
         request.topics.push(t);
@@ -510,7 +687,11 @@ impl Client {
             .flatten()
             .map(|a| (a.producer_id.0, a.first_offset))
             .collect();
-        decode_records(data.records.clone().unwrap_or_default(), offset, aborted)
+        Ok(RawFetch {
+            records: data.records.clone().unwrap_or_default(),
+            from_offset: offset,
+            aborted,
+        })
     }
 
     /// Write records to one partition as a single batch, waiting for all replicas. Sinks
@@ -659,46 +840,14 @@ fn fetch_error(what: String, code: i16) -> anyhow::Error {
 /// transactions are dropped: the broker lists each aborted transaction's producer and
 /// first offset, and its records are dropped until that producer's abort marker, as
 /// Kafka's own consumer does. A trailing partial batch is ignored.
-fn decode_records(mut data: Bytes, from_offset: i64, mut aborted: Vec<(i64, i64)>) -> Result<Fetched> {
-    aborted.sort_by_key(|(_, first)| *first);
-    let mut aborted = aborted.into_iter().peekable();
-    let mut aborting = std::collections::HashSet::new();
-    let mut out = Fetched::default();
-    while data.remaining() >= 12 {
-        let batch_len = i32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
-        if data.remaining() < 12 + batch_len {
-            break;
-        }
-        let mut batch = data.split_to(12 + batch_len);
-        // The batch header's last offset covers compacted-away records too.
-        let base = i64::from_be_bytes(batch[0..8].try_into().unwrap());
-        let last_delta = i32::from_be_bytes(batch[23..27].try_into().unwrap());
-        out.next_offset = Some(base + last_delta as i64 + 1);
-        let set = RecordBatchDecoder::decode_with_custom_compression(&mut batch, Some(decompress))?;
-        for r in set.records {
-            while let Some((pid, _)) = aborted.next_if(|(_, first)| *first <= r.offset) {
-                aborting.insert(pid);
-            }
-            if r.control {
-                // Control record key: version (i16) then type (i16); type 0 is ABORT.
-                let is_abort = r.key.as_ref().is_some_and(|k| k.len() >= 4 && k[2..4] == [0, 0]);
-                if is_abort {
-                    aborting.remove(&r.producer_id);
-                }
-                continue;
-            }
-            if r.offset < from_offset || (r.transactional && aborting.contains(&r.producer_id)) {
-                continue;
-            }
-            out.records.push(Record {
-                offset: r.offset,
-                timestamp: r.timestamp,
-                key: r.key,
-                value: r.value,
-            });
-        }
-    }
-    Ok(out)
+#[cfg(test)]
+fn decode_records(data: Bytes, from_offset: i64, aborted: Vec<(i64, i64)>) -> Result<Fetched> {
+    FetchRecords::new(RawFetch {
+        records: data,
+        from_offset,
+        aborted,
+    })
+    .decode_all()
 }
 
 pub(crate) fn decompress(compressed: &mut Bytes, compression: Compression) -> Result<Bytes> {
@@ -811,6 +960,140 @@ mod tests {
         let fetched = decode_records(partial, 2, vec![]).unwrap();
         assert_eq!(fetched.records.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![2, 3]);
         assert_eq!(fetched.next_offset, Some(4));
+    }
+
+    struct NoHold;
+
+    impl Unpacked for NoHold {
+        fn hold(&self, _: usize) {}
+        fn release(&self, _: usize) {}
+    }
+
+    fn unpacked(data: Bytes, from_offset: i64, aborted: Vec<(i64, i64)>) -> Vec<Record> {
+        let mut records = FetchRecords::new(RawFetch {
+            records: data,
+            from_offset,
+            aborted,
+        });
+        let mut out = Vec::new();
+        while let Some(batch) = records.next_batch(&NoHold).unwrap() {
+            out.extend(batch.records);
+        }
+        out
+    }
+
+    /// An aborted transaction's records are dropped across batches unpacked one at a time,
+    /// and its abort marker lets a later transaction of the same producer through.
+    #[test]
+    fn aborted_state_carries_across_batches_unpacked_separately() {
+        let data = join(&[
+            batch(0, 2, 7, true, None),    // producer 7, aborted
+            batch(2, 1, 7, true, Some(0)), // ABORT marker for 7 in a later batch
+            batch(3, 2, 7, true, None),    // producer 7 again, a new transaction that commits
+            batch(5, 1, 8, true, None),    // producer 8, committed
+            batch(6, 1, 8, true, Some(1)), // COMMIT marker for 8
+        ]);
+        let mut decoder = FetchRecords::new(RawFetch {
+            records: data,
+            from_offset: 0,
+            aborted: vec![(7, 0)],
+        });
+        let mut offsets = Vec::new();
+        while let Some(decoded) = decoder.next_batch(&NoHold).unwrap() {
+            offsets.extend(decoded.records.iter().map(|r| r.offset));
+            assert_eq!(decoded.next_offset, decoder.next_offset());
+        }
+        assert_eq!(offsets, vec![3, 4, 5]);
+        assert_eq!(decoder.next_offset(), Some(7));
+    }
+
+    /// The next offset is the batch header's end even when a compacted gap left missing
+    /// records, and a fetch whose first batches end before the wanted offset keeps the
+    /// wanted offset as its floor.
+    #[test]
+    fn next_offset_covers_compacted_gaps_and_never_goes_before_the_wanted_offset() {
+        // A batch with records at 0 and 5 has last offset delta 5, so its end is 6.
+        let gap = {
+            let records: Vec<KafkaRecord> = [0i64, 5]
+                .into_iter()
+                .map(|offset| KafkaRecord {
+                    transactional: false,
+                    control: false,
+                    partition_leader_epoch: 0,
+                    producer_id: -1,
+                    producer_epoch: -1,
+                    timestamp_type: TimestampType::Creation,
+                    offset,
+                    sequence: offset as i32,
+                    timestamp: 0,
+                    key: None,
+                    value: Some(Bytes::from(format!("v{offset}"))),
+                    headers: Default::default(),
+                    delete_horizon: false,
+                })
+                .collect();
+            let mut buf = BytesMut::new();
+            let options = RecordEncodeOptions {
+                version: 2,
+                compression: Compression::None,
+            };
+            RecordBatchEncoder::encode(&mut buf, records.iter(), &options).unwrap();
+            buf.freeze()
+        };
+        let mut decoder = FetchRecords::new(RawFetch {
+            records: gap,
+            from_offset: 0,
+            aborted: vec![],
+        });
+        let decoded = decoder.next_batch(&NoHold).unwrap().unwrap();
+        assert_eq!(decoded.records.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![0, 5]);
+        assert_eq!(decoder.next_offset(), Some(6));
+
+        // Batches ending before the wanted offset are skipped, and the later batch's end
+        // is still the next offset.
+        let data = join(&[
+            batch(0, 4, -1, false, None),
+            batch(4, 2, -1, false, None),
+            batch(6, 1, -1, false, None),
+        ]);
+        let mut decoder = FetchRecords::new(RawFetch {
+            records: data,
+            from_offset: 5,
+            aborted: vec![],
+        });
+        let mut offsets = Vec::new();
+        while let Some(batch) = decoder.next_batch(&NoHold).unwrap() {
+            offsets.extend(batch.records.iter().map(|r| r.offset));
+        }
+        assert_eq!(offsets, vec![5, 6]);
+        assert_eq!(decoder.next_offset(), Some(7));
+        // When only batches before the wanted offset arrive, the next offset stays at
+        // the wanted offset rather than going backwards.
+        let old = FetchRecords::new(RawFetch {
+            records: join(&[batch(0, 4, -1, false, None)]),
+            from_offset: 5,
+            aborted: vec![],
+        });
+        let mut old = old;
+        assert!(old.next_batch(&NoHold).unwrap().is_some());
+        assert!(old.next_batch(&NoHold).unwrap().is_none());
+        assert_eq!(old.next_offset(), Some(5));
+    }
+
+    /// A fetch carrying only control records advances past them and yields no data.
+    #[test]
+    fn a_fetch_with_only_control_records_yields_no_data_and_advances() {
+        let data = join(&[batch(10, 1, 7, true, Some(1)), batch(11, 1, 8, true, Some(0))]);
+        let recs = unpacked(data, 10, vec![]);
+        assert!(recs.is_empty());
+        let mut decoder = FetchRecords::new(RawFetch {
+            records: join(&[batch(10, 1, 7, true, Some(1)), batch(11, 1, 8, true, Some(0))]),
+            from_offset: 10,
+            aborted: vec![],
+        });
+        assert!(decoder.next_batch(&NoHold).unwrap().unwrap().records.is_empty());
+        assert!(decoder.next_batch(&NoHold).unwrap().unwrap().records.is_empty());
+        assert_eq!(decoder.next_offset(), Some(12));
     }
 
     /// After a failure elsewhere, the broker that answered last is still asked first.

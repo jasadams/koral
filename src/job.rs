@@ -1,10 +1,10 @@
 //! Starting a planned job: its stages as instances, and the coordinator that runs them.
 //!
 //! A job runs as parallel instances on threads of their own ([`crate::runtime`]). One
-//! reader task per source partition fetches and decodes (a fetch is decoded in chunks of
-//! about `FETCH_MAX_BYTES / --cores` bytes of record values, at most `--cores` chunks at
-//! once in the job) and puts the batches in the inbox of the *source instance* that owns the
-//! partition (`p % --cores`). A source instance stamps each row with the watermark the rows
+//! reader task per source partition fetches compressed batches and unpacks one record batch
+//! at a time, holding at most `--read-buffer-size` unpacked bytes per partition, decoding up
+//! to `--cores` groups at once in the job, and puts the resulting slices in the inbox of the
+//! *source instance* that owns the partition (`p % --cores`). A source instance stamps each row with the watermark the rows
 //! before it set, keeps the offsets of its partitions and runs the first stage of every
 //! `INSERT` on its table; each later stage runs as one instance per core (or one, with a
 //! reason), each reading a channel from every instance before it. Every instance that hands
@@ -53,9 +53,13 @@ pub struct JobConfig {
     /// store. Divided among the instances of a stage that runs on every core (at least one
     /// each).
     pub group_cache: usize,
-    /// How many cores the job may use: the chunks of one fetch decoded at once, the source
-    /// instances (and so the first stage's instances), the instances of keyed stages and
-    /// the writers of each sink. 0 is refused.
+    /// The most unpacked bytes each source partition's reader may hold: the batch being
+    /// unpacked, the records and rows being decoded, and the slices waiting for the
+    /// source instance. 0 is refused.
+    pub read_buffer_size: usize,
+    /// How many cores the job may use: the source instances (and so the first stage's
+    /// instances), the decoding groups run at once, the instances of keyed stages and the
+    /// writers of each sink. 0 is refused.
     pub cores: usize,
     /// The due timers one chunk of a step takes, at most: [`crate::pipeline::STEP_CHUNK_KEYS`]
     /// in production. A test sets it above the work a step of its job has due to run each
@@ -88,6 +92,9 @@ pub struct JobReport {
     /// The most rows one batch of a step held on its way to the sink, across every pipeline
     /// (see [`crate::pipeline::Pipeline::largest_step_batch`]).
     pub largest_step_batch: usize,
+    /// The most unpacked bytes any source partition's reader held at once, against
+    /// `--read-buffer-size`.
+    pub largest_read_held: usize,
     /// The most keys one instance held in memory after a message or a chunk of a step,
     /// before any checkpoint.
     pub most_groups_in_memory: usize,
@@ -147,6 +154,9 @@ struct BranchInfo {
 pub async fn run(job: Job, config: &JobConfig, stop: watch::Receiver<bool>) -> Result<JobReport> {
     if config.cores == 0 {
         bail!("--cores must be at least 1: 0 cores leaves a job nothing to run on");
+    }
+    if config.read_buffer_size == 0 {
+        bail!("--read-buffer-size must be at least 1: 0 bytes leaves a reader unable to hold a batch");
     }
     if config.cores > crate::keygroup::MAX_KEY_GROUPS {
         bail!(
@@ -412,8 +422,8 @@ async fn run_once(
             sinks.insert(name.clone(), writers.into_iter().map(Arc::new).collect());
         }
     }
-    // One budget of decoding chunks for the whole job: however many partitions fetch
-    // together, at most `--cores` chunks decode at once.
+    // One budget of decoding groups for the whole job: however many partitions fetch
+    // together, at most `--cores` groups decode at once.
     let decoding = Arc::new(tokio::sync::Semaphore::new(cores));
     let mut sources: BTreeMap<String, Vec<KafkaSource>> = BTreeMap::new();
     for name in branches.iter().map(|b| b.info.source.clone()).collect::<BTreeSet<_>>() {
@@ -435,9 +445,9 @@ async fn run_once(
                 watermarks.as_ref(),
                 &state,
                 Decoding {
-                    cores,
                     budget: decoding.clone(),
                     instances: cores,
+                    read_buffer_size: config.read_buffer_size,
                 },
             )
             .await?,

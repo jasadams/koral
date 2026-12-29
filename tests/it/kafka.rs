@@ -94,6 +94,7 @@ pub(crate) fn config(dir: &std::path::Path, interval_ms: u64) -> koral::JobConfi
         checkpoint_interval: Duration::from_millis(interval_ms),
         state_store: Default::default(),
         group_cache: koral::group::CACHE_GROUPS,
+        read_buffer_size: koral::connector::DEFAULT_READ_BUFFER_SIZE,
         cores: crate::kafka::test_cores(),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
         channel_capacity: 2,

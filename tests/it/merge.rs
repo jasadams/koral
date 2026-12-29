@@ -252,6 +252,7 @@ async fn a_state_table_shared_by_two_inserts_is_refused() {
         checkpoint_interval: std::time::Duration::from_secs(1),
         state_store: Default::default(),
         group_cache: koral::group::CACHE_GROUPS,
+        read_buffer_size: koral::connector::DEFAULT_READ_BUFFER_SIZE,
         cores: crate::kafka::test_cores(),
         chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,
         channel_capacity: 2,

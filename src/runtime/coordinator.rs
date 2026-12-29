@@ -549,6 +549,7 @@ impl Coordinator {
             report.rows_read += instance.rows_read;
             report.rows_written += instance.rows_written;
             report.largest_step_batch = report.largest_step_batch.max(instance.largest_step_batch);
+            report.largest_read_held = report.largest_read_held.max(instance.largest_read_held);
             report.most_groups_in_memory = report.most_groups_in_memory.max(instance.most_groups_in_memory);
             report.most_pending_writes = report.most_pending_writes.max(instance.most_pending_writes);
             report.half_changes += instance.half_changes;

@@ -854,12 +854,13 @@ struct Merged {
 /// How many due timers one chunk of a step takes (a due timer is one window to close or one
 /// key to evaluate again): the rows of one chunk are computed, run through the operators
 /// after them, joined, merged and handed to the sink before the next chunk's are (see
-/// [`Step`]). An input batch is up to `connector::FETCH_MAX_BYTES` (8 MiB) of record
-/// values, i.e. tens of thousands of rows, so this is of the order of one input batch. At a
-/// few hundred bytes per result row, a chunk and the one or two copies each stage makes of
-/// it stay in a few MB, while a step over 100,000 keys is ten chunks: few enough that the
-/// per-chunk costs (one log append and sync, one sink write, and a possible checkpoint when
-/// one is due) stay amortised.
+/// [`Step`]). An input batch is at most `connector::SLICE_ROWS` (10,000) rows, unloaded by
+/// the source reader within its `--read-buffer-size` unpacked bytes (which for compressed
+/// topics may differ from the compressed fetch bytes), so this is of the order of one input
+/// batch. At a few hundred bytes per result row, a chunk and the one or two copies each stage
+/// makes of it stay in a few MB, while a step over 100,000 keys is ten chunks: few enough
+/// that the per-chunk costs (one log append and sync, one sink write, and a possible
+/// checkpoint when one is due) stay amortised.
 pub const STEP_CHUNK_KEYS: usize = 10_000;
 
 /// A step's rows for the sink, one bounded chunk of due work at a time (see
