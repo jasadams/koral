@@ -1,0 +1,63 @@
+name: Publish image
+
+# The only workflow that pushes an image, and only for a version tag.
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  check:
+    name: Tag may be released
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # History and origin/main, to tell whether the tagged commit is on main.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version, branch and CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check-release.sh "$GITHUB_REF_NAME"
+
+  publish:
+    name: Build and push
+    needs: check
+    runs-on: ubuntu-24.04
+    # As the CI image job: a cold build takes 21 to 30+ minutes.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Name the image's version and commit
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v4
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          # The tag without its "v"; no latest tag, deployments pin a version.
+          tags: ghcr.io/${{ github.repository }}:${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ env.REVISION }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          # CI's cache from main; a tag's own cache would never be read again.
+          cache-from: type=gha

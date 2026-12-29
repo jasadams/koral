@@ -362,6 +362,39 @@ described above, together with `--state-max-journal-size`.
 
 [examples/arcstream](examples/arcstream) holds example jobs from the Arcstream demo application that run on Koral today.
 
+## Released images
+
+Each release is an amd64 image named by its version, `ghcr.io/jasadams/koral:<version>`.
+There is no `latest` tag: a deployment names the version it runs, and goes back by naming an
+earlier one.
+
+```sh
+docker pull ghcr.io/jasadams/koral:0.1.0
+docker run -v $PWD/job.sql:/job/job.sql:ro -v koral-state:/state ghcr.io/jasadams/koral:0.1.0
+```
+
+The brokers named in the job's `properties.bootstrap.servers` must be reachable from inside
+the container. **Keep the state directory, `/state`, on a named volume** (or a mounted host
+directory), one for each job. It holds the job's checkpoints, and a new container resumes
+only if it is given the same one; without `-v`, Docker makes a new anonymous volume for each
+new container.
+
+**To make a release**, set the version in `Cargo.toml` (and in `Cargo.lock`, which
+`cargo update --workspace` does), merge that to `main`, wait for CI to pass there, then tag
+that commit and push the tag:
+
+```sh
+git fetch origin
+git tag v0.1.0 <commit>
+git push origin v0.1.0
+```
+
+The [publish workflow](.github/workflows/publish-image.yml) builds and pushes the image. It
+publishes nothing unless the tag is `v` followed by the version in `Cargo.toml`, the commit is
+on `main`, and the CI run for that commit's push to `main` succeeded. If that run was still
+going, re-run the publish workflow once it passes. If it was cancelled by a later push,
+re-run CI first, when no newer CI run on `main` is in progress (the re-run would cancel it).
+
 ## How it is built
 
 ```
