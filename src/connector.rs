@@ -50,6 +50,8 @@ const KAFKA_OPTIONS: &[&str] = &[
     "properties.linger.ms",
     "properties.max.request.size",
     "properties.buffer.memory",
+    "properties.delivery.timeout.ms",
+    "properties.request.timeout.ms",
 ];
 
 /// The options that set up a sink's producer, under Kafka's names.
@@ -58,6 +60,8 @@ const PRODUCER_OPTIONS: &[&str] = &[
     "properties.linger.ms",
     "properties.max.request.size",
     "properties.buffer.memory",
+    "properties.delivery.timeout.ms",
+    "properties.request.timeout.ms",
 ];
 
 /// Refuse producer settings on a table that is only read.
@@ -85,12 +89,27 @@ fn producer_config(table: &TableDef) -> Result<ProducerConfig> {
         })
     };
     let default = ProducerConfig::default();
+    let millis = |key: &str, default: Duration| -> Result<Duration> {
+        Ok(Duration::from_millis(number(key, default.as_millis() as usize)? as u64))
+    };
     let config = ProducerConfig {
         batch_size: number("properties.batch.size", default.batch_size)?,
-        linger: Duration::from_millis(number("properties.linger.ms", default.linger.as_millis() as usize)? as u64),
+        linger: millis("properties.linger.ms", default.linger)?,
         max_request_size: number("properties.max.request.size", default.max_request_size)?,
         buffer_memory: number("properties.buffer.memory", default.buffer_memory)?,
+        delivery_timeout: millis("properties.delivery.timeout.ms", default.delivery_timeout)?,
+        request_timeout: millis("properties.request.timeout.ms", default.request_timeout)?,
     };
+    if config.delivery_timeout < config.linger.saturating_add(config.request_timeout) {
+        bail!(
+            "table {}: 'properties.delivery.timeout.ms' ({}) is less than 'properties.linger.ms' ({}) plus \
+             'properties.request.timeout.ms' ({})",
+            table.name,
+            config.delivery_timeout.as_millis(),
+            config.linger.as_millis(),
+            config.request_timeout.as_millis()
+        );
+    }
     if config.batch_size > config.buffer_memory {
         bail!(
             "table {}: 'properties.batch.size' ({}) is larger than 'properties.buffer.memory' ({})",

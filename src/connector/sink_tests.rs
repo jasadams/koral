@@ -194,7 +194,15 @@ async fn a_writer_stops_taking_rows_when_its_buffer_is_full() {
 #[tokio::test]
 async fn a_batch_below_batch_size_waits_linger_and_a_flush_does_not() {
     let mut cluster = FakeCluster::start(1, 1).await;
-    let sink = sink(&cluster, false, &[("properties.linger.ms", "600000")]).await;
+    let sink = sink(
+        &cluster,
+        false,
+        &[
+            ("properties.linger.ms", "600000"),
+            ("properties.delivery.timeout.ms", "700000"),
+        ],
+    )
+    .await;
     write(&sink, &rows(&[("a", "1")])).await;
     cluster.quiet(Duration::from_millis(300)).await;
     let flush = flushing(&sink);
@@ -223,7 +231,11 @@ async fn a_full_batch_goes_at_once() {
     let sink = sink(
         &cluster,
         false,
-        &[("properties.linger.ms", "600000"), ("properties.batch.size", "200")],
+        &[
+            ("properties.linger.ms", "600000"),
+            ("properties.delivery.timeout.ms", "700000"),
+            ("properties.batch.size", "200"),
+        ],
     )
     .await;
     let wide = "x".repeat(200);
@@ -273,7 +285,11 @@ async fn keyless_rows_fill_each_batch_before_moving_on() {
     let sink = sink(
         &cluster,
         false,
-        &[("properties.batch.size", "2000"), ("properties.linger.ms", "600000")],
+        &[
+            ("properties.batch.size", "2000"),
+            ("properties.linger.ms", "600000"),
+            ("properties.delivery.timeout.ms", "700000"),
+        ],
     )
     .await;
     let (seen, _serving) = cluster.serve_all();
@@ -339,6 +355,7 @@ async fn a_request_takes_at_most_max_request_size_and_partitions_take_turns() {
         &[
             ("properties.max.request.size", "2500"),
             ("properties.linger.ms", "600000"),
+            ("properties.delivery.timeout.ms", "700000"),
         ],
     )
     .await;
@@ -527,8 +544,8 @@ async fn a_write_waiting_for_room_is_told_when_the_send_fails() {
     assert!(format!("{err:#}").contains("MessageTooLarge"), "{err:#}");
 }
 
-/// A broker that takes a request and never answers does not leave the job hanging: the
-/// request times out, and by then its batch has been retried for as long as it may be.
+/// A broker that takes requests and never answers does not leave the job hanging: each
+/// request times out and is tried again until the batch's delivery time is over.
 #[tokio::test]
 async fn a_produce_request_that_is_never_answered_stops_the_job() {
     let mut cluster = FakeCluster::start(1, 1).await;
@@ -544,12 +561,69 @@ async fn a_produce_request_that_is_never_answered_stops_the_job() {
         .unwrap_err();
     let waited = started.elapsed();
     let err = format!("{err:#}");
-    assert!(err.contains("did not answer"), "{err}");
+    assert!(err.contains("'properties.delivery.timeout.ms' (120000 ms)"), "{err}");
     assert!(err.contains(&cluster.bootstrap()) && err.contains("out-0"), "{err}");
     assert!(
-        (Duration::from_secs(29)..Duration::from_secs(40)).contains(&waited),
+        (Duration::from_secs(119)..Duration::from_secs(130)).contains(&waited),
         "{waited:?}"
     );
+}
+
+/// A leader that stops answering anything, and is replaced, costs one request's time: the
+/// batch goes to the new leader, before anything newer, and nothing is lost. The stalled
+/// broker is also the one the job was given to find the cluster by.
+#[tokio::test]
+async fn a_silent_leader_that_is_replaced_is_survived() {
+    let mut cluster = FakeCluster::start(2, 1).await;
+    let sink = sink(
+        &cluster,
+        false,
+        &[
+            ("properties.request.timeout.ms", "500"),
+            ("properties.delivery.timeout.ms", "20000"),
+        ],
+    )
+    .await;
+    write(&sink, &rows(&[("a", "1")])).await;
+    let silent = cluster.call().await;
+    assert_eq!((silent.broker, silent.timeout_ms), (0, 500));
+    let sent = std::time::Instant::now();
+    cluster.stall_metadata(0);
+    cluster.set_leader(0, 1);
+    write(&sink, &rows(&[("a", "2")])).await;
+    let flush = flushing(&sink);
+    let resent = cluster.call().await;
+    assert!(sent.elapsed() >= Duration::from_millis(400), "{:?}", sent.elapsed());
+    assert_eq!(resent.broker, 1);
+    assert_eq!(values(&resent, 0), ["1"]);
+    resent.ack();
+    let newer = cluster.call().await;
+    assert_eq!(values(&newer, 0), ["2"]);
+    newer.ack();
+    flushed(flush).await.unwrap();
+}
+
+/// `delivery.timeout.ms` bounds how long the job waits, and the error names it.
+#[tokio::test]
+async fn a_batch_not_written_within_delivery_timeout_ms_stops_the_job() {
+    let mut cluster = FakeCluster::start(1, 1).await;
+    let sink = sink(
+        &cluster,
+        false,
+        &[
+            ("properties.request.timeout.ms", "200"),
+            ("properties.delivery.timeout.ms", "1000"),
+        ],
+    )
+    .await;
+    let written = std::time::Instant::now();
+    write(&sink, &rows(&[("a", "1")])).await;
+    let _held = cluster.call().await;
+    let err = format!("{:#}", flushed(flushing(&sink)).await.unwrap_err());
+    assert!(written.elapsed() >= Duration::from_millis(1000));
+    assert!(written.elapsed() < Duration::from_secs(5), "{:?}", written.elapsed());
+    assert!(err.contains("'properties.delivery.timeout.ms' (1000 ms)"), "{err}");
+    assert!(err.contains(&cluster.bootstrap()) && err.contains("out-0"), "{err}");
 }
 
 /// A batch the writer takes but cannot encode fails at the next flush, and every later
@@ -608,6 +682,8 @@ async fn bad_producer_settings_are_refused_when_the_sink_opens() {
         "properties.linger.ms",
         "properties.max.request.size",
         "properties.buffer.memory",
+        "properties.delivery.timeout.ms",
+        "properties.request.timeout.ms",
     ] {
         for value in ["-1", "1.5", "16k", ""] {
             let err = refused(&[(option, value)]).await;
@@ -620,6 +696,18 @@ async fn bad_producer_settings_are_refused_when_the_sink_opens() {
         err.contains("properties.batch.size") && err.contains("properties.buffer.memory"),
         "{err}"
     );
+    for options in [
+        &[("properties.delivery.timeout.ms", "30004")][..],
+        &[("properties.request.timeout.ms", "119996")],
+        &[("properties.linger.ms", "90001")],
+    ] {
+        let err = refused(options).await;
+        assert!(err.contains("table out: 'properties.delivery.timeout.ms'"), "{err}");
+        assert!(err.contains("properties.request.timeout.ms"), "{err}");
+    }
+    let accepted = [("properties.delivery.timeout.ms", "30005")];
+    let table = table(&cluster, false, &accepted);
+    assert!(KafkaSink::open(&table, &mut Clients::default()).await.is_ok());
     let err = refused(&[("properties.acks", "1")]).await;
     assert!(err.contains("'properties.acks' is not supported"), "{err}");
 }

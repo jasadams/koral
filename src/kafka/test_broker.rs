@@ -21,6 +21,8 @@ struct State {
     ports: Vec<u16>,
     /// Each partition's leader, as metadata answers it.
     leaders: Mutex<Vec<i32>>,
+    /// Brokers that answer no metadata request.
+    stalled: Mutex<Vec<usize>>,
     connections: std::sync::atomic::AtomicUsize,
     /// The connections of unanswered fetches that the client has closed.
     closed: std::sync::atomic::AtomicUsize,
@@ -63,6 +65,8 @@ pub(crate) struct Call {
     /// Which of the cluster's connections it came on.
     pub connection: usize,
     pub partitions: Vec<Sent>,
+    /// The request's own timeout field.
+    pub timeout_ms: i32,
     /// The error code to answer each listed partition with; the others succeed.
     reply: oneshot::Sender<Vec<(i32, i16)>>,
 }
@@ -108,6 +112,7 @@ impl FakeCluster {
         let state = Arc::new(State {
             ports: listeners.iter().map(|l| l.local_addr().unwrap().port()).collect(),
             leaders: Mutex::new((0..partitions).map(|p| p % brokers as i32).collect()),
+            stalled: Default::default(),
             connections: Default::default(),
             closed: Default::default(),
             calls: sender,
@@ -145,6 +150,11 @@ impl FakeCluster {
 
     pub fn set_leader(&self, partition: i32, broker: i32) {
         self.state.leaders.lock().unwrap()[partition as usize] = broker;
+    }
+
+    /// From now on `broker` takes metadata requests and never answers them.
+    pub fn stall_metadata(&self, broker: usize) {
+        self.state.stalled.lock().unwrap().push(broker);
     }
 
     /// The next produce request; panics if none arrives.
@@ -199,7 +209,11 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
         let key = i16::from_be_bytes([body[0], body[1]]);
         let version = i16::from_be_bytes([body[2], body[3]]);
         let mut body = Bytes::from(body);
-        let response = if key == MetadataRequest::KEY {
+        let stalled = key == MetadataRequest::KEY && state.stalled.lock().unwrap().contains(&broker);
+        let response = if stalled {
+            while stream.read_u8().await.is_ok() {}
+            return;
+        } else if key == MetadataRequest::KEY {
             let header = RequestHeader::decode(&mut body, MetadataRequest::header_version(version)).unwrap();
             let request = MetadataRequest::decode(&mut body, version).unwrap();
             let response = metadata(&state, &request);
@@ -235,6 +249,7 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
                 broker,
                 connection,
                 partitions: partitions.clone(),
+                timeout_ms: request.timeout_ms,
                 reply,
             };
             if state.calls.send(call).is_err() {

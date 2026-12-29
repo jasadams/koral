@@ -14,7 +14,7 @@ use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProdu
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,8 +34,9 @@ const FETCH_VERSION: i16 = 11;
 const PRODUCE_VERSION: i16 = 8;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 /// How long to wait for a connection, and for the answer to a request: the defaults of
-/// Kafka's clients (`socket.connection.setup.timeout.ms` and `request.timeout.ms`). No
-/// request asks the broker to hold it for longer: a fetch waits half a second for data.
+/// Kafka's clients (`socket.connection.setup.timeout.ms` and `request.timeout.ms`). A
+/// sink's table sets the latter for its writes. No other request asks the broker to hold
+/// it for longer: a fetch waits half a second for data.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -93,20 +94,20 @@ impl Connection {
     }
 
     /// One request and its answer. A failed or cancelled exchange closes the connection.
-    async fn send<R: Request>(&mut self, version: i16, request: &R) -> Result<R::Response> {
+    async fn send<R: Request>(&mut self, version: i16, request: &R, timeout: Duration) -> Result<R::Response> {
         let mut stream = self.stream.take().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 format!("the connection to Kafka at {} was closed", self.address),
             )
         })?;
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(&mut stream, version, request))
+        let response = tokio::time::timeout(timeout, self.exchange(&mut stream, version, request))
             .await
             .map_err(|_| {
                 timed_out(format!(
-                    "Kafka at {} did not answer within {} s",
+                    "Kafka at {} did not answer within {} ms",
                     self.address,
-                    REQUEST_TIMEOUT.as_secs()
+                    timeout.as_millis()
                 ))
             })??;
         self.stream = Some(stream);
@@ -143,6 +144,9 @@ impl Connection {
 /// A Kafka client for one cluster. Requests to a partition go to its leader.
 pub struct Client {
     bootstrap: Vec<String>,
+    /// The server that answered the last metadata request: the next one asks it first, so
+    /// one that does not answer is not waited for again and again.
+    answering: Mutex<Option<String>>,
     brokers: Mutex<HashMap<i32, String>>,
     leaders: Mutex<HashMap<(String, i32), i32>>,
     connections: Mutex<HashMap<String, std::sync::Arc<Mutex<Connection>>>>,
@@ -152,6 +156,7 @@ impl Client {
     pub fn new(bootstrap_servers: &str) -> Self {
         Client {
             bootstrap: bootstrap_servers.split(',').map(|s| s.trim().to_string()).collect(),
+            answering: Mutex::new(None),
             brokers: Mutex::new(HashMap::new()),
             leaders: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
@@ -175,7 +180,7 @@ impl Client {
 
     async fn send_to<R: Request>(&self, address: &str, version: i16, request: &R) -> Result<R::Response> {
         let connection = self.connection(address).await.map_err(retriable_if_io)?;
-        let result = connection.lock().await.send(version, request).await;
+        let result = connection.lock().await.send(version, request, REQUEST_TIMEOUT).await;
         if result.is_err() {
             self.drop_connection(address).await;
         }
@@ -219,7 +224,7 @@ impl Client {
         ];
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
-            let (code, partitions) = self.metadata(topic, create).await?;
+            let (code, partitions) = self.metadata(topic, create, &BTreeSet::new()).await?;
             let waiting = code != 0 || partitions.is_none();
             if !waiting {
                 return Ok(partitions.unwrap());
@@ -235,22 +240,35 @@ impl Client {
 
     /// Whether `topic` exists (asking does not create it).
     pub async fn topic_exists(&self, topic: &str) -> Result<bool> {
-        let (code, _) = self.metadata(topic, false).await?;
+        let (code, _) = self.metadata(topic, false, &BTreeSet::new()).await?;
         Ok(code != kafka_protocol::ResponseError::UnknownTopicOrPartition.code())
     }
 
-    /// One metadata request. Returns the topic error and, once every partition
-    /// has a leader, the partition count.
-    async fn metadata(&self, topic: &str, create: bool) -> Result<(i16, Option<i32>)> {
+    /// One metadata request, to the bootstrap servers and the brokers already learnt from
+    /// them. Those in `avoid` have just failed to answer, so they are asked only when no
+    /// other does. Returns the topic error and, once every partition has a leader, the
+    /// partition count.
+    async fn metadata(&self, topic: &str, create: bool, avoid: &BTreeSet<String>) -> Result<(i16, Option<i32>)> {
         let mut request = MetadataRequest::default();
         let mut t = kafka_protocol::messages::metadata_request::MetadataRequestTopic::default();
         t.name = Some(TopicName(StrBytes::from_string(topic.to_string())));
         request.topics = Some(vec![t]);
         request.allow_auto_topic_creation = create;
         let mut last_error = anyhow!("no bootstrap servers");
-        for address in &self.bootstrap {
-            match self.send_to(address, METADATA_VERSION, &request).await {
+        let answering = self.answering.lock().await.clone();
+        let known: Vec<String> = self.brokers.lock().await.values().cloned().collect();
+        let mut servers: Vec<&String> = Vec::new();
+        for server in answering.iter().chain(&self.bootstrap).chain(&known) {
+            if !servers.contains(&server) {
+                servers.push(server);
+            }
+        }
+        // A stable sort: otherwise the order above is kept.
+        servers.sort_by_key(|server| avoid.contains(*server));
+        for server in servers {
+            match self.send_to(server, METADATA_VERSION, &request).await {
                 Ok(response) => {
+                    *self.answering.lock().await = Some(server.clone());
                     let mut brokers = self.brokers.lock().await;
                     for b in &response.brokers {
                         brokers.insert(b.node_id.0, format!("{}:{}", b.host, b.port));
@@ -314,8 +332,8 @@ impl Client {
     }
 
     /// Ask once for the topic's leaders, keeping those there are.
-    async fn refresh_leaders(&self, topic: &str) -> Result<()> {
-        let (code, _) = self.metadata(topic, false).await?;
+    async fn refresh_leaders(&self, topic: &str, avoid: &BTreeSet<String>) -> Result<()> {
+        let (code, _) = self.metadata(topic, false, avoid).await?;
         if code != 0 {
             bail!("metadata of topic {topic}: {}", error_name(code));
         }
@@ -440,7 +458,7 @@ impl Client {
         for r in records {
             batch.append(r.timestamp, r.key.as_deref(), r.value.as_deref());
         }
-        let request = produce_request(topic, [(partition, batch.close().bytes)]);
+        let request = produce_request(topic, [(partition, batch.close().bytes)], REQUEST_TIMEOUT);
         let leader = self.leader(topic, partition).await?;
         let response = self.send_to(&leader, PRODUCE_VERSION, &request).await?;
         let p = response
@@ -457,7 +475,7 @@ impl Client {
 
 /// A request writing one record batch to each of `batches`' partitions, waiting for all
 /// replicas.
-fn produce_request(topic: &str, batches: impl IntoIterator<Item = (i32, Bytes)>) -> ProduceRequest {
+fn produce_request(topic: &str, batches: impl IntoIterator<Item = (i32, Bytes)>, timeout: Duration) -> ProduceRequest {
     let mut t = TopicProduceData::default();
     t.name = TopicName(StrBytes::from_string(topic.to_string()));
     t.partition_data = batches
@@ -471,7 +489,8 @@ fn produce_request(topic: &str, batches: impl IntoIterator<Item = (i32, Bytes)>)
         .collect();
     let mut request = ProduceRequest::default();
     request.acks = -1;
-    request.timeout_ms = 30_000;
+    // How long the broker waits for its replicas.
+    request.timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
     request.topic_data.push(t);
     request
 }
@@ -513,12 +532,14 @@ fn timed_out(message: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, message)
 }
 
-/// A partition-level error code as an error, retriable when the leader is the problem.
+/// A partition-level error code as an error, retriable when the leader is the problem or
+/// its replicas did not answer in time.
 fn partition_error(what: String, code: i16) -> anyhow::Error {
     let e = anyhow!("{what}: {}", error_name(code));
     let leader = [
         kafka_protocol::ResponseError::LeaderNotAvailable.code(),
         kafka_protocol::ResponseError::NotLeaderOrFollower.code(),
+        kafka_protocol::ResponseError::RequestTimedOut.code(),
     ];
     if leader.contains(&code) { Retriable::wrap(e) } else { e }
 }
@@ -650,6 +671,8 @@ mod tests {
         assert!(!retriable_if_io(anyhow!("Kafka response out of order")).is::<Retriable>());
         let not_leader = kafka_protocol::ResponseError::NotLeaderOrFollower.code();
         assert!(partition_error("fetch".into(), not_leader).is::<Retriable>());
+        let timed_out = kafka_protocol::ResponseError::RequestTimedOut.code();
+        assert!(partition_error("produce".into(), timed_out).is::<Retriable>());
         let unknown = kafka_protocol::ResponseError::UnknownTopicOrPartition.code();
         assert!(!partition_error("fetch".into(), unknown).is::<Retriable>());
     }
@@ -716,5 +739,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the connection of the unanswered fetch stayed open");
+    }
+
+    #[tokio::test]
+    async fn a_bootstrap_server_that_does_not_answer_is_waited_for_once() {
+        let cluster = test_broker::FakeCluster::start(1, 1).await;
+        // Accepts connections and reads nothing.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap();
+        let holding = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = Client::new(&format!("{address},{}", cluster.bootstrap()));
+        tokio::time::pause();
+        assert_eq!(client.partitions("out", true).await.unwrap(), 1);
+        tokio::time::resume();
+        let again = tokio::time::timeout(Duration::from_secs(5), client.partitions("out", true));
+        assert_eq!(again.await.expect("the silent server is not asked again").unwrap(), 1);
+        holding.abort();
     }
 }

@@ -759,7 +759,14 @@ async fn arcstream_unified_and_merges_jobs() {
 #[tokio::test]
 async fn producer_settings_on_a_source_are_refused() {
     let (input, output) = (topic("events"), topic("clicks"));
-    for option in ["batch.size", "linger.ms", "max.request.size", "buffer.memory"] {
+    for option in [
+        "batch.size",
+        "linger.ms",
+        "max.request.size",
+        "buffer.memory",
+        "delivery.timeout.ms",
+        "request.timeout.ms",
+    ] {
         let bad = script(&input, &output, true).replacen(
             "'format' = 'json',",
             &format!("'format' = 'json', 'properties.{option}' = '1',"),

@@ -6,12 +6,10 @@
 //! batch is never overtaken and no idempotent producer is needed for order.
 
 use super::batch::{Batch, BatchBuilder, HEADER_BYTES, record_bytes};
-use super::{
-    Client, Connection, PRODUCE_VERSION, RETRY_BACKOFF, RETRY_FOR, Retriable, partition_error, produce_request,
-};
+use super::{Client, Connection, PRODUCE_VERSION, RETRY_BACKOFF, Retriable, partition_error, produce_request};
 use anyhow::{Result, anyhow, bail};
 use kafka_protocol::messages::{ProduceRequest, ProduceResponse};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::{JoinError, JoinSet};
@@ -28,6 +26,10 @@ pub(crate) struct ProducerConfig {
     pub max_request_size: usize,
     /// The batch bytes queued and in flight at which no more records are taken.
     pub buffer_memory: usize,
+    /// How long after a batch is started it may still be unacknowledged.
+    pub delivery_timeout: Duration,
+    /// How long a request waits for the broker's answer before it is tried again.
+    pub request_timeout: Duration,
 }
 
 impl Default for ProducerConfig {
@@ -39,22 +41,29 @@ impl Default for ProducerConfig {
             linger: Duration::from_millis(5),
             max_request_size: 8 * 1024 * 1024,
             buffer_memory: 32 * 1024 * 1024,
+            delivery_timeout: Duration::from_secs(120),
+            request_timeout: Duration::from_secs(30),
         }
     }
+}
+
+/// A closed batch and when it was started, from which its delivery time counts.
+pub(crate) struct Queued {
+    batch: Batch,
+    started: Instant,
 }
 
 #[derive(Default)]
 struct Partition {
     /// Batches waiting to be sent, oldest first: full ones, and one to be resent in front.
-    closed: VecDeque<Batch>,
+    closed: VecDeque<Queued>,
     /// The batch records are added to, and when it was started.
     open: Option<(BatchBuilder, Instant)>,
-    /// A batch of this partition is in a request.
-    in_flight: bool,
+    /// When the batch of this partition that is in a request was started, and the broker
+    /// that has it.
+    in_flight: Option<(Instant, String)>,
     /// Not to be sent before this: its last try failed.
     retry_at: Option<Instant>,
-    /// When the oldest batch stops being retried, from its first try.
-    give_up_at: Option<Instant>,
     /// Why the oldest batch was last not written.
     failure: Option<String>,
 }
@@ -64,18 +73,30 @@ impl Partition {
         !self.closed.is_empty() || self.open.is_some()
     }
 
+    /// When the oldest batch not yet acknowledged was started.
+    fn oldest(&self) -> Option<Instant> {
+        self.in_flight
+            .as_ref()
+            .map(|(started, _)| *started)
+            .or_else(|| self.closed.front().map(|queued| queued.started))
+            .or_else(|| self.open.as_ref().map(|(_, started)| *started))
+    }
+
     /// The size of the batch that goes next.
     fn next_size(&self) -> usize {
         match self.closed.front() {
-            Some(batch) => batch.bytes.len(),
+            Some(queued) => queued.batch.bytes.len(),
             None => self.open.as_ref().map_or(0, |(builder, _)| builder.size()),
         }
     }
 
-    fn take_next(&mut self) -> Option<Batch> {
-        self.closed
-            .pop_front()
-            .or_else(|| self.open.take().map(|(builder, _)| builder.close()))
+    fn take_next(&mut self) -> Option<Queued> {
+        self.closed.pop_front().or_else(|| {
+            self.open.take().map(|(builder, started)| Queued {
+                batch: builder.close(),
+                started,
+            })
+        })
     }
 }
 
@@ -95,7 +116,7 @@ enum Outcome {
     Sent {
         address: String,
         connection: Option<Connection>,
-        batches: Vec<(usize, Batch)>,
+        batches: Vec<(usize, Queued)>,
         response: Result<ProduceResponse>,
     },
     Refreshed(Result<()>),
@@ -113,13 +134,14 @@ pub(crate) struct Producer {
     /// Requests and metadata refreshes under way; dropping the producer abandons them.
     tasks: JoinSet<Done>,
     refreshing: bool,
+    /// Brokers whose last request got no answer: the leaders are asked of others first.
+    unanswering: BTreeSet<String>,
     /// Why the last metadata request failed, if it did.
     metadata_failure: Option<String>,
     /// The bytes of the batches queued and in flight.
     buffered: usize,
     /// When a waiting batch next becomes ready by itself.
     wake: Option<Instant>,
-    retry_for: Duration,
 }
 
 impl Producer {
@@ -132,10 +154,10 @@ impl Producer {
             brokers: HashMap::new(),
             tasks: JoinSet::new(),
             refreshing: false,
+            unanswering: BTreeSet::new(),
             metadata_failure: None,
             buffered: 0,
             wake: None,
-            retry_for: RETRY_FOR,
         }
     }
 
@@ -183,8 +205,11 @@ impl Producer {
         let batch_size = self.config.batch_size;
         let fits = self.fits(partition, timestamp, key, value);
         let partition = &mut self.partitions[partition as usize];
-        if !fits && let Some((full, _)) = partition.open.take() {
-            partition.closed.push_back(full.close());
+        if !fits && let Some((full, started)) = partition.open.take() {
+            partition.closed.push_back(Queued {
+                batch: full.close(),
+                started,
+            });
         }
         let before = partition.open.as_ref().map_or(0, |(open, _)| open.size());
         let (open, _) = partition
@@ -206,27 +231,28 @@ impl Producer {
         let mut by_broker: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut unknown = false;
         for index in 0..self.partitions.len() {
+            self.expire(index, now).await?;
             let partition = &self.partitions[index];
-            if partition.in_flight || !partition.has_batch() {
+            if partition.in_flight.is_some() || !partition.has_batch() {
                 continue;
             }
             if let Some(at) = partition.retry_at.filter(|at| now < *at) {
                 self.wake_at(at);
                 continue;
             }
+            // A partition that failed is sent again once the leaders have been asked for,
+            // so that it goes to a new leader rather than the one it failed at. The
+            // answer wakes the writer.
+            if partition.failure.is_some() && self.refreshing {
+                continue;
+            }
             match self.client.cached_leader(&self.topic, index as i32).await {
-                Some(address) => {
-                    // A wait for a leader, with nothing yet sent, does not count against
-                    // the batch's time to be retried.
-                    let partition = &mut self.partitions[index];
-                    if partition.failure.is_none() {
-                        partition.give_up_at = None;
-                    }
-                    by_broker.entry(address).or_default().push(index);
-                }
+                Some(address) => by_broker.entry(address).or_default().push(index),
                 None => {
-                    let e = anyhow!("produce to {}-{index}: it has no leader", self.topic);
-                    self.back_off(index, now, e)?;
+                    self.partitions[index]
+                        .failure
+                        .get_or_insert_with(|| "it has no leader".to_string());
+                    self.back_off(index, now);
                     unknown = true;
                 }
             }
@@ -261,7 +287,7 @@ impl Producer {
                 continue;
             }
             let start = group.partition_point(|index| *index < broker.next);
-            let mut batches: Vec<(usize, Batch)> = Vec::new();
+            let mut batches: Vec<(usize, Queued)> = Vec::new();
             let mut size = 0;
             for turn in 0..group.len() {
                 let index = group[(start + turn) % group.len()];
@@ -269,15 +295,14 @@ impl Producer {
                 if !batches.is_empty() && size + partition.next_size() > self.config.max_request_size {
                     break;
                 }
-                let Some(batch) = partition.take_next() else {
+                let Some(queued) = partition.take_next() else {
                     continue;
                 };
-                partition.in_flight = true;
+                partition.in_flight = Some((queued.started, address.clone()));
                 partition.retry_at = None;
-                partition.give_up_at.get_or_insert(now + self.retry_for);
-                size += batch.bytes.len();
+                size += queued.batch.bytes.len();
                 broker.next = index + 1;
-                batches.push((index, batch));
+                batches.push((index, queued));
             }
             broker.in_flight = true;
             tracing::trace!(
@@ -285,17 +310,19 @@ impl Producer {
                 broker = address,
                 partitions = batches.len(),
                 bytes = size,
-                uncompressed = batches.iter().map(|(_, b)| b.uncompressed).sum::<usize>(),
+                uncompressed = batches.iter().map(|(_, q)| q.batch.uncompressed).sum::<usize>(),
                 "produce"
             );
             let request = produce_request(
                 &self.topic,
                 batches
                     .iter()
-                    .map(|(index, batch)| (*index as i32, batch.bytes.clone())),
+                    .map(|(index, queued)| (*index as i32, queued.batch.bytes.clone())),
+                self.config.request_timeout,
             );
             let connection = broker.connection.take();
-            self.tasks.spawn(send(address, connection, request, batches));
+            self.tasks
+                .spawn(send(address, connection, request, batches, self.config.request_timeout));
         }
         Ok(())
     }
@@ -304,21 +331,42 @@ impl Producer {
         self.wake = Some(self.wake.map_or(at, |wake| wake.min(at)));
     }
 
-    /// Try a partition again later, or fail with `error` once its batch has been retried
-    /// for long enough.
-    fn back_off(&mut self, index: usize, now: Instant, error: anyhow::Error) -> Result<()> {
-        let partition = &mut self.partitions[index];
-        if now >= *partition.give_up_at.get_or_insert(now + self.retry_for) {
-            return Err(match partition.failure.as_ref().or(self.metadata_failure.as_ref()) {
-                Some(failure) => anyhow!("{error:#}; last failure: {failure}"),
-                None => error,
-            });
+    /// Fail if the partition's oldest batch has had its time, sent or not, and otherwise
+    /// wake when it will have.
+    async fn expire(&mut self, index: usize, now: Instant) -> Result<()> {
+        let partition = &self.partitions[index];
+        let Some(expiry) = partition
+            .oldest()
+            .and_then(|started| started.checked_add(self.config.delivery_timeout))
+        else {
+            return Ok(());
+        };
+        if now < expiry {
+            self.wake_at(expiry);
+            return Ok(());
         }
-        tracing::debug!(topic = self.topic, partition = index, "retrying: {error:#}");
+        let mut reason = String::new();
+        if let Some((_, address)) = &partition.in_flight {
+            reason += &format!("; {address} has not answered");
+        } else if let Some(address) = self.client.cached_leader(&self.topic, index as i32).await {
+            reason += &format!("; its leader is {address}");
+        }
+        if let Some(failure) = partition.failure.as_ref().or(self.metadata_failure.as_ref()) {
+            reason += &format!("; last failure: {failure}");
+        }
+        bail!(
+            "produce to {}-{index}: not written within 'properties.delivery.timeout.ms' ({} ms) of its batch \
+             being started{reason}",
+            self.topic,
+            self.config.delivery_timeout.as_millis()
+        )
+    }
+
+    /// Try a partition again, after a wait.
+    fn back_off(&mut self, index: usize, now: Instant) {
         let at = now + RETRY_BACKOFF;
-        partition.retry_at = Some(at);
+        self.partitions[index].retry_at = Some(at);
         self.wake_at(at);
-        Ok(())
     }
 
     /// Ask for the topic's leaders again, unless that is already under way.
@@ -326,8 +374,9 @@ impl Producer {
         if !self.refreshing {
             self.refreshing = true;
             let (client, topic) = (self.client.clone(), self.topic.clone());
+            let avoid = self.unanswering.clone();
             self.tasks
-                .spawn(async move { Done(Outcome::Refreshed(client.refresh_leaders(&topic).await)) });
+                .spawn(async move { Done(Outcome::Refreshed(client.refresh_leaders(&topic, &avoid).await)) });
         }
     }
 
@@ -371,21 +420,21 @@ impl Producer {
                 let now = Instant::now();
                 match response {
                     Ok(response) => {
+                        self.unanswering.remove(&address);
                         let answered = response.responses.first().map(|t| &t.partition_responses);
-                        for (index, batch) in batches {
+                        for (index, queued) in batches {
                             let code = answered
                                 .and_then(|a| a.iter().find(|p| p.index == index as i32))
                                 .ok_or_else(|| anyhow!("produce to {}-{index}: no answer", self.topic))?
                                 .error_code;
                             if code == 0 {
-                                self.buffered -= batch.bytes.len();
+                                self.buffered -= queued.batch.bytes.len();
                                 let partition = &mut self.partitions[index];
-                                partition.in_flight = false;
-                                partition.give_up_at = None;
+                                partition.in_flight = None;
                                 partition.failure = None;
                             } else {
                                 let e = partition_error(format!("produce to {}-{index}", self.topic), code);
-                                self.retry(index, batch, now, e)?;
+                                self.retry(index, queued, now, e)?;
                             }
                         }
                     }
@@ -395,9 +444,10 @@ impl Producer {
                         if !retriable {
                             bail!("produce to {} at {address}: {e:#}", self.topic);
                         }
-                        for (index, batch) in batches {
+                        self.unanswering.insert(address.clone());
+                        for (index, queued) in batches {
                             let e = anyhow!("produce to {}-{index} at {address}: {e:#}", self.topic);
-                            self.retry(index, batch, now, Retriable::wrap(e))?;
+                            self.retry(index, queued, now, Retriable::wrap(e))?;
                         }
                     }
                 }
@@ -407,15 +457,16 @@ impl Producer {
     }
 
     /// Put a batch that was not written back in front of its partition's, or fail.
-    fn retry(&mut self, index: usize, batch: Batch, now: Instant, error: anyhow::Error) -> Result<()> {
+    fn retry(&mut self, index: usize, queued: Queued, now: Instant, error: anyhow::Error) -> Result<()> {
         if !error.is::<Retriable>() {
             return Err(error);
         }
-        self.partitions[index].closed.push_front(batch);
-        self.partitions[index].in_flight = false;
-        let failure = format!("{error:#}");
-        self.back_off(index, now, error)?;
-        self.partitions[index].failure = Some(failure);
+        tracing::debug!(topic = self.topic, partition = index, "retrying: {error:#}");
+        let partition = &mut self.partitions[index];
+        partition.closed.push_front(queued);
+        partition.in_flight = None;
+        partition.failure = Some(format!("{error:#}"));
+        self.back_off(index, now);
         // The answer replaces the leaders that have moved. What is known stays meanwhile:
         // the client's other users have had no failure to wait for.
         self.refresh();
@@ -439,14 +490,15 @@ async fn send(
     address: String,
     connection: Option<Connection>,
     request: ProduceRequest,
-    batches: Vec<(usize, Batch)>,
+    batches: Vec<(usize, Queued)>,
+    timeout: Duration,
 ) -> Done {
     let open = match connection {
         Some(connection) => Ok(connection),
         None => Connection::open(&address).await,
     };
     let (connection, response) = match open {
-        Ok(mut connection) => match connection.send(PRODUCE_VERSION, &request).await {
+        Ok(mut connection) => match connection.send(PRODUCE_VERSION, &request, timeout).await {
             Ok(response) => (Some(connection), Ok(response)),
             Err(e) => (None, Err(super::retriable_if_io(e))),
         },
@@ -465,79 +517,18 @@ mod tests {
     use super::*;
     use crate::kafka::test_broker::FakeCluster;
 
-    /// A partition is retried for so long and no longer, and the error says why.
-    #[tokio::test]
-    async fn a_batch_that_cannot_be_written_gives_up() {
-        let mut cluster = FakeCluster::start(1, 1).await;
-        let client = Arc::new(Client::new(&cluster.bootstrap()));
-        client.partitions("out", true).await.unwrap();
-        let mut producer = Producer::new(client, "out".into(), 1, ProducerConfig::default());
-        producer.retry_for = Duration::from_millis(500);
-        producer.append(0, 0, None, Some(b"v")).unwrap();
-        let started = Instant::now();
-        let driving = async {
-            loop {
-                producer.send_ready(true).await?;
-                let event = producer.next_event().await;
-                producer.complete(event)?;
-            }
-        };
-        let refusing = async {
-            loop {
-                cluster.call().await.fail(&[(0, 6)]);
-            }
-        };
-        let result: Result<()> = tokio::select! {
-            result = driving => result,
-            () = refusing => unreachable!(),
-        };
-        let error = format!("{:#}", result.unwrap_err());
-        assert!(error.contains("NotLeaderOrFollower"), "{error}");
-        assert!(started.elapsed() >= Duration::from_millis(500));
-    }
-
-    /// The time a batch is retried for starts when it is first sent: a partition that
-    /// had no leader while its batch lingered has all of it left.
-    #[tokio::test]
-    async fn waiting_for_a_leader_does_not_shorten_the_time_to_retry() {
-        let mut cluster = FakeCluster::start(1, 1).await;
-        cluster.set_leader(0, -1);
+    /// A producer of one partition with half a second to deliver a batch.
+    async fn producer(cluster: &FakeCluster) -> Producer {
         let client = Arc::new(Client::new(&cluster.bootstrap()));
         let config = ProducerConfig {
-            linger: Duration::from_secs(1),
+            delivery_timeout: Duration::from_millis(500),
             ..ProducerConfig::default()
         };
-        let mut producer = Producer::new(client, "out".into(), 1, config);
-        producer.retry_for = Duration::from_millis(600);
-        producer.append(0, 0, None, Some(b"v")).unwrap();
-        producer.send_ready(false).await.unwrap();
-        cluster.set_leader(0, 0);
-        let driving = async {
-            while !producer.is_empty() {
-                producer.send_ready(false).await.unwrap();
-                let event = producer.next_event().await;
-                producer.complete(event).unwrap();
-            }
-        };
-        let answering = async {
-            cluster.call().await.fail(&[(0, 6)]);
-            cluster.call().await.ack();
-        };
-        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(driving, answering) })
-            .await
-            .expect("the batch is written");
+        Producer::new(client, "out".into(), 1, config)
     }
 
-    /// When the cluster goes away, the error that stops the job says what failed.
-    #[tokio::test]
-    async fn giving_up_on_a_cluster_that_is_gone_says_why() {
-        let cluster = FakeCluster::start(1, 1).await;
-        let client = Arc::new(Client::new(&cluster.bootstrap()));
-        client.partitions("out", true).await.unwrap();
-        let mut producer = Producer::new(client, "out".into(), 1, ProducerConfig::default());
-        producer.retry_for = Duration::from_millis(500);
-        drop(cluster);
-        producer.append(0, 0, None, Some(b"v")).unwrap();
+    /// Drive the producer until it fails.
+    async fn failure(mut producer: Producer) -> String {
         let driving = async {
             loop {
                 producer.send_ready(true).await?;
@@ -548,7 +539,75 @@ mod tests {
         let result: Result<()> = tokio::time::timeout(Duration::from_secs(10), driving)
             .await
             .expect("the producer gives up");
-        let error = format!("{:#}", result.unwrap_err());
+        format!("{:#}", result.unwrap_err())
+    }
+
+    /// A batch is retried for so long and no longer, and the error says why.
+    #[tokio::test]
+    async fn a_batch_that_cannot_be_written_gives_up() {
+        let mut cluster = FakeCluster::start(1, 1).await;
+        let mut producer = producer(&cluster).await;
+        producer.client.partitions("out", true).await.unwrap();
+        let started = Instant::now();
+        producer.append(0, 0, None, Some(b"v")).unwrap();
+        let refusing = async {
+            loop {
+                cluster.call().await.fail(&[(0, 6)]);
+            }
+        };
+        let error = tokio::select! {
+            error = failure(producer) => error,
+            () = refusing => unreachable!(),
+        };
+        assert!(error.contains("NotLeaderOrFollower"), "{error}");
+        assert!(error.contains("properties.delivery.timeout.ms"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(500));
+    }
+
+    /// The time counts for a batch that has never been sent too.
+    #[tokio::test]
+    async fn a_batch_never_sent_expires() {
+        let cluster = FakeCluster::start(1, 1).await;
+        cluster.set_leader(0, -1);
+        let mut producer = producer(&cluster).await;
+        producer.append(0, 0, None, Some(b"v")).unwrap();
+        let error = failure(producer).await;
+        assert!(error.contains("produce to out-0"), "{error}");
+        assert!(error.contains("properties.delivery.timeout.ms"), "{error}");
+        assert!(error.contains("no leader"), "{error}");
+    }
+
+    /// A batch that expires while it waits behind other partitions of a broker that does
+    /// not answer names that broker.
+    #[tokio::test]
+    async fn an_error_for_a_batch_never_sent_names_its_leader() {
+        let mut cluster = FakeCluster::start(1, 2).await;
+        let mut producer = producer(&cluster).await;
+        producer.partitions = (0..2).map(|_| Partition::default()).collect();
+        producer.config.max_request_size = 100;
+        producer.client.partitions("out", true).await.unwrap();
+        // Partition 1 is older, and partition 0 takes the request.
+        producer.append(1, 0, None, Some(b"v")).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        producer.append(0, 0, None, Some(b"v")).unwrap();
+        let holding = async { (cluster.call().await, std::future::pending::<()>().await) };
+        let error = tokio::select! {
+            error = failure(producer) => error,
+            _ = holding => unreachable!(),
+        };
+        assert!(error.contains("produce to out-1"), "{error}");
+        assert!(error.contains(&cluster.bootstrap()), "{error}");
+    }
+
+    /// When the cluster goes away, the error that stops the job says what failed.
+    #[tokio::test]
+    async fn giving_up_on_a_cluster_that_is_gone_says_why() {
+        let cluster = FakeCluster::start(1, 1).await;
+        let mut producer = producer(&cluster).await;
+        producer.client.partitions("out", true).await.unwrap();
+        drop(cluster);
+        producer.append(0, 0, None, Some(b"v")).unwrap();
+        let error = failure(producer).await;
         assert!(error.contains("produce to out") && error.contains("connect"), "{error}");
     }
 }
