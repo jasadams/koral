@@ -506,8 +506,10 @@ fn produce_request(topic: &str, batches: impl IntoIterator<Item = (i32, Bytes)>,
     request
 }
 
-/// How long a partition request is retried while its leader is unavailable.
-const RETRY_FOR: Duration = Duration::from_secs(30);
+/// How long a read is retried, from its first try, while it keeps failing: its leader is
+/// unavailable or its broker does not answer. A sink's writes are not reads: their time is
+/// the table's `delivery.timeout.ms`.
+const RETRY_FOR: Duration = Duration::from_secs(120);
 /// How long a partition request waits before it is tried again.
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
@@ -739,8 +741,13 @@ mod tests {
         let err = format!("{err:#}");
         assert!(err.contains("did not answer"), "{err}");
         assert!(err.contains(&cluster.bootstrap()) && err.contains("out-0"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(40), "{:?}", started.elapsed());
+        let waited = started.elapsed();
+        assert!(
+            (Duration::from_secs(119)..Duration::from_secs(160)).contains(&waited),
+            "{waited:?}"
+        );
         tokio::time::resume();
+        cluster.answer_fetches_after(0);
         // The same broker answers the next request, on a connection of its own.
         assert_eq!(client.partitions("out", true).await.unwrap(), 1);
         for _ in 0..100 {
@@ -767,6 +774,33 @@ mod tests {
             .await
             .expect("no silent broker is asked")
             .unwrap();
+    }
+
+    /// A broker that stalls for longer than one request waits costs a retry, not the job.
+    #[tokio::test]
+    async fn a_fetch_that_times_out_once_is_sent_again() {
+        let cluster = test_broker::FakeCluster::start(1, 1).await;
+        cluster.answer_fetches_after(1);
+        let client = std::sync::Arc::new(Client::new(&cluster.bootstrap()));
+        client.partitions("out", true).await.unwrap();
+        let reading = client.clone();
+        let fetch = tokio::spawn(async move { reading.fetch("out", 0, 0, 1024, Duration::from_millis(500)).await });
+        while cluster.fetches() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The first request's time runs out; the next is answered in real time.
+        tokio::time::pause();
+        tokio::time::advance(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let fetched = fetch.await.unwrap().unwrap();
+        assert_eq!(cluster.fetches(), 2);
+        let offsets: Vec<i64> = fetched.records.iter().map(|r| r.offset).collect();
+        assert_eq!((offsets, fetched.next_offset), (vec![0, 1], Some(2)));
+        let after = client
+            .fetch("out", 0, 2, 1024, Duration::from_millis(500))
+            .await
+            .unwrap();
+        assert!(after.records.is_empty(), "nothing is read twice");
     }
 
     #[tokio::test]

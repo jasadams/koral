@@ -1,9 +1,11 @@
 //! A scripted Kafka cluster for the producer's tests: real connections and the real wire
 //! protocol, with the test deciding when and how each produce request is answered. It
-//! serves what a producer asks for, `Metadata` and `Produce`, and takes a `Fetch` which it
-//! never answers.
+//! serves what a producer asks for, `Metadata` and `Produce`, and takes a `Fetch`, which
+//! it answers only when the test says so.
 
+use crate::kafka::batch::BatchBuilder;
 use bytes::{Bytes, BytesMut};
+use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
 use kafka_protocol::messages::metadata_response::{
     MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
 };
@@ -24,6 +26,10 @@ struct State {
     /// Brokers that answer no metadata request.
     stalled: Mutex<Vec<usize>>,
     connections: std::sync::atomic::AtomicUsize,
+    /// How many more fetches go unanswered.
+    silent_fetches: std::sync::atomic::AtomicUsize,
+    /// The fetches received.
+    fetches: std::sync::atomic::AtomicUsize,
     /// The connections of unanswered fetches that the client has closed.
     closed: std::sync::atomic::AtomicUsize,
     calls: mpsc::UnboundedSender<Call>,
@@ -114,6 +120,8 @@ impl FakeCluster {
             leaders: Mutex::new((0..partitions).map(|p| p % brokers as i32).collect()),
             stalled: Default::default(),
             connections: Default::default(),
+            silent_fetches: usize::MAX.into(),
+            fetches: Default::default(),
             closed: Default::default(),
             calls: sender,
         });
@@ -151,6 +159,19 @@ impl FakeCluster {
     /// How many connections with an unanswered fetch the client has closed.
     pub fn closed_fetches(&self) -> usize {
         self.state.closed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Leave the next `silent` fetches unanswered and answer the ones after: each partition
+    /// holds two records, "0" and "1".
+    pub fn answer_fetches_after(&self, silent: usize) {
+        self.state
+            .silent_fetches
+            .store(silent, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How many fetches have arrived.
+    pub fn fetches(&self) -> usize {
+        self.state.fetches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_leader(&self, partition: i32, broker: i32) {
@@ -224,10 +245,21 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
             let response = metadata(&state, &request);
             encode(header.correlation_id, version, &response)
         } else if key == FetchRequest::KEY {
-            // Never answered: read on until the client closes the connection.
-            while stream.read_u8().await.is_ok() {}
-            state.closed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
+            use std::sync::atomic::Ordering::Relaxed;
+            state.fetches.fetch_add(1, Relaxed);
+            let silent = state
+                .silent_fetches
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_ok();
+            if silent {
+                // Never answered: read on until the client closes the connection.
+                while stream.read_u8().await.is_ok() {}
+                state.closed.fetch_add(1, Relaxed);
+                return;
+            }
+            let header = RequestHeader::decode(&mut body, FetchRequest::header_version(version)).unwrap();
+            let request = FetchRequest::decode(&mut body, version).unwrap();
+            encode(header.correlation_id, version, &fetched(&request))
         } else {
             assert_eq!(key, ProduceRequest::KEY, "no other request is served");
             let header = RequestHeader::decode(&mut body, ProduceRequest::header_version(version)).unwrap();
@@ -300,6 +332,27 @@ fn metadata(state: &State, request: &MetadataRequest) -> MetadataResponse {
         t.partitions.push(m);
     }
     response.topics.push(t);
+    response
+}
+
+/// Two records at offsets 0 and 1, for a fetch from the start of them.
+fn fetched(request: &FetchRequest) -> FetchResponse {
+    let asked = &request.topics[0];
+    let mut data = PartitionData::default();
+    data.partition_index = asked.partitions[0].partition;
+    data.high_watermark = 2;
+    data.last_stable_offset = 2;
+    if asked.partitions[0].fetch_offset == 0 {
+        let mut batch = BatchBuilder::new(usize::MAX);
+        batch.append(0, None, Some(b"0"));
+        batch.append(0, None, Some(b"1"));
+        data.records = Some(batch.close().bytes);
+    }
+    let mut topic = FetchableTopicResponse::default();
+    topic.topic = asked.topic.clone();
+    topic.partitions.push(data);
+    let mut response = FetchResponse::default();
+    response.responses.push(topic);
     response
 }
 
