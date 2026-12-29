@@ -141,7 +141,8 @@ impl FetchRecords {
             if self.data.remaining() < 12 + batch_len {
                 return Ok(None);
             }
-            let mut batch = self.data.split_to(12 + batch_len);
+            let wire_len = 12 + batch_len;
+            let mut batch = self.data.split_to(wire_len);
             // The batch header's last offset covers compacted-away records too.
             let base = i64::from_be_bytes(batch[0..8].try_into().unwrap());
             let last_delta = i32::from_be_bytes(batch[23..27].try_into().unwrap());
@@ -150,9 +151,14 @@ impl FetchRecords {
             let decoded = RecordBatchDecoder::decode_with_custom_compression(
                 &mut batch,
                 Some(|compressed: &mut Bytes, compression: Compression| {
+                    let compressed_len = compressed.len();
                     let out = decompress(compressed, compression)?;
-                    unpacked.hold(out.len());
-                    held.set(out.len());
+                    // The uncompressed record data plus the raw batch frame and header:
+                    // everything unpacked is counted, and even an empty batch counts its
+                    // header.
+                    let bytes = out.len() + (wire_len - compressed_len);
+                    unpacked.hold(bytes);
+                    held.set(bytes);
                     Ok(out)
                 }),
             );

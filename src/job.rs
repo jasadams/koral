@@ -411,6 +411,23 @@ async fn run_once(
             refuse_producer_options(&job.tables[source])?;
         }
     }
+    // Fetch limits on a table no INSERT reads would be ignored. A table both read and
+    // written keeps them for its source side.
+    let source_tables: BTreeSet<&str> = branches.iter().map(|b| b.info.source.as_str()).collect();
+    let sink_tables: BTreeSet<&str> = branches.iter().map(|b| b.info.sink.as_str()).collect();
+    for name in sink_tables {
+        if !source_tables.contains(name) {
+            let table = &job.tables[name];
+            for key in ["properties.max.partition.fetch.bytes", "properties.fetch.max.bytes"] {
+                if table.options.contains_key(key) {
+                    bail!(
+                        "table {}: '{key}' applies to sources, but this table is only written to",
+                        table.name
+                    );
+                }
+            }
+        }
+    }
     // Sinks first: opening one creates its topic, which another INSERT of this job may
     // read, and a source waits for its topic to exist. Each has a writer per instance that
     // hands it rows.

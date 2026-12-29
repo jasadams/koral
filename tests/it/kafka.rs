@@ -1203,7 +1203,12 @@ async fn read_buffer_size_and_fetch_limits_apply_to_a_real_job() {
         .expect("bounded job finishes")
         .unwrap();
     assert_eq!((report.rows_read, report.rows_written), (2000, 2000));
-    assert!(report.largest_read_held > 0 && report.largest_read_held <= 3 * cfg.read_buffer_size);
+    assert!(
+        report.largest_read_held > 0 && report.largest_read_held <= cfg.read_buffer_size + 64 * 1024,
+        "held {} for a {}-byte limit",
+        report.largest_read_held,
+        cfg.read_buffer_size
+    );
     assert_eq!(read_all(&client, &output).await.len(), 2000);
 
     for key in ["properties.max.partition.fetch.bytes", "properties.fetch.max.bytes"] {

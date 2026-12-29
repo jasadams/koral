@@ -2637,7 +2637,7 @@ impl Stage {
     }
 
     /// Note the rows of one batch a step handed on. An input batch's rows are not a step's
-    /// (they are bounded by the fetch), so only a running step counts.
+    /// (they are bounded by the slice, at most `SLICE_ROWS` rows), so only a running step counts.
     fn saw(&mut self, rows: usize) {
         if self.in_step {
             self.largest = self.largest.max(rows);

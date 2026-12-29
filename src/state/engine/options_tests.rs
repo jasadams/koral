@@ -470,6 +470,7 @@ fn invalid_values_are_refused_before_anything_opens() {
             "--state-leveled-level-ratio",
         ),
         (&["--state-leveled-level-ratio", "26"], "--state-leveled-level-ratio"),
+        (&["--state-max-memtable-size", "0"], "--state-max-memtable-size"),
     ];
     for (args, flag) in invalid {
         let dir = tempfile::tempdir().unwrap();

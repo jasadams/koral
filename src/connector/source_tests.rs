@@ -287,7 +287,10 @@ async fn the_read_limit_bounds_a_compressible_topic_and_reads_an_oversized_batch
     assert_eq!(rows, values);
     let peak = source.peak_read_held();
     assert!(peak > 0);
-    assert!(peak <= 3 * limit, "held {peak} unpacked bytes for a {limit}-byte limit");
+    assert!(
+        peak <= limit + 64 * 1024,
+        "held {peak} unpacked bytes for a {limit}-byte limit"
+    );
     let uncompressed: usize = raw.iter().map(|v| v.len()).sum();
     assert!(peak < uncompressed / 4, "held {peak} of {uncompressed} bytes");
 
@@ -536,27 +539,135 @@ async fn a_reader_waiting_for_room_does_not_block_a_barrier_or_a_stop() {
     assert!(report.largest_read_held > 0);
 }
 
-/// Fetch limits belong to sources: a table that is only written to refuses them.
+/// Fetch limits belong to sources: a table that is only written to refuses them at
+/// start-up, while a table both read and written keeps them for its source side.
 #[tokio::test]
 async fn fetch_limits_are_refused_on_a_written_table() {
     let cluster = FakeCluster::start(1, 1).await;
     cluster.answer_fetches_after(0);
-    for key in ["properties.max.partition.fetch.bytes", "properties.fetch.max.bytes"] {
+    for (key, value) in [
+        ("properties.max.partition.fetch.bytes", "1024"),
+        ("properties.max.partition.fetch.bytes", "0"),
+        ("properties.fetch.max.bytes", "1024"),
+        ("properties.fetch.max.bytes", "0"),
+    ] {
         let script = format!(
             "CREATE TABLE events (k STRING) WITH ('connector' = 'kafka', 'topic' = 'events', 'format' = 'json', \
              'properties.bootstrap.servers' = '{}'); \
              CREATE TABLE out (k STRING) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', \
-             'properties.bootstrap.servers' = '{}', '{key}' = '1024'); \
+             'properties.bootstrap.servers' = '{}', '{key}' = '{value}'); \
              INSERT INTO out SELECT k FROM events;",
             cluster.bootstrap(),
             cluster.bootstrap()
         );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
         let job = crate::sql::plan(&script).await.unwrap();
-        let mut clients = Clients::default();
-        let error = KafkaSink::open_instances(&job.tables["out"], &mut clients, 1)
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("{key} was accepted on a written table"));
-        assert!(format!("{error:#}").contains(key), "{error:#}");
+        let config = JobConfig {
+            state_dir: path.clone(),
+            checkpoint_interval: Duration::from_millis(100),
+            state_store: Default::default(),
+            group_cache: 1000,
+            read_buffer_size: 1 << 20,
+            cores: 1,
+            chunk_keys: crate::pipeline::STEP_CHUNK_KEYS,
+            channel_capacity: 2,
+            hook: None,
+        };
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let error = run(job, &config, stopped).await.err().unwrap();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(key) && text.contains("only written to"),
+            "{key} = {value}: {text}"
+        );
     }
+    // A table that is both read and written keeps the limits for its source side.
+    cluster.script(vec![], 0);
+    let script = format!(
+        "CREATE TABLE both (k STRING) WITH ('connector' = 'kafka', 'topic' = 'both', 'format' = 'json', \
+         'properties.bootstrap.servers' = '{}', 'properties.fetch.max.bytes' = '1024', \
+         'properties.max.partition.fetch.bytes' = '512'); \
+         INSERT INTO both SELECT k FROM both;",
+        cluster.bootstrap()
+    );
+    let job = crate::sql::plan(&script).await.unwrap();
+    let mut clients = Clients::default();
+    KafkaSink::open_instances(&job.tables["both"], &mut clients, 1)
+        .await
+        .expect("a written table that is also read keeps its source fetch limits");
+}
+
+/// Many tiny record batches are grouped up to a slice before decoding, not turned into one
+/// downstream batch each.
+#[tokio::test]
+async fn many_tiny_record_batches_are_grouped_before_decoding() {
+    let values = json_rows(0, 10_010, 4);
+    let raw = as_json(&values);
+    let var = |v: &[String]| v.to_vec();
+    let mut batches = Vec::new();
+    let mut base = 0i64;
+    for chunk in raw.chunks(10).take(1001) {
+        let chunk = var(chunk);
+        batches.push(batch_at(base, &chunk));
+        base += chunk.len() as i64;
+    }
+    let cluster = FakeCluster::start(1, 1).await;
+    cluster.answer_fetches_after(0);
+    cluster.script(
+        vec![FakeFetch {
+            records: joined(&batches),
+            aborted: vec![],
+        }],
+        10_010,
+    );
+    let job = table_job(&cluster, "", true).await;
+    let mut source = open_source(&job, None, 1 << 20).await;
+    let mut delivered = 0usize;
+    let mut rows = Vec::new();
+    loop {
+        let incoming = next_incoming(&source).await.expect("the reader delivers");
+        let Incoming { partition, batch, held } = incoming;
+        drop(held);
+        match batch {
+            None => break,
+            Some(Err(e)) => panic!("{e:#}"),
+            Some(Ok(batch)) => {
+                delivered += 1;
+                rows.extend(row_values(&batch));
+                let _ = source.take(partition, batch);
+            }
+        }
+    }
+    assert_eq!(delivered, 2, "10,010 rows arrive as two slices, not 1,001 batches");
+    assert_eq!(rows, values);
+}
+
+/// Control-only fetches still count their unpacked bytes, so a stalled instance does not
+/// let the reader queue an unbounded number of empty batches.
+#[tokio::test]
+async fn control_only_batches_are_bounded_by_the_read_limit() {
+    let cluster = FakeCluster::start(1, 1).await;
+    cluster.answer_fetches_after(0);
+    let fetches: Vec<_> = (0..10)
+        .map(|offset| FakeFetch {
+            records: control_at(offset, 7, false),
+            aborted: vec![],
+        })
+        .collect();
+    cluster.script(fetches, 10);
+    let job = table_job(&cluster, "", true).await;
+    // Each control batch unpacks to fewer than 200 bytes; three fill the budget.
+    let source = open_source(&job, None, 200).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cluster.fetch_requests().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let asked = cluster.fetch_requests().len();
+    assert!(
+        asked > 0 && asked < 10,
+        "the reader fetched {asked} of 10 empty batches"
+    );
+    drop(source);
 }

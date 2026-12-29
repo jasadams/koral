@@ -191,7 +191,6 @@ fn validate(table: &TableDef, value_columns: &[usize]) -> Result<Format> {
             bail!("table {}: option '{key}' is not supported", table.name);
         }
     }
-    fetch_config(table)?;
     match table.option("format")? {
         "json" => Ok(Format::Json),
         "raw" => {
@@ -931,8 +930,8 @@ struct Feed {
     budget: Arc<ReadBudget>,
 }
 
-/// Decode the group `records` and put its slices in the inbox, charging the decoded rows
-/// per slice and releasing the records' charge. Returns false when the inbox is gone.
+/// Decode the group `records` and put its slices in the inbox, releasing the records'
+/// charge and charging the decoded rows per slice. Returns false when the inbox is gone.
 #[allow(clippy::too_many_arguments)]
 async fn deliver_group(
     reader: &Arc<SourceReader>,
@@ -946,6 +945,7 @@ async fn deliver_group(
     next: i64,
 ) -> Result<bool> {
     let group = std::mem::take(records);
+    let had_records = !group.is_empty();
     let starts: Vec<i64> = group
         .iter()
         .skip(SLICE_ROWS)
@@ -958,24 +958,32 @@ async fn deliver_group(
     let total_rows = batch.batch.num_rows();
     let slices = batch.slices(SLICE_ROWS, &starts);
     let count = slices.len();
-    let mut remaining_bytes = row_bytes;
     let mut out = Vec::with_capacity(count);
-    for (i, slice) in slices.into_iter().enumerate() {
-        let rows = slice.batch.num_rows();
-        let share = if i + 1 == count {
-            remaining_bytes
-        } else if total_rows > 0 {
-            ((row_bytes as u128 * rows as u128) / total_rows as u128) as usize
-        } else {
-            0
-        };
-        remaining_bytes -= share;
-        out.push((slice, Held::new(budget.clone(), share)));
+    if !had_records && count == 1 && row_bytes == 0 {
+        // An offset-only advance (a fetch with only control records, or records all
+        // skipped): keep the bytes that were unpacked for it charged on the empty slice,
+        // so a stalled instance cannot leave an unbounded queue of empty batches.
+        let carried = std::mem::replace(charge, Held::new(budget.clone(), 0));
+        out.push((slices.into_iter().next().expect("one slice"), carried));
+    } else {
+        // The records and their unpacked batches are gone once the rows are decoded:
+        // release their charge before charging the decoded rows per slice.
+        *charge = Held::new(budget.clone(), 0);
+        let mut remaining_bytes = row_bytes;
+        for (i, slice) in slices.into_iter().enumerate() {
+            let rows = slice.batch.num_rows();
+            let share = if i + 1 == count {
+                remaining_bytes
+            } else if total_rows > 0 {
+                ((row_bytes as u128 * rows as u128) / total_rows as u128) as usize
+            } else {
+                0
+            };
+            remaining_bytes -= share;
+            out.push((slice, Held::new(budget.clone(), share)));
+        }
+        debug_assert_eq!(remaining_bytes, 0);
     }
-    debug_assert_eq!(remaining_bytes, 0);
-    // The decoded rows are charged while the records and the unpacked batches behind them
-    // are still held; then release the records' charge.
-    *charge = Held::new(budget.clone(), 0);
     if let Some((last, _)) = out.last() {
         *offset = last.next;
     }
@@ -1045,7 +1053,8 @@ async fn read_partition(
         loop {
             // A group that fills a slice or reaches the read limit is decoded before more
             // is unpacked, so waiting for room never blocks a group the reader still holds.
-            if !group.is_empty() && (group.len() >= SLICE_ROWS || budget.held() >= budget.limit()) {
+            let pending = !group.is_empty() || group_next.is_some_and(|next| next > offset);
+            if pending && (group.len() >= SLICE_ROWS || budget.held() >= budget.limit()) {
                 let next = group_next.unwrap_or(offset);
                 match deliver_group(
                     &reader,
@@ -1088,7 +1097,13 @@ async fn read_partition(
                 group_next = Some(group_next.map_or(capped, |old| old.max(capped)));
             }
             if kept.is_empty() {
-                drop(held);
+                if group_next.is_some_and(|next| next > offset) {
+                    // Keep the unpacked bytes charged until the advance is delivered (or
+                    // until a later batch's records carry this offset forward).
+                    charge.merge(held);
+                } else {
+                    drop(held);
+                }
             } else {
                 group.extend(kept);
                 charge.merge(held);
@@ -1173,7 +1188,7 @@ fn as_millis(array: &ArrayRef) -> Result<Int64Array> {
 /// exactly one JSON object for the table fails the job, as Flink's JSON format
 /// does by default.
 fn decode_json(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
-    // One batch holds every record of the fetch, so the decoder never stops early.
+    // One decoded batch holds every record of the group, so the decoder never stops early.
     let mut decoder = arrow_json::ReaderBuilder::new(schema.clone())
         .with_batch_size(records.len().max(1))
         .build_decoder()?;
@@ -1269,12 +1284,7 @@ impl KafkaSink {
     /// writer `i` is instance `i`'s.
     pub async fn open_instances(table: &TableDef, clients: &mut Clients, instances: usize) -> Result<Vec<Self>> {
         let format = validate(table, &(0..table.schema.fields().len()).collect::<Vec<_>>())?;
-        for key in [
-            "scan.startup.mode",
-            "scan.bounded.mode",
-            "properties.max.partition.fetch.bytes",
-            "properties.fetch.max.bytes",
-        ] {
+        for key in ["scan.startup.mode", "scan.bounded.mode"] {
             if table.options.contains_key(key) {
                 bail!(
                     "table {}: '{key}' applies to sources, but this table is written to",
