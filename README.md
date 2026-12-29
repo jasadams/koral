@@ -311,12 +311,15 @@ option, is refused when the job starts.
   that partition until the write is acknowledged, so a repeat that follows the first copy leaves
   a key's final value unchanged.
 - A writer's memory is bounded by `buffer.memory`, plus the one hand-over of rows (at most 10,000)
-  that crossed it, plus the requests being sent. With compression it also holds up to two extra
-  batches of temporary space while a batch is compressed (its compressed bytes and, for gzip and
-  snappy, a copy of the records), and with zstd one reusable encoder of about 2 MiB of tables and
-  workspace per writer after 512 KiB batches. The buffer fills only while the broker is slower
-  than the job. With N sinks on C cores the bound is N × C × `buffer.memory` without compression,
-  or N × C × (`buffer.memory` + 2 × `batch.size` + 2 MiB) with zstd.
+  that crossed it, plus the requests being sent. With compression, compressing a batch also holds
+  temporary space: its compressed bytes and, for gzip and snappy, a copy of the records, up to
+  about two more copies of that batch (a batch may exceed `batch.size` for a single large record,
+  up to `min(buffer.memory, max.request.size)`), and LZ4's frame encoder keeps about 128 KiB of
+  buffers while it runs. With zstd, each writer keeps one reusable encoder; it held about 2 MiB
+  of tables and workspace after 512 KiB batches, and grows with the largest batch it compresses.
+  The buffer fills only while the broker is slower than the job. Without compression a writer's
+  bound is `buffer.memory` plus the hand-over and requests (N × C × `buffer.memory` for N sinks on
+  C cores); with compression add the temporary batch space and encoder buffers per writer.
 
 ## Running a job
 
