@@ -1,11 +1,12 @@
 //! A scripted Kafka cluster for the producer's tests: real connections and the real wire
 //! protocol, with the test deciding when and how each produce request is answered. It
-//! serves what a producer asks for, `Metadata` and `Produce`, and takes a `Fetch`, which
-//! it answers only when the test says so.
+//! serves what a producer asks for, `Metadata` and `Produce`, answers `ListOffsets`, and
+//! takes a `Fetch`, which it answers only when the test says so.
 
 use crate::kafka::batch::BatchBuilder;
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
 use kafka_protocol::messages::metadata_response::{
     MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
 };
@@ -28,6 +29,10 @@ struct State {
     connections: std::sync::atomic::AtomicUsize,
     /// How many more fetches go unanswered.
     silent_fetches: std::sync::atomic::AtomicUsize,
+    /// How many fetches are answered before the rest go unanswered.
+    answered_fetches: std::sync::atomic::AtomicUsize,
+    /// The error that answers a fetch for what follows the records; 0 for none.
+    end_error: std::sync::atomic::AtomicI16,
     /// The fetches received.
     fetches: std::sync::atomic::AtomicUsize,
     /// The connections of unanswered fetches that the client has closed.
@@ -121,6 +126,8 @@ impl FakeCluster {
             stalled: Default::default(),
             connections: Default::default(),
             silent_fetches: usize::MAX.into(),
+            answered_fetches: usize::MAX.into(),
+            end_error: Default::default(),
             fetches: Default::default(),
             closed: Default::default(),
             calls: sender,
@@ -167,6 +174,18 @@ impl FakeCluster {
         self.state
             .silent_fetches
             .store(silent, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Answer the next `answered` fetches and none after them.
+    pub fn leave_fetches_unanswered_after(&self, answered: usize) {
+        self.state
+            .answered_fetches
+            .store(answered, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Answer fetches for what follows the two records with `code`.
+    pub fn fail_fetches_past_the_records(&self, code: i16) {
+        self.state.end_error.store(code, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// How many fetches have arrived.
@@ -251,7 +270,11 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
                 .silent_fetches
                 .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
                 .is_ok();
-            if silent {
+            let done = state
+                .answered_fetches
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_err();
+            if silent || done {
                 // Never answered: read on until the client closes the connection.
                 while stream.read_u8().await.is_ok() {}
                 state.closed.fetch_add(1, Relaxed);
@@ -259,7 +282,20 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
             }
             let header = RequestHeader::decode(&mut body, FetchRequest::header_version(version)).unwrap();
             let request = FetchRequest::decode(&mut body, version).unwrap();
-            encode(header.correlation_id, version, &fetched(&request))
+            let mut response = fetched(&request);
+            let data = &mut response.responses[0].partitions[0];
+            if data.records.is_none() {
+                data.error_code = state.end_error.load(Relaxed);
+                // As a broker does with nothing to send.
+                if data.error_code == 0 {
+                    tokio::time::sleep(Duration::from_millis(request.max_wait_ms as u64)).await;
+                }
+            }
+            encode(header.correlation_id, version, &response)
+        } else if key == ListOffsetsRequest::KEY {
+            let header = RequestHeader::decode(&mut body, ListOffsetsRequest::header_version(version)).unwrap();
+            let request = ListOffsetsRequest::decode(&mut body, version).unwrap();
+            encode(header.correlation_id, version, &offsets(&request))
         } else {
             assert_eq!(key, ProduceRequest::KEY, "no other request is served");
             let header = RequestHeader::decode(&mut body, ProduceRequest::header_version(version)).unwrap();
@@ -344,8 +380,8 @@ fn fetched(request: &FetchRequest) -> FetchResponse {
     data.last_stable_offset = 2;
     if asked.partitions[0].fetch_offset == 0 {
         let mut batch = BatchBuilder::new(usize::MAX);
-        batch.append(0, None, Some(b"0"));
-        batch.append(0, None, Some(b"1"));
+        batch.append(0, None, Some(br#"{"k":"0"}"#));
+        batch.append(0, None, Some(br#"{"k":"1"}"#));
         data.records = Some(batch.close().bytes);
     }
     let mut topic = FetchableTopicResponse::default();
@@ -353,6 +389,20 @@ fn fetched(request: &FetchRequest) -> FetchResponse {
     topic.partitions.push(data);
     let mut response = FetchResponse::default();
     response.responses.push(topic);
+    response
+}
+
+/// The partition's records run from offset 0 to offset 2.
+fn offsets(request: &ListOffsetsRequest) -> ListOffsetsResponse {
+    let asked = &request.topics[0];
+    let mut partition = ListOffsetsPartitionResponse::default();
+    partition.partition_index = asked.partitions[0].partition_index;
+    partition.offset = if asked.partitions[0].timestamp == -2 { 0 } else { 2 };
+    let mut topic = ListOffsetsTopicResponse::default();
+    topic.name = asked.name.clone();
+    topic.partitions.push(partition);
+    let mut response = ListOffsetsResponse::default();
+    response.topics.push(topic);
     response
 }
 

@@ -1599,6 +1599,9 @@ fn murmur2(data: &[u8]) -> u32 {
 mod sink_tests;
 
 #[cfg(test)]
+mod source_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

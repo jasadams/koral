@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 mod batch;
 mod producer;
@@ -164,13 +165,14 @@ impl Client {
     }
 
     async fn connection(&self, address: &str) -> Result<std::sync::Arc<Mutex<Connection>>> {
-        let mut connections = self.connections.lock().await;
-        if let Some(c) = connections.get(address) {
+        if let Some(c) = self.connections.lock().await.get(address) {
             return Ok(c.clone());
         }
+        // Opened with the map unlocked: an address that does not answer keeps nobody
+        // else waiting.
         let c = std::sync::Arc::new(Mutex::new(Connection::open(address).await?));
-        connections.insert(address.to_string(), c.clone());
-        Ok(c)
+        let mut connections = self.connections.lock().await;
+        Ok(connections.entry(address.to_string()).or_insert(c).clone())
     }
 
     /// Forget a connection after an I/O error so the next request reconnects.
@@ -180,7 +182,12 @@ impl Client {
 
     async fn send_to<R: Request>(&self, address: &str, version: i16, request: &R) -> Result<R::Response> {
         let connection = self.connection(address).await.map_err(retriable_if_io)?;
-        let result = connection.lock().await.send(version, request, REQUEST_TIMEOUT).await;
+        let result = connection
+            .lock()
+            .await
+            .send(version, request, REQUEST_TIMEOUT)
+            .await
+            .with_context(|| format!("request to Kafka at {address}"));
         if result.is_err() {
             self.drop_connection(address).await;
         }
@@ -189,7 +196,7 @@ impl Client {
         result.map_err(retriable_if_io)
     }
 
-    /// Run a partition request, retrying for a while when the partition's leader is not
+    /// Run a partition request, other than a fetch, retrying for a while when the partition's leader is not
     /// ready or has moved, or the connection dropped, as Kafka clients do. Between tries
     /// the leader is looked up again. Any other error is returned at once.
     async fn retrying<T, F, Fut>(&self, topic: &str, partition: i32, request: F) -> Result<T>
@@ -197,10 +204,10 @@ impl Client {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let deadline = tokio::time::Instant::now() + RETRY_FOR;
+        let deadline = Instant::now() + RETRY_FOR;
         loop {
             match request().await {
-                Err(e) if e.is::<Retriable>() && tokio::time::Instant::now() < deadline => {
+                Err(e) if e.is::<Retriable>() && Instant::now() < deadline => {
                     tracing::debug!(topic, partition, "retrying: {e:#}");
                     self.leaders.lock().await.remove(&(topic.to_string(), partition));
                     tokio::time::sleep(RETRY_BACKOFF).await;
@@ -314,7 +321,14 @@ impl Client {
         let node = match known {
             Some(n) => n,
             None => {
-                self.partitions(topic, false).await.map_err(Retriable::wrap)?;
+                // One request: another partition without a leader does not hold this up.
+                let (code, _) = self
+                    .metadata(topic, false, &BTreeSet::new())
+                    .await
+                    .map_err(Retriable::wrap)?;
+                if code != 0 {
+                    return Err(fetch_error(format!("metadata of topic {topic}"), code));
+                }
                 *self
                     .leaders
                     .lock()
@@ -383,7 +397,7 @@ impl Client {
             .ok_or_else(|| anyhow!("empty ListOffsets response"))?;
         if p.error_code != 0 {
             return Err(partition_error(
-                format!("list offsets {topic}-{partition}"),
+                format!("list offsets {topic}-{partition} at {leader}"),
                 p.error_code,
             ));
         }
@@ -391,6 +405,11 @@ impl Client {
     }
 
     /// Read committed records at or after `offset`, waiting up to `max_wait` for data.
+    ///
+    /// Like Kafka's consumer, it keeps trying for as long as the partition cannot be read:
+    /// a broker that does not answer, a connection that fails, a leader that is moving or
+    /// unknown. It warns while that lasts. Only an error that trying again cannot put right
+    /// is returned. The caller stops it by dropping it.
     pub async fn fetch(
         &self,
         topic: &str,
@@ -399,10 +418,42 @@ impl Client {
         max_bytes: i32,
         max_wait: Duration,
     ) -> Result<Fetched> {
-        self.retrying(topic, partition, || {
-            self.fetch_once(topic, partition, offset, max_bytes, max_wait)
-        })
-        .await
+        // When the partition stopped being readable, and when that was last said.
+        let mut failing: Option<(Instant, Instant)> = None;
+        loop {
+            match self.fetch_once(topic, partition, offset, max_bytes, max_wait).await {
+                Err(e) if e.is::<Retriable>() => {
+                    let now = Instant::now();
+                    let (since, warned) = failing.map_or((now, None), |(since, warned)| (since, Some(warned)));
+                    let warned = match warned {
+                        Some(at) if now.duration_since(at) < WARN_EVERY => at,
+                        _ => {
+                            tracing::warn!(
+                                topic,
+                                partition,
+                                failing_for_s = now.duration_since(since).as_secs(),
+                                "cannot read, still trying: {e:#}"
+                            );
+                            now
+                        }
+                    };
+                    failing = Some((since, warned));
+                    self.leaders.lock().await.remove(&(topic.to_string(), partition));
+                    tokio::time::sleep(RETRY_BACKOFF).await;
+                }
+                result => {
+                    if let (Some((since, _)), Ok(_)) = (failing, &result) {
+                        tracing::warn!(
+                            topic,
+                            partition,
+                            failed_for_s = since.elapsed().as_secs(),
+                            "reading again"
+                        );
+                    }
+                    return result;
+                }
+            }
+        }
     }
 
     async fn fetch_once(
@@ -433,7 +484,11 @@ impl Client {
         let leader = self.leader(topic, partition).await?;
         let response = self.send_to(&leader, FETCH_VERSION, &request).await?;
         if response.error_code != 0 {
-            bail!("fetch {topic}-{partition}: {}", error_name(response.error_code));
+            // About the request as a whole: Kafka's consumer sends another.
+            return Err(Retriable::wrap(anyhow!(
+                "fetch {topic}-{partition} from {leader}: {}",
+                error_name(response.error_code)
+            )));
         }
         let data = response
             .responses
@@ -441,7 +496,10 @@ impl Client {
             .and_then(|t| t.partitions.first())
             .ok_or_else(|| anyhow!("empty fetch response"))?;
         if data.error_code != 0 {
-            return Err(partition_error(format!("fetch {topic}-{partition}"), data.error_code));
+            return Err(fetch_error(
+                format!("fetch {topic}-{partition} from {leader}"),
+                data.error_code,
+            ));
         }
         let aborted: Vec<(i64, i64)> = data
             .aborted_transactions
@@ -506,10 +564,14 @@ fn produce_request(topic: &str, batches: impl IntoIterator<Item = (i32, Bytes)>,
     request
 }
 
-/// How long a read is retried, from its first try, while it keeps failing: its leader is
-/// unavailable or its broker does not answer. A sink's writes are not reads: their time is
-/// the table's `delivery.timeout.ms`.
-const RETRY_FOR: Duration = Duration::from_secs(120);
+/// How long a partition request other than a fetch is retried while its leader is
+/// unavailable: the offsets a job starts from are looked up this way, so a broker that
+/// cannot be reached stops it. A fetch has no limit, and a sink's writes have their
+/// table's `delivery.timeout.ms`.
+const RETRY_FOR: Duration = Duration::from_secs(30);
+
+/// How often a fetch that keeps failing says so again.
+const WARN_EVERY: Duration = Duration::from_secs(60);
 /// How long a partition request waits before it is tried again.
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
@@ -561,6 +623,30 @@ fn error_name(code: i16) -> String {
     match kafka_protocol::ResponseError::try_from_code(code) {
         Some(e) => format!("{e:?} ({code})"),
         None => "no error".into(),
+    }
+}
+
+/// A partition-level error code of a fetch, retriable where Kafka's consumer fetches again.
+fn fetch_error(what: String, code: i16) -> anyhow::Error {
+    use kafka_protocol::ResponseError as E;
+    let e = anyhow!("{what}: {}", error_name(code));
+    let retriable = [
+        E::LeaderNotAvailable,
+        E::NotLeaderOrFollower,
+        E::ReplicaNotAvailable,
+        E::KafkaStorageError,
+        E::FencedLeaderEpoch,
+        E::UnknownLeaderEpoch,
+        E::OffsetNotAvailable,
+        E::UnknownTopicOrPartition,
+        E::UnknownTopicId,
+        E::InconsistentTopicId,
+        E::UnknownServerError,
+    ];
+    if retriable.iter().any(|r| r.code() == code) {
+        Retriable::wrap(e)
+    } else {
+        e
     }
 }
 
@@ -723,57 +809,63 @@ mod tests {
         assert_eq!(fetched.next_offset, Some(4));
     }
 
-    /// A fetch the broker never answers ends with an error naming the broker and the
-    /// partition, and its connection is closed, so a late answer is never read as the
-    /// answer to a later request.
+    /// A partition with no leader is waited for, the lookup of it included.
     #[tokio::test]
-    async fn a_fetch_that_is_never_answered_gives_up_and_closes_its_connection() {
+    async fn a_fetch_waits_for_its_partition_to_have_a_leader() {
         let cluster = test_broker::FakeCluster::start(1, 1).await;
-        let client = Client::new(&cluster.bootstrap());
-        client.partitions("out", true).await.unwrap();
-        tokio::time::pause();
-        let started = tokio::time::Instant::now();
-        let fetch = client.fetch("out", 0, 0, 1024, Duration::from_millis(500));
-        let err = tokio::time::timeout(Duration::from_secs(600), fetch)
-            .await
-            .expect("the fetch fails rather than hanging")
-            .unwrap_err();
-        let err = format!("{err:#}");
-        assert!(err.contains("did not answer"), "{err}");
-        assert!(err.contains(&cluster.bootstrap()) && err.contains("out-0"), "{err}");
-        let waited = started.elapsed();
-        assert!(
-            (Duration::from_secs(119)..Duration::from_secs(160)).contains(&waited),
-            "{waited:?}"
-        );
-        tokio::time::resume();
+        cluster.set_leader(0, -1);
         cluster.answer_fetches_after(0);
-        // The same broker answers the next request, on a connection of its own.
-        assert_eq!(client.partitions("out", true).await.unwrap(), 1);
-        for _ in 0..100 {
-            if cluster.closed_fetches() > 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the connection of the unanswered fetch stayed open");
+        let client = std::sync::Arc::new(Client::new(&cluster.bootstrap()));
+        let reading = client.clone();
+        let fetch = tokio::spawn(async move { reading.fetch("out", 0, 0, 1024, Duration::from_millis(100)).await });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!fetch.is_finished());
+        cluster.set_leader(0, 0);
+        let fetched = tokio::time::timeout(Duration::from_secs(5), fetch).await;
+        assert_eq!(fetched.unwrap().unwrap().unwrap().next_offset, Some(2));
     }
 
-    /// After a failure elsewhere, the broker that answered last is still asked first.
+    /// A broker that answers no fetch for many minutes is waited for: each unanswered
+    /// request's connection is closed, and the fetch carries on when the broker does.
     #[tokio::test]
-    async fn the_broker_that_answered_last_is_asked_first_after_a_failure() {
-        let cluster = test_broker::FakeCluster::start(6, 1).await;
-        let client = Client::new(&cluster.bootstrap());
+    async fn a_fetch_keeps_trying_until_the_broker_answers() {
+        let cluster = test_broker::FakeCluster::start(1, 1).await;
+        let client = std::sync::Arc::new(Client::new(&cluster.bootstrap()));
         client.partitions("out", true).await.unwrap();
-        for broker in 0..5 {
-            cluster.stall_metadata(broker);
+        let reading = client.clone();
+        let fetch = tokio::spawn(async move { reading.fetch("out", 0, 0, 1024, Duration::from_millis(500)).await });
+        for sent in 1..=12 {
+            while cluster.fetches() < sent {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if sent == 12 {
+                break;
+            }
+            if sent == 11 {
+                cluster.answer_fetches_after(1);
+            }
+            tokio::time::pause();
+            tokio::time::advance(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            assert!(!fetch.is_finished(), "gave up after {sent} unanswered fetches");
         }
-        *client.answering.lock().await = Some(cluster.address(5));
-        let avoid = BTreeSet::from([cluster.address(0)]);
-        tokio::time::timeout(Duration::from_secs(5), client.refresh_leaders("out", &avoid))
-            .await
-            .expect("no silent broker is asked")
-            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let fetched = fetch.await.unwrap().unwrap();
+        let offsets: Vec<i64> = fetched.records.iter().map(|r| r.offset).collect();
+        assert_eq!((offsets, fetched.next_offset), (vec![0, 1], Some(2)));
+        assert!(cluster.closed_fetches() >= 11, "{}", cluster.closed_fetches());
+    }
+
+    /// Fetching again cannot put right an offset the partition no longer has.
+    #[test]
+    fn a_fetch_is_tried_again_for_the_errors_kafkas_consumer_tries_again_for() {
+        use kafka_protocol::ResponseError as E;
+        let retriable = |e: E| fetch_error("fetch".into(), e.code()).is::<Retriable>();
+        assert!(retriable(E::NotLeaderOrFollower) && retriable(E::UnknownTopicOrPartition));
+        assert!(!retriable(E::OffsetOutOfRange) && !retriable(E::TopicAuthorizationFailed));
+        assert!(!retriable(E::CorruptMessage));
     }
 
     /// A broker that stalls for longer than one request waits costs a retry, not the job.
