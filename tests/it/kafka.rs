@@ -755,6 +755,126 @@ async fn arcstream_unified_and_merges_jobs() {
     );
 }
 
+/// A producer setting on a table that is only read would be ignored, so the job is refused.
+#[tokio::test]
+async fn producer_settings_on_a_source_are_refused() {
+    let (input, output) = (topic("events"), topic("clicks"));
+    for option in [
+        "batch.size",
+        "linger.ms",
+        "max.request.size",
+        "buffer.memory",
+        "delivery.timeout.ms",
+        "request.timeout.ms",
+    ] {
+        let bad = script(&input, &output, true).replacen(
+            "'format' = 'json',",
+            &format!("'format' = 'json', 'properties.{option}' = '1',"),
+            1,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let job = koral::plan(&bad).await.unwrap();
+        let err = koral::run(job, &config(dir.path(), 100), stopped).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!(
+                "table events: 'properties.{option}' applies to a table that is written to"
+            )),
+            "{err}"
+        );
+    }
+}
+
+/// A table one INSERT writes and another reads takes producer settings. Its rows, with
+/// NULLs, empty strings and values far above the batch size, come through both writes as
+/// they were, whatever the settings.
+#[tokio::test]
+async fn a_table_written_and_read_takes_producer_settings_and_keeps_every_value() {
+    let client = Client::new(&broker());
+    let (input, middle, output) = (topic("events"), topic("middle"), topic("out"));
+    let large = "é".repeat(200_000);
+    let rows = [
+        serde_json::json!({"k": "a", "v": ""}),
+        serde_json::json!({"k": "b", "v": null}),
+        serde_json::json!({"k": "c", "v": large}),
+        serde_json::json!({"k": "d", "v": "plain"}),
+    ];
+    for settings in [
+        "'properties.batch.size' = '0', 'properties.linger.ms' = '0'",
+        "'properties.batch.size' = '1024', 'properties.linger.ms' = '20',
+         'properties.max.request.size' = '1000000', 'properties.buffer.memory' = '2000000'",
+    ] {
+        let (input, middle, output) = (
+            format!("{input}-{}", settings.len()),
+            format!("{middle}-{}", settings.len()),
+            format!("{output}-{}", settings.len()),
+        );
+        produce_json(&client, &input, &rows).await;
+        let table = |name: &str, topic: &str, options: &str| {
+            format!(
+                "CREATE TABLE {name} (k STRING NOT NULL, v STRING) WITH ('connector' = 'kafka',
+                   'topic' = '{topic}', 'format' = 'json', 'properties.bootstrap.servers' = '{}'{options});",
+                broker()
+            )
+        };
+        let script = format!(
+            "{} {} {}
+             INSERT INTO middle SELECT k, v FROM events;
+             INSERT INTO out SELECT k, v FROM middle;",
+            table("events", &input, ""),
+            table("middle", &middle, &format!(", {settings}")),
+            table("out", &output, &format!(", {settings}")),
+        );
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let job = koral::plan(&script).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 100);
+        let running = tokio::spawn(async move { koral::run(job, &config, stopped).await });
+        let written = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let written = read_all(&client, &output).await;
+                if written.len() >= rows.len() {
+                    return written;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("every row comes through");
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+        assert_eq!(written, rows, "{settings}");
+    }
+}
+
+/// A row too large for `max.request.size` stops the job with an error naming the option.
+#[tokio::test]
+async fn a_row_above_max_request_size_stops_the_job() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    let mut row = event(1, "click");
+    row["event_id"] = "x".repeat(2_000).into();
+    produce_json(&client, &input, &[row]).await;
+    let script = script(&input, &output, true);
+    let at = script.find(&output).unwrap();
+    let (before, after) = script.split_at(at);
+    let small = format!(
+        "{before}{}",
+        after.replacen(
+            "'format' = 'json',",
+            "'format' = 'json', 'properties.max.request.size' = '1000',",
+            1
+        )
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&small).await.unwrap();
+    let err = koral::run(job, &config(dir.path(), 100), stopped).await.unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("'properties.max.request.size' (1000 bytes)"), "{err}");
+}
+
 /// Create a topic with several partitions.
 pub(crate) async fn create_topic(name: &str, partitions: i32) {
     use kafka_protocol::messages::create_topics_request::CreatableTopic;

@@ -9,7 +9,7 @@
 //! `INSERT` on its table; each later stage runs as one instance per core (or one, with a
 //! reason), each reading a channel from every instance before it. Every instance that hands
 //! rows to a sink has a writer task of its own (`--cores` writers per sink), which encodes
-//! and sends, adding batches queued while a send is in flight to its next send.
+//! rows into a Kafka producer's batches and sends those that are ready.
 //!
 //! An instance counts a batch's input as taken when it takes it, and checkpoints are
 //! aligned barriers (see [`crate::runtime`]): an instance flushes its sinks before it
@@ -24,7 +24,7 @@
 //! hands them to the coordinator, which starts them in phases: re-emit what a crashed run
 //! may have written, finish a step the checkpoint left unfinished (the drain), and read.
 
-use crate::connector::{Clients, Decoding, KafkaSink, KafkaSource, wait_for_topic};
+use crate::connector::{Clients, Decoding, KafkaSink, KafkaSource, refuse_producer_options, wait_for_topic};
 use crate::pipeline::physical::{self, EdgeKind, Parallelism};
 use crate::pipeline::{JoinSource, Pipeline};
 use crate::runtime::{
@@ -394,6 +394,13 @@ async fn run_once(
     // Check logged keys against the job's queries before any stage reads them: a changed
     // query's logged keys may not even decode in the new query's key format.
     check_logged_queries(&infos, &store)?;
+    // Producer settings on a table no INSERT writes to would be ignored.
+    for branch in &branches {
+        let source = &branch.info.source;
+        if !branches.iter().any(|b| &b.info.sink == source) {
+            refuse_producer_options(&job.tables[source])?;
+        }
+    }
     // Sinks first: opening one creates its topic, which another INSERT of this job may
     // read, and a source waits for its topic to exist. Each has a writer per instance that
     // hands it rows.
