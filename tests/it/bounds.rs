@@ -639,8 +639,9 @@ async fn stored_input_that_has_run_is_checkpointed_though_nothing_more_arrives()
     let job = koral::plan(&script).await.unwrap();
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
-    // Time for every row to be read and intervals to pass after it.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // Time for every row to be read and intervals to pass after it, on a loaded machine
+    // too: 10 s was too short beside another test run.
+    tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(!running.is_finished(), "the job ended early");
     running.abort();
     let _ = running.await;
