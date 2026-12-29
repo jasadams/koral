@@ -977,19 +977,6 @@ mod tests {
         fn release(&self, _: usize) {}
     }
 
-    fn unpacked(data: Bytes, from_offset: i64, aborted: Vec<(i64, i64)>) -> Vec<Record> {
-        let mut records = FetchRecords::new(RawFetch {
-            records: data,
-            from_offset,
-            aborted,
-        });
-        let mut out = Vec::new();
-        while let Some(batch) = records.next_batch(&NoHold).unwrap() {
-            out.extend(batch.records);
-        }
-        out
-    }
-
     /// An aborted transaction's records are dropped across batches unpacked one at a time,
     /// and its abort marker lets a later transaction of the same producer through.
     #[test]
@@ -1077,12 +1064,11 @@ mod tests {
         assert_eq!(decoder.next_offset(), Some(7));
         // When only batches before the wanted offset arrive, the next offset stays at
         // the wanted offset rather than going backwards.
-        let old = FetchRecords::new(RawFetch {
+        let mut old = FetchRecords::new(RawFetch {
             records: join(&[batch(0, 4, -1, false, None)]),
             from_offset: 5,
             aborted: vec![],
         });
-        let mut old = old;
         assert!(old.next_batch(&NoHold).unwrap().is_some());
         assert!(old.next_batch(&NoHold).unwrap().is_none());
         assert_eq!(old.next_offset(), Some(5));
@@ -1091,11 +1077,9 @@ mod tests {
     /// A fetch carrying only control records advances past them and yields no data.
     #[test]
     fn a_fetch_with_only_control_records_yields_no_data_and_advances() {
-        let data = join(&[batch(10, 1, 7, true, Some(1)), batch(11, 1, 8, true, Some(0))]);
-        let recs = unpacked(data, 10, vec![]);
-        assert!(recs.is_empty());
+        let records = join(&[batch(10, 1, 7, true, Some(1)), batch(11, 1, 8, true, Some(0))]);
         let mut decoder = FetchRecords::new(RawFetch {
-            records: join(&[batch(10, 1, 7, true, Some(1)), batch(11, 1, 8, true, Some(0))]),
+            records,
             from_offset: 10,
             aborted: vec![],
         });

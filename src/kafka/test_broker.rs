@@ -30,6 +30,8 @@ struct State {
     leaders: Mutex<Vec<i32>>,
     /// Brokers that answer no metadata request.
     stalled: Mutex<Vec<usize>>,
+    /// Topics metadata reports as unknown.
+    unknown_topics: Mutex<Vec<String>>,
     connections: std::sync::atomic::AtomicUsize,
     /// How many more fetches go unanswered.
     silent_fetches: std::sync::atomic::AtomicUsize,
@@ -143,6 +145,7 @@ impl FakeCluster {
             ports: listeners.iter().map(|l| l.local_addr().unwrap().port()).collect(),
             leaders: Mutex::new((0..partitions).map(|p| p % brokers as i32).collect()),
             stalled: Default::default(),
+            unknown_topics: Mutex::new(Vec::new()),
             connections: Default::default(),
             silent_fetches: usize::MAX.into(),
             answered_fetches: usize::MAX.into(),
@@ -229,6 +232,11 @@ impl FakeCluster {
 
     pub fn set_leader(&self, partition: i32, broker: i32) {
         self.state.leaders.lock().unwrap()[partition as usize] = broker;
+    }
+
+    /// Metadata reports `topic` as unknown, so a source waits for it to exist.
+    pub fn unknown_topic(&self, topic: &str) {
+        self.state.unknown_topics.lock().unwrap().push(topic.to_string());
     }
 
     /// From now on `broker` takes metadata requests and never answers them.
@@ -403,7 +411,18 @@ fn metadata(state: &State, request: &MetadataRequest) -> MetadataResponse {
         response.brokers.push(b);
     }
     let mut t = MetadataResponseTopic::default();
-    t.name = request.topics.as_ref().unwrap()[0].name.clone();
+    let requested = request.topics.as_ref().unwrap()[0].name.clone();
+    t.name = requested.clone();
+    if requested.is_some_and(|name| {
+        state
+            .unknown_topics
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|topic| topic == name.0.as_str())
+    }) {
+        t.error_code = kafka_protocol::ResponseError::UnknownTopicOrPartition.code();
+    }
     for (p, leader) in state.leaders.lock().unwrap().iter().enumerate() {
         let mut m = MetadataResponsePartition::default();
         m.partition_index = p as i32;

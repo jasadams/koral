@@ -1,10 +1,11 @@
 //! Starting a planned job: its stages as instances, and the coordinator that runs them.
 //!
 //! A job runs as parallel instances on threads of their own ([`crate::runtime`]). One
-//! reader task per source partition fetches compressed batches and unpacks one record batch
-//! at a time, holding at most `--read-buffer-size` unpacked bytes per partition, decoding up
-//! to `--cores` groups at once in the job, and puts the resulting slices in the inbox of the
-//! *source instance* that owns the partition (`p % --cores`). A source instance stamps each row with the watermark the rows
+//! reader task per source partition fetches compressed batches, unpacks them into a piece up
+//! to the room left in `--read-buffer-size` (or the end of the fetch), decodes the piece in
+//! parallel chunks on up to `--cores` threads, waits for the whole piece, and puts its rows
+//! in offset order as slices in the inbox of the *source instance* that owns the partition
+//! (`p % --cores`). A source instance stamps each row with the watermark the rows
 //! before it set, keeps the offsets of its partitions and runs the first stage of every
 //! `INSERT` on its table; each later stage runs as one instance per core (or one, with a
 //! reason), each reading a channel from every instance before it. Every instance that hands
@@ -53,13 +54,14 @@ pub struct JobConfig {
     /// store. Divided among the instances of a stage that runs on every core (at least one
     /// each).
     pub group_cache: usize,
-    /// The most unpacked bytes each source partition's reader may hold: the batch being
-    /// unpacked, the records and rows being decoded, and the slices waiting for the
-    /// source instance. 0 is refused.
+    /// The unpacked bytes each source partition's reader holds: the batch being unpacked,
+    /// the records and rows being decoded, and the slices waiting for the source instance.
+    /// The reader stops unpacking when it holds this many unpacked bytes, so it can go
+    /// over by one record batch. 0 is refused.
     pub read_buffer_size: usize,
     /// How many cores the job may use: the source instances (and so the first stage's
-    /// instances), the decoding groups run at once, the instances of keyed stages and the
-    /// writers of each sink. 0 is refused.
+    /// instances), the chunks of one piece decoded at once, the instances of keyed stages
+    /// and the writers of each sink. 0 is refused.
     pub cores: usize,
     /// The due timers one chunk of a step takes, at most: [`crate::pipeline::STEP_CHUNK_KEYS`]
     /// in production. A test sets it above the work a step of its job has due to run each
@@ -411,36 +413,26 @@ async fn run_once(
             refuse_producer_options(&job.tables[source])?;
         }
     }
-    // Fetch limits on a table no INSERT reads would be ignored. A table both read and
-    // written keeps them for its source side.
-    let source_tables: BTreeSet<&str> = branches.iter().map(|b| b.info.source.as_str()).collect();
-    let sink_tables: BTreeSet<&str> = branches.iter().map(|b| b.info.sink.as_str()).collect();
-    for name in sink_tables {
-        if !source_tables.contains(name) {
-            let table = &job.tables[name];
-            for key in ["properties.max.partition.fetch.bytes", "properties.fetch.max.bytes"] {
-                if table.options.contains_key(key) {
-                    bail!(
-                        "table {}: '{key}' applies to sources, but this table is only written to",
-                        table.name
-                    );
-                }
-            }
-        }
-    }
     // Sinks first: opening one creates its topic, which another INSERT of this job may
     // read, and a source waits for its topic to exist. Each has a writer per instance that
-    // hands it rows.
+    // hands it rows. A table the job also reads keeps its fetch limits for its source side.
+    let source_tables: BTreeSet<&str> = branches.iter().map(|b| b.info.source.as_str()).collect();
     let mut sinks: BTreeMap<String, Vec<Arc<KafkaSink>>> = BTreeMap::new();
     for branch in &branches {
         let name = &branch.info.sink;
         if !sinks.contains_key(name) {
-            let writers = KafkaSink::open_instances(&job.tables[name], &mut clients, cores).await?;
+            let writers = KafkaSink::open_instances_for_job(
+                &job.tables[name],
+                &mut clients,
+                cores,
+                source_tables.contains(name.as_str()),
+            )
+            .await?;
             sinks.insert(name.clone(), writers.into_iter().map(Arc::new).collect());
         }
     }
-    // One budget of decoding groups for the whole job: however many partitions fetch
-    // together, at most `--cores` groups decode at once.
+    // One budget of decoding chunks for the whole job: however many partitions fetch
+    // together, at most `--cores` chunks decode at once.
     let decoding = Arc::new(tokio::sync::Semaphore::new(cores));
     let mut sources: BTreeMap<String, Vec<KafkaSource>> = BTreeMap::new();
     for name in branches.iter().map(|b| b.info.source.clone()).collect::<BTreeSet<_>>() {
@@ -465,6 +457,7 @@ async fn run_once(
                     budget: decoding.clone(),
                     instances: cores,
                     read_buffer_size: config.read_buffer_size,
+                    cores,
                 },
             )
             .await?,

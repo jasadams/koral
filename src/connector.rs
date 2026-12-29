@@ -26,12 +26,13 @@ use datafusion::common::{DFSchema, TableReference};
 use datafusion::execution::SessionState;
 use datafusion::physical_expr::PhysicalExpr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// The default `--read-buffer-size`: the most unpacked bytes each source partition's
-/// reader may hold.
+/// The default `--read-buffer-size`: the unpacked bytes each source partition's reader
+/// holds; it stops unpacking at this many, so it can go over by one record batch.
 pub const DEFAULT_READ_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 /// `properties.max.partition.fetch.bytes` when not set: compressed bytes the broker may
 /// return for one partition.
@@ -268,6 +269,8 @@ pub async fn wait_for_topic(
     clients: &mut Clients,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<bool> {
+    // Refuse invalid source fetch limits before waiting for a topic.
+    fetch_config(table)?;
     let bounded = table
         .options
         .get("scan.bounded.mode")
@@ -355,17 +358,22 @@ struct SourceReader {
     generated: Vec<(usize, Arc<dyn PhysicalExpr>)>,
     /// (event-time column, watermark expression)
     event_time: Option<(usize, Arc<dyn PhysicalExpr>)>,
+    /// How many chunks of one piece decode at once.
+    cores: usize,
 }
 
 /// How a job decodes and divides a source's input.
 pub struct Decoding {
-    /// One budget of decoding groups for the whole job: however many partitions fetch
-    /// together, at most `cores` groups decode at once.
+    /// One budget of decoding chunks for the whole job: however many partitions and pieces
+    /// decode together, at most `cores` chunks decode at once.
     pub budget: Arc<tokio::sync::Semaphore>,
     /// How many source instances read the table.
     pub instances: usize,
-    /// The most unpacked bytes each source partition's reader may hold.
+    /// The unpacked bytes each source partition's reader holds. The reader stops unpacking
+    /// when it holds this many unpacked bytes, so it can go over by one record batch.
     pub read_buffer_size: usize,
+    /// How many cores the job may use: the chunks of one piece decoded at once.
+    pub cores: usize,
 }
 
 /// One source partition's read budget: the unpacked bytes its reader holds, of the batch
@@ -529,6 +537,7 @@ impl KafkaSource {
             budget: decoding,
             instances,
             read_buffer_size,
+            cores,
         } = decoding;
         if read_buffer_size == 0 {
             bail!("--read-buffer-size must be at least 1: 0 bytes leaves a source reader unable to hold a batch");
@@ -597,8 +606,9 @@ impl KafkaSource {
             metadata,
             generated,
             event_time,
+            cores,
         });
-        // Decoding groups of records runs on the blocking pool, at most `cores` at once
+        // Decoding a piece's chunks runs on the blocking pool, at most `cores` at once
         // in the whole job (the semaphore is the job's) however many partitions fetch.
         let mut sources = Vec::with_capacity(instances);
         for instance in 0..instances {
@@ -802,11 +812,17 @@ impl Drop for KafkaSource {
 }
 
 impl SourceReader {
-    /// Decode a group of records, add record metadata and generated columns, and evaluate
-    /// every row's event time and the watermark expression.
-    fn decode(&self, records: &[Record], partition: i32, offset: i64, next: i64) -> Result<ReadBatch> {
+    /// Add metadata and generated columns, evaluate event time and the watermark, and
+    /// finish a decoded batch with its next offset.
+    fn finish(
+        &self,
+        values: RecordBatch,
+        records: &[Record],
+        partition: i32,
+        offset: i64,
+        next: i64,
+    ) -> Result<ReadBatch> {
         let context = || format!("decode {}-{partition} at offset {offset}", self.topic);
-        let values = decode_values(&self.value_schema, self.format, records).with_context(context)?;
         let batch = self.complete(values, records, partition).with_context(context)?;
         let (times, marks) = match &self.event_time {
             None => (None, None),
@@ -899,29 +915,71 @@ fn held_bytes(batch: &ReadBatch) -> usize {
         + batch.marks.as_ref().map_or(0, |marks| array_bytes(marks))
 }
 
-/// Decode one group of records on the blocking pool, under the job's budget of at most
-/// `cores` groups decoding at once.
-async fn decode_group(
-    reader: &Arc<SourceReader>,
-    records: Vec<Record>,
+/// The offset of each record after the first slice of at most [`SLICE_ROWS`] rows.
+fn slice_starts(records: &[Record]) -> Vec<i64> {
+    records
+        .iter()
+        .skip(SLICE_ROWS)
+        .step_by(SLICE_ROWS)
+        .map(|r| r.offset)
+        .collect()
+}
+
+/// Decode a piece's records in parallel chunks of about `chunk_bytes` record values on the
+/// blocking pool, at most `cores` chunks at once in the job.
+async fn decode_in_chunks(
+    schema: SchemaRef,
+    format: Format,
+    records: &[Record],
+    chunk_bytes: usize,
+    decoding: &Arc<tokio::sync::Semaphore>,
+) -> Result<RecordBatch> {
+    let ranges = chunk_ranges(records, chunk_bytes);
+    if ranges.is_empty() {
+        return decode_values(&schema, format, records);
+    }
+    let mut chunks = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let permit = decoding
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("the decoding semaphore closed"))?;
+        let (schema, records) = (schema.clone(), records[range].to_vec());
+        chunks.push(tokio::task::spawn_blocking(move || {
+            let decoded = decode_values(&schema, format, &records);
+            drop(permit);
+            decoded
+        }));
+    }
+    let mut decoded = Vec::with_capacity(chunks.len());
+    for chunk in futures::future::join_all(chunks).await {
+        decoded.push(chunk.map_err(|e| anyhow!("a decoding chunk failed: {e}"))??);
+    }
+    Ok(datafusion::arrow::compute::concat_batches(&schema, &decoded)?)
+}
+
+/// Decode one piece's records in parallel chunks and finish the piece.
+async fn decode_piece(
+    reader: &SourceReader,
+    records: &[Record],
     partition: i32,
     offset: i64,
     next: i64,
+    chunk_bytes: usize,
     decoding: &Arc<tokio::sync::Semaphore>,
 ) -> Result<ReadBatch> {
-    let permit = decoding
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| anyhow!("the decoding semaphore closed"))?;
-    let reader = reader.clone();
-    tokio::task::spawn_blocking(move || {
-        let result = reader.decode(&records, partition, offset, next);
-        drop(permit);
-        result
-    })
+    let context = || format!("decode {}-{partition} at offset {offset}", reader.topic);
+    let values = decode_in_chunks(
+        reader.value_schema.clone(),
+        reader.format,
+        records,
+        chunk_bytes,
+        decoding,
+    )
     .await
-    .map_err(|e| anyhow!("a decoding group failed: {e}"))?
+    .with_context(context)?;
+    reader.finish(values, records, partition, offset, next)
 }
 
 /// Where a partition's reader puts its batches and what it counts its unpacked bytes on.
@@ -930,10 +988,10 @@ struct Feed {
     budget: Arc<ReadBudget>,
 }
 
-/// Decode the group `records` and put its slices in the inbox, releasing the records'
-/// charge and charging the decoded rows per slice. Returns false when the inbox is gone.
+/// Decode one piece and put its slices in the inbox, releasing the records' charge and
+/// charging the decoded rows per slice. Returns false when the inbox is gone.
 #[allow(clippy::too_many_arguments)]
-async fn deliver_group(
+async fn deliver_piece(
     reader: &Arc<SourceReader>,
     decoding: &Arc<tokio::sync::Semaphore>,
     budget: &Arc<ReadBudget>,
@@ -944,45 +1002,53 @@ async fn deliver_group(
     offset: &mut i64,
     next: i64,
 ) -> Result<bool> {
-    let group = std::mem::take(records);
-    let had_records = !group.is_empty();
-    let starts: Vec<i64> = group
+    let piece = std::mem::take(records);
+    let had_records = !piece.is_empty();
+    let starts = slice_starts(&piece);
+    let context_offset = piece.first().map_or(*offset, |r| r.offset);
+    let piece_bytes: usize = piece
         .iter()
-        .skip(SLICE_ROWS)
-        .step_by(SLICE_ROWS)
-        .map(|r| r.offset)
-        .collect();
-    let context_offset = group.first().map_or(*offset, |r| r.offset);
-    let batch = decode_group(reader, group, partition, context_offset, next, decoding).await?;
+        .map(|r| r.key.as_ref().map_or(0, |k| k.len()) + r.value.as_ref().map_or(0, |v| v.len()))
+        .sum();
+    let cores = reader.cores.max(1);
+    let chunk_bytes = piece_bytes.div_ceil(cores).max(1);
+    let batch = decode_piece(reader, &piece, partition, context_offset, next, chunk_bytes, decoding).await?;
     let row_bytes = held_bytes(&batch);
     let total_rows = batch.batch.num_rows();
     let slices = batch.slices(SLICE_ROWS, &starts);
     let count = slices.len();
     let mut out = Vec::with_capacity(count);
-    if !had_records && count == 1 && row_bytes == 0 {
-        // An offset-only advance (a fetch with only control records, or records all
-        // skipped): keep the bytes that were unpacked for it charged on the empty slice,
-        // so a stalled instance cannot leave an unbounded queue of empty batches.
-        let carried = std::mem::replace(charge, Held::new(budget.clone(), 0));
-        out.push((slices.into_iter().next().expect("one slice"), carried));
+    if !had_records {
+        // An offset-only advance: keep the unpacked bytes charged on the empty slice, plus
+        // the empty batch's own buffers, so a stalled instance cannot queue empty batches
+        // without bound.
+        let mut carried = std::mem::replace(charge, Held::new(budget.clone(), 0));
+        if row_bytes > 0 {
+            carried.merge(Held::new(budget.clone(), row_bytes));
+        }
+        let mut slices = slices.into_iter();
+        if let Some(slice) = slices.next() {
+            out.push((slice, carried));
+        }
+        debug_assert!(slices.next().is_none());
     } else {
-        // The records and their unpacked batches are gone once the rows are decoded:
+        // The records and their unpacked batches are gone now that the rows are decoded:
         // release their charge before charging the decoded rows per slice.
         *charge = Held::new(budget.clone(), 0);
-        let mut remaining_bytes = row_bytes;
+        let mut remaining = row_bytes;
         for (i, slice) in slices.into_iter().enumerate() {
             let rows = slice.batch.num_rows();
             let share = if i + 1 == count {
-                remaining_bytes
+                remaining
             } else if total_rows > 0 {
                 ((row_bytes as u128 * rows as u128) / total_rows as u128) as usize
             } else {
                 0
             };
-            remaining_bytes -= share;
+            remaining -= share;
             out.push((slice, Held::new(budget.clone(), share)));
         }
-        debug_assert_eq!(remaining_bytes, 0);
+        debug_assert_eq!(remaining, 0);
     }
     if let Some((last, _)) = out.last() {
         *offset = last.next;
@@ -1002,10 +1068,9 @@ async fn deliver_group(
     Ok(true)
 }
 
-/// One source partition's reader: fetch compressed, unpack one record batch at a time,
-/// group tiny batches up to a chunk, decode only while the partition's unpacked bytes are
-/// under its read budget, and hand its instance slices until the partition's end, the job
-/// stops (the channel closes), or a fetch or decode fails.
+/// One source partition's reader: fetch compressed, unpack record batches into a piece
+/// until it fills the room left in the read buffer or the fetch ends, decode the piece in
+/// parallel chunks, hand its slices to the instance, then unpack the next piece.
 #[allow(clippy::too_many_arguments)]
 async fn read_partition(
     reader: Arc<SourceReader>,
@@ -1026,7 +1091,7 @@ async fn read_partition(
         });
     };
     let mut offset = start;
-    let mut group: Vec<Record> = Vec::new();
+    let mut piece: Vec<Record> = Vec::new();
     let mut charge = Held::new(budget.clone(), 0);
     let mut group_next: Option<i64> = None;
     loop {
@@ -1051,18 +1116,18 @@ async fn read_partition(
         let mut batches = FetchRecords::new(raw);
         let mut reached_end = false;
         loop {
-            // A group that fills a slice or reaches the read limit is decoded before more
-            // is unpacked, so waiting for room never blocks a group the reader still holds.
-            let pending = !group.is_empty() || group_next.is_some_and(|next| next > offset);
-            if pending && (group.len() >= SLICE_ROWS || budget.held() >= budget.limit()) {
+            // A piece that reaches the read limit is decoded before more is unpacked,
+            // so waiting for room never blocks a piece the reader still holds.
+            let pending = !piece.is_empty() || group_next.is_some_and(|next| next > offset);
+            if pending && budget.held() >= budget.limit() {
                 let next = group_next.unwrap_or(offset);
-                match deliver_group(
+                match deliver_piece(
                     &reader,
                     &decoding,
                     &budget,
                     &inbox,
                     partition,
-                    &mut group,
+                    &mut piece,
                     &mut charge,
                     &mut offset,
                     next,
@@ -1105,20 +1170,20 @@ async fn read_partition(
                     drop(held);
                 }
             } else {
-                group.extend(kept);
+                piece.extend(kept);
                 charge.merge(held);
             }
             if let Some(end) = end
                 && group_next.is_some_and(|next| next >= end)
             {
                 let next = group_next.unwrap_or(end);
-                match deliver_group(
+                match deliver_piece(
                     &reader,
                     &decoding,
                     &budget,
                     &inbox,
                     partition,
-                    &mut group,
+                    &mut piece,
                     &mut charge,
                     &mut offset,
                     next,
@@ -1141,15 +1206,15 @@ async fn read_partition(
             continue;
         }
         // The fetch is unpacked: decode what it left, including a control-only advance.
-        if !group.is_empty() || group_next.is_some_and(|next| next > offset) {
+        if !piece.is_empty() || group_next.is_some_and(|next| next > offset) {
             let next = group_next.unwrap_or(offset);
-            match deliver_group(
+            match deliver_piece(
                 &reader,
                 &decoding,
                 &budget,
                 &inbox,
                 partition,
-                &mut group,
+                &mut piece,
                 &mut charge,
                 &mut offset,
                 next,
@@ -1171,6 +1236,27 @@ async fn read_partition(
     }
 }
 
+/// Split records into ranges of about `chunk_bytes` of record values, in order. A record
+/// larger than a chunk is a chunk of its own, so no chunk is ever empty.
+fn chunk_ranges(records: &[Record], chunk_bytes: usize) -> Vec<Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut size = 0;
+    for (i, record) in records.iter().enumerate() {
+        let len = record.value.as_ref().map_or(0, |v| v.len()) + record.key.as_ref().map_or(0, |k| k.len());
+        if i > start && size + len > chunk_bytes {
+            chunks.push(start..i);
+            start = i;
+            size = 0;
+        }
+        size += len;
+    }
+    if start < records.len() {
+        chunks.push(start..records.len());
+    }
+    chunks
+}
+
 fn decode_values(schema: &SchemaRef, format: Format, records: &[Record]) -> Result<RecordBatch> {
     match format {
         Format::Json => decode_json(schema, records),
@@ -1188,7 +1274,7 @@ fn as_millis(array: &ArrayRef) -> Result<Int64Array> {
 /// exactly one JSON object for the table fails the job, as Flink's JSON format
 /// does by default.
 fn decode_json(schema: &SchemaRef, records: &[Record]) -> Result<RecordBatch> {
-    // One decoded batch holds every record of the group, so the decoder never stops early.
+    // One decoded batch holds every record of its chunk, so the decoder never stops early.
     let mut decoder = arrow_json::ReaderBuilder::new(schema.clone())
         .with_batch_size(records.len().max(1))
         .build_decoder()?;
@@ -1283,6 +1369,17 @@ impl KafkaSink {
     /// Open `instances` writers of the table, one for each instance that hands it rows;
     /// writer `i` is instance `i`'s.
     pub async fn open_instances(table: &TableDef, clients: &mut Clients, instances: usize) -> Result<Vec<Self>> {
+        Self::open_instances_for_job(table, clients, instances, false).await
+    }
+
+    /// Open the writers of a table that a job also reads (`read_also`): its source fetch
+    /// limits are then kept and validated rather than refused.
+    pub async fn open_instances_for_job(
+        table: &TableDef,
+        clients: &mut Clients,
+        instances: usize,
+        read_also: bool,
+    ) -> Result<Vec<Self>> {
         let format = validate(table, &(0..table.schema.fields().len()).collect::<Vec<_>>())?;
         for key in ["scan.startup.mode", "scan.bounded.mode"] {
             if table.options.contains_key(key) {
@@ -1290,6 +1387,18 @@ impl KafkaSink {
                     "table {}: '{key}' applies to sources, but this table is written to",
                     table.name
                 );
+            }
+        }
+        if read_also {
+            fetch_config(table)?;
+        } else {
+            for key in ["properties.max.partition.fetch.bytes", "properties.fetch.max.bytes"] {
+                if table.options.contains_key(key) {
+                    bail!(
+                        "table {}: '{key}' applies to sources, but this table is only written to",
+                        table.name
+                    );
+                }
             }
         }
         // These describe how rows are read; writing them is not supported yet.
@@ -2348,6 +2457,53 @@ mod tests {
         let batch = random_batch(&mut random, 30, false);
         let key = batch.project(&[0, 7, 15]).unwrap();
         assert_same(&key);
+    }
+
+    /// A fetch decoded in chunks must give the batch decoding it whole gives, whatever
+    /// the chunk size: many chunks, and a fetch smaller than one chunk.
+    #[tokio::test]
+    async fn a_fetch_decoded_in_chunks_matches_decoding_it_whole() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        let json: Vec<Record> = (0..25)
+            .map(|i| Record {
+                offset: i,
+                timestamp: 0,
+                key: None,
+                value: Some(Bytes::from(
+                    serde_json::json!({"a": format!("value {i}"), "n": if i % 3 == 0 { serde_json::Value::Null } else { i.into() }})
+                        .to_string(),
+                )),
+            })
+            .collect();
+        let raw_schema = Arc::new(Schema::new(vec![Field::new("raw", DataType::Utf8, true)]));
+        let raw: Vec<Record> = ["", "short", "a longer record", "é", "x"]
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Record {
+                offset: i as i64,
+                timestamp: 0,
+                key: None,
+                value: Some(Bytes::from(v.to_string())),
+            })
+            .collect();
+        let decoding = Arc::new(tokio::sync::Semaphore::new(4));
+        // One record per chunk, chunks of a few records, and a fetch smaller than one
+        // chunk (the last size is larger than the whole fetch).
+        for chunk_bytes in [1, 17, usize::MAX] {
+            let whole = decode_values(&schema, Format::Json, &json).unwrap();
+            let chunked = decode_in_chunks(schema.clone(), Format::Json, &json, chunk_bytes, &decoding)
+                .await
+                .unwrap();
+            assert_eq!(chunked, whole, "JSON in chunks of {chunk_bytes} bytes");
+            let whole = decode_values(&raw_schema, Format::Raw, &raw).unwrap();
+            let chunked = decode_in_chunks(raw_schema.clone(), Format::Raw, &raw, chunk_bytes, &decoding)
+                .await
+                .unwrap();
+            assert_eq!(chunked, whole, "raw in chunks of {chunk_bytes} bytes");
+        }
     }
 
     #[test]

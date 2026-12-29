@@ -135,6 +135,15 @@ async fn table_job(cluster: &FakeCluster, options: &str, bounded: bool) -> Job {
 }
 
 async fn open_source(job: &Job, restored: Option<&BTreeMap<i32, i64>>, limit: usize) -> KafkaSource {
+    open_source_cores(job, restored, limit, 1).await
+}
+
+async fn open_source_cores(
+    job: &Job,
+    restored: Option<&BTreeMap<i32, i64>>,
+    limit: usize,
+    cores: usize,
+) -> KafkaSource {
     let table = &job.tables["events"];
     let state = job.context.state();
     let mut clients = Clients::default();
@@ -145,9 +154,10 @@ async fn open_source(job: &Job, restored: Option<&BTreeMap<i32, i64>>, limit: us
         None,
         &state,
         Decoding {
-            budget: Arc::new(tokio::sync::Semaphore::new(1)),
+            budget: Arc::new(tokio::sync::Semaphore::new(cores)),
             instances: 1,
             read_buffer_size: limit,
+            cores,
         },
     )
     .await
@@ -450,6 +460,7 @@ async fn fetch_limits_reach_the_fetch_requests_and_invalid_values_are_refused() 
                 budget: Arc::new(tokio::sync::Semaphore::new(1)),
                 instances: 1,
                 read_buffer_size: 1024,
+                cores: 1,
             },
         )
         .await
@@ -539,6 +550,50 @@ async fn a_reader_waiting_for_room_does_not_block_a_barrier_or_a_stop() {
     assert!(report.largest_read_held > 0);
 }
 
+/// Invalid fetch limits are refused before an unbounded source waits for its topic.
+#[tokio::test]
+async fn invalid_fetch_limits_are_refused_before_waiting_for_an_unbounded_topic() {
+    let cluster = FakeCluster::start(1, 1).await;
+    cluster.answer_fetches_after(0);
+    cluster.unknown_topic("events");
+    for (key, bad) in [
+        ("properties.fetch.max.bytes", "abc"),
+        ("properties.max.partition.fetch.bytes", "0"),
+    ] {
+        let script = format!(
+            "CREATE TABLE events (k STRING NOT NULL) WITH ('connector' = 'kafka', 'topic' = 'events', \
+             'format' = 'json', 'properties.bootstrap.servers' = '{}', 'scan.startup.mode' = 'earliest-offset', \
+             '{key}' = '{bad}'); \
+             CREATE TABLE out (k STRING NOT NULL) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', \
+             'properties.bootstrap.servers' = '{}'); \
+             INSERT INTO out SELECT k FROM events;",
+            cluster.bootstrap(),
+            cluster.bootstrap()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("never");
+        let config = JobConfig {
+            state_dir: path.clone(),
+            checkpoint_interval: Duration::from_millis(100),
+            state_store: Default::default(),
+            group_cache: 1000,
+            read_buffer_size: 1 << 20,
+            cores: 1,
+            chunk_keys: crate::pipeline::STEP_CHUNK_KEYS,
+            channel_capacity: 2,
+            hook: None,
+        };
+        let job = crate::sql::plan(&script).await.unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let error = tokio::time::timeout(Duration::from_secs(5), run(job, &config, stopped))
+            .await
+            .expect("refused instead of waiting for the topic")
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains(key), "{key} = {bad}: {error:#}");
+    }
+}
+
 /// Fetch limits belong to sources: a table that is only written to refuses them at
 /// start-up, while a table both read and written keeps them for its source side.
 #[tokio::test]
@@ -574,6 +629,15 @@ async fn fetch_limits_are_refused_on_a_written_table() {
             channel_capacity: 2,
             hook: None,
         };
+        let mut clients = Clients::default();
+        let direct = KafkaSink::open_instances(&job.tables["out"], &mut clients, 1)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{key} = {value} was accepted by open_instances"));
+        assert!(
+            format!("{direct:#}").contains("only written to"),
+            "{key} = {value}: {direct:#}"
+        );
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         let error = run(job, &config, stopped).await.err().unwrap();
         let text = format!("{error:#}");
@@ -593,15 +657,21 @@ async fn fetch_limits_are_refused_on_a_written_table() {
     );
     let job = crate::sql::plan(&script).await.unwrap();
     let mut clients = Clients::default();
-    KafkaSink::open_instances(&job.tables["both"], &mut clients, 1)
+    KafkaSink::open_instances_for_job(&job.tables["both"], &mut clients, 1, true)
         .await
         .expect("a written table that is also read keeps its source fetch limits");
+    let mut clients = Clients::default();
+    let error = KafkaSink::open_instances(&job.tables["both"], &mut clients, 1)
+        .await
+        .err()
+        .expect("the direct sink API still refuses fetch limits on a written table");
+    assert!(format!("{error:#}").contains("only written to"), "{error:#}");
 }
 
-/// Many tiny record batches are grouped up to a slice before decoding, not turned into one
-/// downstream batch each.
+/// Many tiny record batches are decoded together in one piece and sliced up to a slice,
+/// not turned into one downstream batch each.
 #[tokio::test]
-async fn many_tiny_record_batches_are_grouped_before_decoding() {
+async fn many_tiny_record_batches_are_decoded_in_one_piece_and_sliced() {
     let values = json_rows(0, 10_010, 4);
     let raw = as_json(&values);
     let var = |v: &[String]| v.to_vec();
@@ -656,8 +726,19 @@ async fn control_only_batches_are_bounded_by_the_read_limit() {
         })
         .collect();
     cluster.script(fetches, 10);
-    let job = table_job(&cluster, "", true).await;
-    // Each control batch unpacks to fewer than 200 bytes; three fill the budget.
+    let script = format!(
+        "CREATE TABLE events (k BYTES NOT NULL) WITH ('connector' = 'kafka', 'topic' = 'events', 'format' = 'raw', \
+         'properties.bootstrap.servers' = '{}', 'scan.startup.mode' = 'earliest-offset', \
+         'scan.bounded.mode' = 'latest-offset'); \
+         CREATE TABLE out (k BYTES NOT NULL) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'raw', \
+         'properties.bootstrap.servers' = '{}'); \
+         INSERT INTO out SELECT k FROM events WHERE k = 'never';",
+        cluster.bootstrap(),
+        cluster.bootstrap()
+    );
+    let job = crate::sql::plan(&script).await.unwrap();
+    // Each control batch unpacks to fewer than 200 bytes; three fill the budget. The empty
+    // BYTES batch also has an offsets buffer, which must be charged too.
     let source = open_source(&job, None, 200).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     while cluster.fetch_requests().is_empty() && Instant::now() < deadline {
@@ -670,4 +751,143 @@ async fn control_only_batches_are_bounded_by_the_read_limit() {
         "the reader fetched {asked} of 10 empty batches"
     );
     drop(source);
+}
+
+/// A piece stops unpacking when the bytes held reach the limit, so it overshoots by at
+/// most the one record batch that crossed it, and it decodes in several chunks.
+#[tokio::test]
+async fn the_read_limit_holds_with_several_chunks_decoding() {
+    let limit = 512 * 1024;
+    let values = json_rows(0, 800, 1_000);
+    let raw = as_json(&values);
+    let mut batches = Vec::new();
+    let mut base = 0i64;
+    let mut largest = 0usize;
+    for chunk in raw.chunks(200) {
+        largest = largest.max(chunk.iter().map(|v| v.len()).sum::<usize>());
+        batches.push(batch_at(base, chunk));
+        base += chunk.len() as i64;
+    }
+    let cluster = FakeCluster::start(1, 1).await;
+    cluster.answer_fetches_after(0);
+    cluster.script(
+        vec![FakeFetch {
+            records: joined(&batches),
+            aborted: vec![],
+        }],
+        800,
+    );
+    let job = table_job(&cluster, "", true).await;
+    // Three chunks decode the piece in parallel; the piece holds three batches.
+    let mut source = open_source_cores(&job, None, limit, 3).await;
+    let rows = drain_source(&mut source).await;
+    assert_eq!(rows, values);
+    let peak = source.peak_read_held();
+    assert!(peak > limit, "the piece went over the limit by its last batch: {peak}");
+    assert!(
+        peak <= limit + largest + 8 * 1024,
+        "held {peak} unpacked bytes for a {limit}-byte limit and a {largest}-byte batch"
+    );
+}
+
+/// Rows from a piece decoded in several parallel chunks arrive in offset order.
+#[tokio::test]
+async fn rows_from_a_piece_decoded_in_several_chunks_arrive_in_offset_order() {
+    let values = json_rows(0, 300, 100);
+    let raw = as_json(&values);
+    let cluster = FakeCluster::start(1, 1).await;
+    cluster.answer_fetches_after(0);
+    cluster.script(
+        vec![FakeFetch {
+            records: batch_at(0, &raw),
+            aborted: vec![],
+        }],
+        300,
+    );
+    let job = table_job(&cluster, "", true).await;
+    let mut source = open_source_cores(&job, None, 1 << 20, 4).await;
+    let rows = drain_source(&mut source).await;
+    assert_eq!(rows, values);
+}
+
+/// An error in a middle decoding chunk fails the whole piece, names its partition and
+/// offset, and delivers no row of it.
+#[tokio::test]
+async fn an_error_in_a_middle_chunk_fails_the_read_with_its_partition_and_offset() {
+    let values = json_rows(0, 300, 100);
+    let mut raw = as_json(&values);
+    // All records have the same size: with 3 chunks, record 150 is in the middle chunk.
+    let bad = 150;
+    raw[bad] = "x".repeat(raw[bad].len());
+    let cluster = FakeCluster::start(1, 1).await;
+    cluster.answer_fetches_after(0);
+    cluster.script(
+        vec![FakeFetch {
+            records: batch_at(0, &raw),
+            aborted: vec![],
+        }],
+        300,
+    );
+    let job = table_job(&cluster, "", true).await;
+    let mut source = open_source_cores(&job, None, 1 << 20, 3).await;
+    let mut rows = Vec::new();
+    let mut error = None;
+    loop {
+        let Some(incoming) = next_incoming(&source).await else {
+            break;
+        };
+        let Incoming { partition, batch, held } = incoming;
+        drop(held);
+        match batch {
+            None => break,
+            Some(Err(e)) => {
+                error = Some(format!("{e:#}"));
+                assert!(next_incoming(&source).await.is_none(), "nothing follows an error");
+                break;
+            }
+            Some(Ok(batch)) => {
+                rows.extend(row_values(&batch));
+                let _ = source.take(partition, batch);
+            }
+        }
+    }
+    let error = error.expect("the bad middle chunk fails");
+    assert!(error.contains("decode events-0 at offset 0"), "{error}");
+    assert!(rows.is_empty(), "no row of the failed piece arrives: {rows:?}");
+}
+
+/// A stalled instance with a full buffer carries on once it takes a slice.
+#[tokio::test]
+async fn a_stalled_instance_with_a_full_buffer_carries_on_when_it_takes_a_slice() {
+    let values = json_rows(0, 400, 100);
+    let raw = as_json(&values);
+    let mut batches = Vec::new();
+    let mut base = 0i64;
+    for chunk in raw.chunks(100) {
+        batches.push(batch_at(base, chunk));
+        base += chunk.len() as i64;
+    }
+    let cluster = FakeCluster::start(1, 1).await;
+    cluster.answer_fetches_after(0);
+    cluster.script(
+        vec![FakeFetch {
+            records: joined(&batches),
+            aborted: vec![],
+        }],
+        400,
+    );
+    let job = table_job(&cluster, "", true).await;
+    let limit = 25 * 1024;
+    let mut source = open_source(&job, None, limit).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while source.inbox().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!source.inbox().is_empty(), "the first slice waits in the inbox");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(source.inbox().len(), 1, "the full buffer stops the reader");
+    let rows = tokio::time::timeout(Duration::from_secs(5), drain_source(&mut source))
+        .await
+        .expect("taking a slice lets the reader go on");
+    assert_eq!(rows, values);
 }

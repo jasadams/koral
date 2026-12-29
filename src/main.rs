@@ -34,9 +34,10 @@ enum Command {
         /// the rest are read from the state store when needed.
         #[arg(long, env = "KORAL_GROUP_CACHE", default_value_t = koral::group::CACHE_GROUPS)]
         group_cache: usize,
-        /// The most unpacked bytes each source partition's reader may hold: the batch
-        /// being unpacked, the records and rows being decoded, and the slices waiting for
-        /// the source instance. Plain bytes.
+        /// The unpacked bytes each source partition's reader holds: the batch being
+        /// unpacked, the records and rows being decoded, and the slices waiting for the
+        /// source instance. The reader stops unpacking when it holds this many unpacked
+        /// bytes, so it can go over by one record batch. Plain bytes.
         #[arg(
             long,
             env = "KORAL_READ_BUFFER_SIZE",

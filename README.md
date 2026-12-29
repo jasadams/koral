@@ -52,7 +52,7 @@ realistic example workloads along the way:
 - **Event time in expressions:** `EVENT_TIMESTAMP()` is the triggering event's `WATERMARK FOR` column value, and `EVENT_DATE()` its UTC date. They work in any expression of a query, MERGE or window aggregate, and are refused on a source without `WATERMARK FOR`, on a window's output and in a source's own columns.
 - **Continuously updated `GROUP BY`:** `INSERT INTO sink SELECT keys, aggregates FROM source GROUP BY keys` keeps each key's aggregates current, on every core, by key group. Every DataFusion aggregate works, with `FILTER`, `DISTINCT` and `ORDER BY`; grouped `FIRST_VALUE`/`LAST_VALUE` order by event time when the source declares it, and otherwise need an `ORDER BY`. `DISTINCT` is refused for the aggregates that cannot compute a distinct result (the standard deviations, covariances, correlations, regressions, `APPROX_MEDIAN`, the approximate percentiles, `NTH_VALUE`, and `FIRST_VALUE`/`LAST_VALUE`, whose deduplicated row can differ), as under windows below.
   - The sink must declare `PRIMARY KEY (...) NOT ENFORCED` over exactly the GROUP BY's keys; it receives each changed key's current row.
-  - Each input batch is aggregated as a whole, and each key it changed is written once, as in Flink's mini-batch mode; the final result is the same as writing per event. A batch is at most 10,000 rows of one decoded group, so a key with events through a large fetch is written more than once. Every aggregate that is not batch-safe — a float `SUM` or `AVG` without `DISTINCT`, an approximate percentile, variances, covariances, approximate distinct counts and so on — is added one row at a time, so its values are the same whatever the batching, including across restarts; a `DISTINCT` float `SUM`, `AVG` or variance, and a `DISTINCT` `ARRAY_AGG` or `STRING_AGG`, combine their values in the values' own order, so a restart or a cache eviction gives the same last digits and elements as an uninterrupted run. In a rolling range, a non-batch-safe aggregate and an order-sensitive one (`ARRAY_AGG`, `STRING_AGG` or `NTH_VALUE`) are rebuilt from the range's per-bucket states on each batch that puts rows in a bucket in range rather than added to as rows arrive: that is what makes their values and element order independent of the batching, and it costs up to one merge per bucket in the range for each such key and batch (neither throughput benchmark measures it). A rolling collection without `ORDER BY` or `DISTINCT` lists its elements in arrival order, whatever bucket each fell in; an `ORDER BY` whose keys tie leaves the ties in bucket order (day by day for date ranges), which is not overall arrival order.
+  - Each input batch is aggregated as a whole, and each key it changed is written once, as in Flink's mini-batch mode; the final result is the same as writing per event. A batch is at most 10,000 rows of one decoded piece, so a key with events through a large fetch is written more than once. Every aggregate that is not batch-safe — a float `SUM` or `AVG` without `DISTINCT`, an approximate percentile, variances, covariances, approximate distinct counts and so on — is added one row at a time, so its values are the same whatever the batching, including across restarts; a `DISTINCT` float `SUM`, `AVG` or variance, and a `DISTINCT` `ARRAY_AGG` or `STRING_AGG`, combine their values in the values' own order, so a restart or a cache eviction gives the same last digits and elements as an uninterrupted run. In a rolling range, a non-batch-safe aggregate and an order-sensitive one (`ARRAY_AGG`, `STRING_AGG` or `NTH_VALUE`) are rebuilt from the range's per-bucket states on each batch that puts rows in a bucket in range rather than added to as rows arrive: that is what makes their values and element order independent of the batching, and it costs up to one merge per bucket in the range for each such key and batch (neither throughput benchmark measures it). A rolling collection without `ORDER BY` or `DISTINCT` lists its elements in arrival order, whatever bucket each fell in; an `ORDER BY` whose keys tie leaves the ties in bucket order (day by day for date ranges), which is not overall arrival order.
   - Keys stay in memory while in use and in the state store otherwise, read back when needed; changed keys are saved at each checkpoint. Open windows are cached the same way. `--group-cache` (default 1,000,000 keys for each such operator) bounds memory, divided equally among the instances of a stage that runs on every core (at least one key each). Unchanged keys are dropped, least recently used first, to stay within the share. It also bounds the keys changed since the last checkpoint: at half of it the job checkpoints early, and at all of it (or when the rows waiting to be written come to three times it) the instance takes no more input until a checkpoint has written them. A source takes what it fetches in slices of at most 10,000 rows, and a keyed instance is sent at most 10,000 rows at a time (so more rows than were read, as `UNNEST` makes, are cut again), so an instance holds at most its share and one slice's keys. While an instance still has input to run that such a checkpoint stored, the sources read nothing new. A continuously updated `GROUP BY` runs on `--cores` instances, each owning a contiguous range of the 32,768 key groups, with `xxh3_64` of the encoded key choosing the group; rows are routed to their key's owner by a hash exchange.
   - Its stored state belongs to the job's script: changing the job's INSERTs, or adding a stateful one to a job that has already run, is refused at start rather than losing or misreading state.
   - Projections and `HAVING` may follow it; a `GROUP BY` over its result may follow (below), and it may be joined with other results on its key (below); it may be MERGEd into a state table (below); state-table lookups, windows and `UNNEST` after it are refused for now. A key that stops satisfying `HAVING` is deleted from the sink (a record with its key and no value), and returns if it satisfies it again.
@@ -244,8 +244,9 @@ they differ from Flink's (documented in `src/pipeline.rs`):
 ## Reading from Kafka
 
 A source reads a topic as Kafka's consumer does. Each source partition has a reader task that
-keeps its fetch compressed and unpacks one record batch at a time, grouping small batches up to
-a slice before decoding and counting the unpacked bytes it holds against `--read-buffer-size`
+keeps its fetch compressed and unpacks one record batch at a time into a piece, up to the room
+left in `--read-buffer-size` (or the end of the fetch), decodes that piece in parallel chunks
+on up to `--cores` threads, waits for the whole piece, and delivers its rows in offset order
 (see [Running a job](#running-a-job)). The fetch limits are in compressed bytes, under Kafka's
 names:
 
@@ -367,7 +368,7 @@ underscores, for example `--read-buffer-size` / `KORAL_READ_BUFFER_SIZE`):
 | `--state-dir DIR` | required | Directory for the job's checkpoints. A job resumes from the checkpoint found here. |
 | `--checkpoint-interval-ms MS` | 10000 | How often to checkpoint while running. |
 | `--group-cache N` | 1000000 | How many keys of each continuously updated `GROUP BY` and each window stay in memory, and how many may change between checkpoints, across the stage's instances divided equally among them (at least one key each). |
-| `--read-buffer-size BYTES` | 8 MiB (8388608) | The most unpacked bytes each source partition's reader may hold: the batch being unpacked, the records and rows being decoded, and the slices waiting for its source instance. At the limit the reader waits until the instance has taken enough; a single batch larger than the limit is still read when nothing else is held. Rows handed to the instance are not counted. Plain bytes; 0 is refused. |
+| `--read-buffer-size BYTES` | 8 MiB (8388608) | The unpacked bytes each source partition's reader holds: the batch being unpacked, the records and rows being decoded, and the slices waiting for its source instance. The reader stops unpacking when it holds this many unpacked bytes, so it can go over by one record batch. At the limit it waits until the instance has taken enough. Rows handed to the instance are not counted. Plain bytes; 0 is refused. |
 | `--cores N` | every core available | How many cores the job may use. 0 is refused. |
 
 A job runs its keyed operators as `--cores` parallel instances by key group (source partition
@@ -376,10 +377,11 @@ run at one instance, with the reason logged), and a job may restart with a diffe
 A restart from a checkpoint holding a parked step, or input read ahead and not yet run, first
 recovers at the stored parallelism, checkpoints, then switches to the requested `--cores`. Each
 source partition is read and each sink writer runs as its own task. A source reader keeps its
-fetch compressed, unpacks one record batch at a time, groups small batches up to a slice (at
-most 10,000 rows) before decoding, and decodes groups on the blocking pool, at most `--cores`
-groups at once in the job, so reading and writing do not compete with the operators for one
-core.
+fetch compressed, unpacks one record batch at a time into a piece up to the room left in
+`--read-buffer-size` (or the end of the fetch), decodes the piece in parallel chunks on the
+blocking pool (at most `--cores` chunks at once in the job), waits for the whole piece, and then
+delivers its rows in offset order in slices of at most 10,000 rows, so reading and writing do
+not compete with the operators for one core.
 
 An unbounded source whose topic does not exist yet is waited for, so a job may start before
 whatever writes its input; a bounded source's topic must exist when the job starts.
@@ -548,9 +550,9 @@ src/
 
 A job runs as parallel **instances** on threads of their own (`src/runtime/`), started by
 [src/job.rs](src/job.rs). One reader task per source partition fetches compressed batches,
-unpacks one record batch at a time, groups small batches up to a slice before decoding (at most
-`--cores` groups decoded at once), and puts the decoded slices in the inbox of its **source
-instance**: instance `i` of `--cores` owns the partitions `p % --cores == i`, stamps each row with
+unpacks record batches into a piece up to the room left in the read buffer (or the end of the
+fetch), decodes the piece in parallel chunks (at most `--cores` chunks at once), waits for the
+whole piece, and puts its rows in offset order in the inbox of its **source instance**: instance `i` of `--cores` owns the partitions `p % --cores == i`, stamps each row with
 the watermark the rows before it set, keeps its partitions' offsets and runs the first stage of
 every `INSERT` on the table; an instance with no partition is idle and holds nobody back. Each later stage runs as one instance
 per core (or one instance, with its reason in the log): each instance is a thread that reads a
