@@ -421,10 +421,12 @@ impl Client {
         // When the partition stopped being readable, and when that was last said.
         let mut failing: Option<(Instant, Instant)> = None;
         loop {
+            let asked = Instant::now();
             match self.fetch_once(topic, partition, offset, max_bytes, max_wait).await {
                 Err(e) if e.is::<Retriable>() => {
                     let now = Instant::now();
-                    let (since, warned) = failing.map_or((now, None), |(since, warned)| (since, Some(warned)));
+                    // Failing since the first request that failed was sent.
+                    let (since, warned) = failing.map_or((asked, None), |(since, warned)| (since, Some(warned)));
                     let warned = match warned {
                         Some(at) if now.duration_since(at) < WARN_EVERY => at,
                         _ => {
@@ -807,6 +809,23 @@ mod tests {
         let fetched = decode_records(partial, 2, vec![]).unwrap();
         assert_eq!(fetched.records.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![2, 3]);
         assert_eq!(fetched.next_offset, Some(4));
+    }
+
+    /// After a failure elsewhere, the broker that answered last is still asked first.
+    #[tokio::test]
+    async fn the_broker_that_answered_last_is_asked_first_after_a_failure() {
+        let cluster = test_broker::FakeCluster::start(6, 1).await;
+        let client = Client::new(&cluster.bootstrap());
+        client.partitions("out", true).await.unwrap();
+        for broker in 0..5 {
+            cluster.stall_metadata(broker);
+        }
+        *client.answering.lock().await = Some(cluster.address(5));
+        let avoid = BTreeSet::from([cluster.address(0)]);
+        tokio::time::timeout(Duration::from_secs(5), client.refresh_leaders("out", &avoid))
+            .await
+            .expect("no silent broker is asked")
+            .unwrap();
     }
 
     /// A partition with no leader is waited for, the lookup of it included.

@@ -68,9 +68,14 @@ async fn a_job_whose_fetches_fail_checkpoints_as_an_idle_one_does_and_stops_when
     assert!(cluster.fetches() > 3, "{}", cluster.fetches());
     assert!(took < Duration::from_secs(2), "{took:?}");
     assert_eq!((report.rows_read, report.rows_written), (2, 2));
-    // One for what was read, while still running, and the one that closes the job: neither
-    // takes more while there is nothing new.
-    assert_eq!((report.checkpoints, quiet.checkpoints), (2, 2));
+    // One or two for what was read (the interval may fall inside its one batch) and the one
+    // that closes the job: neither takes more while there is nothing new.
+    assert!(
+        (2..=3).contains(&report.checkpoints) && (2..=3).contains(&quiet.checkpoints),
+        "{} {}",
+        report.checkpoints,
+        quiet.checkpoints
+    );
 }
 
 /// Told to stop while a request is waiting for an answer that does not come, the job does
