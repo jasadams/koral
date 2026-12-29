@@ -34,6 +34,16 @@ enum Command {
         /// the rest are read from the state store when needed.
         #[arg(long, env = "KORAL_GROUP_CACHE", default_value_t = koral::group::CACHE_GROUPS)]
         group_cache: usize,
+        /// The unpacked bytes each source partition's reader holds: the batch being
+        /// unpacked, the records and rows being decoded, and the slices waiting for the
+        /// source instance. The reader stops unpacking when it holds this many unpacked
+        /// bytes, so it can go over by one record batch. Plain bytes.
+        #[arg(
+            long,
+            env = "KORAL_READ_BUFFER_SIZE",
+            default_value_t = koral::connector::DEFAULT_READ_BUFFER_SIZE
+        )]
+        read_buffer_size: usize,
         /// How many cores the job may use (default: every core available).
         #[arg(long, env = "KORAL_CORES", default_value_t = available_cores())]
         cores: usize,
@@ -63,6 +73,7 @@ async fn main() -> Result<()> {
             state_dir,
             checkpoint_interval_ms,
             group_cache,
+            read_buffer_size,
             cores,
             state_store,
         } => {
@@ -72,6 +83,7 @@ async fn main() -> Result<()> {
                 state_dir,
                 checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
                 group_cache,
+                read_buffer_size,
                 cores,
                 state_store,
                 chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,

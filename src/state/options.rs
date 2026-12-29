@@ -3,8 +3,9 @@
 //! printed in the startup log.
 //!
 //! A setting that is not given leaves fjall's own default untouched (no fjall setter is
-//! called for it), except filter and index partitioning: Koral creates a keyspace with both
-//! partitioned at every level. An existing keyspace keeps what it was created with.
+//! called for it), except filter and index partitioning, which Koral turns on at every level
+//! for a new keyspace, and the memtable rotation threshold, which defaults to Koral's 16 MiB
+//! bound. An existing keyspace keeps what it was created with.
 //!
 //! **Database-wide settings** (cache size, worker threads, cached files, journal size and
 //! journal compression) are applied by [`StateStoreOptions::database_builder`] on every
@@ -38,6 +39,9 @@ const DEFAULT_PARTITIONING: &[bool] = &[true];
 const KIB: u32 = 1024;
 const MIB: u64 = 1024 * 1024;
 const MAX_BITS_PER_KEY: f32 = 100.0;
+/// The default `--state-max-memtable-size`: 16 MiB of writes per keyspace between its
+/// memtable rotations.
+pub const DEFAULT_MAX_MEMTABLE_SIZE: u64 = 16 * 1024 * 1024;
 /// The lowest rate lsm-tree builds (`standard_bloom/builder.rs` `with_fp_rate`).
 const MIN_FALSE_POSITIVE_RATE: f32 = 0.000_000_1;
 const MAX_HASH_RATIO: f32 = 8.0;
@@ -191,6 +195,19 @@ pub struct StateStoreOptions {
         value_name = "BYTES"
     )]
     pub max_journal_size: Option<u64>,
+
+    /// About how many bytes a keyspace takes between memtable rotations, in bytes, at
+    /// least 1 (default 16777216 = 16 MiB). Each keyspace's active memtable is rotated
+    /// once the writes since its last rotation reach this bound, so it holds a bounded
+    /// amount of unflushed data; sealed memtables flush asynchronously. Lower it for
+    /// smaller memtables at more flushes, raise it for fewer flushes at more memory.
+    /// Applies on every start.
+    #[arg(
+        long = "state-max-memtable-size",
+        env = "KORAL_STATE_MAX_MEMTABLE_SIZE",
+        value_name = "BYTES"
+    )]
+    pub max_memtable_size: Option<u64>,
 
     /// Compression of large values in the journal: none or lz4 (fjall default lz4). Applies
     /// on every start; each journal entry records its own compression, so journals written
@@ -420,6 +437,9 @@ impl StateStoreOptions {
                 "--state-max-journal-size must be at least 67108864 (64 MiB)"
             );
         }
+        if let Some(bytes) = self.max_memtable_size {
+            ensure!(bytes >= 1, "--state-max-memtable-size must be at least 1 byte, not 0");
+        }
         require_list("state-data-block-size", &self.data_block_size)?;
         require_list("state-filter-policy", &self.filter_policy)?;
         require_list("state-filter-pinning", &self.filter_pinning)?;
@@ -484,6 +504,12 @@ impl StateStoreOptions {
             );
         }
         Ok(())
+    }
+
+    /// The bytes a keyspace may take between memtable rotations: the setting, or the
+    /// default 16 MiB.
+    pub fn max_memtable_size(&self) -> u64 {
+        self.max_memtable_size.unwrap_or(DEFAULT_MAX_MEMTABLE_SIZE)
     }
 
     /// The database builder for `path`, with only the database-wide settings that were
@@ -788,7 +814,7 @@ impl Display for StateStoreOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "cache-size={} worker-threads={} max-cached-files={} max-journal-size={} journal-compression={} \
+            "cache-size={} worker-threads={} max-cached-files={} max-journal-size={} max-memtable-size={} journal-compression={} \
              data-block-size={} filter-policy={} filter-pinning={} index-pinning={} filter-partitioning={} \
              index-partitioning={} data-block-compression={} index-block-compression={} \
              expect-point-read-hits={} data-block-hash-ratio={} data-block-restart-interval={} \
@@ -797,6 +823,7 @@ impl Display for StateStoreOptions {
             setting(&self.worker_threads),
             setting(&self.max_cached_files),
             setting(&self.max_journal_size),
+            setting(&self.max_memtable_size),
             setting(&self.journal_compression),
             setting_list(&self.data_block_size),
             setting_list(&self.filter_policy),

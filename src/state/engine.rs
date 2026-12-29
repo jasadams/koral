@@ -133,28 +133,28 @@ pub(super) struct Engine {
 #[derive(Default)]
 struct Commits {
     /// Bytes written per keyspace since its last memtable rotation, so a keyspace's
-    /// active memtable stays about [`ROTATE_BYTES`] (see its doc for the approximation).
+    /// active memtable stays about `--state-max-memtable-size` (see
+    /// [`StateStoreOptions::max_memtable_size`]).
     pending: HashMap<String, u64>,
 }
 
-/// About how many bytes a keyspace may take between memtable rotations. fjall's
-/// defaults (a 64 MiB memtable per keyspace and no total write-buffer cap) let a job with
-/// many keyspaces hold a gigabyte or more; an Arcstream profile job's store grew by
-/// ~0.3 GiB after warm-up that way. Rotating a keyspace's memtable once its writes since
-/// the last rotation reach this bound seals it, so each one holds a bounded amount of
-/// unflushed data; rotating every checkpoint regardless is unnecessarily expensive (a
-/// small L0 file and syncs per keyspace per checkpoint). The rotation runs after the
-/// commit that crosses the bound, so an active memtable holds about this much plus that
-/// commit's writes (and a recovered one after a restart); the state count adds the
-/// logical key where the store keeps the 16-byte hash, so it over-counts, and it can be
-/// a little low only if the fixed 16 bytes does not cover fjall's per-entry overhead.
-/// The bound is approximate, not exact. About 20 keyspaces
-/// hold a few hundred MiB of active memtables; sealed ones flush asynchronously. fjall
-/// 3.1.13's total write-buffer cap is deprecated and unimplemented, so this rotation is
-/// the bound the store applies. `Keyspace::rotate_memtable` is marked test-only in
-/// fjall's docs (though it is public and the flush machinery's own path); re-check it on
-/// an upgrade.
-const ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+// About how many bytes a keyspace may take between memtable rotations
+// (`--state-max-memtable-size`): fjall's defaults (a 64 MiB memtable per keyspace and no
+// total write-buffer cap) let a job with many keyspaces hold a gigabyte or more; an
+// Arcstream profile job's store grew by ~0.3 GiB after warm-up that way. Rotating a
+// keyspace's memtable once its writes since the last rotation reach this bound seals it,
+// so each one holds a bounded amount of unflushed data; rotating every checkpoint
+// regardless is unnecessarily expensive (a small L0 file and syncs per keyspace per
+// checkpoint). The rotation runs after the commit that crosses the bound, so an active
+// memtable holds about this much plus that commit's writes (and a recovered one after a
+// restart); the state count adds the logical key where the store keeps the 16-byte hash,
+// so it over-counts, and it can be a little low only if the fixed 16 bytes does not cover
+// fjall's per-entry overhead. The bound is approximate, not exact. About 20 keyspaces
+// hold a few hundred MiB of active memtables; sealed ones flush asynchronously. fjall
+// 3.1.13's total write-buffer cap is deprecated and unimplemented, so this rotation is
+// the bound the store applies. `Keyspace::rotate_memtable` is marked test-only in
+// fjall's docs (though it is public and the flush machinery's own path); re-check it on
+// an upgrade.
 
 const STATE_PREFIX: &str = "state/";
 const KEYS_PREFIX: &str = "keys/";
@@ -358,10 +358,10 @@ impl Engine {
     }
 
     /// Count `bytes` written to keyspace `name`, and rotate its memtable once those since
-    /// its last rotation reach [`ROTATE_BYTES`].
+    /// its last rotation reach `--state-max-memtable-size`.
     fn note_written(&self, commits: &mut Commits, name: String, bytes: u64) -> Result<()> {
         let pending = commits.pending.get(&name).copied().unwrap_or(0) + bytes;
-        if pending < ROTATE_BYTES {
+        if pending < self.options.max_memtable_size() {
             commits.pending.insert(name, pending);
             return Ok(());
         }
@@ -666,7 +666,7 @@ impl Engine {
 
     /// Write `changes` atomically and durably: the batch, its commit and a full sync,
     /// then rotate a keyspace's memtable once the writes it has taken since its last
-    /// rotation reach [`ROTATE_BYTES`] (the memory bound).
+    /// rotation reach `--state-max-memtable-size` (the memory bound).
     pub fn commit(&self, changes: &Changes) -> Result<()> {
         let batch = self.checkpoint_batch(changes)?;
         batch.commit().context("commit the checkpoint to the state store")?;
@@ -793,13 +793,14 @@ mod tests {
         // active, the second takes the pending count past the threshold and rotates it.
         // Neither commit alone is larger than the threshold, so a count reset at every
         // commit would leave the memtable active and fail the second assertion.
-        let value = vec![7u8; (ROTATE_BYTES / 2) as usize];
+        let threshold = engine.options.max_memtable_size();
+        let value = vec![7u8; (threshold / 2) as usize];
         let name = state_name("t");
         commit(&engine, &one_row("t", b"k1", &value));
         let pending = |engine: &Engine| engine.commits.lock().unwrap().pending.get(&name).copied().unwrap_or(0);
         let first = pending(&engine);
         assert!(
-            first > 0 && first < ROTATE_BYTES,
+            first > 0 && first < threshold,
             "the first commit is under the threshold: {first}"
         );
         commit(&engine, &one_row("t", b"k2", &value));

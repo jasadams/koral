@@ -151,6 +151,8 @@ pub(crate) struct Report {
     pub most_carried_rows_in_memory: usize,
     pub late_rows: u64,
     pub largest_window_checkpoint_bytes: u64,
+    /// The most unpacked bytes any source partition's reader held at once.
+    pub largest_read_held: usize,
 }
 
 /// Flags every instance may raise and the coordinator reads.

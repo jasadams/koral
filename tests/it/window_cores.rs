@@ -373,6 +373,7 @@ fn kill_config(dir: &std::path::Path) -> koral::JobConfig {
         checkpoint_interval: Duration::from_millis(20),
         state_store: Default::default(),
         group_cache: 2_000,
+        read_buffer_size: koral::connector::DEFAULT_READ_BUFFER_SIZE,
         cores: 4,
         // Fewer than the sessions one instance closes at once, and each chunk of them
         // more rows than an UNNEST hands on at a time.

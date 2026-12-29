@@ -99,8 +99,9 @@ fn every_option_has_a_flag_and_an_environment_variable() {
         assert_eq!(env, format!("KORAL_{}", long.to_uppercase().replace('-', "_")));
         seen += 1;
     }
-    // 5 database-wide settings, then the per-keyspace ones.
-    assert_eq!(seen, 5 + KEYSPACE_FLAGS.len());
+    // 6 database-wide settings (including the memtable rotation threshold), then the
+    // per-keyspace ones.
+    assert_eq!(seen, 6 + KEYSPACE_FLAGS.len());
 }
 
 /// What a keyspace gets when no option is given: fjall's defaults, with filters and indexes
@@ -358,6 +359,33 @@ fn the_keyspace_settings_reach_fjall_and_stay_stored() {
     }
 }
 
+/// The memtable rotation threshold is a setting: a small one rotates a keyspace's
+/// memtable after half as much data as the default would take.
+#[test]
+fn the_max_memtable_size_sets_the_rotation_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let threshold = 1_048_576u64;
+    let engine = open(
+        dir.path(),
+        &parse(&["--state-max-memtable-size", &threshold.to_string()]),
+    )
+    .unwrap();
+    let value = vec![7u8; (threshold / 2) as usize];
+    commit(&engine, &one_row("t", b"k1", &value));
+    commit(&engine, &one_row("t", b"k2", &value));
+    let state = engine.existing(&state_name("t")).unwrap().unwrap();
+    assert!(
+        !state.rotate_memtable().unwrap(),
+        "the second commit crossed the configured threshold and sealed the memtable"
+    );
+    // The default threshold is still 16 MiB.
+    assert_eq!(StateStoreOptions::default().max_memtable_size(), 16 * 1024 * 1024);
+    assert_eq!(
+        parse(&["--state-max-memtable-size", "16777216"]).max_memtable_size(),
+        16_777_216
+    );
+}
+
 #[test]
 fn a_setting_that_differs_from_a_stored_keyspace_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -442,6 +470,7 @@ fn invalid_values_are_refused_before_anything_opens() {
             "--state-leveled-level-ratio",
         ),
         (&["--state-leveled-level-ratio", "26"], "--state-leveled-level-ratio"),
+        (&["--state-max-memtable-size", "0"], "--state-max-memtable-size"),
     ];
     for (args, flag) in invalid {
         let dir = tempfile::tempdir().unwrap();

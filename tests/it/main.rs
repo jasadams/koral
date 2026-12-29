@@ -8,6 +8,7 @@ mod audit;
 mod bounds;
 mod calendar;
 mod checkpoint_kill;
+mod cli;
 mod distinct;
 mod enrichment;
 mod event_time;

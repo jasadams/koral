@@ -4,7 +4,7 @@
 //! takes a `Fetch`, which it answers only when the test says so.
 
 use super::decompress;
-use crate::kafka::batch::BatchBuilder;
+use crate::kafka::batch::{BatchBuilder, BatchCompressor};
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
 use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
@@ -14,7 +14,10 @@ use kafka_protocol::messages::metadata_response::{
 use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
-use kafka_protocol::records::{Record, RecordBatchDecoder};
+use kafka_protocol::records::{
+    Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +30,8 @@ struct State {
     leaders: Mutex<Vec<i32>>,
     /// Brokers that answer no metadata request.
     stalled: Mutex<Vec<usize>>,
+    /// Topics metadata reports as unknown.
+    unknown_topics: Mutex<Vec<String>>,
     connections: std::sync::atomic::AtomicUsize,
     /// How many more fetches go unanswered.
     silent_fetches: std::sync::atomic::AtomicUsize,
@@ -38,7 +43,20 @@ struct State {
     fetches: std::sync::atomic::AtomicUsize,
     /// The connections of unanswered fetches that the client has closed.
     closed: std::sync::atomic::AtomicUsize,
+    /// Scripted fetch responses, one popped per fetch when set.
+    scripted: Mutex<Option<VecDeque<FakeFetch>>>,
+    /// What the last ListOffsets latest answer is, when scripted.
+    latest: Mutex<Option<i64>>,
+    /// The fetch requests received: `(max_bytes, partition_max_bytes, fetch_offset)`.
+    requests: Mutex<Vec<(i32, i32, i64)>>,
     calls: mpsc::UnboundedSender<Call>,
+}
+
+/// One scripted fetch response: raw record batches and the aborted transactions listed.
+#[derive(Debug, Clone)]
+pub(crate) struct FakeFetch {
+    pub records: Bytes,
+    pub aborted: Vec<(i64, i64)>,
 }
 
 /// The requests [`FakeCluster::serve_all`] answered: the partitions each carried.
@@ -127,12 +145,16 @@ impl FakeCluster {
             ports: listeners.iter().map(|l| l.local_addr().unwrap().port()).collect(),
             leaders: Mutex::new((0..partitions).map(|p| p % brokers as i32).collect()),
             stalled: Default::default(),
+            unknown_topics: Mutex::new(Vec::new()),
             connections: Default::default(),
             silent_fetches: usize::MAX.into(),
             answered_fetches: usize::MAX.into(),
             end_error: Default::default(),
             fetches: Default::default(),
             closed: Default::default(),
+            scripted: Mutex::new(None),
+            latest: Mutex::new(None),
+            requests: Mutex::new(Vec::new()),
             calls: sender,
         });
         let accepting = listeners
@@ -196,8 +218,25 @@ impl FakeCluster {
         self.state.fetches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Serve the given fetches in order, one per fetch request, and answer ListOffsets
+    /// latest with `latest`. Existing fetch tests leave this unset.
+    pub fn script(&self, fetches: Vec<FakeFetch>, latest: i64) {
+        *self.state.scripted.lock().unwrap() = Some(fetches.into());
+        *self.state.latest.lock().unwrap() = Some(latest);
+    }
+
+    /// The fetch requests received, in order: `(max_bytes, partition_max_bytes, fetch_offset)`.
+    pub fn fetch_requests(&self) -> Vec<(i32, i32, i64)> {
+        self.state.requests.lock().unwrap().clone()
+    }
+
     pub fn set_leader(&self, partition: i32, broker: i32) {
         self.state.leaders.lock().unwrap()[partition as usize] = broker;
+    }
+
+    /// Metadata reports `topic` as unknown, so a source waits for it to exist.
+    pub fn unknown_topic(&self, topic: &str) {
+        self.state.unknown_topics.lock().unwrap().push(topic.to_string());
     }
 
     /// From now on `broker` takes metadata requests and never answers them.
@@ -285,7 +324,13 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
             }
             let header = RequestHeader::decode(&mut body, FetchRequest::header_version(version)).unwrap();
             let request = FetchRequest::decode(&mut body, version).unwrap();
-            let mut response = fetched(&request);
+            let asked = &request.topics[0].partitions[0];
+            state
+                .requests
+                .lock()
+                .unwrap()
+                .push((request.max_bytes, asked.partition_max_bytes, asked.fetch_offset));
+            let mut response = fetched(&state, &request);
             let data = &mut response.responses[0].partitions[0];
             if data.records.is_none() {
                 data.error_code = state.end_error.load(Relaxed);
@@ -298,7 +343,7 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
         } else if key == ListOffsetsRequest::KEY {
             let header = RequestHeader::decode(&mut body, ListOffsetsRequest::header_version(version)).unwrap();
             let request = ListOffsetsRequest::decode(&mut body, version).unwrap();
-            encode(header.correlation_id, version, &offsets(&request))
+            encode(header.correlation_id, version, &offsets(&state, &request))
         } else {
             assert_eq!(key, ProduceRequest::KEY, "no other request is served");
             let header = RequestHeader::decode(&mut body, ProduceRequest::header_version(version)).unwrap();
@@ -366,7 +411,18 @@ fn metadata(state: &State, request: &MetadataRequest) -> MetadataResponse {
         response.brokers.push(b);
     }
     let mut t = MetadataResponseTopic::default();
-    t.name = request.topics.as_ref().unwrap()[0].name.clone();
+    let requested = request.topics.as_ref().unwrap()[0].name.clone();
+    t.name = requested.clone();
+    if requested.is_some_and(|name| {
+        state
+            .unknown_topics
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|topic| topic == name.0.as_str())
+    }) {
+        t.error_code = kafka_protocol::ResponseError::UnknownTopicOrPartition.code();
+    }
     for (p, leader) in state.leaders.lock().unwrap().iter().enumerate() {
         let mut m = MetadataResponsePartition::default();
         m.partition_index = p as i32;
@@ -377,14 +433,35 @@ fn metadata(state: &State, request: &MetadataRequest) -> MetadataResponse {
     response
 }
 
-/// Two records at offsets 0 and 1, for a fetch from the start of them.
-fn fetched(request: &FetchRequest) -> FetchResponse {
+/// Two records at offsets 0 and 1, for a fetch from the start of them, or the next
+/// scripted fetch response when [`FakeCluster::script`] set one.
+fn fetched(state: &State, request: &FetchRequest) -> FetchResponse {
     let asked = &request.topics[0];
     let mut data = PartitionData::default();
     data.partition_index = asked.partitions[0].partition;
-    data.high_watermark = 2;
-    data.last_stable_offset = 2;
-    if asked.partitions[0].fetch_offset == 0 {
+    let latest = state.latest.lock().unwrap().unwrap_or(2);
+    data.high_watermark = latest;
+    data.last_stable_offset = latest;
+    let mut scripted = state.scripted.lock().unwrap();
+    if let Some(queue) = scripted.as_mut() {
+        if let Some(fetch) = queue.pop_front() {
+            data.records = Some(fetch.records);
+            if !fetch.aborted.is_empty() {
+                data.aborted_transactions = Some(
+                    fetch
+                        .aborted
+                        .iter()
+                        .map(|(producer_id, first_offset)| {
+                            let mut a = kafka_protocol::messages::fetch_response::AbortedTransaction::default();
+                            a.producer_id = ProducerId(*producer_id);
+                            a.first_offset = *first_offset;
+                            a
+                        })
+                        .collect(),
+                );
+            }
+        }
+    } else if asked.partitions[0].fetch_offset == 0 {
         let mut batch = BatchBuilder::new(usize::MAX);
         batch.append(0, None, Some(br#"{"k":"0"}"#));
         batch.append(0, None, Some(br#"{"k":"1"}"#));
@@ -398,12 +475,13 @@ fn fetched(request: &FetchRequest) -> FetchResponse {
     response
 }
 
-/// The partition's records run from offset 0 to offset 2.
-fn offsets(request: &ListOffsetsRequest) -> ListOffsetsResponse {
+/// The partition's records run from offset 0 to offset 2 (or the scripted latest).
+fn offsets(state: &State, request: &ListOffsetsRequest) -> ListOffsetsResponse {
     let asked = &request.topics[0];
     let mut partition = ListOffsetsPartitionResponse::default();
     partition.partition_index = asked.partitions[0].partition_index;
-    partition.offset = if asked.partitions[0].timestamp == -2 { 0 } else { 2 };
+    let latest = state.latest.lock().unwrap().unwrap_or(2);
+    partition.offset = if asked.partitions[0].timestamp == -2 { 0 } else { latest };
     let mut topic = ListOffsetsTopicResponse::default();
     topic.name = asked.name.clone();
     topic.partitions.push(partition);
@@ -419,4 +497,102 @@ fn encode<T: Encodable + HeaderVersion>(correlation: i32, version: i16, response
     header.encode(&mut out, T::header_version(version)).unwrap();
     response.encode(&mut out, version).unwrap();
     out
+}
+
+/// One compressed or uncompressed record batch from `values`, with offsets from
+/// `base_offset`; a repeated value shrinks well under compression.
+pub(crate) fn fake_batch(base_offset: i64, values: &[String], compression: Compression) -> Bytes {
+    let mut batch = BatchBuilder::new(usize::MAX);
+    for value in values {
+        batch.append(0, None, Some(value.as_bytes()));
+    }
+    let bytes = match BatchCompressor::new(compression) {
+        Some(mut compressor) => batch.close_with(&mut compressor).unwrap().bytes,
+        None => batch.close().bytes,
+    };
+    if base_offset == 0 {
+        return bytes;
+    }
+    let mut patched = bytes.to_vec();
+    patched[..8].copy_from_slice(&base_offset.to_be_bytes());
+    Bytes::from(patched)
+}
+
+/// A transactional data batch with offsets `first_offset + i`, for `producer_id`.
+pub(crate) fn transactional_batch_at(first_offset: i64, values: &[String], producer_id: i64) -> Bytes {
+    let records: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, value)| kafka_protocol::records::Record {
+            transactional: true,
+            control: false,
+            partition_leader_epoch: 0,
+            producer_id,
+            producer_epoch: 0,
+            timestamp_type: TimestampType::Creation,
+            offset: first_offset + i as i64,
+            sequence: (first_offset + i as i64) as i32,
+            timestamp: 0,
+            key: None,
+            value: Some(Bytes::from(value.clone())),
+            headers: Default::default(),
+            delete_horizon: false,
+        })
+        .collect();
+    encoded(&records)
+}
+
+fn encoded(records: &[kafka_protocol::records::Record]) -> Bytes {
+    let mut buf = BytesMut::new();
+    let options = RecordEncodeOptions {
+        version: 2,
+        compression: Compression::None,
+    };
+    RecordBatchEncoder::encode(&mut buf, records.iter(), &options).unwrap();
+    buf.freeze()
+}
+
+/// A plain record batch whose `values` have offsets `first_offset + i`.
+pub(crate) fn batch_at(first_offset: i64, values: &[String]) -> Bytes {
+    let records: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, value)| kafka_protocol::records::Record {
+            transactional: false,
+            control: false,
+            partition_leader_epoch: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            timestamp_type: TimestampType::Creation,
+            offset: first_offset + i as i64,
+            sequence: (first_offset + i as i64) as i32,
+            timestamp: 0,
+            key: None,
+            value: Some(Bytes::from(value.clone())),
+            headers: Default::default(),
+            delete_horizon: false,
+        })
+        .collect();
+    encoded(&records)
+}
+
+/// A one-record control batch at `offset`: an ABORT marker when `abort` is true, otherwise a
+/// COMMIT marker, for `producer_id`.
+pub(crate) fn control_at(offset: i64, producer_id: i64, abort: bool) -> Bytes {
+    let record = kafka_protocol::records::Record {
+        transactional: true,
+        control: true,
+        partition_leader_epoch: 0,
+        producer_id,
+        producer_epoch: 0,
+        timestamp_type: TimestampType::Creation,
+        offset,
+        sequence: offset as i32,
+        timestamp: 0,
+        key: Some(Bytes::from(vec![0, 0, 0, if abort { 0 } else { 1 }])),
+        value: Some(Bytes::from_static(&[0, 1, 0, 0])),
+        headers: Default::default(),
+        delete_horizon: false,
+    };
+    encoded(&[record])
 }

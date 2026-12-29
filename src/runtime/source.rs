@@ -114,6 +114,7 @@ impl SourceInstance {
                         self.wires.event(Event::Stopped);
                     }
                     Control::Shutdown => {
+                        run.report.largest_read_held = run.report.largest_read_held.max(self.source.peak_read_held());
                         for insert in &self.inserts {
                             if let Some(local) = &insert.local {
                                 run.report.largest_step_batch =
@@ -138,11 +139,11 @@ impl SourceInstance {
     }
 
     fn on_input(&mut self, incoming: Incoming, run: &mut Run) -> Result<()> {
-        let partition = incoming.partition;
-        if incoming.last {
-            self.source.taken(partition);
-        }
-        let Some(batch) = incoming.batch else {
+        let Incoming { partition, batch, held } = incoming;
+        // The rows are handed to this instance now, so they no longer count against the
+        // partition's read buffer.
+        drop(held);
+        let Some(batch) = batch else {
             // A reader ended its partition: every record of it was taken before, so the
             // instance's offset is at its end.
             if !self.source.partition_finished(partition) {

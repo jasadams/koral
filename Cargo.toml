@@ -1,6 +1,6 @@
 [package]
 name = "koral"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Koral: a simple streaming SQL engine"
 publish = false
