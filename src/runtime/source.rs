@@ -130,7 +130,7 @@ impl SourceInstance {
                         }
                         return Ok(run.report);
                     }
-                    Control::Reemit(_) | Control::Drain(_) => {
+                    Control::Drain(_) => {
                         bail!("a source instance was sent a keyed instance's control")
                     }
                 },
@@ -200,14 +200,7 @@ impl SourceInstance {
         let messages = match local {
             Some(local) => {
                 let changes = local.process(rows, &mut self.store)?;
-                emit(
-                    local,
-                    sink.as_deref(),
-                    &changes,
-                    &mut self.store,
-                    &mut run.report,
-                    &self.wires,
-                )?;
+                emit(sink.as_deref(), &changes, &mut run.report, &self.wires)?;
                 local.take_exported()
             }
             None => vec![Msg::Rows(rows)],
@@ -303,7 +296,6 @@ impl SourceInstance {
                     .report
                     .largest_window_checkpoint_bytes
                     .max(local.take_window_bytes());
-                local.forget_logged();
             }
         }
         let frozen = self.store.freeze(epoch);

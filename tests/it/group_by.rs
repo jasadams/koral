@@ -497,14 +497,16 @@ mod over_changes {
             assert_eq!(text(&out), ["a|1|1", "b|1|1", "c|1|1"]);
             let meta = pipeline.snapshot(&mut store).unwrap();
             store.checkpoint(&Default::default(), &meta).unwrap();
-            // b's row is unchanged (the same value, used twice), so it is not written.
+            // b's row is unchanged (the same value, used twice), but with one group in
+            // memory it was read back from the store after it left the cache and counts as
+            // not sent, so it repeats once.
             let out = pipeline
                 .process(
                     rows(&[("a", 2, 2 * MIN), ("a", 2, 2 * MIN), ("b", 1, 2 * MIN)]),
                     &mut store,
                 )
                 .unwrap();
-            assert_eq!(text(&out), ["a|2,1|2"]);
+            assert_eq!(text(&out), ["a|2,1|2", "b|1|1"]);
             let meta = pipeline.snapshot(&mut store).unwrap();
             store.checkpoint(&Default::default(), &meta).unwrap();
             // After the last checkpoint, then the process stops: not kept.
@@ -1274,7 +1276,7 @@ async fn state_stored_in_the_previous_format_is_refused() {
     assert_refused(dir.path()).await;
 }
 
-/// A group's stored bytes: the time it was evaluated as of, when it is next due, the row last sent, then each
+/// A group's stored bytes: the time it was evaluated as of, when it is next due, the row last in its result, then each
 /// aggregate's state, all fixed-width numbers, big-endian (a native state is two `u64`s:
 /// the value, then the count).
 #[tokio::test]

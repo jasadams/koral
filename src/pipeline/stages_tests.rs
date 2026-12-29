@@ -615,16 +615,27 @@ async fn one_side_s_message_alone_is_joined_without_the_other() {
              INSERT INTO totals SELECT {select};"
         )
     };
-    // The query, and what the join writes after the first of the two messages when that is
-    // the left side's. The right side's alone writes nothing: there is no row without the
-    // left's.
-    for (not_null, select, left_alone) in [
-        ("", "l.k, l.n, r.s FROM l LEFT JOIN r ON r.k = l.k", Some("a|1|NULL")),
-        (" NOT NULL", "l.k, l.n, r.s FROM l INNER JOIN r ON r.k = l.k", None),
+    // The query, what the join writes after the first of the two messages when that is
+    // the left side's, and when it is the right side's. A key whose first combined result
+    // in a run is not in the result is written as a delete (shown with "-").
+    for (not_null, select, left_alone, right_alone) in [
+        (
+            "",
+            "l.k, l.n, r.s FROM l LEFT JOIN r ON r.k = l.k",
+            Some("a|1|NULL"),
+            Some("-a|NULL|5"),
+        ),
+        (
+            " NOT NULL",
+            "l.k, l.n, r.s FROM l INNER JOIN r ON r.k = l.k",
+            Some("-a|1|NULL"),
+            Some("-a|NULL|5"),
+        ),
         (
             " NOT NULL",
             "l.k, l.n, COALESCE(r.s, 0) FROM l LEFT JOIN r ON r.k = l.k",
             Some("a|1|0"),
+            Some("-a|NULL|5"),
         ),
     ] {
         for order in [[0, 1], [1, 0]] {
@@ -648,7 +659,7 @@ async fn one_side_s_message_alone_is_joined_without_the_other() {
                 .collect();
             let first = match order {
                 [0, 1] => left_alone,
-                _ => None,
+                _ => right_alone,
             };
             assert_eq!(out[0], first.into_iter().collect::<Vec<_>>(), "{select}, {order:?}");
             assert_eq!(out[1], ["a|1|5"], "{select}, {order:?}");
@@ -656,10 +667,10 @@ async fn one_side_s_message_alone_is_joined_without_the_other() {
     }
 }
 
-/// Each row as text, its columns joined by '|'.
+/// Each row as text, its columns joined by '|'; a deleted key's row starts with "-".
 fn text(changes: Vec<Changes>) -> Vec<String> {
     let mut out = Vec::new();
-    for Changes { batch, .. } in changes {
+    for Changes { batch, deleted } in changes {
         let columns: Vec<_> = batch
             .columns()
             .iter()
@@ -673,7 +684,8 @@ fn text(changes: Vec<Changes>) -> Vec<String> {
                     if c.is_null(row) { "NULL" } else { c.value(row) }
                 })
                 .collect();
-            out.push(values.join("|"));
+            let deleted = deleted.as_ref().is_some_and(|d| d.value(row));
+            out.push(format!("{}{}", if deleted { "-" } else { "" }, values.join("|")));
         }
     }
     out

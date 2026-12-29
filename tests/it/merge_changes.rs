@@ -261,6 +261,58 @@ async fn the_target_is_the_same_whatever_the_batching_cache_or_restarts() {
 }
 
 #[tokio::test]
+async fn a_merge_that_counts_each_change_advances_once_per_real_change_whatever_the_cache_or_a_restart() {
+    let script = format!(
+        "{SOURCE}
+         CREATE TABLE out (k STRING, n BIGINT)
+           WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json');
+         CREATE STATE TABLE snap (k STRING, n BIGINT, total BIGINT, PRIMARY KEY (k));
+         CREATE VIEW cur AS SELECT k, MAX(v) AS n FROM events GROUP BY k;
+         CREATE VIEW applied AS MERGE INTO snap AS t USING cur AS s ON t.k = s.k
+           WHEN MATCHED THEN UPDATE SET n = t.n + 1
+           WHEN NOT MATCHED THEN INSERT (k, n, total) VALUES (s.k, 1, 0)
+           RETURNING source AS source, old AS old, new AS new, action AS action;
+         INSERT INTO out SELECT r.source.k, r.new.n FROM applied r;"
+    );
+    // Each batch's events; a value below the key's maximum leaves its result unchanged.
+    let batches: &[&[(&str, i64, i64)]] = &[
+        &[("a", 5, MIN), ("b", 2, MIN)],
+        &[("a", 3, 2 * MIN), ("b", 7, 2 * MIN), ("c", 1, 2 * MIN)],
+        &[("a", 9, 3 * MIN), ("b", 7, 3 * MIN), ("c", 1, 3 * MIN)],
+        &[("a", 9, 4 * MIN), ("b", 8, 4 * MIN), ("c", 0, 4 * MIN)],
+    ];
+    // The number of real changes of each key's row: its first value, then each new
+    // maximum. Each is one MERGE application, so `n = t.n + 1` ends at that count.
+    let expected: BTreeMap<String, Vec<String>> = [
+        ("a".to_string(), vec!["a".to_string(), "2".to_string(), "0".to_string()]),
+        ("b".to_string(), vec!["b".to_string(), "3".to_string(), "0".to_string()]),
+        ("c".to_string(), vec!["c".to_string(), "1".to_string(), "0".to_string()]),
+    ]
+    .into_iter()
+    .collect();
+    for cache in [0, koral::group::CACHE_GROUPS] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        let mut first = pipeline(&script).await.unwrap();
+        first.set_group_cache(cache);
+        for (b, batch) in batches.iter().enumerate() {
+            first.process(rows(batch), &mut store).unwrap();
+            if b == 1 {
+                // A clean restart in the middle: checkpoint, then continue in a new run.
+                let meta = first.snapshot(&mut store).unwrap();
+                store.checkpoint(&Default::default(), &meta).unwrap();
+                first = crate::windows::pipeline(&script).await.unwrap();
+                first.set_group_cache(cache);
+                first.restore(&store).unwrap();
+            }
+        }
+        let meta = first.snapshot(&mut store).unwrap();
+        store.checkpoint(&Default::default(), &meta).unwrap();
+        assert_eq!(target(&store), expected, "cache {cache}");
+    }
+}
+
+#[tokio::test]
 async fn a_replayed_change_gives_the_action_it_gave_the_first_time() {
     let script = script(JOINED);
     let dir = tempfile::tempdir().unwrap();
@@ -807,34 +859,6 @@ mod profiles {
             .collect()
     }
 
-    /// Each user's rows with the rewrites of a row left out: after a crash the restart
-    /// sends the MERGE the rows the checkpoint holds for the users the crashed run wrote,
-    /// so a user whose row the target already holds gets an update from a row to itself.
-    /// Returns the users that had one.
-    fn without_rewrites(
-        written: BTreeMap<String, Vec<Transition>>,
-        model: &BTreeMap<String, Vec<Transition>>,
-    ) -> (BTreeMap<String, Vec<Transition>>, Vec<String>) {
-        let mut rewritten = Vec::new();
-        let rows = written
-            .into_iter()
-            .map(|(u, rows)| {
-                let rows = rows
-                    .into_iter()
-                    .filter(|t| {
-                        let rewrite = t.old.as_ref() == Some(&t.new) && !model[&u].contains(t);
-                        if rewrite {
-                            rewritten.push(u.clone());
-                        }
-                        !rewrite
-                    })
-                    .collect();
-                (u, rows)
-            })
-            .collect();
-        (rows, rewritten)
-    }
-
     #[tokio::test]
     async fn the_snapshot_and_its_creates_and_updates_match_the_model() {
         let waves = waves();
@@ -853,7 +877,8 @@ mod profiles {
             }
             stop.send(true).unwrap();
             running.await.unwrap().unwrap();
-            assert_eq!(written(&client, &output).await, model.transitions, "cache {cache}");
+            let rows = written(&client, &output).await;
+            assert_eq!(rows, model.transitions, "cache {cache}");
             assert_eq!(snapshot(dir.path()), model.table, "cache {cache}");
         }
     }
@@ -893,38 +918,22 @@ mod profiles {
             running.abort();
             let _ = running.await;
 
-            // The restart sets the sink to the checkpoint's rows for what the fifth wave
-            // wrote (the MERGE gets those rows again), then reads the fifth again (the
-            // marker's row is written twice, and once more for the restart), then the
-            // rest, a wave at a time. The next wave waits for the replayed row, the marker's
-            // seventh: six are there as soon as the restart has sent the checkpoint's row,
-            // and a wave produced then can be read in one batch with the fifth.
+            // The restart reads the fifth again, writing the marker's row once more
+            // (the marker's sixth), then the rest, a wave at a time. The next wave waits
+            // for the replayed row, so it is read after the fifth.
             let (stop, running) = start(&script, dir.path(), 300, cache).await;
-            until_marker(&client, &output, 7).await;
+            until_marker(&client, &output, 6).await;
             for (w, wave) in waves[5..].iter().enumerate() {
                 produce(&client, &input, wave).await;
-                until_marker(&client, &output, 8 + w).await;
+                until_marker(&client, &output, 7 + w).await;
             }
             stop.send(true).unwrap();
             running.await.unwrap().unwrap();
 
             let rows = written(&client, &output).await;
-            assert_eq!(
-                rows[MARKER].len(),
-                waves.len() + 2,
-                "only the fifth wave is replayed, after the marker's checkpoint row"
-            );
-            let (rows, rewritten) = without_rewrites(rows, &model.transitions);
+            assert_eq!(rows[MARKER].len(), waves.len() + 1, "only the fifth wave is replayed");
             assert_eq!(without_replays(rows), model.transitions, "cache {cache}");
             assert_eq!(snapshot(dir.path()), model.table, "cache {cache}");
-            // Only users the fifth wave touched are rewritten (a user it removed from the
-            // result is not a transition, but its key was written).
-            for u in &rewritten {
-                assert!(
-                    waves[4].iter().any(|e| &e.u == u),
-                    "{u} was rewritten without being touched by the fifth wave"
-                );
-            }
         }
     }
     /// The profile shape at one and four cores: the join's page_counts side runs in the

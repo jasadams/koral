@@ -28,8 +28,6 @@ pub(crate) struct Dataflow {
     pub cancel: CancelSwitch,
     pub events: UnboundedReceiver<Event>,
     pub sinks: Vec<Arc<KafkaSink>>,
-    /// The keys the crashed run logged, for the instance that holds their INSERT's last stage.
-    pub reemit: BTreeMap<usize, Vec<Vec<u8>>>,
     /// The watermark each keyed instance drains to.
     pub drain: BTreeMap<usize, Option<i64>>,
     pub store: Arc<Store>,
@@ -38,8 +36,8 @@ pub(crate) struct Dataflow {
     /// The number of instances the stages of this run use, stored with each checkpoint
     /// so a restart knows what parallelism the stored state was written at.
     pub parallelism: usize,
-    /// Start-up recovery only: re-emit, drain, checkpoint once with no input read, and
-    /// stop, so the job can then rebuild at the wanted parallelism.
+    /// Start-up recovery only: drain, checkpoint once with no input read, and stop, so the
+    /// job can then rebuild at the wanted parallelism.
     pub recover_only: bool,
     /// The test hook (see [`crate::JobConfig::hook`]).
     pub hook: Option<fn(&str) -> Result<()>>,
@@ -98,7 +96,6 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
         cancel,
         events,
         sinks,
-        reemit,
         drain,
         store,
         flags,
@@ -152,7 +149,6 @@ pub(crate) async fn run_dataflow(flow: Dataflow, mut stop: watch::Receiver<bool>
             },
             &mut stop,
             &mut running,
-            reemit,
             drain,
         )
         .await;
@@ -264,21 +260,6 @@ impl Coordinator {
         }
     }
 
-    /// Wait for `count` events of one start-up phase. Others that arrive meanwhile (work
-    /// that a later checkpoint must record) are not phase events.
-    async fn wait_for(&mut self, count: usize, phase: fn(&Event) -> bool) -> Result<()> {
-        let mut seen = 0;
-        while seen < count {
-            let event = self.next().await?;
-            if phase(&event) {
-                seen += 1;
-            } else if !matches!(event, Event::Dirty | Event::Early | Event::CaughtUp) {
-                bail!("an instance reported before it was asked to");
-            }
-        }
-        Ok(())
-    }
-
     /// Wait for every instance to exit; returns the first error one of them reported.
     async fn wait_for_exits(&mut self) -> Option<anyhow::Error> {
         let mut cause = None;
@@ -302,7 +283,6 @@ impl Coordinator {
         job: &Drive<'_>,
         stop: &mut watch::Receiver<bool>,
         running: &mut Running,
-        mut reemit: BTreeMap<usize, Vec<Vec<u8>>>,
         drain: BTreeMap<usize, Option<i64>>,
     ) -> Result<JobReport> {
         let Drive {
@@ -311,20 +291,7 @@ impl Coordinator {
             interval,
             hook,
         } = *job;
-        // Phase 1: the instances that hold a stage that wrote keys the crashed run logged
-        // send the sink those rows again, and flush.
-        for id in self.keyed_ids.clone() {
-            self.send(id, Control::Reemit(reemit.remove(&id).unwrap_or_default()))?;
-        }
-        self.wait_for(self.keyed_ids.len(), |event| matches!(event, Event::Reemitted))
-            .await?;
-        // Every log goes, valid keys or not: this run starts fresh files, and never
-        // appends after the bad tail of a crashed run's.
-        let clearing = store.clone();
-        tokio::task::spawn_blocking(move || clearing.clear_written())
-            .await
-            .map_err(|e| anyhow!("removing the logs failed: {e}"))??;
-        // Phase 2: a checkpoint may have left a step unfinished: each instance finishes it
+        // Phase 1: a checkpoint may have left a step unfinished: each instance finishes it
         // before any input is read. It may checkpoint meanwhile, as a step does at any time.
         for id in self.keyed_ids.clone() {
             self.send(id, Control::Drain(drain.get(&id).copied().flatten()))?;
@@ -353,7 +320,7 @@ impl Coordinator {
         // whether it holds input each had read ahead.
         let mut committing_parked: Vec<(String, bool)> = Vec::new();
         loop {
-            // Phase 3: read. A recovery-only run that has drained asks for its closing
+            // Phase 2: read. A recovery-only run that has drained asks for its closing
             // checkpoint instead of reading input.
             if !started && drained == self.keyed_ids.len() {
                 if self.recover_only {
@@ -470,7 +437,6 @@ impl Coordinator {
                             self.send(id, Control::Resume)?;
                         }
                     }
-                    Event::Reemitted => bail!("an instance re-emitted twice"),
                     Event::Exited(..) => unreachable!("next() handles exits"),
                 },
                 result = async {
@@ -512,7 +478,7 @@ impl Coordinator {
                 _ = tokio::time::sleep(wait) => {}
             }
         }
-        // Phase 4: every checkpoint is committed: the instances leave.
+        // Phase 3: every checkpoint is committed: the instances leave.
         for id in 0..self.controls.len() {
             self.send(id, Control::Shutdown)?;
         }
@@ -539,11 +505,6 @@ impl Coordinator {
                     report
                         .keyed_written
                         .insert(self.names[*id].clone(), instance.rows_written);
-                }
-                if instance.rows_reemitted > 0 {
-                    report
-                        .keyed_reemitted
-                        .insert(self.names[*id].clone(), instance.rows_reemitted);
                 }
             }
             report.rows_read += instance.rows_read;
@@ -731,7 +692,7 @@ mod tests {
         let (events, heard) = tokio::sync::mpsc::unbounded_channel();
         let (source, source_controls) = crossbeam_channel::unbounded();
         let (keyed, keyed_controls) = crossbeam_channel::unbounded();
-        let mut parts = [store.part("source"), store.part("keyed")];
+        let mut parts = [store.part(), store.part()];
         let instances = std::thread::spawn(move || {
             let mut told = [Vec::new(), Vec::new()];
             let receivers = [source_controls, keyed_controls];
@@ -745,7 +706,6 @@ mod tests {
                 let id = operation.index();
                 let control = operation.recv(&receivers[id]).expect("the coordinator is there");
                 let (name, event) = match control {
-                    Control::Reemit(_) => ("reemit".to_string(), Some(Event::Reemitted)),
                     Control::Drain(_) => ("drain".to_string(), Some(Event::Drained)),
                     Control::Start => ("start".to_string(), None),
                     Control::Stop => ("stop".to_string(), Some(Event::Stopped)),
@@ -807,7 +767,7 @@ mod tests {
             hook: None,
         };
         coordinator
-            .drive(&job, &mut stopped, &mut running, BTreeMap::new(), BTreeMap::new())
+            .drive(&job, &mut stopped, &mut running, BTreeMap::new())
             .await
             .unwrap();
         running.join();
@@ -821,7 +781,7 @@ mod tests {
     async fn a_stopped_job_commits_a_checkpoint_before_it_shuts_down_though_nothing_is_marked() {
         let [source, keyed] = controls_of_a_job_stopped_as_it_starts(false).await;
         assert_eq!(source, ["start", "stop", "trigger 1", "complete 1", "shutdown"]);
-        assert_eq!(keyed, ["reemit", "drain", "trigger 1", "complete 1", "shutdown"]);
+        assert_eq!(keyed, ["drain", "trigger 1", "complete 1", "shutdown"]);
     }
 
     /// A checkpoint triggered before the sources stopped is not the one that closes the
@@ -832,7 +792,6 @@ mod tests {
         assert_eq!(
             keyed,
             [
-                "reemit",
                 "drain",
                 "trigger 1",
                 "complete 1",

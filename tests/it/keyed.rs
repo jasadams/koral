@@ -1,4 +1,4 @@
-//! Keyed stages on every core: exactness per key, rescaling, the switch phase, logged-key
+//! Keyed stages on every core: exactness per key, rescaling, the switch phase,
 //! routing and the checks a restart makes on stored instance watermarks (KOR-86).
 //!
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
@@ -34,10 +34,15 @@ async fn run_at(
 
 /// The last row per key of a keyed sink (a delete removes its key), reading partition 0.
 pub(crate) async fn keyed_sink(client: &Client, topic: &str) -> BTreeMap<String, Value> {
+    keyed_sink_from(client, topic, 0).await
+}
+
+/// The last row per key of a keyed sink among the records from `start` on.
+pub(crate) async fn keyed_sink_from(client: &Client, topic: &str, start: i64) -> BTreeMap<String, Value> {
     client.partitions(topic, true).await.unwrap();
     let end = client.resolve_offset(topic, 0, StartOffset::Latest).await.unwrap();
     let mut out = BTreeMap::new();
-    let mut offset = 0;
+    let mut offset = start;
     while offset < end {
         let fetched = client
             .fetch(topic, 0, offset, 1 << 20, Duration::from_millis(200))
@@ -762,89 +767,6 @@ async fn a_checkpoint_stores_one_highest_arrival_counter() {
         !keys.iter().any(|k| k.starts_with("window/0.0/1/arrivals/")),
         "{keys:?}"
     );
-}
-
-#[tokio::test]
-async fn a_reemitted_key_reaches_its_owner_at_four_after_a_restart_from_two() {
-    let client = Client::new(&broker());
-    let input = topic("events");
-    create_topic(&input, 1).await;
-    let output = topic("out");
-    create_topic(&output, 1).await;
-    let rows = wave(0, 120);
-    produce_json(&client, &input, &rows).await;
-    let dir = tempfile::tempdir().unwrap();
-    let script = count_job(&input, &output, false);
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let job = koral::plan(&script).await.unwrap();
-    let settings = config_at(dir.path(), 2, 3_600_000);
-    let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
-    // Wait until every key's row was written and logged, before any checkpoint.
-    let started = std::time::Instant::now();
-    while keyed_sink(&client, &output).await.len() < 37 {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the first run did not write its keys"
-        );
-        assert!(!running.is_finished(), "the first run ended");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    running.abort();
-    let _ = running.await;
-    let _ = stop.send(true);
-    let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap();
-    assert_eq!(logged.len(), 37, "all keys were logged before the checkpoint");
-
-    // Restart at four cores: each logged key is re-emitted by the instance owning its key
-    // group, before input is read again.
-    let expected = {
-        use datafusion::common::ScalarValue;
-        let mut counts = [0usize; 4];
-        for i in 0..37usize {
-            let key = format!("k{i:03}");
-            let group = koral::keygroup::key_group(&[ScalarValue::Utf8(Some(key))]).unwrap();
-            counts[koral::keygroup::owner(group, 4)] += 1;
-        }
-        counts
-    };
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let job = koral::plan(&script).await.unwrap();
-    let settings = config_at(dir.path(), 4, 3_600_000);
-    let running = tokio::spawn(async move { koral::run(job, &settings, stopped).await });
-    let started = std::time::Instant::now();
-    loop {
-        let records = client.resolve_offset(&output, 0, StartOffset::Latest).await.unwrap();
-        // The re-emit first sends the checkpoint's rows (deletes for a crash before the
-        // first checkpoint), then the replay writes the rows inserted again; wait for
-        // both, not for the record count alone.
-        if records >= 37 * 2 && keyed_sink(&client, &output).await.len() == 37 {
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "the restart did not finish replay"
-        );
-        assert!(!running.is_finished(), "the restart ended early");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    stop.send(true).unwrap();
-    let report = tokio::time::timeout(Duration::from_secs(60), running)
-        .await
-        .expect("the restart stops")
-        .unwrap()
-        .unwrap();
-    let mut got = [0usize; 4];
-    for (name, count) in &report.keyed_reemitted {
-        let owner = name
-            .rsplit('@')
-            .next()
-            .and_then(|tail| tail.parse::<usize>().ok())
-            .unwrap_or_else(|| panic!("a keyed instance's name names its index: {name}"));
-        assert!(owner < 4, "{name}");
-        got[owner] += *count as usize;
-    }
-    assert_eq!(got, expected, "each logged key went to the owner of its key group at 4");
-    assert_eq!(keyed_sink(&client, &output).await.len(), 37);
 }
 
 static LOG_BUF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -2181,8 +2103,8 @@ static BLOCK_BATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Stop at the first batch a source takes, after re-emit and before any input is
-/// processed, until the test releases it.
+/// Stop at the first batch a source takes, before any input is processed, until the
+/// test releases it.
 fn pause_before_input(point: &str) -> anyhow::Result<()> {
     if point == "batch" && BLOCK_BATCH.swap(false, std::sync::atomic::Ordering::SeqCst) {
         PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2327,7 +2249,7 @@ async fn a_kill_test_with_split_group_by_and_merge_from_join_alternates_four_and
     running.await.unwrap().unwrap();
 
     // Wave 1 written at four cores, then the job is killed (SIGKILL) without checkpointing:
-    // its keys are logged and the checkpoint still holds wave 0.
+    // the checkpoint still holds wave 0.
     produce_json(&client, &input, &kill_wave(2)).await;
     let mut running_child = child(4);
     wait_target(&client, &output, &target_model(2)).await;
@@ -2336,14 +2258,8 @@ async fn a_kill_test_with_split_group_by_and_merge_from_join_alternates_four_and
     running_child.wait().expect("wait for the killed process");
     let checkpoint = snapshot_rows(dir.path());
     assert_eq!(checkpoint, target_model(1), "the checkpoint holds wave 0");
-    assert_eq!(
-        StateStore::open(dir.path()).unwrap().written("0.0").unwrap().len(),
-        20,
-        "wave 1's keys were logged"
-    );
 
-    // Restart at two cores: before input is read, each logged key's row is the
-    // checkpoint's. Then let the replay finish and stop cleanly at two cores.
+    // Restart at two cores: let the replay finish and stop cleanly at two cores.
     BLOCK_BATCH.store(true, std::sync::atomic::Ordering::SeqCst);
     PAUSED.store(false, std::sync::atomic::Ordering::SeqCst);
     RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2356,12 +2272,6 @@ async fn a_kill_test_with_split_group_by_and_merge_from_join_alternates_four_and
         );
         assert!(!running.is_finished(), "the restart ended early");
         tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let replayed = last_stream(&client, &output).await;
-    for (k, row) in &checkpoint {
-        let got = &replayed[k];
-        assert_eq!(got["n"], row["n"], "{k}: re-emitted before input was read");
-        assert_eq!(got["total"], row["total"], "{k}: re-emitted before input was read");
     }
     RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
     wait_target(&client, &output, &target_model(2)).await;
@@ -2395,12 +2305,6 @@ async fn a_kill_test_with_split_group_by_and_merge_from_join_alternates_four_and
         );
         assert!(!running.is_finished(), "the restart ended early");
         tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let replayed = last_stream(&client, &output).await;
-    for (k, row) in &checkpoint {
-        let got = &replayed[k];
-        assert_eq!(got["n"], row["n"], "{k}: re-emitted before input was read");
-        assert_eq!(got["total"], row["total"], "{k}: re-emitted before input was read");
     }
     RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
     wait_target(&client, &output, &target_model(3)).await;

@@ -295,15 +295,6 @@ impl Pipeline {
         self.head().router_at_start()
     }
 
-    /// The key groups of logged result keys, when the last stage's logged keys are
-    /// exactly its own GROUP BY key and so can be routed by key group.
-    pub(crate) fn logged_key_groups(&self, keys: &[Vec<u8>]) -> Result<Option<Vec<usize>>> {
-        if let Some(join) = &self.stages[0].join {
-            return Ok(Some(join.key_groups(keys)?));
-        }
-        self.stages.last().expect("a stage").logged_key_groups(keys)
-    }
-
     /// Nanoseconds this stage spent filling its timer buffers when restored.
     pub(crate) fn restore_scan_nanos(&self) -> u64 {
         self.every_stage().map(Stage::restore_scan_nanos).sum()
@@ -466,14 +457,6 @@ impl Pipeline {
         })
     }
 
-    pub(crate) fn chunk_keys(&self) -> usize {
-        self.head().chunk_keys
-    }
-
-    pub fn query(&self) -> &str {
-        self.head().query()
-    }
-
     pub fn definition_keys(&self) -> Vec<String> {
         self.head().definition_keys()
     }
@@ -514,28 +497,6 @@ impl Pipeline {
 
     pub fn largest_step_batch(&self) -> usize {
         self.every_stage().map(Stage::largest_step_batch).max().unwrap_or(0)
-    }
-
-    /// The keys written to the sink (or applied by the MERGE) since the last call.
-    pub fn take_written(&mut self) -> Vec<Vec<u8>> {
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        for stage in self.every_stage_mut() {
-            keys.extend(stage.take_written());
-        }
-        keys.sort();
-        keys.dedup();
-        keys
-    }
-
-    /// Log, durably, those of `keys` not yet logged since the last checkpoint, before their
-    /// rows are sent. Returns how many were new.
-    pub fn log_written(&mut self, store: &mut StateStore, keys: Vec<Vec<u8>>) -> Result<usize> {
-        self.stages[0].log_written(store, keys)
-    }
-
-    /// A checkpoint cleared the log: no key is logged any more.
-    pub fn forget_logged(&mut self) {
-        self.stages[0].forget_logged();
     }
 
     /// Write every operator's changed state into `store` and return the meta values to
@@ -906,24 +867,6 @@ impl Pipeline {
             }
         }
         Ok(Some(out))
-    }
-
-    /// The rows of `keys` as the last checkpoint holds them, for the sink, in chunks of the
-    /// same size a step uses. Called before any input is processed, with the state
-    /// restored, for the keys the crashed run may have written.
-    pub fn reemit<'a>(&'a mut self, keys: Vec<Vec<u8>>, store: &'a mut StateStore) -> Result<Step<'a>> {
-        Ok(Step {
-            pipeline: self,
-            store,
-            kind: Kind::Reemit { keys, at: 0 },
-        })
-    }
-
-    /// The rows of one chunk of a re-emit: the terminal GROUP BY, which holds the keys'
-    /// rows, is in the last stage (or the join stage).
-    pub(crate) fn reemit_chunk(&mut self, keys: &[Vec<u8>], store: &mut StateStore) -> Result<Vec<Changes>> {
-        let last = self.stages.len() - 1;
-        self.stages[last].reemit_chunk(keys, store)
     }
 
     /// The pipeline cut into one pipeline per stage, each to run on a thread of its own

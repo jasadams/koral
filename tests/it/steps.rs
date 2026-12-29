@@ -2,8 +2,8 @@
 //! `STEP_CHUNK_KEYS`. These tests run real jobs against a broker and check that no batch a
 //! step hands to its sink or to the operators after it holds more than one chunk's keys,
 //! that the rows a job writes are the rows the same job writes with its chunk size above
-//! its key count, and that a crash part-way through a step's chunks re-emits the logged
-//! keys in chunks and ends with the same rows.
+//! its key count, and that a crash part-way through a step's chunks replays to the same
+//! rows as an uninterrupted run.
 
 use crate::kafka::{broker, create_topic, read_all, topic};
 use bytes::Bytes;
@@ -20,7 +20,7 @@ const MIN: i64 = 60_000;
 const D0: i64 = 1_796_860_800_000;
 /// The keys the calendar and session jobs change at one step.
 const KEYS: usize = 100_000;
-/// The keys the crash test's job has: more than one chunk's, so its re-emit uses several.
+/// The keys the crash test's job has: more than one chunk's, so its step uses several chunks.
 const CRASH_KEYS: usize = 30_000;
 /// The chunk size a test may set above the work a step has due: the same job, as one batch.
 const ONE_BATCH: usize = 1_000_000;
@@ -369,10 +369,10 @@ async fn until_rows_while(
     panic!("{output} never reached {rows} rows");
 }
 
-/// A job killed after its log holds more than a chunk's keys re-emits them in chunks on
-/// restart, and its final rows are an uninterrupted run's.
+/// A job killed after a wave larger than a chunk is replayed on restart, and its final
+/// rows are an uninterrupted run's.
 #[tokio::test]
-async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
+async fn a_crash_after_a_wave_replays_and_ends_with_the_same_rows() {
     let client = Client::new(&broker());
     let (input, updates) = (topic("events"), topic("updates"));
     create_topic(&input, 1).await;
@@ -382,7 +382,7 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
     let settings = config(dir.path(), 24 * 3_600_000, STEP_CHUNK_KEYS);
 
     // The first wave is written, then the job stops cleanly and checkpoints: the
-    // checkpoint holds every key's row, so the restart's re-emit writes rows for them.
+    // checkpoint holds every key's row.
     produce(&client, &input, &events(0, keys, D0 + HOUR)).await;
     let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
     let (stop1, stopped1) = tokio::sync::watch::channel(false);
@@ -393,8 +393,7 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
     let first = running.await.unwrap().unwrap();
     assert!(first.checkpoints > 0, "the clean stop checkpointed: {first:?}");
 
-    // A second wave of the same keys is read after that checkpoint and before any other:
-    // each key's row in the checkpoint, and its key in the log.
+    // A second wave of the same keys is read after that checkpoint and before any other.
     produce(&client, &input, &events(0, keys, D0 + 2 * HOUR)).await;
     let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
     let (stop2, stopped2) = tokio::sync::watch::channel(false);
@@ -404,24 +403,16 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
     running.abort();
     let _ = running.await;
     let _ = stop2.send(true);
-    let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap();
-    assert!(
-        logged.len() > STEP_CHUNK_KEYS,
-        "the log holds {} keys, not more than one chunk's",
-        logged.len()
-    );
 
-    // The restart writes the checkpoint's row for every logged key in chunks, replays the
-    // second wave, and then the tick moves the watermark a day on and changes every key
-    // at one step.
+    // The restart replays the second wave, and then the tick moves the watermark a day on
+    // and changes every key at one step.
     produce(&client, &input, &[tick(D0 + DAY + 3 * HOUR)]).await;
     let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
     let (stop3, stopped3) = tokio::sync::watch::channel(false);
     let third = settings.clone();
     let mut restart = tokio::spawn(async move { koral::run(job, &third, stopped3).await });
-    // The first wave's inserts, the second's updates, the re-emit, the replay and the
-    // step.
-    until_rows_while(&client, &updates, 5 * keys as i64, &mut restart).await;
+    // The first wave's inserts, the second's updates, the replay and the step.
+    until_rows_while(&client, &updates, 4 * keys as i64, &mut restart).await;
     let _ = stop3.send(true);
     let restart = match restart.await.unwrap() {
         Ok(report) => report,
@@ -458,10 +449,6 @@ async fn a_crash_mid_step_re_emits_its_logged_keys_in_chunks() {
         keyed_table(&client, &updates).await,
         keyed_table(&client, &again_updates).await,
         "every key's final row"
-    );
-    assert!(
-        StateStore::open(dir.path()).unwrap().written("0.0").unwrap().is_empty(),
-        "the checkpoint cleared the log"
     );
 }
 
@@ -570,10 +557,11 @@ fn unchanged_day_job(input: &str, updates: &str) -> String {
     )
 }
 
-/// A step whose due keys re-evaluate to the rows they already have still returns its
-/// chunks (which carry no rows), so the job checkpoints between them and bounds memory.
+/// A day's step over more keys than the cache holds: the MERGE gets no row when every
+/// key's result is unchanged, and the step still checkpoints between its chunks and
+/// bounds memory.
 #[tokio::test]
-async fn a_step_with_empty_chunks_still_checkpoints_and_bounds_memory() {
+async fn a_day_step_over_more_keys_than_the_cache_still_checkpoints_and_bounds_memory() {
     let client = Client::new(&broker());
     let (input, updates) = (topic("events"), topic("updates"));
     create_topic(&input, 1).await;
@@ -587,14 +575,12 @@ async fn a_step_with_empty_chunks_still_checkpoints_and_bounds_memory() {
     produce(&client, &input, &events(0, KEYS, D0 + HOUR)).await;
     let (stop, mut running) = start_unbounded(&script, dir.path(), CACHE).await;
     until_rows_while(&client, &updates, KEYS as i64, &mut running).await;
-    stop.send(true).unwrap();
-    running.await.unwrap().unwrap();
 
-    // The next day's rollover changes each page's day count, so every user's group is
-    // re-evaluated; the row it selects stays the same, so each chunk is empty and the
-    // cache rule still checkpoints after it.
+    // In the same run, the next day's rollover changes each page's day count, so every
+    // user's group is re-evaluated; the row it selects stays the same, so the MERGE gets
+    // no row, while the cache rule still checkpoints between chunks.
     produce(&client, &input, &[tick(D0 + DAY + 2 * HOUR)]).await;
-    let (stop, running) = start_unbounded(&script, dir.path(), CACHE).await;
+    // Let the day's step run and checkpoint (the store is locked while the job runs).
     for _ in 0..600 {
         if running.is_finished() {
             break;
@@ -604,7 +590,10 @@ async fn a_step_with_empty_chunks_still_checkpoints_and_bounds_memory() {
     stop.send(true).unwrap();
     let day = running.await.unwrap().unwrap();
     eprintln!("the largest stored input: {} rows", day.largest_stash);
-    assert_eq!(day.rows_written, 0, "the day's step changed no user: {day:?}");
+    assert_eq!(
+        day.rows_written, KEYS as u64,
+        "only the inserts: the day's step has no real change for the MERGE: {day:?}"
+    );
     assert!(
         day.checkpoints >= 2,
         "the step committed {} checkpoints between its three chunks: {day:?}",
@@ -617,18 +606,18 @@ async fn a_step_with_empty_chunks_still_checkpoints_and_bounds_memory() {
     );
 }
 
-/// A batch that changes a GROUP BY but writes no row still reaches a checkpoint: a
-/// `HAVING` that hides every row must not leave the cache and the offsets unrecorded.
+/// A batch whose every result is a delete still reaches a checkpoint: a `HAVING` that
+/// hides every row must not leave the cache and the offsets unrecorded.
 #[tokio::test]
-async fn a_batch_that_writes_no_row_still_checkpoints() {
+async fn a_batch_whose_results_are_all_deletes_still_checkpoints() {
     let client = Client::new(&broker());
     let (input, output) = (topic("events"), topic("out"));
     create_topic(&input, 1).await;
     create_topic(&output, 1).await;
     const KEYS: usize = 5_000;
     // Five events for each key, next to each other, so the slice a source takes of a fetch
-    // holds all of a key's: no key satisfies COUNT(*) < 4 in any batch, and no row is
-    // written.
+    // holds all of a key's: no key satisfies COUNT(*) < 4 in any batch, so each key's
+    // result is a delete.
     let all: Vec<_> = (0..KEYS)
         .flat_map(|key| (0..5).flat_map(move |_| events(key, key + 1, D0 + HOUR)))
         .collect();
@@ -653,7 +642,10 @@ async fn a_batch_that_writes_no_row_still_checkpoints() {
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let report = koral::run(job, &config, stopped).await.unwrap();
     assert_eq!(report.rows_read, 5 * KEYS as u64, "every event was read");
-    assert_eq!(report.rows_written, 0, "no key satisfies the HAVING");
+    assert_eq!(
+        report.rows_written, KEYS as u64,
+        "each key's first result in the run is a delete"
+    );
     assert!(
         report.checkpoints >= 1,
         "the batch changed every group but the job did not checkpoint and trim: {report:?}"
@@ -729,10 +721,10 @@ async fn a_restart_after_a_finished_bounded_run_reads_records_added_later() {
     );
 }
 
-/// A job killed between two chunks of one step: the logged chunks' keys re-emit on
-/// restart, the step replays, and the final rows are an uninterrupted run's.
+/// A job killed between two chunks of one step: the step replays on restart, and the
+/// final rows are an uninterrupted run's.
 #[tokio::test]
-async fn a_crash_between_a_step_s_chunks_re_emits_and_ends_with_the_same_rows() {
+async fn a_crash_between_a_step_s_chunks_ends_with_the_same_rows() {
     let client = Client::new(&broker());
     let (input, updates) = (topic("events"), topic("updates"));
     create_topic(&input, 1).await;
@@ -744,7 +736,7 @@ async fn a_crash_between_a_step_s_chunks_re_emits_and_ends_with_the_same_rows() 
     let dir = tempfile::tempdir().unwrap();
     let settings = config(dir.path(), 24 * 3_600_000, chunk);
 
-    // The inserts are written and checkpointed, so the restart's re-emit has their rows.
+    // The inserts are written and checkpointed.
     produce(&client, &input, &events(0, keys, D0 + HOUR)).await;
     let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
     let (stop1, stopped1) = tokio::sync::watch::channel(false);
@@ -766,20 +758,18 @@ async fn a_crash_between_a_step_s_chunks_re_emits_and_ends_with_the_same_rows() 
     running.abort();
     let _ = running.await;
     let _ = stop2.send(true);
-    let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap();
+    let written = client.resolve_offset(&updates, 0, StartOffset::Latest).await.unwrap();
     assert!(
-        !logged.is_empty() && logged.len() < keys,
-        "the step wrote {} of {keys} keys: it must have been stopped part-way",
-        logged.len()
+        written < 2 * keys as i64,
+        "the step wrote {written} rows: it must have been stopped part-way"
     );
 
-    // The restart re-emits the logged chunks (their checkpoint rows), replays the tick and
-    // runs the step again.
+    // The restart replays the tick and runs the step again.
     let job = koral::plan(&calendar_job(&input, &updates, false)).await.unwrap();
     let (stop3, stopped3) = tokio::sync::watch::channel(false);
     let third = settings.clone();
     let mut restart = tokio::spawn(async move { koral::run(job, &third, stopped3).await });
-    until_rows_while(&client, &updates, 2 * keys as i64, &mut restart).await;
+    until_rows_while(&client, &updates, 2 * keys as i64 + chunk as i64, &mut restart).await;
     let _ = stop3.send(true);
     restart.await.unwrap().unwrap();
 

@@ -83,7 +83,7 @@ const ARRIVAL_ORDERED: &str = "\naggregates ordered by arrival last";
 const NTH_VALUE_ORDERED: &str = "\nNTH_VALUE ordered: arrival last";
 
 /// The line in the definition of a GROUP BY over changes whose keys call `random()` or
-/// `uuid()`: the GROUP BY below keeps their values in its last-sent rows
+/// `uuid()`: the GROUP BY below keeps their values in its last result rows
 /// ([`GroupAggregate::set_drawn`]). State stored without it counted rows out of groups
 /// they were never counted into.
 const DRAWN: &str = "\nrandom values kept with the rows below";
@@ -787,32 +787,22 @@ pub struct Stage {
     /// A join of continuously updated results: its sides run side by side from the
     /// source, and `ops` are the operators after the join (see [`crate::join`]).
     join: Option<Box<Join>>,
-    /// This is a side of a join. Its last GROUP BY's changes are kept in `changed`, for
-    /// the join to read, instead of going to a sink.
+    /// This is a side of a join. Its last GROUP BY's changes (and the keys whose result
+    /// is first worked out in this run) are kept in `changed`, for the join to read,
+    /// instead of going to a sink.
     side: bool,
     changed: BTreeMap<Key, KeyChange>,
     /// A MERGE of a continuously updated result into a state table, which ends the
     /// operators above (`ops`): see [`Merged`].
     merged: Option<Merged>,
-    /// The keys of the sink's rows (rows of a continuously updated result, and the
-    /// result keys a MERGE of one applies) written since [`Self::take_written`], in
-    /// the result's row format.
-    written: Vec<Vec<u8>>,
-    /// The whole query, which the keys logged for the sink belong to.
-    query: String,
-    /// The keys already logged since the last checkpoint ([`Self::log_written`]), so a key
-    /// written in many steps is logged once. It costs memory proportional to the keys
-    /// written in one checkpoint interval, which the interval and the early checkpoints
-    /// of a pipeline over its cache already bound.
-    logged: std::collections::HashSet<Vec<u8>>,
     /// The rows are a continuously updated result's: the current row per key. A keyed
     /// result's step orders its due work by the result's key where it can read it (see
     /// [`Self::reads_timers_directly`]), so a chunk holds all of a key's due work unless
     /// there is more of it than a chunk. A stream sink's rows have no key, and are cut by
     /// the producing operator's own key.
     keyed: bool,
-    /// How many due timers one chunk of a step takes, and how many keys one chunk of a
-    /// re-emit holds: [`STEP_CHUNK_KEYS`], or what a test set.
+    /// How many due timers one chunk of a step takes: [`STEP_CHUNK_KEYS`], or what a test
+    /// set.
     chunk_keys: usize,
     /// The most rows one batch of a step has held so far, for [`Self::largest_step_batch`].
     largest: usize,
@@ -839,11 +829,13 @@ pub struct Stage {
 }
 
 /// A MERGE that reads a continuously updated result (a GROUP BY, a GROUP BY over changes
-/// or a join of them). The result is settled first, as it would be for a sink: each key
-/// it changed is written once, in order, or deleted. The MERGE then applies each written
-/// row, one at a time, and a key leaving the result is not a row, so the target keeps
-/// the last row merged. What the MERGE returns is a stream, so what follows it (`tail`,
-/// projections and filters only) runs as it would after a MERGE of a stream.
+/// or a join of them). The result is settled first, as it would be for a sink, but only
+/// its real changes are rows: each key whose result changed (for a join, whose combined
+/// row differs before and after the step) is one row, in order, unless it is a delete.
+/// The MERGE then applies each row, one at a time, and a key leaving the result is not a
+/// row, so the target keeps the last row merged. What the MERGE returns is a stream, so
+/// what follows it (`tail`, projections and filters only) runs as it would after a MERGE
+/// of a stream.
 struct Merged {
     merge: Arc<MergeDef>,
     /// The columns of the result's rows that hold its GROUP BY keys, in key order.
@@ -859,18 +851,16 @@ struct Merged {
 /// may differ from the compressed fetch bytes), so this is of the order of one input
 /// batch. At a few hundred bytes per result row, a chunk and the one or two copies each stage
 /// makes of it stay in a few MB, while a step over 100,000 keys is ten chunks: few enough
-/// that the per-chunk costs (one log append and sync, one sink write, and a possible
-/// checkpoint when one is due) stay amortised.
+/// that the per-chunk costs (one sink write, and a possible checkpoint when one is due)
+/// stay amortised.
 pub const STEP_CHUNK_KEYS: usize = 10_000;
 
 /// A step's rows for the sink, one bounded chunk of due work at a time (see
-/// [`STEP_CHUNK_KEYS`]): the rows a watermark makes due at its operators, or the rows a
-/// crashed run's logged keys need at start-up. Each chunk is appended to the written-key
-/// log and synced before [`Self::chunk`] returns it, and the caller hands it to the sink
-/// before asking for the next one, so no batch of a step holds more than one chunk's work.
-/// A result key with more due work than a chunk, or one not known until its rows are made,
-/// can be written by several chunks: each writes the key's total so far, the last its
-/// final one.
+/// [`STEP_CHUNK_KEYS`]): the rows a watermark makes due at its operators. The caller hands
+/// each chunk to the sink before asking for the next one, so no batch of a step holds more
+/// than one chunk's work. A result key with more due work than a chunk, or one not known
+/// until its rows are made, can be written by several chunks: each writes the key's total
+/// so far, the last its final one.
 ///
 /// A step may be **parked** between chunks: [`Self::park`] gives the work it has taken but
 /// not run back to its operators, and the job may then checkpoint. The operators' state
@@ -923,8 +913,6 @@ pub(crate) enum Kind {
         /// Each side's last operator with timers.
         last: Vec<(usize, usize)>,
     },
-    /// A re-emit's logged keys, in key order, in chunks of the same size.
-    Reemit { keys: Vec<Vec<u8>>, at: usize },
 }
 
 /// Where the next chunk of an operator's work comes from in a pipeline's own step. Either
@@ -1094,27 +1082,10 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// The next chunk of the step's rows for the sink, or `None` when the step is done. The
-    /// chunk's keys are in the written-key log, synced, before this returns.
+    /// The next chunk of the step's rows for the sink, or `None` when the step is done.
     pub fn chunk(&mut self) -> Result<Option<Vec<Changes>>> {
         let Step { pipeline, store, kind } = self;
         match kind {
-            Kind::Reemit { keys, at } => {
-                if *at >= keys.len() {
-                    return Ok(None);
-                }
-                let end = (*at + pipeline.chunk_keys()).min(keys.len());
-                let chunk: Vec<Vec<u8>> = keys[*at..end].to_vec();
-                *at = end;
-                pipeline.set_stepping(true);
-                let out = pipeline.reemit_chunk(&chunk, store);
-                if let Ok(out) = &out {
-                    pipeline.saw_changes(out);
-                }
-                let out = out.and_then(|out| pipeline.merge(out, store));
-                pipeline.set_stepping(false);
-                Ok(Some(out?))
-            }
             Kind::Ops {
                 watermark,
                 before,
@@ -1208,15 +1179,6 @@ impl<'a> Step<'a> {
                 pipeline.set_stepping(false);
                 let out = out?;
                 pipeline.assert_watermarks();
-                if out.is_empty() {
-                    // Keys of rows nothing was sent for are not kept. The chunk still
-                    // returns, so the job can checkpoint between chunks.
-                    pipeline.take_written();
-                    return Ok(Some(out));
-                }
-                // The rows about to be sent are recorded durably before they leave.
-                let written = pipeline.take_written();
-                pipeline.log_written(store, written)?;
                 return Ok(Some(out));
             },
             Kind::Join {
@@ -1278,12 +1240,6 @@ impl<'a> Step<'a> {
                 pipeline.set_stepping(false);
                 let out = ran?;
                 pipeline.assert_watermarks();
-                if out.is_empty() {
-                    pipeline.take_written();
-                    return Ok(Some(out));
-                }
-                let written = pipeline.take_written();
-                pipeline.log_written(store, written)?;
                 return Ok(Some(out));
             },
         }
@@ -1297,7 +1253,7 @@ impl<'a> Step<'a> {
     }
 
     /// Whether the step can stop between chunks and be planned again later from its
-    /// operators' state: a pipeline's own step and a join's can; a re-emit cannot.
+    /// operators' state: a pipeline's own step and a join's can.
     pub fn can_park(&self) -> bool {
         matches!(self.kind, Kind::Ops { .. } | Kind::Join { .. })
     }
@@ -1310,7 +1266,6 @@ impl<'a> Step<'a> {
     pub fn park(self) -> Result<()> {
         match self.kind {
             Kind::Ops { .. } | Kind::Join { .. } => Ok(()),
-            Kind::Reemit { .. } => bail!("a re-emit cannot be parked"),
         }
     }
 
@@ -1732,9 +1687,6 @@ impl Stage {
             side: false,
             changed: BTreeMap::new(),
             merged,
-            written: Vec::new(),
-            query: String::new(),
-            logged: std::collections::HashSet::new(),
             keyed,
             chunk_keys: STEP_CHUNK_KEYS,
             largest: 0,
@@ -1750,18 +1702,27 @@ impl Stage {
         pipeline.set_insert("0.0".to_string());
         let whole = 0..pipeline.ops.len();
         pipeline.set_range(whole);
-        // A GROUP BY's stored state is read through everything after it (its last-sent
+        // A GROUP BY's stored state is read through everything after it (its last result
         // rows are in the format of the operators that follow), and a join's through the
         // join's shape, so its definition covers the whole query, and the MERGE that
         // reads its result.
         // The sink is part of it: swapping two INSERTs of one query would otherwise give
-        // each the other's state and logged keys.
+        // each the other's state.
         let mut query = format!("sink: {}\n{}", sink.name, plan.display_indent_schema());
         if let Some(merged) = &pipeline.merged {
             query.push_str(&format!("\nmerge:\n{}", merged.merge.definition));
         }
+        // A MERGE of a changing result gets only real changes: a repeated row that a
+        // sink may be sent again (a key's first result in a run) would change Koral's
+        // own table twice.
+        if pipeline.merged.is_some()
+            && pipeline.join.is_none()
+            && let Some(i) = pipeline.ops.iter().rposition(|op| matches!(op, Op::Group(_)))
+            && let Op::Group(group) = &mut pipeline.ops[i]
+        {
+            group.real_changes_only();
+        }
         pipeline.seal(&query, None);
-        pipeline.query = query.clone();
         if let Some(join) = &mut pipeline.join {
             for (s, side) in join.sides.iter_mut().enumerate() {
                 side.seal(&query, Some(s));
@@ -2664,7 +2625,7 @@ impl Stage {
         own + sides
     }
 
-    /// Say whether a step, or a re-emit, is running: its batches are counted, and an input
+    /// Say whether a step is running: its batches are counted, and an input
     /// batch's are not.
     fn set_stepping(&mut self, on: bool) {
         self.in_step = on;
@@ -2701,120 +2662,6 @@ impl Stage {
             }
         }
         self.chunk_keys = keys.max(1);
-    }
-
-    /// The keys written to the sink (or applied by the MERGE) since the last call.
-    pub fn take_written(&mut self) -> Vec<Vec<u8>> {
-        let mut keys = std::mem::take(&mut self.written);
-        keys.sort();
-        keys.dedup();
-        keys
-    }
-
-    /// The query the keys of [`Self::take_written`] belong to.
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-
-    /// Log, durably, those of `keys` (from [`Self::take_written`]) not yet logged since the
-    /// last checkpoint, before their rows are sent. Returns how many were new; when none
-    /// were, nothing is committed.
-    pub fn log_written(&mut self, store: &mut StateStore, keys: Vec<Vec<u8>>) -> Result<usize> {
-        let new: Vec<Vec<u8>> = keys.into_iter().filter(|k| !self.logged.contains(k)).collect();
-        if new.is_empty() {
-            return Ok(0);
-        }
-        store.log_written(&self.insert, &self.query, &new)?;
-        let count = new.len();
-        self.logged.extend(new);
-        Ok(count)
-    }
-
-    /// A checkpoint cleared the log: no key is logged any more.
-    pub fn forget_logged(&mut self) {
-        self.logged.clear();
-    }
-
-    /// The rows of one chunk of a re-emit: see [`Pipeline::reemit`].
-    pub(crate) fn reemit_chunk(&mut self, keys: &[Vec<u8>], store: &mut StateStore) -> Result<Vec<Changes>> {
-        // The terminal GROUP BY, which holds the keys' rows, is in the last stage.
-        if let Some(join) = &mut self.join {
-            let images = join.current(keys, store)?;
-            let new = self.after_join(images.new, store)?;
-            let deleted = BooleanArray::from_iter(images.new_present.iter().map(|p| p.map(|p| !p)));
-            Ok(vec![Changes {
-                batch: new.batch,
-                deleted: Some(deleted),
-            }])
-        } else {
-            self.reemit_group(keys, store)
-        }
-    }
-
-    fn reemit_group(&mut self, keys: &[Vec<u8>], store: &mut StateStore) -> Result<Vec<Changes>> {
-        let i = self.terminal();
-        let table = self.group_table(i);
-        let keys: Vec<Key> = keys.iter().map(|k| Key::from(k.as_slice())).collect();
-        let Op::Group(group) = &self.ops[i] else { unreachable!() };
-        let key_columns = group.decode_keys(&keys)?;
-        // The rows of a key that is not in the result: its key, NULLs, and then what
-        // follows the GROUP BY (HAVING is what left it out).
-        let mut rows = Rows {
-            batch: group.absent_rows(key_columns.clone())?,
-            times: Some(Int64Array::from(vec![0; keys.len()])),
-            watermarks: None,
-            judged: None,
-            keys: None,
-        };
-        for op in &self.ops[i + 1..] {
-            match op {
-                Op::Having(_) => {}
-                // The NULLs may be where the query's schema has none: only the key is
-                // meant, so the rows are not checked against it.
-                Op::Project { exprs, schema } => {
-                    let eval = event_time::batch_with(&rows.batch, rows.times.as_ref().expect("set above"))?;
-                    let columns = exprs
-                        .iter()
-                        .map(|e| e.evaluate(&eval)?.into_array(rows.batch.num_rows()))
-                        .collect::<datafusion::common::Result<Vec<_>>>()?;
-                    let nullable = Arc::new(Schema::new(
-                        schema
-                            .fields()
-                            .iter()
-                            .map(|f| f.as_ref().clone().with_nullable(true))
-                            .collect::<Vec<_>>(),
-                    ));
-                    let options = RecordBatchOptions::new().with_row_count(Some(rows.batch.num_rows()));
-                    rows.batch = RecordBatch::try_new_with_options(nullable, columns, &options)?;
-                }
-                _ => bail!("an operator after a continuously updated GROUP BY is not a projection or HAVING"),
-            }
-        }
-        let Op::Group(group) = &mut self.ops[i] else {
-            unreachable!()
-        };
-        group.expect_output(&rows.batch.schema())?;
-        let emitted = group.emitted(&key_columns, store, &table)?;
-        let present = BooleanArray::from_iter(emitted.iter().map(|row| Some(row.is_some())));
-        let held = group.decode_output(&emitted)?;
-        let columns = held
-            .iter()
-            .zip(rows.batch.columns())
-            .map(|(held, absent)| Ok(datafusion::arrow::compute::kernels::zip::zip(&present, held, absent)?))
-            .collect::<Result<Vec<_>>>()?;
-        let nullable = Arc::new(Schema::new(
-            rows.batch
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.as_ref().clone().with_nullable(true))
-                .collect::<Vec<_>>(),
-        ));
-        let options = RecordBatchOptions::new().with_row_count(Some(keys.len()));
-        Ok(vec![Changes {
-            batch: RecordBatch::try_new_with_options(nullable, columns, &options)?,
-            deleted: Some(BooleanArray::from_iter(emitted.iter().map(|row| Some(row.is_none())))),
-        }])
     }
 
     /// Where the pipeline ends in a MERGE of a continuously updated result, apply the
@@ -2869,13 +2716,16 @@ impl Stage {
     }
 
     /// The combined rows of the keys the sides of a join just changed, through the
-    /// operators after the join, as changes to the sink: a combined row the sink already
-    /// holds unchanged is not written again, and a key leaving the result is a delete.
-    /// What the sink holds is the combined row as it was before the step, which the join
-    /// builds from the sides' old rows.
+    /// operators after the join, as changes to the sink. Every run starts by assuming it
+    /// has sent nothing: the first time a combined result is worked out for a key in a
+    /// run, its row is sent, or a delete if it is not in the result. Later in the same
+    /// run a combined result equal to the combined row before the step is skipped.
+    /// Whether this run has sent one is kept only in memory, in the first side's
+    /// capacity-bounded groups; a group read back from the store counts as not sent. A
+    /// MERGE of a changing result gets only real changes (`before != after`), never the
+    /// first-in-run repeat: applying it again would change Koral's own table.
     fn join_step(&mut self, store: &mut StateStore) -> Result<Vec<Changes>> {
-        let join = self.join.as_mut().expect("a join");
-        let Some(images) = join.images(store)? else {
+        let Some(images) = self.join.as_mut().expect("a join").images(store)? else {
             return Ok(Vec::new());
         };
         self.saw(images.new.num_rows());
@@ -2897,23 +2747,31 @@ impl Stage {
             converter.convert_columns(old.batch.columns())?,
             converter.convert_columns(new.batch.columns())?,
         );
+        let columns = new.batch.num_columns();
+        let merged = self.merged.is_some();
+        let sent = if merged {
+            Vec::new()
+        } else {
+            self.join.as_mut().expect("a join").sides[0].join_sent(&images.keys, store)?
+        };
         let mut indexes = Vec::new();
         let mut deletes = Vec::new();
         for r in 0..new.batch.num_rows() {
-            match (images.old_present.value(r), images.new_present.value(r)) {
-                (true, true) if before.row(r) == after.row(r) => {}
-                (_, true) => {
-                    indexes.push(r as u32);
-                    deletes.push(false);
-                    self.written.push(images.keys[r].clone());
-                }
-                (true, false) => {
-                    indexes.push(r as u32);
-                    deletes.push(true);
-                    self.written.push(images.keys[r].clone());
-                }
-                (false, false) => {}
+            let old_present = images.old_present.value(r);
+            let present = images.new_present.value(r);
+            let changed =
+                old_present != present || (old_present && columns > 0 && before.row(r).data() != after.row(r).data());
+            // A MERGE gets only real changes; a sink also gets a key's first result in
+            // this run.
+            let first = sent.get(r).is_some_and(|sent| !sent);
+            if if merged { !changed } else { !first && !changed } {
+                continue;
             }
+            indexes.push(r as u32);
+            deletes.push(!present);
+        }
+        if !merged {
+            self.join.as_mut().expect("a join").sides[0].set_join_sent(&images.keys, store)?;
         }
         if indexes.is_empty() {
             return Ok(Vec::new());
@@ -2970,18 +2828,40 @@ impl Stage {
         group
     }
 
-    /// The row this side of a join last sent for each key (`None` if the key is not in
-    /// its result).
-    pub(crate) fn emitted(&mut self, keys: &[ArrayRef], store: &StateStore) -> Result<Vec<Option<Vec<u8>>>> {
+    /// The row last in this side of a join's result for each key (`None` if the key is not
+    /// in it).
+    pub(crate) fn last_rows(&mut self, keys: &[ArrayRef], store: &StateStore) -> Result<Vec<Option<Vec<u8>>>> {
         let i = self.terminal();
         let table = self.group_table(i);
         let Op::Group(group) = &mut self.ops[i] else {
             unreachable!()
         };
-        group.emitted(keys, store, &table)
+        group.last_rows(keys, store, &table)
     }
 
-    /// What this side of a join changed since the last call.
+    /// Whether this side (the first of a join) has sent a combined row for each key in
+    /// this run.
+    pub(crate) fn join_sent(&mut self, keys: &[Vec<u8>], store: &StateStore) -> Result<Vec<bool>> {
+        let i = self.terminal();
+        let table = self.group_table(i);
+        let Op::Group(group) = &mut self.ops[i] else {
+            unreachable!()
+        };
+        group.join_sent(keys, store, &table)
+    }
+
+    /// Record that this side (the first of a join) has sent a combined row for these keys
+    /// in this run.
+    pub(crate) fn set_join_sent(&mut self, keys: &[Vec<u8>], store: &StateStore) -> Result<()> {
+        let i = self.terminal();
+        let table = self.group_table(i);
+        let Op::Group(group) = &mut self.ops[i] else {
+            unreachable!()
+        };
+        group.set_join_sent(keys, store, &table)
+    }
+
+    /// What this side of a join touched or changed since the last call.
     pub(crate) fn take_changed(&mut self) -> BTreeMap<Key, KeyChange> {
         std::mem::take(&mut self.changed)
     }
@@ -3162,10 +3042,10 @@ impl Stage {
             unreachable!()
         };
         let settled = group.settle(&rows.batch, present.as_ref())?;
-        if settled.indexes.is_empty() {
-            return Ok(None);
-        }
         if let Some(j) = next {
+            if !settled.has_changes() {
+                return Ok(None);
+            }
             // A key that fails a condition between the two GROUP BYs is a delete: the
             // condition judges each image on its own (SQL.md).
             let updates = group.updates(settled, &rows.batch, rows.times.as_ref().expect("set above"))?;
@@ -3181,11 +3061,16 @@ impl Stage {
             return self.finish_group(j, evaluated, store);
         }
         if self.side {
-            // The join reads them, with the rows they replaced.
+            // The join reads them: a key's first result in this run, or a real change.
+            if !settled.has_changes() {
+                return Ok(None);
+            }
             settled.record(&mut self.changed);
             return Ok(None);
         }
-        self.written.extend(settled.written().iter().map(|k| k.to_vec()));
+        if settled.indexes.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(Changes {
             batch: datafusion::arrow::compute::take_record_batch(&rows.batch, &settled.indexes)?,
             deleted: Some(settled.deletes),
@@ -3825,24 +3710,6 @@ impl Stage {
                 self.stage_start
             ),
         }
-    }
-
-    /// The key groups of logged result keys, when the keys can be routed by this stage's
-    /// own key: the stage ends in a GROUP BY whose key is exactly the logged key.
-    pub(crate) fn logged_key_groups(&self, keys: &[Vec<u8>]) -> Result<Option<Vec<usize>>> {
-        let Some(i) = (self.stage_start..self.stage_end).rfind(|&j| matches!(self.ops[j], Op::Group(_))) else {
-            return Ok(None);
-        };
-        if self.ops[i + 1..self.stage_end]
-            .iter()
-            .any(|op| !matches!(op, Op::Having(_) | Op::Project { .. }))
-        {
-            return Ok(None);
-        }
-        let Op::Group(group) = &self.ops[i] else { unreachable!() };
-        let keys: Vec<crate::group::Key> = keys.iter().map(|k| crate::group::Key::from(k.as_slice())).collect();
-        let columns = group.decode_keys(&keys)?;
-        Ok(Some(group.router().groups_of_keys(&columns)?))
     }
 
     /// Say how this join side's JOIN KEY columns map to its routing key order (see
@@ -5275,9 +5142,6 @@ impl Builder<'_> {
             side: true,
             changed: BTreeMap::new(),
             merged: None,
-            written: Vec::new(),
-            query: String::new(),
-            logged: std::collections::HashSet::new(),
             keyed: true,
             chunk_keys: STEP_CHUNK_KEYS,
             largest: 0,

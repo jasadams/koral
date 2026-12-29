@@ -4,8 +4,8 @@
 //! Set KORAL_TEST_BROKER to a Kafka-compatible broker.
 
 use crate::kafka::{broker, config, create_topic, produce_json, topic};
-use crate::keyed::keyed_sink;
-use koral::kafka::Client;
+use crate::keyed::{keyed_sink, keyed_sink_from};
+use koral::kafka::{Client, StartOffset};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -399,6 +399,11 @@ async fn a_restart_between_two_changes_keeps_each_group_right() {
             .unwrap()
             .expect_err("the job fails at its checkpoint");
         FAIL_AT_COMMIT.store(false, Ordering::SeqCst);
+        // The crashed run sent rows under keys no checkpoint holds (for `uuid()`, keys the
+        // restart draws again); Koral's own state is right, and the restart's rows are
+        // what follow this offset. Every upstream key changes in the second run, so its
+        // last row per group key is there, and no stale row from the crashed run is read.
+        let end = client.resolve_offset(&output, 0, StartOffset::Latest).await.unwrap();
         for chunk in events(7, 10).chunks(3_000) {
             produce_json(&client, &input, chunk).await;
         }
@@ -410,7 +415,7 @@ async fn a_restart_between_two_changes_keeps_each_group_right() {
             .await
             .expect("bounded job should finish")
             .unwrap();
-        let rows = keyed_sink(&client, &output).await;
+        let rows = keyed_sink_from(&client, &output, end).await;
         assert_eq!(
             total(&rows, "keys"),
             KEYS as i64,

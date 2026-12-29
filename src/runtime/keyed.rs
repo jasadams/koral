@@ -192,21 +192,6 @@ impl KeyedInstance {
     /// Returns true when the job is over.
     fn on_control(&mut self, control: Control, run: &mut Run) -> Result<bool> {
         match control {
-            Control::Reemit(keys) => {
-                if !keys.is_empty() {
-                    self.wires.point("reemit")?;
-                    let Some(sink) = self.sink.clone() else {
-                        bail!("keys were logged for a stage that has no sink");
-                    };
-                    run.report.rows_reemitted += keys.len() as u64;
-                    let mut step = self.segment.reemit(keys, &mut self.store)?;
-                    while let Some(chunk) = step.chunk()? {
-                        hand(&sink, &chunk, &mut run.report, &self.wires)?;
-                    }
-                    flush(&self.wires, &[sink])?;
-                }
-                self.wires.event(Event::Reemitted);
-            }
             Control::Drain(target) => {
                 // Finish the step the checkpoint left unfinished, then run the input it
                 // stored.
@@ -673,14 +658,7 @@ impl KeyedInstance {
 
     /// Hand a message's rows to the sink.
     fn emit(&mut self, out: &[Changes], run: &mut Run) -> Result<()> {
-        emit(
-            &mut self.segment,
-            self.sink.as_deref(),
-            out,
-            &mut self.store,
-            &mut run.report,
-            &self.wires,
-        )
+        emit(self.sink.as_deref(), out, &mut run.report, &self.wires)
     }
 
     /// Send what the segment sent on, and ask for a checkpoint if one is due.
@@ -931,7 +909,6 @@ impl KeyedInstance {
             .collect();
         run.stored = queued;
         run.changed.clear();
-        self.segment.forget_logged();
         self.hold(run);
         let frozen = self.store.freeze(epoch);
         if let Some(out) = &self.out {

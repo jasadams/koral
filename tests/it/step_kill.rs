@@ -1,4 +1,4 @@
-//! A step killed part-way, or killed while its restart drains and re-emits, ends with an
+//! A step killed part-way, or killed while its restart drains and replays, ends with an
 //! uninterrupted run's rows; and two INSERTs on one source both have their batch when the
 //! first one's step checkpoints mid-way.
 //!
@@ -546,27 +546,22 @@ async fn step_kill_rounds(job: &str, make_script: fn(&str, &str) -> String, what
         "the checkpoint holds no unfinished due keys"
     );
 
-    // Round B: kill inside the restart's re-emit and drain.
-    let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap().len();
-    assert!(logged > 0, "the killed step logged no keys");
+    // Round B: kill inside the restart's drain.
     let base = rows(&client, &output).await;
     let mut child = start_child(job, dir.path(), &input, &output, None);
-    let want = base + logged as i64 + CHUNK as i64 + random.below(CHUNK as u64) as i64;
+    let want = base + CHUNK as i64 + random.below(CHUNK as u64) as i64;
     wait_rows(&client, &output, want, &mut child, "round B").await;
     kill(&mut child);
 
-    // Rounds C: kill at a random moment of the restart, the re-emit, the drain and the
-    // commits.
+    // Rounds C: kill at a random moment of the restart, the drain and the commits.
     for _ in 0..5 {
         let mut child = start_child(job, dir.path(), &input, &output, None);
         tokio::time::sleep(Duration::from_millis(random.below(2_000))).await;
         kill(&mut child);
     }
 
-    // The final run finishes the step, the replay and every logged key.
+    // The final run finishes the step and the replay.
     run_to_rest(&script, dir.path(), &client, &input, reading).await;
-    let logged = StateStore::open(dir.path()).unwrap().written("0.0").unwrap();
-    assert!(logged.is_empty(), "the clean stop left {} logged keys", logged.len());
 
     // An uninterrupted run writes the same rows per key and the same snapshot.
     let (again_input, again_output) = (topic("events"), topic("updates"));
@@ -645,10 +640,6 @@ async fn a_job_stopped_as_it_restarts_runs_the_step_a_later_stage_was_behind_on(
         .await
         .expect_err("the hook fails the job");
     assert!(format!("{failed:#}").contains("the test's failure"), "{failed:#}");
-    // The join may have logged and sent rows before the failure reached it. A restart
-    // re-sends them and removes the logs before anything else; a kill just then leaves
-    // this store.
-    StateStore::open(dir.path()).unwrap().clear_written().unwrap();
     let new_day = checkpoint_watermark(dir.path()).expect("the window stage's watermark");
     let behind = stored_watermarks(dir.path(), "watermarks/0.0/2/");
     assert!(

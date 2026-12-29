@@ -414,7 +414,7 @@ const LATE_TEST: &str = "kill::late_rows_that_straddle_a_kill_are_as_late_as_in_
 
 /// Four partitions of input keep arriving while the job is killed at each point of a checkpoint
 /// (every instance has cut it, before the commit; after the commit, before the instances are
-/// told), while a step is parked, during a restart's re-emit, and at random times. The last run
+/// told), while a step is parked, and at random times. The last run
 /// finishes the job: its keyed results equal an uninterrupted run's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_uninterrupted_runs_rows() {
@@ -476,10 +476,8 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
         Some("acks"),
         Some("parked"),
         Some("committed"),
-        Some("reemit"),
         Some("parked"),
         Some("acks"),
-        Some("reemit"),
         Some("committed"),
         // More tries at the points that need a step in flight when the job restarts.
         Some("parked"),
@@ -515,7 +513,7 @@ async fn a_job_killed_at_every_point_of_a_checkpoint_and_a_restart_ends_with_an_
     }
     drop(advance);
     feeder.await.unwrap();
-    for point in ["acks", "committed", "parked", "reemit", "stopped"] {
+    for point in ["acks", "committed", "parked", "stopped"] {
         assert!(
             reached.contains_key(point),
             "no round was killed at {point}: {reached:?}"

@@ -5,13 +5,13 @@
 //! A checkpoint writes the overlay (state-table rows and windows' changed keys) and the
 //! source positions as one atomic, synced batch in the state store, so after a crash the
 //! state always matches the offsets the job resumes from. [`engine`] is the storage layer;
-//! this module keeps everything above it: the overlay, the wave journal, the written-key
-//! logs and the checkpoint order.
+//! this module keeps everything above it: the overlay, the wave journal and the checkpoint
+//! order.
 
 mod engine;
 pub mod options;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use datafusion::arrow::array::Array as _;
 use datafusion::arrow::datatypes::{
     DataType, IntervalDayTime, IntervalMonthDayNano, IntervalUnit, Schema, TimeUnit, i256,
@@ -20,10 +20,8 @@ use datafusion::common::ScalarValue;
 use engine::{Changes, Engine};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Next offset per source table and partition.
@@ -117,7 +115,6 @@ pub struct Store {
     engine: Arc<Engine>,
     /// Layouts of state tables seen for the first time, stored at the next checkpoint.
     new_layouts: Mutex<HashMap<String, String>>,
-    dir: PathBuf,
 }
 
 impl Store {
@@ -125,14 +122,13 @@ impl Store {
         Ok(Store {
             engine: Arc::new(Engine::open(dir, options)?),
             new_layouts: Mutex::new(HashMap::new()),
-            dir: dir.to_path_buf(),
         })
     }
 
-    /// The part of the store one instance writes through, named `owner` (which names its
-    /// logs): its own overlay, journal and written-key logs over the shared engine.
-    pub fn part(&self, owner: &str) -> StateStore {
-        StateStore::attach(self.engine.clone(), &self.dir, owner)
+    /// The part of the store one instance writes through: its own overlay and journal
+    /// over the shared engine.
+    pub fn part(&self) -> StateStore {
+        StateStore::attach(self.engine.clone())
     }
 
     /// The source offsets of the last checkpoint, if there is one.
@@ -159,23 +155,6 @@ impl Store {
     /// The keys stored by checkpoints' `meta` that start with `prefix`.
     pub fn meta_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.engine.meta_keys(prefix)
-    }
-
-    /// The INSERTs that have logged keys since the last checkpoint, each with the query its
-    /// keys belong to.
-    pub fn written_queries(&self) -> Result<BTreeMap<String, String>> {
-        Ok(read_logs(&self.dir)?
-            .into_iter()
-            .map(|(insert, (query, _))| (insert, query))
-            .collect())
-    }
-
-    /// The keys logged for `insert` by every instance and epoch, each once, in key order.
-    pub fn written(&self, insert: &str) -> Result<Vec<Vec<u8>>> {
-        Ok(read_logs(&self.dir)?
-            .remove(insert)
-            .map(|(_, keys)| keys)
-            .unwrap_or_default())
     }
 
     /// Commit the frozen overlays of every instance, the new layouts, the source offsets
@@ -226,20 +205,13 @@ impl Store {
         }
         Ok(())
     }
-
-    /// Forget every logged key, durably (see [`StateStore::clear_written`]). The caller
-    /// guarantees that no instance appends to a log meanwhile: the start-up calls it before
-    /// any instance runs.
-    pub fn clear_written(&self) -> Result<()> {
-        clear_log_dir(&self.dir)
-    }
 }
 
 /// One instance's part of the job's state: rows written since the last checkpoint (which
 /// its reads see first), the rows its last checkpoint froze while that commits (seen
-/// next, then the engine's), the journal, and the logs of written keys of the INSERTs it
-/// runs. Instances never write the same row: a state table, a MERGE view and an
-/// operator's state belong to one INSERT, and an INSERT's keyed stage to one instance.
+/// next, then the engine's) and the journal. Instances never write the same row: a state
+/// table, a MERGE view and an operator's state belong to one INSERT, and an INSERT's
+/// keyed stage to one instance.
 ///
 /// [`StateStore::open`] makes a store alone, which also commits its own writes
 /// ([`StateStore::checkpoint`]); a job gets its parts from [`Store::part`] and the
@@ -259,16 +231,8 @@ pub struct StateStore {
     /// Layouts of state tables seen for the first time (a store alone), stored at its next
     /// checkpoint.
     new_layouts: HashMap<String, String>,
-    /// The state directory, which holds the logs of written keys.
-    dir: PathBuf,
-    /// Names this instance's logs.
-    owner: String,
-    /// The epoch the next [`Self::freeze`] names, and the one logs now go to.
+    /// The epoch the next [`Self::freeze`] names.
     epoch: u64,
-    /// The open log of each INSERT that has logged keys in this epoch.
-    logs: HashMap<String, File>,
-    /// The logs this instance has made, by epoch, until [`Self::complete`] removes them.
-    log_files: Vec<(u64, PathBuf)>,
     /// While recording ([`Self::start_journal`]): the writes made since.
     journal: Option<Vec<Written>>,
 }
@@ -276,14 +240,13 @@ pub struct StateStore {
 impl StateStore {
     /// A store used alone, with its own engine.
     pub fn open(dir: &Path) -> Result<Self> {
-        Ok(Self::attach(
-            Arc::new(Engine::open(dir, &options::StateStoreOptions::default())?),
+        Ok(Self::attach(Arc::new(Engine::open(
             dir,
-            "alone",
-        ))
+            &options::StateStoreOptions::default(),
+        )?)))
     }
 
-    fn attach(engine: Arc<Engine>, dir: &Path, owner: &str) -> Self {
+    fn attach(engine: Arc<Engine>) -> Self {
         StateStore {
             #[cfg(test)]
             rows_asked: Default::default(),
@@ -291,11 +254,7 @@ impl StateStore {
             overlay: Overlay::default(),
             frozen: None,
             new_layouts: HashMap::new(),
-            dir: dir.to_path_buf(),
-            owner: owner.to_string(),
             epoch: 1,
-            logs: HashMap::new(),
-            log_files: Vec::new(),
             journal: None,
         }
     }
@@ -561,90 +520,6 @@ impl StateStore {
         }))
     }
 
-    /// The log of `insert`'s keys for this instance and epoch: `written/<insert>/<owner>.<epoch>.log`.
-    fn log_path(&self, insert: &str, epoch: u64) -> PathBuf {
-        log_dir(&self.dir)
-            .join(insert)
-            .join(format!("{}.{epoch}.log", self.owner))
-    }
-
-    /// Record, durably and at once, the keys of `insert` the sink is about to be sent. A
-    /// checkpoint forgets them (what the sink holds is then what the checkpoint holds);
-    /// after a crash they are the keys whose rows in the sink may differ from the
-    /// checkpoint's.
-    ///
-    /// The keys go to a file of their own per instance and epoch, `written/<insert>/<owner>.<epoch>.log`
-    /// (the epoch is that of the next barrier): a header record holding `query` (the
-    /// INSERT's query, so that keys are never read back under a query they do not belong
-    /// to), then one record per call holding its keys. Each record carries its length and
-    /// a checksum, so a damaged tail is recognised. It is appended to in one write and
-    /// synced before this returns. An append-only list that is removed wholesale needs
-    /// no index.
-    pub fn log_written(&mut self, insert: &str, query: &str, keys: &[Vec<u8>]) -> Result<()> {
-        let mut bytes = Vec::new();
-        let created = !self.logs.contains_key(insert);
-        if created {
-            let path = self.log_path(insert, self.epoch);
-            // The first log since the logs were last removed: make sure the directories
-            // that hold the logs survive a crash, whether or not this process made them
-            // (an earlier one may have died before syncing them).
-            let parent = path.parent().expect("a log has a directory").to_path_buf();
-            std::fs::create_dir_all(&parent)?;
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .with_context(|| format!("open the log of written keys of INSERT {insert}"))?;
-            // A restart removes every log, so a file here is new: every run starts its
-            // logs afresh and never appends after a bad tail.
-            push_record(&mut bytes, query.as_bytes());
-            self.logs.insert(insert.to_string(), file);
-            self.log_files.push((self.epoch, path));
-            File::open(&parent)?.sync_all()?;
-            File::open(log_dir(&self.dir))?.sync_all()?;
-            File::open(&self.dir)?.sync_all()?;
-        }
-        let mut append = Vec::new();
-        append.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-        for key in keys {
-            append.extend_from_slice(&(key.len() as u32).to_le_bytes());
-            append.extend_from_slice(key);
-        }
-        push_record(&mut bytes, &append);
-        let file = self.logs.get_mut(insert).expect("opened above");
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-        Ok(())
-    }
-
-    /// The INSERTs that have logged keys since the last checkpoint, each with the query its
-    /// keys belong to.
-    pub fn written_queries(&self) -> Result<BTreeMap<String, String>> {
-        Ok(read_logs(&self.dir)?
-            .into_iter()
-            .map(|(insert, (query, _))| (insert, query))
-            .collect())
-    }
-
-    /// The keys logged for `insert` since the last checkpoint, by every instance and epoch,
-    /// each once, in key order.
-    pub fn written(&self, insert: &str) -> Result<Vec<Vec<u8>>> {
-        Ok(read_logs(&self.dir)?
-            .remove(insert)
-            .map(|(_, keys)| keys)
-            .unwrap_or_default())
-    }
-
-    /// Forget every logged key, durably: each log is truncated to empty, removed, and the
-    /// directory synced. A checkpoint does so after the engine has committed and synced
-    /// the batch. A crash between the commit and this leaves keys whose re-emit sends the
-    /// checkpoint's own rows, which is harmless and correct.
-    pub fn clear_written(&mut self) -> Result<()> {
-        self.logs.clear();
-        self.log_files.clear();
-        clear_log_dir(&self.dir)
-    }
-
     /// How many reads of the committed store have been made; exists only in tests.
     #[cfg(test)]
     pub(crate) fn committed_reads(&self) -> u64 {
@@ -665,8 +540,8 @@ impl StateStore {
     }
 
     /// A barrier's cut: set the pending writes aside as epoch `epoch`, to be committed by
-    /// the coordinator, and close this epoch's logs; later writes and logs belong to the
-    /// next epoch. Reads still see the frozen rows, until [`Self::complete`].
+    /// the coordinator; later writes belong to the next epoch. Reads still see the frozen
+    /// rows, until [`Self::complete`].
     pub fn freeze(&mut self, epoch: u64) -> Arc<Overlay> {
         assert_eq!(epoch, self.epoch, "checkpoints are numbered in order");
         assert!(
@@ -675,29 +550,14 @@ impl StateStore {
         );
         let frozen = Arc::new(std::mem::take(&mut self.overlay));
         self.frozen = Some(frozen.clone());
-        self.logs.clear();
         self.epoch += 1;
         frozen
     }
 
     /// The commit of epoch `epoch` succeeded: drop its frozen rows (the engine has them
-    /// now) and remove this instance's logs of epochs up to it, durably. Never called
-    /// after a failed commit, so nothing is removed then.
-    pub fn complete(&mut self, epoch: u64) -> Result<()> {
+    /// now). Never called after a failed commit, so nothing is removed then.
+    pub fn complete(&mut self, _epoch: u64) -> Result<()> {
         self.frozen = None;
-        let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.log_files)
-            .into_iter()
-            .partition(|(logged, _)| *logged <= epoch);
-        self.log_files = kept;
-        if done.is_empty() {
-            return Ok(());
-        }
-        for (_, path) in &done {
-            remove_log(path)?;
-            if let Some(parent) = path.parent() {
-                File::open(parent)?.sync_all()?;
-            }
-        }
         Ok(())
     }
 
@@ -714,7 +574,7 @@ impl StateStore {
         })?;
         self.overlay = Overlay::default();
         self.new_layouts.clear();
-        self.clear_written()
+        Ok(())
     }
 
     /// The number of entries a checkpoint of the pending writes would write.
@@ -760,92 +620,6 @@ fn check_layout(
             new_layouts.insert(table.to_string(), layout);
         }
     }
-    Ok(())
-}
-
-fn log_dir(dir: &Path) -> PathBuf {
-    dir.join("written")
-}
-
-/// Every INSERT's keys, from every instance's and epoch's log: INSERT -> (query, keys).
-fn read_logs(dir: &Path) -> Result<BTreeMap<String, Log>> {
-    let mut out: BTreeMap<String, (String, std::collections::BTreeSet<Vec<u8>>)> = BTreeMap::new();
-    let inserts = match std::fs::read_dir(log_dir(dir)) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(e.into()),
-    };
-    for insert in inserts {
-        let insert = insert?.path();
-        refuse_an_old_log(&insert)?;
-        let Some(name) = insert.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
-            continue;
-        };
-        for entry in std::fs::read_dir(&insert)? {
-            let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("log") {
-                continue;
-            }
-            if let Some((query, keys)) = read_log(&path)? {
-                let entry = out
-                    .entry(name.clone())
-                    .or_insert_with(|| (query.clone(), Default::default()));
-                // One INSERT's logs all carry its query: a log of another query is a
-                // changed job, which the caller refuses.
-                if entry.0 != query {
-                    bail!(
-                        "the logs of INSERT {name} hold keys of two different queries; the job needs a new state directory"
-                    );
-                }
-                entry.1.extend(keys);
-            }
-        }
-    }
-    Ok(out
-        .into_iter()
-        .map(|(insert, (query, keys))| (insert, (query, keys.into_iter().collect())))
-        .collect())
-}
-
-/// The logs of an earlier version were files of their own in `written/`, one per INSERT;
-/// now each INSERT has a directory of logs.
-fn refuse_an_old_log(path: &Path) -> Result<()> {
-    if path.is_file() {
-        bail!(
-            "the state directory holds {}, a log of written keys in the layout of an earlier version; it needs a new state directory",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-/// Truncate and remove one log (so no filesystem keeps its bytes past a crash).
-fn remove_log(path: &Path) -> Result<()> {
-    match OpenOptions::new().write(true).open(path) {
-        Ok(file) => file.set_len(0)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    }
-    std::fs::remove_file(path)?;
-    Ok(())
-}
-
-/// Truncate and remove every log, then sync the directory.
-fn clear_log_dir(dir: &Path) -> Result<()> {
-    let inserts = match std::fs::read_dir(log_dir(dir)) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    for insert in inserts {
-        let insert = insert?.path();
-        refuse_an_old_log(&insert)?;
-        for entry in std::fs::read_dir(&insert)? {
-            remove_log(&entry?.path())?;
-        }
-        std::fs::remove_dir(&insert)?;
-    }
-    File::open(log_dir(dir))?.sync_all()?;
     Ok(())
 }
 
@@ -1387,82 +1161,6 @@ impl WithString for ScalarValue {
     }
 }
 
-/// A log's query and its keys.
-type Log = (String, Vec<Vec<u8>>);
-
-/// One record: the payload's length, a CRC32C over that length and the payload, the
-/// payload. A header's payload is the query; an append's is a key count and, for each
-/// key, its length and bytes. One append is one record, so it is whole or not there.
-fn push_record(out: &mut Vec<u8>, payload: &[u8]) {
-    let len = (payload.len() as u32).to_le_bytes();
-    out.extend_from_slice(&len);
-    out.extend_from_slice(&crc32c::crc32c_append(crc32c::crc32c(&len), payload).to_le_bytes());
-    out.extend_from_slice(payload);
-}
-
-/// The next whole record of `rest` (advancing it), or `None` where one is cut short,
-/// empty (the zeros some filesystems leave where an unsynced append was) or fails its
-/// checksum.
-fn next_record<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (head, tail) = rest.split_first_chunk::<8>()?;
-    let len_bytes: [u8; 4] = head[..4].try_into().ok()?;
-    let len = u32::from_le_bytes(len_bytes) as usize;
-    let crc = u32::from_le_bytes(head[4..].try_into().ok()?);
-    let payload = tail.get(..len)?;
-    if len == 0 || crc32c::crc32c_append(crc32c::crc32c(&len_bytes), payload) != crc {
-        return None;
-    }
-    *rest = &tail[len..];
-    Some(payload)
-}
-
-/// A log's query and its keys, each once and in key order, from the records before the
-/// first that is cut short or fails its checksum. `None` if the header is not whole:
-/// nothing was sent after the first append's sync without a valid header, so such a log
-/// holds no keys whose rows could be in the sink. Dropping a bad tail is right for the
-/// same reason: only appends that were synced were followed by sends.
-fn read_log(path: &Path) -> Result<Option<Log>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut rest = bytes.as_slice();
-    let Some(header) = next_record(&mut rest) else {
-        return Ok(None);
-    };
-    let Ok(query) = String::from_utf8(header.to_vec()) else {
-        return Ok(None);
-    };
-    let mut keys = std::collections::BTreeSet::new();
-    while let Some(mut append) = next_record(&mut rest) {
-        // A record whose contents do not parse is as bad as a failed checksum.
-        let Some((count, tail)) = append.split_first_chunk::<4>() else {
-            break;
-        };
-        append = tail;
-        let mut batch = Vec::new();
-        let mut whole = true;
-        for _ in 0..u32::from_le_bytes(*count) {
-            let Some((len, tail)) = append.split_first_chunk::<4>() else {
-                whole = false;
-                break;
-            };
-            let Some(key) = tail.get(..u32::from_le_bytes(*len) as usize) else {
-                whole = false;
-                break;
-            };
-            append = &tail[key.len()..];
-            batch.push(key.to_vec());
-        }
-        if !whole || !append.is_empty() {
-            break;
-        }
-        keys.extend(batch);
-    }
-    Ok(Some((query, keys.into_iter().collect())))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1734,7 +1432,7 @@ mod tests {
     fn a_row_the_frozen_epoch_holds_is_deleted_by_a_marker() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), &Default::default()).unwrap();
-        let mut part = store.part("s@0");
+        let mut part = store.part();
         // Inserted before the cut, deleted after it: the commit writes the row, so the
         // delete must reach the store too.
         part.insert_ranged("t", vec![1], vec![1]);
@@ -1770,7 +1468,7 @@ mod tests {
         };
         for round in 0..40 {
             let store = Store::open(dir.path(), &Default::default()).unwrap();
-            let mut part = store.part("s@0");
+            let mut part = store.part();
             let mut live: BTreeMap<Vec<u8>, Vec<u8>> = committed.clone();
             let mut frozen: Option<Cut> = None;
             let mut epoch = 1;
@@ -2040,15 +1738,13 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_checkpoint_keeps_the_overlay_and_the_written_logs() {
+    fn a_failed_checkpoint_keeps_the_overlay() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
-        store.log_written("0.0", "q", &[b"k".to_vec()]).unwrap();
         let table = "x".repeat(250);
         store.put(&table, b"k".to_vec(), Some(b"v".to_vec()));
         assert!(store.checkpoint(&Offsets::new(), &[]).is_err());
         assert_eq!(store.get(&table, b"k").unwrap(), Some(b"v".to_vec()));
-        assert_eq!(store.written("0.0").unwrap(), vec![b"k".to_vec()]);
     }
 
     #[test]
@@ -2063,30 +1759,12 @@ mod tests {
         store.checkpoint(&Offsets::new(), &[]).unwrap();
     }
 
-    fn logs_in(dir: &Path) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Ok(inserts) = std::fs::read_dir(log_dir(dir)) {
-            for insert in inserts {
-                let insert = insert.unwrap().path();
-                for file in std::fs::read_dir(&insert).unwrap() {
-                    out.push(format!(
-                        "{}/{}",
-                        insert.file_name().unwrap().to_str().unwrap(),
-                        file.unwrap().file_name().to_str().unwrap()
-                    ));
-                }
-            }
-        }
-        out.sort();
-        out
-    }
-
     #[test]
     fn a_frozen_epoch_is_read_until_it_completes_and_its_commit_makes_it_durable() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), &Default::default()).unwrap();
-        let mut a = store.part("s1@0");
-        let mut b = store.part("s2@0");
+        let mut a = store.part();
+        let mut b = store.part();
         a.put("t1", b"k".to_vec(), Some(b"1".to_vec()));
         b.put("t2", b"k".to_vec(), Some(b"2".to_vec()));
         let frozen = [a.freeze(1), b.freeze(1)];
@@ -2123,70 +1801,16 @@ mod tests {
     }
 
     #[test]
-    fn an_instance_removes_its_logs_of_an_epoch_only_when_it_completes() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), &Default::default()).unwrap();
-        let mut a = store.part("s1@0");
-        let mut b = store.part("s1@1");
-        a.log_written("0.0", "q", &[b"a".to_vec()]).unwrap();
-        b.log_written("0.0", "q", &[b"b".to_vec()]).unwrap();
-        a.freeze(1);
-        // Keys logged after the cut are in epoch 2 and survive epoch 1's completion.
-        a.log_written("0.0", "q", &[b"c".to_vec()]).unwrap();
-        assert_eq!(
-            logs_in(dir.path()),
-            ["0.0/s1@0.1.log", "0.0/s1@0.2.log", "0.0/s1@1.1.log"]
-        );
-        // Nothing is removed before Complete: a failed commit leaves every key.
-        assert_eq!(
-            store.written("0.0").unwrap(),
-            vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]
-        );
-        a.complete(1).unwrap();
-        assert_eq!(
-            logs_in(dir.path()),
-            ["0.0/s1@0.2.log", "0.0/s1@1.1.log"],
-            "only its own, only <= 1"
-        );
-        assert_eq!(
-            store.written_queries().unwrap(),
-            BTreeMap::from([("0.0".to_string(), "q".to_string())])
-        );
-        b.freeze(1);
-        b.complete(1).unwrap();
-        assert_eq!(logs_in(dir.path()), ["0.0/s1@0.2.log"]);
-        store.clear_written().unwrap();
-        assert!(logs_in(dir.path()).is_empty());
-    }
-
-    #[test]
     #[should_panic(expected = "two instances wrote the same key")]
     fn two_instances_writing_one_key_is_refused_in_debug_builds() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), &Default::default()).unwrap();
-        let mut a = store.part("a@0");
-        let mut b = store.part("b@0");
+        let mut a = store.part();
+        let mut b = store.part();
         a.put("t", b"k".to_vec(), Some(b"1".to_vec()));
         b.put("t", b"k".to_vec(), Some(b"2".to_vec()));
         store
             .commit(&[a.freeze(1), b.freeze(1)], &Offsets::new(), &[], &[])
             .unwrap();
-    }
-
-    #[test]
-    fn a_log_in_the_layout_of_an_earlier_version_is_refused_not_misread() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("written")).unwrap();
-        std::fs::write(dir.path().join("written").join("0.0.log"), b"old").unwrap();
-        let store = Store::open(dir.path(), &Default::default()).unwrap();
-        let error = store.written("0.0").unwrap_err().to_string();
-        assert!(error.contains("earlier version"), "{error}");
-        assert!(
-            store
-                .clear_written()
-                .unwrap_err()
-                .to_string()
-                .contains("earlier version")
-        );
     }
 }

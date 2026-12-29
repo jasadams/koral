@@ -10,12 +10,12 @@
 //! sink has a writer of its own.
 //!
 //! The *coordinator* ([`coordinator`]) is the async task that runs the job: it starts the
-//! instances in phases (re-emit, drain, read), triggers checkpoints, commits them, and
-//! stops everything on an error. A checkpoint is Flink's: sources cut their input at a
-//! batch boundary and send a barrier on every channel; an instance aligns the barriers of
-//! its channels, flushes its sinks, snapshots, freezes its overlay as the epoch, forwards
-//! the barrier and acks; with every ack in, the coordinator commits once and tells every
-//! instance the epoch is complete, which is when each removes its written-key logs.
+//! instances in phases (drain, read), triggers checkpoints, commits them, and stops
+//! everything on an error. A checkpoint is Flink's: sources cut their input at a batch
+//! boundary and send a barrier on every channel; an instance aligns the barriers of its
+//! channels, flushes its sinks, snapshots, freezes its overlay as the epoch, forwards the
+//! barrier and acks; with every ack in, the coordinator commits once and tells every
+//! instance the epoch is complete.
 //!
 //! Instances never wait on the async runtime: readers put batches in a channel the source
 //! thread selects on together with its control channel and the job's `cancel`, and sinks
@@ -61,17 +61,14 @@ pub(crate) enum Item {
 
 /// What the coordinator tells an instance.
 pub(crate) enum Control {
-    /// Start-up, phase 1: send the sink again the rows of these keys (the keys the
-    /// crashed run logged, whose rows the checkpoint holds), flush, and report.
-    Reemit(Vec<Vec<u8>>),
-    /// Start-up, phase 2: finish the step the checkpoint left unfinished, up to this
-    /// watermark, and report.
+    /// Start-up: finish the step the checkpoint left unfinished, up to this watermark,
+    /// and report.
     Drain(Option<i64>),
-    /// Start-up, phase 3: sources begin to read.
+    /// Sources begin to read.
     Start,
     /// Sources: cut checkpoint `n` at the next batch boundary.
     Trigger(u64),
-    /// Checkpoint `n` is committed: drop its frozen rows and remove its logs.
+    /// Checkpoint `n` is committed: drop its frozen rows.
     Complete(u64),
     /// Sources: no instance holds input a checkpoint stored any more; read on.
     Resume,
@@ -83,7 +80,6 @@ pub(crate) enum Control {
 
 /// What an instance tells the coordinator.
 pub(crate) enum Event {
-    Reemitted,
     Drained,
     /// The instance cut checkpoint `n`.
     Ack(Box<Ack>),
@@ -135,8 +131,6 @@ pub(crate) struct Report {
     pub rows_read: u64,
     /// Rows a keyed instance took in from the stage before it.
     pub rows_in: u64,
-    /// Logged keys a keyed instance re-emitted at start-up.
-    pub rows_reemitted: u64,
     /// Time spent filling timer buffers at start-up, in nanoseconds.
     pub schedule_scan_nanos: u64,
     pub rows_written: u64,
@@ -316,19 +310,8 @@ pub(crate) fn flush(wires: &Wires, sinks: &[Arc<KafkaSink>]) -> Result<()> {
     Ok(())
 }
 
-/// Hand the sink the rows `pipeline` made from one message: the keys about to be sent are
-/// logged first, durably, so that after a crash the sink's rows for them can be set to the
-/// checkpoint's.
-pub(crate) fn emit(
-    pipeline: &mut crate::pipeline::Pipeline,
-    sink: Option<&KafkaSink>,
-    out: &[Changes],
-    store: &mut crate::state::StateStore,
-    report: &mut Report,
-    wires: &Wires,
-) -> Result<()> {
-    // Taken every time, so keys of rows nothing was sent for are not kept.
-    let written = pipeline.take_written();
+/// Hand the sink the rows one message made.
+pub(crate) fn emit(sink: Option<&KafkaSink>, out: &[Changes], report: &mut Report, wires: &Wires) -> Result<()> {
     let Some(sink) = sink else {
         debug_assert!(out.is_empty(), "a stage with no sink sent rows to it");
         return Ok(());
@@ -336,6 +319,5 @@ pub(crate) fn emit(
     if out.is_empty() {
         return Ok(());
     }
-    pipeline.log_written(store, written)?;
     hand(sink, out, report, wires)
 }
