@@ -3,6 +3,7 @@
 //! serves what a producer asks for, `Metadata` and `Produce`, answers `ListOffsets`, and
 //! takes a `Fetch`, which it answers only when the test says so.
 
+use super::decompress;
 use crate::kafka::batch::BatchBuilder;
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
@@ -308,7 +309,8 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
                 .map(|p| {
                     let mut data = p.records.clone().unwrap();
                     let bytes = data.len();
-                    let set = RecordBatchDecoder::decode(&mut data).expect("a readable record batch");
+                    let set = RecordBatchDecoder::decode_with_custom_compression(&mut data, Some(decompress))
+                        .expect("a readable record batch");
                     assert!(data.is_empty(), "one batch for each partition");
                     Sent {
                         partition: p.index,
@@ -382,7 +384,7 @@ fn fetched(request: &FetchRequest) -> FetchResponse {
         let mut batch = BatchBuilder::new(usize::MAX);
         batch.append(0, None, Some(br#"{"k":"0"}"#));
         batch.append(0, None, Some(br#"{"k":"1"}"#));
-        data.records = Some(batch.close().bytes);
+        data.records = Some(batch.close().unwrap().bytes);
     }
     let mut topic = FetchableTopicResponse::default();
     topic.topic = asked.topic.clone();

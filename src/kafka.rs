@@ -13,7 +13,8 @@ use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListO
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
-use kafka_protocol::records::{Compression, RecordBatchDecoder};
+pub(crate) use kafka_protocol::records::Compression;
+use kafka_protocol::records::RecordBatchDecoder;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::time::Duration;
@@ -529,7 +530,7 @@ impl Client {
         for r in records {
             batch.append(r.timestamp, r.key.as_deref(), r.value.as_deref());
         }
-        let request = produce_request(topic, [(partition, batch.close().bytes)], REQUEST_TIMEOUT);
+        let request = produce_request(topic, [(partition, batch.close()?.bytes)], REQUEST_TIMEOUT);
         let leader = self.leader(topic, partition).await?;
         let response = self.send_to(&leader, PRODUCE_VERSION, &request).await?;
         let p = response
@@ -700,7 +701,7 @@ fn decode_records(mut data: Bytes, from_offset: i64, mut aborted: Vec<(i64, i64)
     Ok(out)
 }
 
-fn decompress(compressed: &mut Bytes, compression: Compression) -> Result<Bytes> {
+pub(crate) fn decompress(compressed: &mut Bytes, compression: Compression) -> Result<Bytes> {
     let take = |b: &mut Bytes| Ok(b.copy_to_bytes(b.remaining()));
     match compression {
         Compression::None => take(compressed),

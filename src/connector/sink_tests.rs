@@ -678,6 +678,134 @@ async fn keys_deletes_and_empty_and_large_values_are_sent_as_they_are() {
     flushed(flush).await.unwrap();
 }
 
+/// How many records each batch carries for a repeated payload under `options`.
+async fn batch_record_counts(options: &[(&str, &str)]) -> Vec<usize> {
+    let cluster = FakeCluster::start(1, 1).await;
+    let sink = sink(&cluster, false, options).await;
+    let (seen, _serving) = cluster.serve_all();
+    let value = "a".repeat(500);
+    let keys: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+    let batch = rows(&keys.iter().map(|k| (k.as_str(), value.as_str())).collect::<Vec<_>>());
+    write(&sink, &batch).await;
+    flushed(flushing(&sink)).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let sent: Vec<&crate::kafka::test_broker::Sent> = seen.iter().flatten().collect();
+    assert!(sent.iter().all(|s| s.bytes < 2000), "compressed batch sizes");
+    sent.iter().map(|s| s.records.len()).collect()
+}
+
+/// Compression does not change how a batch is cut: it is filled to `batch.size` in
+/// uncompressed bytes, and only then compressed.
+#[tokio::test]
+async fn compression_leaves_batch_size_counting_uncompressed_bytes() {
+    let plain = batch_record_counts(&[("properties.batch.size", "2000")]).await;
+    assert!(plain.len() > 1 && plain.iter().sum::<usize>() == 30, "{plain:?}");
+    assert!(
+        plain[0] < 30,
+        "without compression the payload fills more than one batch"
+    );
+    for codec in ["lz4", "snappy", "gzip", "zstd"] {
+        let compressed = batch_record_counts(&[
+            ("properties.batch.size", "2000"),
+            ("properties.compression.type", codec),
+        ])
+        .await;
+        assert_eq!(compressed, plain, "{codec}");
+    }
+}
+
+/// `max.request.size` and `buffer.memory` are checked on a record's uncompressed size,
+/// as Kafka's producer does, so a record that compresses well is still refused.
+#[tokio::test]
+async fn size_limits_count_a_record_uncompressed_with_compression() {
+    for option in ["properties.max.request.size", "properties.buffer.memory"] {
+        let cluster = FakeCluster::start(1, 1).await;
+        let sink = sink(
+            &cluster,
+            false,
+            &[
+                ("properties.compression.type", "lz4"),
+                ("properties.batch.size", "0"),
+                (option, "500"),
+            ],
+        )
+        .await;
+        write(&sink, &rows(&[("a", &"a".repeat(1000))])).await;
+        let err = format!("{:#}", flushed(flushing(&sink)).await.unwrap_err());
+        assert!(err.contains(&format!("'{option}' (500 bytes)")), "{err}");
+    }
+}
+
+/// Compression does not let the uncompressed backlog pass `buffer.memory`: a compressible
+/// row still counts by its uncompressed size, so a writer stops taking rows at the same
+/// point as without compression.
+#[tokio::test]
+async fn compression_does_not_let_the_backlog_pass_buffer_memory() {
+    let mut cluster = FakeCluster::start(1, 1).await;
+    let sink = sink(
+        &cluster,
+        false,
+        &[
+            ("properties.compression.type", "lz4"),
+            ("properties.batch.size", "1000"),
+            ("properties.buffer.memory", "4000"),
+        ],
+    )
+    .await;
+    let wide = "x".repeat(900);
+    write(&sink, &rows(&[("a", &wide)])).await;
+    let held = cluster.call().await;
+    let mut taken = 1;
+    loop {
+        let batch = rows(&[("a", &wide)]);
+        match tokio::time::timeout(Duration::from_millis(200), sink.write(&batch, None)).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => break,
+        }
+        taken += 1;
+        assert!(taken < 100, "the writer never stopped taking rows");
+    }
+    // About 1,000 uncompressed bytes each: the hand-over that crosses 4,000 is the last.
+    assert!((4..=6).contains(&taken), "{taken} rows were taken");
+    held.ack();
+    let flush = flushing(&sink);
+    let mut sent = 1;
+    while sent < taken {
+        let call = cluster.call().await;
+        sent += call.records();
+        call.ack();
+    }
+    drop(flush);
+}
+
+/// Batches are packed into a request by their compressed bytes on the wire: four
+/// compressible batches whose uncompressed bytes exceed `max.request.size` share one
+/// request.
+#[tokio::test]
+async fn a_request_packs_batches_by_their_compressed_bytes() {
+    let mut cluster = FakeCluster::start(1, 4).await;
+    let sink = sink(
+        &cluster,
+        true,
+        &[
+            ("properties.compression.type", "lz4"),
+            ("properties.max.request.size", "2500"),
+            ("properties.linger.ms", "600000"),
+            ("properties.delivery.timeout.ms", "700000"),
+        ],
+    )
+    .await;
+    let wide = "a".repeat(900);
+    write(&sink, &one_each(4, &wide)).await;
+    let flush = flushing(&sink);
+    let call = cluster.call().await;
+    assert_eq!(call.partition_ids(), vec![0, 1, 2, 3]);
+    let compressed: usize = call.partitions.iter().map(|p| p.bytes).sum();
+    assert!(compressed <= 2500, "{compressed}");
+    call.ack();
+    flushed(flush).await.unwrap();
+}
+
 #[tokio::test]
 async fn bad_producer_settings_are_refused_when_the_sink_opens() {
     let cluster = FakeCluster::start(1, 1).await;
@@ -740,4 +868,19 @@ async fn bad_producer_settings_are_refused_when_the_sink_opens() {
     }
     let err = refused(&[("properties.acks", "1")]).await;
     assert!(err.contains("'properties.acks' is not supported"), "{err}");
+    for value in ["brotli", "zst", "LZ4", ""] {
+        let err = refused(&[("properties.compression.type", value)]).await;
+        assert!(
+            err.contains("table out") && err.contains("'properties.compression.type'"),
+            "{err}"
+        );
+        assert!(err.contains("supported values are"), "{err}");
+    }
+    for codec in ["none", "lz4", "snappy", "gzip", "zstd"] {
+        let table = table(&cluster, false, &[("properties.compression.type", codec)]);
+        assert!(
+            KafkaSink::open(&table, &mut Clients::default()).await.is_ok(),
+            "{codec}"
+        );
+    }
 }

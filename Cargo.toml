@@ -21,6 +21,8 @@ futures = "0.3.34"
 kafka-protocol = { version = "0.18", default-features = false, features = ["broker", "client", "messages_enums", "gzip", "snappy"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
 ruzstd = "0.9"
+# zstd writing: level 3, no long-distance matching or SIMD (safe Rust).
+zrip = { version = "0.8.38", default-features = false, features = ["std", "frame"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # JSON_QUERY keeps key order and numbers exactly as written.
 serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }

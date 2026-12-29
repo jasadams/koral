@@ -39,7 +39,7 @@ realistic example workloads along the way:
   - `scan.startup.mode` (`earliest-offset` or `latest-offset`);
   - `scan.bounded.mode` (`latest-offset`, for jobs that finish);
   - `sink.partitioner`: without it, a row with no key goes to every partition of the topic in turn, as Kafka's own partitioner spreads keyless records, and Flink's `default` does (Flink's `fixed` is not its default). Koral's writer follows Kafka's rule (KIP-794): it stays on one partition until a batch there is full (`properties.batch.size`), or until it has had that many bytes there, then moves to the next, with writer `i` starting at partition `i % P`. So a job that writes less than that writes one partition. Kafka also weighs partitions by broker load, which Koral does not. `fixed` sends writer `i`'s rows to partition `i % P` (every row to partition 0 at one core), and `round-robin` spreads rows one at a time;
-  - `properties.batch.size`, `properties.linger.ms`, `properties.max.request.size`, `properties.buffer.memory`, `properties.delivery.timeout.ms` and `properties.request.timeout.ms`, on a table that is written to (see [Writing to Kafka](#writing-to-kafka)); on a table that is only read they are refused;
+  - `properties.batch.size`, `properties.linger.ms`, `properties.max.request.size`, `properties.buffer.memory`, `properties.delivery.timeout.ms`, `properties.request.timeout.ms` and `properties.compression.type`, on a table that is written to (see [Writing to Kafka](#writing-to-kafka)); on a table that is only read they are refused;
   - `PRIMARY KEY (columns) NOT ENFORCED`, as Flink's upsert sinks declare it: each record's key is those columns as JSON, and Kafka's default partitioner (murmur2 of the key) chooses its partition, so a key's updates stay in order.
 - **Source columns:** besides the columns its records hold, a table that is read may declare
   - computed columns: `name TYPE GENERATED ALWAYS AS (expression) STORED`, computed from the record's fields and metadata;
@@ -251,7 +251,11 @@ instance that writes a sink has one of its own, with its own connections:
 - one request to a broker carries a batch for each of its partitions that has one, up to
   `max.request.size`, the partitions taking turns;
 - each connection has one request in flight, so a partition's rows stay in order when a batch is
-  resent.
+  resent;
+- a record batch is compressed when it is closed, if a codec is set: only the records after the
+  batch header are compressed, as Kafka's record batch format requires, so the codec in the
+  batch attributes lets any Kafka consumer read it, and the length and CRC cover the compressed
+  bytes.
 
 The settings are Kafka's, given per table as `'properties.<name>'`:
 
@@ -263,12 +267,32 @@ The settings are Kafka's, given per table as `'properties.<name>'`:
 | `properties.buffer.memory` | 33554432 | 33554432 | Bytes of batches queued and in flight at which a writer takes no more rows. |
 | `properties.delivery.timeout.ms` | 120000 | 120000 | Milliseconds after a batch is started by which it must be acknowledged, or the job stops. If not set, it is raised to `linger.ms` plus `request.timeout.ms` when that is larger. |
 | `properties.request.timeout.ms` | 30000 | 30000 | Milliseconds a write waits for the broker's answer before it is tried again. |
+| `properties.compression.type` | none | none | The codec for each record batch: `none`, `lz4`, `snappy`, `gzip` or `zstd`. Compression shrinks the topic and the network bytes written, at the cost of CPU on the writing job; records, keys and deletes are unchanged and any Kafka consumer reads them. |
 
 Koral's batches are larger than Kafka's by default, so that a request costs less per row where a
 round trip costs something. Each value is a whole number. A `batch.size` above `buffer.memory`, a
-`delivery.timeout.ms` that is set below `linger.ms` plus `request.timeout.ms`, and any other
-`properties.*` option, is refused when the job starts.
+`delivery.timeout.ms` that is set below `linger.ms` plus `request.timeout.ms`, a
+`properties.compression.type` other than the five names above, and any other `properties.*`
+option, is refused when the job starts.
 
+- **Compression:** `properties.compression.type` defaults to `none`, which writes the same bytes
+  as before and does no compression work. The codecs are pure Rust: `lz4_flex` writes the LZ4
+  frame format with independent 64 KiB blocks, no block or content checksums and the mandatory
+  frame header checksum, as Kafka's producer does; snappy uses the xerial block framing (32 KiB
+  blocks) Kafka uses; gzip uses `flate2` through `kafka-protocol`; and zstd uses `zrip` at
+  Kafka's default level 3, with one reusable encoder per writer (about 2 MiB of tables and
+  workspace after batches of 512 KiB) and no long-distance matching or adaptive level.
+  Reading a zstd topic still uses `ruzstd`. `batch.size` is still the uncompressed size the
+  batch is filled to before it is compressed, and `max.request.size` and `buffer.memory` still
+  check a row's uncompressed size, as Kafka's producer does. `buffer.memory` counts a queued or in-flight
+  batch by its uncompressed size, as Kafka's buffer pool charges the batch buffer rather than
+  its compressed output, so compression does not let a writer take more rows before its backlog
+  is full. Once a batch is closed only its compressed bytes are kept. A request packs closed
+  batches by their compressed wire bytes up to `max.request.size`. A batch whose compressed
+  payload is larger than its records (as for random data) is still sent with that codec, as
+  Kafka's producer does; it is not sent uncompressed. The compression level options
+  (`compression.gzip.level`, `compression.lz4.level`, `compression.zstd.level`) are not
+  supported.
 - A row whose record is larger than `max.request.size` or `buffer.memory` stops the job with an
   error naming the option.
 - The broker has its own limit on a batch (`message.max.bytes`, about 1 MiB by default, which a
@@ -467,7 +491,7 @@ src/
   runtime/         the instances: threads, channels, watermark valve, barriers, the coordinator
   connector.rs     Kafka sources and sinks, JSON and raw formats
   kafka.rs         a small pure-Rust Kafka client (metadata, offsets, fetch, produce)
-  kafka/batch.rs   the record batch format, written one record at a time
+  kafka/batch.rs   the record batch format, written one record at a time and compressed when closed
   kafka/producer.rs  the sinks' producer: batches by partition, requests by broker
 ```
 
@@ -521,8 +545,11 @@ Each `INSERT` is planned into **stages** (`src/pipeline/physical.rs`), as Flink 
 
 Koral keeps source positions itself, like Flink, so it needs no Kafka consumer groups.
 
-All Koral code is pure Rust, including Kafka compression (`lz4_flex`, `ruzstd`) and the
-state store (`fjall`, which compresses with `lz4_flex`, and `xxhash-rust` for its keys).
+All Koral code is pure Rust, including Kafka compression and the state store (`fjall`,
+which compresses with `lz4_flex`, and `xxhash-rust` for its keys). Writing compressed
+batches uses `lz4_flex` for LZ4 framing, `kafka-protocol`'s gzip and snappy, and `zrip` for
+zstd. Reading them uses `lz4_flex` for LZ4, `kafka-protocol`'s gzip and snappy, and
+`ruzstd` for zstd, which is used only for reading zstd batches.
 The C libraries in the build are zstd, which DataFusion always includes for its own spill
 files, and jemalloc (`tikv-jemallocator`), the memory allocator of the `koral` binary. On one
 workload with a large state (6.5 GB), jemalloc lowered peak memory by about 30% against the

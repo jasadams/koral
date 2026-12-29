@@ -2,7 +2,11 @@
 //! the batch's size in bytes as it grows. The `kafka-protocol` crate's encoder takes all of
 //! a batch's records at once.
 
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
+use kafka_protocol::compression::{Compressor, Gzip, Snappy};
+pub(crate) use kafka_protocol::records::Compression;
+use lz4_flex::frame::{BlockMode, BlockSize, FrameEncoder, FrameInfo};
 use std::io::Write;
 
 /// The bytes of a batch before its first record.
@@ -13,7 +17,7 @@ const CHECKSUMMED_FROM: usize = 21;
 /// A finished batch.
 pub(crate) struct Batch {
     pub bytes: Bytes,
-    /// The size the batch would have without compression, which Koral does not do yet.
+    /// The size the batch would have without compression.
     pub uncompressed: usize,
 }
 
@@ -76,30 +80,147 @@ impl BatchBuilder {
         self.uncompressed += added;
     }
 
-    /// Fill in the header and the checksum.
-    pub fn close(self) -> Batch {
+    /// Fill in the header and the checksum of an uncompressed batch.
+    pub fn close(self) -> Result<Batch> {
+        self.close_with(&mut BatchCompressor::new(Compression::None))
+    }
+
+    /// Fill in the header and the checksum, compressing the records with `compressor` if it
+    /// has a codec. Only the records after the header are compressed; the length and
+    /// checksum cover the compressed bytes.
+    pub fn close_with(self, compressor: &mut BatchCompressor) -> Result<Batch> {
         let mut out = self.out;
-        let length = (out.len() - 12) as i32;
-        let mut header = [0u8; HEADER_BYTES];
-        // The base offset (0..8) stays zero: the broker assigns offsets.
-        header[8..12].copy_from_slice(&length.to_be_bytes());
-        header[12..16].copy_from_slice(&(-1i32).to_be_bytes()); // partition leader epoch
-        header[16] = 2; // magic
-        // Attributes (21..23) stay zero: no compression, create time, not transactional.
-        header[23..27].copy_from_slice(&(self.records - 1).to_be_bytes()); // last offset delta
-        header[27..35].copy_from_slice(&self.base_timestamp.to_be_bytes());
-        header[35..43].copy_from_slice(&self.max_timestamp.to_be_bytes());
-        header[43..51].copy_from_slice(&(-1i64).to_be_bytes()); // producer id
-        header[51..53].copy_from_slice(&(-1i16).to_be_bytes()); // producer epoch
-        header[53..57].copy_from_slice(&(-1i32).to_be_bytes()); // base sequence
-        header[57..61].copy_from_slice(&self.records.to_be_bytes());
-        out[..HEADER_BYTES].copy_from_slice(&header);
-        let checksum = crc32c::crc32c(&out[CHECKSUMMED_FROM..]);
-        out[17..CHECKSUMMED_FROM].copy_from_slice(&checksum.to_be_bytes());
-        Batch {
-            bytes: Bytes::from(out),
-            uncompressed: self.uncompressed,
+        let records = self.records;
+        let base_timestamp = self.base_timestamp;
+        let max_timestamp = self.max_timestamp;
+        let uncompressed = self.uncompressed;
+        let compression = compressor.compression;
+        if compression == Compression::None {
+            let length = (out.len() - 12) as i32;
+            let mut header = [0u8; HEADER_BYTES];
+            write_header(&mut header, length, records, base_timestamp, max_timestamp, compression);
+            out[..HEADER_BYTES].copy_from_slice(&header);
+            let checksum = crc32c::crc32c(&out[CHECKSUMMED_FROM..]);
+            out[17..CHECKSUMMED_FROM].copy_from_slice(&checksum.to_be_bytes());
+            return Ok(Batch {
+                bytes: Bytes::from(out),
+                uncompressed,
+            });
         }
+        let mut bytes = vec![0u8; HEADER_BYTES];
+        compressor.compress_into(&out[HEADER_BYTES..], &mut bytes)?;
+        let length = (bytes.len() - 12) as i32;
+        let mut header = [0u8; HEADER_BYTES];
+        write_header(&mut header, length, records, base_timestamp, max_timestamp, compression);
+        bytes[..HEADER_BYTES].copy_from_slice(&header);
+        let checksum = crc32c::crc32c(&bytes[CHECKSUMMED_FROM..]);
+        bytes[17..CHECKSUMMED_FROM].copy_from_slice(&checksum.to_be_bytes());
+        Ok(Batch {
+            bytes: Bytes::from(bytes),
+            uncompressed,
+        })
+    }
+}
+
+/// Compresses a writer's record batches, keeping the codec and zstd's reusable encoder
+/// state (hash tables and workspace) for the next batch. Only the writer uses it.
+pub(crate) struct BatchCompressor {
+    compression: Compression,
+    /// zrip's encoder for level 3 (Kafka's default), created on the first zstd batch.
+    zstd: Option<zrip::CompressContext>,
+}
+
+impl BatchCompressor {
+    pub fn new(compression: Compression) -> Self {
+        BatchCompressor {
+            compression,
+            zstd: None,
+        }
+    }
+
+    /// Append a compressed frame of `records` to `out`, framed as Kafka's producer does.
+    fn compress_into(&mut self, records: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        match self.compression {
+            Compression::None => out.extend_from_slice(records),
+            Compression::Gzip => {
+                Gzip::compress(out, |buf| {
+                    buf.extend_from_slice(records);
+                    Ok(())
+                })
+                .context("compress gzip batch")?;
+            }
+            Compression::Snappy => {
+                // The xerial block framing Kafka's SnappyOutputStream writes: the magic
+                // header, then blocks of at most 32 KiB, each with its compressed length
+                // before it.
+                Snappy::compress(out, |buf| {
+                    buf.extend_from_slice(records);
+                    Ok(())
+                })
+                .context("compress snappy batch")?;
+            }
+            Compression::Lz4 => {
+                // As Kafka's Lz4BlockOutputStream: the LZ4 frame format, independent 64 KiB
+                // blocks, no block or content checksums and the mandatory header checksum.
+                let info = FrameInfo::new()
+                    .block_size(BlockSize::Max64KB)
+                    .block_mode(BlockMode::Independent);
+                let mut encoder = FrameEncoder::with_frame_info(info, out);
+                encoder.write_all(records)?;
+                encoder.finish().map_err(|e| anyhow!("compress lz4 batch: {e}"))?;
+            }
+            Compression::Zstd => {
+                let context = match &mut self.zstd {
+                    Some(context) => context,
+                    None => self.zstd.insert(
+                        zrip::CompressContext::new(ZSTD_LEVEL).map_err(|e| anyhow!("create zstd encoder: {e}"))?,
+                    ),
+                };
+                let compressed = context
+                    .compress(records)
+                    .map_err(|e| anyhow!("compress zstd batch: {e}"))?;
+                out.extend_from_slice(&compressed);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Kafka's default zstd level.
+const ZSTD_LEVEL: i32 = 3;
+
+fn write_header(
+    header: &mut [u8; HEADER_BYTES],
+    length: i32,
+    records: i32,
+    base_timestamp: i64,
+    max_timestamp: i64,
+    compression: Compression,
+) {
+    // The base offset (0..8) stays zero: the broker assigns offsets.
+    header[8..12].copy_from_slice(&length.to_be_bytes());
+    header[12..16].copy_from_slice(&(-1i32).to_be_bytes()); // partition leader epoch
+    header[16] = 2; // magic
+    // The codec is the low three bits of the first attributes byte (big endian i16).
+    let attributes = codec_id(compression) as i16;
+    header[21..23].copy_from_slice(&attributes.to_be_bytes());
+    header[23..27].copy_from_slice(&(records - 1).to_be_bytes()); // last offset delta
+    header[27..35].copy_from_slice(&base_timestamp.to_be_bytes());
+    header[35..43].copy_from_slice(&max_timestamp.to_be_bytes());
+    header[43..51].copy_from_slice(&(-1i64).to_be_bytes()); // producer id
+    header[51..53].copy_from_slice(&(-1i16).to_be_bytes()); // producer epoch
+    header[53..57].copy_from_slice(&(-1i32).to_be_bytes()); // base sequence
+    header[57..61].copy_from_slice(&records.to_be_bytes());
+}
+
+/// Kafka's codec number, as stored in the batch attributes.
+fn codec_id(compression: Compression) -> u8 {
+    match compression {
+        Compression::None => 0,
+        Compression::Gzip => 1,
+        Compression::Snappy => 2,
+        Compression::Lz4 => 3,
+        Compression::Zstd => 4,
     }
 }
 
@@ -173,7 +294,8 @@ mod tests {
 
     fn decoded(batch: &Batch) -> Vec<Row> {
         let mut bytes = batch.bytes.clone();
-        let set = RecordBatchDecoder::decode(&mut bytes).unwrap();
+        let set =
+            RecordBatchDecoder::decode_with_custom_compression(&mut bytes, Some(crate::kafka::decompress)).unwrap();
         assert!(bytes.is_empty());
         set.records
             .into_iter()
@@ -214,9 +336,162 @@ mod tests {
             assert_eq!(builder.size(), before + added);
         }
         let size = builder.size();
-        let batch = builder.close();
+        let batch = builder.close().unwrap();
         assert_eq!((batch.bytes.len(), batch.uncompressed), (size, size));
         assert_eq!(decoded(&batch), rows);
+    }
+
+    /// Every codec Kafka accepts round-trips through Kafka's own decoder, sets the codec
+    /// in the batch attributes and writes Kafka's framing after the 61-byte header.
+    #[test]
+    fn every_codec_writes_kafkas_framing_and_decodes_to_the_records() {
+        let rows: Vec<Row> = (0..50)
+            .map(|i| {
+                let value = format!(
+                    r#"{{"event_id":"e{i}","tenant_id":"t{}","value":"a repeated value"}}"#,
+                    i % 3
+                );
+                (
+                    1_000 + i as i64,
+                    Some(format!(r#"{{"k":"k{i}"}}"#).into_bytes()),
+                    Some(value.into_bytes()),
+                )
+            })
+            .collect();
+        for compression in [
+            Compression::None,
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Lz4,
+            Compression::Zstd,
+        ] {
+            let mut compressor = BatchCompressor::new(compression);
+            let mut builder = BatchBuilder::new(1 << 20);
+            for (timestamp, key, value) in &rows {
+                builder.append(*timestamp, key.as_deref(), value.as_deref());
+            }
+            let size = builder.size();
+            let batch = builder.close_with(&mut compressor).unwrap();
+            let attributes = i16::from_be_bytes([batch.bytes[21], batch.bytes[22]]);
+            assert_eq!(attributes & 7, codec_id(compression) as i16);
+            let length = i32::from_be_bytes(batch.bytes[8..12].try_into().unwrap()) as usize;
+            assert_eq!(length, batch.bytes.len() - 12);
+            assert_eq!(batch.uncompressed, size);
+            assert_eq!(decoded(&batch), rows, "{compression:?}");
+            if compression == Compression::None {
+                assert_eq!(batch.bytes.len(), size);
+            } else {
+                assert!(
+                    batch.bytes.len() < size,
+                    "{compression:?}: {} >= {size}",
+                    batch.bytes.len()
+                );
+            }
+            let payload = &batch.bytes[HEADER_BYTES..];
+            match compression {
+                Compression::None => {}
+                Compression::Gzip => assert_eq!(&payload[..3], &[0x1f, 0x8b, 0x08]),
+                Compression::Snappy => assert_eq!(&payload[..16], b"\x82SNAPPY\x00\x00\x00\x00\x01\x00\x00\x00\x01"),
+                Compression::Lz4 => {
+                    // Kafka's Lz4BlockOutputStream: magic, FLG (version 1, independent
+                    // 64 KiB blocks, no block or content checksums), BD, then the mandatory
+                    // frame header checksum (xxHash32 of FLG and BD, high byte).
+                    assert_eq!(&payload[..7], &[0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82]);
+                }
+                Compression::Zstd => assert_eq!(&payload[..4], &[0x28, 0xb5, 0x2f, 0xfd]),
+            }
+        }
+    }
+
+    /// The batch is filled to its size before compression: the limit and size count
+    /// uncompressed bytes, and the closed batch holds only compressed bytes.
+    #[test]
+    fn a_compressed_batch_is_filled_to_its_uncompressed_limit() {
+        let mut compressor = BatchCompressor::new(Compression::Lz4);
+        let mut builder = BatchBuilder::new(400);
+        let value = vec![b'a'; 100];
+        while builder.size() + builder.record_bytes(0, None, Some(&value)) <= 400 {
+            builder.append(0, None, Some(&value));
+        }
+        let size = builder.size();
+        assert!(size <= 400 && size + builder.record_bytes(0, None, Some(&value)) > 400);
+        assert!(size > 350);
+        let batch = builder.close_with(&mut compressor).unwrap();
+        assert_eq!(batch.uncompressed, size);
+        assert!(batch.bytes.len() < size);
+    }
+
+    /// Random bytes do not shrink: each codec still marks the batch with its codec, the
+    /// payload may be larger than the records, and what was appended decodes back exactly
+    /// (as Kafka keeps a compressed batch even when compression expands it).
+    #[test]
+    fn an_incompressible_batch_keeps_its_codec_when_it_grows() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = Vec::with_capacity(64 * 1024);
+        for _ in 0..64 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            random.push((state >> 24) as u8);
+        }
+        let rows = vec![
+            (1_000, Some(b"key".to_vec()), Some(random[..32 * 1024].to_vec())),
+            (1_000, None, Some(random[32 * 1024..].to_vec())),
+        ];
+        for compression in [
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Lz4,
+            Compression::Zstd,
+        ] {
+            let mut compressor = BatchCompressor::new(compression);
+            let mut builder = BatchBuilder::new(1 << 20);
+            for (timestamp, key, value) in &rows {
+                builder.append(*timestamp, key.as_deref(), value.as_deref());
+            }
+            let size = builder.size();
+            let batch = builder.close_with(&mut compressor).unwrap();
+            assert!(
+                batch.bytes.len() > size,
+                "{compression:?}: {} bytes did not grow past {size}",
+                batch.bytes.len()
+            );
+            assert_eq!(
+                i16::from_be_bytes([batch.bytes[21], batch.bytes[22]]) & 7,
+                codec_id(compression) as i16
+            );
+            assert_eq!(batch.uncompressed, size);
+            assert_eq!(decoded(&batch), rows, "{compression:?}");
+        }
+    }
+
+    /// A single-record batch and a multi-megabyte batch round-trip through every codec.
+    #[test]
+    fn one_record_and_multi_megabyte_batches_round_trip_every_codec() {
+        let large_value = format!(r#"{{"k":"big","v":"{}"}}"#, "abcdefgh".repeat(400_000));
+        assert!(large_value.len() > 3_000_000);
+        let single: Vec<Row> = vec![(5_000, Some(b"only".to_vec()), Some(br#"{"v":1}"#.to_vec()))];
+        let large: Vec<Row> = vec![(6_000, Some(b"big".to_vec()), Some(large_value.into_bytes()))];
+        for compression in [
+            Compression::None,
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Lz4,
+            Compression::Zstd,
+        ] {
+            let mut compressor = BatchCompressor::new(compression);
+            for (rows, minimum) in [(&single, 0), (&large, 3_000_000)] {
+                let mut builder = BatchBuilder::new(usize::MAX);
+                for (timestamp, key, value) in rows {
+                    builder.append(*timestamp, key.as_deref(), value.as_deref());
+                }
+                let size = builder.size();
+                assert!(size >= minimum);
+                let batch = builder.close_with(&mut compressor).unwrap();
+                assert_eq!(batch.uncompressed, size);
+                assert_eq!(decoded(&batch), *rows, "{compression:?} size {minimum}");
+            }
+        }
     }
 
     #[test]

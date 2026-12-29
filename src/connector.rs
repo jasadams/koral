@@ -1,6 +1,6 @@
 //! Kafka sources and sinks with the JSON and raw formats, configured with Flink's option names.
 
-use crate::kafka::{Client, Producer, ProducerConfig, Record, StartOffset};
+use crate::kafka::{Client, Compression, Producer, ProducerConfig, Record, StartOffset};
 use crate::pipeline::Rows;
 use crate::sql::ColumnSource;
 use crate::sql::TableDef;
@@ -52,7 +52,11 @@ const KAFKA_OPTIONS: &[&str] = &[
     "properties.buffer.memory",
     "properties.delivery.timeout.ms",
     "properties.request.timeout.ms",
+    "properties.compression.type",
 ];
+
+/// The compression codecs a sink can write, as Kafka names them.
+pub(crate) const COMPRESSION_TYPES: &[&str] = &["none", "lz4", "snappy", "gzip", "zstd"];
 
 /// The options that set up a sink's producer, under Kafka's names.
 const PRODUCER_OPTIONS: &[&str] = &[
@@ -62,6 +66,7 @@ const PRODUCER_OPTIONS: &[&str] = &[
     "properties.buffer.memory",
     "properties.delivery.timeout.ms",
     "properties.request.timeout.ms",
+    "properties.compression.type",
 ];
 
 /// Refuse producer settings on a table that is only read.
@@ -111,6 +116,18 @@ fn producer_config(table: &TableDef) -> Result<ProducerConfig> {
         }
         default.delivery_timeout.max(least)
     };
+    let compression = match table.options.get("properties.compression.type").map(String::as_str) {
+        None | Some("none") => Compression::None,
+        Some("lz4") => Compression::Lz4,
+        Some("snappy") => Compression::Snappy,
+        Some("gzip") => Compression::Gzip,
+        Some("zstd") => Compression::Zstd,
+        Some(other) => bail!(
+            "table {}: 'properties.compression.type' '{other}' is not supported; supported values are {}",
+            table.name,
+            COMPRESSION_TYPES.join(", ")
+        ),
+    };
     let config = ProducerConfig {
         batch_size: number("properties.batch.size", default.batch_size)?,
         linger,
@@ -118,6 +135,7 @@ fn producer_config(table: &TableDef) -> Result<ProducerConfig> {
         buffer_memory: number("properties.buffer.memory", default.buffer_memory)?,
         delivery_timeout,
         request_timeout,
+        compression,
     };
     if config.delivery_timeout < config.linger.saturating_add(config.request_timeout) {
         bail!(
