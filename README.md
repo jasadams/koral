@@ -364,7 +364,8 @@ described above, together with `--state-max-journal-size`.
 
 ## Released images
 
-Each release is an amd64 image named by its version, `ghcr.io/jasadams/koral:<version>`.
+Each release is a multi-platform image for `linux/amd64` and `linux/arm64`, named by
+its version, `ghcr.io/jasadams/koral:<version>`.
 There is no `latest` tag: a deployment names the version it runs, and goes back by naming an
 earlier one.
 
