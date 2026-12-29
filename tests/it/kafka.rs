@@ -766,6 +766,7 @@ async fn producer_settings_on_a_source_are_refused() {
         "buffer.memory",
         "delivery.timeout.ms",
         "request.timeout.ms",
+        "compression.type",
     ] {
         let bad = script(&input, &output, true).replacen(
             "'format' = 'json',",
@@ -804,6 +805,9 @@ async fn a_table_written_and_read_takes_producer_settings_and_keeps_every_value(
         "'properties.batch.size' = '0', 'properties.linger.ms' = '0'",
         "'properties.batch.size' = '1024', 'properties.linger.ms' = '20',
          'properties.max.request.size' = '1000000', 'properties.buffer.memory' = '2000000'",
+        "'properties.batch.size' = '1024', 'properties.linger.ms' = '20',
+         'properties.max.request.size' = '1000000', 'properties.buffer.memory' = '2000000',
+         'properties.compression.type' = 'lz4'",
     ] {
         let (input, middle, output) = (
             format!("{input}-{}", settings.len()),
@@ -848,6 +852,216 @@ async fn a_table_written_and_read_takes_producer_settings_and_keeps_every_value(
     }
 }
 
+/// The batches the broker stored for a partition, read without decoding them.
+async fn stored_batches(topic: &str, partition: i32) -> Vec<Bytes> {
+    use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+    use kafka_protocol::messages::*;
+    use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut p = FetchPartition::default();
+    p.partition = partition;
+    p.fetch_offset = 0;
+    p.current_leader_epoch = -1;
+    p.log_start_offset = -1;
+    p.partition_max_bytes = 32 * 1024 * 1024;
+    let mut t = FetchTopic::default();
+    t.topic = TopicName(StrBytes::from_string(topic.to_string()));
+    t.partitions.push(p);
+    let mut request = FetchRequest::default();
+    request.replica_id = BrokerId(-1);
+    request.max_wait_ms = 100;
+    request.min_bytes = 1;
+    request.max_bytes = 32 * 1024 * 1024;
+    request.isolation_level = 1;
+    request.session_epoch = -1;
+    request.topics.push(t);
+    let mut header = RequestHeader::default();
+    header.request_api_key = FetchRequest::KEY;
+    header.request_api_version = 11;
+    header.correlation_id = 1;
+    header.client_id = Some(StrBytes::from_static_str("koral-test"));
+    let mut buf = BytesMut::new();
+    header.encode(&mut buf, FetchRequest::header_version(11)).unwrap();
+    request.encode(&mut buf, 11).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(broker()).await.unwrap();
+    stream.write_i32(buf.len() as i32).await.unwrap();
+    stream.write_all(&buf).await.unwrap();
+    let len = stream.read_i32().await.unwrap();
+    let mut body = vec![0u8; len as usize];
+    stream.read_exact(&mut body).await.unwrap();
+    let mut body = Bytes::from(body);
+    ResponseHeader::decode(&mut body, FetchResponse::header_version(11)).unwrap();
+    let response = FetchResponse::decode(&mut body, 11).unwrap();
+    let data = &response.responses[0].partitions[0];
+    assert_eq!(data.error_code, 0, "fetch {topic}-{partition}");
+    let mut records = data.records.clone().unwrap_or_default();
+    let mut batches = Vec::new();
+    while records.len() >= 12 {
+        let length = i32::from_be_bytes(records[8..12].try_into().unwrap()) as usize;
+        if records.len() < 12 + length {
+            break;
+        }
+        batches.push(records.split_to(12 + length));
+    }
+    batches
+}
+
+/// Every supported codec stores batches with that codec in the attributes, and Koral reads
+/// the same rows back: keys, values and deletes, including a one-record batch, an
+/// incompressible batch and a batch of a few megabytes.
+#[tokio::test]
+async fn compressed_sinks_store_the_codec_and_koral_reads_keys_and_deletes_back() {
+    use datafusion::arrow::array::BooleanArray;
+    use koral::connector::{Clients, KafkaSink};
+    let client = Client::new(&broker());
+    // A few megabytes of a repeated value, and random letters that LZ4 cannot shrink.
+    let large = "abcdefgh".repeat(250_000);
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let random: String = (0..200_000)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (b'a' + ((state >> 33) % 26) as u8) as char
+        })
+        .collect();
+    let expected = vec![
+        (Some(r#"{"k":"k1"}"#.into()), Some(r#"{"k":"k1","v":"alpha"}"#.into())),
+        (Some(r#"{"k":"k2"}"#.into()), Some(r#"{"k":"k2","v":"beta"}"#.into())),
+        (Some(r#"{"k":"k3"}"#.into()), Some(r#"{"k":"k3","v":"gamma"}"#.into())),
+        (Some(r#"{"k":"k1"}"#.into()), None),
+        (
+            Some(r#"{"k":"k4"}"#.into()),
+            Some(format!(r#"{{"k":"k4","v":"{random}"}}"#)),
+        ),
+        (
+            Some(r#"{"k":"k5"}"#.into()),
+            Some(format!(r#"{{"k":"k5","v":"{large}"}}"#)),
+        ),
+    ];
+    for (codec, option, id) in [
+        ("none", ", 'properties.compression.type' = 'none'", 0),
+        ("lz4", ", 'properties.compression.type' = 'lz4'", 3),
+        ("snappy", ", 'properties.compression.type' = 'snappy'", 2),
+        ("gzip", ", 'properties.compression.type' = 'gzip'", 1),
+        ("zstd", ", 'properties.compression.type' = 'zstd'", 4),
+        ("default", "", 4),
+    ] {
+        let output = topic(&format!("compressed-{codec}"));
+        create_topic_with_configs(&output, 1, &[("max.message.bytes", "16777216")]).await;
+        let script = format!(
+            "CREATE TEMPORARY TABLE src (k STRING NOT NULL, v STRING)
+               WITH ('connector' = 'kafka', 'topic' = '{}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{}');
+             CREATE TABLE out (k STRING NOT NULL, v STRING, PRIMARY KEY (k) NOT ENFORCED)
+               WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                     'properties.bootstrap.servers' = '{}'{option});
+             INSERT INTO out SELECT k, v FROM src;",
+            topic("unused"),
+            broker(),
+            broker()
+        );
+        let job = koral::plan(&script).await.unwrap();
+        let mut clients = Clients::default();
+        let sink = KafkaSink::open(&job.tables["out"], &mut clients).await.unwrap();
+        let schema = job.tables["out"].schema.clone();
+        let column = |index: usize, values: Vec<Option<&str>>| {
+            let array = StringArray::from(values);
+            datafusion::arrow::compute::cast(&array, schema.field(index).data_type()).unwrap()
+        };
+        // One record in its own batch.
+        let one = RecordBatch::try_new(
+            schema.clone(),
+            vec![column(0, vec![Some("k1")]), column(1, vec![Some("alpha")])],
+        )
+        .unwrap();
+        sink.write(&one, None).await.unwrap();
+        sink.flush().await.unwrap();
+        // Normal rows, a delete, random bytes, then a few megabytes in a batch of its own.
+        let keys = column(0, vec![Some("k2"), Some("k3"), Some("k1"), Some("k4"), Some("k5")]);
+        let values = column(
+            1,
+            vec![
+                Some("beta"),
+                Some("gamma"),
+                Some("delta"),
+                Some(random.as_str()),
+                Some(large.as_str()),
+            ],
+        );
+        let deleted = BooleanArray::from(vec![false, false, true, false, false]);
+        let rest = RecordBatch::try_new(schema, vec![keys, values]).unwrap();
+        sink.write(&rest, Some(&deleted)).await.unwrap();
+        sink.flush().await.unwrap();
+        drop(sink);
+        let batches = stored_batches(&output, 0).await;
+        assert!(
+            batches.len() >= 3,
+            "{codec}: {} batches, expected the one-row, random and large batches",
+            batches.len()
+        );
+        for stored in &batches {
+            let attributes = i16::from_be_bytes([stored[21], stored[22]]);
+            assert_eq!(attributes & 7, id, "{codec}: stored codec");
+        }
+        let fetched = client
+            .fetch(&output, 0, 0, 16 << 20, Duration::from_millis(200))
+            .await
+            .unwrap();
+        let records: Vec<(Option<String>, Option<String>)> = fetched
+            .records
+            .into_iter()
+            .map(|r| {
+                (
+                    r.key.map(|k| String::from_utf8(k.to_vec()).unwrap()),
+                    r.value.map(|v| String::from_utf8(v.to_vec()).unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(records, expected, "{codec}");
+    }
+}
+
+/// Compression does not get a batch past the broker's own message size limit: an
+/// incompressible record above it still fails the send.
+#[tokio::test]
+async fn compression_still_respects_the_brokers_message_size_limit() {
+    use koral::connector::{Clients, KafkaSink};
+    let output = topic("compressed-too-large");
+    let script = format!(
+        "CREATE TEMPORARY TABLE src (v STRING) WITH ('connector' = 'kafka', 'topic' = '{}',
+           'format' = 'json', 'properties.bootstrap.servers' = '{}');
+         CREATE TABLE out (v STRING) WITH ('connector' = 'kafka', 'topic' = '{output}',
+           'format' = 'json', 'properties.bootstrap.servers' = '{}',
+           'properties.compression.type' = 'lz4', 'properties.linger.ms' = '0');
+         INSERT INTO out SELECT v FROM src;",
+        topic("unused"),
+        broker(),
+        broker()
+    );
+    let job = koral::plan(&script).await.unwrap();
+    let mut clients = Clients::default();
+    let sink = KafkaSink::open(&job.tables["out"], &mut clients).await.unwrap();
+    // 2 MiB of pseudo-random letters, which LZ4 cannot shrink under the broker's ~1 MiB
+    // default message.max.bytes.
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let value: String = (0..2 * 1024 * 1024)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (b'a' + ((state >> 33) % 26) as u8) as char
+        })
+        .collect();
+    let schema = job.tables["out"].schema.clone();
+    let values = StringArray::from(vec![Some(value)]);
+    let values = datafusion::arrow::compute::cast(&values, schema.field(0).data_type()).unwrap();
+    let batch = RecordBatch::try_new(schema, vec![values]).unwrap();
+    sink.write(&batch, None).await.unwrap();
+    let err = sink.flush().await.unwrap_err();
+    assert!(format!("{err:#}").contains("produce"), "{err:#}");
+}
+
 /// A row too large for `max.request.size` stops the job with an error naming the option.
 #[tokio::test]
 async fn a_row_above_max_request_size_stops_the_job() {
@@ -863,7 +1077,7 @@ async fn a_row_above_max_request_size_stops_the_job() {
         "{before}{}",
         after.replacen(
             "'format' = 'json',",
-            "'format' = 'json', 'properties.max.request.size' = '1000',",
+            "'format' = 'json', 'properties.max.request.size' = '1000', 'properties.compression.type' = 'none',",
             1
         )
     );
@@ -877,7 +1091,12 @@ async fn a_row_above_max_request_size_stops_the_job() {
 
 /// Create a topic with several partitions.
 pub(crate) async fn create_topic(name: &str, partitions: i32) {
-    use kafka_protocol::messages::create_topics_request::CreatableTopic;
+    create_topic_with_configs(name, partitions, &[]).await;
+}
+
+/// Create a topic with several partitions and topic configuration entries.
+async fn create_topic_with_configs(name: &str, partitions: i32, configs: &[(&str, &str)]) {
+    use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreatableTopicConfig};
     use kafka_protocol::messages::*;
     use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -885,6 +1104,15 @@ pub(crate) async fn create_topic(name: &str, partitions: i32) {
     t.name = TopicName(StrBytes::from_string(name.to_string()));
     t.num_partitions = partitions;
     t.replication_factor = 1;
+    t.configs = configs
+        .iter()
+        .map(|(key, value)| {
+            let mut c = CreatableTopicConfig::default();
+            c.name = StrBytes::from_string((*key).to_string());
+            c.value = Some(StrBytes::from_string((*value).to_string()));
+            c
+        })
+        .collect();
     let mut request = CreateTopicsRequest::default();
     request.topics.push(t);
     request.timeout_ms = 10_000;
@@ -1220,7 +1448,8 @@ async fn a_send_the_broker_refuses_fails_the_flush_and_every_later_write() {
            WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
                  'properties.bootstrap.servers' = '{b}');
          CREATE TEMPORARY TABLE out (event_id STRING NOT NULL)
-           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'properties.compression.type' = 'none');
          INSERT INTO out SELECT event_id FROM events;"
     );
     let job = koral::plan(&script).await.unwrap();

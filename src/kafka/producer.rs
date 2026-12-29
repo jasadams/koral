@@ -5,7 +5,7 @@
 //! Each connection has one request in flight and each partition one batch, so a resent
 //! batch is never overtaken and no idempotent producer is needed for order.
 
-use super::batch::{Batch, BatchBuilder, HEADER_BYTES, record_bytes};
+use super::batch::{Batch, BatchBuilder, BatchCompressor, Compression, HEADER_BYTES, record_bytes};
 use super::{Client, Connection, PRODUCE_VERSION, RETRY_BACKOFF, Retriable, partition_error, produce_request};
 use anyhow::{Result, anyhow, bail};
 use kafka_protocol::messages::{ProduceRequest, ProduceResponse};
@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
+
+/// The codec a writer uses when its table does not set `properties.compression.type`.
+pub(crate) const DEFAULT_COMPRESSION: Compression = Compression::Zstd;
 
 /// Kafka's producer settings of the same names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,11 +33,14 @@ pub(crate) struct ProducerConfig {
     pub delivery_timeout: Duration,
     /// How long a request waits for the broker's answer before it is tried again.
     pub request_timeout: Duration,
+    /// The codec each record batch is compressed with.
+    pub compression: Compression,
 }
 
 impl Default for ProducerConfig {
-    /// Kafka's defaults, except that a batch is 512 KiB (16 KiB in Kafka) and so a request
-    /// 8 MiB (1 MiB), to hold a batch for each of several partitions.
+    /// Kafka's defaults, except that a batch is 512 KiB (16 KiB in Kafka), a request 8 MiB
+    /// (1 MiB), to hold a batch for each of several partitions, and batches use
+    /// [`DEFAULT_COMPRESSION`] (Kafka's default is `none`).
     fn default() -> Self {
         ProducerConfig {
             batch_size: 512 * 1024,
@@ -43,6 +49,7 @@ impl Default for ProducerConfig {
             buffer_memory: 32 * 1024 * 1024,
             delivery_timeout: Duration::from_secs(120),
             request_timeout: Duration::from_secs(30),
+            compression: DEFAULT_COMPRESSION,
         }
     }
 }
@@ -90,13 +97,17 @@ impl Partition {
         }
     }
 
-    fn take_next(&mut self) -> Option<Queued> {
-        self.closed.pop_front().or_else(|| {
-            self.open.take().map(|(builder, started)| Queued {
-                batch: builder.close(),
+    fn take_next(&mut self, compressor: &mut Option<BatchCompressor>) -> Result<Option<Queued>> {
+        if let Some(queued) = self.closed.pop_front() {
+            return Ok(Some(queued));
+        }
+        match self.open.take() {
+            Some((builder, started)) => Ok(Some(Queued {
+                batch: close_batch(builder, compressor)?,
                 started,
-            })
-        })
+            })),
+            None => Ok(None),
+        }
     }
 }
 
@@ -142,6 +153,16 @@ pub(crate) struct Producer {
     buffered: usize,
     /// When a waiting batch next becomes ready by itself.
     wake: Option<Instant>,
+    /// Compresses this writer's batches, reusing an encoder between them, if a codec is set.
+    compressor: Option<BatchCompressor>,
+}
+
+/// Close a batch, compressing it when the writer has a codec.
+fn close_batch(builder: BatchBuilder, compressor: &mut Option<BatchCompressor>) -> Result<Batch> {
+    match compressor {
+        Some(compressor) => builder.close_with(compressor),
+        None => Ok(builder.close()),
+    }
 }
 
 impl Producer {
@@ -158,6 +179,7 @@ impl Producer {
             metadata_failure: None,
             buffered: 0,
             wake: None,
+            compressor: BatchCompressor::new(config.compression),
         }
     }
 
@@ -206,10 +228,8 @@ impl Producer {
         let fits = self.fits(partition, timestamp, key, value);
         let partition = &mut self.partitions[partition as usize];
         if !fits && let Some((full, started)) = partition.open.take() {
-            partition.closed.push_back(Queued {
-                batch: full.close(),
-                started,
-            });
+            let batch = close_batch(full, &mut self.compressor)?;
+            partition.closed.push_back(Queued { batch, started });
         }
         let before = partition.open.as_ref().map_or(0, |(open, _)| open.size());
         let (open, _) = partition
@@ -295,7 +315,7 @@ impl Producer {
                 if !batches.is_empty() && size + partition.next_size() > self.config.max_request_size {
                     break;
                 }
-                let Some(queued) = partition.take_next() else {
+                let Some(queued) = partition.take_next(&mut self.compressor)? else {
                     continue;
                 };
                 partition.in_flight = Some((queued.started, address.clone()));
@@ -428,7 +448,7 @@ impl Producer {
                                 .ok_or_else(|| anyhow!("produce to {}-{index}: no answer", self.topic))?
                                 .error_code;
                             if code == 0 {
-                                self.buffered -= queued.batch.bytes.len();
+                                self.buffered -= queued.batch.uncompressed;
                                 let partition = &mut self.partitions[index];
                                 partition.in_flight = None;
                                 partition.failure = None;
@@ -586,6 +606,7 @@ mod tests {
         producer.config.delivery_timeout = Duration::from_millis(1500);
         producer.partitions = (0..2).map(|_| Partition::default()).collect();
         producer.config.max_request_size = 100;
+        producer.config.compression = Compression::None;
         producer.client.partitions("out", true).await.unwrap();
         // Partition 1 is older, and partition 0 takes the request.
         producer.append(1, 0, None, Some(b"v")).unwrap();

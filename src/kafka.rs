@@ -13,7 +13,8 @@ use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListO
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
-use kafka_protocol::records::{Compression, RecordBatchDecoder};
+pub(crate) use kafka_protocol::records::Compression;
+use kafka_protocol::records::RecordBatchDecoder;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::time::Duration;
@@ -700,7 +701,7 @@ fn decode_records(mut data: Bytes, from_offset: i64, mut aborted: Vec<(i64, i64)
     Ok(out)
 }
 
-fn decompress(compressed: &mut Bytes, compression: Compression) -> Result<Bytes> {
+pub(crate) fn decompress(compressed: &mut Bytes, compression: Compression) -> Result<Bytes> {
     let take = |b: &mut Bytes| Ok(b.copy_to_bytes(b.remaining()));
     match compression {
         Compression::None => take(compressed),
@@ -730,6 +731,7 @@ fn decompress(compressed: &mut Bytes, compression: Compression) -> Result<Bytes>
 mod tests {
     use super::*;
     use kafka_protocol::records::{Record as KafkaRecord, RecordBatchEncoder, RecordEncodeOptions, TimestampType};
+    use std::sync::Arc;
 
     /// Encode one batch of records with the given flags, starting at `offset`.
     fn batch(offset: i64, n: i64, producer_id: i64, transactional: bool, control: Option<u8>) -> Bytes {
@@ -917,19 +919,28 @@ mod tests {
     #[tokio::test]
     async fn a_bootstrap_server_that_does_not_answer_is_waited_for_once() {
         let cluster = test_broker::FakeCluster::start(1, 1).await;
-        // Accepts connections and reads nothing.
+        // Reads a request and never answers it.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = silent.local_addr().unwrap();
+        let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let holding = tokio::spawn(async move {
             let mut held = Vec::new();
-            while let Ok((stream, _)) = silent.accept().await {
+            while let Ok((mut stream, _)) = silent.accept().await {
+                stream.read_u8().await.unwrap();
+                asked.send(()).unwrap();
                 held.push(stream);
             }
         });
-        let client = Client::new(&format!("{address},{}", cluster.bootstrap()));
+        let client = Arc::new(Client::new(&format!("{address},{}", cluster.bootstrap())));
+        let asking = client.clone();
+        let first = tokio::spawn(async move { asking.partitions("out", true).await });
+        requests.recv().await.unwrap();
+        // Only the wait for the silent server is skipped. A clock left paused also jumps
+        // while the other server's answer is on its way, and times that out too.
         tokio::time::pause();
-        assert_eq!(client.partitions("out", true).await.unwrap(), 1);
+        tokio::time::advance(REQUEST_TIMEOUT).await;
         tokio::time::resume();
+        assert_eq!(first.await.unwrap().unwrap(), 1);
         let again = tokio::time::timeout(Duration::from_secs(5), client.partitions("out", true));
         assert_eq!(again.await.expect("the silent server is not asked again").unwrap(), 1);
         holding.abort();

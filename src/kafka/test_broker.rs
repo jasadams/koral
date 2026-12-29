@@ -3,6 +3,7 @@
 //! serves what a producer asks for, `Metadata` and `Produce`, answers `ListOffsets`, and
 //! takes a `Fetch`, which it answers only when the test says so.
 
+use super::decompress;
 use crate::kafka::batch::BatchBuilder;
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
@@ -55,6 +56,8 @@ pub(crate) struct Sent {
     pub partition: i32,
     /// The bytes of the partition's record batches.
     pub bytes: usize,
+    /// The codec bits of the record batch's attributes (0 none, 1 gzip, 2 snappy, 3 lz4, 4 zstd).
+    pub codec: u8,
     pub records: Vec<Record>,
 }
 
@@ -308,11 +311,14 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
                 .map(|p| {
                     let mut data = p.records.clone().unwrap();
                     let bytes = data.len();
-                    let set = RecordBatchDecoder::decode(&mut data).expect("a readable record batch");
+                    let codec = (i16::from_be_bytes([data[21], data[22]]) & 7) as u8;
+                    let set = RecordBatchDecoder::decode_with_custom_compression(&mut data, Some(decompress))
+                        .expect("a readable record batch");
                     assert!(data.is_empty(), "one batch for each partition");
                     Sent {
                         partition: p.index,
                         bytes,
+                        codec,
                         records: set.records,
                     }
                 })
