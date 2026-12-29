@@ -574,11 +574,22 @@ async fn a_produce_request_that_is_never_answered_stops_the_job() {
 /// broker is also the one the job was given to find the cluster by.
 #[tokio::test]
 async fn a_silent_leader_that_is_replaced_is_survived() {
-    let mut cluster = FakeCluster::start(2, 1).await;
+    silent_leader(FakeCluster::start(2, 1).await, "127.0.0.1").await;
+}
+
+/// The same when the job was given another name for that broker than the cluster's own.
+#[tokio::test]
+async fn a_silent_leader_known_by_another_name_is_survived() {
+    silent_leader(FakeCluster::start(2, 1).await, "localhost").await;
+}
+
+async fn silent_leader(mut cluster: FakeCluster, host: &str) {
+    let bootstrap = cluster.bootstrap().replace("127.0.0.1", host);
     let sink = sink(
         &cluster,
         false,
         &[
+            ("properties.bootstrap.servers", &bootstrap),
             ("properties.request.timeout.ms", "500"),
             ("properties.delivery.timeout.ms", "20000"),
         ],

@@ -583,12 +583,13 @@ mod tests {
     async fn an_error_for_a_batch_never_sent_names_its_leader() {
         let mut cluster = FakeCluster::start(1, 2).await;
         let mut producer = producer(&cluster).await;
+        producer.config.delivery_timeout = Duration::from_millis(1500);
         producer.partitions = (0..2).map(|_| Partition::default()).collect();
         producer.config.max_request_size = 100;
         producer.client.partitions("out", true).await.unwrap();
         // Partition 1 is older, and partition 0 takes the request.
         producer.append(1, 0, None, Some(b"v")).unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
         producer.append(0, 0, None, Some(b"v")).unwrap();
         let holding = async { (cluster.call().await, std::future::pending::<()>().await) };
         let error = tokio::select! {

@@ -257,8 +257,13 @@ impl Client {
         let mut last_error = anyhow!("no bootstrap servers");
         let answering = self.answering.lock().await.clone();
         let known: Vec<String> = self.brokers.lock().await.values().cloned().collect();
+        // The configured names may be other names for the brokers to avoid, so after a
+        // failure the brokers learnt, whose names can be told apart, are asked first.
+        let learnt = known
+            .iter()
+            .filter(|server| !avoid.is_empty() && !avoid.contains(*server));
         let mut servers: Vec<&String> = Vec::new();
-        for server in answering.iter().chain(&self.bootstrap).chain(&known) {
+        for server in learnt.chain(&answering).chain(&self.bootstrap).chain(&known) {
             if !servers.contains(&server) {
                 servers.push(server);
             }
