@@ -939,7 +939,14 @@ async fn compressed_sinks_store_the_codec_and_koral_reads_keys_and_deletes_back(
             Some(format!(r#"{{"k":"k5","v":"{large}"}}"#)),
         ),
     ];
-    for (codec, id) in [("none", 0), ("lz4", 3), ("snappy", 2), ("gzip", 1), ("zstd", 4)] {
+    for (codec, option, id) in [
+        ("none", ", 'properties.compression.type' = 'none'", 0),
+        ("lz4", ", 'properties.compression.type' = 'lz4'", 3),
+        ("snappy", ", 'properties.compression.type' = 'snappy'", 2),
+        ("gzip", ", 'properties.compression.type' = 'gzip'", 1),
+        ("zstd", ", 'properties.compression.type' = 'zstd'", 4),
+        ("default", "", 4),
+    ] {
         let output = topic(&format!("compressed-{codec}"));
         create_topic_with_configs(&output, 1, &[("max.message.bytes", "16777216")]).await;
         let script = format!(
@@ -948,8 +955,7 @@ async fn compressed_sinks_store_the_codec_and_koral_reads_keys_and_deletes_back(
                      'properties.bootstrap.servers' = '{}');
              CREATE TABLE out (k STRING NOT NULL, v STRING, PRIMARY KEY (k) NOT ENFORCED)
                WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
-                     'properties.bootstrap.servers' = '{}',
-                     'properties.compression.type' = '{codec}');
+                     'properties.bootstrap.servers' = '{}'{option});
              INSERT INTO out SELECT k, v FROM src;",
             topic("unused"),
             broker(),
@@ -1071,7 +1077,7 @@ async fn a_row_above_max_request_size_stops_the_job() {
         "{before}{}",
         after.replacen(
             "'format' = 'json',",
-            "'format' = 'json', 'properties.max.request.size' = '1000',",
+            "'format' = 'json', 'properties.max.request.size' = '1000', 'properties.compression.type' = 'none',",
             1
         )
     );
@@ -1442,7 +1448,8 @@ async fn a_send_the_broker_refuses_fails_the_flush_and_every_later_write() {
            WITH ('connector' = 'kafka', 'topic' = '{input}', 'format' = 'json',
                  'properties.bootstrap.servers' = '{b}');
          CREATE TEMPORARY TABLE out (event_id STRING NOT NULL)
-           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json', 'properties.bootstrap.servers' = '{b}');
+           WITH ('connector' = 'kafka', 'topic' = '{output}', 'format' = 'json',
+                 'properties.bootstrap.servers' = '{b}', 'properties.compression.type' = 'none');
          INSERT INTO out SELECT event_id FROM events;"
     );
     let job = koral::plan(&script).await.unwrap();

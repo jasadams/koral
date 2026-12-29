@@ -161,7 +161,11 @@ async fn a_writer_stops_taking_rows_when_its_buffer_is_full() {
     let sink = sink(
         &cluster,
         false,
-        &[("properties.batch.size", "1000"), ("properties.buffer.memory", "4000")],
+        &[
+            ("properties.batch.size", "1000"),
+            ("properties.buffer.memory", "4000"),
+            ("properties.compression.type", "none"),
+        ],
     )
     .await;
     let wide = "x".repeat(900);
@@ -235,6 +239,7 @@ async fn a_full_batch_goes_at_once() {
             ("properties.linger.ms", "600000"),
             ("properties.delivery.timeout.ms", "700000"),
             ("properties.batch.size", "200"),
+            ("properties.compression.type", "none"),
         ],
     )
     .await;
@@ -246,7 +251,12 @@ async fn a_full_batch_goes_at_once() {
 #[tokio::test]
 async fn batch_size_zero_sends_one_record_in_each_batch() {
     let cluster = FakeCluster::start(1, 1).await;
-    let sink = sink(&cluster, false, &[("properties.batch.size", "0")]).await;
+    let sink = sink(
+        &cluster,
+        false,
+        &[("properties.batch.size", "0"), ("properties.compression.type", "none")],
+    )
+    .await;
     let (seen, _serving) = cluster.serve_all();
     write(&sink, &rows(&[("a", "1"), ("b", "2"), ("c", "3")])).await;
     flushed(flushing(&sink)).await.unwrap();
@@ -258,7 +268,17 @@ async fn batch_size_zero_sends_one_record_in_each_batch() {
 #[tokio::test]
 async fn keyless_rows_change_partition_after_batch_size_bytes() {
     let cluster = FakeCluster::start(1, 4).await;
-    let sink = sink(&cluster, false, &[("properties.batch.size", "1400")]).await;
+    let sink = sink(
+        &cluster,
+        false,
+        &[
+            ("properties.batch.size", "1400"),
+            ("properties.linger.ms", "600000"),
+            ("properties.delivery.timeout.ms", "700000"),
+            ("properties.compression.type", "none"),
+        ],
+    )
+    .await;
     let (seen, _serving) = cluster.serve_all();
     let wide = "x".repeat(300);
     for i in 0..16 {
@@ -289,6 +309,7 @@ async fn keyless_rows_fill_each_batch_before_moving_on() {
             ("properties.batch.size", "2000"),
             ("properties.linger.ms", "600000"),
             ("properties.delivery.timeout.ms", "700000"),
+            ("properties.compression.type", "none"),
         ],
     )
     .await;
@@ -356,6 +377,7 @@ async fn a_request_takes_at_most_max_request_size_and_partitions_take_turns() {
             ("properties.max.request.size", "2500"),
             ("properties.linger.ms", "600000"),
             ("properties.delivery.timeout.ms", "700000"),
+            ("properties.compression.type", "none"),
         ],
     )
     .await;
@@ -382,6 +404,7 @@ async fn a_batch_larger_than_max_request_size_goes_alone() {
         &[
             ("properties.max.request.size", "1500"),
             ("properties.batch.size", "100000"),
+            ("properties.compression.type", "none"),
         ],
     )
     .await;
@@ -406,7 +429,16 @@ async fn a_batch_larger_than_max_request_size_goes_alone() {
 async fn a_record_above_a_limit_stops_the_writer_naming_the_option() {
     for option in ["properties.max.request.size", "properties.buffer.memory"] {
         let cluster = FakeCluster::start(1, 1).await;
-        let sink = sink(&cluster, false, &[("properties.batch.size", "0"), (option, "500")]).await;
+        let sink = sink(
+            &cluster,
+            false,
+            &[
+                ("properties.batch.size", "0"),
+                (option, "500"),
+                ("properties.compression.type", "none"),
+            ],
+        )
+        .await;
         write(&sink, &rows(&[("a", &"x".repeat(1000))])).await;
         let err = format!("{:#}", flushed(flushing(&sink)).await.unwrap_err());
         assert!(err.contains(&format!("'{option}'")), "{err}");
@@ -522,7 +554,11 @@ async fn a_write_waiting_for_room_is_told_when_the_send_fails() {
     let sink = sink(
         &cluster,
         false,
-        &[("properties.batch.size", "500"), ("properties.buffer.memory", "1000")],
+        &[
+            ("properties.batch.size", "500"),
+            ("properties.buffer.memory", "1000"),
+            ("properties.compression.type", "none"),
+        ],
     )
     .await;
     let wide = "x".repeat(1000 - 200);
@@ -698,7 +734,11 @@ async fn batch_record_counts(options: &[(&str, &str)]) -> Vec<usize> {
 /// uncompressed bytes, and only then compressed.
 #[tokio::test]
 async fn compression_leaves_batch_size_counting_uncompressed_bytes() {
-    let plain = batch_record_counts(&[("properties.batch.size", "2000")]).await;
+    let plain = batch_record_counts(&[
+        ("properties.batch.size", "2000"),
+        ("properties.compression.type", "none"),
+    ])
+    .await;
     assert!(plain.len() > 1 && plain.iter().sum::<usize>() == 30, "{plain:?}");
     assert!(
         plain[0] < 30,
@@ -802,6 +842,35 @@ async fn a_request_packs_batches_by_their_compressed_bytes() {
     assert_eq!(call.partition_ids(), vec![0, 1, 2, 3]);
     let compressed: usize = call.partitions.iter().map(|p| p.bytes).sum();
     assert!(compressed <= 2500, "{compressed}");
+    call.ack();
+    flushed(flush).await.unwrap();
+}
+
+/// A table without `properties.compression.type` writes zstd batches: the stored
+/// batch's codec bits say so, and its records decode.
+#[tokio::test]
+async fn a_table_without_compression_type_writes_zstd_batches() {
+    let mut cluster = FakeCluster::start(1, 1).await;
+    let sink = sink(&cluster, false, &[]).await;
+    write(&sink, &rows(&[("a", "1"), ("b", "2")])).await;
+    let flush = flushing(&sink);
+    let call = cluster.call().await;
+    assert_eq!(call.partition(0).codec, 4, "the default codec is zstd");
+    assert_eq!(values(&call, 0), ["1", "2"]);
+    call.ack();
+    flushed(flush).await.unwrap();
+}
+
+/// `properties.compression.type = 'none'` writes uncompressed batches, with codec bits 0.
+#[tokio::test]
+async fn compression_type_none_writes_uncompressed_batches() {
+    let mut cluster = FakeCluster::start(1, 1).await;
+    let sink = sink(&cluster, false, &[("properties.compression.type", "none")]).await;
+    write(&sink, &rows(&[("a", "1"), ("b", "2")])).await;
+    let flush = flushing(&sink);
+    let call = cluster.call().await;
+    assert_eq!(call.partition(0).codec, 0, "none leaves the codec bits zero");
+    assert_eq!(values(&call, 0), ["1", "2"]);
     call.ack();
     flushed(flush).await.unwrap();
 }

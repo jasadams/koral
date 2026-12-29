@@ -15,6 +15,9 @@ use std::time::Duration;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 
+/// The codec a writer uses when its table does not set `properties.compression.type`.
+pub(crate) const DEFAULT_COMPRESSION: Compression = Compression::Zstd;
+
 /// Kafka's producer settings of the same names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProducerConfig {
@@ -35,8 +38,9 @@ pub(crate) struct ProducerConfig {
 }
 
 impl Default for ProducerConfig {
-    /// Kafka's defaults, except that a batch is 512 KiB (16 KiB in Kafka) and so a request
-    /// 8 MiB (1 MiB), to hold a batch for each of several partitions.
+    /// Kafka's defaults, except that a batch is 512 KiB (16 KiB in Kafka), a request 8 MiB
+    /// (1 MiB), to hold a batch for each of several partitions, and batches use
+    /// [`DEFAULT_COMPRESSION`] (Kafka's default is `none`).
     fn default() -> Self {
         ProducerConfig {
             batch_size: 512 * 1024,
@@ -45,7 +49,7 @@ impl Default for ProducerConfig {
             buffer_memory: 32 * 1024 * 1024,
             delivery_timeout: Duration::from_secs(120),
             request_timeout: Duration::from_secs(30),
-            compression: Compression::None,
+            compression: DEFAULT_COMPRESSION,
         }
     }
 }
@@ -602,6 +606,7 @@ mod tests {
         producer.config.delivery_timeout = Duration::from_millis(1500);
         producer.partitions = (0..2).map(|_| Partition::default()).collect();
         producer.config.max_request_size = 100;
+        producer.config.compression = Compression::None;
         producer.client.partitions("out", true).await.unwrap();
         // Partition 1 is older, and partition 0 takes the request.
         producer.append(1, 0, None, Some(b"v")).unwrap();

@@ -117,7 +117,8 @@ fn producer_config(table: &TableDef) -> Result<ProducerConfig> {
         default.delivery_timeout.max(least)
     };
     let compression = match table.options.get("properties.compression.type").map(String::as_str) {
-        None | Some("none") => Compression::None,
+        None => default.compression,
+        Some("none") => Compression::None,
         Some("lz4") => Compression::Lz4,
         Some("snappy") => Compression::Snappy,
         Some("gzip") => Compression::Gzip,

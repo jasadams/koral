@@ -252,10 +252,10 @@ instance that writes a sink has one of its own, with its own connections:
   `max.request.size`, the partitions taking turns;
 - each connection has one request in flight, so a partition's rows stay in order when a batch is
   resent;
-- a record batch is compressed when it is closed, if a codec is set: only the records after the
-  batch header are compressed, as Kafka's record batch format requires, so the codec in the
-  batch attributes lets any Kafka consumer read it, and the length and CRC cover the compressed
-  bytes.
+- a record batch is compressed when it is closed, unless its codec is `none`: only the records
+  after the batch header are compressed, as Kafka's record batch format requires, so the codec in
+  the batch attributes lets any Kafka consumer read it, and the length and CRC cover the
+  compressed bytes.
 
 The settings are Kafka's, given per table as `'properties.<name>'`:
 
@@ -267,7 +267,7 @@ The settings are Kafka's, given per table as `'properties.<name>'`:
 | `properties.buffer.memory` | 33554432 | 33554432 | Bytes of batches queued and in flight at which a writer takes no more rows. |
 | `properties.delivery.timeout.ms` | 120000 | 120000 | Milliseconds after a batch is started by which it must be acknowledged, or the job stops. If not set, it is raised to `linger.ms` plus `request.timeout.ms` when that is larger. |
 | `properties.request.timeout.ms` | 30000 | 30000 | Milliseconds a write waits for the broker's answer before it is tried again. |
-| `properties.compression.type` | none | none | The codec for each record batch: `none`, `lz4`, `snappy`, `gzip` or `zstd`. Compression shrinks the topic and the network bytes written, at the cost of CPU on the writing job; records, keys and deletes are unchanged and any Kafka consumer reads them. |
+| `properties.compression.type` | zstd | none | The codec for each record batch: `none`, `lz4`, `snappy`, `gzip` or `zstd`. Compression shrinks the topic and the network bytes written, at the cost of CPU on the writing job; records, keys and deletes are unchanged and any Kafka consumer reads them. |
 
 Koral's batches are larger than Kafka's by default, so that a request costs less per row where a
 round trip costs something. Each value is a whole number. A `batch.size` above `buffer.memory`, a
@@ -275,25 +275,31 @@ round trip costs something. Each value is a whole number. A `batch.size` above `
 `properties.compression.type` other than the five names above, and any other `properties.*`
 option, is refused when the job starts.
 
-- **Compression:** `properties.compression.type` defaults to `none`, which writes the same bytes
-  as before and does no compression work. The codecs are pure Rust: `lz4_flex` writes the LZ4
-  frame format with independent 64 KiB blocks, no block or content checksums and the mandatory
-  frame header checksum, as Kafka's producer does; snappy uses the xerial block framing (32 KiB
-  blocks) Kafka uses; gzip uses `flate2` through `kafka-protocol`; and zstd uses `zrip` at
-  Kafka's default level 3, with one reusable encoder per writer (about 2 MiB of tables and
-  workspace after batches of 512 KiB) and no long-distance matching or adaptive level.
-  Reading a zstd topic still uses `ruzstd`. `batch.size` is still the uncompressed size the
-  batch is filled to before it is compressed, and `max.request.size` and `buffer.memory` still
-  check a row's uncompressed size, as Kafka's producer does. `buffer.memory` counts a queued or in-flight
-  batch by its uncompressed size, as Kafka's buffer pool charges the batch buffer rather than
-  its compressed output, so compression does not let a writer take more rows before its backlog
-  is full. Once a batch is closed only its compressed bytes are kept. A request packs closed
-  batches by their compressed wire bytes up to `max.request.size`; a batch still being filled
-  counts at its uncompressed size until it is closed. A batch whose compressed payload is
-  larger than its records (as for random data) is still sent with that codec, as Kafka's
-  producer does; it is not sent uncompressed. The compression level options
-  (`compression.gzip.level`, `compression.lz4.level`, `compression.zstd.level`) are not
-  supported.
+- **Compression:** `properties.compression.type` defaults to `zstd` because on the measured
+  four-core jobs it made the topic about six times smaller; `none` writes the same bytes as
+  before and does no compression work. `zstd` needs Kafka 2.1 or later; on older brokers set
+  `properties.compression.type` to `lz4`, `snappy`, `gzip` or `none`. On the measured four-core
+  jobs, a job reading one partition wrote about 250,000 events/s with zstd
+  against 460,000 with none, because one writer compresses for one partition, and the gap is
+  small with four partitions; the heavy identity job took the same time with 6% more CPU.
+  The codecs are pure Rust: `lz4_flex` writes the LZ4 frame format with independent 64 KiB
+  blocks, no block or content checksums and the mandatory frame header checksum, as Kafka's
+  producer does; snappy uses the xerial block framing (32 KiB blocks) Kafka uses; gzip uses
+  `flate2` through `kafka-protocol`; and zstd uses `zrip` at Kafka's default level 3, with one
+  reusable encoder per writer (about 2 MiB of tables and workspace after batches of 512 KiB)
+  and no long-distance matching or adaptive level. Reading a zstd topic uses `ruzstd`;
+  reading lz4, snappy and gzip uses `lz4_flex` and `kafka-protocol`. `batch.size` is still
+  the uncompressed size the batch is filled to before it is compressed, and `max.request.size`
+  and `buffer.memory` still check a row's uncompressed size, as Kafka's producer does.
+  `buffer.memory` counts a queued or in-flight batch by its uncompressed size, as Kafka's
+  buffer pool charges the batch buffer rather than its compressed output, so compression does
+  not let a writer take more rows before its backlog is full. Once a batch is closed only its
+  compressed bytes are kept. A request packs closed batches by their compressed wire bytes up to
+  `max.request.size`; a batch still being filled counts at its uncompressed size until it is
+  closed. A batch whose compressed payload is larger than its records (as for random data) is
+  still sent with that codec, as Kafka's producer does; it is not sent uncompressed. The
+  compression level options (`compression.gzip.level`, `compression.lz4.level`,
+  `compression.zstd.level`) are not supported.
 - A row whose record is larger than `max.request.size` or `buffer.memory` stops the job with an
   error naming the option.
 - The broker has its own limit on a batch (`message.max.bytes`, about 1 MiB by default, which a
@@ -311,15 +317,16 @@ option, is refused when the job starts.
   that partition until the write is acknowledged, so a repeat that follows the first copy leaves
   a key's final value unchanged.
 - A writer's memory is bounded by `buffer.memory`, plus the one hand-over of rows (at most 10,000)
-  that crossed it, plus the requests being sent. With compression, compressing a batch also holds
-  temporary space: its compressed bytes and, for gzip and snappy, a copy of the records, up to
-  about two more copies of that batch (a batch may exceed `batch.size` for a single large record,
-  up to `min(buffer.memory, max.request.size)`), and LZ4's frame encoder keeps about 128 KiB of
-  buffers while it runs. With zstd, each writer keeps one reusable encoder; it held about 2 MiB
-  of tables and workspace after 512 KiB batches, and grows with the largest batch it compresses.
-  The buffer fills only while the broker is slower than the job. Without compression a writer's
-  bound is `buffer.memory` plus the hand-over and requests (N × C × `buffer.memory` for N sinks on
-  C cores); with compression add the temporary batch space and encoder buffers per writer.
+  that crossed it, plus the requests being sent, plus compression's working space. Compressing a
+  batch holds temporary space: its compressed bytes and, for gzip and snappy, a copy of the
+  records, up to about two more copies of that batch (a batch may exceed `batch.size` for a
+  single large record, up to `min(buffer.memory, max.request.size)`), and LZ4's frame encoder
+  keeps about 128 KiB of buffers while it runs. With zstd, the default, each writer keeps one
+  reusable encoder; it held about 2 MiB of tables and workspace after 512 KiB batches, and grows
+  with the largest batch it compresses. A writer set to `none` holds only the batch buffers and
+  the hand-over. The buffer fills only while the broker is slower than the job. With N sinks on
+  C cores each writer is bounded by `buffer.memory` plus the hand-over and requests, and, unless
+  its codec is `none`, the temporary batch space and per-writer encoder state described above.
 
 ## Running a job
 
@@ -565,6 +572,9 @@ system allocator, on macOS and on Linux arm64.
 
 ## Upgrading
 
+- **Sinks compress with zstd by default.** Set `'properties.compression.type' = 'none'` on a
+  table to write uncompressed batches as before, or choose `lz4`, `snappy` or `gzip`; zstd needs
+  Kafka 2.1 or later. A job's own Kafka clients read any codec.
 - **Sinks write as Kafka's producer does** (see [Writing to Kafka](#writing-to-kafka)); stored
   state is not affected.
   - A row whose record is larger than `properties.max.request.size` (8 MiB by default) now stops
