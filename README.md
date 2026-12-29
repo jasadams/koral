@@ -281,6 +281,10 @@ round trip costs something. Each value is a whole number. A `batch.size` above `
   When it runs out the job stops, naming the partition and the broker, whether or not the batch
   was ever sent; through a long broker stall, the batches waiting in the buffer expire too. The
   job's input is read again from the last checkpoint when it restarts.
+- **Rows can appear twice without a restart.** A write that is tried again, after no answer or
+  after the broker says it no longer leads, may already be stored. Koral sends nothing newer for
+  that partition until the write is acknowledged, so a repeat that follows the first copy leaves
+  a key's final value unchanged.
 - A writer's memory is bounded by `buffer.memory`, plus the one hand-over of rows (at most 10,000)
   that crossed it, plus the requests being sent. The buffer fills only while the broker is slower
   than the job. With N sinks on C cores the bound is N × C × `buffer.memory`.
