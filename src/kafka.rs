@@ -133,10 +133,13 @@ impl FetchRecords {
     /// aborted-transaction state. The unpacked payload is reported to `unpacked` before
     /// its records are decoded.
     pub fn next_batch(&mut self, unpacked: &dyn Unpacked) -> Result<Option<DecodedBatch>> {
-        while self.data.remaining() >= 12 {
+        if self.data.remaining() < 12 {
+            return Ok(None);
+        }
+        {
             let batch_len = i32::from_be_bytes(self.data[8..12].try_into().unwrap()) as usize;
             if self.data.remaining() < 12 + batch_len {
-                break;
+                return Ok(None);
             }
             let mut batch = self.data.split_to(12 + batch_len);
             // The batch header's last offset covers compacted-away records too.
@@ -191,13 +194,12 @@ impl FetchRecords {
             // fetch starts at the wanted offset at least.
             let next = end.max(self.from_offset);
             self.next_offset = Some(self.next_offset.map_or(next, |n| n.max(next)));
-            return Ok(Some(DecodedBatch {
+            Ok(Some(DecodedBatch {
                 records,
                 next_offset: self.next_offset,
                 held,
-            }));
+            }))
         }
-        Ok(None)
     }
 
     /// Decode every complete batch and collect its committed data records, as the

@@ -531,6 +531,9 @@ impl KafkaSource {
             instances,
             read_buffer_size,
         } = decoding;
+        if read_buffer_size == 0 {
+            bail!("--read-buffer-size must be at least 1: 0 bytes leaves a source reader unable to hold a batch");
+        }
         let fetch_limits = fetch_config(table)?;
         let client = clients.get(table)?;
         let topic = table.option("topic")?.to_string();
@@ -955,9 +958,6 @@ async fn deliver_group(
     let total_rows = batch.batch.num_rows();
     let slices = batch.slices(SLICE_ROWS, &starts);
     let count = slices.len();
-    // The records and their unpacked batches are gone now that the rows are decoded: release
-    // their charge, then charge the decoded rows per slice.
-    *charge = Held::new(budget.clone(), 0);
     let mut remaining_bytes = row_bytes;
     let mut out = Vec::with_capacity(count);
     for (i, slice) in slices.into_iter().enumerate() {
@@ -973,6 +973,9 @@ async fn deliver_group(
         out.push((slice, Held::new(budget.clone(), share)));
     }
     debug_assert_eq!(remaining_bytes, 0);
+    // The decoded rows are charged while the records and the unpacked batches behind them
+    // are still held; then release the records' charge.
+    *charge = Held::new(budget.clone(), 0);
     if let Some((last, _)) = out.last() {
         *offset = last.next;
     }
@@ -995,6 +998,7 @@ async fn deliver_group(
 /// group tiny batches up to a chunk, decode only while the partition's unpacked bytes are
 /// under its read budget, and hand its instance slices until the partition's end, the job
 /// stops (the channel closes), or a fetch or decode fails.
+#[allow(clippy::too_many_arguments)]
 async fn read_partition(
     reader: Arc<SourceReader>,
     client: Arc<Client>,

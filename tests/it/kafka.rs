@@ -1178,6 +1178,50 @@ async fn a_large_fetch_is_read_in_full() {
     assert_eq!(read_all(&client, &output).await.len(), 3000);
 }
 
+/// The job's read buffer size and the two table fetch limits apply to a real job, and an
+/// invalid fetch limit is refused at start-up.
+#[tokio::test]
+async fn read_buffer_size_and_fetch_limits_apply_to_a_real_job() {
+    let client = Client::new(&broker());
+    let (input, output) = (topic("events"), topic("clicks"));
+    let events: Vec<_> = (0..2000).map(|i| event(i, "click")).collect();
+    for chunk in events.chunks(100) {
+        produce_json(&client, &input, chunk).await;
+    }
+    let bounded = script(&input, &output, true).replacen(
+        "'format' = 'json',",
+        "'format' = 'json', 'properties.max.partition.fetch.bytes' = '16384', 'properties.fetch.max.bytes' = '32768',",
+        1,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), 100);
+    cfg.read_buffer_size = 32 * 1024;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let job = koral::plan(&bounded).await.unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(60), koral::run(job, &cfg, stopped))
+        .await
+        .expect("bounded job finishes")
+        .unwrap();
+    assert_eq!((report.rows_read, report.rows_written), (2000, 2000));
+    assert!(report.largest_read_held > 0 && report.largest_read_held <= 3 * cfg.read_buffer_size);
+    assert_eq!(read_all(&client, &output).await.len(), 2000);
+
+    for key in ["properties.max.partition.fetch.bytes", "properties.fetch.max.bytes"] {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = script(&input, &output, true).replacen(
+            "'format' = 'json',",
+            &format!("'format' = 'json', '{key}' = '0',"),
+            1,
+        );
+        let job = koral::plan(&bad).await.unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let error = koral::run(job, &config(dir.path(), 100), stopped)
+            .await
+            .expect_err("an invalid fetch limit is refused");
+        assert!(format!("{error:#}").contains(key), "{error:#}");
+    }
+}
+
 #[tokio::test]
 async fn a_record_that_is_not_exactly_one_json_object_fails() {
     for bad in [

@@ -39,6 +39,7 @@ realistic example workloads along the way:
   - `scan.startup.mode` (`earliest-offset` or `latest-offset`);
   - `scan.bounded.mode` (`latest-offset`, for jobs that finish);
   - `sink.partitioner`: without it, a row with no key goes to every partition of the topic in turn, as Kafka's own partitioner spreads keyless records, and Flink's `default` does (Flink's `fixed` is not its default). Koral's writer follows Kafka's rule (KIP-794): it stays on one partition until a batch there is full (`properties.batch.size`), or until it has had that many bytes there, then moves to the next, with writer `i` starting at partition `i % P`. So a job that writes less than that writes one partition. Kafka also weighs partitions by broker load, which Koral does not. `fixed` sends writer `i`'s rows to partition `i % P` (every row to partition 0 at one core), and `round-robin` spreads rows one at a time;
+  - `properties.max.partition.fetch.bytes` and `properties.fetch.max.bytes`, the compressed fetch limits on a table that is read (see [Reading from Kafka](#reading-from-kafka)); on a table that is only written to they are refused;
   - `properties.batch.size`, `properties.linger.ms`, `properties.max.request.size`, `properties.buffer.memory`, `properties.delivery.timeout.ms`, `properties.request.timeout.ms` and `properties.compression.type`, on a table that is written to (see [Writing to Kafka](#writing-to-kafka)); on a table that is only read they are refused;
   - `PRIMARY KEY (columns) NOT ENFORCED`, as Flink's upsert sinks declare it: each record's key is those columns as JSON, and Kafka's default partitioner (murmur2 of the key) chooses its partition, so a key's updates stay in order.
 - **Source columns:** besides the columns its records hold, a table that is read may declare
@@ -51,7 +52,7 @@ realistic example workloads along the way:
 - **Event time in expressions:** `EVENT_TIMESTAMP()` is the triggering event's `WATERMARK FOR` column value, and `EVENT_DATE()` its UTC date. They work in any expression of a query, MERGE or window aggregate, and are refused on a source without `WATERMARK FOR`, on a window's output and in a source's own columns.
 - **Continuously updated `GROUP BY`:** `INSERT INTO sink SELECT keys, aggregates FROM source GROUP BY keys` keeps each key's aggregates current, on every core, by key group. Every DataFusion aggregate works, with `FILTER`, `DISTINCT` and `ORDER BY`; grouped `FIRST_VALUE`/`LAST_VALUE` order by event time when the source declares it, and otherwise need an `ORDER BY`. `DISTINCT` is refused for the aggregates that cannot compute a distinct result (the standard deviations, covariances, correlations, regressions, `APPROX_MEDIAN`, the approximate percentiles, `NTH_VALUE`, and `FIRST_VALUE`/`LAST_VALUE`, whose deduplicated row can differ), as under windows below.
   - The sink must declare `PRIMARY KEY (...) NOT ENFORCED` over exactly the GROUP BY's keys; it receives each changed key's current row.
-  - Each input batch is aggregated as a whole, and each key it changed is written once, as in Flink's mini-batch mode; the final result is the same as writing per event. A batch is at most 10,000 rows of one fetch, so a key with events through a large fetch is written more than once. Every aggregate that is not batch-safe — a float `SUM` or `AVG` without `DISTINCT`, an approximate percentile, variances, covariances, approximate distinct counts and so on — is added one row at a time, so its values are the same whatever the batching, including across restarts; a `DISTINCT` float `SUM`, `AVG` or variance, and a `DISTINCT` `ARRAY_AGG` or `STRING_AGG`, combine their values in the values' own order, so a restart or a cache eviction gives the same last digits and elements as an uninterrupted run. In a rolling range, a non-batch-safe aggregate and an order-sensitive one (`ARRAY_AGG`, `STRING_AGG` or `NTH_VALUE`) are rebuilt from the range's per-bucket states on each batch that puts rows in a bucket in range rather than added to as rows arrive: that is what makes their values and element order independent of the batching, and it costs up to one merge per bucket in the range for each such key and batch (neither throughput benchmark measures it). A rolling collection without `ORDER BY` or `DISTINCT` lists its elements in arrival order, whatever bucket each fell in; an `ORDER BY` whose keys tie leaves the ties in bucket order (day by day for date ranges), which is not overall arrival order.
+  - Each input batch is aggregated as a whole, and each key it changed is written once, as in Flink's mini-batch mode; the final result is the same as writing per event. A batch is at most 10,000 rows of one decoded group, so a key with events through a large fetch is written more than once. Every aggregate that is not batch-safe — a float `SUM` or `AVG` without `DISTINCT`, an approximate percentile, variances, covariances, approximate distinct counts and so on — is added one row at a time, so its values are the same whatever the batching, including across restarts; a `DISTINCT` float `SUM`, `AVG` or variance, and a `DISTINCT` `ARRAY_AGG` or `STRING_AGG`, combine their values in the values' own order, so a restart or a cache eviction gives the same last digits and elements as an uninterrupted run. In a rolling range, a non-batch-safe aggregate and an order-sensitive one (`ARRAY_AGG`, `STRING_AGG` or `NTH_VALUE`) are rebuilt from the range's per-bucket states on each batch that puts rows in a bucket in range rather than added to as rows arrive: that is what makes their values and element order independent of the batching, and it costs up to one merge per bucket in the range for each such key and batch (neither throughput benchmark measures it). A rolling collection without `ORDER BY` or `DISTINCT` lists its elements in arrival order, whatever bucket each fell in; an `ORDER BY` whose keys tie leaves the ties in bucket order (day by day for date ranges), which is not overall arrival order.
   - Keys stay in memory while in use and in the state store otherwise, read back when needed; changed keys are saved at each checkpoint. Open windows are cached the same way. `--group-cache` (default 1,000,000 keys for each such operator) bounds memory, divided equally among the instances of a stage that runs on every core (at least one key each). Unchanged keys are dropped, least recently used first, to stay within the share. It also bounds the keys changed since the last checkpoint: at half of it the job checkpoints early, and at all of it (or when the rows waiting to be written come to three times it) the instance takes no more input until a checkpoint has written them. A source takes what it fetches in slices of at most 10,000 rows, and a keyed instance is sent at most 10,000 rows at a time (so more rows than were read, as `UNNEST` makes, are cut again), so an instance holds at most its share and one slice's keys. While an instance still has input to run that such a checkpoint stored, the sources read nothing new. A continuously updated `GROUP BY` runs on `--cores` instances, each owning a contiguous range of the 32,768 key groups, with `xxh3_64` of the encoded key choosing the group; rows are routed to their key's owner by a hash exchange.
   - Its stored state belongs to the job's script: changing the job's INSERTs, or adding a stateful one to a job that has already run, is refused at start rather than losing or misreading state.
   - Projections and `HAVING` may follow it; a `GROUP BY` over its result may follow (below), and it may be joined with other results on its key (below); it may be MERGEd into a state table (below); state-table lookups, windows and `UNNEST` after it are refused for now. A key that stops satisfying `HAVING` is deleted from the sink (a record with its key and no value), and returns if it satisfies it again.
@@ -109,7 +110,7 @@ realistic example workloads along the way:
   - **A key leaving a joined result can keep a row that depends on arrival order.** When a key leaves a joined result at the same event time as another change for it arrives from a different stage, the saved row can depend on which arrives first, at any `--cores`, including 1. Rows of keys that stay in the result are exact. Two known cases are the session average at the day rollover, and a join of totals first grouped by a key that does not contain the join key, which can save a mix of values from just before and just after one batch. This is Flink's behaviour for ties between upstream instances.
   - **A continuously updated result is right after a crash.** The sink may hold rows written after the last checkpoint, which the checkpoint's state cannot reproduce (a key may have moved between groups, or a side of a join changed under an equal row). So before a step's rows (of a continuously updated `GROUP BY`, a `GROUP BY` over changes, a join, or the result a `MERGE` of one applies) go to the sink, the keys about to be written are appended to a log file of their own in the state directory (`written/<insert>/<owner>.<epoch>.log`, where the owner names the writing instance (such as `insert-<insert>-<stage>@<instance>`), led by the query's text) and synced: one append and sync per chunk of a step that writes a key not yet logged since the checkpoint, none otherwise or for pipelines that write no keyed rows. A checkpoint, which follows the sink's acknowledgement, removes the logs once its batch is committed and synced (a crash in between only re-sends the checkpoint's own rows); each append is one record with a length and a checksum, and a tail that is cut short, zeroed or fails its checksum is dropped, as its rows were never sent; a restart always removes every log, so no run appends after a bad tail. After a crash, the restart first sends the sink, for each recorded key, the row the checkpoint holds (a delete if the key was not in the result, so also for a job that crashed before its first checkpoint; a `MERGE` applies the row again and skips the delete), flushes, and clears the record, then finishes any step the checkpoint left unfinished, and only then reads input. Then the sink equals the checkpoint for every key that could have changed, and the replay proceeds as an uninterrupted run would, with identical rows skipped as usual. The extra writes are exactly the recorded keys, once each; a clean stop (which checkpoints) and a run with no restart write nothing extra.
   - **All state lives in fjall; process memory holds fjall's caches, capacity-bounded operator caches, changes since the last checkpoint and the current step/chunk.** A structure sized by total keys, windows or members is a defect. **One path does not meet this yet:** an aggregate over changes that gathers its values (`ARRAY_AGG`, `STRING_AGG`, `DISTINCT`, exact percentiles and `MEDIAN`) holds as much as its group. When each key next has work (a window's end, a calendar change) is kept in a timer table per operator, in blocks of key groups and due-time order, and memory holds only the earliest 10,000 of them for each such operator; a restart reads just those and loads no key or window.
-  - State-table rows, open windows, watermarks and source offsets are written together in one atomic batch to the state store, a [fjall](https://github.com/fjall-rs/fjall) database in the state directory's `store/` folder (its `*.jnl` journals, `keyspaces/`, `version` and `lock`), and synced to disk before the checkpoint completes, so after a crash the state always matches the position the job resumes from. Each state-table row and grouped aggregate is stored under the 128-bit XXH3 hash of its key, with the key itself kept once in a second table while the row exists, so keys of any length are stored; rows are listed in key order by sorting in memory. Two different keys with the same hash would share a row; with *n* keys the chance is about n²/2^129 (about 1 in 10²¹ for a billion keys), so Koral does not check for it. Open windows instead live in a ranged keyspace, each stored under its 2-byte big-endian key group (`keygroup::key_group`) and the 16-byte XXH3 hash of its encoded key, with the full encoded key at the front of the value; so keys of any length are stored, an instance restores only its own key-group range, and a checkpoint writes only the windows that changed. Each checkpoint rotates the memtable of a keyspace once the writes it has taken since its last rotation reach about 16 MiB, so every keyspace keeps a bounded amount of unflushed data; fjall's default (a 64 MiB memtable per keyspace with no total cap) otherwise lets a job with many state tables hold a gigabyte or more. A window query changed since its state was stored is refused. A state directory written by an older Koral (one holding `state.redb`) is refused and needs a new `--state-dir`.
+  - State-table rows, open windows, watermarks and source offsets are written together in one atomic batch to the state store, a [fjall](https://github.com/fjall-rs/fjall) database in the state directory's `store/` folder (its `*.jnl` journals, `keyspaces/`, `version` and `lock`), and synced to disk before the checkpoint completes, so after a crash the state always matches the position the job resumes from. Each state-table row and grouped aggregate is stored under the 128-bit XXH3 hash of its key, with the key itself kept once in a second table while the row exists, so keys of any length are stored; rows are listed in key order by sorting in memory. Two different keys with the same hash would share a row; with *n* keys the chance is about n²/2^129 (about 1 in 10²¹ for a billion keys), so Koral does not check for it. Open windows instead live in a ranged keyspace, each stored under its 2-byte big-endian key group (`keygroup::key_group`) and the 16-byte XXH3 hash of its encoded key, with the full encoded key at the front of the value; so keys of any length are stored, an instance restores only its own key-group range, and a checkpoint writes only the windows that changed. Each checkpoint rotates the memtable of a keyspace once the writes it has taken since its last rotation reach about `--state-max-memtable-size` (16 MiB by default), so every keyspace keeps a bounded amount of unflushed data; fjall's default (a 64 MiB memtable per keyspace with no total cap) otherwise lets a job with many state tables hold a gigabyte or more. A window query changed since its state was stored is refused. A state directory written by an older Koral (one holding `state.redb`) is refused and needs a new `--state-dir`.
   - After a clean stop it resumes exactly where it stopped.
   - **A source table's declaration is not stored with the state.** An edit that leaves the plan of the stateful operators as it was, such as a computed column's expression, is not checked when a restart resumes from stored state, as in Flink, whose savepoints restore each operator's state by ID and not the query's expressions. Stored state keeps the values the old expression gave while new rows carry the new one's, so open windows and grouped aggregates can hold both; start from a fresh state directory after such an edit when they must not mix. An edit that changes the stored plan (for example a referenced column's type) is refused like any changed window or `GROUP BY` query, and a state table declared with different columns is refused too.
 - **Refused clearly rather than run wrongly:** anything not built yet, for example state-table joins, windows sized in months, `JSON_TABLE`, `JSON_OBJECT`/`JSON_OBJECTAGG`, joins other than state-table lookups and joins of changing results, ARRAY columns in state tables, and a state table used by more than one `INSERT`.
@@ -240,6 +241,28 @@ they differ from Flink's (documented in `src/pipeline.rs`):
 - A select list may not repeat a column name; alias one of them.
 - **Float keys:** in state-table keys, `-0.0` and `0.0` are different keys, and `NaN` matches `NaN`.
 
+## Reading from Kafka
+
+A source reads a topic as Kafka's consumer does. Each source partition has a reader task that
+keeps its fetch compressed and unpacks one record batch at a time, grouping small batches up to
+a slice before decoding and counting the unpacked bytes it holds against `--read-buffer-size`
+(see [Running a job](#running-a-job)). The fetch limits are in compressed bytes, under Kafka's
+names:
+
+| Option | Default | What it is |
+| --- | --- | --- |
+| `connector` | required | `kafka`. |
+| `topic` | required | The topic to read. |
+| `format` | required | `json` (one JSON object per record) or `raw` (the whole record value is the table's one STRING or BYTES column; a record without a value is NULL). |
+| `properties.bootstrap.servers` | required | The broker addresses to connect to. |
+| `scan.startup.mode` | earliest-offset | `earliest-offset` or `latest-offset`: where a job without a checkpoint starts. |
+| `scan.bounded.mode` | unbounded | `latest-offset` reads to the end of the topic when the job starts and the job finishes; `unbounded` keeps reading. |
+| `properties.max.partition.fetch.bytes` | 1048576 | The most compressed bytes the broker may return for one partition in one fetch. As in Kafka, a first record batch larger than this is still returned. |
+| `properties.fetch.max.bytes` | 52428800 | The most compressed bytes the broker may return for one fetch request. As in Kafka, a first record batch larger than this is still returned. |
+
+The two fetch options are refused on a table that is only written to. An invalid value (not a
+whole number, 0, negative, or above 2147483647) is refused when the job starts.
+
 ## Writing to Kafka
 
 Koral writes as Flink's Kafka sink does, through a producer in the shape of Kafka's. Each
@@ -336,17 +359,27 @@ cargo run --release -- run job.sql --state-dir ./state/job
 
 The job runs until its bounded sources are read or it receives Ctrl-C or SIGTERM. It then
 writes a final checkpoint, and the next run with the same `--state-dir` resumes from there.
-`--checkpoint-interval-ms` sets how often it checkpoints while running (default 10 s), and
-`--group-cache` how many keys of each continuously updated `GROUP BY` and each window stay in memory, and how many may change between checkpoints, across its
-instances, divided equally among them (at least one key each).
-`--cores` (env `KORAL_CORES`) says how many cores the job may use, defaulting to every
-core available; 0 is refused. A job runs its keyed operators as `--cores` parallel instances
-by key group (source partition `p` is read by source instance `p % --cores`; row-wise
-state-table chains and windows with no key run at one instance, with the reason logged), and a
-job may restart with a different `--cores`. A restart from a checkpoint holding a parked step, or input read ahead and not yet run, first
-recovers at the stored parallelism, checkpoints, then switches to the requested `--cores`. Each source partition is read and each sink writer runs as its own task, and a
-fetch's records are decoded in chunks on the blocking pool, at most `--cores` chunks at once in
-the job, so reading and writing do not compete with the operators for one core.
+Each job setting is a flag with an environment variable (the flag name upper-cased, dashes as
+underscores, for example `--read-buffer-size` / `KORAL_READ_BUFFER_SIZE`):
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--state-dir DIR` | required | Directory for the job's checkpoints. A job resumes from the checkpoint found here. |
+| `--checkpoint-interval-ms MS` | 10000 | How often to checkpoint while running. |
+| `--group-cache N` | 1000000 | How many keys of each continuously updated `GROUP BY` and each window stay in memory, and how many may change between checkpoints, across the stage's instances divided equally among them (at least one key each). |
+| `--read-buffer-size BYTES` | 8 MiB (8388608) | The most unpacked bytes each source partition's reader may hold: the batch being unpacked, the records and rows being decoded, and the slices waiting for its source instance. At the limit the reader waits until the instance has taken enough; a single batch larger than the limit is still read when nothing else is held. Rows handed to the instance are not counted. Plain bytes; 0 is refused. |
+| `--cores N` | every core available | How many cores the job may use. 0 is refused. |
+
+A job runs its keyed operators as `--cores` parallel instances by key group (source partition
+`p` is read by source instance `p % --cores`; row-wise state-table chains and windows with no key
+run at one instance, with the reason logged), and a job may restart with a different `--cores`.
+A restart from a checkpoint holding a parked step, or input read ahead and not yet run, first
+recovers at the stored parallelism, checkpoints, then switches to the requested `--cores`. Each
+source partition is read and each sink writer runs as its own task. A source reader keeps its
+fetch compressed, unpacks one record batch at a time, groups small batches up to a slice (at
+most 10,000 rows) before decoding, and decodes groups on the blocking pool, at most `--cores`
+groups at once in the job, so reading and writing do not compete with the operators for one
+core.
 
 An unbounded source whose topic does not exist yet is waited for, so a job may start before
 whatever writes its input; a bounded source's topic must exist when the job starts.
@@ -364,13 +397,15 @@ docker run -v $PWD/job.sql:/job/job.sql:ro -v koral-state:/state koral
 The state store is a fjall database. Every setting below is a `--state-*` flag with a `KORAL_STATE_*`
 environment variable (the flag name upper-cased, dashes as underscores), and none is needed:
 a setting that is not given leaves fjall's own default, except filter and index partitioning,
-which Koral turns on at every level (below). Sizes are plain bytes. Per-level settings are comma-separated lists from level 0 (the
+which Koral turns on at every level (below), and the memtable rotation threshold, which Koral's
+own bound defaults to 16 MiB (below). Sizes are plain bytes. Per-level settings are comma-separated lists from level 0 (the
 newest, smallest tables) down, and the last value repeats for deeper levels (a store has 7 levels), so
 `4096` is every level and `4096,16384` is L0 at 4 KiB and L1 and deeper at 16 KiB. Invalid values (such as 0
 worker threads, a block size outside 1 KiB to 1 MiB, or a malformed list) are refused at start-up, and
 the startup log prints every setting, `default` where it was not given.
 
-**Database-wide settings** apply on every start, so they can change between runs of one `--state-dir`.
+**Settings applied on every start** (the database-wide settings and the memtable rotation
+threshold) can change between runs of one `--state-dir`.
 
 | Flag | Default | What it does |
 | --- | --- | --- |
@@ -379,6 +414,7 @@ the startup log prints every setting, `default` where it was not given.
 | `--state-max-cached-files N` | 150 on macOS, 900 on Linux | Table files kept open. At least 10. Raise it when the state spans more files than that, and lookups reopen them; the process's open-file limit must allow it. |
 | `--state-max-journal-size BYTES` | 512 MiB | The most journal data kept. At least 64 MiB. Disk use grows to this size; past it fjall flushes the memtables the oldest journal holds. Lower it to bound disk use and the replay after a crash, raise it to flush less often. |
 | `--state-journal-compression none\|lz4` | lz4 | Compression of large values in the journal. Each journal entry records its own, so a journal written under another setting still replays. lz4 writes less to disk for some CPU; choose `none` when the values do not compress. |
+| `--state-max-memtable-size BYTES` | 16 MiB (16777216) | About how many bytes a keyspace takes between memtable rotations, at least 1. Each keyspace's active memtable is rotated once the writes since its last rotation reach this bound, so it holds a bounded amount of unflushed data; sealed memtables flush asynchronously. Lower it for smaller memtables at more flushes, raise it for fewer flushes at more memory. Applies on every start. |
 
 **Sizing the cache.** The cache does not accept every block: the largest one it keeps is about
 0.8 x cache size / shards, where shards is 4 x cores rounded up to a power of two (a very high core count, above 64, uses
@@ -459,8 +495,8 @@ There is no `latest` tag: a deployment names the version it runs, and goes back 
 earlier one.
 
 ```sh
-docker pull ghcr.io/jasadams/koral:0.1.0
-docker run -v $PWD/job.sql:/job/job.sql:ro -v koral-state:/state ghcr.io/jasadams/koral:0.1.0
+docker pull ghcr.io/jasadams/koral:0.2.1
+docker run -v $PWD/job.sql:/job/job.sql:ro -v koral-state:/state ghcr.io/jasadams/koral:0.2.1
 ```
 
 The brokers named in the job's `properties.bootstrap.servers` must be reachable from inside
@@ -475,8 +511,8 @@ that commit and push the tag:
 
 ```sh
 git fetch origin
-git tag v0.1.0 <commit>
-git push origin v0.1.0
+git tag v0.2.1 <commit>
+git push origin v0.2.1
 ```
 
 The [publish workflow](.github/workflows/publish-image.yml) builds and pushes the image. It
@@ -511,12 +547,12 @@ src/
 ```
 
 A job runs as parallel **instances** on threads of their own (`src/runtime/`), started by
-[src/job.rs](src/job.rs). One reader task per source partition fetches and decodes (a fetch is
-decoded in chunks of about `FETCH_MAX_BYTES / --cores` bytes of record values, at most `--cores`
-chunks at once in the job) and puts the batches in the inbox of its **source instance**: instance
-`i` of `--cores` owns the partitions `p % --cores == i`, stamps each row with the watermark the
-rows before it set, keeps its partitions' offsets and runs the first stage of every `INSERT` on
-the table; an instance with no partition is idle and holds nobody back. Each later stage runs as one instance
+[src/job.rs](src/job.rs). One reader task per source partition fetches compressed batches,
+unpacks one record batch at a time, groups small batches up to a slice before decoding (at most
+`--cores` groups decoded at once), and puts the decoded slices in the inbox of its **source
+instance**: instance `i` of `--cores` owns the partitions `p % --cores == i`, stamps each row with
+the watermark the rows before it set, keeps its partitions' offsets and runs the first stage of
+every `INSERT` on the table; an instance with no partition is idle and holds nobody back. Each later stage runs as one instance
 per core (or one instance, with its reason in the log): each instance is a thread that reads a
 bounded channel (two messages) from each instance before it, judges rows and watermarks by
 Flink's rule (the lowest watermark of the channels that are not idle; a row at the lower of its

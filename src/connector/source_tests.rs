@@ -1,6 +1,6 @@
 //! A job whose source cannot be read, against the scripted cluster.
 
-use super::{Decoding, Incoming, KafkaSource, ReadBatch};
+use super::{Decoding, Incoming, KafkaSink, KafkaSource, ReadBatch};
 use crate::connector::Clients;
 use crate::job::{JobConfig, JobReport, run};
 use crate::kafka::test_broker::{FakeCluster, FakeFetch, batch_at, control_at, fake_batch, transactional_batch_at};
@@ -287,7 +287,7 @@ async fn the_read_limit_bounds_a_compressible_topic_and_reads_an_oversized_batch
     assert_eq!(rows, values);
     let peak = source.peak_read_held();
     assert!(peak > 0);
-    assert!(peak <= 2 * limit, "held {peak} unpacked bytes for a {limit}-byte limit");
+    assert!(peak <= 3 * limit, "held {peak} unpacked bytes for a {limit}-byte limit");
     let uncompressed: usize = raw.iter().map(|v| v.len()).sum();
     assert!(peak < uncompressed / 4, "held {peak} of {uncompressed} bytes");
 
@@ -534,4 +534,29 @@ async fn a_reader_waiting_for_room_does_not_block_a_barrier_or_a_stop() {
         .unwrap();
     stopper.await.unwrap();
     assert!(report.largest_read_held > 0);
+}
+
+/// Fetch limits belong to sources: a table that is only written to refuses them.
+#[tokio::test]
+async fn fetch_limits_are_refused_on_a_written_table() {
+    let cluster = FakeCluster::start(1, 1).await;
+    cluster.answer_fetches_after(0);
+    for key in ["properties.max.partition.fetch.bytes", "properties.fetch.max.bytes"] {
+        let script = format!(
+            "CREATE TABLE events (k STRING) WITH ('connector' = 'kafka', 'topic' = 'events', 'format' = 'json', \
+             'properties.bootstrap.servers' = '{}'); \
+             CREATE TABLE out (k STRING) WITH ('connector' = 'kafka', 'topic' = 'out', 'format' = 'json', \
+             'properties.bootstrap.servers' = '{}', '{key}' = '1024'); \
+             INSERT INTO out SELECT k FROM events;",
+            cluster.bootstrap(),
+            cluster.bootstrap()
+        );
+        let job = crate::sql::plan(&script).await.unwrap();
+        let mut clients = Clients::default();
+        let error = KafkaSink::open_instances(&job.tables["out"], &mut clients, 1)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{key} was accepted on a written table"));
+        assert!(format!("{error:#}").contains(key), "{error:#}");
+    }
 }

@@ -3,8 +3,9 @@
 //! printed in the startup log.
 //!
 //! A setting that is not given leaves fjall's own default untouched (no fjall setter is
-//! called for it), except filter and index partitioning: Koral creates a keyspace with both
-//! partitioned at every level. An existing keyspace keeps what it was created with.
+//! called for it), except filter and index partitioning, which Koral turns on at every level
+//! for a new keyspace, and the memtable rotation threshold, which defaults to Koral's 16 MiB
+//! bound. An existing keyspace keeps what it was created with.
 //!
 //! **Database-wide settings** (cache size, worker threads, cached files, journal size and
 //! journal compression) are applied by [`StateStoreOptions::database_builder`] on every
@@ -822,7 +823,7 @@ impl Display for StateStoreOptions {
             setting(&self.worker_threads),
             setting(&self.max_cached_files),
             setting(&self.max_journal_size),
-            self.max_memtable_size(),
+            setting(&self.max_memtable_size),
             setting(&self.journal_compression),
             setting_list(&self.data_block_size),
             setting_list(&self.filter_policy),
