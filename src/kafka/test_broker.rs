@@ -1,6 +1,7 @@
 //! A scripted Kafka cluster for the producer's tests: real connections and the real wire
 //! protocol, with the test deciding when and how each produce request is answered. It
-//! serves only what a producer asks for, `Metadata` and `Produce`.
+//! serves what a producer asks for, `Metadata` and `Produce`, and takes a `Fetch` which it
+//! never answers.
 
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::metadata_response::{
@@ -21,6 +22,8 @@ struct State {
     /// Each partition's leader, as metadata answers it.
     leaders: Mutex<Vec<i32>>,
     connections: std::sync::atomic::AtomicUsize,
+    /// The connections of unanswered fetches that the client has closed.
+    closed: std::sync::atomic::AtomicUsize,
     calls: mpsc::UnboundedSender<Call>,
 }
 
@@ -106,6 +109,7 @@ impl FakeCluster {
             ports: listeners.iter().map(|l| l.local_addr().unwrap().port()).collect(),
             leaders: Mutex::new((0..partitions).map(|p| p % brokers as i32).collect()),
             connections: Default::default(),
+            closed: Default::default(),
             calls: sender,
         });
         let accepting = listeners
@@ -132,6 +136,11 @@ impl FakeCluster {
 
     pub fn bootstrap(&self) -> String {
         format!("127.0.0.1:{}", self.state.ports[0])
+    }
+
+    /// How many connections with an unanswered fetch the client has closed.
+    pub fn closed_fetches(&self) -> usize {
+        self.state.closed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_leader(&self, partition: i32, broker: i32) {
@@ -195,8 +204,13 @@ async fn serve(state: Arc<State>, broker: usize, mut stream: TcpStream) {
             let request = MetadataRequest::decode(&mut body, version).unwrap();
             let response = metadata(&state, &request);
             encode(header.correlation_id, version, &response)
+        } else if key == FetchRequest::KEY {
+            // Never answered: read on until the client closes the connection.
+            while stream.read_u8().await.is_ok() {}
+            state.closed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
         } else {
-            assert_eq!(key, ProduceRequest::KEY, "only Metadata and Produce are served");
+            assert_eq!(key, ProduceRequest::KEY, "no other request is served");
             let header = RequestHeader::decode(&mut body, ProduceRequest::header_version(version)).unwrap();
             let request = ProduceRequest::decode(&mut body, version).unwrap();
             assert_eq!(request.acks, -1);

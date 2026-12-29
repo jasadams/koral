@@ -527,6 +527,31 @@ async fn a_write_waiting_for_room_is_told_when_the_send_fails() {
     assert!(format!("{err:#}").contains("MessageTooLarge"), "{err:#}");
 }
 
+/// A broker that takes a request and never answers does not leave the job hanging: the
+/// request times out, and by then its batch has been retried for as long as it may be.
+#[tokio::test]
+async fn a_produce_request_that_is_never_answered_stops_the_job() {
+    let mut cluster = FakeCluster::start(1, 1).await;
+    let sink = sink(&cluster, false, &[]).await;
+    write(&sink, &rows(&[("a", "1")])).await;
+    let _held = cluster.call().await;
+    // Nothing more happens by itself, so the paused clock runs to the next timeout.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(600), sink.flush())
+        .await
+        .expect("the flush fails rather than hanging")
+        .unwrap_err();
+    let waited = started.elapsed();
+    let err = format!("{err:#}");
+    assert!(err.contains("did not answer"), "{err}");
+    assert!(err.contains(&cluster.bootstrap()) && err.contains("out-0"), "{err}");
+    assert!(
+        (Duration::from_secs(29)..Duration::from_secs(40)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
 /// A batch the writer takes but cannot encode fails at the next flush, and every later
 /// write fails too: the acknowledgement of a write only means the writer took it.
 #[tokio::test]

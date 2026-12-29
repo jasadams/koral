@@ -392,12 +392,11 @@ impl Producer {
                     Err(e) => {
                         // One error for the request: each of its partitions gets it.
                         let retriable = e.is::<Retriable>();
-                        let message = format!("produce to {} at {address}: {e:#}", self.topic);
                         if !retriable {
-                            bail!(message);
+                            bail!("produce to {} at {address}: {e:#}", self.topic);
                         }
                         for (index, batch) in batches {
-                            let e = anyhow!("{message}");
+                            let e = anyhow!("produce to {}-{index} at {address}: {e:#}", self.topic);
                             self.retry(index, batch, now, Retriable::wrap(e))?;
                         }
                     }

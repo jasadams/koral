@@ -33,6 +33,11 @@ const LIST_OFFSETS_VERSION: i16 = 5;
 const FETCH_VERSION: i16 = 11;
 const PRODUCE_VERSION: i16 = 8;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+/// How long to wait for a connection, and for the answer to a request: the defaults of
+/// Kafka's clients (`socket.connection.setup.timeout.ms` and `request.timeout.ms`). No
+/// request asks the broker to hold it for longer: a fetch waits half a second for data.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One record read from or written to Kafka.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,20 +66,54 @@ pub enum StartOffset {
 }
 
 struct Connection {
-    stream: TcpStream,
+    address: String,
+    /// `None` once an exchange has not completed: the connection is then closed, so what
+    /// the broker still sends is never read as the answer to another request.
+    stream: Option<TcpStream>,
     correlation: i32,
 }
 
 impl Connection {
     async fn open(address: &str) -> Result<Self> {
-        let stream = TcpStream::connect(address)
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
             .await
+            .unwrap_or_else(|_| {
+                Err(timed_out(format!(
+                    "no connection within {} s",
+                    CONNECT_TIMEOUT.as_secs()
+                )))
+            })
             .with_context(|| format!("connect to Kafka at {address}"))?;
         stream.set_nodelay(true)?;
-        Ok(Connection { stream, correlation: 0 })
+        Ok(Connection {
+            address: address.to_string(),
+            stream: Some(stream),
+            correlation: 0,
+        })
     }
 
+    /// One request and its answer. A failed or cancelled exchange closes the connection.
     async fn send<R: Request>(&mut self, version: i16, request: &R) -> Result<R::Response> {
+        let mut stream = self.stream.take().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                format!("the connection to Kafka at {} was closed", self.address),
+            )
+        })?;
+        let response = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(&mut stream, version, request))
+            .await
+            .map_err(|_| {
+                timed_out(format!(
+                    "Kafka at {} did not answer within {} s",
+                    self.address,
+                    REQUEST_TIMEOUT.as_secs()
+                ))
+            })??;
+        self.stream = Some(stream);
+        Ok(response)
+    }
+
+    async fn exchange<R: Request>(&mut self, stream: &mut TcpStream, version: i16, request: &R) -> Result<R::Response> {
         self.correlation += 1;
         let mut header = RequestHeader::default();
         header.request_api_key = R::KEY;
@@ -84,14 +123,14 @@ impl Connection {
         let mut buf = BytesMut::new();
         header.encode(&mut buf, R::header_version(version))?;
         request.encode(&mut buf, version)?;
-        self.stream.write_i32(buf.len() as i32).await?;
-        self.stream.write_all(&buf).await?;
-        let len = self.stream.read_i32().await? as usize;
+        stream.write_i32(buf.len() as i32).await?;
+        stream.write_all(&buf).await?;
+        let len = stream.read_i32().await? as usize;
         if len > MAX_RESPONSE_BYTES {
             bail!("Kafka response of {len} bytes is too large");
         }
         let mut body = vec![0u8; len];
-        self.stream.read_exact(&mut body).await?;
+        stream.read_exact(&mut body).await?;
         let mut body = Bytes::from(body);
         let response_header = ResponseHeader::decode(&mut body, R::Response::header_version(version))?;
         if response_header.correlation_id != self.correlation {
@@ -153,14 +192,16 @@ impl Client {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let deadline = std::time::Instant::now() + RETRY_FOR;
+        let deadline = tokio::time::Instant::now() + RETRY_FOR;
         loop {
             match request().await {
-                Err(e) if e.is::<Retriable>() && std::time::Instant::now() < deadline => {
+                Err(e) if e.is::<Retriable>() && tokio::time::Instant::now() < deadline => {
                     tracing::debug!(topic, partition, "retrying: {e:#}");
                     self.leaders.lock().await.remove(&(topic.to_string(), partition));
                     tokio::time::sleep(RETRY_BACKOFF).await;
                 }
+                // Still failing when the time to retry is over.
+                Err(e) if e.is::<Retriable>() => return Err(e.context(format!("partition {topic}-{partition}"))),
                 other => return other,
             }
         }
@@ -468,6 +509,10 @@ fn retriable_if_io(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+fn timed_out(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, message)
+}
+
 /// A partition-level error code as an error, retriable when the leader is the problem.
 fn partition_error(what: String, code: i16) -> anyhow::Error {
     let e = anyhow!("{what}: {}", error_name(code));
@@ -640,5 +685,36 @@ mod tests {
         let fetched = decode_records(partial, 2, vec![]).unwrap();
         assert_eq!(fetched.records.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![2, 3]);
         assert_eq!(fetched.next_offset, Some(4));
+    }
+
+    /// A fetch the broker never answers ends with an error naming the broker and the
+    /// partition, and its connection is closed, so a late answer is never read as the
+    /// answer to a later request.
+    #[tokio::test]
+    async fn a_fetch_that_is_never_answered_gives_up_and_closes_its_connection() {
+        let cluster = test_broker::FakeCluster::start(1, 1).await;
+        let client = Client::new(&cluster.bootstrap());
+        client.partitions("out", true).await.unwrap();
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let fetch = client.fetch("out", 0, 0, 1024, Duration::from_millis(500));
+        let err = tokio::time::timeout(Duration::from_secs(600), fetch)
+            .await
+            .expect("the fetch fails rather than hanging")
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("did not answer"), "{err}");
+        assert!(err.contains(&cluster.bootstrap()) && err.contains("out-0"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(40), "{:?}", started.elapsed());
+        tokio::time::resume();
+        // The same broker answers the next request, on a connection of its own.
+        assert_eq!(client.partitions("out", true).await.unwrap(), 1);
+        for _ in 0..100 {
+            if cluster.closed_fetches() > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the connection of the unanswered fetch stayed open");
     }
 }
