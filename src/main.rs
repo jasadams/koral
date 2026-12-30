@@ -44,6 +44,10 @@ enum Command {
             default_value_t = koral::connector::DEFAULT_READ_BUFFER_SIZE
         )]
         read_buffer_size: usize,
+        /// Process each input batch as a whole, as in Flink's mini-batch mode, instead of
+        /// giving the same rows as feeding one record at a time.
+        #[arg(long, env = "KORAL_MINI_BATCH_ENABLED", default_value_t = false)]
+        mini_batch_enabled: bool,
         /// How many cores the job may use (default: every core available).
         #[arg(long, env = "KORAL_CORES", default_value_t = available_cores())]
         cores: usize,
@@ -74,6 +78,7 @@ async fn main() -> Result<()> {
             checkpoint_interval_ms,
             group_cache,
             read_buffer_size,
+            mini_batch_enabled,
             cores,
             state_store,
         } => {
@@ -84,6 +89,7 @@ async fn main() -> Result<()> {
                 checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
                 group_cache,
                 read_buffer_size,
+                mini_batch_enabled,
                 cores,
                 state_store,
                 chunk_keys: koral::pipeline::STEP_CHUNK_KEYS,

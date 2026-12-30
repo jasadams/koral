@@ -55,7 +55,7 @@ async fn run(client: &Client, input: &str, columns: &str, queries: &str, cores: 
     settings.cores = cores;
     let job = koral::plan(&script).await.unwrap_or_else(|e| panic!("planning: {e:#}"));
     let (_stop, stopped) = tokio::sync::watch::channel(false);
-    tokio::time::timeout(Duration::from_secs(60), koral::run(job, &settings, stopped))
+    tokio::time::timeout(Duration::from_secs(180), koral::run(job, &settings, stopped))
         .await
         .expect("bounded job should finish")
         .unwrap_or_else(|e| panic!("at {cores} cores: {e:#}"));
@@ -411,7 +411,7 @@ async fn a_restart_between_two_changes_keeps_each_group_right() {
             .await
             .unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        tokio::time::timeout(Duration::from_secs(60), koral::run(job, &settings, stopped))
+        tokio::time::timeout(Duration::from_secs(180), koral::run(job, &settings, stopped))
             .await
             .expect("bounded job should finish")
             .unwrap();

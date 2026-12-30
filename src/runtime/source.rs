@@ -24,6 +24,8 @@ pub(crate) struct SourceInsert {
     pub join_out: Option<JoinSourceOut>,
     /// The writer this instance hands the INSERT's rows to, when the first stage is the last.
     pub sink: Option<Arc<KafkaSink>>,
+    /// Run each input record through this INSERT alone and step to its watermark after it.
+    pub per_row: bool,
 }
 
 pub(crate) struct SourceInstance {
@@ -164,15 +166,36 @@ impl SourceInstance {
         // or the offsets would wait for a later batch that writes one.
         self.wires.dirty();
         let watermark = self.source.watermark();
-        // Every INSERT on the table runs the batch before any of their steps: a checkpoint
-        // taken inside one INSERT's step then records offsets whose batch every other has
-        // already processed.
+        let rows_in = rows.batch.num_rows();
+        // Checkpoints are taken between calls of this function, so the offsets they record
+        // cover whole batches. An INSERT that runs per record takes each record and steps
+        // to the watermark after it before the next; this is the one place a batch is cut
+        // for it.
+        if self.inserts.iter().any(|insert| insert.per_row) {
+            for r in 0..rows_in {
+                let after = watermark.map(|last| match &rows.watermarks {
+                    Some(watermarks) if r + 1 < rows_in => watermarks.value(r + 1),
+                    _ => last,
+                });
+                self.run_inserts(true, &rows.slice(r, 1), after, run)?;
+            }
+        }
+        self.run_inserts(false, &rows, watermark, run)
+    }
+
+    /// Run `rows` through the INSERTs that run per record, or through the others, then
+    /// step them to `watermark`: every one of them takes the rows before any steps.
+    fn run_inserts(&mut self, per_row: bool, rows: &Rows, watermark: Option<i64>, run: &mut Run) -> Result<()> {
         for p in 0..self.inserts.len() {
-            self.process(p, rows.clone(), run)?;
+            if self.inserts[p].per_row == per_row {
+                self.process(p, rows.clone(), run)?;
+            }
         }
         if let Some(watermark) = watermark {
             for p in 0..self.inserts.len() {
-                self.step(p, watermark, run)?;
+                if self.inserts[p].per_row == per_row {
+                    self.step(p, watermark, run)?;
+                }
             }
         }
         Ok(())
@@ -224,6 +247,7 @@ impl SourceInstance {
             out,
             join_out,
             sink,
+            ..
         } = &mut self.inserts[p];
         if let Some(join) = join {
             let messages = join.step_messages(watermark);
@@ -349,6 +373,7 @@ mod tests {
                 join: None,
                 join_out: None,
                 sink: None,
+                per_row: false,
             }],
             control: control_receiver,
             wires: Wires {

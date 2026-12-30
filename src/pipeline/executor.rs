@@ -271,6 +271,22 @@ impl Pipeline {
         }
     }
 
+    /// Turn mini-batch mode on (the old batched behaviour) or off (the default: one
+    /// record at a time for every continuous result).
+    pub fn set_mini_batch_enabled(&mut self, enabled: bool) {
+        for stage in self.every_stage_mut() {
+            stage.set_mini_batch_enabled(enabled);
+        }
+    }
+
+    /// Whether the source instances must run this INSERT one record at a time and step
+    /// after each record: a join, or a GROUP BY a watermark can make due, when mini-batch
+    /// mode is off.
+    pub(crate) fn source_runs_per_row(&self) -> bool {
+        let head = self.head();
+        !head.mini_batch_enabled && (head.join.is_some() || head.has_time_driven_group())
+    }
+
     pub fn set_group_cache(&mut self, groups: usize) {
         for stage in self.every_stage_mut() {
             stage.set_group_cache(groups);

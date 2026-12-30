@@ -165,7 +165,8 @@ async fn run_bounded(script: &str, dir: &std::path::Path, chunk_keys: usize) -> 
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let job = koral::plan(script).await.unwrap();
     let config = config(dir, 3_600_000, chunk_keys);
-    tokio::time::timeout(Duration::from_secs(180), koral::run(job, &config, stopped))
+    // A join takes one record at a time in the default mode, which is slow.
+    tokio::time::timeout(Duration::from_secs(600), koral::run(job, &config, stopped))
         .await
         .expect("the bounded job should finish")
         .unwrap()
@@ -637,7 +638,9 @@ async fn a_batch_whose_results_are_all_deletes_still_checkpoints() {
     let dir = tempfile::tempdir().unwrap();
     // A cache below the key count: the cache rule must checkpoint a batch that wrote no
     // row, or the groups would grow past it with nothing trimming them.
-    let config = config_with(dir.path(), 3_600_000, STEP_CHUNK_KEYS, 1_000);
+    let mut config = config_with(dir.path(), 3_600_000, STEP_CHUNK_KEYS, 1_000);
+    // Each key's only result is a delete when the batch is worked out whole.
+    config.mini_batch_enabled = true;
     let job = koral::plan(&script).await.unwrap();
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let report = koral::run(job, &config, stopped).await.unwrap();

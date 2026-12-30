@@ -86,6 +86,7 @@ fn config(dir: &Path) -> koral::JobConfig {
         state_store: Default::default(),
         group_cache: CACHE,
         read_buffer_size: koral::connector::DEFAULT_READ_BUFFER_SIZE,
+        mini_batch_enabled: false,
         cores: 4,
         chunk_keys: CHUNK,
         channel_capacity: 2,

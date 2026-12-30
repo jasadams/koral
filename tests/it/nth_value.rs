@@ -134,6 +134,7 @@ fn single(expr: &str) -> String {
 #[tokio::test]
 async fn a_group_by_takes_the_nth_value_in_order_by_order() {
     let mut pipeline = pipeline(&grouped()).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     pipeline.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
@@ -146,6 +147,7 @@ async fn group_nth_value_with_order_by_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     {
         let mut pipeline = pipeline(&grouped()).await.unwrap();
+        pipeline.set_mini_batch_enabled(true);
         let mut store = StateStore::open(dir.path()).unwrap();
         pipeline.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
         let meta = pipeline.snapshot(&mut store).unwrap();
@@ -153,6 +155,7 @@ async fn group_nth_value_with_order_by_survives_a_restart() {
     }
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut pipeline = pipeline(&grouped()).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     pipeline.restore(&store).unwrap();
     let out = pipeline.process(events(&OUT_OF_ORDER[2..]), &mut store).unwrap();
     assert_eq!(text(&out), ["a|4|400|300|200"]);
@@ -214,6 +217,7 @@ async fn an_ordered_nth_values_kor_71_marker_still_describes_its_state() {
     );
     let dir = tempfile::tempdir().unwrap();
     let mut first = pipeline(&script).await.unwrap();
+    first.set_mini_batch_enabled(true);
     let mut store = StateStore::open(dir.path()).unwrap();
     first.process(events(&OUT_OF_ORDER[..2]), &mut store).unwrap();
     let meta = first.snapshot(&mut store).unwrap();
@@ -235,6 +239,7 @@ async fn an_ordered_nth_values_kor_71_marker_still_describes_its_state() {
     drop(store);
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut restored = pipeline(&script).await.unwrap();
+    restored.set_mini_batch_enabled(true);
     restored.restore(&store).unwrap();
     let out = restored.process(events(&OUT_OF_ORDER[2..]), &mut store).unwrap();
     assert_eq!(text(&out), ["a|400"]);
@@ -303,6 +308,7 @@ async fn a_group_by_over_changes_takes_the_nth_value_in_order_by_order() {
         .map(|(i, value)| ("a", *value, 0, i as i64 * MIN))
         .collect();
     let mut batched = pipeline(&script).await.unwrap();
+    batched.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut batch_store = StateStore::open(dir.path()).unwrap();
     let out = batched.process(events(&rows), &mut batch_store).unwrap();
@@ -323,6 +329,7 @@ async fn a_rolling_range_takes_the_nth_value_in_order_by_order() {
           FROM events GROUP BY k;"
     );
     let mut pipeline = pipeline(&script).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     // Yesterday's v=100 (y=30) and today's v=200 (y=10): the second by y is v=100.
@@ -502,7 +509,7 @@ mod broker {
         produce(&client, &input, &events[2..]).await;
         run_bounded(&script(true), dir.path()).await;
         let rows = read_all(&client, &output).await;
-        assert_eq!(rows.len(), 2, "one row per batch");
+        assert_eq!(rows.len(), 4, "one row per record");
         assert_eq!(
             rows.last().unwrap(),
             &serde_json::json!({"k": "a", "n": 4, "n2": 400, "n2_desc": 300, "no_order": 200})

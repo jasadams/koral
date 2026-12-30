@@ -619,6 +619,18 @@ pub struct Updates {
 }
 
 impl Updates {
+    /// `len` of the changes, from `offset`.
+    pub(crate) fn slice(&self, offset: usize, len: usize) -> Updates {
+        Updates {
+            keys: self.keys[offset..offset + len].to_vec(),
+            new: self.new.slice(offset, len),
+            deleted: self.deleted.slice(offset, len),
+            old: self.old.slice(offset, len),
+            had_old: self.had_old.slice(offset, len),
+            times: self.times.slice(offset, len),
+        }
+    }
+
     /// The changes as bytes, which [`Self::decode`] reads back.
     pub fn encode(&self) -> Result<Vec<u8>> {
         use crate::codec::{put_batch, put_bools, put_bytes, put_i64s};
@@ -1312,8 +1324,10 @@ impl GroupAggregate {
         self.cache.touch(id);
     }
 
-    /// Add a batch and return one row per group it changed, evaluated as of each group's
-    /// trigger. `eval` is the batch as expressions see it (with event times appended when
+    /// Add a batch and return its results. A result is worked out after each unit of the
+    /// batch: with `each_row`, each row, as though the rows had come one at a time;
+    /// otherwise each group's rows together (mini-batch mode). The rows returned are one
+    /// per unit, evaluated as of the unit's trigger. `eval` is the batch as expressions see it (with event times appended when
     /// it has them); `watermarks` holds the watermark before each row; `watermark` is the
     /// pipeline's, below which no later trigger falls.
     #[allow(clippy::too_many_arguments)]
@@ -1327,6 +1341,7 @@ impl GroupAggregate {
         routed: Option<&RecordBatch>,
         store: &mut StateStore,
         table: &str,
+        each_row: bool,
     ) -> Result<Evaluated> {
         let n = batch.num_rows();
         self.cache.begin_batch();
@@ -1338,25 +1353,6 @@ impl GroupAggregate {
         // in arrival order within each.
         let grouped = crate::window::group_rows(&rows, 0..n);
         let first: Vec<u32> = grouped.firsts.iter().map(|&r| r as u32).collect();
-        let groups = first.len();
-        let offsets = grouped.offsets;
-        let group_of = grouped.group_of;
-        let order = UInt32Array::from(grouped.order);
-        let inputs = self.aggregates.inputs(batch, times)?;
-
-        // Each group's trigger: its last row's event time, or the watermark before that
-        // row if the row is behind it (owner decision: late events evaluate as of the
-        // watermark).
-        let trigger: Vec<i64> = (0..groups)
-            .map(|g| {
-                let last = order.value(offsets[g + 1] - 1) as usize;
-                match (times, watermarks) {
-                    (Some(t), Some(w)) => t.value(last).max(w.value(last)),
-                    (Some(t), None) => t.value(last),
-                    _ => 0,
-                }
-            })
-            .collect();
 
         // Each group's number, loading the groups not in memory.
         let firsts = UInt32Array::from(first.clone());
@@ -1365,24 +1361,43 @@ impl GroupAggregate {
             .map(|k| Ok(take(k, &firsts, None)?))
             .collect::<Result<Vec<_>>>()?;
         let group_rows: Vec<&[u8]> = first.iter().map(|&r| rows.row(r as usize).data()).collect();
-        let ids = self.resolve(&group_rows, &key_columns, store, table)?;
+        let group_ids = self.resolve(&group_rows, &key_columns, store, table)?;
 
-        // Lifetime aggregates: each group's rows in one call.
-        for (a, input) in inputs.iter().enumerate() {
-            if self.rolling[a].is_some() {
-                continue;
-            }
-            let input = Aggregates::take_input(input, &order)?;
-            for (g, &id) in ids.iter().enumerate() {
-                let slot = self.cache.get_mut(id);
-                let AggState::Total(acc) = &mut slot.aggs[a] else {
-                    unreachable!()
-                };
-                self.aggregates
-                    .update(a, acc, &input, offsets[g], offsets[g + 1] - offsets[g])?;
-            }
-        }
-        // Rolling aggregates: each group's rows grouped again by the clock values their
+        // The units: unit `u`'s rows are `order[offsets[u]..offsets[u + 1]]`, `unit_of`
+        // names each row's unit, `ids` each unit's group.
+        let (offsets, order, unit_of, ids, key_columns) = if each_row {
+            let ids: Vec<u32> = grouped.group_of.iter().map(|&g| group_ids[g as usize]).collect();
+            let each: Vec<u32> = (0..n as u32).collect();
+            ((0..=n).collect::<Vec<_>>(), each.clone(), each, ids, keys)
+        } else {
+            (grouped.offsets, grouped.order, grouped.group_of, group_ids, key_columns)
+        };
+        let units = ids.len();
+        let order = UInt32Array::from(order);
+        let inputs = self.aggregates.inputs(batch, times)?;
+
+        // Each unit's trigger: its last row's event time, or the watermark before that
+        // row if the row is behind it (owner decision: late events evaluate as of the
+        // watermark).
+        let trigger: Vec<i64> = (0..units)
+            .map(|u| {
+                let last = order.value(offsets[u + 1] - 1) as usize;
+                match (times, watermarks) {
+                    (Some(t), Some(w)) => t.value(last).max(w.value(last)),
+                    (Some(t), None) => t.value(last),
+                    _ => 0,
+                }
+            })
+            .collect();
+
+        // Lifetime aggregates take each unit's rows in one call.
+        let lifetime = inputs
+            .iter()
+            .enumerate()
+            .filter(|(a, _)| self.rolling[*a].is_none())
+            .map(|(a, input)| Ok((a, Aggregates::take_input(input, &order)?)))
+            .collect::<Result<Vec<_>>>()?;
+        // Rolling aggregates: each unit's rows grouped again by the clock values their
         // panes are keyed by; families reading the same values share one sort.
         let clocks = self
             .clocks
@@ -1396,16 +1411,16 @@ impl GroupAggregate {
                 None => sets.push((&family.values, vec![f])),
             }
         }
-        let mut at: Vec<i64> = Vec::new();
-        for (read, fs) in &sets {
+        let mut prepared = Vec::with_capacity(sets.len());
+        for (read, fs) in sets {
             let values: Vec<&Vec<Option<i64>>> = read.iter().map(|&i| &clocks[i]).collect();
-            // Rows whose values are all known, by group (already in that order), then by
-            // values: each group's few rows sorted on their own.
+            // Rows whose values are all known, by unit (already in that order), then by
+            // values: each unit's few rows sorted on their own.
             let known = |r: &u32| values.iter().all(|v| v[*r as usize].is_some());
             let mut sorted: Vec<u32> = Vec::with_capacity(n);
-            for g in 0..groups {
+            for u in 0..units {
                 let start = sorted.len();
-                sorted.extend(order.values()[offsets[g]..offsets[g + 1]].iter().copied().filter(known));
+                sorted.extend(order.values()[offsets[u]..offsets[u + 1]].iter().copied().filter(known));
                 sorted[start..].sort_unstable_by(|&x, &y| {
                     let vx = values.iter().map(|v| v[x as usize].expect("known"));
                     let vy = values.iter().map(|v| v[y as usize].expect("known"));
@@ -1413,15 +1428,15 @@ impl GroupAggregate {
                 });
             }
             let same = |x: u32, y: u32| {
-                group_of[x as usize] == group_of[y as usize] && values.iter().all(|v| v[x as usize] == v[y as usize])
+                unit_of[x as usize] == unit_of[y as usize] && values.iter().all(|v| v[x as usize] == v[y as usize])
             };
-            // The runs of rows sharing a group and values: (group, start, length).
+            // The runs of rows sharing a unit and values, in unit order: (unit, start, length).
             let mut runs = Vec::new();
             let mut start = 0;
             while start < sorted.len() {
                 let r = sorted[start];
                 let end = start + sorted[start..].iter().take_while(|&&x| same(x, r)).count();
-                runs.push((group_of[r as usize], start, end - start));
+                runs.push((unit_of[r as usize] as usize, start, end - start));
                 start = end;
             }
             let indices = UInt32Array::from(sorted);
@@ -1429,85 +1444,101 @@ impl GroupAggregate {
                 .iter()
                 .map(|&f| Aggregates::take_input(&inputs[self.families[f].owner], &indices))
                 .collect::<Result<Vec<_>>>()?;
+            prepared.push((fs, values, indices, taken, runs));
+        }
+
+        // Unit by unit: add its rows, then evaluate its group as of its trigger (in one
+        // pass: its next bucket change, then the buckets no later trigger counts dropped).
+        let mut results: Vec<Column> = (0..self.aggregates.len())
+            .map(|a| self.aggregates.column(a, units))
+            .collect();
+        let mut next_change = Vec::with_capacity(units);
+        let mut stale = Vec::new();
+        let mut at: Vec<i64> = Vec::new();
+        let mut next_run = vec![0; prepared.len()];
+        for (u, &id) in ids.iter().enumerate() {
+            let slot = self.cache.get_mut(id);
+            for (a, input) in &lifetime {
+                let AggState::Total(acc) = &mut slot.aggs[*a] else {
+                    unreachable!()
+                };
+                self.aggregates
+                    .update(*a, acc, input, offsets[u], offsets[u + 1] - offsets[u])?;
+            }
             // Run by run, every family of the group at once.
-            for &(g, offset, len) in &runs {
-                let r = indices.value(offset) as usize;
-                at.clear();
-                at.extend(values.iter().map(|v| v[r].expect("known")));
-                let trigger = trigger[g as usize];
-                let slot = self.cache.get_mut(ids[g as usize]);
-                for (&f, input) in fs.iter().zip(&taken) {
-                    let family = &self.families[f];
-                    let panes = &mut slot.panes[f];
-                    let (p, new) = match panes.binary_search_by(|pane| pane.values.as_ref().cmp(&at)) {
-                        Ok(p) => (p, false),
-                        Err(p) => {
-                            let ranges: Box<[Range]> = family
-                                .members
-                                .iter()
-                                .map(|&m| self.rolling[m].as_ref().expect("rolling").range(&at))
-                                .collect();
-                            // Empty, or over before any later trigger, for every member.
-                            // (A pane kept for some members also takes rows when other
-                            // members' ranges are over. Those members never count them:
-                            // every later trigger is at or after `watermark`, since a
-                            // source's watermarks only rise and each row's trigger is at
-                            // least its own watermark.)
-                            if ranges.iter().all(|range| over(range, watermark)) {
-                                continue;
+            for ((fs, values, indices, taken, runs), next) in prepared.iter().zip(&mut next_run) {
+                let of_unit = runs[*next..].iter().take_while(|run| run.0 == u).count();
+                let unit_runs = &runs[*next..*next + of_unit];
+                *next += of_unit;
+                for &(_, offset, len) in unit_runs {
+                    let r = indices.value(offset) as usize;
+                    at.clear();
+                    at.extend(values.iter().map(|v| v[r].expect("known")));
+                    let trigger = trigger[u];
+                    let slot = self.cache.get_mut(id);
+                    for (&f, input) in fs.iter().zip(taken) {
+                        let family = &self.families[f];
+                        let panes = &mut slot.panes[f];
+                        let (p, new) = match panes.binary_search_by(|pane| pane.values.as_ref().cmp(&at)) {
+                            Ok(p) => (p, false),
+                            Err(p) => {
+                                let ranges: Box<[Range]> = family
+                                    .members
+                                    .iter()
+                                    .map(|&m| self.rolling[m].as_ref().expect("rolling").range(&at))
+                                    .collect();
+                                // Empty, or over before any later trigger, for every member.
+                                // (A pane kept for some members also takes rows when other
+                                // members' ranges are over. Those members never count them:
+                                // every later trigger is at or after `watermark`, since a
+                                // source's watermarks only rise and each row's trigger is at
+                                // least its own watermark.)
+                                if ranges.iter().all(|range| over(range, watermark)) {
+                                    continue;
+                                }
+                                let state = self.aggregates.create(family.owner)?;
+                                panes.insert(
+                                    p,
+                                    Pane {
+                                        values: at.as_slice().into(),
+                                        ranges,
+                                        state,
+                                    },
+                                );
+                                (p, true)
                             }
-                            let state = self.aggregates.create(family.owner)?;
-                            panes.insert(
-                                p,
-                                Pane {
-                                    values: at.as_slice().into(),
-                                    ranges,
-                                    state,
-                                },
-                            );
-                            (p, true)
-                        }
-                    };
-                    let pane = &mut panes[p];
-                    if pane.over(watermark) {
-                        continue;
-                    }
-                    self.aggregates
-                        .update(family.owner, &mut pane.state, input, offset, len)?;
-                    for (&m, &range) in family.members.iter().zip(pane.ranges.iter()) {
-                        if over(&range, watermark) {
+                        };
+                        let pane = &mut panes[p];
+                        if pane.over(watermark) {
                             continue;
                         }
-                        let AggState::Ranged(current) = &mut slot.aggs[m] else {
-                            unreachable!()
-                        };
-                        keep_current(current, &self.aggregates, m, range, new, trigger, input, offset, len)?;
+                        self.aggregates
+                            .update(family.owner, &mut pane.state, input, offset, len)?;
+                        for (&m, &range) in family.members.iter().zip(pane.ranges.iter()) {
+                            if over(&range, watermark) {
+                                continue;
+                            }
+                            let AggState::Ranged(current) = &mut slot.aggs[m] else {
+                                unreachable!()
+                            };
+                            keep_current(current, &self.aggregates, m, range, new, trigger, input, offset, len)?;
+                        }
                     }
                 }
             }
-        }
-
-        // Evaluate each group as of its trigger (in one pass: its next bucket change, then
-        // the buckets no later trigger counts dropped).
-        let mut values: Vec<Column> = (0..self.aggregates.len())
-            .map(|a| self.aggregates.column(a, groups))
-            .collect();
-        let mut next_change = Vec::with_capacity(groups);
-        let mut stale = Vec::new();
-        for (g, &id) in ids.iter().enumerate() {
             let slot = self.cache.get_mut(id);
             evaluate(
                 &self.aggregates,
                 &self.families,
                 slot,
-                trigger[g],
-                &mut values,
+                trigger[u],
+                &mut results,
                 &mut stale,
             )?;
             next_change.push(slot.next_bucket_change());
             slot.prune(watermark);
         }
-        let out = self.output(key_columns, values)?;
+        let out = self.output(key_columns, results)?;
         let watched = self.watch_changes(&out)?;
         self.schedule(&ids, &next_change, &watched, &trigger, store, table)?;
         self.pending = ids;

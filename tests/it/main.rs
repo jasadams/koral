@@ -25,6 +25,7 @@ mod kill;
 mod merge;
 mod merge_changes;
 mod nth_value;
+mod per_record;
 mod pieces;
 mod replay;
 mod resume;
