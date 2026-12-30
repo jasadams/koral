@@ -804,6 +804,9 @@ pub struct Stage {
     /// How many due timers one chunk of a step takes: [`STEP_CHUNK_KEYS`], or what a test
     /// set.
     chunk_keys: usize,
+    /// With the job's mini-batch setting on, process input batches as a whole; otherwise
+    /// a continuously updated GROUP BY takes one record at a time.
+    mini_batch_enabled: bool,
     /// The most rows one batch of a step has held so far, for [`Self::largest_step_batch`].
     largest: usize,
     /// A step is running: [`Self::saw`] counts its batches.
@@ -1689,6 +1692,7 @@ impl Stage {
             merged,
             keyed,
             chunk_keys: STEP_CHUNK_KEYS,
+            mini_batch_enabled: false,
             largest: 0,
             in_step: false,
             reads: true,
@@ -2293,7 +2297,7 @@ impl Stage {
                     (Some(_), None) => unreachable!("a step that began has its before"),
                 }
             }
-            Msg::Updates(updates) => applied.changes = self.enter_updates(updates, store)?.into_iter().collect(),
+            Msg::Updates(updates) => applied.changes = self.enter_updates(updates, store)?,
             Msg::Sides(_) => bail!("a join's grouped side messages are read by its instance"),
             Msg::Resume(parts) => {
                 let mut parts = parts.into_iter();
@@ -2313,14 +2317,14 @@ impl Stage {
     }
 
     /// A GROUP BY's changes arrive at the GROUP BY over them, which begins this stage.
-    pub(crate) fn enter_updates(&mut self, updates: group::Updates, store: &mut StateStore) -> Result<Option<Changes>> {
+    pub(crate) fn enter_updates(&mut self, updates: group::Updates, store: &mut StateStore) -> Result<Vec<Changes>> {
         let j = self.stage_start;
         let table = self.group_table(j);
         let Op::Group(over) = &mut self.ops[j] else {
             unreachable!("a stage entered by changes begins with a GROUP BY over them")
         };
         let evaluated = over.process_changes(&updates, store, &table)?;
-        self.finish_group(j, evaluated, store)
+        self.finish_group(j, evaluated, false, store)
     }
 
     /// Run the operators `range` of the list in this stage.
@@ -2578,7 +2582,8 @@ impl Stage {
                     return Ok(Vec::new());
                 };
                 self.saw(evaluated.batch.num_rows());
-                self.finish_group(op, evaluated, store)?.into_iter().collect()
+                // A step's keys are not records: their results go together.
+                self.finish_group(op, evaluated, false, store)?
             }
         };
         self.saw_changes(&changes);
@@ -2651,6 +2656,31 @@ impl Stage {
             join.all_stages().map(Stage::largest_step_batch).max().unwrap_or(0)
         });
         self.largest.max(sides)
+    }
+
+    /// Turn the job's mini-batch setting on or off for this stage and its join's sides.
+    pub fn set_mini_batch_enabled(&mut self, enabled: bool) {
+        self.mini_batch_enabled = enabled;
+        if let Some(join) = &mut self.join {
+            for stage in join.all_stages_mut() {
+                stage.mini_batch_enabled = enabled;
+            }
+        }
+    }
+
+    /// Whether this stage or a join side has a GROUP BY a watermark can make due.
+    pub(crate) fn has_time_driven_group(&self) -> bool {
+        let group_can_be_due = |stage: &Stage| {
+            stage
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Group(group) if group.can_be_due()))
+        };
+        group_can_be_due(self)
+            || self
+                .join
+                .as_ref()
+                .is_some_and(|join| join.all_stages().any(group_can_be_due))
     }
 
     /// Set how many due timers one chunk of a step takes: [`STEP_CHUNK_KEYS`] in
@@ -2993,7 +3023,17 @@ impl Stage {
     /// after it (projections and HAVING), then keep only what changes its result.
     /// Where a GROUP BY over its changes follows, the changes go to it, and its rows are
     /// finished in turn; otherwise they are the sink's.
-    fn finish_group(&mut self, i: usize, evaluated: Evaluated, store: &mut StateStore) -> Result<Option<Changes>> {
+    ///
+    /// With `each_row`, the rows are the results of records taken one at a time, and what
+    /// must see them one at a time gets them so: a GROUP BY over these changes, which
+    /// works out a result after each, and a MERGE, which takes distinct keys.
+    fn finish_group(
+        &mut self,
+        i: usize,
+        evaluated: Evaluated,
+        each_row: bool,
+        store: &mut StateStore,
+    ) -> Result<Vec<Changes>> {
         let next = (i + 1..self.ops.len()).find(|&j| matches!(self.ops[j], Op::Group(_)));
         // A GROUP BY over changes may begin the next stage: it is then fed there.
         let end = next.map_or(self.stage_end, |j| j.min(self.stage_end));
@@ -3044,37 +3084,57 @@ impl Stage {
         let settled = group.settle(&rows.batch, present.as_ref())?;
         if let Some(j) = next {
             if !settled.has_changes() {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             // A key that fails a condition between the two GROUP BYs is a delete: the
             // condition judges each image on its own (SQL.md).
             let updates = group.updates(settled, &rows.batch, rows.times.as_ref().expect("set above"))?;
-            if j >= self.stage_end {
-                self.outbox.push(Msg::Updates(updates));
-                return Ok(None);
-            }
-            let table = self.group_table(j);
-            let Op::Group(over) = &mut self.ops[j] else {
-                unreachable!()
+            let pieces = if each_row {
+                (0..updates.len()).map(|c| updates.slice(c, 1)).collect()
+            } else {
+                vec![updates]
             };
-            let evaluated = over.process_changes(&updates, store, &table)?;
-            return self.finish_group(j, evaluated, store);
+            let mut out = Vec::new();
+            for updates in pieces {
+                if j >= self.stage_end {
+                    self.outbox.push(Msg::Updates(updates));
+                    continue;
+                }
+                let table = self.group_table(j);
+                let Op::Group(over) = &mut self.ops[j] else {
+                    unreachable!()
+                };
+                let evaluated = over.process_changes(&updates, store, &table)?;
+                // The changes are already one record's; its groups' results go together.
+                out.extend(self.finish_group(j, evaluated, false, store)?);
+            }
+            return Ok(out);
         }
         if self.side {
             // The join reads them: a key's first result in this run, or a real change.
             if !settled.has_changes() {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             settled.record(&mut self.changed);
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if settled.indexes.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        Ok(Some(Changes {
+        let changes = Changes {
             batch: datafusion::arrow::compute::take_record_batch(&rows.batch, &settled.indexes)?,
             deleted: Some(settled.deletes),
-        }))
+        };
+        Ok(if each_row && self.merged.is_some() {
+            (0..changes.batch.num_rows())
+                .map(|r| Changes {
+                    batch: changes.batch.slice(r, 1),
+                    deleted: changes.deleted.as_ref().map(|d| d.slice(r, 1)),
+                })
+                .collect()
+        } else {
+            vec![changes]
+        })
     }
 
     /// The sink's NOT NULL columns hold no NULL in the rows still in the result (`present`).
@@ -3122,8 +3182,9 @@ impl Stage {
                     rows.keys.as_ref(),
                     store,
                     &table,
+                    !self.mini_batch_enabled,
                 )?;
-                return Ok(self.finish_group(i, evaluated, store)?.into_iter().collect());
+                return self.finish_group(i, evaluated, !self.mini_batch_enabled, store);
             }
             // Rows resumed at an UNNEST that a row-wise segment holds go on inside it, as
             // they would have had the batch not stopped there.
@@ -5144,6 +5205,7 @@ impl Builder<'_> {
             merged: None,
             keyed: true,
             chunk_keys: STEP_CHUNK_KEYS,
+            mini_batch_enabled: false,
             largest: 0,
             in_step: false,
             reads: true,
@@ -6698,9 +6760,10 @@ mod tests {
         }
     }
 
-    /// A query has to be valid for every intermediate total: the totals a step has written
-    /// so far depend on where its chunks end. Dividing by a sum fails where a chunk ends on
-    /// a total of zero, though the final total is not zero.
+    /// A query has to be valid for every intermediate total. Dividing by a sum fails on a
+    /// total of zero, though the final total is not zero. By default the GROUP BY takes the
+    /// closed windows one at a time, so it sees the zero at any chunk size; in mini-batch
+    /// mode it sees only the totals a step's chunks end on.
     #[tokio::test]
     async fn an_expression_is_judged_on_each_intermediate_total() {
         const TABLES: &str = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
@@ -6712,10 +6775,16 @@ mod tests {
                  FROM events GROUP BY k, w;
              CREATE VIEW q AS SELECT k, SUM(n) AS s FROM w GROUP BY k;
              INSERT INTO out SELECT k, 100 / s FROM q;";
-        for (chunk, want) in [(3, Some("g|20")), (2, None)] {
+        for (mini_batch, chunk, want) in [
+            (true, 3, Some("g|20")),
+            (true, 2, None),
+            (false, 3, None),
+            (false, 2, None),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = StateStore::open(dir.path()).unwrap();
             let mut pipeline = build_in(TABLES, QUERY).await;
+            pipeline.set_mini_batch_enabled(mini_batch);
             pipeline.set_chunk_keys(chunk);
             // Three windows, whose first two totals cancel out.
             let input = [("g", 1, DAY0), ("g", -1, DAY0 + 1_000), ("g", 5, DAY0 + 2_000)];
@@ -6912,8 +6981,9 @@ mod tests {
     }
 
     /// A MERGE removes nothing, so where a `HAVING` turns false as a total grows, the row
-    /// of a partial total stays: after a step cut into pieces as after two steps, though one
-    /// step of the whole writes no row.
+    /// of a partial total stays. By default the GROUP BY takes the closed windows one at a
+    /// time, so that happens at any chunk size; in mini-batch mode it happens after a step
+    /// cut into pieces as after two steps, though one step of the whole writes no row.
     #[tokio::test]
     async fn a_merge_keeps_the_row_of_a_partial_total_that_a_having_later_drops() {
         const TABLES: &str = "CREATE TABLE events (k STRING NOT NULL, v BIGINT, ts TIMESTAMP(3) NOT NULL,
@@ -6931,14 +7001,18 @@ mod tests {
              INSERT INTO out SELECT m.source.k, m.source.s FROM m;";
         // Five windows of one: a total of 2 satisfies the HAVING, the final 5 does not.
         let input: Vec<(&str, i64, i64)> = (0..5).map(|i| ("g", 1, DAY0 + i * 1_000)).collect();
-        for (chunk, steps, kept) in [
-            (STEP_CHUNK_KEYS, vec![i64::MAX], None),
-            (2, vec![i64::MAX], Some("g|2")),
-            (STEP_CHUNK_KEYS, vec![DAY0 + 2_000, i64::MAX], Some("g|2")),
+        for (mini_batch, chunk, steps, kept) in [
+            (true, STEP_CHUNK_KEYS, vec![i64::MAX], None),
+            (true, 2, vec![i64::MAX], Some("g|2")),
+            (true, STEP_CHUNK_KEYS, vec![DAY0 + 2_000, i64::MAX], Some("g|2")),
+            (false, STEP_CHUNK_KEYS, vec![i64::MAX], Some("g|2")),
+            (false, 2, vec![i64::MAX], Some("g|2")),
+            (false, STEP_CHUNK_KEYS, vec![DAY0 + 2_000, i64::MAX], Some("g|2")),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = StateStore::open(dir.path()).unwrap();
             let mut pipeline = build_in(TABLES, QUERY).await;
+            pipeline.set_mini_batch_enabled(mini_batch);
             pipeline.set_chunk_keys(chunk);
             pipeline.process(event_rows(&input), &mut store).unwrap();
             let mut written = Vec::new();
@@ -6948,7 +7022,7 @@ mod tests {
                     written.extend(chunk_text(&changes));
                 }
             }
-            let what = format!("chunks of {chunk}, {} steps", steps.len());
+            let what = format!("mini-batch {mini_batch}, chunks of {chunk}, {} steps", steps.len());
             assert_eq!(written.last().map(String::as_str), kept, "{what}");
             checkpoint(&mut pipeline, &mut store);
             let rows = store.scan("totals").unwrap();

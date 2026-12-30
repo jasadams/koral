@@ -49,6 +49,7 @@ fn script(cur: &str) -> String {
 #[tokio::test]
 async fn a_merge_of_a_join_creates_once_and_updates_on_each_change() {
     let mut pipeline = pipeline(&script(JOINED)).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let mut step = |batch: &[(&str, i64, i64)]| text(&pipeline.process(rows(batch), &mut store).unwrap());
@@ -121,6 +122,7 @@ async fn rows_are_merged_in_key_order_whatever_the_order_of_the_events() {
         let mut returned = Vec::new();
         for order in [events, reversed] {
             let mut pipeline = pipeline(&script(cur)).await.unwrap();
+            pipeline.set_mini_batch_enabled(true);
             let dir = tempfile::tempdir().unwrap();
             let mut store = StateStore::open(dir.path()).unwrap();
             returned.push(text(&pipeline.process(rows(&order), &mut store).unwrap()));

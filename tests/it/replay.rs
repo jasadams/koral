@@ -98,6 +98,10 @@ struct Crash<'a> {
 
 impl Crash<'_> {
     async fn run(self) {
+        self.run_with(false).await;
+    }
+
+    async fn run_with(self, mini_batch: bool) {
         let client = Client::new(&broker());
         let (input, output) = (topic("events"), topic("totals"));
         create_topic(&input, 1).await;
@@ -108,7 +112,8 @@ impl Crash<'_> {
         produce_json(&client, &input, &self.before).await;
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let plan = koral::plan(&script(false)).await.unwrap();
-        let checkpointing = config(dir.path(), 100);
+        let mut checkpointing = config(dir.path(), 100);
+        checkpointing.mini_batch_enabled = mini_batch;
         let running = tokio::spawn(async move { koral::run(plan, &checkpointing, stopped).await });
         until(&client, &output, &self.at_checkpoint).await;
         stop.send(true).unwrap();
@@ -117,7 +122,8 @@ impl Crash<'_> {
         produce_json(&client, &input, &self.during).await;
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         let plan = koral::plan(&script(false)).await.unwrap();
-        let never = config(dir.path(), 3_600_000);
+        let mut never = config(dir.path(), 3_600_000);
+        never.mini_batch_enabled = mini_batch;
         let running = tokio::spawn(async move { koral::run(plan, &never, stopped).await });
         until(&client, &output, &self.at_crash).await;
         running.abort();
@@ -125,7 +131,14 @@ impl Crash<'_> {
 
         // The restart reads `during` again, in the same batch as `after`.
         produce_json(&client, &input, &self.after).await;
-        run_bounded(&script(true), dir.path()).await;
+        let mut finishing = config(dir.path(), 100);
+        finishing.mini_batch_enabled = mini_batch;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let plan = koral::plan(&script(true)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), koral::run(plan, &finishing, stopped))
+            .await
+            .expect("bounded job should finish")
+            .unwrap();
         assert_eq!(sink_state(&client, &output).await, self.expected);
     }
 }
@@ -235,7 +248,7 @@ async fn a_crash_with_a_merged_result_changed_and_changed_back_leaves_the_sink_a
         after: vec![event("a", "p", -5)],
         expected: state(&[("a", json!({"k": "a", "n": 15}))]),
     }
-    .run()
+    .run_with(true)
     .await;
 }
 
@@ -427,7 +440,7 @@ async fn an_upstream_row_moved_to_another_group_and_back_leaves_that_groups_row_
             ("r2", json!({"k": "r2", "users": 1})),
         ]),
     }
-    .run()
+    .run_with(true)
     .await;
 }
 
@@ -447,7 +460,7 @@ async fn an_upstream_key_absent_present_absent_leaves_the_downstream_row_stale()
         after: vec![event("a", "q", -5)],
         expected: state(&[("a", json!({"k": "a", "pages": 2, "total": 15}))]),
     }
-    .run()
+    .run_with(true)
     .await;
 }
 

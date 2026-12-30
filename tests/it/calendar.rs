@@ -25,6 +25,7 @@ fn days() -> String {
 #[tokio::test]
 async fn day_ranges_age_for_keys_with_no_new_events() {
     let mut pipeline = pipeline(&days()).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = pipeline

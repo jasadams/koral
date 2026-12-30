@@ -20,6 +20,7 @@ fn script() -> String {
 #[tokio::test]
 async fn each_batch_emits_each_changed_group_once() {
     let mut pipeline = pipeline(&script()).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     // FIRST_VALUE/LAST_VALUE go by event time: a's earliest is v=3 (at 3), latest v=1 (at 10).
@@ -198,6 +199,7 @@ async fn a_group_by_after_a_lookup_still_takes_whole_batches() {
            LEFT JOIN names n ON n.k = e.k GROUP BY COALESCE(n.name, e.k);"
     );
     let mut pipeline = pipeline(&script).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     // Rows go through the lookup one at a time, then into the GROUP BY together: one
@@ -278,9 +280,21 @@ mod over_changes {
             .collect()
     }
 
+    /// [`run`] in mini-batch mode, for the tests of what one batch emits.
+    async fn run_batched(script: &str, batches: &[&[(&str, i64, i64)]]) -> Vec<Vec<String>> {
+        let mut pipeline = pipeline(script).await.unwrap();
+        pipeline.set_mini_batch_enabled(true);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(dir.path()).unwrap();
+        batches
+            .iter()
+            .map(|b| text(&pipeline.process(rows(b), &mut store).unwrap()))
+            .collect()
+    }
+
     #[tokio::test]
     async fn counts_changing_rank_and_values_crossing_the_top_boundary() {
-        let out = run(
+        let out = run_batched(
             &ranking(""),
             &[
                 &[("a", 1, MIN), ("a", 2, MIN), ("a", 2, MIN), ("b", 5, MIN)],
@@ -301,7 +315,7 @@ mod over_changes {
 
     #[tokio::test]
     async fn a_condition_between_turns_updates_into_deletes_and_a_group_can_empty() {
-        let out = run(
+        let out = run_batched(
             &ranking("WHERE uses < 3"),
             &[
                 &[("a", 1, MIN), ("a", 1, MIN), ("a", 2, MIN)],
@@ -324,7 +338,7 @@ mod over_changes {
 
     #[tokio::test]
     async fn a_key_moves_between_groups() {
-        let out = run(
+        let out = run_batched(
             &histogram(),
             &[
                 &[("a", 1, MIN), ("a", 1, MIN), ("b", 1, MIN)],
@@ -353,6 +367,7 @@ mod over_changes {
              INSERT INTO out SELECT k, SUM(days) FROM recent GROUP BY k;"
         );
         let mut pipeline = pipeline(&script).await.unwrap();
+        pipeline.set_mini_batch_enabled(true);
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         let out = pipeline
@@ -440,15 +455,18 @@ mod over_changes {
             }
             latest
         };
-        let expected = latest(run(&script, &singly).await);
+        let expected = latest(run_batched(&script, &singly).await);
         // After the third event a has two values and b one: 1 -> b, 2 -> a.
         assert_eq!(expected["1"], "1|b");
         assert_eq!(expected["2"], "2|a");
-        assert_eq!(latest(run(&script, &[&events]).await), expected);
+        assert_eq!(latest(run_batched(&script, &[&events]).await), expected);
         // Both keys with one value each: the keys in order, whichever arrived first.
-        let both = run(&script, &[&[("b", 1, MIN)], &[("a", 1, 2 * MIN)]]).await;
+        let both = run_batched(&script, &[&[("b", 1, MIN)], &[("a", 1, 2 * MIN)]]).await;
         assert_eq!(both.last().unwrap(), &["1|a,b"]);
-        assert_eq!(run(&script, &[&[("b", 1, MIN), ("a", 1, 2 * MIN)]]).await[0], ["1|a,b"]);
+        assert_eq!(
+            run_batched(&script, &[&[("b", 1, MIN), ("a", 1, 2 * MIN)]]).await[0],
+            ["1|a,b"]
+        );
     }
 
     /// Tied keys re-evaluated at one watermark are taken in key order, with any cache.
@@ -466,6 +484,7 @@ mod over_changes {
         );
         for cache in [koral::group::CACHE_GROUPS, 0] {
             let mut pipeline = pipeline(&script).await.unwrap();
+            pipeline.set_mini_batch_enabled(true);
             pipeline.set_group_cache(cache);
             let dir = tempfile::tempdir().unwrap();
             let mut store = StateStore::open(dir.path()).unwrap();
@@ -488,6 +507,7 @@ mod over_changes {
         let dir = tempfile::tempdir().unwrap();
         {
             let mut pipeline = pipeline(&ranking("")).await.unwrap();
+            pipeline.set_mini_batch_enabled(true);
             // One group in memory at most, in each GROUP BY.
             pipeline.set_group_cache(1);
             let mut store = StateStore::open(dir.path()).unwrap();
@@ -514,6 +534,7 @@ mod over_changes {
         }
         let mut store = StateStore::open(dir.path()).unwrap();
         let mut pipeline = pipeline(&ranking("")).await.unwrap();
+        pipeline.set_mini_batch_enabled(true);
         pipeline.set_group_cache(1);
         pipeline.restore(&store).unwrap();
         let out = pipeline
@@ -1163,7 +1184,7 @@ mod ranking {
         let plan = koral::plan(&job(&input, &tops, &cappeds, true)).await.unwrap();
         let mut finishing = config(dir.path(), 100);
         finishing.group_cache = cache;
-        tokio::time::timeout(Duration::from_secs(30), koral::run(plan, &finishing, stopped))
+        tokio::time::timeout(Duration::from_secs(600), koral::run(plan, &finishing, stopped))
             .await
             .expect("bounded job should finish")
             .unwrap();

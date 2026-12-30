@@ -923,6 +923,7 @@ async fn a_group_by_over_closed_sessions_chunks_by_the_sink_key() {
         (1, vec!["a|1", "a|2", "b|1", "b|2"]),
     ] {
         let mut pipeline = pipeline(script).await.unwrap();
+        pipeline.set_mini_batch_enabled(true);
         pipeline.set_chunk_keys(chunk);
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();

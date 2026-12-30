@@ -59,6 +59,9 @@ pub struct JobConfig {
     /// The reader stops unpacking when it holds this many unpacked bytes, so it can go
     /// over by one record batch. 0 is refused.
     pub read_buffer_size: usize,
+    /// Process each input batch as a whole, as in Flink's mini-batch mode, instead of
+    /// giving the same rows as feeding one record at a time.
+    pub mini_batch_enabled: bool,
     /// How many cores the job may use: the source instances (and so the first stage's
     /// instances), the chunks of one piece decoded at once, the instances of keyed stages
     /// and the writers of each sink. 0 is refused.
@@ -233,6 +236,7 @@ async fn run_once(
                 pipeline.set_insert(format!("{i}.{b}"));
                 pipeline.set_group_cache(config.group_cache);
                 pipeline.set_chunk_keys(config.chunk_keys);
+                pipeline.set_mini_batch_enabled(config.mini_batch_enabled);
                 Ok((pipeline, used))
             };
             let (base, used) = build()?;
@@ -253,6 +257,7 @@ async fn run_once(
                     );
                 }
             }
+            let per_row = base.source_runs_per_row();
             let plan = base.shared_plan();
             for line in plan.lines() {
                 tracing::info!("{line}");
@@ -380,6 +385,7 @@ async fn run_once(
                 info,
                 plan,
                 join,
+                per_row,
                 first,
                 join_sources,
                 keyed: keyed_stages
@@ -500,6 +506,7 @@ async fn run_once(
             info,
             plan,
             join,
+            per_row,
             first,
             join_sources,
             keyed,
@@ -624,6 +631,7 @@ async fn run_once(
                     out: None,
                     join_out: Some(out),
                     sink: None,
+                    per_row,
                 });
             }
             ensure!(
@@ -681,6 +689,7 @@ async fn run_once(
                     out,
                     join_out: None,
                     sink: sink_slot,
+                    per_row,
                 });
             }
             ensure!(
@@ -999,6 +1008,8 @@ struct Branch {
     info: BranchInfo,
     plan: Arc<physical::Plan>,
     join: bool,
+    /// Source instances run this branch one record at a time, stepping after each.
+    per_row: bool,
     /// The first stage at every source instance, when it runs there.
     first: Vec<Pipeline>,
     /// For a join of results, its sides' leading stateless stages on each source instance.

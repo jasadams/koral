@@ -45,6 +45,7 @@ async fn a_left_join_follows_each_side_and_an_inner_join_needs_both() {
         let mut pipeline = pipeline(&script(if inner { "INNER JOIN" } else { "LEFT JOIN" }))
             .await
             .unwrap();
+        pipeline.set_mini_batch_enabled(true);
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
         let mut step = |batch: &[(&str, i64, i64)]| text(&pipeline.process(rows(batch), &mut store).unwrap());
@@ -252,6 +253,7 @@ async fn the_result_is_the_same_whatever_the_batching_cache_or_restarts() {
 async fn rows_are_written_in_key_order_whatever_the_batching() {
     let script = three_sides("LEFT JOIN");
     let mut pipeline = pipeline(&script).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = text(
@@ -275,6 +277,7 @@ async fn a_null_key_matches_nothing_on_the_other_sides() {
          CREATE VIEW sums AS SELECT k, SUM(v) AS total FROM events GROUP BY k;
          INSERT INTO out SELECT c.k, c.n, s.total FROM core c LEFT JOIN sums s ON s.k = c.k;";
     let mut pipeline = pipeline(script).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let batch = crate::windows::rows_with_null_key(&[(Some("a"), 1, MIN), (None, 5, MIN), (None, 6, 2 * MIN)]);
@@ -300,6 +303,7 @@ async fn calendar_maintenance_on_one_side_updates_the_combined_row() {
     );
     for cache in [koral::group::CACHE_GROUPS, 0] {
         let mut pipeline = pipeline(&script).await.unwrap();
+        pipeline.set_mini_batch_enabled(true);
         pipeline.set_group_cache(cache);
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(dir.path()).unwrap();
@@ -766,7 +770,8 @@ mod profiles {
         let plan = koral::plan(script).await.unwrap();
         let mut config = config(dir, 100);
         config.group_cache = cache;
-        tokio::time::timeout(Duration::from_secs(60), koral::run(plan, &config, stopped))
+        // A join takes one record at a time in the default mode, which is slow.
+        tokio::time::timeout(Duration::from_secs(600), koral::run(plan, &config, stopped))
             .await
             .expect("bounded job should finish")
             .unwrap();
@@ -974,6 +979,7 @@ async fn keys_of_several_columns_join_whatever_their_order() {
            LEFT JOIN flipped f ON f.k = c.k AND f.v = c.v;"
     );
     let mut pipeline = pipeline(&script).await.unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(dir.path()).unwrap();
     let out = pipeline

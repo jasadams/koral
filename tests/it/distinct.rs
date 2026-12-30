@@ -228,6 +228,7 @@ async fn a_string_aggs_null_delimiter_joins_with_nothing() {
     let mut pipeline = pipeline(&group_script("STRING_AGG(DISTINCT CAST(v AS STRING), NULL)", "STRING"))
         .await
         .unwrap();
+    pipeline.set_mini_batch_enabled(true);
     let mut store = StateStore::open(dir.path()).unwrap();
     let emitted = text(&pipeline.process(events(), &mut store).unwrap());
     assert_eq!(emitted, ["a|123"]);
